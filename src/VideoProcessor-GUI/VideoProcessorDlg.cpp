@@ -4649,7 +4649,10 @@ void CVideoProcessorDlg::PublishStagedRuntimeSettings()
 			"Profile change display setting applied live: previous_seconds=%u current_seconds=%u enabled=%d",
 			previousProfileDisplaySeconds, m_profileChangeDisplaySeconds,
 			m_profileChangeDisplaySeconds != 0 ? 1 : 0);
-	if (m_stagedRuntimeSettings.hasCaptureDevice)
+	// Each renderer start republishes the saved device; move the list only when it
+	// changed, so an input chosen for this session stays selected.
+	if (m_stagedRuntimeSettings.hasCaptureDevice &&
+		m_stagedRuntimeSettings.captureDevice.CompareNoCase(m_initialCaptureDevice) != 0)
 	{
 		for (int index = 0; index < m_captureDeviceCombo.GetCount(); ++index)
 		{
