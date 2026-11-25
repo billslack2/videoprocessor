@@ -2304,6 +2304,7 @@ CVideoProcessorDlg::CVideoProcessorDlg():
 	m_blackMagicDeviceDiscoverer = new BlackMagicDeckLinkCaptureDeviceDiscoverer(
 		*this, deckLinkFormatPreferences);
 	m_magewellDeviceDiscoverer = MagewellBackend::CreateDiscoverer(*this);
+	m_sourcePluginDeviceDiscoverer = SourcePluginBackend::CreateDiscoverer(*this);
 	
 	// Initialize stats overlay
 	m_statsOverlay = new StatsOverlayWindow();
@@ -3102,6 +3103,25 @@ ConfigurationRpcProtocol::Frame CVideoProcessorDlg::HandleConfigurationRpc(
 		if (!ReadString(request.payload, cursor, name) || name.empty() ||
 			name.size() > 64 || cursor != request.payload.size())
 			return ConfigurationRpcError(operation, "Invalid action request.");
+		// "<section>.active": is that section's plugin the active input;
+		// "<section>.restart": restart its capture, which re-sends the section.
+		const size_t dot = name.find('.');
+		const std::string verb = dot == std::string::npos ? std::string() : name.substr(dot + 1);
+		if (verb == "active" || verb == "restart")
+		{
+			const std::string section = name.substr(0, dot);
+			if (!SourcePluginBackend::IsSourcePluginSection(m_captureDevice, section.c_str()))
+				return ConfigurationRpcError(operation,
+					"The source plugin of section [" + section + "] is not the active input.");
+			if (verb == "restart")
+			{
+				DebugLog::Log("Source plugin [%s] restart requested by Config", section.c_str());
+				OnBnClickedCaptureRestart();
+			}
+			Frame response;
+			response.operation = static_cast<uint16_t>(operation | ResponseFlag);
+			return response;
+		}
 		UnifiedProfileRuntime::ActionInvocation invocation;
 		if (!m_profileRuntime.PrepareManualAction(name, invocation, error))
 			return ConfigurationRpcError(operation, error);
@@ -8909,6 +8929,26 @@ void CVideoProcessorDlg::OnSelectCaptureDevice(UINT nID)
 	SelectCaptureDevice(deviceIndex);
 }
 
+// By section, never by device type (several plugins may be listed) nor by
+// SelectCaptureDevice's regex, which selects entry 0 when nothing matches.
+bool CVideoProcessorDlg::SelectSourcePluginInput(const char* sectionUtf8)
+{
+	const int itemCount = m_captureDeviceCombo.GetCount();
+	for (int i = 0; i < itemCount; ++i)
+	{
+		if (!SourcePluginBackend::IsSourcePluginSection(
+			static_cast<ACaptureDevice*>(m_captureDeviceCombo.GetItemDataPtr(i)), sectionUtf8))
+			continue;
+		if (i != m_captureDeviceCombo.GetCurSel())
+		{
+			m_captureDeviceCombo.SetCurSel(i);
+			OnCaptureDeviceSelected();
+		}
+		return true;
+	}
+	return false;
+}
+
 void CVideoProcessorDlg::SelectCaptureDevice(int n)
 {
 	std::vector<std::wstring> deviceNames;
@@ -9181,6 +9221,11 @@ void CVideoProcessorDlg::CaptureStart()
         captureRenderer->backend == RendererBackend::LIBPLACEBO &&
         (m_profileDolbyVisionTunnelOverride >= 0 ?
             m_profileDolbyVisionTunnelOverride != 0 : m_enableDolbyVisionTunnel));
+
+	// A source plugin's idle picture takes this display's desktop mode, read as it starts.
+	if (SourcePluginBackend::IsSourcePluginDevice(m_captureDevice))
+		SourcePluginBackend::SetFullscreenMonitor(SelectFullscreenMonitor());
+
 	m_captureDevice->StartCapture(captureRunToken);
 
 	// Update GUI
@@ -9539,6 +9584,10 @@ void CVideoProcessorDlg::RenderStart()
 	assert(i >= 0);
 	VideoConversionOverride videoConversionOverride =
 		(VideoConversionOverride)m_rendererVideoConversionCombo.GetItemData(i);
+	// The override is for card input; on a source plugin it would only refuse
+	// its frames. The saved setting still applies to a card.
+	if (SourcePluginBackend::IsSourcePluginDevice(m_captureDevice))
+		videoConversionOverride = VideoConversionOverride::VIDEOCONVERSION_NONE;
 
 	i = m_rendererNominalRangeCombo.GetCurSel();
 	assert(i >= 0);
@@ -11977,7 +12026,8 @@ bool CVideoProcessorDlg::BuildPushVideoState()
         rendererId && rendererId->backend == RendererBackend::LIBPLACEBO);
     const bool nativeP210Allowed = rendererId &&
         rendererId->backend == RendererBackend::LIBPLACEBO &&
-        m_vpRendererVideoConversionOverride == VideoConversionOverride::VIDEOCONVERSION_NONE;
+        (m_vpRendererVideoConversionOverride == VideoConversionOverride::VIDEOCONVERSION_NONE ||
+            SourcePluginBackend::IsSourcePluginDevice(m_captureDevice)); // see RenderStart()
     if (m_captureDevice) m_captureDevice->SetNativeP210Capture(nativeP210Allowed);
     if ((videoState->videoFrameEncoding == VideoFrameEncoding::P210 ||
         videoState->videoFrameEncoding == VideoFrameEncoding::P010) && !nativeP210Allowed)
@@ -13873,6 +13923,15 @@ BOOL CVideoProcessorDlg::OnInitDialog()
 		DebugLog::Log("Magewell discovery unavailable: %s", exception.what());
 	}
 
+	try
+	{
+		m_sourcePluginDeviceDiscoverer->Start();
+	}
+	catch (const std::exception& exception)
+	{
+		DebugLog::Log("Source plugin discovery unavailable: %s", exception.what());
+	}
+
 	const CString magewellUnavailable = MagewellBackend::UnavailableMessage(m_initialCaptureDevice);
 	if (!magewellUnavailable.IsEmpty())
     {
@@ -15018,6 +15077,19 @@ void CVideoProcessorDlg::OnClose()
 			// Never started because the runtime is absent. Nothing to unwind.
 		}
 		m_magewellDeviceDiscoverer.Release();
+	}
+
+	if (m_sourcePluginDeviceDiscoverer)
+	{
+		try
+		{
+			m_sourcePluginDeviceDiscoverer->Stop();
+		}
+		catch (const std::exception&)
+		{
+			// Never started. Nothing to unwind.
+		}
+		m_sourcePluginDeviceDiscoverer.Release();
 	}
 
 	UpdateState();
