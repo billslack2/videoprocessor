@@ -26332,6 +26332,7 @@ void LibplaceboVideoRenderer::ConversionLoop()
 					throw std::runtime_error("frame conversion failed");
 				converted->contract = m_impl->formatter->GetOutputContract();
 				converted->dolby = m_impl->formatter->GetDolbyVisionTunnelMetadata();
+				converted->cues = ReadSourceCues(frame.GetSourceBuffer());
 			}
 			converted->conversionCpuMs = std::chrono::duration<double, std::milli>(
 				SteadyClock::now() - started).count();
