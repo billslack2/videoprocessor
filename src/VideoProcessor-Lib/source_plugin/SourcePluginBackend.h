@@ -32,6 +32,22 @@ namespace SourcePluginBackend
 	bool SendSourcePluginCommand(ACaptureDevice* device, const char* commandUtf8,
 		int32_t* result = nullptr);
 
+	// The cfg section the Player's plugin declares: VP's Player keys and
+	// Config's Player page find it by this.
+	constexpr const char* PLAYER_SECTION = "player";
+
+	// GUI thread. The Player shortcuts, for its remote page (key 0 = cleared);
+	// sent to the active device if it is the Player, and at every Player start.
+	struct PlayerKey
+	{
+		std::string name;     // [shortcuts] key, e.g. "player_play_pause"
+		ACCEL accelerator;
+	};
+	void SetPlayerKeys(const std::vector<PlayerKey>& keys, ACaptureDevice* activeDevice);
+
+	// The "keys ..." command line last set; empty before the first SetPlayerKeys.
+	const std::string& PlayerKeysCommand();
+
 	// GUI thread, before each capture start. The display VP is fullscreen on,
 	// whose desktop mode a plugin's idle picture takes (idle_format).
 	void SetFullscreenMonitor(HMONITOR monitor);

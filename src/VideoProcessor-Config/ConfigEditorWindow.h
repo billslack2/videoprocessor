@@ -123,6 +123,8 @@ private:
     QWidget* createShortcutsSetupPage();
     QWidget* createShortcutsPage();
     QWidget* createLogsPage();
+    QWidget* createPlayerPage();
+    void offerPlayerRestart();
     // After a save that changed a source plugin's section, offer to restart it
     // if it is the target VP's active input; warning: what a restart interrupts.
     void offerSourcePluginRestart(const QString& section, const QString& title, const QString& warning);
