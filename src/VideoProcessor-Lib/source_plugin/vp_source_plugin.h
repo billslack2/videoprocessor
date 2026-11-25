@@ -25,6 +25,9 @@
  * Frames: one block, planes tightly packed, no row padding.
  *   P010: Y plane, then interleaved CbCr at half height; 16-bit
  *         little-endian words, 10 bits in the high bits, limited range.
+ *   BGRA8: bytes B, G, R, A, as an HDMI RGB capture delivers them. A TV-led
+ *         Dolby Vision picture goes this way, declared SDR Rec.709; VP's
+ *         Dolby Vision tunnel setting then decides, as for a capture card.
  *   An 8-bit source may ride a 10-bit encoding shifted up exactly, declared
  *   bit_depth 8. Nothing else is converted.
  *
@@ -67,6 +70,7 @@ extern "C" {
  * capture cards never deliver them. */
 #define VP_SOURCE_ENCODING_NONE   0u
 #define VP_SOURCE_ENCODING_P010   1u
+#define VP_SOURCE_ENCODING_BGRA8  3u
 
 /* Transfer functions and colour spaces: the interface's own numbers, mapped
  * to VP's enums by name, so VP may reorder its enums. */

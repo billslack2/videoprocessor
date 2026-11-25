@@ -69,6 +69,7 @@ namespace
 		switch (encoding)
 		{
 		case VP_SOURCE_ENCODING_P010: out = VideoFrameEncoding::P010; return true;
+		case VP_SOURCE_ENCODING_BGRA8: out = VideoFrameEncoding::BGRA_8BIT; return true;
 		}
 		return false;
 	}
@@ -611,7 +612,7 @@ void SourcePluginCaptureDevice::SendVideoState()
 		refusal = "unknown colorspace";
 	else if (state.width == 0 || state.height == 0 ||
 		(state.width % 2) != 0 || (state.height % 2) != 0)
-		refusal = "4:2:0 needs an even, non-zero frame size";
+		refusal = "the frame size must be even and non-zero";
 	else if (state.time_scale == 0 || state.frame_duration == 0)
 		refusal = "no frame rate";
 
@@ -670,7 +671,8 @@ void SourcePluginCaptureDevice::SendVideoState()
 		if (videoState->valid)
 		{
 			// No hardware link to report: the GUI shows "other" in its PCIe rows.
-			cardState->inputEncoding = ColorFormat::YCbCr420;
+			cardState->inputEncoding = encoding == VideoFrameEncoding::BGRA_8BIT ?
+				ColorFormat::RGB444 : ColorFormat::YCbCr420;
 			cardState->inputBitDepth = bitDepth == 10 ?
 				BitDepth::BITDEPTH_10BIT : BitDepth::BITDEPTH_8BIT;
 		}
