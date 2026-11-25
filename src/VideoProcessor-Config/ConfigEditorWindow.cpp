@@ -4358,8 +4358,9 @@ QWidget* ConfigEditorWindow::createShell()
     };
     addLeaf(QStringLiteral("General"), 0);
     // The Player's page, added where its row goes, so it needs no place among
-    // the other pages.
-    addLeaf(QStringLiteral("Player"), pages_->addWidget(createPlayerPage()));
+    // the other pages; its icon is its own, never its page's index.
+    addLeaf(QStringLiteral("Player"), pages_->addWidget(createPlayerPage()))
+        ->setIcon(SettingsNavigationIcons::create(SettingsNavigationIcons::Engine::PlayerIcon));
     addLeaf(QStringLiteral("Display"), displayPageIndex);
     addLeaf(QStringLiteral("Queue"), 1);
     addLeaf(QStringLiteral("DV"), 5);
