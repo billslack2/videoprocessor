@@ -123,6 +123,12 @@ private:
     QWidget* createShortcutsSetupPage();
     QWidget* createShortcutsPage();
     QWidget* createLogsPage();
+    // After a save that changed a source plugin's section, offer to restart it
+    // if it is the target VP's active input; warning: what a restart interrupts.
+    void offerSourcePluginRestart(const QString& section, const QString& title, const QString& warning);
+    // One RunAction on the target VP, off the UI thread; done(success,
+    // error) back on it.
+    void runTargetAction(const QString& action, std::function<void(bool, const QString&)> done);
     QWidget* createProfilePage(const QString& title, const QString& description,
         const QString& sectionPrefix);
     QWidget* createCard(const QString& title, const QString& description, QWidget* content);
