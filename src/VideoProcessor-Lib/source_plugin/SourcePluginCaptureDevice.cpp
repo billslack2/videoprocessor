@@ -70,6 +70,7 @@ namespace
 		{
 		case VP_SOURCE_ENCODING_P010: out = VideoFrameEncoding::P010; return true;
 		case VP_SOURCE_ENCODING_BGRA8: out = VideoFrameEncoding::BGRA_8BIT; return true;
+		case VP_SOURCE_ENCODING_R10L: out = VideoFrameEncoding::R10l; return true;
 		}
 		return false;
 	}
@@ -593,9 +594,12 @@ void SourcePluginCaptureDevice::SendVideoState()
 	EOTF eotf = EOTF::UNKNOWN;
 	ColorSpace colorspace = ColorSpace::UNKNOWN;
 
-	// The source's own depth (0: the encoding's); P010 may carry 8-bit values.
+	// The source's own depth (0: the encoding's); P010 and R10L may carry
+	// 8-bit values.
+	const bool tenBitEncoding = state.encoding == VP_SOURCE_ENCODING_P010 ||
+		state.encoding == VP_SOURCE_ENCODING_R10L;
 	const uint32_t bitDepth = state.bit_depth != 0 ? state.bit_depth :
-		(state.encoding == VP_SOURCE_ENCODING_P010 ? 10u : 8u);
+		(tenBitEncoding ? 10u : 8u);
 
 	const char* refusal = nullptr;
 	if (result != VP_SOURCE_OK)
@@ -604,7 +608,7 @@ void SourcePluginCaptureDevice::SendVideoState()
 		refusal = "no signal";
 	else if (!TranslateEncoding(state.encoding, encoding))
 		refusal = "unknown encoding";
-	else if (bitDepth != 8 && !(bitDepth == 10 && encoding == VideoFrameEncoding::P010))
+	else if (bitDepth != 8 && !(bitDepth == 10 && tenBitEncoding))
 		refusal = "bit depth does not fit the encoding";
 	else if (!TranslateEotf(state.eotf, eotf))
 		refusal = "unknown eotf";
@@ -671,8 +675,8 @@ void SourcePluginCaptureDevice::SendVideoState()
 		if (videoState->valid)
 		{
 			// No hardware link to report: the GUI shows "other" in its PCIe rows.
-			cardState->inputEncoding = encoding == VideoFrameEncoding::BGRA_8BIT ?
-				ColorFormat::RGB444 : ColorFormat::YCbCr420;
+			cardState->inputEncoding = encoding == VideoFrameEncoding::P010 ?
+				ColorFormat::YCbCr420 : ColorFormat::RGB444;
 			cardState->inputBitDepth = bitDepth == 10 ?
 				BitDepth::BITDEPTH_10BIT : BitDepth::BITDEPTH_8BIT;
 		}

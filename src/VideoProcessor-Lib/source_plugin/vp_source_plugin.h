@@ -22,9 +22,12 @@
  *
  * Timestamps are on the plugin's clock, in clock_ticks_per_second ticks.
  *
- * Frames: one block, planes tightly packed, no row padding.
+ * Frames: one block, planes tightly packed, no row padding but R10L's.
  *   P010: Y plane, then interleaved CbCr at half height; 16-bit
  *         little-endian words, 10 bits in the high bits, limited range.
+ *   R10L: one 32-bit little-endian word per pixel, R in bits 31-22, G 21-12,
+ *         B 11-2, 1-0 zero; limited range; rows of ((width + 63) / 64) * 256
+ *         bytes, padding ignored.
  *   BGRA8: bytes B, G, R, A, as an HDMI RGB capture delivers them. A TV-led
  *         Dolby Vision picture goes this way, declared SDR Rec.709; VP's
  *         Dolby Vision tunnel setting then decides, as for a capture card.
@@ -71,6 +74,7 @@ extern "C" {
 #define VP_SOURCE_ENCODING_NONE   0u
 #define VP_SOURCE_ENCODING_P010   1u
 #define VP_SOURCE_ENCODING_BGRA8  3u
+#define VP_SOURCE_ENCODING_R10L   4u
 
 /* Transfer functions and colour spaces: the interface's own numbers, mapped
  * to VP's enums by name, so VP may reorder its enums. */
@@ -123,7 +127,8 @@ typedef struct vp_source_state {
     uint32_t eotf;
     uint32_t colorspace;
     uint32_t bit_depth;         /* the source's bits per sample: 8 or 10 (P010
-                                   only); 0 = the encoding's own depth */
+                                   and R10L only); 0 = the encoding's own
+                                   depth */
     vp_source_hdr10    hdr10;
 } vp_source_state;
 
