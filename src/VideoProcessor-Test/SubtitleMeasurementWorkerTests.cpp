@@ -178,6 +178,27 @@ TEST_CLASS(SubtitleMeasurementWorkerTests) {
         auto later=f.Cue(2);history.Apply(f.Source(),later);
         Assert::IsFalse(later.text.cleanupEstimate.Valid());
     }
+    TEST_METHOD(BackingPaddingEstimatePrefersIndependentFiniteSideOverOppositeDarkRun) {
+        PaddingFrame f;SubtitleBackingPaddingEstimate history;
+        for(int y=115;y<160;++y)for(int x=200;x<235;++x)f.pixels[size_t(y)*320+x]=uint16_t(300<<6);
+        auto current=f.Cue(1);current.text.capturePanelMeasured=true;
+        current.text.capturePanel={128,128,192,150};
+        history.Apply(f.Source(),current);
+        Assert::IsTrue(current.text.cleanupEstimate.Valid());
+        Assert::AreEqual(119,current.text.cleanupEstimate.left);
+        Assert::AreEqual(201,current.text.cleanupEstimate.right);
+        Assert::IsTrue(std::string(current.text.cleanupEstimateReason)=="current-black-prior-padding-5pct");
+        const auto& id=current.identity;
+        const std::array<uint64_t,10> expected{id.transportGeneration,id.acceptedSequence,id.sourceFrameNumber,
+            id.captureTimestamp,id.sourceFormatGeneration,id.viewportGeneration,id.rendererGeneration,
+            id.analysisDomainKey,current.policyGeneration,current.continuityGeneration};
+        Assert::IsTrue(current.text.cleanupEstimateContext==expected);
+        auto wrongGeneration=f.Source();wrongGeneration.generation=2;
+        auto next=f.Cue(2);next.text.cleanupEstimateContext=expected;
+        history.Apply(wrongGeneration,next);
+        Assert::IsFalse(next.text.cleanupEstimate.Valid());
+        Assert::IsTrue(next.text.cleanupEstimateContext==std::array<uint64_t,10>{});
+    }
     TEST_METHOD(BackingPaddingEstimateRejectsStyleAndDarkSceneOutliers) {
         PaddingFrame f;SubtitleBackingPaddingEstimate history;auto outlier=f.Cue(1,true);
         outlier.text.provenSourcePanel={85,90,235,150};history.Apply(f.Source(),outlier);

@@ -12,14 +12,15 @@ public:
     void Apply(const AnalysisLumaSource& source,SubtitleBoxObservation& o) {
         auto& t=o.text;
         t.cleanupEstimate={};t.cleanupEstimateSamples=0;
-        t.cleanupEstimateSource=t.cleanupEstimateGeneration=0;
+        t.cleanupEstimateSource=t.cleanupEstimateGeneration=0;t.cleanupEstimateContext={};
         t.cleanupEstimateReason="ineligible";
         if(!m_haveContext || !CompatibleContext(m_context,o) || o.discontinuity) {
             Reset();m_context=o;m_context.ink.reset();m_context.text={};
             m_context.publishedPictureCaption.reset();m_context.publishedGuardCaption.reset();
             m_haveContext=true;
         }
-        if(!source.IsValid() || source.width!=o.width || source.height!=o.height ||
+        if(!source.IsValid() || source.generation!=o.identity.transportGeneration ||
+            source.width!=o.width || source.height!=o.height ||
             !o.analyzed || !t.detected || t.held || t.confirmationPending ||
             o.pendingRefresh || o.analysisRefresh || !o.ink || !o.ink->paletteValid ||
             o.ink->blackLimit<=0 || t.lineCount<1 || t.lineCount>3)return;
@@ -40,6 +41,10 @@ public:
             2*glyphHeight+o.nearBarDistance)return;
         const auto priorEntries=m_entries;const size_t priorCount=m_count;
         const auto& proof=t.provenSourcePanel;
+        const int proofLeft=glyph.left-proof.left,proofRight=proof.right-glyph.right;
+        const bool reliableCurrentProofSides=proof.Valid() && proofLeft>=0 && proofRight>=0 &&
+            proofLeft<=glyphHeight && proofRight<=glyphHeight &&
+            std::abs(proofLeft-proofRight)<=glyphHeight/2+4;
         if(proof.Valid()) {
             const int top=glyph.top-proof.top;
             const int left=glyph.left-proof.left,right=proof.right-glyph.right;
@@ -47,8 +52,7 @@ public:
             // The proof includes its fixed sampling fringe; retain that small
             // safety allowance, bounded to one glyph height.
             const bool validTop=top>=0 && top<=glyphHeight;
-            const bool validSides=left>=0 && right>=0 && left<=glyphHeight &&
-                right<=glyphHeight && std::abs(left-right)<=glyphHeight/2+4;
+            const bool validSides=reliableCurrentProofSides;
             if(validTop || validSides) {
                 Entry e;e.top=validTop?double(top)/glyphHeight:0;
                 e.side=validSides?double((std::max)(left,right))/glyphHeight:0;
@@ -70,6 +74,9 @@ public:
             t.cleanupEstimateReason="finite-card-present";
         }
         double top=0,side=0;unsigned matches=0;
+        if(reliableCurrentProofSides) {
+            side=double((std::max)(proofLeft,proofRight))/glyphHeight;++matches;
+        }
         if(proof.Valid() && glyph.top>=proof.top && glyph.top-proof.top<=glyphHeight) {
             top=double(glyph.top-proof.top)/glyphHeight;++matches;
         }
@@ -123,7 +130,7 @@ public:
         if(nativeSides) {
             const int measuredSide=(std::max)(nativeLeft?(std::max)(margins[0][0],margins[1][0]):0,
                 nativeRight?(std::max)(margins[0][1],margins[1][1]):0);
-            side=double(measuredSide)/glyphHeight;++matches;
+            side=(std::max)(side,double(measuredSide)/glyphHeight);++matches;
             // Only native edge corroboration can improve stored margins.
             Entry e;e.side=side;e.top=0;e.height=glyphHeight;e.inkU=o.ink->inkU;
             e.inkV=o.ink->inkV;e.inkFloor=o.ink->inkFloor;
@@ -145,7 +152,8 @@ public:
         }
         // A known current opaque card may merge into dark scenery. Bound that
         // ambiguous cleanup to one glyph height, never learn the merged run.
-        const bool cappedRun=t.capturePanelMeasured && t.capturePanel.Valid() &&
+        const bool cappedRun=!nativeSides && !reliableCurrentProofSides &&
+            t.capturePanelMeasured && t.capturePanel.Valid() &&
             ((!nativeLeft && margins[0][0]>=glyphHeight && margins[1][0]>=glyphHeight) ||
              (!nativeRight && margins[0][1]>=glyphHeight && margins[1][1]>=glyphHeight));
         if(cappedRun && side<1.0) {side=1.0;++matches;}
@@ -165,8 +173,8 @@ public:
         const auto base=glyph;
         // The deliberate five-percent collar can overlap adjacent picture.
         // Verify the learned backing extent, not that extra cleanup allowance.
-        const int expectedLeft=nativeLeft?(std::max)(margins[0][0],margins[1][0]):int(std::ceil(side*glyphHeight));
-        const int expectedRight=nativeRight?(std::max)(margins[0][1],margins[1][1]):int(std::ceil(side*glyphHeight));
+        const int expectedLeft=int(std::ceil(side*glyphHeight));
+        const int expectedRight=int(std::ceil(side*glyphHeight));
         SubtitleBoxRect expected{(std::max)(0,glyph.left-expectedLeft),
             (std::max)(o.pictureTop,glyph.top-int(std::ceil(top*glyphHeight))),
             (std::min)(o.width,glyph.right+expectedRight),glyph.bottom};
@@ -194,11 +202,11 @@ public:
             if(!r.Valid() && i==1 && expected.right>glyph.right)
                 r={expected.right-1,sideTop,expected.right,sideBottom};
             if(!r.Valid())continue;
-            const int nx=i<2?4:8,ny=i<2?8:4;unsigned bright=0;
+            const int nx=8,ny=4;unsigned bright=0;
             for(int y=0;y<ny;++y)for(int x=0;x<nx;++x) {
-                // Include each strip's outermost pixels and interior.
-                const int sx=r.left+(r.right-r.left-1)*x/(nx-1);
-                const int sy=r.top+(r.bottom-r.top-1)*y/(ny-1);
+                // Distributed cell centres avoid overweighting a single rounded edge.
+                const int sx=r.left+(r.right-r.left)*(2*x+1)/(2*nx);
+                const int sy=r.top+(r.bottom-r.top)*(2*y+1)/(2*ny);
                 AnalysisLumaSample p;++samples;
                 if(!source.Sample(sx,sy,p)) {
                     t.cleanupEstimateSamples=samples;
@@ -216,6 +224,10 @@ public:
         t.cleanupEstimate=candidate;
         t.cleanupEstimateSource=o.identity.acceptedSequence;
         t.cleanupEstimateGeneration=o.identity.transportGeneration;
+        const auto& id=o.identity;
+        t.cleanupEstimateContext={id.transportGeneration,id.acceptedSequence,id.sourceFrameNumber,
+            id.captureTimestamp,id.sourceFormatGeneration,id.viewportGeneration,id.rendererGeneration,
+            id.analysisDomainKey,o.policyGeneration,o.continuityGeneration};
         t.cleanupEstimateReason=cappedRun?"capped-current-black-run":"current-black-prior-padding-5pct";
     }
 private:

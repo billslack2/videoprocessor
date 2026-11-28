@@ -14,6 +14,10 @@ inline bool ApplyCurrentSubtitleEstimatedCleanup(SubtitleCutPasteGeometry& g,
         text.cleanupEstimateSource!=identity.acceptedSequence ||
         text.cleanupEstimateGeneration!=identity.transportGeneration ||
         !SameAnalysisFrameIdentity(current.identity,identity) ||
+        text.cleanupEstimateContext!=std::array<uint64_t,10>{{identity.transportGeneration,
+            identity.acceptedSequence,identity.sourceFrameNumber,identity.captureTimestamp,
+            identity.sourceFormatGeneration,identity.viewportGeneration,identity.rendererGeneration,
+            identity.analysisDomainKey,current.policyGeneration,current.continuityGeneration}} ||
         current.pendingRefresh || current.analysisRefresh ||
         estimate.left<0 || estimate.right>current.width ||
         estimate.top<current.pictureTop || estimate.bottom>current.pictureBottom ||

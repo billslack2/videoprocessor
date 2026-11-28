@@ -32,6 +32,7 @@ TEST_CLASS(SubtitleCutPasteTests) {
         o.analyzed=true;o.text.detected=true;o.identity.transportGeneration=7;o.identity.acceptedSequence=100;
         o.text.cleanupEstimate={180,270,460,315};o.text.cleanupEstimateSamples=64;
         o.text.cleanupEstimateSource=100;o.text.cleanupEstimateGeneration=7;
+        o.text.cleanupEstimateContext={{7,100,0,0,0,0,0,0,0,0}};
         auto g=ComputeSubtitleCutPaste({200,300,440,330},640,360,45,315,{},4);
         Assert::IsTrue(g.valid);g.generatedCleanup={190,280,450,315};
         const auto before=g;
@@ -49,6 +50,10 @@ TEST_CLASS(SubtitleCutPasteTests) {
         auto stale=o;++stale.identity.acceptedSequence;auto rejected=before;
         Assert::IsFalse(ApplyCurrentSubtitleEstimatedCleanup(rejected,stale,stale.identity));
         Assert::AreEqual(before.generatedCleanup.left,rejected.generatedCleanup.left);
+        auto changedFormat=o;++changedFormat.identity.sourceFormatGeneration;
+        Assert::IsFalse(ApplyCurrentSubtitleEstimatedCleanup(rejected,changedFormat,changedFormat.identity));
+        auto changedPolicy=o;++changedPolicy.policyGeneration;
+        Assert::IsFalse(ApplyCurrentSubtitleEstimatedCleanup(rejected,changedPolicy,changedPolicy.identity));
         auto pending=o;pending.pendingRefresh=true;
         Assert::IsFalse(ApplyCurrentSubtitleEstimatedCleanup(rejected,pending,pending.identity));
     }
@@ -57,6 +62,7 @@ TEST_CLASS(SubtitleCutPasteTests) {
         o.analyzed=true;o.text.detected=true;o.identity.transportGeneration=7;o.identity.acceptedSequence=100;
         o.text.cleanupEstimate={185,306,455,307};o.text.cleanupEstimateSamples=64;
         o.text.cleanupEstimateSource=100;o.text.cleanupEstimateGeneration=7;
+        o.text.cleanupEstimateContext={{7,100,0,0,0,0,0,0,0,0}};
         auto g=ComputeSubtitleCutPaste({200,300,440,330},640,360,45,315,{},4);
         g.generatedCleanup={190,305,450,307};g.generatedCleanupExclusion={180,305,460,307};
         g.generatedCleanupRows[0]={190,305,450,306};g.generatedCleanupRows[1]={180,306,460,307};
@@ -78,6 +84,7 @@ TEST_CLASS(SubtitleCutPasteTests) {
         o.analyzed=true;o.text.detected=true;o.identity.transportGeneration=7;o.identity.acceptedSequence=100;
         o.text.cleanupEstimate={180,300,460,315};o.text.cleanupEstimateSamples=64;
         o.text.cleanupEstimateSource=100;o.text.cleanupEstimateGeneration=7;
+        o.text.cleanupEstimateContext={{7,100,0,0,0,0,0,0,0,0}};
         auto g=ComputeSubtitleCutPaste({200,300,440,330},640,360,45,315,{},4);
         g.generatedCleanup={190,305,450,315};g.generatedCleanupExclusion=g.generatedCleanup;
         g.generatedCleanupRowCount=10;
