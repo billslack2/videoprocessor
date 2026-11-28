@@ -121,6 +121,34 @@ TEST_CLASS(SubtitleCutPasteTests) {
         auto pending=o;pending.pendingRefresh=true;
         Assert::IsFalse(ApplyCurrentSubtitleEstimatedCleanup(rejected,pending,pending.identity));
     }
+    TEST_METHOD(TallBackingEnvelopeContainsContourWithoutChangingMovieOrGlyphGeometry) {
+        SubtitleBoxObservation o;o.width=640;o.height=360;o.pictureTop=45;o.pictureBottom=315;
+        o.analyzed=true;o.text.detected=true;o.identity.transportGeneration=7;o.identity.acceptedSequence=100;
+        o.text.cleanupEstimate={170,100,470,315};o.text.cleanupEstimateSamples=64;
+        o.text.cleanupEstimateSource=100;o.text.cleanupEstimateGeneration=7;
+        o.text.cleanupEstimateContext={{7,100,0,0,0,0,0,0,0,0}};
+        auto g=ComputeSubtitleCutPaste({200,300,440,330},640,360,45,315,{},4);
+        g.generatedCleanup={190,305,450,307};g.generatedCleanupExclusion={160,305,480,307};
+        g.generatedCleanupRows[0]={190,305,450,306};g.generatedCleanupRows[1]={180,306,460,307};
+        g.generatedCleanupRowCount=2;const auto before=g;
+        Assert::IsTrue(ApplyCurrentSubtitleEstimatedCleanup(g,o,o.identity));
+        Assert::AreEqual(0u,g.generatedCleanupRowCount);
+        Assert::AreEqual(170,g.generatedCleanup.left);Assert::AreEqual(100,g.generatedCleanup.top);
+        Assert::AreEqual(470,g.generatedCleanup.right);Assert::AreEqual(315,g.generatedCleanup.bottom);
+        Assert::AreEqual(160,g.generatedCleanupExclusion.left);Assert::AreEqual(480,g.generatedCleanupExclusion.right);
+        const auto same=[](const SubtitleBoxRect& a,const SubtitleBoxRect& b) {
+            return a.left==b.left && a.top==b.top && a.right==b.right && a.bottom==b.bottom;
+        };
+        Assert::IsTrue(same(before.source,g.source) && same(before.destination,g.destination) &&
+            same(before.content,g.content) && same(before.pictureCapture,g.pictureCapture) &&
+            same(before.placementLimits,g.placementLimits) && same(before.acceptedMovie,g.acceptedMovie));
+        Assert::AreEqual(before.glyphScale,g.glyphScale);
+        Assert::AreEqual(before.pictureTop,g.pictureTop);Assert::AreEqual(before.pictureBottom,g.pictureBottom);
+        auto partial=before;o.text.cleanupEstimate={185,100,455,315};
+        std::array<unsigned char,sizeof(partial)> bytes{};std::memcpy(bytes.data(),&partial,sizeof(partial));
+        Assert::IsFalse(ApplyCurrentSubtitleEstimatedCleanup(partial,o,o.identity));
+        Assert::IsTrue(std::memcmp(bytes.data(),&partial,sizeof(partial))==0);
+    }
     TEST_METHOD(CurrentPaddingEstimatePreservesNonuniformContourContract) {
         SubtitleBoxObservation o;o.width=640;o.height=360;o.pictureTop=45;o.pictureBottom=315;
         o.analyzed=true;o.text.detected=true;o.identity.transportGeneration=7;o.identity.acceptedSequence=100;

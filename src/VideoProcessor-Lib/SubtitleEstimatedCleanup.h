@@ -33,7 +33,22 @@ inline bool ApplyCurrentSubtitleEstimatedCleanup(SubtitleCutPasteGeometry& g,
     if(g.generatedCleanupRowCount) {
         const int first=(std::min)(g.generatedCleanupRows[0].top,estimate.top);
         const int last=(std::max)(g.generatedCleanupRows[g.generatedCleanupRowCount-1].bottom,estimate.bottom);
-        if(last-first>int(g.generatedCleanupRows.size()))return false;
+        if(last-first>int(g.generatedCleanupRows.size())) {
+            const auto contains=[&](const SubtitleBoxRect& r) {
+                return r.Valid() && estimate.left<=r.left && estimate.top<=r.top &&
+                    estimate.right>=r.right && estimate.bottom>=r.bottom;
+            };
+            if(!contains(g.generatedCleanup))return false;
+            for(unsigned i=0;i<g.generatedCleanupRowCount;++i) {
+                const auto& row=g.generatedCleanupRows[i];
+                if(row.bottom!=row.top+1 || !contains(row))return false;
+            }
+            // The worker already authorized this entire rectangle. No row
+            // expansion is needed when it contains every old cleanup pixel.
+            g.generatedCleanup=estimate;g.generatedCleanupRows={};g.generatedCleanupRowCount=0;
+            g.generatedCleanupExclusion=unite(g.generatedCleanupExclusion,combined);
+            g.pictureIntrusion=true;return true;
+        }
         std::array<SubtitleBoxRect,128> rows{};
         for(int y=first;y<last;++y) {
             auto& span=rows[size_t(y-first)];
