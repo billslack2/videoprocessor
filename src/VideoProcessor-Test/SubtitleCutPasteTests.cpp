@@ -35,8 +35,8 @@ TEST_CLASS(SubtitleCutPasteTests) {
         SubtitleCutPasteGeometry g;g.valid=true;g.pictureTop=55;g.pictureBottom=305;
         g.source={180,250,460,350};g.content={200,270,440,340};g.glyphLines[0]=g.content;
         g.destination={180,220,460,315};g.generatedCleanup={180,250,460,315};
-        const SubtitleBoxRect movie{8,45,632,315};
-        Assert::IsTrue(tracker.Apply(g,movie,text,o));const auto stable=g.donorExclusion;
+        const SubtitleBoxRect movie{8,45,632,315};g.acceptedMovie=movie;
+        Assert::IsTrue(tracker.Apply(g,g.acceptedMovie,text,o));const auto stable=g.donorExclusion;
         auto next=g;next.pictureTop=75;next.pictureBottom=290;
         next.source={190,260,450,350};next.content={205,275,435,340};next.glyphLines[0]=next.content;
         next.generatedCleanup={200,270,440,290};next.generatedCleanupExclusion={};

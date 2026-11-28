@@ -346,8 +346,9 @@ struct SubtitleCutPasteGeometry
 class SubtitleDonorGeometryTracker {
 public:
     void Reset() {m_valid=false;m_exclusion={};m_cue=0;}
-    bool Apply(SubtitleCutPasteGeometry& g,const SubtitleBoxRect& movie,
+    bool Apply(SubtitleCutPasteGeometry& g,const SubtitleBoxRect& acceptedDomain,
         const SubtitleBoxResult& accepted,const SubtitleBoxObservation& current) {
+        const auto movie=acceptedDomain; // Copy before clearing potentially aliased output.
         g.acceptedMovie={};g.donorExclusion={};
         if(!g.valid || !movie.Valid() || movie.left<0 || movie.top<0 ||
             movie.right>current.width || movie.bottom>current.height || !accepted.detected) {
