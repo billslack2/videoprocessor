@@ -86,7 +86,7 @@ TEST_CLASS(SubtitleMeasurementWorkerTests) {
         Assert::AreEqual(98,current.text.cleanupEstimate.left);
         Assert::AreEqual(222,current.text.cleanupEstimate.right);
         Assert::AreEqual(123,current.text.cleanupEstimate.top);
-        Assert::IsTrue(current.text.cleanupEstimateSamples>0 && current.text.cleanupEstimateSamples<=256);
+        Assert::IsTrue(current.text.cleanupEstimateSamples>0 && current.text.cleanupEstimateSamples<=284);
         Assert::AreEqual(uint64_t(2),current.text.cleanupEstimateSource);
         Assert::AreEqual(measured.left,current.text.sourcePanel.left);
         Assert::IsFalse(current.text.provenSourcePanel.Valid());
@@ -100,7 +100,7 @@ TEST_CLASS(SubtitleMeasurementWorkerTests) {
         for(int y=124;y<150;++y)for(int x=118;x<128;++x)f.pixels[size_t(y)*320+x]=uint16_t(700<<6);
         auto bright=f.Cue(3);history.Apply(f.Source(),bright);
         Assert::IsFalse(bright.text.cleanupEstimate.Valid());
-        Assert::IsTrue(bright.text.cleanupEstimateSamples<=256);
+        Assert::IsTrue(bright.text.cleanupEstimateSamples<=284);
         for(int y=124;y<150;++y)for(int x=118;x<128;++x)f.pixels[size_t(y)*320+x]=uint16_t(64<<6);
         auto expired=f.Cue(602);history.Apply(f.Source(),expired);
         Assert::IsFalse(expired.text.cleanupEstimate.Valid());
@@ -156,7 +156,7 @@ TEST_CLASS(SubtitleMeasurementWorkerTests) {
         Assert::AreEqual(80,current.text.cleanupEstimate.left);
         Assert::AreEqual(240,current.text.cleanupEstimate.right);
         Assert::AreEqual(40,current.text.sourcePanel.left);
-        Assert::IsTrue(current.text.cleanupEstimateSamples<=256);
+        Assert::IsTrue(current.text.cleanupEstimateSamples<=284);
         // A merged dark scene without independently finite outside edges may
         // not seed padding merely because its sourcePanel is very wide.
         SubtitleBackingPaddingEstimate darkHistory;
@@ -246,6 +246,48 @@ TEST_CLASS(SubtitleMeasurementWorkerTests) {
         Assert::IsFalse(rejected.text.cleanupEstimate.Valid());
         Assert::IsTrue(std::string(rejected.text.cleanupEstimateReason)=="queued-format-generation-mismatch");
         Assert::IsTrue(rejected.text.cleanupEstimateContext==std::array<uint64_t,10>{});
+    }
+    TEST_METHOD(BackingPaddingEstimateFindsColdTopAndMirrorsOnlySideNomination) {
+        constexpr int width=600,height=240;
+        std::vector<uint16_t> pixels(size_t(width)*height*3/2,uint16_t(512<<6));
+        std::fill(pixels.begin(),pixels.begin()+width*height,uint16_t(300<<6));
+        // Physical card top64, left100, right500: top36 and sides56/64
+        // relative to glyphs centred four pixels left of the native raster.
+        // The right backing edge merges into a current dark object.
+        for(int y=64;y<220;++y)for(int x=100;x<595;++x)pixels[size_t(y)*width+x]=uint16_t(64<<6);
+        // One top probe column also joins darkness to the picture edge; the
+        // other independently finite top boundary must remain usable.
+        for(int y=20;y<64;++y)for(int x=300;x<400;++x)pixels[size_t(y)*width+x]=uint16_t(64<<6);
+        AnalysisLumaSource source;source.data=reinterpret_cast<const uint8_t*>(pixels.data());
+        source.dataBytes=pixels.size()*2;source.width=width;source.height=height;
+        source.rowBytes=source.chromaRowBytes=width*2;source.format=AnalysisLumaFormat::P010;source.generation=2;
+        SubtitleBoxObservation cue;cue.identity=Identity(10);cue.identity.viewportGeneration=2;
+        cue.width=width;cue.height=height;cue.pictureTop=20;cue.pictureBottom=220;
+        cue.policyGeneration=2;cue.continuityGeneration=6;cue.nearBarDistance=20;cue.analyzed=true;
+        cue.text.detected=true;cue.text.lineCount=1;cue.text.bounds=cue.text.lineBounds[0]={156,100,436,200};
+        cue.text.sourcePanel={94,58,599,220};cue.text.capturePanelMeasured=true;
+        cue.text.capturePanel={100,64,500,220};
+        auto ink=std::make_shared<SubtitleInkSnapshot>();ink->paletteValid=true;ink->blackLimit=96;ink->inkFloor=500;cue.ink=ink;
+        SubtitleBackingPaddingEstimate history;
+        PaddingFrame oldFrame;auto old=oldFrame.Cue(1,true);history.Apply(oldFrame.Source(),old);
+        // Different raster/viewport/continuity discards all old learned padding.
+        history.Apply(source,cue);
+        Assert::IsTrue(cue.text.cleanupEstimate.Valid());
+        Assert::AreEqual(88,cue.text.cleanupEstimate.left);
+        Assert::AreEqual(504,cue.text.cleanupEstimate.right);
+        Assert::AreEqual(62,cue.text.cleanupEstimate.top);
+        Assert::IsTrue(cue.text.cleanupEstimateSamples<=284);
+        Assert::IsFalse(cue.text.provenSourcePanel.Valid());
+        Assert::AreEqual(94,cue.text.sourcePanel.left);
+        // Only the independently observed56px side may train history. Make
+        // both current sides unresolved and disable the opaque-card cap.
+        for(int y=64;y<220;++y)for(int x=0;x<width;++x)pixels[size_t(y)*width+x]=uint16_t(64<<6);
+        auto next=cue;next.identity=Identity(11);next.identity.viewportGeneration=2;
+        next.text.bounds=next.text.lineBounds[0]={160,100,440,200};next.text.capturePanelMeasured=false;
+        history.Apply(source,next);
+        Assert::IsTrue(next.text.cleanupEstimate.Valid());
+        Assert::AreEqual(101,next.text.cleanupEstimate.left);
+        Assert::AreEqual(499,next.text.cleanupEstimate.right);
     }
     TEST_METHOD(BackingPaddingEstimateRejectsStyleAndDarkSceneOutliers) {
         PaddingFrame f;SubtitleBackingPaddingEstimate history;auto outlier=f.Cue(1,true);

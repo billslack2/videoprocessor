@@ -132,6 +132,68 @@ public:
             e.signature=t.signature;
             Remember(e,o.identity.acceptedSequence);
         }
+        // Top backing can be independently finite even when one horizontal
+        // side merges into scenery and the whole-card proof is unavailable.
+        // This bottom-caption path uses two fresh vertical rays, at most52 reads.
+        unsigned topSamples=0;
+        if(!upper) {
+            auto topLine=t.lineBounds[0];
+            for(int i=1;i<t.lineCount;++i)if(t.lineBounds[i].top<topLine.top)topLine=t.lineBounds[i];
+            const int samplingStep=SubtitleBoxDetector::SamplingStep(o.width,o.height);
+            // Tight row ownership can begin below antialiased native strokes.
+            // Start above the current accepted coarse glyph envelope as well.
+            const int origin=(std::min)(glyph.top,t.bounds.Valid()?t.bounds.top:glyph.top)-2*samplingStep;
+            const int startOffset=glyph.top-origin,depth=glyphHeight-startOffset;
+            const int verticalStep=(std::max)(1,(depth+20)/21);
+            auto finiteTop=[&](int x,int& margin) {
+                if(depth<=0 || origin<o.pictureTop)return false;
+                auto black=[&](int distance,bool& valid) {
+                    const int y=origin-distance;AnalysisLumaSample p;
+                    valid=topSamples<52 && y>=o.pictureTop;
+                    if(!valid)return false;
+                    ++topSamples;valid=source.Sample(x,y,p);
+                    return valid && p.luma<=o.ink->blackLimit;
+                };
+                bool valid=false;if(!black(0,valid) || !valid)return false;
+                int lo=0,hi=0;
+                for(int n=1;n<=21;++n) {
+                    hi=(std::min)(depth,n*verticalStep);
+                    const bool dark=black(hi,valid);if(!valid)return false;
+                    if(!dark)break;
+                    lo=hi;if(hi==depth)return false;
+                }
+                if(hi<=lo)return false;
+                for(int n=0;n<4 && hi-lo>1;++n) {
+                    const int mid=(lo+hi)/2;const bool dark=black(mid,valid);if(!valid)return false;
+                    if(dark)lo=mid;else hi=mid;
+                }
+                margin=startOffset+lo;return margin>0 && margin<=glyphHeight;
+            };
+            int a=0,b=0;
+            const bool first=finiteTop(topLine.left+(topLine.right-topLine.left)/3,a);
+            const bool second=finiteTop(topLine.left+2*(topLine.right-topLine.left)/3,b);
+            if(first || second) {
+                // A column may merge into dark scenery above the card. Keep
+                // the smaller finite margin on disagreement; an unresolved
+                // neighbour cannot veto the other current finite boundary.
+                const int measured=first && second ? (std::abs(a-b)<=samplingStep?
+                    (std::max)(a,b):(std::min)(a,b)) : (first?a:b);
+                const double observed=double(measured)/glyphHeight;
+                top=(std::max)(top,observed);++matches;
+                Entry e;e.top=observed;e.height=glyphHeight;e.inkU=o.ink->inkU;e.inkV=o.ink->inkV;
+                e.inkFloor=o.ink->inkFloor;e.signature=t.signature;Remember(e,o.identity.acceptedSequence);
+            }
+        }
+        // For near-centred subtitles a single finite card edge nominates its
+        // opposite edge about the native raster centre. This is not measured
+        // padding and is never stored; current strips must still support it.
+        if(nativeLeft!=nativeRight && std::abs(glyph.left+glyph.right-o.width)<=glyphHeight/2) {
+            const int observed=nativeLeft?(std::max)(margins[0][0],margins[1][0]):
+                (std::max)(margins[0][1],margins[1][1]);
+            const int mirrored=nativeLeft?o.width-(glyph.left-observed)-glyph.right:
+                glyph.left-(o.width-(glyph.right+observed));
+            if(mirrored>0 && mirrored<=glyphHeight)side=(std::max)(side,double(mirrored)/glyphHeight);
+        }
         for(size_t i=0;i<priorCount;++i) {
             const auto& e=priorEntries[i];
             if(glyphHeight*4<e.height*3 || glyphHeight*3>e.height*4 ||
@@ -163,7 +225,7 @@ public:
         candidate.bottom=(std::min)(candidate.bottom,o.pictureBottom);
         if(!candidate.Valid())return;
         // Check the learned padding strips around tight current glyphs.
-        // At most128 reads plus104 finite-edge reads; never on the render path.
+        // At most128 strip+104 side+52 top reads, never on the render path.
         const auto base=glyph;
         // The deliberate five-percent collar can overlap adjacent picture.
         // Verify the learned backing extent, not that extra cleanup allowance.
@@ -187,7 +249,7 @@ public:
             {base.right,sideTop,expected.right,sideBottom},
             {(std::max)(expected.left,base.left),expected.top,(std::min)(expected.right,base.right),base.top},
             {(std::max)(expected.left,base.left),base.bottom,(std::min)(expected.right,base.right),expected.bottom}}};
-        unsigned samples=edgeSamples;
+        unsigned samples=edgeSamples+topSamples;
         for(size_t i=0;i<strips.size();++i) {
             auto r=strips[i];
             // For collar-only expansion verify the inner learned boundary too.
