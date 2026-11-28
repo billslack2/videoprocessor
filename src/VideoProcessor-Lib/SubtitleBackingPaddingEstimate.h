@@ -19,7 +19,13 @@ public:
             m_context.publishedPictureCaption.reset();m_context.publishedGuardCaption.reset();
             m_haveContext=true;
         }
-        if(!source.IsValid() || source.generation!=o.identity.transportGeneration ||
+        // QueuedCapture sources carry the source-format key, whereas the live
+        // renderer representation carries transport generation. This worker
+        // consumes only the queued representation; full context binds both.
+        if(source.IsValid() && source.generation!=o.identity.sourceFormatGeneration) {
+            t.cleanupEstimateReason="queued-format-generation-mismatch";return;
+        }
+        if(!source.IsValid() ||
             source.width!=o.width || source.height!=o.height ||
             !o.analyzed || !t.detected || t.held || t.confirmationPending ||
             o.pendingRefresh || o.analysisRefresh || !o.ink || !o.ink->paletteValid ||

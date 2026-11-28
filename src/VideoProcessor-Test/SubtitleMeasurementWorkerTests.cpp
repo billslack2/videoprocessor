@@ -63,7 +63,7 @@ TEST_CLASS(SubtitleMeasurementWorkerTests) {
         AnalysisLumaSource Source() {
             AnalysisLumaSource s;s.data=reinterpret_cast<const uint8_t*>(pixels.data());
             s.dataBytes=pixels.size()*2;s.width=320;s.height=180;s.rowBytes=s.chromaRowBytes=640;
-            s.format=AnalysisLumaFormat::P010;s.generation=1;return s;
+            s.format=AnalysisLumaFormat::P010;s.generation=2;return s;
         }
         SubtitleBoxObservation Cue(uint64_t sequence,bool proven=false) {
             SubtitleBoxObservation o;o.identity=Identity(sequence);o.width=320;o.height=180;
@@ -193,7 +193,7 @@ TEST_CLASS(SubtitleMeasurementWorkerTests) {
             id.captureTimestamp,id.sourceFormatGeneration,id.viewportGeneration,id.rendererGeneration,
             id.analysisDomainKey,current.policyGeneration,current.continuityGeneration};
         Assert::IsTrue(current.text.cleanupEstimateContext==expected);
-        auto wrongGeneration=f.Source();wrongGeneration.generation=2;
+        auto wrongGeneration=f.Source();wrongGeneration.generation=3;
         auto next=f.Cue(2);next.text.cleanupEstimateContext=expected;
         history.Apply(wrongGeneration,next);
         Assert::IsFalse(next.text.cleanupEstimate.Valid());
@@ -210,6 +210,33 @@ TEST_CLASS(SubtitleMeasurementWorkerTests) {
         Assert::IsTrue(later.text.cleanupEstimate.Valid());
         Assert::AreEqual(130,later.text.cleanupEstimate.top);
         Assert::AreEqual(118,later.text.cleanupEstimate.left);
+    }
+    TEST_METHOD(BackingPaddingEstimateProductionSamplerUsesQueuedFormatGeneration) {
+        constexpr uint64_t format=16737396327766010546ull;
+        CrossingCue frame;auto source=frame.Source();source.generation=format;
+        auto key=frame.Observation(10,1898);
+        key.identity.sourceFormatGeneration=format;key.identity.analysisDomainKey=19;
+        key.sharedPicture.identity=key.identity;
+        SubtitleMeasurementSampler sampler;
+        const auto measured=sampler.Measure(source,key,{},24.0);
+        Assert::IsTrue(measured.analyzed && measured.text.detected);
+        Assert::IsTrue(measured.text.cleanupEstimate.Valid());
+        Assert::AreEqual(key.identity.acceptedSequence,measured.text.cleanupEstimateSource);
+        Assert::AreEqual(uint64_t(1),measured.text.cleanupEstimateGeneration);
+        const auto& id=measured.identity;
+        const std::array<uint64_t,10> expected{id.transportGeneration,id.acceptedSequence,id.sourceFrameNumber,
+            id.captureTimestamp,id.sourceFormatGeneration,id.viewportGeneration,id.rendererGeneration,
+            id.analysisDomainKey,measured.policyGeneration,measured.continuityGeneration};
+        Assert::IsTrue(measured.text.cleanupEstimateContext==expected);
+        // Same native pixels with the live-renderer namespace are not a queued
+        // source-format certificate, despite transport generation matching.
+        source.generation=key.identity.transportGeneration;
+        SubtitleMeasurementSampler wrongNamespaceSampler;
+        const auto rejected=wrongNamespaceSampler.Measure(source,key,{},24.0);
+        Assert::IsTrue(rejected.analyzed && rejected.text.detected);
+        Assert::IsFalse(rejected.text.cleanupEstimate.Valid());
+        Assert::IsTrue(std::string(rejected.text.cleanupEstimateReason)=="queued-format-generation-mismatch");
+        Assert::IsTrue(rejected.text.cleanupEstimateContext==std::array<uint64_t,10>{});
     }
     TEST_METHOD(BackingPaddingEstimateRejectsStyleAndDarkSceneOutliers) {
         PaddingFrame f;SubtitleBackingPaddingEstimate history;auto outlier=f.Cue(1,true);
