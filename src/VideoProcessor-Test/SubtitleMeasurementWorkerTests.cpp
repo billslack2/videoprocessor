@@ -53,6 +53,140 @@ TEST_CLASS(SubtitleMeasurementWorkerTests) {
             o.ink=ink;AttachCanonicalSubtitleContinuityInk(o,Source());return o;
         }
     };
+    struct PaddingFrame {
+        std::vector<uint16_t> pixels;
+        PaddingFrame():pixels(size_t(320)*180*3/2,uint16_t(512<<6)) {
+            std::fill(pixels.begin(),pixels.begin()+320*180,uint16_t(300<<6));
+            for(int y=115;y<160;++y)for(int x=85;x<235;++x)
+                pixels[size_t(y)*320+x]=uint16_t(64<<6);
+        }
+        AnalysisLumaSource Source() {
+            AnalysisLumaSource s;s.data=reinterpret_cast<const uint8_t*>(pixels.data());
+            s.dataBytes=pixels.size()*2;s.width=320;s.height=180;s.rowBytes=s.chromaRowBytes=640;
+            s.format=AnalysisLumaFormat::P010;s.generation=1;return s;
+        }
+        SubtitleBoxObservation Cue(uint64_t sequence,bool proven=false) {
+            SubtitleBoxObservation o;o.identity=Identity(sequence);o.width=320;o.height=180;
+            o.pictureTop=20;o.pictureBottom=160;o.analyzed=true;o.policyGeneration=1;o.continuityGeneration=1;
+            auto& t=o.text;t.detected=true;t.lineCount=1;t.bounds=t.lineBounds[0]={130,130,190,142};
+            t.sourcePanel={128,128,192,150};
+            if(proven)t.sourcePanel=t.provenSourcePanel={118,124,202,150};
+            auto ink=std::make_shared<SubtitleInkSnapshot>();ink->paletteValid=true;
+            ink->blackLimit=96;ink->inkFloor=500;o.ink=ink;return o;
+        }
+    };
+    TEST_METHOD(BackingPaddingEstimateUsesFivePercentOfMeasuredInsetsAndCurrentSource) {
+        PaddingFrame f;SubtitleBackingPaddingEstimate history;
+        auto proven=f.Cue(1,true);history.Apply(f.Source(),proven);
+        Assert::AreEqual(118,proven.text.provenSourcePanel.left);
+        auto current=f.Cue(2);current.text.bounds=current.text.lineBounds[0]={110,130,210,142};
+        current.text.sourcePanel={108,128,212,150};const auto measured=current.text.sourcePanel;
+        history.Apply(f.Source(),current);
+        Assert::IsTrue(current.text.cleanupEstimate.Valid());
+        Assert::AreEqual(98,current.text.cleanupEstimate.left);
+        Assert::AreEqual(222,current.text.cleanupEstimate.right);
+        Assert::AreEqual(123,current.text.cleanupEstimate.top);
+        Assert::IsTrue(current.text.cleanupEstimateSamples>0 && current.text.cleanupEstimateSamples<=256);
+        Assert::AreEqual(uint64_t(2),current.text.cleanupEstimateSource);
+        Assert::AreEqual(measured.left,current.text.sourcePanel.left);
+        Assert::IsFalse(current.text.provenSourcePanel.Valid());
+        Assert::AreEqual(20,current.pictureTop);Assert::AreEqual(160,current.pictureBottom);
+    }
+    TEST_METHOD(BackingPaddingEstimateRejectsBrightAddedStripAndNeverLearnsEstimate) {
+        PaddingFrame f;SubtitleBackingPaddingEstimate history;auto proven=f.Cue(1,true);
+        history.Apply(f.Source(),proven);
+        auto estimated=f.Cue(2);history.Apply(f.Source(),estimated);
+        Assert::IsTrue(estimated.text.cleanupEstimate.Valid());
+        for(int y=124;y<150;++y)for(int x=118;x<128;++x)f.pixels[size_t(y)*320+x]=uint16_t(700<<6);
+        auto bright=f.Cue(3);history.Apply(f.Source(),bright);
+        Assert::IsFalse(bright.text.cleanupEstimate.Valid());
+        Assert::IsTrue(bright.text.cleanupEstimateSamples<=256);
+        for(int y=124;y<150;++y)for(int x=118;x<128;++x)f.pixels[size_t(y)*320+x]=uint16_t(64<<6);
+        auto expired=f.Cue(602);history.Apply(f.Source(),expired);
+        Assert::IsFalse(expired.text.cleanupEstimate.Valid());
+    }
+    TEST_METHOD(BackingPaddingEstimateResetsAllSourceAndPresentationContexts) {
+        PaddingFrame f;
+        for(int variant=0;variant<12;++variant) {
+            SubtitleBackingPaddingEstimate history;auto proven=f.Cue(1,true);history.Apply(f.Source(),proven);
+            auto current=f.Cue(2);
+            switch(variant) {
+            case 0:++current.identity.transportGeneration;break;
+            case 1:++current.identity.sourceFormatGeneration;break;
+            case 2:++current.identity.analysisDomainKey;break;
+            case 3:++current.identity.viewportGeneration;break;
+            case 4:++current.identity.rendererGeneration;break;
+            case 5:++current.policyGeneration;break;
+            case 6:++current.continuityGeneration;break;
+            case 7:current.discontinuity=true;break;
+            case 8:++current.pictureTop;break;
+            case 9:--current.pictureBottom;break;
+            case 10:++current.width;break;
+            case 11:++current.nearBarDistance;break;
+            }
+            history.Apply(f.Source(),current);Assert::IsFalse(current.text.cleanupEstimate.Valid());
+        }
+    }
+    TEST_METHOD(BackingPaddingEstimateCanExtendNarrowFiniteProofAndAllowsSafetyCollar) {
+        PaddingFrame f;SubtitleBackingPaddingEstimate history;auto wide=f.Cue(1,true);
+        wide.text.sourcePanel=wide.text.provenSourcePanel={120,124,200,150};
+        history.Apply(f.Source(),wide);
+        // The next finite rectangle is valid but narrower than previously
+        // measured backing. A finite proof must not suppress the estimate.
+        auto narrow=f.Cue(2);narrow.text.provenSourcePanel=narrow.text.sourcePanel;
+        // Deliberate five-percent collar can contain real picture.
+        for(int y=115;y<160;++y)f.pixels[size_t(y)*320+119]=uint16_t(300<<6);
+        history.Apply(f.Source(),narrow);
+        Assert::IsTrue(narrow.text.cleanupEstimate.Valid());
+        Assert::AreEqual(119,narrow.text.cleanupEstimate.left);
+        Assert::AreEqual(128,narrow.text.sourcePanel.left);
+        Assert::AreEqual(128,narrow.text.provenSourcePanel.left);
+    }
+    TEST_METHOD(BackingPaddingEstimateFindsSteppedShoulderWithoutPriorAndIgnoresGiantPanel) {
+        PaddingFrame f;
+        std::fill(f.pixels.begin(),f.pixels.begin()+320*180,uint16_t(300<<6));
+        for(int y=90;y<160;++y)for(int x=98;x<222;++x)f.pixels[size_t(y)*320+x]=uint16_t(64<<6);
+        for(int y=118;y<160;++y)for(int x=80;x<240;++x)f.pixels[size_t(y)*320+x]=uint16_t(64<<6);
+        auto current=f.Cue(1);current.text.lineCount=2;
+        current.text.lineBounds[0]={100,100,220,116};current.text.lineBounds[1]={110,126,210,146};
+        current.text.bounds={100,100,220,146};current.text.sourcePanel={40,70,280,160};
+        current.text.provenSourcePanel={98,96,222,160};
+        SubtitleBackingPaddingEstimate history;history.Apply(f.Source(),current);
+        Assert::IsTrue(current.text.cleanupEstimate.Valid());
+        Assert::AreEqual(80,current.text.cleanupEstimate.left);
+        Assert::AreEqual(240,current.text.cleanupEstimate.right);
+        Assert::AreEqual(40,current.text.sourcePanel.left);
+        Assert::IsTrue(current.text.cleanupEstimateSamples<=256);
+        // A merged dark scene without independently finite outside edges may
+        // not seed padding merely because its sourcePanel is very wide.
+        SubtitleBackingPaddingEstimate darkHistory;
+        for(int y=90;y<160;++y)for(int x=0;x<320;++x)f.pixels[size_t(y)*320+x]=uint16_t(64<<6);
+        auto dark=current;dark.identity=Identity(2);dark.text.provenSourcePanel={};
+        darkHistory.Apply(f.Source(),dark);Assert::IsFalse(dark.text.cleanupEstimate.Valid());
+    }
+    TEST_METHOD(BackingPaddingEstimateCapsAmbiguousCurrentRunWithoutTrainingHistory) {
+        PaddingFrame f;SubtitleBackingPaddingEstimate history;
+        auto dark=f.Cue(1);dark.text.capturePanelMeasured=true;
+        dark.text.capturePanel={128,128,192,150};
+        history.Apply(f.Source(),dark);
+        Assert::IsTrue(dark.text.cleanupEstimate.Valid());
+        Assert::AreEqual(118,dark.text.cleanupEstimate.left);
+        Assert::AreEqual(202,dark.text.cleanupEstimate.right);
+        Assert::IsTrue(std::string(dark.text.cleanupEstimateReason)=="capped-current-black-run");
+        // Neither the cap nor dark run becomes a learned margin for later cues.
+        std::fill(f.pixels.begin(),f.pixels.begin()+320*180,uint16_t(300<<6));
+        auto later=f.Cue(2);history.Apply(f.Source(),later);
+        Assert::IsFalse(later.text.cleanupEstimate.Valid());
+    }
+    TEST_METHOD(BackingPaddingEstimateRejectsStyleAndDarkSceneOutliers) {
+        PaddingFrame f;SubtitleBackingPaddingEstimate history;auto outlier=f.Cue(1,true);
+        outlier.text.provenSourcePanel={85,90,235,150};history.Apply(f.Source(),outlier);
+        auto current=f.Cue(2);history.Apply(f.Source(),current);Assert::IsFalse(current.text.cleanupEstimate.Valid());
+        auto good=f.Cue(3,true);history.Apply(f.Source(),good);
+        auto changed=f.Cue(4);auto ink=std::make_shared<SubtitleInkSnapshot>(*changed.ink);
+        ink->inkU+=80;changed.ink=ink;history.Apply(f.Source(),changed);
+        Assert::IsFalse(changed.text.cleanupEstimate.Valid());
+    }
     TEST_METHOD(BackedCueShadowChecksCurrentSourceAndNeverCreatesAuthority) {
         CrossingCue f;auto observation=f.Observation(10,1898);
         observation.identity.analysisDomainKey=19;observation.identity.viewportGeneration=0;observation.text.cue=77;

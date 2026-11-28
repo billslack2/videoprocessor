@@ -1,6 +1,7 @@
 #pragma once
 #include <SubtitleBoxLookahead.h>
 #include <SubtitleBackedCueShadow.h>
+#include <SubtitleBackingPaddingEstimate.h>
 #include <SubtitleContinuitySampling.h>
 #include <AnalysisDiagnosticHooks.h>
 #include <DebugLog.h>
@@ -386,11 +387,23 @@ public:
                     static_cast<unsigned long long>(key.identity.analysisDomainKey));
             }
         }
+        // Cleanup estimates are attached only after independent AR evidence is
+        // complete. Alternate display groupings keep separate padding histories.
+        m_backingPadding.Apply(source,result);
+        if(result.publishedPictureCaption) {
+            auto caption=std::make_shared<SubtitleBoxObservation>(*result.publishedPictureCaption);
+            m_pictureBackingPadding.Apply(source,*caption);result.publishedPictureCaption=std::move(caption);
+        }
+        if(result.publishedGuardCaption) {
+            auto caption=std::make_shared<SubtitleBoxObservation>(*result.publishedGuardCaption);
+            m_guardBackingPadding.Apply(source,*caption);result.publishedGuardCaption=std::move(caption);
+        }
         AttachCanonicalSubtitleContinuityInk(result,source);
         result.analysisMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
         return result;
     }
 private:
+    SubtitleBackingPaddingEstimate m_backingPadding,m_pictureBackingPadding,m_guardBackingPadding;
     SubtitleBackedCueShadow m_shadow;
     ShadowDiagnostics m_shadowDiagnostics{};
     SubtitleBoxObservation m_shadowLastKey{};

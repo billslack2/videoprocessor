@@ -85,6 +85,7 @@
 #include <SubtitleCutPaste.h>
 #include <SubtitleBackingLip.h>
 #include <SubtitleBackingPresentation.h>
+#include <SubtitleEstimatedCleanup.h>
 #include <SubtitleMeasurementWorker.h>
 #include <vprenderer/PresentationAnalysisBudget.h>
 #include <SubtitleCutPasteShader.h>
@@ -15400,6 +15401,25 @@ struct LibplaceboVideoRenderer::Impl
                         subtitleLipLogContextMask=lip.contextMismatchMask;subtitleLipLogEdgeMask=lip.edgeEvidenceMask;
                         subtitleLipLogCandidateRetained=lip.candidateRetained;
                     }
+                }
+                const bool estimatedCleanupApplied=ApplyCurrentSubtitleEstimatedCleanup(move,
+                    subtitlePreview->current,subtitleIdentity);
+                if(DebugLog::IsEnhancedLoggingEnabled() && subtitlePreview->current.text.detected) {
+                    const auto& estimate=subtitlePreview->current.text;
+                    auto estimateTrace=AnalysisTraceRecord(subtitleIdentity,this,"subtitle-cleanup-estimate",estimate.cleanupEstimateReason);
+                    AnalysisTraceRect(estimateTrace.measured,estimate.cleanupEstimate);
+                    AnalysisTraceRect(estimateTrace.displayed,move.generatedCleanup);
+                    AnalysisTraceRect(estimateTrace.candidate,move.generatedCleanupExclusion);
+                    estimateTrace.counters[0]=estimate.cleanupEstimateSamples;
+                    estimateTrace.counters[1]=subtitleBoxResult.cue;
+                    estimateTrace.flags=estimatedCleanupApplied?1u:0u;
+                    AnalysisDiagnosticTrace::Emit(estimateTrace);
+                    if(sourceSequence%24==0)DebugLog::Log("SUBTITLE CLEANUP ESTIMATE: frame=%llu cue=%llu reason=%s applied=%d samples=%u estimate=%d,%d-%d,%d cleanup=%d,%d-%d,%d exclusion=%d,%d-%d,%d",
+                        sourceSequence,subtitleBoxResult.cue,estimate.cleanupEstimateReason,estimatedCleanupApplied?1:0,estimate.cleanupEstimateSamples,
+                        estimate.cleanupEstimate.left,estimate.cleanupEstimate.top,estimate.cleanupEstimate.right,estimate.cleanupEstimate.bottom,
+                        move.generatedCleanup.left,move.generatedCleanup.top,move.generatedCleanup.right,move.generatedCleanup.bottom,
+                        move.generatedCleanupExclusion.left,move.generatedCleanupExclusion.top,
+                        move.generatedCleanupExclusion.right,move.generatedCleanupExclusion.bottom);
                 }
                 const auto& priorLayout=subtitleLoggedLayout;
                 auto equalRect=[](const SubtitleBoxRect& a,const SubtitleBoxRect& b) {

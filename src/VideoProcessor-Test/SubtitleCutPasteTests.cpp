@@ -5,6 +5,7 @@
 #include <SubtitleCutPasteShader.h>
 #include <SubtitleBackingLip.h>
 #include <SubtitleBackingPresentation.h>
+#include <SubtitleEstimatedCleanup.h>
 #include <libplacebo/d3d11.h>
 #include <libplacebo/gpu.h>
 #include <cstdint>
@@ -26,6 +27,68 @@ using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
 namespace Tests {
 TEST_CLASS(SubtitleCutPasteTests) {
+    TEST_METHOD(CurrentPaddingEstimateChangesOnlyCleanupAndDonorExclusion) {
+        SubtitleBoxObservation o;o.width=640;o.height=360;o.pictureTop=45;o.pictureBottom=315;
+        o.analyzed=true;o.text.detected=true;o.identity.transportGeneration=7;o.identity.acceptedSequence=100;
+        o.text.cleanupEstimate={180,270,460,315};o.text.cleanupEstimateSamples=64;
+        o.text.cleanupEstimateSource=100;o.text.cleanupEstimateGeneration=7;
+        auto g=ComputeSubtitleCutPaste({200,300,440,330},640,360,45,315,{},4);
+        Assert::IsTrue(g.valid);g.generatedCleanup={190,280,450,315};
+        const auto before=g;
+        Assert::IsTrue(ApplyCurrentSubtitleEstimatedCleanup(g,o,o.identity));
+        Assert::AreEqual(180,g.generatedCleanup.left);Assert::AreEqual(270,g.generatedCleanup.top);
+        Assert::AreEqual(460,g.generatedCleanupExclusion.right);
+        Assert::AreEqual(before.destination.left,g.destination.left);
+        Assert::AreEqual(before.destination.top,g.destination.top);
+        Assert::AreEqual(before.destination.right,g.destination.right);
+        Assert::AreEqual(before.destination.bottom,g.destination.bottom);
+        Assert::AreEqual(before.content.left,g.content.left);Assert::AreEqual(before.content.top,g.content.top);
+        Assert::AreEqual(before.pictureCapture.left,g.pictureCapture.left);
+        Assert::AreEqual(before.cleanupLimit.left,g.cleanupLimit.left);
+        Assert::AreEqual(before.glyphScale,g.glyphScale);
+        auto stale=o;++stale.identity.acceptedSequence;auto rejected=before;
+        Assert::IsFalse(ApplyCurrentSubtitleEstimatedCleanup(rejected,stale,stale.identity));
+        Assert::AreEqual(before.generatedCleanup.left,rejected.generatedCleanup.left);
+        auto pending=o;pending.pendingRefresh=true;
+        Assert::IsFalse(ApplyCurrentSubtitleEstimatedCleanup(rejected,pending,pending.identity));
+    }
+    TEST_METHOD(CurrentPaddingEstimatePreservesNonuniformContourContract) {
+        SubtitleBoxObservation o;o.width=640;o.height=360;o.pictureTop=45;o.pictureBottom=315;
+        o.analyzed=true;o.text.detected=true;o.identity.transportGeneration=7;o.identity.acceptedSequence=100;
+        o.text.cleanupEstimate={185,306,455,307};o.text.cleanupEstimateSamples=64;
+        o.text.cleanupEstimateSource=100;o.text.cleanupEstimateGeneration=7;
+        auto g=ComputeSubtitleCutPaste({200,300,440,330},640,360,45,315,{},4);
+        g.generatedCleanup={190,305,450,307};g.generatedCleanupExclusion={180,305,460,307};
+        g.generatedCleanupRows[0]={190,305,450,306};g.generatedCleanupRows[1]={180,306,460,307};
+        g.generatedCleanupRowCount=2;
+        Assert::IsTrue(ApplyCurrentSubtitleEstimatedCleanup(g,o,o.identity));
+        Assert::AreEqual(190,g.generatedCleanup.left);Assert::AreEqual(450,g.generatedCleanup.right);
+        Assert::AreEqual(180,g.generatedCleanupExclusion.left);Assert::AreEqual(460,g.generatedCleanupExclusion.right);
+        for(unsigned i=0;i<g.generatedCleanupRowCount;++i) {
+            Assert::IsTrue(g.generatedCleanupRows[i].left<=g.generatedCleanup.left);
+            Assert::IsTrue(g.generatedCleanupRows[i].right>=g.generatedCleanup.right);
+        }
+        const auto before=g;o.text.cleanupEstimate={185,100,455,307};
+        Assert::IsFalse(ApplyCurrentSubtitleEstimatedCleanup(g,o,o.identity));
+        Assert::AreEqual(before.generatedCleanup.top,g.generatedCleanup.top);
+        Assert::AreEqual(before.generatedCleanupRowCount,g.generatedCleanupRowCount);
+    }
+    TEST_METHOD(CurrentPaddingEstimateUnionsContourRowsAndExclusion) {
+        SubtitleBoxObservation o;o.width=640;o.height=360;o.pictureTop=45;o.pictureBottom=315;
+        o.analyzed=true;o.text.detected=true;o.identity.transportGeneration=7;o.identity.acceptedSequence=100;
+        o.text.cleanupEstimate={180,300,460,315};o.text.cleanupEstimateSamples=64;
+        o.text.cleanupEstimateSource=100;o.text.cleanupEstimateGeneration=7;
+        auto g=ComputeSubtitleCutPaste({200,300,440,330},640,360,45,315,{},4);
+        g.generatedCleanup={190,305,450,315};g.generatedCleanupExclusion=g.generatedCleanup;
+        g.generatedCleanupRowCount=10;
+        for(int i=0;i<10;++i)g.generatedCleanupRows[i]={190,305+i,450,306+i};
+        Assert::IsTrue(ApplyCurrentSubtitleEstimatedCleanup(g,o,o.identity));
+        Assert::AreEqual(15u,g.generatedCleanupRowCount);
+        Assert::AreEqual(180,g.generatedCleanupRows[0].left);
+        Assert::AreEqual(460,g.generatedCleanupRows[14].right);
+        Assert::AreEqual(300,g.generatedCleanupExclusion.top);
+    }
+
     TEST_METHOD(BackgroundGuardCapsDarkSceneAndPreservesText) {
         SubtitleBoxResult text;text.detected=true;text.lineCount=1;
         text.bounds=text.lineBounds[0]={200,308,440,328};

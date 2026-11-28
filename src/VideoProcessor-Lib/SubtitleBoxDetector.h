@@ -56,6 +56,12 @@ struct SubtitleBoxResult
     // Complete finite-card proof from this frame, for cleanup only.
     // Never grants glyph ownership or inherits destination padding.
     SubtitleBoxRect provenSourcePanel;
+    // Worker-verified heuristic cleanup only. Never measured backing, glyph
+    // ownership, physical picture evidence, or display/crop geometry.
+    SubtitleBoxRect cleanupEstimate;
+    unsigned cleanupEstimateSamples = 0;
+    const char* cleanupEstimateReason = "none";
+    uint64_t cleanupEstimateSource = 0, cleanupEstimateGeneration = 0;
     std::array<SubtitleBoxRect, 3> linePanels{};
     // True measured opaque interior, excluding the outside cleanup fringe.
     // Live detection always marks this measured, including an empty interior
