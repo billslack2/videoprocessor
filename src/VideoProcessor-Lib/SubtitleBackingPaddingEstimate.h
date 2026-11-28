@@ -57,19 +57,8 @@ public:
                 Entry e;e.top=validTop?double(top)/glyphHeight:0;
                 e.side=validSides?double((std::max)(left,right))/glyphHeight:0;
                 e.height=glyphHeight;e.inkU=o.ink->inkU;e.inkV=o.ink->inkV;
-                e.inkFloor=o.ink->inkFloor;e.source=o.identity.acceptedSequence;e.signature=t.signature;
-                // Unchanged frames update one cue entry instead of consuming
-                // all eight recent-cue slots before the next caption arrives.
-                bool updated=false;
-                for(size_t i=0;i<m_count;++i)if(m_entries[i].signature==e.signature &&
-                    m_entries[i].height==e.height) {
-                    m_entries[i].top=(std::max)(m_entries[i].top,e.top);
-                    m_entries[i].side=(std::max)(m_entries[i].side,e.side);
-                    m_entries[i].source=e.source;
-                    updated=true;break;
-                }
-                if(!updated) {m_entries[m_next]=e;m_next=(m_next+1)%m_entries.size();
-                m_count=(std::min)(m_count+1,m_entries.size());}
+                e.inkFloor=o.ink->inkFloor;e.signature=t.signature;
+                Remember(e,o.identity.acceptedSequence);
             }
             t.cleanupEstimateReason="finite-card-present";
         }
@@ -134,21 +123,20 @@ public:
             // Only native edge corroboration can improve stored margins.
             Entry e;e.side=side;e.top=0;e.height=glyphHeight;e.inkU=o.ink->inkU;
             e.inkV=o.ink->inkV;e.inkFloor=o.ink->inkFloor;
-            e.source=o.identity.acceptedSequence;e.signature=t.signature;
-            bool updated=false;
-            for(size_t i=0;i<m_count;++i)if(m_entries[i].signature==e.signature && m_entries[i].height==e.height) {
-                m_entries[i].side=(std::max)(m_entries[i].side,e.side);m_entries[i].source=e.source;
-                updated=true;break;
-            }
-            if(!updated) {m_entries[m_next]=e;m_next=(m_next+1)%m_entries.size();m_count=(std::min)(m_count+1,m_entries.size());}
+            e.signature=t.signature;
+            Remember(e,o.identity.acceptedSequence);
         }
         for(size_t i=0;i<priorCount;++i) {
             const auto& e=priorEntries[i];
-            if(o.identity.acceptedSequence<=e.source || o.identity.acceptedSequence-e.source>600 ||
-                glyphHeight*4<e.height*3 || glyphHeight*3>e.height*4 ||
+            if(glyphHeight*4<e.height*3 || glyphHeight*3>e.height*4 ||
                 std::abs(o.ink->inkU-e.inkU)>24 || std::abs(o.ink->inkV-e.inkV)>24 ||
                 std::abs(o.ink->inkFloor-e.inkFloor)>100)continue;
-            top=(std::max)(top,e.top);side=(std::max)(side,e.side);++matches;
+            const auto fresh=[&](uint64_t source) {return source && o.identity.acceptedSequence>source &&
+                o.identity.acceptedSequence-source<=600;};
+            bool used=false;
+            if(e.top>0 && fresh(e.topSource)) {top=(std::max)(top,e.top);used=true;}
+            if(e.side>0 && fresh(e.sideSource)) {side=(std::max)(side,e.side);used=true;}
+            if(used)++matches;
         }
         // A known current opaque card may merge into dark scenery. Bound that
         // ambiguous cleanup to one glyph height, never learn the merged run.
@@ -231,7 +219,21 @@ public:
         t.cleanupEstimateReason=cappedRun?"capped-current-black-run":"current-black-prior-padding-5pct";
     }
 private:
-    struct Entry {double top=0,side=0;int height=0,inkU=512,inkV=512,inkFloor=0;uint64_t source=0;std::array<uint64_t,16> signature{};};
+    struct Entry {double top=0,side=0;int height=0,inkU=512,inkV=512,inkFloor=0;uint64_t topSource=0,sideSource=0;std::array<uint64_t,16> signature{};};
+    void Remember(Entry e,uint64_t source) {
+        // A weaker observation cannot renew an older larger margin. Each
+        // independently measured axis keeps the age of its own maximum.
+        for(size_t i=0;i<m_count;++i)if(m_entries[i].signature==e.signature && m_entries[i].height==e.height) {
+            auto& old=m_entries[i];
+            if(e.top>0 && e.top>=old.top) {old.top=e.top;old.topSource=source;}
+            if(e.side>0 && e.side>=old.side) {old.side=e.side;old.sideSource=source;}
+            return;
+        }
+        if(e.top>0)e.topSource=source;
+        if(e.side>0)e.sideSource=source;
+        m_entries[m_next]=e;m_next=(m_next+1)%m_entries.size();
+        m_count=(std::min)(m_count+1,m_entries.size());
+    }
     static bool CompatibleContext(const SubtitleBoxObservation& a,const SubtitleBoxObservation& b) {
         const auto& x=a.identity;const auto& y=b.identity;
         return a.width==b.width && a.height==b.height && a.pictureTop==b.pictureTop && a.pictureBottom==b.pictureBottom &&

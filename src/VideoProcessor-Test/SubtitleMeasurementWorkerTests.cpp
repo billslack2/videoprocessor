@@ -199,6 +199,18 @@ TEST_CLASS(SubtitleMeasurementWorkerTests) {
         Assert::IsFalse(next.text.cleanupEstimate.Valid());
         Assert::IsTrue(next.text.cleanupEstimateContext==std::array<uint64_t,10>{});
     }
+    TEST_METHOD(BackingPaddingEstimateAgesTopAndSideMaximaIndependently) {
+        PaddingFrame f;SubtitleBackingPaddingEstimate history;
+        auto initial=f.Cue(1,true);history.Apply(f.Source(),initial);
+        auto newer=f.Cue(3,true);newer.text.provenSourcePanel.top=128;
+        history.Apply(f.Source(),newer);
+        // Same twelve-pixel sides were freshly measured, but the smaller new
+        // top margin cannot renew the old six-pixel top maximum.
+        auto later=f.Cue(602);history.Apply(f.Source(),later);
+        Assert::IsTrue(later.text.cleanupEstimate.Valid());
+        Assert::AreEqual(130,later.text.cleanupEstimate.top);
+        Assert::AreEqual(118,later.text.cleanupEstimate.left);
+    }
     TEST_METHOD(BackingPaddingEstimateRejectsStyleAndDarkSceneOutliers) {
         PaddingFrame f;SubtitleBackingPaddingEstimate history;auto outlier=f.Cue(1,true);
         outlier.text.provenSourcePanel={85,90,235,150};history.Apply(f.Source(),outlier);
