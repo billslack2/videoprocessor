@@ -59,6 +59,14 @@ hard-cut expansion. Verify the submitted crop and caption preservation.
   horizontal crops; accepted AR/context/cue changes; missing authority and current
   source fallback. Check shader sampling, not only the displayed AR statistic.
 
+- Estimated source-backing coverage uses current measured margins, then recent
+  compatible measured padding, then glyph-relative defaults. Add the padding
+  allowance once and cap every margin at one glyph height. Defaults/inference
+  never train measured history or gain glyph, AR or movie-framing authority.
+- Missing backing edges alone do not shrink a verified same-cue envelope.
+  Keep current bounded pixel checks, context/style/position resets and advancing
+  video. Estimated backing geometry never supplies old movie pixels.
+
 ## Stories
 
 - Stories are tracked in `C:\Users\bslac\vp\story-tracker\stories`.

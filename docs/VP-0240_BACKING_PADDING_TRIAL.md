@@ -8,13 +8,21 @@ leftover backing. The latter has stepped backing; a scene-connected oversized
 measurement triggers the existing background sanity fallback, whose replacement
 padding is too narrow. The movie detector and movie framing remain independent.
 
-The trial keeps cleanup estimates separate from measured card rectangles and glyph
-ownership. The bounded subtitle worker remembers padding from recent compatible,
-distinct cues, normalizes by glyph height, and uses the largest reliable top and
-side margins with five percent additional padding. Current source checks nominate
-and corroborate finite backing edges and reject bright added strips. Estimates do
-not train subsequent history. Source/profile/format/picture/style changes invalidate
-incompatible history. No movie/background pixels are cached by this policy.
+The trial keeps estimated backing coverage separate from measured card rectangles
+and glyph ownership. Each margin uses current finite measurements first, recent
+compatible measured padding second, and existing glyph-relative defaults last:
+75% of a line's glyph height at each side, 35% toward the picture and 25% toward
+the adjacent bar. Five percent is added to padding once; every resulting margin
+is capped at one glyph height and clipped to the picture. An unresolved edge is
+not itself evidence that the backing became smaller.
+
+A bounded, worker-local same-cue envelope retains coordinates through missing
+edges. Current broad bright contradictions still reject uncertain expansion;
+checks apply independently so one unclear edge does not discard supported edges.
+Unknown samples do not establish coverage. Defaults and inferred sizes never train
+measured history, and no movie/background pixels are retained. Source, profile,
+format, picture and cue changes invalidate incompatible state. The prior special
+full-glyph ambiguous-dark-run expansion is replaced by the common fallback order.
 
 The renderer consumes only exact-current estimates, after stable subtitle placement.
 It expands removal and donor exclusion consistently; contour masks are updated
