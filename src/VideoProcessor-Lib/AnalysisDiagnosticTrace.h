@@ -147,9 +147,34 @@ struct AnalysisDiagnosticTraceStatus
 	uint64_t droppedFrames = 0;
 	uint64_t historyOverwrites = 0;
 	uint64_t writeFailures = 0;
+	// Lifetime auto-framing counters; the producer never waits for capture.
+	uint64_t autoFramingTriggered = 0;
+	uint64_t autoFramingCoalesced = 0;
+	uint64_t autoFramingBusy = 0;
+	uint64_t autoFramingCooldown = 0;
+	uint64_t autoFramingLimit = 0;
+	uint64_t autoFramingStartFailures = 0;
+	uint64_t autoFramingDropped = 0;
+	uint64_t autoFramingFrameBudgetExhausted = 0;
+	uint64_t autoFramingFrameBytes = 0;
+	bool autoFramingLifetimeFrameBudgetExhausted = false;
+	uint64_t autoFramingDiskGuardFailures = 0;
 	// UTF-8 path to the unique capture session directory, when one was started.
 	char outputPath[512] = {};
 };
+
+// Scheduling policy for the existing metadata-only raster capture.
+namespace AnalysisDiagnosticScheduling {
+    inline bool MayQueueLegacyRaster(bool framingPending,bool captureRequested,
+        bool captureHasFraming,bool recording,bool captureWriting) noexcept {
+        return !framingPending && !(captureRequested && captureHasFraming) &&
+            !recording && !captureWriting;
+    }
+    inline bool ShouldCoalesceLegacyRaster(bool rasterPending,bool framingPending,
+        bool recording,bool captureRequested) noexcept {
+        return rasterPending && (framingPending || recording || captureRequested);
+    }
+}
 
 struct AnalysisDiagnosticTraceOptions
 {
@@ -160,6 +185,15 @@ struct AnalysisDiagnosticTraceOptions
 	uint64_t maxFrameBytes = 128ull * 1024ull * 1024ull;
 	uint64_t maxCaptureFrameBytes = 2ull * 1024ull * 1024ull * 1024ull;
 	size_t maxOutstandingFrames = 2;
+	// Zero auto-capture count means no permanent per-session limit.
+	uint32_t autoFramingCooldownMs = 30000;
+	unsigned maxAutoFramingCaptures = 0;
+	uint64_t maxAutoFramingFrames = 8;
+	uint64_t maxAutoFramingFrameBytes = 256ull * 1024ull * 1024ull;
+	uint64_t maxAutoFramingLifetimeFrameBytes = 512ull * 1024ull * 1024ull;
+	size_t maxAutoFramingRecords = 16384;
+	uint64_t minAutoFramingFreeBytes = 5ull * 1024ull * 1024ull * 1024ull;
+	uint64_t autoFramingMetadataReserveBytes = 128ull * 1024ull * 1024ull;
 	std::string outputRoot;
 };
 
@@ -204,11 +238,16 @@ public:
 	void SetProducerAvailable(bool connected, bool frameCaptureSupported) noexcept;
 	void Submit(const AnalysisDiagnosticRecordV1& record) noexcept;
 	void SetAutoRasterCapture(bool enabled) noexcept { m_autoRasterCapture.store(enabled, std::memory_order_release); }
+	// Producer-side requests are best effort. The writer starts captures asynchronously.
+	void SetAutoFramingCapture(bool enabled, bool includeFrames) noexcept {
+		m_autoFramingIncludeFrames.store(includeFrames, std::memory_order_release);
+		m_autoFramingCapture.store(enabled, std::memory_order_release);
+	}
 	void SubmitFrame(const AnalysisDiagnosticFramePacketV1& frame) noexcept;
 	bool IsFrameCaptureActive() const noexcept;
 	bool IsRecording() const noexcept;
 
-	AnalysisDiagnosticCaptureResult StartCapture(bool includeFrames = false, bool sampleDolbyBody = false);
+	AnalysisDiagnosticCaptureResult StartCapture(bool includeFrames = false, bool sampleDolbyBody = false, bool automaticFraming = false);
 	void StopCapture() noexcept;
 	AnalysisDiagnosticTraceStatus Status() const;
 
@@ -255,6 +294,7 @@ private:
 	uint64_t m_captureFrameBytes = 0;
 	uint64_t m_captureFrameIndex = 0;
 	uint64_t m_captureAcceptedRecords = 0;
+	size_t m_captureSessionRecordLimit = 0;
 	uint64_t m_recordsWritten = 0;
 	uint64_t m_framesWritten = 0;
 	uint64_t m_frameBytesWritten = 0;
@@ -267,6 +307,40 @@ private:
 	std::atomic<bool> m_producerConnected{ false };
 	std::atomic<bool> m_frameCaptureSupported{ false };
 	std::atomic<bool> m_autoRasterCapture{ false };
+	std::atomic<bool> m_autoFramingCapture{ false };
+	std::atomic<bool> m_autoFramingIncludeFrames{ false };
+	std::atomic<uint64_t> m_autoFramingDropped{ 0 };
+	// Last failed producer lock, best effort and separately guarded without waiting.
+	std::atomic_flag m_autoFramingDroppedIdentityLock = ATOMIC_FLAG_INIT;
+	bool m_autoFramingDroppedIdentityValid = false;
+	AnalysisDiagnosticRecordV1 m_autoFramingDroppedIdentity{};
+	bool m_autoFramingPending = false;
+	bool m_autoFramingPendingFrames = false;
+	AnalysisDiagnosticRecordV1 m_autoFramingPendingTrigger{};
+	bool m_captureAutoFraming = false;
+	bool m_captureAutoFramingOwned = false;
+	bool m_captureAutoFrameBudgetNoted = false;
+	bool m_captureAutoFrameLimitHit = false;
+	bool m_captureAutoFramingFramesRequested = false;
+	const char* m_captureAutoFramingFrameFallback = "none";
+	AnalysisDiagnosticRecordV1 m_captureAutoFramingTrigger{};
+	uint64_t m_captureBeginDroppedFrames = 0;
+	uint64_t m_autoFramingLastMs = 0;
+	uint64_t m_autoFramingTriggered = 0;
+	uint64_t m_autoFramingCoalesced = 0;
+	uint64_t m_autoFramingBusy = 0;
+	uint64_t m_autoFramingCooldown = 0;
+	uint64_t m_autoFramingLimit = 0;
+	uint64_t m_autoFramingStartFailures = 0;
+	uint64_t m_autoFramingFrameBudgetExhausted = 0;
+	uint64_t m_autoFramingFrameBytes = 0;
+	bool m_autoFramingLifetimeFrameBudgetExhausted = false;
+	uint64_t m_autoFramingDiskGuardFailures = 0;
+	uint64_t m_autoFramingCount = 0;
+	uint64_t m_autoFramingReportedDropped = 0;
+	bool m_autoFramingReportPending = false;
+	AnalysisDiagnosticRecordV1 m_autoFramingLastSuppressed{};
+	const char* m_autoFramingLastSuppressedReason = "none";
 	bool m_autoRasterPending = false;
 	uint64_t m_autoRasterLastMs = 0;
 	unsigned m_autoRasterCount = 0;

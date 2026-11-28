@@ -22,6 +22,23 @@
 
 ## Aspect transition priorities
 
+Subtitle/caption handling must never override accepted native movie framing,
+expand the movie source crop, disable configured fill, or shrink/zoom the
+picture to fit captions. Confirmed caption/UI fallback, protected fit and
+post-fill hold are not exceptions. Preserve Classic's valid same-size shift
+and Reconstruction composition. If layout fails, continue current-source
+video with native framing and log it; never hold/replay video for captions.
+Regress final source crop, fill and destination, not just reported native AR.
+
+The established native aspect uses the existing 5% minimum-change admission
+against the accepted reference, including outward/full-raster candidates and
+publication shortcuts. Raw/provisional sampling and old unconfirmed envelopes
+must not create a second aspect authority downstream. Full-raster presentation
+authority must follow accepted native publication, not raw evidence or mere
+eligibility. Preserve same-size Classic translation and current-source video
+progression. Test detector decisions through final crop, configured fill and
+destination, including missing analysis and profile/format resets.
+
 On a distinct cut with independently proven, materially changed active-picture
 boundaries, prioritize correct framing on the first eligible source frame.
 Keep gradual-motion protection for ongoing ramps. Regress abrupt return to
@@ -157,3 +174,15 @@ hard-cut expansion. Verify the submitted crop and caption preservation.
   `vp-update.json` for automatic updates. Never apply the EDID automatically.
 - Do not upload SHA/checksum files, manifest sidecars, build receipts, or other
   JSON evidence. Keep hashes and qualification records internal.
+
+## Automatic framing incident diagnostics
+
+- Enhanced logging and isolated test launchers should enable automatic capture
+  for possible material framing changes and bounded small-oscillation patterns.
+  Associate each recorded incident with source/selected identities, submitted
+  rectangles and the capture directory; report coalesced, dropped or unavailable
+  captures rather than claiming guaranteed detection.
+- Test launchers set `VP_AUTO_FRAMING_CAPTURE=1` and request bounded native
+  frames with `VP_AUTO_FRAMING_FRAMES=1` unless the user opts out. Keep frame,
+  disk and queue limits, do not block live video, and disclose that the exact
+  triggering frame is not prebuffered and may be missing.

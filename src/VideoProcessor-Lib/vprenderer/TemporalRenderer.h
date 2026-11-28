@@ -1,6 +1,7 @@
 #pragma once
 #include <MotionConfig.h>
 #include <vprenderer/FrameHdrStatus.h>
+#include <vprenderer/OutputDeadlineTrace.h>
 #include <libplacebo/renderer.h>
 #include <libplacebo/gpu.h>
 #include <libplacebo/shaders/custom.h>
@@ -18,6 +19,13 @@
 // capture buffers and the reusable upload textures are never retained here.
 class TemporalRenderer {
 public:
+    // This is source-bound proof supplied after capture. Unknown is not
+    // evidence of either an absent cue or a compatible neighbor.
+    struct CueMixEvidence {
+        enum class Status { Unknown, ConfirmedAbsent, Present };
+        Status status=Status::Unknown;
+        uint64_t cue=0,glyphFingerprint=0,placementFingerprint=0,contextFingerprint=0;
+    };
     struct PresentationGeometry {
         pl_rect2d familyBase{};
         pl_rect2d sourceCrop{};
@@ -90,6 +98,8 @@ private:
         std::array<Processed,2> processed{};
         NativePrepare nativePrepare;
         bool hasSubtitle=false;
+        CueMixEvidence cueMixEvidence{};
+        bool cueMixEvidenceAnnotated=false;
         RendererHdrStatus hdrSource{};
         bool hdrSourceAvailable=false;
         pl_dovi_metadata dovi{};
@@ -127,6 +137,8 @@ private:
     const char* subtitleFallbackReason="not-selected";
     bool initialized=false,interlaced=false,topFirst=true,mixing=false,composition=false,nativeMode=false;
     bool lastSourceDiscontinuity=false;
+    bool cueBoundaryTrial=false;
+    const char* cueBoundaryDecision="off";
     int delay=0;
     MotionConfig::Settings settings;
     const pl_filter_config* mixer=nullptr;
@@ -137,6 +149,12 @@ public:
         uint64_t sourceRendererCreations=0,sourceRendererHistoryFlushes=0;
         uint64_t subtitleFallbackOutputs=0;
         uint64_t completeOutputRenders=0;
+        // Successful renderer draws, not necessarily successful presentations.
+        uint64_t cueTrialMixedOutputs=0,cueTrialFloorOnlyUnknown=0;
+        uint64_t cueTrialFloorOnlyChanged=0,cueTrialFloorOnlyContext=0;
+        uint64_t cueTrialFloorOnlyNoAdmissible=0;
+        // Attempts in which the old-picture fallback would have been selected.
+        uint64_t cueTrialAvoidedFallback=0;
     };
     const ProcessingStatistics& ProcessingSnapshot() const { return processingStatistics; }
 private:
@@ -145,6 +163,7 @@ private:
     bool lastHdrStatusAvailable=false;
     void ResetHistory(bool keepProcessingRenderer) {
         lastHdrStatusAvailable=false;lastHdrStatus={};
+        cueBoundaryDecision=cueBoundaryTrial?"no-neighbor":"off";
         submittedOutputAvailable=false;subtitleFallbackSequence=0;subtitleFallbackReason="history-reset";history.clear();
         if(keepProcessingRenderer && sourceRenderer) {
             // Discard all temporal/peak evidence, retaining only the renderer's
@@ -184,12 +203,28 @@ public:
         return false;
     }
     uint64_t LastSubtitleSequence() const { return lastSubtitleSequence; }
-    uint64_t SelectedPacketSequence() const {
-        if(subtitleFallbackSequence)return subtitleFallbackSequence;
+    // Packet identity is an observation only: subtitle absence cannot be
+    // inferred from hasSubtitle=false or from presentation.cleaned.
+    struct PacketTraceDescriptor {
+        bool found=false,complete=false,hasSubtitle=false;
+        uint64_t source=0,signature=0;
+        double pts=0.0;
+        PresentationGeometry presentation{};
+    };
+    PacketTraceDescriptor DescribePacket(uint64_t sequence) const {
+        for(const auto& packet:history) if(packet->sequence==sequence)
+            return {true,packet->completeComposition,packet->subtitle||packet->hasSubtitle,
+                packet->sequence,packet->signature,packet->pts,packet->presentation};
+        return {};
+    }
+    uint64_t FloorPacketSequence() const {
         uint64_t selected=0;
         for(const auto& packet:history)
             if(packet->pts<=outputPts+1e-8)selected=packet->sequence;
         return selected;
+    }
+    uint64_t SelectedPacketSequence() const {
+        return subtitleFallbackSequence ? subtitleFallbackSequence : FloorPacketSequence();
     }
     double SelectedPacketPts() const {
         if(subtitleFallbackSequence)for(const auto& packet:history)
@@ -218,6 +253,37 @@ public:
         history.back()->presentation=geometry;
         return true;
     }
+    // Repeated calls with the same value are idempotent. A real toggle
+    // invalidates only trial evidence; no source pixels are copied or held.
+    void SetCueBoundaryTrial(bool enabled) {
+        if(cueBoundaryTrial==enabled)return;
+        cueBoundaryTrial=enabled;
+        cueBoundaryDecision=enabled?"no-neighbor":"off";
+        for(auto& packet:history) {
+            packet->cueMixEvidence={};
+            // This signature predates the toggle and cannot acquire new proof.
+            packet->cueMixEvidenceAnnotated=true;
+        }
+        if(enabled) {subtitleFallbackSequence=0;subtitleFallbackReason="cue-trial-enabled";}
+    }
+    bool CueBoundaryTrialEnabled() const { return cueBoundaryTrial; }
+    const char* CueBoundaryDecisionName() const { return cueBoundaryDecision; }
+    // A packet's evidence is immutable once recorded. The caller must annotate
+    // only after a successful NEW or explicitly revised complete capture.
+    bool AnnotateCueMixEvidence(uint64_t sequence,const CueMixEvidence& evidence) {
+        if(!cueBoundaryTrial||!mixing||!composition||interlaced||history.empty())return false;
+        auto& packet=*history.back();
+        if(packet.sequence!=sequence||packet.sequence!=lastSequence||packet.pts!=currentPts||
+            !packet.completeComposition||!packet.signature||packet.cueMixEvidenceAnnotated)return false;
+        using Status=CueMixEvidence::Status;
+        if(evidence.status!=Status::Unknown && evidence.status!=Status::ConfirmedAbsent &&
+            evidence.status!=Status::Present)return false;
+        if((evidence.status==Status::Present && !packet.hasSubtitle) ||
+            (evidence.status==Status::ConfirmedAbsent && packet.hasSubtitle))return false;
+        packet.cueMixEvidence=evidence;
+        packet.cueMixEvidenceAnnotated=true;
+        return true;
+    }
     bool SubtitleFallbackActive() const { return subtitleFallbackSequence!=0; }
     const char* SubtitleFallbackReason() const { return subtitleFallbackReason; }
     bool CompleteCompositionSelected() const {
@@ -230,44 +296,16 @@ public:
     const char* ProcessingPath() const {
         return CompleteCompositionSelected()?"complete_packet_library_mix":"source_before_blend";
     }
-    // A failed source cue may repeat one complete processed picture. It never
-    // applies an old layer/cleanup to current pixels or renews source evidence.
-    // Two missing selected source intervals are allowed; output repeats do not
-    // advance this bound, and the next valid source cue always wins.
+    // Optional subtitle readiness never selects an older movie packet. Smooth
+    // Motion still repeats/mixes its normally scheduled source floor; missing
+    // cues cannot hold current-source video in either diagnostic flag mode.
     bool SelectSubtitleFallback(uint64_t epoch,uint64_t viewportEpoch,
         const pl_frame& source,const pl_frame& target,const pl_render_params& params,
         int outputWidth,int outputHeight,uint64_t outputContract=0) {
-        subtitleFallbackSequence=0;subtitleFallbackReason="not-eligible";
-        if(!mixing||!composition||interlaced||history.empty())return false;
-        const Stored* selected=nullptr;
-        for(const auto& packet:history)if(packet->pts<=outputPts+1e-8)selected=packet.get();
-        if(!selected)return false;
-        if(selected->subtitle||selected->hasSubtitle) {
-            subtitleFallbackReason="current-cue";return false;
-        }
-        if(!selected->presentation.valid||selected->presentation.viewportEpoch!=viewportEpoch||
-            (outputContract&&selected->presentation.outputContract!=outputContract))
-            return false;
-        subtitleFallbackReason="no-complete-packet";
-        for(auto it=history.rbegin();it!=history.rend();++it) {
-            const auto& packet=**it;
-            if(packet.sequence>=selected->sequence||!(packet.subtitle||packet.hasSubtitle))continue;
-            if(!WithinSubtitleFallbackWindow(packet,*selected)) {
-                subtitleFallbackReason="source-window-expired";return false;
-            }
-            const auto& a=packet.presentation;const auto& b=selected->presentation;
-            if(!a.valid||!a.cleaned||a.viewportEpoch!=viewportEpoch||
-                (outputContract&&a.outputContract!=outputContract)||
-                !SameRect(a.familyBase,b.familyBase)||!SameRect(a.sourceCrop,b.sourceCrop)||
-                packet.completeComposition!=selected->completeComposition ||
-                !MatchesProcessedOutput(packet.completeComposition?packet.completeOutput:
-                    static_cast<const Stored::OutputContract&>(packet.processed[0]),
-                    source,target,params,epoch,outputWidth,outputHeight,outputContract!=0)) {
-                subtitleFallbackReason="context-or-cache-mismatch";return false;
-            }
-            subtitleFallbackSequence=packet.sequence;
-            subtitleFallbackReason="complete-packet-repeat";return true;
-        }
+        (void)epoch; (void)viewportEpoch; (void)source; (void)target; (void)params;
+        (void)outputWidth; (void)outputHeight; (void)outputContract;
+        subtitleFallbackSequence=0;
+        subtitleFallbackReason="current-source-only";
         return false;
     }
     const pl_deinterlace_params& DeinterlaceParameters() const { return deinterlace; }
@@ -421,6 +459,7 @@ public:
         else stored=std::make_unique<Stored>();
         stored->gpu=device;stored->pts=currentPts;stored->sequence=sequence;
         stored->nativePrepare={};stored->hasSubtitle=false;stored->hdrSourceAvailable=false;
+        stored->cueMixEvidence={};stored->cueMixEvidenceAnnotated=false;
         stored->completeComposition=false;stored->completeOutput.valid=false;
         for(auto& field:stored->prepared)field.valid=false;
         for(auto& field:stored->processed)field.valid=false;
@@ -831,16 +870,6 @@ public:
     static bool SameCrop(const pl_rect2df& a,const pl_rect2df& b) {
         return a.x0==b.x0&&a.y0==b.y0&&a.x1==b.x1&&a.y1==b.y1;
     }
-    static bool WithinSubtitleFallbackWindow(const Stored& prior,const Stored& selected,
-        double duration) {
-        return prior.sequence<selected.sequence && selected.sequence-prior.sequence<=2 &&
-            std::isfinite(duration)&&duration>0 && std::isfinite(prior.pts)&&
-            std::isfinite(selected.pts)&&selected.pts>prior.pts &&
-            selected.pts-prior.pts<=2.0*duration+1e-6;
-    }
-    bool WithinSubtitleFallbackWindow(const Stored& prior,const Stored& selected) const {
-        return WithinSubtitleFallbackWindow(prior,selected,sourceDuration);
-    }
     static bool MatchesProcessedOutput(const Stored::OutputContract& cached,
         const pl_frame& source,const pl_frame& target,const pl_render_params& params,
         uint64_t epoch,int width,int height,bool frozenOutputContract=false,
@@ -865,7 +894,7 @@ public:
     }
     bool ProcessSource(pl_renderer renderer,size_t index,int fieldIndex,
         const pl_frame& source,const pl_frame& target,pl_render_params& params,
-        uint64_t epoch,Stored::Processed*& result) {
+        uint64_t epoch,Stored::Processed*& result,DeadlineDispatchTrace* trace) {
         auto& packet=*history[index];
         if(nativeMode&&!PrepareNativeField(index,fieldIndex))return false;
         pl_frame input=nativeMode?packet.prepared[fieldIndex].frame:packet.frame;
@@ -937,6 +966,7 @@ public:
         ProcessingRenderer(renderer);
         if(!sourceRenderer)return false;
         if(sourceRendererCompleteMode) {
+            if(trace)trace->rendererFlushReasons|=DeadlineDispatchTrace::FlushExitCompleteMode;
             pl_renderer_flush_cache(sourceRenderer);
             pl_renderer_reset_errors(sourceRenderer,nullptr);
             ++processingStatistics.sourceRendererHistoryFlushes;
@@ -958,7 +988,16 @@ public:
         if(composition)processing.deband_params=nullptr; // Already done during normalization.
         processing.dither_params=nullptr;processing.error_diffusion=nullptr;
         processing.blend_params=nullptr;
-        if(!pl_render_image(sourceRenderer,&input,&destination,&processing))return false;
+        const uint64_t priorTraceSource=trace?trace->currentSource:0;
+        const uint64_t priorTraceSignature=trace?trace->currentSignature:0;
+        const uint64_t priorTraceInputSignature=trace?trace->currentInputSignature:0;
+        const int priorTraceField=trace?trace->currentField:DeadlineDispatchTrace::UnknownField;
+        if(trace) {trace->currentSource=packet.sequence;trace->currentSignature=packet.signature;
+            trace->currentInputSignature=inputSignature;trace->currentField=interlaced?fieldIndex:DeadlineDispatchTrace::ProgressiveField;}
+        const bool sourceRendered=pl_render_image(sourceRenderer,&input,&destination,&processing);
+        if(trace) {trace->currentSource=priorTraceSource;trace->currentSignature=priorTraceSignature;
+            trace->currentInputSignature=priorTraceInputSignature;trace->currentField=priorTraceField;}
+        if(!sourceRendered)return false;
         cached.hdrStatus=FrameHdrStatus::Capture(hdrSource,sourceRenderer,
             processing.peak_detect_params!=nullptr);
         cached.hdrStatus.processingEpoch=epoch;
@@ -990,9 +1029,25 @@ public:
         for(int h=0;h<params.num_hooks;++h)receipt.hooks.push_back(params.hooks[h]->signature);
         receipt.valid=true;
     }
+    enum class CueMixRelation { Compatible, Unknown, Changed, Context };
+    static CueMixRelation CompareCueMixEvidence(const CueMixEvidence& a,const CueMixEvidence& b) {
+        using Status=CueMixEvidence::Status;
+        const auto known=[](Status s){return s==Status::Present||s==Status::ConfirmedAbsent;};
+        if(!known(a.status)||!known(b.status)||!a.contextFingerprint||!b.contextFingerprint)
+            return CueMixRelation::Unknown;
+        if(a.contextFingerprint!=b.contextFingerprint)return CueMixRelation::Context;
+        if((a.status==Status::Present && (!a.cue||!a.glyphFingerprint||!a.placementFingerprint)) ||
+            (b.status==Status::Present && (!b.cue||!b.glyphFingerprint||!b.placementFingerprint)))
+            return CueMixRelation::Unknown;
+        if(a.status!=b.status)return CueMixRelation::Changed;
+        if(a.status==Status::ConfirmedAbsent)return CueMixRelation::Compatible;
+        if(a.cue!=b.cue||a.glyphFingerprint!=b.glyphFingerprint||
+            a.placementFingerprint!=b.placementFingerprint)return CueMixRelation::Changed;
+        return CueMixRelation::Compatible;
+    }
     bool RenderCompleteComposition(const pl_frame& source,const pl_frame& target,
         pl_render_params& params,uint64_t epoch,
-        const PresentationGeometry* selectedOutputGeometry=nullptr) {
+        const PresentationGeometry* selectedOutputGeometry=nullptr,DeadlineDispatchTrace* trace=nullptr) {
         const auto selectedSequence=SelectedPacketSequence();
         size_t selectedIndex=history.size();
         for(size_t i=0;i<history.size();++i)
@@ -1002,7 +1057,40 @@ public:
         auto& selected=*history[selectedIndex];
         if(!selected.completeComposition)return false;
         const bool held=subtitleFallbackSequence!=0;
-        const auto entries=held?std::vector<NativeEntry>{{selectedIndex,0,0.0}}:NativeEntriesForOutput();
+        auto entries=held?std::vector<NativeEntry>{{selectedIndex,0,0.0}}:NativeEntriesForOutput();
+        CueMixRelation cueRelation=CueMixRelation::Compatible;
+        bool cueNeighbor=false,cueFloorOnly=false,cueFloorNoAdmissible=false;
+        if(cueBoundaryTrial && !held && mixing && composition && !interlaced) {
+            cueBoundaryDecision="no-neighbor";
+            bool floorAdmitted=false;
+            for(const auto& entry:entries) {
+                if(entry.index==selectedIndex) {floorAdmitted=true;continue;}
+                const auto& neighbor=*history[entry.index];
+                if(!neighbor.completeComposition || !CompatiblePresentationGeometry(
+                    selectedOutputGeometry?*selectedOutputGeometry:selected.presentation,
+                    neighbor.presentation,source.crop))continue;
+                cueNeighbor=true;
+                cueRelation=CompareCueMixEvidence(selected.cueMixEvidence,neighbor.cueMixEvidence);
+                if(cueRelation!=CueMixRelation::Compatible) {cueFloorOnly=true;break;}
+            }
+            if(cueFloorOnly) {
+                // Keep the scheduler's floor source and output PTS. Passing
+                // one real owned packet avoids blending incompatible cues;
+                // it does not select a packet older than the scheduler's floor.
+                entries.clear();entries.push_back({selectedIndex,0,0.0});
+                cueBoundaryDecision=cueRelation==CueMixRelation::Changed?"floor-changed":
+                    cueRelation==CueMixRelation::Context?"floor-context":"floor-unknown";
+            } else if(cueNeighbor)cueBoundaryDecision="mixed";
+            else if(!floorAdmitted) {
+                // A finite-radius list can omit the floor and leave only
+                // geometry-rejected future packets. Keep current video moving.
+                entries.clear();entries.push_back({selectedIndex,0,0.0});
+                cueFloorNoAdmissible=true;
+                cueBoundaryDecision="floor-no-admissible";
+            }
+        } else if(!cueBoundaryTrial)cueBoundaryDecision="off";
+        if(trace)trace->candidatesSuppressedByFallback=held;
+        std::array<DeadlineDispatchTrace::SourceTag,8> traceTags{};
         std::vector<pl_frame> owned;
         std::vector<const pl_frame*> frames;
         std::vector<uint64_t> signatures;
@@ -1011,11 +1099,37 @@ public:
         owned.reserve(entries.size());
         for(const auto& entry:entries) {
             const auto& packet=*history[entry.index];
-            if(!packet.completeComposition)continue;
+            const int field=interlaced?entry.field:DeadlineDispatchTrace::ProgressiveField;
+            if(!packet.completeComposition) {
+                if(trace)trace->AddCandidateDetail(packet.sequence,packet.signature,0,0,field,entry.offset,
+                    DeadlineDispatchTrace::CandidateStatus::IncompletePacket);
+                continue;
+            }
             if(entry.index!=selectedIndex&&!CompatiblePresentationGeometry(
                 selectedOutputGeometry?*selectedOutputGeometry:selected.presentation,
-                packet.presentation,source.crop))continue;
+                packet.presentation,source.crop)) {
+                if(trace)trace->AddCandidateDetail(packet.sequence,packet.signature,0,0,field,entry.offset,
+                    DeadlineDispatchTrace::CandidateStatus::IncompatibleGeometry);
+                continue;
+            }
             auto frame=packet.frame;frame.crop=source.crop;frame.rotation=source.rotation;
+            if(trace) {
+                const size_t index=trace->candidateCount;
+                trace->AddCandidate(packet.sequence);
+                trace->AddCandidateDetail(packet.sequence,packet.signature,packet.signature,packet.signature,field,entry.offset,
+                    DeadlineDispatchTrace::CandidateStatus::Admitted);
+                // Packet copies own their metadata; never override a caller's
+                // acquire/release or user_data. Untagged callbacks stay unknown.
+                if(index<traceTags.size() && !frame.acquire && !frame.release && !frame.user_data) {
+                    traceTags[index]={trace,packet.sequence,packet.signature,packet.signature,field};
+                    frame.user_data=&traceTags[index];
+                    frame.acquire=DeadlineDispatchTrace::SourceTag::Acquire;
+                    frame.release=DeadlineDispatchTrace::SourceTag::Release;
+                    ++trace->candidateTagged;
+                } else {
+                    ++trace->candidateUntagged;
+                }
+            }
             owned.push_back(frame);signatures.push_back(packet.signature);
             timestamps.push_back(static_cast<Timestamp>(entry.offset));
         }
@@ -1028,6 +1142,10 @@ public:
         // source gaps discard peak/mix history. Ordinary crop/target changes
         // are checked by the library's frame cache, without resetting peaks.
         if(!sourceRendererCompleteMode || sourceRendererEpoch!=epoch) {
+            if(trace) {
+                if(!sourceRendererCompleteMode)trace->rendererFlushReasons|=DeadlineDispatchTrace::FlushEnterCompleteMode;
+                if(sourceRendererEpoch!=epoch)trace->rendererFlushReasons|=DeadlineDispatchTrace::FlushProcessingEpoch;
+            }
             pl_renderer_flush_cache(sourceRenderer);
             pl_renderer_reset_errors(sourceRenderer,nullptr);
             ++processingStatistics.sourceRendererHistoryFlushes;
@@ -1042,7 +1160,23 @@ public:
         // Tone mapping and blending deliberately use the normal library path,
         // including the reconstructed text, matching non-motion preparation.
         // A late target change simply renders this same owned complete packet.
-        if(!pl_render_image_mix(sourceRenderer,&mix,&target,&rendering))return false;
+        const uint64_t priorTraceSource=trace?trace->currentSource:0;
+        const uint64_t priorTraceSignature=trace?trace->currentSignature:0;
+        const uint64_t priorTraceInputSignature=trace?trace->currentInputSignature:0;
+        const int priorTraceField=trace?trace->currentField:DeadlineDispatchTrace::UnknownField;
+        if(trace) {trace->currentSource=0;trace->currentSignature=0;trace->currentInputSignature=0;
+            trace->currentField=DeadlineDispatchTrace::UnknownField;}
+        const bool mixRendered=pl_render_image_mix(sourceRenderer,&mix,&target,&rendering);
+        if(trace) {trace->currentSource=priorTraceSource;trace->currentSignature=priorTraceSignature;
+            trace->currentInputSignature=priorTraceInputSignature;trace->currentField=priorTraceField;}
+        if(!mixRendered)return false;
+        if(cueFloorNoAdmissible)++processingStatistics.cueTrialFloorOnlyNoAdmissible;
+        if(cueBoundaryTrial && !held && mixing && composition && !interlaced && cueNeighbor) {
+            if(!cueFloorOnly)++processingStatistics.cueTrialMixedOutputs;
+            else if(cueRelation==CueMixRelation::Changed)++processingStatistics.cueTrialFloorOnlyChanged;
+            else if(cueRelation==CueMixRelation::Context)++processingStatistics.cueTrialFloorOnlyContext;
+            else ++processingStatistics.cueTrialFloorOnlyUnknown;
+        }
         RecordOutputContract(selected.completeOutput,source,target,params,epoch,
             output->params.w,output->params.h);
         ++processingStatistics.outputRenders;++processingStatistics.completeOutputRenders;
@@ -1058,7 +1192,7 @@ public:
         return true;
     }
     bool RenderProcessed(pl_renderer renderer,const pl_frame& source,
-        const pl_frame& target,pl_render_params& params,uint64_t epoch) {
+        const pl_frame& target,pl_render_params& params,uint64_t epoch,DeadlineDispatchTrace* trace=nullptr) {
         lastHdrStatusAvailable=false;lastHdrStatus={};
         if(composition&&!PreflightCompositionOutput())return false;
         const Stored* selected=nullptr;
@@ -1069,6 +1203,7 @@ public:
         }
         const bool held=subtitleFallbackSequence && selectedIndex<history.size();
         const auto entries=held?std::vector<NativeEntry>{{selectedIndex,0,0.0}}:NativeEntriesForOutput();
+        if(trace)trace->candidatesSuppressedByFallback=held;
         std::vector<const pl_frame*> frames;
         std::vector<uint64_t> signatures;
         std::vector<RendererHdrStatus> hdrStatuses;
@@ -1076,8 +1211,15 @@ public:
         std::vector<Timestamp> timestamps;
         std::array<std::array<bool,2>,8> used{};
         for(const auto& entry:entries) {
+            const auto& packet=*history[entry.index];
+            const int field=interlaced?entry.field:DeadlineDispatchTrace::ProgressiveField;
             if(selected&&history[entry.index].get()!=selected&&
-                !CompatiblePresentation(*selected,*history[entry.index],source.crop))continue;
+                !CompatiblePresentation(*selected,packet,source.crop)) {
+                if(trace)trace->AddCandidateDetail(packet.sequence,packet.signature,0,0,field,entry.offset,
+                    DeadlineDispatchTrace::CandidateStatus::IncompatibleGeometry);
+                continue;
+            }
+            if(trace)trace->AddCandidate(packet.sequence);
             Stored::Processed* processed=nullptr;
             if(held) {
                 // The host selected before acquiring the target. Recheck actual
@@ -1091,10 +1233,20 @@ public:
                     output->params.w,output->params.h,false,true)) {
                     ++processingStatistics.sourceReuses;
                 } else {
-                    if(!ProcessSource(renderer,entry.index,entry.field,source,target,params,epoch,processed))return false;
+                    if(!ProcessSource(renderer,entry.index,entry.field,source,target,params,epoch,processed,trace)) {
+                        if(trace)trace->AddCandidateDetail(packet.sequence,packet.signature,0,0,field,entry.offset,
+                            DeadlineDispatchTrace::CandidateStatus::ProcessingFailed);
+                        return false;
+                    }
                     subtitleFallbackReason="complete-packet-remapped";
                 }
-            } else if(!ProcessSource(renderer,entry.index,entry.field,source,target,params,epoch,processed))return false;
+            } else if(!ProcessSource(renderer,entry.index,entry.field,source,target,params,epoch,processed,trace)) {
+                if(trace)trace->AddCandidateDetail(packet.sequence,packet.signature,0,0,field,entry.offset,
+                    DeadlineDispatchTrace::CandidateStatus::ProcessingFailed);
+                return false;
+            }
+            if(trace)trace->AddCandidateDetail(packet.sequence,packet.signature,processed->inputSignature,processed->signature,field,entry.offset,
+                DeadlineDispatchTrace::CandidateStatus::Admitted);
             used[entry.index][entry.field]=true;
             frames.push_back(&processed->frame);signatures.push_back(processed->signature);
             hdrStatuses.push_back(processed->hdrStatus);
@@ -1108,6 +1260,14 @@ public:
             if(selected&&settings.cadence=="field"&&outputPts>=selected->pts+unit-1e-8)
                 lastSubmittedField=pl_field_other(lastSubmittedField);
         }
+        // Source work is complete; subsequent mix/output callbacks are not
+        // attributable to the last processed packet.
+        const uint64_t priorTraceSource=trace?trace->currentSource:0;
+        const uint64_t priorTraceSignature=trace?trace->currentSignature:0;
+        const uint64_t priorTraceInputSignature=trace?trace->currentInputSignature:0;
+        const int priorTraceField=trace?trace->currentField:DeadlineDispatchTrace::UnknownField;
+        if(trace) {trace->currentSource=0;trace->currentSignature=0;trace->currentInputSignature=0;
+            trace->currentField=DeadlineDispatchTrace::UnknownField;}
         // Expensive source work is complete. Keep the final target overlays
         // live, but never run peak detection, tone mapping, NLS or LUTs again.
         pl_frame destination=target;
@@ -1163,19 +1323,8 @@ public:
         }
         // Keep only the active filter support. Raw history remains available
         // for deinterlacing and geometry guards; float output caches are bounded.
-        // Keep at most one already processed caption anchor for the bounded
-        // missing-source fallback. No new texture or source proof is produced.
-        const Stored* normalSelected=nullptr;size_t anchorIndex=history.size();
-        for(const auto& packet:history)if(packet->pts<=outputPts+1e-8)normalSelected=packet.get();
-        if(mixing&&composition&&!interlaced&&normalSelected)
-            for(size_t i=0;i<history.size();++i) {
-                const auto& packet=*history[i];
-                if(packet.sequence<=normalSelected->sequence && (packet.subtitle||packet.hasSubtitle) &&
-                    packet.processed[0].valid && packet.presentation.valid && packet.presentation.cleaned &&
-                    (packet.sequence==normalSelected->sequence || WithinSubtitleFallbackWindow(packet,*normalSelected)))
-                    anchorIndex=i;
-            }
-        for(size_t i=0;i<history.size();++i)for(int f=0;f<2;++f)if(!used[i][f]&&!(i==anchorIndex&&f==0)) {
+        // Optional subtitle readiness has no extra processed-picture anchor.
+        for(size_t i=0;i<history.size();++i)for(int f=0;f<2;++f)if(!used[i][f]) {
             auto& processed=history[i]->processed[f];
             pl_tex_destroy(gpu,&processed.texture);processed.valid=false;
             if(nativeMode) {
@@ -1184,6 +1333,8 @@ public:
                 prepared.valid=false;
             }
         }
+        if(trace) {trace->currentSource=priorTraceSource;trace->currentSignature=priorTraceSignature;
+            trace->currentInputSignature=priorTraceInputSignature;trace->currentField=priorTraceField;}
         return rendered;
     }
     bool RenderComposition(pl_renderer renderer,const pl_frame& source,
@@ -1191,12 +1342,12 @@ public:
         return RenderProcessed(renderer,source,target,params,epoch);
     }
     bool Render(pl_renderer renderer,const pl_frame& source,const pl_frame& target,
-        pl_render_params& params,uint64_t epoch=0) {
+        pl_render_params& params,uint64_t epoch=0,DeadlineDispatchTrace* trace=nullptr) {
         lastSubmittedField=PL_FIELD_NONE;
         lastHdrStatusAvailable=false;lastHdrStatus={};
-        if(CompleteCompositionSelected())return RenderCompleteComposition(source,target,params,epoch);
-        if(composition&&Active())return RenderProcessed(renderer,source,target,params,epoch);
+        if(CompleteCompositionSelected())return RenderCompleteComposition(source,target,params,epoch,nullptr,trace);
+        if(composition&&Active())return RenderProcessed(renderer,source,target,params,epoch,trace);
         if(!Active()||history.empty())return pl_render_image(renderer,&source,&target,&params);
-        return RenderProcessed(renderer,source,target,params,epoch);
+        return RenderProcessed(renderer,source,target,params,epoch,trace);
     }
 };

@@ -111,17 +111,33 @@ enum class SubtitleScriptHint : int
 class SubtitleBoxDetector
 {
 public:
+    SubtitleBoxDetector();
     // Diagnostic counters are independent of detection state and survive Reset.
     // Analyze elapsed includes nested Detect elapsed; these are wall durations.
     struct Diagnostics {
         uint64_t analyzeCalls=0,detectPasses=0,rejectedInputs=0,sameFrameReuses=0;
         double analyzeElapsedMs=0,analyzePeakMs=0,detectElapsedMs=0,detectPeakMs=0;
+        uint64_t overlapPasses=0,widenedPasses=0,finiteCardReuses=0;
+        uint64_t topologyReuseHits=0,topologyReuseMisses=0,topologyComparedCells=0,topologyBudgetSkips=0;
+        double overlapElapsedMs=0,overlapPeakMs=0,widenedElapsedMs=0,widenedPeakMs=0;
     };
     Diagnostics TakeDiagnostics() {auto out=m_diagnostics;m_diagnostics={};return out;}
+    Diagnostics DiagnosticsSnapshot() const {return m_diagnostics;}
+    void SetDetailedDiagnostics(bool enabled) {m_detailedDiagnostics=enabled;}
     SubtitleBoxResult Analyze(const AnalysisLumaSource& source, int pictureTop,
         int pictureBottom, uint64_t sequence, uint64_t viewportGeneration,
         bool discardedBottomOnly = false);
     void Reset();
+    // A known fresh-frame measurement resets detector output but preserves only
+    // context-bound, exactly verified component traversal. It grants no evidence.
+    void ResetForFreshFrame();
+    void SetTopologyReuseContext(uint64_t transport, uint64_t formatGeneration,
+        uint64_t domain, uint64_t renderer, uint64_t viewport, uint64_t policy,
+        uint64_t continuity, uint64_t sequence, uint64_t sourceFrame,
+        uint64_t timestamp, unsigned analysisStride, bool discontinuity);
+    void SetTopologyReuseEnabledForTesting(bool enabled) {
+        m_topologyEnabled=enabled; InvalidateTopology(); m_topologyContext={};
+    }
     void SetScriptHint(SubtitleScriptHint hint) {
         if(hint==SubtitleScriptHint::GeneralMixed)hint=SubtitleScriptHint::Latin;
         if(m_scriptHint!=hint) {Reset();m_scriptHint=hint;}
@@ -136,7 +152,36 @@ public:
     // UHD is sampled at 960x540: one quarter per axis, one sixteenth of pixels.
     static int SamplingStep(int width, int height);
 private:
+    struct TopologyContext {
+        uint64_t transport=0, format=0, domain=0, renderer=0, viewport=0;
+        uint64_t policy=0, continuity=0, sequence=0, sourceFrame=0, timestamp=0;
+        unsigned stride=0; bool valid=false;
+    };
+    struct TopologyComponent {
+        int origin=0; SubtitleBoxRect bounds; size_t offset=0, count=0;
+    };
+    struct TopologyPass {
+        bool valid=false, discarded=false;
+        int w=0,h=0,step=0,top=0,bottom=0,topEnd=0,bottomStart=0,nearBar=0;
+        int pictureTop=0,pictureBottom=0; uint64_t sourceSequence=0;
+        int optimization=0, script=0, sourceWidth=0, sourceHeight=0;
+        size_t rowBytes=0,chromaRowBytes=0;
+        AnalysisLumaFormat format=AnalysisLumaFormat::P010;
+        VideoFrameEncoding encoding=VideoFrameEncoding::UNKNOWN;
+        ColorSpace colorspace=ColorSpace::UNKNOWN;
+        AnalysisLumaRange range=AnalysisLumaRange::Unknown;
+        uint8_t alignment=0; SubtitleBoxRect discardedRect;
+        std::vector<uint64_t> raw;
+        std::vector<TopologyComponent> components;
+        std::vector<int> pixels;
+    };
+    void InvalidateTopology();
+    TopologyContext m_topologyContext;
+    std::array<TopologyPass,2> m_topologyPasses{};
+    unsigned m_topologyNextSlot=0;
+    bool m_topologyEnabled=false;
     Diagnostics m_diagnostics;
+    bool m_detailedDiagnostics=false;
     struct Line {
         SubtitleBoxRect box;
         int ink = 0, components = 0, topBarInk = 0, bottomBarInk = 0;

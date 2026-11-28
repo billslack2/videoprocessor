@@ -3,6 +3,7 @@
 #include <ConfigFile.h>
 #include "version.h"
 #include <DebugLog.h>
+#include <AnalysisDiagnosticHooks.h>
 #include <vprenderer/LibplaceboRendererPluginApi.h>
 #include <vprenderer/LibplaceboVideoRenderer.h>
 
@@ -102,6 +103,7 @@ VideoProcessorLibplaceboConfigureAnalysisDiagnosticSink(void* context,
     AnalysisDiagnosticTrace::RecordSink records, AnalysisDiagnosticTrace::FrameSink frames,
     AnalysisDiagnosticTrace::FrameCaptureActiveCallback active)
 {
+    InitializeAnalysisTraceOwnerPool();
     AnalysisDiagnosticTrace::SetExternalSinks(context,records,frames,active);
 }
 

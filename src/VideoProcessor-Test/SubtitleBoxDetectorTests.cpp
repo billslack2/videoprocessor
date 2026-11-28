@@ -689,6 +689,339 @@ public:
             Assert::IsFalse(ink->Black(10,50));
         }
     }
+    TEST_METHOD(TopologyReuseMatchesFullCurrentDetectorAndEvidence) {
+        const auto sameRect=[](const SubtitleBoxRect& a,const SubtitleBoxRect& b) {
+            return a.left==b.left && a.top==b.top && a.right==b.right && a.bottom==b.bottom;
+        };
+        const auto sameResult=[&](const SubtitleBoxResult& a,const SubtitleBoxResult& b) {
+            bool equal=sameRect(a.bounds,b.bounds) && sameRect(a.sourcePanel,b.sourcePanel) &&
+                sameRect(a.provenSourcePanel,b.provenSourcePanel) && sameRect(a.capturePanel,b.capturePanel) &&
+                sameRect(a.anchor,b.anchor) && a.capturePanelMeasured==b.capturePanelMeasured &&
+                a.signature==b.signature && a.anchorSignature==b.anchorSignature &&
+                a.lineSignatures==b.lineSignatures && a.cue==b.cue && a.observations==b.observations &&
+                a.lineCount==b.lineCount && a.detected==b.detected && a.held==b.held &&
+                a.confirmationPending==b.confirmationPending && a.revised==b.revised &&
+                a.workLimit==b.workLimit && a.nearBarEligibilityMeasured==b.nearBarEligibilityMeasured &&
+                a.nearBarEligible==b.nearBarEligible && a.topSearchComplete==b.topSearchComplete &&
+                a.bottomSearchComplete==b.bottomSearchComplete &&
+                std::strcmp(a.diagnosticReason,b.diagnosticReason)==0 &&
+                a.diagnosticComponentCount==b.diagnosticComponentCount &&
+                a.diagnosticPictureGlyphProofRequired==b.diagnosticPictureGlyphProofRequired &&
+                a.diagnosticCoreGlyphCount==b.diagnosticCoreGlyphCount &&
+                a.diagnosticCoreGlyphHeight==b.diagnosticCoreGlyphHeight &&
+                a.diagnosticInkDensityBasisPoints==b.diagnosticInkDensityBasisPoints &&
+                a.diagnosticBaselineSupportBasisPoints==b.diagnosticBaselineSupportBasisPoints &&
+                std::strcmp(a.diagnosticGlyphTopology,b.diagnosticGlyphTopology)==0 &&
+                a.diagnosticNearBarGap==b.diagnosticNearBarGap &&
+                a.diagnosticNearBarGapInferred==b.diagnosticNearBarGapInferred;
+            for(int i=0;i<3;++i) equal=equal && sameRect(a.lineBounds[i],b.lineBounds[i]) &&
+                sameRect(a.linePanels[i],b.linePanels[i]) && sameRect(a.lineCapturePanels[i],b.lineCapturePanels[i]) &&
+                a.panelTopEdges[i].y==b.panelTopEdges[i].y &&
+                a.panelTopEdges[i].left==b.panelTopEdges[i].left &&
+                a.panelTopEdges[i].right==b.panelTopEdges[i].right &&
+                a.panelTopEdges[i].supportBasisPoints==b.panelTopEdges[i].supportBasisPoints;
+            return equal;
+        };
+        const auto sameInk=[](const std::shared_ptr<const SubtitleInkSnapshot>& a,
+            const std::shared_ptr<const SubtitleInkSnapshot>& b) {
+            if(!a || !b)return !a && !b;
+            return a->rawEvidenceComplete==b->rawEvidenceComplete && a->paletteValid==b->paletteValid &&
+                a->inkFloor==b->inkFloor && a->inkU==b->inkU && a->inkV==b->inkV &&
+                a->blackLimit==b->blackLimit && a->width==b->width && a->height==b->height &&
+                a->step==b->step && a->sourceRows==b->sourceRows && a->rawInk==b->rawInk &&
+                a->ownedInk==b->ownedInk && a->blackBacking==b->blackBacking;
+        };
+        for(bool top:{false,true})for(int format=0;format<3;++format) {
+            const bool p210=format==1, rgb=format==2;
+            auto base=Frame();
+            if(top) {Fill(base,150,45,490,85,64);Text(base,220,30,14);}
+            else {PanelToBar(base,150,275,490);Text(base,220,320,14);}
+            auto native=ScaledFixture(base,1,p210);
+            SubtitleBoxDetector baseline,trial;
+            baseline.SetTopologyReuseEnabledForTesting(false);trial.SetTopologyReuseEnabledForTesting(true);
+            baseline.SetNearBarDistance(20);trial.SetNearBarDistance(20);
+            uint64_t totalHits=0,totalCompared=0;
+            for(uint64_t seq=1;seq<=10;++seq) {
+                if(seq==3) { // Current luma/peak can change while topology is unchanged.
+                    for(int y=top?30:320;y<(top?44:334);++y)
+                        for(int x=220;x<228;++x)if(native[size_t(y)*W+x]==uint16_t(510<<6))native[size_t(y)*W+x]=uint16_t(600<<6);
+                }
+                if(seq==4) { // Add an 8-connected bridge; changed halo must force BFS.
+                    for(int x=228;x<234;++x)native[size_t(top?34:324)*W+x]=uint16_t(600<<6);
+                }
+                if(seq==7) { // A complete no-cue frame must be equivalent too.
+                    std::fill(native.begin(),native.end(),uint16_t(512<<6));
+                    for(int y=0;y<H;++y)for(int x=0;x<W;++x)
+                        native[size_t(y)*W+x]=uint16_t((y>=45&&y<315?200:64)<<6);
+                }
+                if(seq==9)native=ScaledFixture(base,1,p210);
+                auto source=ScaledSource(native,1,p210);
+                std::vector<uint8_t> rgba;
+                if(rgb) {
+                    rgba.resize(size_t(W)*H*4);
+                    for(size_t i=0;i<size_t(W)*H;++i) {
+                        const uint8_t gray=uint8_t(native[i]>>8);
+                        rgba[i*4]=rgba[i*4+1]=rgba[i*4+2]=gray;rgba[i*4+3]=255;
+                    }
+                    source.data=rgba.data();source.dataBytes=rgba.size();source.rowBytes=W*4;
+                    source.chromaRowBytes=0;source.format=AnalysisLumaFormat::NativeRgb;
+                    source.encoding=VideoFrameEncoding::BGRA_8BIT;source.range=AnalysisLumaRange::Full;
+                }
+                const uint64_t epoch=seq>=6?2:1; // policy/epoch invalidation
+                baseline.ResetForFreshFrame();trial.ResetForFreshFrame();
+                trial.SetTopologyReuseContext(epoch,2,3,4,5,6,7,seq,seq,seq*100,1,false);
+                const auto a=baseline.Analyze(source,45,315,seq,5);
+                const auto b=trial.Analyze(source,45,315,seq,5);
+                Assert::IsTrue(sameResult(a,b),L"topology cache changed current detector result");
+                Assert::IsTrue(sameInk(baseline.InkSnapshot(),trial.InkSnapshot()),L"topology cache changed current ink evidence");
+                const auto diag=trial.TakeDiagnostics();totalHits+=diag.topologyReuseHits;totalCompared+=diag.topologyComparedCells;
+                Assert::IsTrue(diag.topologyComparedCells<=uint64_t(diag.detectPasses)*65536,
+                    L"total verification must remain bounded per detector pass");
+                if(seq==6)Assert::IsTrue(diag.topologyReuseHits==0,L"changed epoch must invalidate topology");
+            }
+            Assert::IsTrue(totalHits>0 && totalCompared>0,L"the trial must actually exercise reuse");
+        }
+        // Exercise UHD source strides and a width whose grid rows start at
+        // different bit offsets, including components near word boundaries.
+        for(int shape=0;shape<3;++shape) {
+            const int width=shape==2?642:W*6,height=shape==2?H:H*6;
+            const int factor=shape==2?1:6;const bool p210=shape==1;
+            std::vector<uint16_t> pixels(size_t(width)*(height+(p210?height:height/2)),uint16_t(512<<6));
+            const int top=45*factor,bottom=315*factor;
+            for(int y=0;y<height;++y)for(int x=0;x<width;++x)
+                pixels[size_t(y)*width+x]=uint16_t((y>=top&&y<bottom?200:64)<<6);
+            for(int n=0;n<14;++n)for(int y=320*factor;y<334*factor;++y)
+                for(int x=(62+n*13)*factor;x<(70+n*13)*factor;++x)
+                    pixels[size_t(y)*width+x]=uint16_t(510<<6);
+            AnalysisLumaSource source;source.data=reinterpret_cast<const uint8_t*>(pixels.data());
+            source.dataBytes=pixels.size()*2;source.width=width;source.height=height;
+            source.rowBytes=source.chromaRowBytes=width*2;source.generation=1;
+            source.format=p210?AnalysisLumaFormat::P210:AnalysisLumaFormat::P010;
+            SubtitleBoxDetector baseline,trial;baseline.SetTopologyReuseEnabledForTesting(false);
+            trial.SetTopologyReuseEnabledForTesting(true);uint64_t hits=0;
+            for(uint64_t seq=1;seq<=3;++seq) {
+                baseline.ResetForFreshFrame();trial.ResetForFreshFrame();
+                trial.SetTopologyReuseContext(1,2,3,4,5,6,7,seq,seq,seq*100,1,false);
+                const auto a=baseline.Analyze(source,top,bottom,seq,5);
+                const auto b=trial.Analyze(source,top,bottom,seq,5);
+                Assert::IsTrue(sameResult(a,b));Assert::IsTrue(sameInk(baseline.InkSnapshot(),trial.InkSnapshot()));
+                hits+=trial.TakeDiagnostics().topologyReuseHits;
+            }
+            Assert::IsTrue(hits>0,L"UHD or unaligned-grid topology reuse was not exercised");
+        }
+    }
+
+    TEST_METHOD(NearBarBackedCueSurvivesBrightAdjacentPictureAtBothEdges) {
+        constexpr int scale=6,width=W*scale,height=H*scale;
+        const int pictureTop=45*scale,pictureBottom=315*scale;
+        for(bool top:{false,true})for(bool rightSide:{false,true})for(int gap:{8,20,21}) {
+            const int cardTop=275*scale,cardBottom=pictureBottom-gap;
+            const int glyphTop=285*scale;
+            std::vector<uint16_t> f(size_t(width)*height*3/2,uint16_t(512<<6));
+            auto fill=[&](int l,int t,int r,int b,int value) {
+                for(int y=t;y<b;++y)for(int x=l;x<r;++x)
+                    f[size_t(y)*width+x]=uint16_t(value<<6);
+            };
+            fill(0,0,width,height,64);fill(0,pictureTop,width,pictureBottom,200);
+            fill(219*scale,cardTop,405*scale,cardBottom,64);
+            // This is picture beside the card, not part of the actual backing.
+            fill(218*scale,cardTop,219*scale,cardBottom,64);
+            for(int n=0;n<14;++n) {
+                const int x=(220+n*13)*scale;
+                fill(x-scale,glyphTop-scale,x+9*scale,glyphTop+15*scale,64);
+                fill(x,glyphTop,x+8*scale,glyphTop+14*scale,510);
+                fill(x+2*scale,glyphTop+2*scale,x+6*scale,glyphTop+12*scale,64);
+            }
+            if(top)for(int y=0;y<height/2;++y)for(int x=0;x<width;++x)
+                std::swap(f[size_t(y)*width+x],f[size_t(height-1-y)*width+x]);
+            if(rightSide)for(int y=0;y<height;++y)for(int x=0;x<width/2;++x)
+                std::swap(f[size_t(y)*width+x],f[size_t(y)*width+width-1-x]);
+            auto source=Source(f);source.width=width;source.height=height;
+            source.rowBytes=source.chromaRowBytes=width*2;
+            SubtitleBoxDetector detector;detector.SetNearBarDistance(20);
+            const auto pictureBefore=ExtractActivePictureEvidence(source);
+            const auto before=detector.Analyze(source,pictureTop,pictureBottom,1,1);
+            Assert::AreEqual(gap<=20,before.detected);
+            Assert::AreEqual(gap,before.diagnosticNearBarGap);
+            Assert::IsFalse(before.diagnosticNearBarGapInferred);
+            // Only the adjacent movie changes; the card and the positive real
+            // picture strip between card and physical bar remain unchanged.
+            fill(rightSide?width-219*scale:180*scale,top?height-cardBottom:cardTop,
+                rightSide?width-180*scale:219*scale,top?height-cardTop:cardBottom,390);
+            const auto after=detector.Analyze(source,pictureTop,pictureBottom,2,1);
+            Assert::AreEqual(gap<=20,after.detected,
+                L"changing picture beside a black-backed cue cannot discard it");
+            Assert::AreEqual(gap,after.diagnosticNearBarGap,
+                L"near-bar distance must use the measured current source edge");
+            Assert::IsFalse(after.diagnosticNearBarGapInferred);
+            // Read the actual current pixels in the detached picture strip.
+            const int gapBegin=top?pictureTop:pictureBottom-gap;
+            const int gapEnd=top?pictureTop+gap:pictureBottom;
+            for(int y=gapBegin;y<gapEnd;++y) {
+                AnalysisLumaSample pixel;
+                Assert::IsTrue(source.Sample(width/2,y,pixel));
+                Assert::AreEqual(200,int(pixel.luma),
+                    L"the real picture gap must remain picture, not backing");
+            }
+            // Physical active-picture evidence is independently extracted;
+            // subtitle acceptance must not manufacture an AR boundary.
+            const auto pictureAfter=ExtractActivePictureEvidence(source);
+            Assert::AreEqual(pictureBefore.available,pictureAfter.available);
+            Assert::IsTrue(pictureBefore.classification==pictureAfter.classification);
+            Assert::AreEqual(pictureBefore.proposedBounds.top,pictureAfter.proposedBounds.top);
+            Assert::AreEqual(pictureBefore.proposedBounds.bottom,pictureAfter.proposedBounds.bottom);
+            Assert::AreEqual(pictureBefore.trustedBounds.top,pictureAfter.trustedBounds.top);
+            Assert::AreEqual(pictureBefore.trustedBounds.bottom,pictureAfter.trustedBounds.bottom);
+            if(after.detected) {
+                Assert::AreEqual(before.lineCount,after.lineCount);
+                Assert::IsTrue(after.lineBounds[0].Valid());
+                Assert::IsTrue(top ? after.lineBounds[0].top>=pictureTop :
+                    after.lineBounds[0].bottom<=pictureBottom);
+                const auto interior=after.lineCapturePanels[0];
+                Assert::IsTrue(interior.Valid());
+                Assert::IsTrue(top ? interior.top>=pictureTop+gap :
+                    interior.bottom<=pictureBottom-gap,
+                    L"detached current capture must not absorb the picture gap");
+                const int cardLeft=rightSide?width-405*scale:219*scale;
+                const int cardRight=rightSide?width-219*scale:405*scale;
+                Assert::IsTrue(interior.left>=cardLeft && interior.right<=cardRight,
+                    L"capture must not absorb the newly bright neighboring picture");
+            }
+        }
+    }
+
+    TEST_METHOD(NearBarSamePalettePictureStrokeDoesNotBecomeCardBacking) {
+        constexpr int scale=6,width=W*scale,height=H*scale;
+        const int pictureTop=45*scale,pictureBottom=315*scale;
+        const int cardTop=275*scale,cardBottom=pictureBottom-8,glyphTop=285*scale;
+        for(bool top:{false,true})for(bool rightSide:{false,true}) {
+            std::vector<uint16_t> f(size_t(width)*height*3/2,uint16_t(512<<6));
+            auto fill=[&](int l,int t,int r,int b,int value) {
+                for(int y=t;y<b;++y)for(int x=l;x<r;++x)
+                    f[size_t(y)*width+x]=uint16_t(value<<6);
+            };
+            fill(0,0,width,height,64);fill(0,pictureTop,width,pictureBottom,200);
+            fill(219*scale,cardTop,405*scale,cardBottom,64);
+            for(int n=0;n<14;++n) {
+                const int x=(220+n*13)*scale;
+                fill(x-scale,glyphTop-scale,x+9*scale,glyphTop+15*scale,64);
+                fill(x,glyphTop,x+8*scale,glyphTop+14*scale,510);
+                fill(x+2*scale,glyphTop+2*scale,x+6*scale,glyphTop+12*scale,64);
+            }
+            // A same-palette bright picture stroke enters the black card and
+            // touches the leading glyph. It must never expand card capture to
+            // include scene pixels outside the actual backed region.
+            fill(217*scale,glyphTop+5*scale,221*scale,glyphTop+7*scale,510);
+            if(top)for(int y=0;y<height/2;++y)for(int x=0;x<width;++x)
+                std::swap(f[size_t(y)*width+x],f[size_t(height-1-y)*width+x]);
+            if(rightSide)for(int y=0;y<height;++y)for(int x=0;x<width/2;++x)
+                std::swap(f[size_t(y)*width+x],f[size_t(y)*width+width-1-x]);
+            auto source=Source(f);source.width=width;source.height=height;
+            source.rowBytes=source.chromaRowBytes=width*2;
+            SubtitleBoxDetector detector;detector.SetNearBarDistance(20);
+            const auto result=detector.Analyze(source,pictureTop,pictureBottom,1,1);
+            if(result.detected) {
+                const auto interior=result.capturePanel;
+                Assert::IsTrue(interior.Valid());
+                const int cardLeft=rightSide?width-405*scale:219*scale;
+                const int cardRight=rightSide?width-219*scale:405*scale;
+                Assert::IsTrue(interior.left>=cardLeft && interior.right<=cardRight,
+                    L"same-palette picture outside the card is never captured as backing");
+                const auto ink=detector.InkSnapshot();
+                Assert::IsTrue(ink!=nullptr);
+                const int strokeTop=top?height-(glyphTop+7*scale):glyphTop+5*scale;
+                const int strokeBottom=top?height-(glyphTop+5*scale):glyphTop+7*scale;
+                const int outsideLeft=rightSide?width-219*scale:217*scale;
+                const int outsideRight=rightSide?width-217*scale:219*scale;
+                for(int row=0;row<ink->height;++row) {
+                    const int sy=ink->sourceRows[size_t(row)];
+                    if(sy<strokeTop || sy>=strokeBottom)continue;
+                    for(int col=0;col<ink->width;++col) {
+                        const int sx=col*ink->step;
+                        if(sx>=outsideLeft && sx<outsideRight)
+                            Assert::IsFalse(ink->Get(col,row,true),
+                                L"unbacked picture stroke outside the card cannot become owned glyph ink");
+                    }
+                }
+                Assert::IsTrue(top ? interior.top>=pictureTop+8 : interior.bottom<=pictureBottom-8,
+                    L"card capture cannot absorb the real picture strip by the bar");
+            }
+            const int y=top?pictureTop+2:pictureBottom-2;
+            AnalysisLumaSample pixel;Assert::IsTrue(source.Sample(width/2,y,pixel));
+            Assert::AreEqual(200,int(pixel.luma));
+        }
+    }
+
+    TEST_METHOD(NearBarSeparateSamePaletteSceneDoesNotBecomeOwnedGlyph) {
+        constexpr int scale=6,width=W*scale,height=H*scale;
+        const int pictureTop=45*scale,pictureBottom=315*scale;
+        const int cardLeft=219*scale,cardRight=405*scale;
+        const int cardTop=275*scale,cardBottom=pictureBottom-8,glyphTop=285*scale;
+        const int sceneLeft=cardLeft-8-4*scale,sceneRight=cardLeft-8;
+        for(bool top:{false,true})for(bool rightSide:{false,true}) {
+            std::vector<uint16_t> f(size_t(width)*height*3/2,uint16_t(512<<6));
+            auto fill=[&](int l,int t,int r,int b,int value) {
+                for(int y=t;y<b;++y)for(int x=l;x<r;++x)
+                    f[size_t(y)*width+x]=uint16_t(value<<6);
+            };
+            fill(0,0,width,height,64);fill(0,pictureTop,width,pictureBottom,200);
+            fill(cardLeft,cardTop,cardRight,cardBottom,64);
+            for(int n=0;n<14;++n) {
+                const int x=(220+n*13)*scale;
+                fill(x-scale,glyphTop-scale,x+9*scale,glyphTop+15*scale,64);
+                fill(x,glyphTop,x+8*scale,glyphTop+14*scale,510);
+                fill(x+2*scale,glyphTop+2*scale,x+6*scale,glyphTop+12*scale,64);
+            }
+            // The bright stroke matches the cue palette, but eight actual
+            // picture pixels separate it from the finite black card.
+            fill(sceneLeft,glyphTop+5*scale,sceneRight,glyphTop+7*scale,510);
+            if(top)for(int y=0;y<height/2;++y)for(int x=0;x<width;++x)
+                std::swap(f[size_t(y)*width+x],f[size_t(height-1-y)*width+x]);
+            if(rightSide)for(int y=0;y<height;++y)for(int x=0;x<width/2;++x)
+                std::swap(f[size_t(y)*width+x],f[size_t(y)*width+width-1-x]);
+            auto source=Source(f);source.width=width;source.height=height;
+            source.rowBytes=source.chromaRowBytes=width*2;
+            SubtitleBoxDetector detector;detector.SetNearBarDistance(20);
+            const auto result=detector.Analyze(source,pictureTop,pictureBottom,1,1);
+            Assert::IsTrue(result.detected && result.nearBarEligible,
+                L"a valid black-backed near-bar cue must remain eligible");
+            Assert::AreEqual(8,result.diagnosticNearBarGap);
+            Assert::IsFalse(result.diagnosticNearBarGapInferred);
+            const int expectedCardLeft=rightSide?width-cardRight:cardLeft;
+            const int expectedCardRight=rightSide?width-cardLeft:cardRight;
+            Assert::IsTrue(result.capturePanel.Valid());
+            Assert::IsTrue(result.capturePanel.left>=expectedCardLeft &&
+                result.capturePanel.right<=expectedCardRight,
+                L"same-palette picture cannot expand card capture");
+            const auto ink=detector.InkSnapshot();Assert::IsTrue(ink!=nullptr);
+            const int sx0=rightSide?width-sceneRight:sceneLeft;
+            const int sx1=rightSide?width-sceneLeft:sceneRight;
+            const int sy0=top?height-(glyphTop+7*scale):glyphTop+5*scale;
+            const int sy1=top?height-(glyphTop+5*scale):glyphTop+7*scale;
+            const int gx0=rightSide?width-228*scale:220*scale;
+            const int gx1=rightSide?width-220*scale:228*scale;
+            const int gy0=top?height-(glyphTop+2*scale):glyphTop;
+            const int gy1=top?height-glyphTop:glyphTop+2*scale;
+            bool actualGlyphOwned=false;
+            for(int row=0;row<ink->height;++row) {
+                const int sy=ink->sourceRows[size_t(row)];
+                for(int col=0;col<ink->width;++col) {
+                    const int sx=col*ink->step;
+                    if(sx>=sx0 && sx<sx1 && sy>=sy0 && sy<sy1)
+                        Assert::IsFalse(ink->Get(col,row,true),
+                            L"picture stroke outside the card cannot become owned glyph ink");
+                    if(sx>=gx0 && sx<gx1 && sy>=gy0 && sy<gy1 && ink->Get(col,row,true))
+                        actualGlyphOwned=true;
+                }
+            }
+            Assert::IsTrue(actualGlyphOwned,
+                L"the positive control must exercise real current glyph ownership");
+            const int y=top?pictureTop+2:pictureBottom-2;
+            AnalysisLumaSample pixel;Assert::IsTrue(source.Sample(width/2,y,pixel));
+            Assert::AreEqual(200,int(pixel.luma));
+        }
+    }
+
     TEST_METHOD(NearBarAdmissionUsesUnpaddedFiniteCardEdgeAtNativeResolution) {
         for(int scale:{1,6})for(int gap:{19,20,21}) {
             const int width=W*scale,height=H*scale,pictureTop=45*scale,pictureBottom=315*scale;

@@ -1129,11 +1129,11 @@ public:
         state.Cycle();state.ResetForSourceChange();
         Assert::AreEqual(0,static_cast<int>(state.Current()));
     }
-    TEST_METHOD(MovementModesKeepConfiguredAspectWhileGreenBoxUsesFullRaster) {
+    TEST_METHOD(AllSubtitleModesKeepConfiguredMovieFraming) {
         Assert::IsFalse(SubtitlePreviewRequiresFullRaster(SubtitlePreviewMode::None));
         Assert::IsFalse(SubtitlePreviewRequiresFullRaster(SubtitlePreviewMode::BlackBackground));
         Assert::IsFalse(SubtitlePreviewRequiresFullRaster(SubtitlePreviewMode::GeneratedGrayBackground));
-        Assert::IsTrue(SubtitlePreviewRequiresFullRaster(SubtitlePreviewMode::GreenBox));
+        Assert::IsFalse(SubtitlePreviewRequiresFullRaster(SubtitlePreviewMode::GreenBox));
     }
     TEST_METHOD(SubtitlePlacementFollowsChangingVisiblePictureWithoutChangingCapture) {
         const auto bottom=ComputeSubtitleCutPaste({200,295,400,330},640,360,45,315,10);

@@ -2,6 +2,7 @@
 #include "../SubtitleProfileUpdatePolicy.h"
 #include "../PicturePlacementUpdatePolicy.h"
 #include "SubtitleBarRecovery.h"
+#include "FramingIncidentEvent.h"
 #include "ExperimentalAspectShadow.h"
 #include "ExperimentalAspectActive.h"
 #include "OutputFrameStamp.h"
@@ -9,6 +10,10 @@
 #include "LibplaceboVideoRenderer.h"
 #include "AnalysisPerformanceWindow.h"
 #include "FrameCriticalPathProbe.h"
+#include "OutputCorrelationTrace.h"
+#include "OutputIncidentTrace.h"
+#include "SmActiveWorkTrace.h"
+#include "TemporalCueEvidence.h"
 #include "OptionalAnalysisWorker.h"
 #include "ProcessingPerformanceWindow.h"
 #include "LookaheadPerformanceWindow.h"
@@ -4614,6 +4619,45 @@ struct LibplaceboVideoRenderer::Impl
     PresentationAnalysisBudget analysisWorkBudget;
     uint64_t nextOutputCorrelationLogTick=0;
     FrameCriticalPathProbe criticalPathProbe;
+    const bool outputTraceEnabled = [] {
+        char value[2]{};
+        return GetEnvironmentVariableA("VP_OUTPUT_STALL_TRACE", value, sizeof(value)) == 1 && value[0] == '1';
+    }();
+    OutputCorrelationTrace outputCorrelationTrace;
+    const bool incidentTraceEnabled = [] {
+        char value[2]{};
+        return GetEnvironmentVariableA("VP_INCIDENT_TRACE",value,sizeof(value))==1 && value[0]=='1';
+    }();
+    OutputIncidentTrace outputIncidentTrace;
+    // Opt in explicitly. Capture a short burst after relevant changes, with
+    // a hard budget per five-second window even during persistent oscillation.
+    const bool uncertainPictureTraceEnabled = [] {
+        char value[2]{};
+        return GetEnvironmentVariableA("VP_UNCERTAIN_PICTURE_TRACE", value, sizeof(value)) == 1 && value[0] == '1';
+    }();
+    uint64_t uncertainPictureTraceWindowTick = 0;
+    unsigned uncertainPictureTraceRemaining = 16, uncertainPictureTraceBurst = 0;
+    bool uncertainPictureTracePreviousAvailable = false;
+    uint64_t uncertainPictureTracePreviousGeneration = 0, uncertainPictureTracePreviousEpoch = 0;
+    bool uncertainPictureTracePreviousRetained = false, uncertainPictureTracePreviousExpanded = false;
+    bool uncertainPictureTracePreviousCurrentExtent = false;
+    bool uncertainPictureTracePreviousApply = false;
+    AlphaSourceCrop::DecisionOwner uncertainPictureTracePreviousOwner = AlphaSourceCrop::DecisionOwner::FULL_RASTER;
+    ActivePictureBounds uncertainPictureTracePreviousBounds;
+    const bool smActiveTraceEnabled = [] {
+        char value[2]{};
+        return GetEnvironmentVariableA("VP_SM_ACTIVE_TRACE",value,sizeof(value))==1 && value[0]=='1';
+    }();
+    SmActiveWorkTrace smActiveTrace;
+    SmActiveWorkTrace::EmissionGate smActiveTraceEmission;
+    bool smActiveTraceAnnounced=false;
+    const bool cueBoundaryTrialEnabled = [] {
+        char value[2]{};
+        return GetEnvironmentVariableA("VP_SM_CUE_BOUNDARY_TRIAL",value,sizeof(value))==1 && value[0]=='1';
+    }();
+    uint64_t cueEvidencePresent=0,cueEvidenceAbsent=0,cueEvidenceUnknown=0,cueEvidenceRejected=0;
+    double cueEvidenceTotalMs=0,cueEvidencePeakMs=0;
+    uint64_t incidentAttemptSerial=0;
     AnalysisPerformanceWindow analysisPerformance;
     ProcessingPerformanceWindow processingPerformance;
     QueuedFrame::LookaheadWorker::Metrics previousWorkerMetrics;
@@ -4778,6 +4822,11 @@ struct LibplaceboVideoRenderer::Impl
     bool temporalLedgerWasActive=false;
     uint64_t temporalLastLogSelected=0,temporalLastLogTick=0;
     SubmittedOutputGeometryTrace submittedOutputGeometryTrace;
+    FramingIncident::Detector framingIncidentDetector;
+    const bool framingIncidentExplicit=[] {
+        char value[2]{};
+        return GetEnvironmentVariableA("VP_AUTO_FRAMING_CAPTURE",value,sizeof(value))==1 && value[0]=='1';
+    }();
 
     pl_tex subtitleTemporalTexture=nullptr;
     uint64_t subtitleTemporalScene=0,subtitleTemporalGeneration=0,subtitleTemporalTick=0;
@@ -5163,6 +5212,8 @@ struct LibplaceboVideoRenderer::Impl
 	AlphaSourceCrop::CropPresentationAdmissionState cropPresentationAdmission;
 	AlphaSourceCrop::SubmittedNativeScopeAnchor submittedNativeScopeAnchor;
     uint64_t lastScopeAnchorDiagnosticTick = 0;
+    uint64_t lastSideFillTraceWindow = 0;
+    unsigned sideFillTraceCount = 0;
     std::string lastScopeAnchorCommitReason;
     uint64_t lastCleanScopeRejectLogTick = 0;
     // Physical presentation history only; never fed back into detector authority.
@@ -5856,9 +5907,95 @@ struct LibplaceboVideoRenderer::Impl
         activeOverrunPeak={};
     }
 
-	~Impl()
+    static const char* SmGpuStatusName(SmActiveWorkTrace::GpuStatus status)
+    {
+        using Status=SmActiveWorkTrace::GpuStatus;
+        switch(status) {
+        case Status::NotRequested:return "not-requested";
+        case Status::Pending:return "pending";
+        case Status::Resolved:return "resolved";
+        case Status::Evicted:return "tracking-expired";
+        default:return "unavailable-at-flush";
+        }
+    }
+    void LogSmGpu(const SmActiveWorkTrace::Event& event,const SmActiveWorkTrace::GpuSample& gpu,const char* arrival)
+    {
+        DebugLog::Log("VP SM active GPU: schema=1 generation=%llu source=%llu output=%llu submission=%llu arrival=%s gpu_total_ms=%.3f gpu_core_ms=%.3f gpu_upload_ms=%.3f gpu_overlay_ms=%.3f gpu_subtitle_ms=%.3f gpu_lag_frames=%llu gpu_scope=existing_async_sample gpu_overlap=not_additive",
+            event.context.generation,event.source,event.output,event.submission,arrival,
+            gpu.totalMs,gpu.coreMs,gpu.uploadMs,gpu.overlayMs,gpu.subtitleMs,gpu.lagFrames);
+    }
+    void LogSmPeak(const SmActiveWorkTrace::Event& e,const char* category)
+    {
+        DebugLog::Log("VP SM active peak: schema=1 scope=successful_submissions_only category=%s generation=%llu viewport=%llu processing_epoch=%llu output_contract=%llu display_generation=%llu source_format=%llu domain=%llu policy=%llu continuity=%llu target_transfer=%llu target_primaries=%llu target_repr=%llu target_levels=%llu target_profile=%llu context_age_ms=%.0f context_age_scope=observed_fields_partial source=%llu source_frame=%llu floor=%llu floor_packet=%llu selected=%llu selected_packet=%llu output=%llu submission=%llu submit_qpc=%lld qpc_hz=%lld previous_gap_known=%d previous_gap_ms=%.3f next_gap_known=%d next_gap_ms=%.3f gap_scope=host_submit_not_scanout_or_causation repeat=%d mode=%d composed=%d subtitle_reused=%d cue_source_scope=incoming cue=%llu cue_status=%d cue_decision=%s fallback=%d fallback_reason=%s nls_retry=%d draw_calls=%u gpu_status=%s active_ms=%.3f charged_pre_render_ms=%.3f charged_render_lock_ms=%.3f live_preparation_ms=%.3f render_wrapper_ms=%.3f swap_ms=%.3f source_budget_ms=%.3f display_budget_ms=%.3f zero_budget=unknown queue_depth=%u queue_age_ms=%.3f",
+            category,e.context.generation,e.context.viewport,e.context.processingEpoch,e.context.outputContract,
+            e.context.displayGeneration,e.context.sourceFormat,e.context.analysisDomain,e.context.policy,e.context.continuity,
+            e.context.targetTransfer,e.context.targetPrimaries,e.context.targetRepresentation,e.context.targetLevels,e.context.targetProfile,
+            e.contextAgeMs,e.source,e.sourceFrame,e.floor,e.floorSignature,e.selected,e.packetSignature,e.output,e.submission,
+            static_cast<long long>(e.submitQpc),static_cast<long long>(e.qpcHz),e.previousGapKnown?1:0,e.previousGapMs,
+            e.nextGapKnown?1:0,e.nextGapMs,e.repeat?1:0,e.context.subtitleMode,e.composed?1:0,e.subtitleReused?1:0,
+            e.cueId,e.cueStatus,e.cueDecision?e.cueDecision:"unknown",e.fallbackActive?1:0,
+            e.fallbackReason?e.fallbackReason:"unknown",e.nlsRetry?1:0,e.drawCalls,SmGpuStatusName(e.gpuStatus),
+            e.activeMs,e.preRenderMs,e.renderLockWaitMs,e.preparationMs,e.renderMs,e.swapMs,
+            e.sourceBudgetMs,e.displayBudgetMs,e.queueDepth,e.queueAgeMs);
+        DebugLog::Log("VP SM active detail: schema=1 generation=%llu output=%llu submission=%llu lookahead_ms=%.3f source_upload_cpu_ms=%.3f subtitle_cue_ms=%.3f subtitle_prepare_ms=%.3f subtitle_reference_ms=%.3f subtitle_continuation_seed_ms=%.3f subtitle_reference_samples=%u draw_wall_ms=%.3f invocation_wall_ms=%.3f post_render_ms=%.3f hdr_status_ms=%.3f details=nested_subsets_not_additive peak_enabled_known=%d peak_enabled=%d peak_crop=%.3f,%.3f,%.3f,%.3f dispatch_observed=%d callbacks=%u missing_info=%u tag_overflow=%u tag_mismatch=%u frame_count=%u frame_unknown=%u peak_count=%u peak_unknown=%u peak_overflow=%u peak_sources=%llu,%llu,%llu,%llu peak_packets=%llu,%llu,%llu,%llu peak_inputs=%llu,%llu,%llu,%llu candidates=%u candidate_overflow=%u candidate_sources=%llu,%llu,%llu,%llu list_scope=first_four flush_reasons=0x%x peak_cache_internal=unknown",
+            e.context.generation,e.output,e.submission,e.lookaheadMs,e.uploadMs,e.subtitleCueMs,e.subtitlePrepareMs,
+            e.referenceScanMs,e.continuationSeedMs,e.referenceSamples,e.drawWallMs,e.invocationWallMs,e.postRenderMs,e.hdrStatusMs,
+            e.peakEnabledKnown?1:0,e.peakEnabled?1:0,e.peakCropX0,e.peakCropY0,e.peakCropX1,e.peakCropY1,
+            e.dispatchObserved?1:0,e.callbackCount,e.missingInfo,e.tagOverflow,e.tagMismatch,e.frameCount,e.frameUnknown,
+            e.peakCount,e.peakUnknown,e.peakOverflow,e.peakSources[0],e.peakSources[1],e.peakSources[2],e.peakSources[3],
+            e.peakSignatures[0],e.peakSignatures[1],e.peakSignatures[2],e.peakSignatures[3],
+            e.peakInputSignatures[0],e.peakInputSignatures[1],e.peakInputSignatures[2],e.peakInputSignatures[3],
+            e.candidateCount,e.candidateOverflow,e.candidates[0],e.candidates[1],e.candidates[2],e.candidates[3],e.flushReasons);
+        if(e.gpuStatus==SmActiveWorkTrace::GpuStatus::Resolved)LogSmGpu(e,e.gpu,"before-window-close");
+    }
+    void DrainSmActiveTrace(bool final=false)
+    {
+        if(!smActiveTraceEmission.Allow(GetTickCount64(),final))return;
+        if(!smActiveTraceAnnounced) {
+            DebugLog::Log("VP SM active trace enabled: schema=1 scope=successful_submissions_only observed_context=partial log_interval_ms=%llu reports_per_drain=%zu gpu_results_per_drain=%zu per_frame_io=none gpu_queries=existing_only callback_wrapper=enabled_when_mixing overhead=compare_trace_on_off",
+                SmActiveWorkTrace::EmissionIntervalMs,SmActiveWorkTrace::MaxReportsPerDrain,SmActiveWorkTrace::MaxGpuResultsPerDrain);
+            smActiveTraceAnnounced=true;
+        }
+        const size_t maxReports=final?SmActiveWorkTrace::ReportCapacity:SmActiveWorkTrace::MaxReportsPerDrain;
+        const size_t maxGpu=final?SmActiveWorkTrace::GpuResultCapacity:SmActiveWorkTrace::MaxGpuResultsPerDrain;
+        size_t emittedReports=0,emittedGpu=0;
+        SmActiveWorkTrace::Report report;
+        while(emittedReports<maxReports && smActiveTrace.PopReport(report)) {
+            ++emittedReports;
+            DebugLog::Log("VP SM active window: schema=1 scope=successful_submissions_only omitted_early_failures=1 generation=%llu viewport=%llu epoch=%llu contract=%llu format=%llu domain=%llu policy=%llu continuity=%llu mode=%d native=%d peak_enabled=%d first_tick_ms=%llu last_tick_ms=%llu observed_context_age_ms=%llu context_age_scope=partial new_count=%llu new_valid=%llu new_invalid=%llu new_total_ms=%.3f new_mean_ms=%.3f reuse_count=%llu reuse_valid=%llu reuse_invalid=%llu reuse_total_ms=%.3f reuse_mean_ms=%.3f mean_scope=independent_window_same_osd_predicate new_gpu_requested=%llu reuse_gpu_requested=%llu new_display_budget_known=%llu new_over_display_budget=%llu reuse_display_budget_known=%llu reuse_over_display_budget=%llu report_dropped_total=%llu gpu_result_dropped_total=%llu gpu_tracking_expired_total=%llu gpu_samples_received_total=%llu gpu_samples_invalid_total=%llu gpu_peaks_resolved_late_total=%llu cached_unbound_total=%llu cached_gap_context=gen_viewport_only budget_is_not_drop=1",
+                report.context.generation,report.context.viewport,report.context.processingEpoch,report.context.outputContract,
+                report.context.sourceFormat,report.context.analysisDomain,report.context.policy,report.context.continuity,
+                report.context.subtitleMode,report.context.nativeComposition?1:0,report.context.peakEnabled?1:0,
+                report.firstTickMs,report.lastTickMs,report.contextAgeMs,report.newCount,report.newValidCount,report.newInvalidCount,
+                report.newActiveTotalMs,report.newValidCount?report.newActiveTotalMs/report.newValidCount:0,
+                report.reuseCount,report.reuseValidCount,report.reuseInvalidCount,report.reuseActiveTotalMs,
+                report.reuseValidCount?report.reuseActiveTotalMs/report.reuseValidCount:0,
+                report.newGpuRequested,report.reuseGpuRequested,report.newBudgetKnown,report.newOverBudget,report.reuseBudgetKnown,report.reuseOverBudget,
+                smActiveTrace.ReportDropCount(),smActiveTrace.GpuResultDropCount(),smActiveTrace.PendingEvictedCount(),
+                smActiveTrace.GpuSamplesReceivedCount(),smActiveTrace.InvalidGpuSamplesCount(),smActiveTrace.GpuPeaksResolvedLateCount(),smActiveTrace.UnboundCachedCount());
+            if(report.hasPeakNew)LogSmPeak(report.peakNew,"new");
+            if(report.hasPeakReuse)LogSmPeak(report.peakReuse,"reuse");
+        }
+        SmActiveWorkTrace::GpuResult result;
+        while(emittedGpu<maxGpu && smActiveTrace.PopGpuResult(result)) {
+            ++emittedGpu;
+            if(result.status==SmActiveWorkTrace::GpuStatus::Resolved)LogSmGpu(result.event,result.gpu,"late");
+            else DebugLog::Log("VP SM active GPU: schema=1 generation=%llu source=%llu output=%llu submission=%llu arrival=%s gpu_scope=unknown_tracking_only",
+                result.event.context.generation,result.event.source,result.event.output,result.event.submission,SmGpuStatusName(result.status));
+        }
+    }
+
+    ~Impl()
 	{
+        if(smActiveTraceEnabled) {
+            smActiveTrace.Flush();DrainSmActiveTrace(true);
+            DebugLog::Log("VP SM active trace final: schema=1 report_dropped_total=%llu gpu_result_dropped_total=%llu gpu_tracking_expired_total=%llu gpu_samples_received_total=%llu gpu_samples_invalid_total=%llu gpu_peaks_resolved_late_total=%llu cached_unbound_total=%llu gpu_unavailable_is_not_zero=1",
+                smActiveTrace.ReportDropCount(),smActiveTrace.GpuResultDropCount(),smActiveTrace.PendingEvictedCount(),
+                smActiveTrace.GpuSamplesReceivedCount(),smActiveTrace.InvalidGpuSamplesCount(),smActiveTrace.GpuPeaksResolvedLateCount(),smActiveTrace.UnboundCachedCount());
+        }
         FlushActiveOverrun();
+        if (outputTraceEnabled) outputCorrelationTrace.Flush();
+        if (incidentTraceEnabled) outputIncidentTrace.Flush();
 		if (!externalStateAbandonedForShutdown && !RetireOutput())
 			DebugLog::Log(
 				"VP Renderer retirement: final external-state restoration "
@@ -11921,6 +12058,8 @@ struct LibplaceboVideoRenderer::Impl
                 (latestActivePictureEvidenceClassification == ActivePictureClassification::BAR_CROP_TRUSTED ||
                  latestActivePictureEvidenceClassification == ActivePictureClassification::FULL_RASTER_TRUSTED) &&
                 latestActivePictureEvidenceBounds.SameRectangleAndAxes(nlsGeometry);
+            const bool previousFullRasterObservation = latestActivePictureEvidenceAvailable &&
+                latestActivePictureEvidenceClassification == ActivePictureClassification::FULL_RASTER_TRUSTED;
 			latestActivePictureEvidenceAvailable = evidence.available;
 			latestActivePictureEvidenceClassification = evidence.available
 				? evidence.classification
@@ -11941,15 +12080,11 @@ struct LibplaceboVideoRenderer::Impl
 				latestActivePictureEvidenceBounds.rasterHeight ==
 					analysisSource.height;
 			const bool hadFullRasterAuthority = fullRasterPresentationAuthorityAvailable;
-			fullRasterPresentationAuthorityAvailable =
-				AlphaSourceCrop::UpdateFullRasterPresentationAuthority(
-					fullRasterPresentationAuthorityAvailable,
-					latestActivePictureEvidenceClassification,
-					currentBoundsAreFullRaster, evidence.authorityOrigin);
-			fullRasterPresentationAuthoritySourceGeneration =
-				fullRasterPresentationAuthorityAvailable
-					? analysisSource.generation : 0;
-			if (blackLevelTraceTransitions && !hadFullRasterAuthority && fullRasterPresentationAuthorityAvailable &&
+            // Raw native-full evidence can trigger diagnostics, but cannot
+            // arm presentation authority before the model accepts publication.
+			if (blackLevelTraceTransitions && !hadFullRasterAuthority && !previousFullRasterObservation &&
+                currentBoundsAreFullRaster &&
+                latestActivePictureEvidenceClassification == ActivePictureClassification::FULL_RASTER_TRUSTED &&
 				hadCurrentTrustedCropGeometry && evidence.authorityOrigin == ActivePictureAuthorityOrigin::NATIVE)
 			{
 				// Opt-in source measurements only; never influence authority or crop admission.
@@ -11962,7 +12097,7 @@ struct LibplaceboVideoRenderer::Impl
 					blackLevelTraceSnapshot != previousSnapshot ? "captured" :
 					!blackLevelTraceRemaining ? "budget-exhausted" :
 					traceTick < blackLevelTraceNextTick ? "rate-limited" : "sampling-unavailable";
-				DebugLog::Log("Alpha black-level trigger: schema=1 instance=%s generation=%llu sequence=%llu tick_ms=%llu event=native-full-release prior=%d,%d-%d,%d prior_class=%d prior_origin=%d raw_class=%d raw_proposed=%d,%d-%d,%d raw_trusted=%d,%d-%d,%d result=%s sample=%u remaining=%u policy_effect=none",
+				DebugLog::Log("Alpha black-level trigger: schema=1 instance=%s generation=%llu sequence=%llu tick_ms=%llu event=native-full-observation prior=%d,%d-%d,%d prior_class=%d prior_origin=%d raw_class=%d raw_proposed=%d,%d-%d,%d raw_trusted=%d,%d-%d,%d result=%s sample=%u remaining=%u policy_effect=none",
 					diagnosticInstanceId.c_str(), analysisSource.generation, frameNumber, traceTick,
 					nlsGeometry.left, nlsGeometry.top, nlsGeometry.right, nlsGeometry.bottom,
 					static_cast<int>(nlsGeometryClassification), static_cast<int>(nlsGeometryOrigin),
@@ -12622,9 +12757,6 @@ struct LibplaceboVideoRenderer::Impl
 			else if ((transition.publish || releaseInward) && transition.stable &&
 				!suppressEpisodeBarGeometryMutation)
 			{
-				fullRasterPresentationAuthorityAvailable = AlphaSourceCrop::CommitSparseTransitionPresentationAuthority(
-					fullRasterPresentationAuthorityAvailable, transition);
-				fullRasterPresentationAuthoritySourceGeneration = fullRasterPresentationAuthorityAvailable ? analysisSource.generation : 0;
 				nlsGeometry = transition.bounds;
 				sparseBoundaryStartupGate.OnPublication(analysisSource.generation);
 				nlsGeometryOrigin = transition.authorityOrigin;
@@ -12707,6 +12839,17 @@ struct LibplaceboVideoRenderer::Impl
 				nlsGeometryOrigin = transition.stableAuthorityOrigin;
 				nlsGeometryAvailable = true;
 			}
+            // Refresh only after native model publication/retention has
+            // selected this source's accepted geometry. A rejected raw full
+            // observation cannot bypass the established-aspect gate.
+            fullRasterPresentationAuthorityAvailable =
+                AlphaSourceCrop::HasPublishedFullRasterPresentationAuthority(
+                    nlsGeometryAvailable, nlsGeometry, nlsGeometryClassification,
+                    nlsGeometryOrigin, nlsGeometrySourceGeneration,
+                    analysisSource.generation, analysisSource.width, analysisSource.height);
+            fullRasterPresentationAuthoritySourceGeneration =
+                fullRasterPresentationAuthorityAvailable ? analysisSource.generation : 0;
+
 			// Admission used the old base. Once geometry is adopted, publish its
 			// current pixel certificate and coarse envelope together for rendering.
 			if (nlsGeometryAvailable && nlsGeometrySourceGeneration == analysisSource.generation &&
@@ -13057,7 +13200,9 @@ struct LibplaceboVideoRenderer::Impl
         presentationAttempt.Begin();
         lastRenderPresentationPaused=false;
         const auto renderWorkStarted=SteadyClock::now();
-        const bool traceActiveOverrun=lightweightActiveWorkTrace || criticalPathProbe.Enabled();
+        const uint64_t incidentAttempt=incidentTraceEnabled?++incidentAttemptSerial:0;
+        const bool legacyActiveWorkTrace=lightweightActiveWorkTrace || criticalPathProbe.Enabled() || outputTraceEnabled || incidentTraceEnabled;
+        const bool traceActiveOverrun=legacyActiveWorkTrace || smActiveTraceEnabled;
         double subtitleCueWorkMs=0.0;
         double subtitleReferenceScanMs=0.0, subtitleContinuationSeedMs=0.0;
         unsigned subtitleReferenceSamples=0;
@@ -14193,7 +14338,7 @@ struct LibplaceboVideoRenderer::Impl
 		// Resolve only old query slots and never flush. Drain a small bounded
 		// number if the driver made several available together; stop immediately
 		// at the first unresolved oldest slot.
-		auto resolveGpuTiming = [this, traceActiveOverrun]()
+		auto resolveGpuTiming = [this, legacyActiveWorkTrace]()
 		{
 			for (size_t resolved = 0; resolved < 4; ++resolved)
 			{
@@ -14203,7 +14348,18 @@ struct LibplaceboVideoRenderer::Impl
 				if (resolveResult ==
 					AlphaD3D11FrameGpuTimer::ResolveResult::Resolved)
 				{
-                    if (traceActiveOverrun) RecordActiveOverrunGpu(gpuSample);
+                    if (legacyActiveWorkTrace) RecordActiveOverrunGpu(gpuSample);
+                    if (smActiveTraceEnabled) {
+                        SmActiveWorkTrace::GpuSample observed{};
+                        observed.generation=gpuSample.generation;observed.source=gpuSample.sourceSequence;
+                        observed.submission=gpuSample.submissionSerial;observed.lagFrames=gpuSample.lagFrames;
+                        observed.totalMs=gpuSample.milliseconds;observed.coreMs=gpuSample.coreRenderMilliseconds;
+                        observed.uploadMs=gpuSample.sourceUploadMilliseconds;observed.overlayMs=gpuSample.overlayUploadMilliseconds;
+                        observed.subtitleMs=gpuSample.subtitleBlackMilliseconds+gpuSample.subtitleGeneratedMilliseconds;
+                        smActiveTrace.ResolveGpu(observed);DrainSmActiveTrace();
+                    }
+                    if (outputTraceEnabled) outputCorrelationTrace.ResolveGpu(gpuSample);
+                    if (incidentTraceEnabled) outputIncidentTrace.ResolveGpu(gpuSample);
 					const bool matched = renderLoadMeter.RecordGpuFrame(
 						gpuSample.generation,
 						gpuSample.sourceSequence, gpuSample.submissionSerial,
@@ -15122,6 +15278,7 @@ struct LibplaceboVideoRenderer::Impl
                 subtitlePendingGuard.RememberAccepted(currentSubtitlePreview,subtitleBoxResult,
                     analysisSource,subtitleFrameMs,activeSettings.subtitleHoldMs,
                     &subtitleBoxPresentation.AcceptedCueSeedCertificate());
+            subtitleMeasurementWorker.PublishBackedShadowSeed(currentSubtitlePreview,subtitleBoxResult);
             bool subtitleMoveValid=false,subtitleHookBound=false;
             const auto previousDisplayBounds=subtitlePaddingGuard.DisplayBounds();
             const int previousGlyphHeight=subtitlePaddingGuard.GlyphHeight();
@@ -15710,6 +15867,20 @@ struct LibplaceboVideoRenderer::Impl
             // Only an actual new/revised packet can seal the new conclusion.
             subtitleSourcePreparation.completeForRepeat=currentSubtitleComplete &&
                 (!temporalSubtitleComposition || capturedSubtitlePacketNew);
+            if(cueBoundaryTrialEnabled && completeSubtitleComposition && capturedSubtitlePacketNew) {
+                const auto evidenceStart=SteadyClock::now();
+                const auto evidence=TemporalCueEvidence::Build<TemporalRenderer::CueMixEvidence>(
+                    currentSubtitlePreview,subtitleBoxResult,relocatedSubtitle,sourcePreparationContext,
+                    currentNoCaptionConfirmed,subtitleCompositionSucceeded,currentSubtitleComplete);
+                const double evidenceMs=std::chrono::duration<double,std::milli>(SteadyClock::now()-evidenceStart).count();
+                cueEvidenceTotalMs+=evidenceMs;
+                cueEvidencePeakMs=std::max(cueEvidencePeakMs,evidenceMs);
+                using EvidenceStatus=TemporalRenderer::CueMixEvidence::Status;
+                if(!temporalRenderer.AnnotateCueMixEvidence(sourceSequence,evidence))++cueEvidenceRejected;
+                else if(evidence.status==EvidenceStatus::Present)++cueEvidencePresent;
+                else if(evidence.status==EvidenceStatus::ConfirmedAbsent)++cueEvidenceAbsent;
+                else ++cueEvidenceUnknown;
+            }
         }
         sourcePreparationReceipt.Commit(sourcePreparationContext,true,
             subtitleSourcePreparation.completeForRepeat);
@@ -15723,6 +15894,9 @@ struct LibplaceboVideoRenderer::Impl
         // Capture metadata even while buffering; the selected output may be an
         // older packet by the time a source pass is finally rendered.
         temporalRenderer.AnnotateHdrSource(sourceSequence,image,frameDvLuminance);
+        uint64_t preFallbackSource = sourceSequence;
+        const TemporalPresentationSnapshot* incidentFloorFact=nullptr;
+        bool incidentFloorMapping=false;
         bool temporalSkipPresentation = temporalRenderer.Active() && temporalRenderer.skipOutput;
         if (temporalRenderer.Active()) {
             if (!temporalLedgerWasActive || temporalLedgerGeneration!=frameGeneration ||
@@ -15746,13 +15920,24 @@ struct LibplaceboVideoRenderer::Impl
         if (temporalRenderer.Active()) {
             if (vpOwnedSwapchain) {
                 DXGI_SWAP_CHAIN_DESC1 description{};
-                if (FAILED(vpOwnedSwapchain->GetDesc1(&description))) return true;
+                if (FAILED(vpOwnedSwapchain->GetDesc1(&description))) {
+                    if (incidentTraceEnabled) outputIncidentTrace.ObserveUnsubmitted(frameGeneration,viewportRequestSerial,
+                        sourceSequence,videoFrame.GetCounter(),incidentAttempt,4,1,0,GetTickCount64());
+                    return true;
+                }
                 temporalOutputWidth=static_cast<int>(description.Width);
                 temporalOutputHeight=static_cast<int>(description.Height);
                 temporalOutputContract=static_cast<uint64_t>(description.Format);
-            } else if (!pl_swapchain_resize(swapchain,&temporalOutputWidth,&temporalOutputHeight))
+            } else if (!pl_swapchain_resize(swapchain,&temporalOutputWidth,&temporalOutputHeight)) {
+                if (incidentTraceEnabled) outputIncidentTrace.ObserveUnsubmitted(frameGeneration,viewportRequestSerial,
+                        sourceSequence,videoFrame.GetCounter(),incidentAttempt,4,2,0,GetTickCount64());
                 return true;
-            if (temporalOutputWidth<=0 || temporalOutputHeight<=0) return true;
+            }
+            if (temporalOutputWidth<=0 || temporalOutputHeight<=0) {
+                if (incidentTraceEnabled) outputIncidentTrace.ObserveUnsubmitted(frameGeneration,viewportRequestSerial,
+                        sourceSequence,videoFrame.GetCounter(),incidentAttempt,4,3,0,GetTickCount64());
+                return true;
+            }
             displayRefreshRate.RecordDrawnRaster(temporalOutputWidth,temporalOutputHeight);
             const auto foldContract=[&](uint64_t value) {
                 temporalOutputContract^=value; temporalOutputContract*=1099511628211ULL;
@@ -15895,6 +16080,32 @@ struct LibplaceboVideoRenderer::Impl
                 worker.detectElapsedMs,worker.detectPeakMs,worker.refreshes,
                 worker.completedJobs?worker.queueWaitMs/worker.completedJobs:0,worker.queueWaitPeakMs,
                 worker.pending,worker.active?1:0,worker.ready,worker.dropped,worker.requestMisses);
+            if (outputTraceEnabled) {
+                DebugLog::Log("VP subtitle worker detail: schema=1 window_s=%.3f generation=%llu through_source=%llu mode=%d overlap_passes=%llu overlap_sum_ms=%.3f overlap_peak_ms=%.3f widened_passes=%llu widened_sum_ms=%.3f widened_peak_ms=%.3f finite_card_reuses=%llu physical_regroup_attempts=%llu physical_regroup_completed=%llu physical_regroup_sum_ms=%.3f physical_regroup_peak_ms=%.3f guard_regroup_attempts=%llu guard_regroup_completed=%llu guard_regroup_sum_ms=%.3f guard_regroup_peak_ms=%.3f timing=elapsed_worker subsets_overlap_do_not_sum",
+                    seconds, static_cast<unsigned long long>(frameGeneration),
+                    static_cast<unsigned long long>(sourceSequence), static_cast<int>(subtitlePreviewMode),
+                    static_cast<unsigned long long>(worker.overlapPasses),worker.overlapElapsedMs,worker.overlapPeakMs,
+                    static_cast<unsigned long long>(worker.widenedPasses),worker.widenedElapsedMs,worker.widenedPeakMs,
+                    static_cast<unsigned long long>(worker.finiteCardReuses),
+                    static_cast<unsigned long long>(worker.physicalRegroupAttempts),static_cast<unsigned long long>(worker.physicalRegroupCompleted),
+                    worker.physicalRegroupElapsedMs,worker.physicalRegroupPeakMs,
+                    static_cast<unsigned long long>(worker.guardRegroupAttempts),static_cast<unsigned long long>(worker.guardRegroupCompleted),
+                    worker.guardRegroupElapsedMs,worker.guardRegroupPeakMs);
+            }
+            {char topology[2]{};
+                if(GetEnvironmentVariableA("VP_SUBTITLE_TOPOLOGY_REUSE",topology,sizeof(topology))==1 && topology[0]=='1')
+                    DebugLog::Log("VP subtitle topology reuse: schema=1 window_s=%.3f hits=%llu misses=%llu compared_cells=%llu budget_skips=%llu scope=current_mask_component_traversal",
+                        seconds,worker.topologyReuseHits,worker.topologyReuseMisses,worker.topologyComparedCells,worker.topologyBudgetSkips);
+            }
+            if(SubtitleMeasurementWorker::BackedShadowEnabled())
+                DebugLog::Log("VP backed subtitle shadow: schema=1 window_s=%.3f checks=%llu matches=%llu changed=%llu unknown=%llu samples=%llu seed_builds=%llu seed_failures=%llu published=%llu mailbox_drops=%llu max_seed_gap=%llu full_agree=%llu full_missing=%llu full_different=%llu full_panel_different=%llu aperture_unknown=%llu context_changes=%llu discontinuities=%llu first_source=%llu last_source=%llu check_sum_ms=%.3f check_peak_ms=%.3f seed_sum_ms=%.3f seed_peak_ms=%.3f full_grouping_skipped=0 authority=none",
+                    seconds,worker.shadowChecks,worker.shadowMatches,worker.shadowChanged,worker.shadowUnknown,
+                    worker.shadowSamples,worker.shadowSeedBuilds,worker.shadowSeedFailures,worker.shadowPublished,
+                    worker.shadowMailboxDrops,worker.shadowMaxSeedGap,worker.shadowFullAgree,worker.shadowFullMissing,
+                    worker.shadowFullDifferent,worker.shadowFullPanelDifferent,worker.shadowApertureUnknown,
+                    worker.shadowContextChanges,worker.shadowDiscontinuities,worker.shadowFirstSource,worker.shadowLastSource,
+                    worker.shadowCheckMs,worker.shadowCheckPeakMs,
+                    worker.shadowSeedMs,worker.shadowSeedPeakMs);
             for(int mode=0;mode<2;++mode) {
                 DEBUGLOG_ENHANCED("SUBTITLE PERFORMANCE GPU: schema=2 window_s=%.3f mode=%s composition_attempts=%llu attempt_cpu_avg_ms=%.3f gpu_samples=%llu gpu_avg_ms=%.3f gpu_peak_ms=%.3f timing=async_stage sampled=alternating_frames included_in_gpu_frame_total=1",
                     seconds,mode?"generated_gray":"black",subtitlePerf.compose[mode],subtitlePerf.compose[mode]?subtitlePerf.composeCpu[mode]/subtitlePerf.compose[mode]:0,
@@ -16284,20 +16495,8 @@ struct LibplaceboVideoRenderer::Impl
                 if (hdrTrustedPicture) *hdrTrustedPicture = {};
                 return;
             }
-			if (SubtitlePreviewRequiresFullRaster(subtitlePreviewMode) || subtitlePreparationFallback)
-            {
-                source.crop = {0.0f,0.0f,static_cast<float>(width),static_cast<float>(height)};
-                renderParams.hooks=nullptr; renderParams.num_hooks=0;
-                const AlphaSourceCrop::PresentationRect available = {
-                    target.crop.x0,target.crop.y0,target.crop.x1,target.crop.y1};
-                const auto fit=AlphaSourceCrop::FitAspect(static_cast<double>(width)/height,
-                    available,AlphaSourceCrop::VerticalPictureAlignment::CENTER);
-                if(fit.valid) target.crop={static_cast<float>(fit.picture.left),static_cast<float>(fit.picture.top),
-                    static_cast<float>(fit.picture.right),static_cast<float>(fit.picture.bottom)};
-                if(trustedActivePicture) *trustedActivePicture=false;
-                if(hdrTrustedPicture) *hdrTrustedPicture={};
-                return;
-            }
+            // Subtitle style/readiness controls its layer only. It cannot
+            // replace native movie framing, NLS hooks or the target rectangle.
 
 			if (trustedActivePicture)
 				*trustedActivePicture = false;
@@ -16444,8 +16643,7 @@ struct LibplaceboVideoRenderer::Impl
                 SameSubtitlePresentationContext(submittedQualifiedCaption.proof.identity,subtitleIdentity) &&
                 subtitleSourcePreparation.unknownHoldProofSequence==submittedQualifiedCaption.proof.identity.acceptedSequence &&
                 SameSubtitlePresentationBounds(subtitleSourcePreparation.ownershipBase,effectiveGeometry);
-            const auto unknownCaptionHold=cachedUnknown ? subtitleSourcePreparation.unknownHoldDecision :
-                EvaluateQualifiedSubtitleUnknownHold(analysisSource,latestCropRetentionEvidence,unknownInput);
+            const QualifiedSubtitleUnknownHoldDecision unknownCaptionHold;
             if(samePreparedSource && !cachedUnknown) {
                 subtitleSourcePreparation.unknownHoldDecision=unknownCaptionHold;
                 subtitleSourcePreparation.unknownHoldProofSequence=submittedQualifiedCaption.proof.identity.acceptedSequence;
@@ -16460,14 +16658,7 @@ struct LibplaceboVideoRenderer::Impl
                     unknownCaptionHold.bounds.left,unknownCaptionHold.bounds.top,unknownCaptionHold.bounds.right,unknownCaptionHold.bounds.bottom);
             }
             const bool suppressCaptionPresentation=relocatedCaptionQualified || unknownCaptionHold.retained;
-            if(unknownCaptionHold.retained) {
-                // Unknown removes an unqualified presentation proposal; it is
-                // NOT a positive pixel-safe measurement. Native evidence stays
-                // raw and the explicit submitted owner below grants no vote.
-                presentationView.envelope={};
-                presentationView.currentBounds=effectiveGeometry;
-                presentationView.retention.outwardVisibleBoundsAvailable=false;
-            }
+
             const bool presentationRetentionEvaluated=!unknownCaptionHold.retained &&
                 latestActivePicturePresentationRetentionEvaluated;
             const auto& presentationRetention=presentationView.retention;
@@ -17575,31 +17766,7 @@ releaseDriftBaseRetention =
 					cropInput.submittedScopeContinuityRetention = true;
 				}
 			}
-            const bool protectedCaptionFit = !suppressCaptionPresentation && inwardCaptionProtected && configuredScreenActive &&
-                effectiveGeometryAvailable && effectiveGeometrySourceGeneration == frameGeneration &&
-                CurrentInwardCaptionProtection(frameGeneration, sourceSequence,
-                    viewportRequestSerial, effectiveGeometry) &&
-                !cropInput.movingPictureTransition && !nearBlackEpisodeFullRaster;
-            if (protectedCaptionFit)
-            {
-                // The candidate proof includes every picture and caption pixel.
-                // Use the existing bounded-fit policy, never a prematurely
-                // confirmed translation or a crop of the caption itself.
-                cropInput.verticalTranslationActive = false;
-                cropInput.verticalTranslationConfirmationPending = false;
-                cropInput.verticalFitConfirmationPending = false;
-                cropInput.verticalTranslationBaseRetentionActive = false;
-                cropInput.verticalTranslationEngageBaseRetentionActive = false;
-                cropInput.outwardPresentationActive = true;
-                cropInput.outwardExpansionAvailable = true;
-                cropInput.outwardExpansion = inwardCaptionEvidence.protectedBounds;
-                cropInput.outwardExpansionSourceGeneration = frameGeneration;
-                cropInput.currentVisibleBoundsAvailable = true;
-                cropInput.currentVisibleBase = effectiveGeometry;
-                cropInput.currentVisibleSourceGeneration = frameGeneration;
-                cropInput.currentVisibleSourceSequence = sourceSequence;
-                cropInput.currentVisibleBounds = inwardCaptionEvidence.protectedBounds;
-            }
+            // Subtitle layout must never change movie crop, aspect or fill.
             // Relocation success is deliberately absent from crop authority.
             // The same raw-source policy protects Classic, reconstructed and solid captions.
             // Fill enables analysis, not unconditional black-bar removal. Decide
@@ -17612,34 +17779,6 @@ releaseDriftBaseRetention =
             // recovery, authority and final prior-admission checks remain.
             RouteAdvancedMovingPictureHold(cropInput, subtitlePreviewMode);
 
-            // A first crop cannot translate away real picture pixels merely to
-            // reveal a caption in one bar. When the current subtitle worker has
-            // independently confirmed that caption, acquire a bounded picture
-            // plus caption fit instead. Unrelated visible pixels still veto it.
-            AlphaSourceCrop::CaptionBoundedFitAcquisitionInput captionFitInput;
-            captionFitInput.crop = &cropInput;
-            captionFitInput.captionBounds = currentConfirmedCaptionBounds;
-            captionFitInput.captionSourceGeneration = frameGeneration;
-            captionFitInput.captionSourceSequence = sourceSequence;
-            captionFitInput.captionConfirmed = !suppressCaptionPresentation && currentConfirmedCaptionAvailable;
-            captionFitInput.initialAcquisition = !AlphaSourceCrop::HasCurrentCropPresentationAdmission(
-                cropPresentationAdmission, cropInput, viewportRequestSerial);
-            captionFitInput.translationProposed = cropInput.verticalTranslationActive;
-            const auto captionFitAcquisition =
-                AlphaSourceCrop::BuildCaptionBoundedFitAcquisition(captionFitInput);
-            const auto captionTranslationInput = cropInput;
-            if (captionFitAcquisition.available)
-            {
-                cropInput.verticalTranslationActive = false;
-                cropInput.verticalTranslationConfirmationPending = false;
-                cropInput.verticalFitConfirmationPending = false;
-                cropInput.verticalTranslationBaseRetentionActive = false;
-                cropInput.verticalTranslationEngageBaseRetentionActive = false;
-                cropInput.outwardPresentationActive = true;
-                cropInput.outwardExpansionAvailable = true;
-                cropInput.outwardExpansion = captionFitAcquisition.bounds;
-                cropInput.outwardExpansionSourceGeneration = frameGeneration;
-            }
 			AlphaSourceCrop::PresentationRecoveryInput recoveryInput;
 			recoveryInput.previous = cropPresentationRecovery;
 			recoveryInput.previousAdmission = cropPresentationAdmission;
@@ -17661,74 +17800,6 @@ releaseDriftBaseRetention =
 			recoveryInput.presentationEpoch = viewportRequestSerial;
 			recoveryInput.currentTick = episodeInput.currentTick;
 			recoveryInput.framesPerSecond = episodeInput.framesPerSecond;
-            // Inspection completion and presentation ownership have different
-            // jobs. Only independently current caption/UI evidence can certify
-            // a new FIT around this native picture; raw dense geometry cannot.
-            const auto sameNative=[&](const ActivePictureBounds& a,const ActivePictureBounds& b) {
-                return a.left==b.left && a.top==b.top && a.right==b.right && a.bottom==b.bottom &&
-                    a.rasterWidth==b.rasterWidth && a.rasterHeight==b.rasterHeight &&
-                    a.trustedBarAxes==b.trustedBarAxes;
-            };
-            const auto qualifyFit=[&](AlphaSourceCrop::ConfirmedFitOwnershipOrigin origin,
-                const ActivePictureBounds& approved,const ActivePictureBounds& occupied,
-                bool captionPaddingBounded=false) {
-                AlphaSourceCrop::ConfirmedFitOwnershipInput proof;
-                proof.origin=origin; proof.current=true; proof.confirmed=true;
-                proof.nativeBase=cropInput.geometry; proof.approvedBounds=approved;
-                proof.evidenceBounds=occupied; proof.sourceGeneration=frameGeneration;
-                proof.sourceSequence=sourceSequence; proof.presentationEpoch=viewportRequestSerial;
-                proof.upperContent=scopeCurrentVerticalContent.upperContent;
-                proof.lowerContent=scopeCurrentVerticalContent.lowerContent;
-                proof.upperOverlayLike=scopeCurrentVerticalDecision.upperOverlayLike;
-                proof.lowerOverlayLike=scopeCurrentVerticalDecision.lowerOverlayLike;
-                proof.horizontalPadding=std::max(8,width/160)+scopeSubtitlePaddingPixels;
-                proof.verticalPadding=std::max(8,height/90)+scopeSubtitlePaddingPixels;
-                if (captionPaddingBounded && currentCaptionFitPhysicalBaseAvailable &&
-                    sameNative(currentCaptionFitPhysicalBase,cropInput.geometry))
-                    return AlphaSourceCrop::QualifyCaptionFitWithinPadding(proof,
-                        std::max(8,width/160)+scopeSubtitlePaddingPixels,
-                        std::max(8,height/90)+scopeSubtitlePaddingPixels,captionFitPhysicalEvidence);
-                return captionPaddingBounded
-                    ? AlphaSourceCrop::QualifyCaptionFitWithinPadding(proof,
-                        std::max(8,width/160)+scopeSubtitlePaddingPixels,
-                        std::max(8,height/90)+scopeSubtitlePaddingPixels)
-                    : AlphaSourceCrop::QualifyConfirmedFitOwnership(proof);
-            };
-            if (captionFitAcquisition.available)
-                recoveryInput.confirmedFitOwnership=qualifyFit(
-                    AlphaSourceCrop::ConfirmedFitOwnershipOrigin::CURRENT_CAPTION,
-                    captionFitAcquisition.bounds,currentConfirmedCaptionBounds);
-            else if (protectedCaptionFit)
-                recoveryInput.confirmedFitOwnership=qualifyFit(
-                    AlphaSourceCrop::ConfirmedFitOwnershipOrigin::CURRENT_CAPTION,
-                    inwardCaptionEvidence.protectedBounds,inwardCaptionEvidence.protectedBounds);
-            else if (!suppressCaptionPresentation && currentMeasuredCaptionAvailable &&
-                currentConfirmedCaptionAvailable && currentCaptionFitWorkerProof &&
-                (sameNative(currentCaptionFitWorkerBase,cropInput.geometry) ||
-                 (currentCaptionFitPhysicalBaseAvailable && sameNative(currentCaptionFitPhysicalBase,cropInput.geometry))) &&
-                confirmedCurrentVerticalFit && outwardExpansionAvailable)
-                recoveryInput.confirmedFitOwnership=qualifyFit(
-                    AlphaSourceCrop::ConfirmedFitOwnershipOrigin::CURRENT_CAPTION,
-                    outwardExpansion,currentConfirmedCaptionBounds,true);
-            if (!recoveryInput.confirmedFitOwnership.available && confirmedCurrentVerticalFit &&
-                subtitleBarAnalysisCompleted && scopeCurrentVerticalGeneration==frameGeneration &&
-                scopeCurrentVerticalSequence==sourceSequence &&
-                sameNative(scopeCurrentVerticalBase,cropInput.geometry)) {
-                AlphaSourceCrop::PresentationEnvelopeGeometryInput ui;
-                ui.trustedPicture=cropInput.geometry;
-                ui.observedContent=scopeCurrentVerticalBounds; ui.observedContentAvailable=true;
-                ui.expandTop=scopeCurrentVerticalContent.upperContent;
-                ui.expandBottom=scopeCurrentVerticalContent.lowerContent;
-                ui.horizontalPadding=std::max(8,width/160)+scopeSubtitlePaddingPixels;
-                ui.verticalPadding=std::max(8,height/90)+scopeSubtitlePaddingPixels;
-                const auto approved=AlphaSourceCrop::BuildPresentationEnvelope(ui);
-                if (approved.valid && approved.expanded)
-                    recoveryInput.confirmedFitOwnership=qualifyFit(
-                        scopeSubtitleFit
-                            ? AlphaSourceCrop::ConfirmedFitOwnershipOrigin::CURRENT_UI_OVERLAY
-                            : AlphaSourceCrop::ConfirmedFitOwnershipOrigin::CURRENT_BAR_CONTENT,
-                        approved.bounds,scopeCurrentVerticalBounds);
-            }
 			// A current contained observation can retire only the obsolete inspection
 			// latch. It does not bypass recovery proof or establish new crop authority.
 			const bool currentContainedInspectionRetention =
@@ -17800,14 +17871,6 @@ releaseDriftBaseRetention =
 			recoveryInput.crop = cropInput;
 			recoveryInput.candidate = cropDecision;
 			recoveryInput.confirmedPresentationResolved = episodeDecision.releasedToTrustedCrop ||
-                (captionFitAcquisition.available && cropDecision.applyCrop &&
-                 cropDecision.owner == AlphaSourceCrop::DecisionOwner::OUTWARD_FIT &&
-                 ActivePictureBoundsContain(cropDecision.sourceBounds,
-                     captionFitAcquisition.bounds)) ||
-                (protectedCaptionFit && cropDecision.applyCrop &&
-                 cropDecision.owner == AlphaSourceCrop::DecisionOwner::OUTWARD_FIT &&
-                 ActivePictureBoundsContain(cropDecision.sourceBounds,
-                    inwardCaptionEvidence.protectedBounds)) ||
 				(episodeInput.measurementCurrent && cropDecision.applyCrop &&
 				 ((cropDecision.owner == AlphaSourceCrop::DecisionOwner::OUTWARD_FIT &&
 				   confirmedCurrentVerticalFit) ||
@@ -17885,7 +17948,7 @@ releaseDriftBaseRetention =
             coldCaptionInput.sceneBoundary = episodeInput.sceneBoundary;
             coldCaptionInput.cadenceRepeat = cadenceRepeat;
             coldCaptionInput.framesPerSecond = episodeInput.framesPerSecond;
-            const auto coldCaptionDecision = AlphaSourceCrop::BuildColdMaskedCaptionPresentation(coldCaptionInput);
+            const AlphaSourceCrop::ColdMaskedCaptionPresentationDecision coldCaptionDecision;
             // Capture the actual inputs at both bounded-presentation decisions.
             // These are snapshots, not claims that a particular bit alone caused
             // rejection. Reuse already computed evidence; never inspect pixels here.
@@ -17927,202 +17990,95 @@ releaseDriftBaseRetention =
                 AnalysisTraceText(gate.detail, "v1 flags=bounded,scope,cold,held,released,clean c0=translate,trans_wait,fit_wait,inspect,fail,full,moving,no_obs c1=proof,caption,measured,absent,obs,retention,safe,bands,outward,native,scene");
                 AnalysisDiagnosticTrace::Emit(gate);
             }
-            // Source-rate clean votes are evidence only. Display ownership changes
-            // below only after the selected output has actually been submitted.
-            nearBlackPresentationEpisode = coldCaptionDecision.episodeState;
-            if (coldCaptionDecision.available)
-            {
-                cropDecision = coldCaptionDecision.presentation;
-                if (coldCaptionDecision.nativeCleanBase)
-                {
-                    // The seven current native samples are the acquisition
-                    // witness for this saved physical contract. The raw
-                    // near-black observation remains provisional by design.
-                    cropInput.latestObservationSupportsCrop = true;
-                }
-                if (coldCaptionDecision.held && scopeSubtitleFit &&
-                    !cropPresentationRecovery.active)
-                {
-                    const auto retainedPose =
-                        AlphaSourceCrop::RetainColdTranslatedPresentation(
-                            coldCaptionDecision, episodeInput,
-                            cropPresentationAdmission, retentionTranslation,
-                            captionTranslationInput);
-                    if (retainedPose.owner ==
-                        AlphaSourceCrop::DecisionOwner::VERTICAL_TRANSLATION)
-                    {
-                        cropDecision = retainedPose;
-                        cropInput = captionTranslationInput;
-                        cropInput.nearBlackEpisodeFullRaster = false;
-                        cropInput.nearBlackEpisodeRetainCrop = false;
-                    }
-                }
-                temporalPolicyColdMaskedProposalMode = nearBlackPresentationEpisode.mode;
-                temporalPolicyColdMaskedProposalEntry =
-                    nearBlackPresentationEpisode.entryTrustedCrop;
-                temporalPolicyColdMaskedProposalEntryAvailable =
-                    nearBlackPresentationEpisode.entryTrustedCropAvailable;
-                temporalPolicyColdMaskedEpisodeStart =
-                    nearBlackPresentationEpisode.mode ==
-                        AlphaSourceCrop::NearBlackPresentationMode::FULL_RASTER
-                        ? nearBlackPresentationEpisode.fullRasterStartedSourceSequence
-                        : nearBlackPresentationEpisode.startedSourceSequence;
-                temporalPolicyColdMaskedBase = cropInput.geometry;
-                temporalPolicyColdMaskedPresentedSequence = sourceSequence;
-            }
 			auto admissionDecision = AlphaSourceCrop::AdmitCropPresentation(
                 cropPresentationAdmission, cropInput, cropDecision, viewportRequestSerial);
-            if (coldCaptionDecision.held && !admissionDecision.blocked &&
-                admissionDecision.presentation.owner ==
-                    AlphaSourceCrop::DecisionOwner::VERTICAL_TRANSLATION)
-            {
-                temporalPolicyColdMaskedRelease = 1;
-                temporalPolicyColdMaskedCandidate = false;
-                temporalPolicyColdMaskedBounds = coldCaptionDecision.presentation.sourceBounds;
-                temporalPolicyColdMaskedProofSequence =
-                    nearBlackPresentationEpisode.boundedPresentationSequence;
-                temporalPolicyColdMaskedTranslatedBounds =
-                    admissionDecision.presentation.sourceBounds;
-                temporalPolicyColdMaskedTranslationPixels =
-                    admissionDecision.presentation.verticalTranslationPixels;
-            }
-            if (coldCaptionDecision.releasedToBase && !admissionDecision.blocked &&
-                admissionDecision.presentation.applyCrop &&
-                admissionDecision.presentation.owner == AlphaSourceCrop::DecisionOwner::TRUSTED_CROP)
-            {
-                temporalPolicyColdMaskedRelease = 2;
-                temporalPolicyColdMaskedPresentedSequence = sourceSequence;
 
-            }
-            if (coldCaptionDecision.available && !admissionDecision.blocked &&
-                admissionDecision.presentation.applyCrop &&
-                admissionDecision.presentation.owner == AlphaSourceCrop::DecisionOwner::OUTWARD_FIT)
-            {
-                temporalPolicyColdMaskedCandidate = true;
-                temporalPolicyColdMaskedBounds = admissionDecision.presentation.sourceBounds;
-                temporalPolicyColdMaskedProofSequence = coldCaptionDecision.held
-                    ? nearBlackPresentationEpisode.boundedPresentationSequence : sourceSequence;
-                temporalPolicyColdMaskedPresentedSequence = sourceSequence;
 
-                DebugLog::Log("Alpha cold masked caption: generation=%llu sequence=%llu epoch=%llu picture=%d,%d-%d,%d caption=%d,%d-%d,%d display=%d,%d-%d,%d reason=\"admitted current native and caption envelope\"",
-                    frameGeneration, sourceSequence, viewportRequestSerial,
-                    coldStrictWorkerPicture.left, coldStrictWorkerPicture.top,
-                    coldStrictWorkerPicture.right, coldStrictWorkerPicture.bottom,
-                    currentConfirmedCaptionBounds.left, currentConfirmedCaptionBounds.top,
-                    currentConfirmedCaptionBounds.right, currentConfirmedCaptionBounds.bottom,
-                    admissionDecision.presentation.sourceBounds.left, admissionDecision.presentation.sourceBounds.top,
-                    admissionDecision.presentation.sourceBounds.right, admissionDecision.presentation.sourceBounds.bottom);
-            }
-            if (coldCaptionDecision.available && !admissionDecision.blocked &&
-                admissionDecision.presentation.owner == AlphaSourceCrop::DecisionOwner::OUTWARD_FIT &&
-                scopeSubtitleFit && captionTranslationInput.verticalTranslationActive &&
-                !cropPresentationRecovery.active)
-            {
-                // Existing completion checks target ownership, routed pose,
-                // lifetime and caption coverage before admitting translation.
-                auto translatedInput = captionTranslationInput;
-                translatedInput.nearBlackEpisodeFullRaster = false;
-                translatedInput.nearBlackEpisodeRetainCrop = false;
-                auto coldHandoff = captionFitInput;
-                coldHandoff.crop = &translatedInput;
-                coldHandoff.initialAcquisition = true;
-                coldHandoff.translationProposed = true;
-                std::string coldHandoffReason;
-                const auto completed = AlphaSourceCrop::CompleteCaptionAcquisitionTranslation(
-                    coldHandoff, admissionDecision, establishedTranslation,
-                    viewportRequestSerial, episodeInput.currentTick, &coldHandoffReason);
-                if (completed.presentation.owner ==
-                    AlphaSourceCrop::DecisionOwner::VERTICAL_TRANSLATION)
-                {
-                    cropInput = translatedInput;
-                    admissionDecision = completed;
-                    cropDecision = completed.presentation;
-                    temporalPolicyColdMaskedCandidate = false;
-                    temporalPolicyColdMaskedRelease = 1;
-                    // The admitted fit remains a pixel-safe fallback when the
-                    // selected translated output is committed during raw darkness.
-                    temporalPolicyColdMaskedBounds =
-                        coldCaptionDecision.presentation.sourceBounds;
-                    temporalPolicyColdMaskedProofSequence = coldCaptionDecision.held
-                        ? nearBlackPresentationEpisode.boundedPresentationSequence
-                        : sourceSequence;
-                    temporalPolicyColdMaskedTranslatedBounds =
-                        completed.presentation.sourceBounds;
-                    temporalPolicyColdMaskedTranslationPixels =
-                        completed.presentation.verticalTranslationPixels;
-                    temporalPolicyColdMaskedPresentedSequence = sourceSequence;
 
-                }
-            }
-            if (captionFitAcquisition.available)
-            {
-                // Preserve inspection/recovery changes; restore only fields the
-                // temporary caption-fit branch changed. Never publish its size.
-                auto translatedInput = cropInput;
-                translatedInput.verticalTranslationActive = captionTranslationInput.verticalTranslationActive;
-                translatedInput.verticalTranslationConfirmationPending = captionTranslationInput.verticalTranslationConfirmationPending;
-                translatedInput.verticalFitConfirmationPending = captionTranslationInput.verticalFitConfirmationPending;
-                translatedInput.verticalTranslationBaseRetentionActive = captionTranslationInput.verticalTranslationBaseRetentionActive;
-                translatedInput.verticalTranslationEngageBaseRetentionActive = captionTranslationInput.verticalTranslationEngageBaseRetentionActive;
-                translatedInput.outwardPresentationActive = captionTranslationInput.outwardPresentationActive;
-                translatedInput.outwardExpansionAvailable = captionTranslationInput.outwardExpansionAvailable;
-                translatedInput.outwardExpansion = captionTranslationInput.outwardExpansion;
-                translatedInput.outwardExpansionSourceGeneration = captionTranslationInput.outwardExpansionSourceGeneration;
-                auto handoffInput = captionFitInput;
-                handoffInput.crop = &translatedInput;
-                std::string handoffReason = "recovery-active";
-                const auto completed = cropPresentationRecovery.active ? admissionDecision :
-                    AlphaSourceCrop::CompleteCaptionAcquisitionTranslation(
-                        handoffInput, admissionDecision, establishedTranslation, viewportRequestSerial,
-                        episodeInput.currentTick, &handoffReason);
-                DebugLog::Log("Alpha caption acquisition handoff: generation=%llu sequence=%llu epoch=%llu accepted=%d reason=\"%s\" recovery=%d owner_sequence=%llu owner_generation=%llu target=%.3f routed=%d drift=%d interval=%d start=%.3f end=%.3f pose=%.3f competing=%d auto=%d screen=%d fixed=%d nls=%d inward=%d fail_open=%d fit=%d invalid_expansion=%d picture_handoff=%d side_content=%d/%d side_expansion=%d/%d moving=%d/%d base=%d,%d-%d,%d trusted=%d,%d-%d,%d",
-                    frameGeneration, sourceSequence, viewportRequestSerial,
-                    completed.presentation.owner == AlphaSourceCrop::DecisionOwner::VERTICAL_TRANSLATION ? 1 : 0,
-                    handoffReason.c_str(), cropPresentationRecovery.active ? 1 : 0,
-                    establishedTranslation.presentation.sourceSequence, establishedTranslation.sourceGeneration,
-                    static_cast<double>(establishedTranslation.presentation.translationPixels), verticalTranslationPixels,
-                    establishedTranslation.engagingTranslation ? 1 : 0, establishedTranslation.engageIntervalAvailable ? 1 : 0,
-                    static_cast<double>(establishedTranslation.engageStartTranslationPixels),
-                    static_cast<double>(establishedTranslation.engageTargetTranslationPixels),
-                    static_cast<double>(establishedTranslation.engageAppliedTranslationPixels),
-                    establishedTranslation.competingPresentation ? 1 : 0, automaticSourceCrop ? 1 : 0,
-                    configuredScreenActive ? 1 : 0, fixedCropAspectConfigured ? 1 : 0, nlsRequested ? 1 : 0,
-                    inwardCaptionProtected ? 1 : 0, verticalFailOpen ? 1 : 0, verticalFitActive ? 1 : 0,
-                    outwardExpansionInvalid ? 1 : 0, pictureTransitionHandoff.active ? 1 : 0,
-                    leftBarContentActive ? 1 : 0, rightBarContentActive ? 1 : 0,
-                    currentDetectorLeftExpansion ? 1 : 0, currentDetectorRightExpansion ? 1 : 0,
-                    movingPictureTransition.active ? 1 : 0, movingPictureTransition.awaitingPublication ? 1 : 0,
-                    establishedTranslation.base.left, establishedTranslation.base.top,
-                    establishedTranslation.base.right, establishedTranslation.base.bottom,
-                    cropInput.geometry.left, cropInput.geometry.top, cropInput.geometry.right, cropInput.geometry.bottom);
-                if (completed.presentation.owner == AlphaSourceCrop::DecisionOwner::VERTICAL_TRANSLATION)
-                {
-                    cropInput = translatedInput;
-                    admissionDecision = completed;
-                    cropDecision = completed.presentation;
-                }
-            }
+
+
             recoveryInput.crop = cropInput;
-            // Cold caption proof runs after generic recovery. Carry only its
-            // exact successfully admitted FIT into the final ownership check;
-            // a late raw-pixel/recovery envelope must not inherit confirmation.
-            if (coldCaptionDecision.available && !admissionDecision.blocked &&
-                admissionDecision.presentation.applyCrop &&
-                admissionDecision.presentation.owner == AlphaSourceCrop::DecisionOwner::OUTWARD_FIT &&
-                coldCaptionDecision.presentation.owner == AlphaSourceCrop::DecisionOwner::OUTWARD_FIT &&
-                sameBounds(admissionDecision.presentation.sourceBounds,
-                    coldCaptionDecision.presentation.sourceBounds))
-            {
-                recoveryInput.candidate = admissionDecision.presentation;
-                recoveryInput.confirmedPresentationResolved = true;
-                if (!coldCaptionDecision.held)
-                    recoveryInput.confirmedFitOwnership=qualifyFit(
-                        AlphaSourceCrop::ConfirmedFitOwnershipOrigin::CURRENT_CAPTION,
-                        coldCaptionDecision.presentation.sourceBounds,
-                        coldCaptionDecision.presentation.sourceBounds);
-            }
+            AlphaSourceCrop::UncertainPictureTrace uncertainTrace;
+            bool traceUncertain = false;
+            const bool traceEligible = uncertainPictureTraceEnabled && recoveryInput.globalNearBlack;
             const auto uncertainPicture = AlphaSourceCrop::ResolveUncertainPicturePresentation(
-                recoveryInput, admissionDecision.presentation);
+                recoveryInput, admissionDecision.presentation, traceEligible ? &uncertainTrace : nullptr);
+            if (traceEligible) {
+                const auto& selected = uncertainPicture.presentation;
+                const bool changed = !uncertainPictureTracePreviousAvailable ||
+                    uncertainPictureTracePreviousGeneration != recoveryInput.crop.frameSourceGeneration ||
+                    uncertainPictureTracePreviousEpoch != recoveryInput.presentationEpoch ||
+                    uncertainPictureTracePreviousRetained != uncertainPicture.retained ||
+                    uncertainPictureTracePreviousExpanded != uncertainPicture.expanded ||
+                    uncertainPictureTracePreviousCurrentExtent != uncertainPicture.currentPixelExtent ||
+                    uncertainPictureTracePreviousOwner != selected.owner ||
+                    uncertainPictureTracePreviousApply != selected.applyCrop ||
+                    !sameBounds(uncertainPictureTracePreviousBounds, selected.sourceBounds);
+                uncertainPictureTracePreviousAvailable = true;
+                uncertainPictureTracePreviousGeneration = recoveryInput.crop.frameSourceGeneration;
+                uncertainPictureTracePreviousEpoch = recoveryInput.presentationEpoch;
+                uncertainPictureTracePreviousRetained = uncertainPicture.retained;
+                uncertainPictureTracePreviousExpanded = uncertainPicture.expanded;
+                uncertainPictureTracePreviousCurrentExtent = uncertainPicture.currentPixelExtent;
+                uncertainPictureTracePreviousOwner = selected.owner;
+                uncertainPictureTracePreviousApply = selected.applyCrop;
+                uncertainPictureTracePreviousBounds = selected.sourceBounds;
+                if (changed) uncertainPictureTraceBurst = 8;
+                const auto tick = GetTickCount64();
+                if (!uncertainPictureTraceWindowTick || tick - uncertainPictureTraceWindowTick >= 5000) {
+                    uncertainPictureTraceWindowTick = tick;
+                    uncertainPictureTraceRemaining = 16;
+                }
+                if (uncertainPictureTraceBurst && uncertainPictureTraceRemaining) {
+                    --uncertainPictureTraceBurst;
+                    --uncertainPictureTraceRemaining;
+                    traceUncertain = true;
+                }
+            } else if (uncertainPictureTraceEnabled) {
+                uncertainPictureTracePreviousAvailable = false;
+                uncertainPictureTraceBurst = 0;
+            }
+            if (traceUncertain) {
+                const auto& a = recoveryInput.submittedScopeAnchor;
+                const auto& p = admissionDecision.presentation;
+                const auto& q = uncertainPicture.presentation;
+                const auto& o = recoveryInput.observation;
+                const auto& c = recoveryInput.crop;
+                DebugLog::Log("Uncertain picture trace: generation=%llu seq=%llu epoch=%llu repeat=%d path=%d committed_full=%d anchor_current=%d submitted_envelope=%d unresolved=%d retain_envelope=%d current_sampling=%d retained_sampling=%d unconfirmed_fit=%d retained=%d expanded=%d current_extent=%d proposed_owner=%d proposed_apply=%d proposed=%d,%d,%d,%d selected_owner=%d selected_apply=%d selected=%d,%d,%d,%d",
+                    c.frameSourceGeneration, c.frameSourceSequence, recoveryInput.presentationEpoch, recoveryInput.cadenceRepeat ? 1 : 0,
+                    uncertainTrace.exitPath, uncertainTrace.committedFull ? 1 : 0, uncertainTrace.anchorCurrent ? 1 : 0,
+                    uncertainTrace.submittedEnvelope ? 1 : 0, uncertainTrace.unresolvedInspection ? 1 : 0,
+                    uncertainTrace.retainSubmittedEnvelope ? 1 : 0, uncertainTrace.currentSampling ? 1 : 0,
+                    uncertainTrace.retainedSamplingExtent ? 1 : 0, uncertainTrace.unconfirmedVerticalFit ? 1 : 0,
+                    uncertainPicture.retained ? 1 : 0, uncertainPicture.expanded ? 1 : 0, uncertainPicture.currentPixelExtent ? 1 : 0,
+                    static_cast<int>(p.owner), p.applyCrop ? 1 : 0, p.sourceBounds.left, p.sourceBounds.top, p.sourceBounds.right, p.sourceBounds.bottom,
+                    static_cast<int>(q.owner), q.applyCrop ? 1 : 0, q.sourceBounds.left, q.sourceBounds.top, q.sourceBounds.right, q.sourceBounds.bottom);
+                DebugLog::Log("Uncertain picture evidence: generation=%llu seq=%llu epoch=%llu auto=%d full_authority=%d near_black_evaluated=%d global_near_black=%d geometry_generation=%llu geometry=%d,%d,%d,%d classification=%d measurement_current=%d observation_available=%d observation_class=%d observation=%d,%d,%d,%d retention_evaluated=%d excluded_bands_safe=%d retention_generation=%llu retention_seq=%llu retention=%d,%d,%d,%d anchor_available=%d anchor_generation=%llu anchor_epoch=%llu anchor_seq=%llu anchor=%d,%d,%d,%d envelope_available=%d envelope_seq=%llu envelope=%d,%d,%d,%d fill_available=%d fill_seq=%llu fill=%d,%d,%d,%d",
+                    c.frameSourceGeneration, c.frameSourceSequence, recoveryInput.presentationEpoch, c.automaticCropEnabled ? 1 : 0,
+                    c.fullRasterPresentationAuthoritative ? 1 : 0, recoveryInput.nearBlackEvaluated ? 1 : 0, recoveryInput.globalNearBlack ? 1 : 0,
+                    c.geometrySourceGeneration, c.geometry.left, c.geometry.top, c.geometry.right, c.geometry.bottom, static_cast<int>(c.classification),
+                    recoveryInput.measurementCurrent ? 1 : 0, recoveryInput.observationAvailable ? 1 : 0, static_cast<int>(recoveryInput.observationClassification),
+                    o.left, o.top, o.right, o.bottom, recoveryInput.retentionEvaluated ? 1 : 0, recoveryInput.excludedBandsPixelSafe ? 1 : 0,
+                    recoveryInput.retentionSourceGeneration, recoveryInput.retentionSourceSequence, recoveryInput.retentionBounds.left,
+                    recoveryInput.retentionBounds.top, recoveryInput.retentionBounds.right, recoveryInput.retentionBounds.bottom,
+                    a.available ? 1 : 0, a.sourceGeneration, a.presentationEpoch, a.lastSubmittedSourceSequence,
+                    a.crop.left, a.crop.top, a.crop.right, a.crop.bottom, a.submittedEnvelopeAvailable ? 1 : 0,
+                    a.submittedEnvelopeSourceSequence, a.submittedEnvelope.left, a.submittedEnvelope.top, a.submittedEnvelope.right,
+                    a.submittedEnvelope.bottom, a.submittedOptionalFillAvailable ? 1 : 0, a.submittedOptionalFillSourceSequence,
+                    a.submittedOptionalFill.left, a.submittedOptionalFill.top, a.submittedOptionalFill.right, a.submittedOptionalFill.bottom);
+                DebugLog::Log("Uncertain picture guards: generation=%llu seq=%llu epoch=%llu raster=%d,%d geometry_available=%d geometry_axes=%d authority=%d latest_unavailable=%d latest_supports=%d local_retention_safe=%d translate_pending=%d fit_pending=%d inspect_pending=%d translate_active=%d translate_base=%d translate_engage_base=%d moving=%d handoff=%d competing_hold=%d proposal_translated=%d proposal_axes=%d anchor_axes=%d retention_axes=%d confirmed_resolved=%d",
+                    c.frameSourceGeneration, c.frameSourceSequence, recoveryInput.presentationEpoch,
+                    c.rasterWidth, c.rasterHeight, c.sharedGeometryAvailable ? 1 : 0, static_cast<int>(c.geometry.trustedBarAxes),
+                    static_cast<int>(c.authorityOrigin), c.latestObservationIsUnavailable ? 1 : 0, c.latestObservationSupportsCrop ? 1 : 0,
+                    c.frameLocalPresentationRetentionSafe ? 1 : 0, c.verticalTranslationConfirmationPending ? 1 : 0,
+                    c.verticalFitConfirmationPending ? 1 : 0, c.verticalInspectionPending ? 1 : 0,
+                    c.verticalTranslationActive ? 1 : 0, c.verticalTranslationBaseRetentionActive ? 1 : 0,
+                    c.verticalTranslationEngageBaseRetentionActive ? 1 : 0, c.movingPictureTransition ? 1 : 0,
+                    c.pictureTransitionHandoff.active ? 1 : 0, c.movingPictureHold.competingPresentation ? 1 : 0,
+                    p.verticallyTranslated ? 1 : 0, static_cast<int>(p.sourceBounds.trustedBarAxes),
+                    static_cast<int>(a.crop.trustedBarAxes), static_cast<int>(recoveryInput.retentionBounds.trustedBarAxes),
+                    recoveryInput.confirmedPresentationResolved ? 1 : 0);
+            }
             if (uncertainPicture.retained)
             {
                 // Restore only the already submitted native reference. This is
@@ -18149,17 +18105,7 @@ releaseDriftBaseRetention =
             // commit rechecks the native base and actual submitted bounds.
             admissionDecision.presentation.confirmedFitOwnership=uncertainPicture.presentation.confirmedFitOwnership;
             admissionDecision.state.confirmedFitOwnership=uncertainPicture.presentation.confirmedFitOwnership;
-            if(unknownCaptionHold.retained) {
-                admissionDecision.state=cropPresentationAdmission;
-                admissionDecision.state.confirmedFitOwnership={};
-                admissionDecision.blocked=false;
-                admissionDecision.presentation={};
-                admissionDecision.presentation.applyCrop=true;
-                admissionDecision.presentation.sourceBounds=effectiveGeometry;
-                admissionDecision.presentation.owner=AlphaSourceCrop::DecisionOwner::SUBMITTED_SCOPE_RETENTION;
-                admissionDecision.presentation.reason=unknownCaptionHold.reason;
-                cropDecision=admissionDecision.presentation;
-            }
+
 			const auto admissionLogTick = GetTickCount64();
 			if (admissionDecision.blocked != cropAdmissionPreviouslyBlocked ||
                 (uncertainPicture.retained &&
@@ -18292,22 +18238,29 @@ releaseDriftBaseRetention =
                     cropDecision.sourceBounds.left,cropDecision.sourceBounds.top,cropDecision.sourceBounds.right,cropDecision.sourceBounds.bottom,
                     cropDecision.verticalTranslationPixels);
 
+            // All explicit fixed/NLS policies consume the same movie base.
+            // A subtitle envelope may never feed their source geometry.
+            recoveryInput.crop=cropInput;
+            recoveryInput.candidate=cropDecision;
+            cropDecision=AlphaSourceCrop::ResolveMoviePresentation(recoveryInput,cropDecision);
+            admissionDecision.presentation=cropDecision;
+            admissionDecision.state.confirmedFitOwnership={};
+            admissionDecision.state.outwardPresentationAvailable=false;
 			const double panelTargetAspect = pl_rect2df_aspect(&target.crop);
 			const double finalTargetAspect = AnamorphicPresentation::PhysicalTarget(
 				configuredScreenActive, configuredScreenAspect, panelTargetAspect, anamorphicScale);
-            const bool retainedNativePresentation = uncertainPicture.retained && !uncertainPicture.expanded;
-			const bool nlsPresentationFailOpen = nlsRequested &&
-                (uncertainPicture.expanded || (!retainedNativePresentation &&
-				(cropInput.presentationFailOpen ||
-                 (cropInput.movingPictureTransition &&
-                  (!cropDecision.applyCrop || cropDecision.owner != AlphaSourceCrop::DecisionOwner::MOVING_PICTURE_HOLD)) ||
-                 nearBlackEpisodeFullRaster ||
-				 cropPresentationRecovery.active || admissionDecision.blocked)));
-            const auto& nlsPictureGeometry = retainedNativePresentation
-                ? uncertainPicture.nativeCrop : effectiveGeometry;
-			const bool nlsActivePictureAvailable = nlsRequested &&
-				!nlsPresentationFailOpen && (retainedNativePresentation ||
-                (effectiveGeometryAvailable && effectiveGeometrySourceGeneration == frameGeneration));
+            const bool publishedMovieGeometry = AlphaSourceCrop::HasCurrentPublishedMovieGeometry(
+                cropInput,viewportRequestSerial);
+            const bool retainedMovieGeometry = !publishedMovieGeometry &&
+                AlphaSourceCrop::IsCurrentSubmittedNativeScopeAnchor(submittedNativeScopeAnchor,
+                    frameGeneration,sourceSequence,viewportRequestSerial,width,height);
+            // Only validity of the accepted movie geometry may fail NLS open.
+            // Subtitle inspection, readiness and old recovery flags cannot.
+            const bool nlsActivePictureAvailable = nlsRequested &&
+                (publishedMovieGeometry || retainedMovieGeometry);
+            const bool nlsPresentationFailOpen = nlsRequested && !nlsActivePictureAvailable;
+            const auto& nlsPictureGeometry = publishedMovieGeometry ? cropInput.geometry :
+                retainedMovieGeometry ? submittedNativeScopeAnchor.crop : cropDecision.sourceBounds;
 			const NlsSourceGeometry nlsCandidateSourceGeometry =
 				ResolveNlsPresentationSourceGeometry(
 					nlsRequested && !nlsPresentationFailOpen,
@@ -18346,6 +18299,12 @@ releaseDriftBaseRetention =
 					nlsCandidatePresentationCrop.applied);
 
             AlphaSourceCrop::FinalAspectLimitFillInput finalFillInput;
+            if (nearBlackPresentationEpisode.mode == AlphaSourceCrop::NearBlackPresentationMode::RETAIN_CROP &&
+                !nlsRequested)
+                finalFillInput.nearBlackSideFillEpisode = {nearBlackPresentationEpisode.startedSourceSequence,
+                    localBoundaryPolicyGeneration,localBoundaryContinuityGeneration,subtitleIdentity.sourceFormatGeneration,
+                    subtitleIdentity.analysisDomainKey,configuredFillInput.screenAspect,
+                    configuredFillInput.widerAspectLimit,configuredFillInput.widerLimitConfigured,frameGeneration,viewportRequestSerial};
             finalFillInput.configured = configuredFillInput;
             finalFillInput.crop = cropInput;
             finalFillInput.presentation = cropDecision;
@@ -18353,7 +18312,7 @@ releaseDriftBaseRetention =
             finalFillInput.uncertainPicture = uncertainPicture;
             finalFillInput.fixedCropAspectConfigured = fixedCropAspectConfigured;
             finalFillInput.fixedCropAspect = fixedCropAspect;
-            finalFillInput.protectedCaptionFit = protectedCaptionFit;
+            finalFillInput.protectedCaptionFit = false;
             finalFillInput.nlsPresentationFailOpen = nlsPresentationFailOpen;
             finalFillInput.recoveryBoundedPresentation = recoveryDecision.boundedPresentation;
             finalFillInput.nearBlackBoundedPresentation = nearBlackBoundedDecision.boundedPresentation;
@@ -18361,30 +18320,7 @@ releaseDriftBaseRetention =
             finalFillInput.nearBlackFailOpenProposal = nearBlackBoundedDecision.failOpenProposal;
             finalFillInput.nlsOwnsPresentationGeometry = nlsOwnsPresentationGeometry;
             finalFillInput.configuredScreenActive = configuredScreenActive;
-            ActivePictureBounds confirmedCaptionGlyphs;
-            if (currentConfirmedCaptionAvailable && currentMeasuredCaptionAvailable) {
-                // The card/padded panel is not glyph evidence. Reuse the
-                // selected source's accepted/current ink extents already measured
-                // above; no additional pixel scan is needed for fill retention.
-                auto glyphs=SubtitleGlyphCaptureBounds(
-                    subtitleSourcePreparation.ownershipObservation.text,width,height);
-                const auto acceptedGlyphs=SubtitleGlyphCaptureBounds(
-                    subtitleSourcePreparation.ownershipAccepted,width,height);
-                if (acceptedGlyphs.Valid()) glyphs=glyphs.Valid()
-                    ? SubtitleBoxRect{std::min(glyphs.left,acceptedGlyphs.left),
-                        std::min(glyphs.top,acceptedGlyphs.top),
-                        std::max(glyphs.right,acceptedGlyphs.right),
-                        std::max(glyphs.bottom,acceptedGlyphs.bottom)}
-                    : acceptedGlyphs;
-                confirmedCaptionGlyphs={glyphs.left,glyphs.top,glyphs.right,glyphs.bottom,
-                    width,height,0.0,ActivePictureBounds::BarAxes::NONE};
-            }
-            finalFillInput.currentConfirmedPresentationConflict =
-                ConfirmedSubtitleConflictsWithHorizontalFill(
-                    currentConfirmedCaptionAvailable, currentMeasuredCaptionAvailable,
-                    subtitlePreviewMode, subtitleCompositionSucceeded,
-                    confirmedCaptionGlyphs, relocatedSubtitle,
-                    submittedNativeScopeAnchor.submittedOptionalFill);
+            finalFillInput.currentConfirmedPresentationConflict = false;
             finalFillInput.samplingCompetingPresentation = nlsRequested ||
                 currentMeasuredCaptionAvailable || inwardCaptionProtected ||
                 leftBarContentActive || rightBarContentActive || denseFitEvidenceActive ||
@@ -18401,103 +18337,27 @@ releaseDriftBaseRetention =
                 pictureTransitionHandoff.active;
             AlphaSourceCrop::AspectLimitFillDecision aspectLimitFill =
                 AlphaSourceCrop::EvaluateFinalAspectLimitFill(finalFillInput);
-            AlphaSourceCrop::CaptionConfirmationPresentationHoldInput captionHoldInput;
-            captionHoldInput.previous = captionConfirmationHold;
-            captionHoldInput.lastRendered = lastRenderedCaptionAnchor;
-            captionHoldInput.sourceGeneration = frameGeneration;
-            captionHoldInput.analysisDomainKey = queuedAnalysisDomainKey;
-            captionHoldInput.sourceFormatKey = AlphaSourceFormatKey(state);
-            captionHoldInput.presentationEpoch = viewportRequestSerial;
-            captionHoldInput.sourceSequence = sourceSequence;
-            captionHoldInput.currentTick = episodeInput.currentTick;
-            captionHoldInput.picture = cropInput.geometry;
-            captionHoldInput.pictureGeneration = cropInput.geometrySourceGeneration;
-            captionHoldInput.pictureSequence = latestActivePictureEvidenceFrame;
-            captionHoldInput.pictureCurrentTrusted = cropInput.sharedGeometryAvailable &&
-                cropInput.latestObservationSupportsCrop &&
-                cropInput.classification == ActivePictureClassification::BAR_CROP_TRUSTED &&
-                latestActivePictureEvidenceClassification == ActivePictureClassification::BAR_CROP_TRUSTED &&
-                episodeInput.trustedCropOrigin == ActivePictureAuthorityOrigin::NATIVE;
-            captionHoldInput.caption = currentConfirmedCaptionBounds;
-            captionHoldInput.captionCurrentMeasured = currentMeasuredCaptionAvailable;
-            captionHoldInput.captionGeneration = frameGeneration;
-            captionHoldInput.captionSequence = sourceSequence;
-            captionHoldInput.visibleBounds = cropInput.currentVisibleBounds;
-            captionHoldInput.visibleGeneration = cropInput.currentVisibleSourceGeneration;
-            captionHoldInput.visibleSequence = cropInput.currentVisibleSourceSequence;
-            captionHoldInput.retentionBase = episodeInput.retentionBounds;
-            captionHoldInput.retentionGeneration = episodeInput.retentionSourceGeneration;
-            captionHoldInput.retentionSequence = episodeInput.retentionSourceSequence;
-            captionHoldInput.nearBlackEvaluated = episodeInput.nearBlackEvaluated;
-            captionHoldInput.nearBlack = episodeInput.globalNearBlack;
-            captionHoldInput.cadenceRepeat = cadenceRepeat;
-            captionHoldInput.pendingConfirmation = verticalTranslationConfirmationPending;
-            captionHoldInput.zeroEngage = !verticalTranslationConfirmationPending &&
-                establishedTranslation.engagingTranslation && establishedTranslation.engageIntervalAvailable &&
-                std::abs(establishedTranslation.engageAppliedTranslationPixels) <= 0.001f &&
-                std::abs(establishedTranslation.engageStartTranslationPixels) <= 0.001f &&
-                verticalTranslationPixels == 0 &&
-                scopeVerticalBarPresentation.action == AlphaSourceCrop::VerticalBarPresentationAction::TRANSLATE &&
-                scopeSubtitleEvidenceSourceGeneration == frameGeneration &&
-                scopeVerticalBarPresentation.sourceSequence == sourceSequence;
-            const double pendingCaptionTarget = scopeSubtitleTranslationConfirmation.candidateTranslationPixels;
-            const double pendingCaptionMagnitude = std::min(
-                std::abs(pendingCaptionTarget) + std::max(0, scopeSubtitleTargetBufferPixels),
-                static_cast<double>(pendingCaptionTarget < 0 ? cropInput.geometry.top : height - cropInput.geometry.bottom));
-            captionHoldInput.targetTranslationPixels = verticalTranslationConfirmationPending
-                ? (pendingCaptionTarget < 0 ? -pendingCaptionMagnitude : pendingCaptionMagnitude)
-                : establishedTranslation.engageTargetTranslationPixels;
-            captionHoldInput.eligible = captionAnchorContextMatches &&
-                !cropDecision.applyCrop && !aspectLimitFill.applied &&
-                cropInput.automaticCropEnabled && configuredScreenActive &&
-                episodeInput.measurementCurrent && episodeInput.retentionEvaluated &&
-                cropInput.currentVisibleBoundsAvailable &&
-                !cropInput.fullRasterPresentationAuthoritative;
-            captionHoldInput.competingPresentation = establishedTranslation.competingPresentation ||
-                videoFrame.IsSourceDiscontinuity() ||
-                (!cadenceRepeat && (sceneResult.safeBoundary || sceneResult.hardCutCandidate)) ||
-                cropInput.presentationFailOpen || cropInput.verticalInspectionPending ||
-                cropInput.verticalFitConfirmationPending || cropInput.movingPictureTransition ||
-                cropInput.nearBlackEpisodeFullRaster || cropInput.nearBlackEpisodeRetainCrop ||
-                protectedCaptionFit || nearBlackBoundedDecision.boundedPresentation ||
-                scopeSubtitleEvidenceSourceGeneration != frameGeneration;
-            const auto captionHoldDecision =
-                AlphaSourceCrop::EvaluateCaptionConfirmationPresentationHold(captionHoldInput);
-            const bool captionPresentationHeld = captionHoldDecision.hold && !unknownCaptionHold.retained;
-            if (captionPresentationHeld)
-            {
-                // Substitute only the final source rectangle, after all admission
-                // and recovery decisions. Do not turn this into an admitted crop.
-                aspectLimitFill.applied = true;
-                aspectLimitFill.sourceBounds = captionHoldDecision.bounds;
-                aspectLimitFill.reason = captionHoldDecision.reason;
-                renderedCaptionHoldCandidate = captionHoldDecision.state;
-            }
-            const bool captionHoldLogDue = captionPresentationHeld || captionConfirmationHold.active ||
-                (!cropDecision.applyCrop && (captionHoldInput.pendingConfirmation || captionHoldInput.zeroEngage) &&
-                 (captionHoldLastLogReason != captionHoldDecision.reason ||
-                  episodeInput.currentTick - captionHoldLastLogTick >= 2000));
-            if (captionHoldLogDue)
-            {
+            const bool captionPresentationHeld = false;
+            renderedCaptionHoldCandidate = {};
+            const bool captionLayoutAttempted = scopeSubtitleFit || requestedSubtitleTranslation ||
+                verticalTranslationConfirmationPending || SubtitlePreviewOverridesClassicHandling(subtitlePreviewMode);
+            const bool captionOutsideNative = currentConfirmedCaptionAvailable && cropInput.sharedGeometryAvailable &&
+                (currentConfirmedCaptionBounds.left < cropInput.geometry.left ||
+                 currentConfirmedCaptionBounds.top < cropInput.geometry.top ||
+                 currentConfirmedCaptionBounds.right > cropInput.geometry.right ||
+                 currentConfirmedCaptionBounds.bottom > cropInput.geometry.bottom);
+            if (captionLayoutAttempted && captionOutsideNative && !subtitleCompositionSucceeded &&
+                !cropDecision.verticallyTranslated && episodeInput.currentTick - captionHoldLastLogTick >= 2000) {
                 captionHoldLastLogTick = episodeInput.currentTick;
-                captionHoldLastLogReason = captionHoldDecision.reason;
-                DebugLog::Log("Alpha caption confirmation presentation: generation=%llu sequence=%llu held=%d first=%llu elapsed_ms=%llu reason=\"%s\" rect=%d,%d-%d,%d eligible=%d competing=%d picture_current=%d caption_current=%d near_black=%d/%d target=%.3f picture=%d,%d-%d,%d visible=%d,%d-%d,%d caption=%d,%d-%d,%d anchor=%d:%llu:%d,%d-%d,%d",
-                    frameGeneration, sourceSequence, captionPresentationHeld ? 1 : 0,
-                    captionHoldDecision.state.firstSequence,
-                    captionPresentationHeld ? episodeInput.currentTick - captionHoldDecision.state.startedTick : 0,
-                    captionHoldDecision.reason, captionHoldDecision.bounds.left, captionHoldDecision.bounds.top,
-                    captionHoldDecision.bounds.right, captionHoldDecision.bounds.bottom,
-                    captionHoldInput.eligible ? 1 : 0, captionHoldInput.competingPresentation ? 1 : 0,
-                    captionHoldInput.pictureCurrentTrusted ? 1 : 0, captionHoldInput.captionCurrentMeasured ? 1 : 0,
-                    captionHoldInput.nearBlackEvaluated ? 1 : 0, captionHoldInput.nearBlack ? 1 : 0,
-                    captionHoldInput.targetTranslationPixels,
-                    captionHoldInput.picture.left, captionHoldInput.picture.top, captionHoldInput.picture.right, captionHoldInput.picture.bottom,
-                    captionHoldInput.visibleBounds.left, captionHoldInput.visibleBounds.top, captionHoldInput.visibleBounds.right, captionHoldInput.visibleBounds.bottom,
-                    captionHoldInput.caption.left, captionHoldInput.caption.top, captionHoldInput.caption.right, captionHoldInput.caption.bottom,
-                    lastRenderedCaptionAnchor.available ? 1 : 0, lastRenderedCaptionAnchor.sourceSequence,
-                    lastRenderedCaptionAnchor.bounds.left, lastRenderedCaptionAnchor.bounds.top,
-                    lastRenderedCaptionAnchor.bounds.right, lastRenderedCaptionAnchor.bounds.bottom);
+                DebugLog::Log("VP subtitle layout unavailable: generation=%llu source=%llu mode=%d native=%d,%d-%d,%d action=preserve-movie-framing",
+                    frameGeneration, sourceSequence, static_cast<int>(subtitlePreviewMode),
+                    cropInput.geometry.left, cropInput.geometry.top, cropInput.geometry.right, cropInput.geometry.bottom);
             }
+            cropPresentationAdmission.selectedNlsOwnedPresentation = nlsOwnsPresentationGeometry;
+            cropPresentationAdmission.selectedFullWidthEpisode = aspectLimitFill.nearBlackEpisodeContinues &&
+                !captionPresentationHeld ? finalFillInput.nearBlackSideFillEpisode : AlphaSourceCrop::NearBlackSideFillEpisode{};
+            cropPresentationAdmission.selectedFullWidthFallback = aspectLimitFill.nearBlackFullWidthSelection &&
+                !captionPresentationHeld && !unknownCaptionHold.retained;
             cropPresentationAdmission.samplingEnvelopeFillApplied =
                 !captionPresentationHeld && !unknownCaptionHold.retained && aspectLimitFill.samplingEnvelopeFilled;
             cropPresentationAdmission.samplingEnvelopeSourceBounds =
@@ -18511,7 +18371,7 @@ releaseDriftBaseRetention =
             cropPresentationAdmission.optionalFillApplied = CanRecordSubtitleOptionalAspectFill(
                 cropInput,cropDecision,aspectLimitFill,subtitlePreviewMode,
                 captionPresentationHeld || unknownCaptionHold.retained,fixedCropAspectConfigured,nlsRequested,
-                protectedCaptionFit,recoveryDecision.state.active,episodeInput.trustedCropOrigin);
+                false,recoveryDecision.state.active,episodeInput.trustedCropOrigin);
             cropPresentationAdmission.optionalFillRetained =
                 cropPresentationAdmission.optionalFillApplied && aspectLimitFill.retainedSubmittedFill;
             cropPresentationAdmission.optionalFillSourceBounds = cropPresentationAdmission.optionalFillApplied
@@ -19682,6 +19542,8 @@ releaseDriftBaseRetention =
                 temporalSourceEvidence.ReviseSucceeded(sourcePresentationKey,buildSourcePresentation):
                 temporalSourceEvidence.Ensure(sourcePresentationKey,buildSourcePresentation);
             if(revisedSubtitlePacket && !sourceReady) {
+                if (incidentTraceEnabled) outputIncidentTrace.ObserveUnsubmitted(frameGeneration,viewportRequestSerial,
+                        sourceSequence,videoFrame.GetCounter(),incidentAttempt,4,4,0,GetTickCount64());
                 sourcePreparationReceipt.Reset();subtitleSourcePreparation.valid=false;
                 frameGpuTiming.EndRender();
                 return failSubtitleMotion("Motion: recovered subtitle presentation revision failed");
@@ -19703,6 +19565,8 @@ releaseDriftBaseRetention =
                         });
                     if(revisedSubtitlePacket) {
                         if(!mappingReady) {
+                            if (incidentTraceEnabled) outputIncidentTrace.ObserveUnsubmitted(frameGeneration,viewportRequestSerial,
+                        sourceSequence,videoFrame.GetCounter(),incidentAttempt,4,5,0,GetTickCount64());
                             frameGpuTiming.EndRender();
                             return failSubtitleMotion("Motion: recovered subtitle mapping revision failed");
                         }
@@ -19711,12 +19575,20 @@ releaseDriftBaseRetention =
                 }
             }
             if (!sourceReady) {
+                if (incidentTraceEnabled) outputIncidentTrace.ObserveUnsubmitted(frameGeneration,viewportRequestSerial,
+                        sourceSequence,videoFrame.GetCounter(),incidentAttempt,4,6,0,GetTickCount64());
+                if (outputTraceEnabled) outputCorrelationTrace.Deferred(frameGeneration, sourceSequence,
+                    OutputCorrelationTrace::DeferReason::SourcePacketNotReady);
                 TraceSubtitleVisit(analysisCache.get(),SubtitleTraceVisit::PacketNotReady,subtitleIdentity,
                     localBoundaryPolicyGeneration,localBoundaryContinuityGeneration,"temporal","render","source-packet-not-ready");
                 frameGpuTiming.EndRender();
                 return true;
             }
             if (temporalSkipPresentation) {
+                if (incidentTraceEnabled) outputIncidentTrace.ObserveUnsubmitted(frameGeneration,viewportRequestSerial,
+                        sourceSequence,videoFrame.GetCounter(),incidentAttempt,4,7,0,GetTickCount64());
+                if (outputTraceEnabled) outputCorrelationTrace.Deferred(frameGeneration, sourceSequence,
+                    OutputCorrelationTrace::DeferReason::TemporalOutputDeferred);
                 TraceSubtitleVisit(analysisCache.get(),SubtitleTraceVisit::TemporalSkip,subtitleIdentity,
                     localBoundaryPolicyGeneration,localBoundaryContinuityGeneration,"temporal","render","temporal-output-deferred");
                 frameGpuTiming.EndRender();
@@ -19725,6 +19597,18 @@ releaseDriftBaseRetention =
             // Missing reconstructed cues may repeat an immutable complete
             // processed packet for two source intervals. Select before binding
             // geometry/HDR so every part of the output names the same source.
+            preFallbackSource = temporalRenderer.FloorPacketSequence();
+            if (incidentTraceEnabled && preFallbackSource) {
+                incidentFloorFact=temporalSourceEvidence.Find({frameGeneration,preFallbackSource});
+                const auto* mapped=temporalPresentations.Find({frameGeneration,preFallbackSource,
+                    viewportRequestSerial,temporalOutputContract});
+                incidentFloorMapping=mapped && incidentFloorFact &&
+                    mapped->sourceGeneration==incidentFloorFact->sourceGeneration &&
+                    mapped->sourceSequence==incidentFloorFact->sourceSequence &&
+                    mapped->captionOwnershipPolicy==incidentFloorFact->captionOwnershipPolicy &&
+                    mapped->captionOwnershipContinuity==incidentFloorFact->captionOwnershipContinuity &&
+                    mapped->captionConfirmedAbsent==incidentFloorFact->captionConfirmedAbsent;
+            }
             temporalRenderer.SelectSubtitleFallback(pictureProcessingEpoch,viewportRequestSerial,
                 renderImage,target,renderParams,temporalOutputWidth,temporalOutputHeight,temporalOutputContract);
             const uint64_t selected=temporalRenderer.SelectedPacketSequence();
@@ -19733,6 +19617,10 @@ releaseDriftBaseRetention =
                 temporalPresentations.Find({frameGeneration,selected,
                     viewportRequestSerial,temporalOutputContract});
             if (!selectedSnapshot) {
+                if (incidentTraceEnabled) outputIncidentTrace.ObserveUnsubmitted(frameGeneration,viewportRequestSerial,
+                        sourceSequence,videoFrame.GetCounter(),incidentAttempt,4,8,0,GetTickCount64());
+                if (outputTraceEnabled) outputCorrelationTrace.Deferred(frameGeneration, sourceSequence,
+                    OutputCorrelationTrace::DeferReason::SelectedSnapshotMissing);
                 TraceSubtitleVisit(analysisCache.get(),SubtitleTraceVisit::SnapshotMissing,subtitleIdentity,
                     localBoundaryPolicyGeneration,localBoundaryContinuityGeneration,"temporal","render","selected-snapshot-missing");
                 frameGpuTiming.EndRender();
@@ -20410,6 +20298,8 @@ releaseDriftBaseRetention =
                 lastPeakSweepPhase=peakSweepPhase;
             }
         }
+        DeadlineDispatchTrace dispatchTrace;
+        const bool smCaptureDispatch=smActiveTraceEnabled && temporalRenderer.Mixing();
         double drawWallMs=0.0;
         unsigned drawCalls=0;
         auto renderCallTiming=criticalPath.Detail(FrameCriticalPathProbe::DetailStage::RenderInvocation);
@@ -20430,15 +20320,26 @@ releaseDriftBaseRetention =
             }, [&](const pl_frame& source, const pl_frame& destination, pl_render_params& parameters) {
                 const auto drawStart=traceActiveOverrun?SteadyClock::now():SteadyClock::time_point{};
                 bool drawn=false;
-                if (peakSweepPhase>=0) {
-                    auto drawParams=parameters;
-                    auto peakParams=*parameters.peak_detect_params;
-                    if (peakSweepPhase==1) peakParams.allow_delayed=true;
-                    if (peakSweepPhase==2) peakParams.percentile=100.0f;
-                    drawParams.peak_detect_params=peakSweepPhase==3?nullptr:&peakParams;
-                    drawn=temporalRenderer.Render(renderer,source,destination,drawParams,pictureProcessingEpoch);
-                } else {
+                if (!outputTraceEnabled && !incidentTraceEnabled && !smCaptureDispatch && peakSweepPhase<0) {
                     drawn=temporalRenderer.Render(renderer,source,destination,parameters,pictureProcessingEpoch);
+                } else {
+                    auto drawParams=parameters;
+                    if (outputTraceEnabled || incidentTraceEnabled || smCaptureDispatch) {
+                        dispatchTrace.downstream=drawParams.info_callback;
+                        dispatchTrace.downstreamData=drawParams.info_priv;
+                        dispatchTrace.currentSource=temporalRenderer.Active()?0:sourceSequence;
+                        drawParams.info_callback=DeadlineDispatchTrace::Observe;
+                        drawParams.info_priv=&dispatchTrace;
+                    }
+                    auto peakParams=pl_peak_detect_params{};
+                    if (peakSweepPhase>=0) {
+                        peakParams=*parameters.peak_detect_params;
+                        if (peakSweepPhase==1) peakParams.allow_delayed=true;
+                        if (peakSweepPhase==2) peakParams.percentile=100.0f;
+                        drawParams.peak_detect_params=peakSweepPhase==3?nullptr:&peakParams;
+                    }
+                    drawn=temporalRenderer.Render(renderer,source,destination,drawParams,pictureProcessingEpoch,
+                        (outputTraceEnabled || incidentTraceEnabled || smCaptureDispatch)?&dispatchTrace:nullptr);
                 }
                 if (traceActiveOverrun)
                 {
@@ -20709,6 +20610,12 @@ releaseDriftBaseRetention =
             scopeAnchorCommit.frameSubmitted = true;
             scopeAnchorCommit.selectedAdmission = selectedPresentationValid
                 ? selectedPresentationForCommit.cropAdmission : cropPresentationAdmission;
+            // Invalidate only the optional receipt if either current request
+            // or selected cached packet has NLS context. This does not assert
+            // which NLS mapping reached the output.
+            scopeAnchorCommit.invalidateFullWidthReceiptForNlsContext =
+                AlphaSourceCrop::InvalidateFullWidthReceiptForNlsContext(nlsRequested,
+                    scopeAnchorCommit.selectedAdmission.selectedNlsOwnedPresentation);
             scopeAnchorCommit.nativeCropAvailable = selectedPresentationValid
                 ? selectedPresentationForCommit.nativeScopeAnchorCandidateAvailable
                 : (automaticSourceCrop && !fixedCropAspectConfigured &&
@@ -20748,6 +20655,51 @@ releaseDriftBaseRetention =
             // Successful current output only: preserve the selected packet identity and
             // distinguish measured picture from the full-raster presentation.
             const auto submittedMode = selectedPresentationValid ? selectedPresentationForCommit.subtitleMode : subtitlePreviewMode;
+            // Diagnostic only, after successful render and submission. A
+            // material change may be legitimate; no presentation is changed.
+            if (DebugLog::IsEnhancedLoggingEnabled() || framingIncidentExplicit) {
+                FramingIncident::Sample sample;
+                sample.submitted=true;
+                sample.discontinuity=videoFrame.IsSourceDiscontinuity();
+                sample.context.sourceGeneration=frameGeneration;
+                sample.context.viewportEpoch=viewportRequestSerial;
+                sample.context.formatGeneration=subtitleIdentity.sourceFormatGeneration;
+                sample.context.domain=subtitleIdentity.analysisDomainKey;
+                sample.context.rendererGeneration=subtitleIdentity.rendererGeneration;
+                sample.context.policyGeneration=localBoundaryPolicyGeneration;
+                sample.context.continuityGeneration=localBoundaryContinuityGeneration;
+                sample.context.presentationContract=static_cast<uint64_t>(submittedMode) |
+                    (temporalRenderer.Active()?1ull<<16:0) | (nlsRequested?1ull<<17:0) |
+                    (fixedCropAspectConfigured?1ull<<18:0);
+                sample.currentSource=sourceSequence;
+                sample.selectedSource=scopeAnchorCommit.sourceSequence;
+                sample.source={renderImage.crop.x0,renderImage.crop.y0,renderImage.crop.x1,renderImage.crop.y1};
+                sample.target={target.crop.x0,target.crop.y0,target.crop.x1,target.crop.y1};
+                sample.nativeAvailable=scopeAnchorCommit.nativeCropAvailable &&
+                    scopeAnchorCommit.authorityOrigin==ActivePictureAuthorityOrigin::NATIVE;
+                sample.nativeBounds={scopeAnchorCommit.nativeCrop.left,scopeAnchorCommit.nativeCrop.top,
+                    scopeAnchorCommit.nativeCrop.right,scopeAnchorCommit.nativeCrop.bottom};
+                const auto change=framingIncidentDetector.Observe(sample);
+                if (change.triggered) {
+                    FramingIncident::EventInput input;
+                    input.currentIdentity=subtitleIdentity;input.selectedIdentity=submittedCaptionIdentity;
+                    input.instance=this;input.policyGeneration=localBoundaryPolicyGeneration;
+                    input.continuityGeneration=localBoundaryContinuityGeneration;
+                    input.latestObservationSequence=latestActivePictureEvidenceFrame;
+                    input.mode=static_cast<uint64_t>(submittedMode);
+                    input.owner=static_cast<uint64_t>(scopeAnchorCommit.selectedOwner);
+                    input.width=width;input.height=height;
+                    input.discontinuity=videoFrame.IsSourceDiscontinuity();input.cadenceRepeat=cadenceRepeat;
+                    input.temporal=temporalRenderer.Active();input.safeBoundary=sceneResult.safeBoundary;
+                    input.hardCutCandidate=sceneResult.hardCutCandidate;input.hardCutConfirmed=sceneResult.hardCutConfirmed;
+                    input.nls=nlsRequested;input.observationAvailable=latestActivePictureEvidenceAvailable;input.latestObservation=latestActivePictureEvidenceBounds;
+                    input.currentPts=temporalRenderer.currentPts;input.outputPts=temporalRenderer.outputPts;
+                    input.selectedPts=temporalRenderer.Active()?temporalRenderer.SelectedPacketPts():temporalRenderer.currentPts;
+                    AnalysisDiagnosticTrace::Emit(FramingIncident::MakeEvent(change,input));
+                }
+            } else {
+                framingIncidentDetector.Reset();
+            }
             const bool autoRasterIncident = SubtitlePreviewOverridesClassicHandling(submittedMode) &&
                 nlsGeometryAvailable && nlsGeometryClassification == ActivePictureClassification::BAR_CROP_TRUSTED &&
                 nlsGeometrySourceGeneration == frameGeneration &&
@@ -20806,6 +20758,31 @@ releaseDriftBaseRetention =
             const char* scopeCommitReason="not-evaluated";
             submittedNativeScopeAnchor =
                 AlphaSourceCrop::CommitSubmittedNativeScopeAnchor(scopeAnchorCommit,&scopeCommitReason);
+            // The existing opt-in diagnostic sink is bounded and drops on contention.
+            // Cap events even when successive uncertain owners alternate every frame.
+            if (DebugLog::IsEnhancedLoggingEnabled()) {
+                const auto& old = priorScopeAnchor.submittedFullWidthEpisode;
+                const auto& now = submittedNativeScopeAnchor.submittedFullWidthEpisode;
+                const auto& packet = scopeAnchorCommit.selectedAdmission;
+                const char* event = !old.start && now.start ? "acquired" :
+                    old.start && !now.start ? (packet.selectedFullWidthEpisode.start ? "released-context" : "released-episode-or-owner") :
+                    !now.start && packet.selectedFullWidthFallback ? (priorScopeAnchor.submittedOptionalFillAvailable ?
+                        "rejected-selected-context" : "rejected-no-prior-side-fill") : nullptr;
+                if (event) {
+                    const auto tick=GetTickCount64();
+                    if (tick-lastSideFillTraceWindow>=1000) {lastSideFillTraceWindow=tick;sideFillTraceCount=0;}
+                    if (sideFillTraceCount<8) {
+                        ++sideFillTraceCount;
+                        const auto& rect=scopeAnchorCommit.submittedBounds;
+                        DebugLog::Log("Alpha near-black side fill: event=%s source=%llu generation=%llu epoch=%llu old_episode=%llu selected_episode=%llu current_episode=%llu receipt=%llu policy=%llu continuity=%llu prior_fill_source=%llu owner=%d rect=%d,%d-%d,%d",
+                            event,scopeAnchorCommit.sourceSequence,scopeAnchorCommit.sourceGeneration,scopeAnchorCommit.presentationEpoch,
+                            old.start,packet.selectedFullWidthEpisode.start,now.start,submittedNativeScopeAnchor.submittedFullWidthReceiptSequence,
+                            packet.selectedFullWidthEpisode.policy,packet.selectedFullWidthEpisode.continuity,
+                            priorScopeAnchor.submittedOptionalFillSourceSequence,static_cast<int>(scopeAnchorCommit.selectedOwner),
+                            rect.left,rect.top,rect.right,rect.bottom);
+                    }
+                }
+            }
             const bool envelopeChanged=priorScopeAnchor.submittedEnvelopeAvailable!=submittedNativeScopeAnchor.submittedEnvelopeAvailable ||
                 !SameSubtitlePresentationBounds(priorScopeAnchor.submittedEnvelope,submittedNativeScopeAnchor.submittedEnvelope);
             const uint64_t anchorDiagnosticTick = GetTickCount64();
@@ -21136,6 +21113,187 @@ releaseDriftBaseRetention =
             // Charge preview only once when this source produces multiple outputs.
             const double livePreparationMs=std::chrono::duration<double,std::milli>(renderStart-renderWorkStarted).count();
             const double beforeRenderMs=repeatedTemporalOutput?0:preRenderTimings.activeMs+preRenderTimings.renderLockWaitMs;
+            if (outputTraceEnabled || incidentTraceEnabled) {
+                OutputCorrelationTrace::Record trace{};
+                trace.present=record;
+                trace.dispatch=dispatchTrace;
+                trace.output=renderLoadSubmissionSerial;
+                trace.processingEpoch=pictureProcessingEpoch;
+                trace.displayGeneration=vpOwnedSwapchainGeneration;
+                trace.outputContract=temporalOutputContract;
+                trace.preFallbackSource=preFallbackSource;
+                trace.cueId=subtitleBoxResult.detected ? subtitleBoxResult.cue : 0;
+                trace.cueStatus=subtitleBoxResult.detected && !subtitleBoxResult.confirmationPending && !subtitleBoxResult.held ? 1 :
+                    currentNoCaptionConfirmed ? 2 : 0;
+                trace.subtitleMode=static_cast<int>(subtitlePreviewMode);
+                trace.swapEndQpc=swapEndQpc;
+                trace.qpcHz=sample.qpcFrequency;
+                trace.repeated=repeatedTemporalOutput || cadenceRepeat;
+                trace.composed=subtitleCompositionSucceeded;
+                trace.subtitlePacketReused=reuseSubtitlePreparation;
+                trace.subtitleFallback=temporalRenderer.SubtitleFallbackActive();
+                trace.gpuRequested=frameGpuTiming.Issued();
+                trace.dispatchObserved=true;
+                trace.vpOwnedSwapchain=vpOwnedSwapchain != nullptr;
+                trace.budgetMs=sample.expectedDisplayHz>0 ? 1000.0/sample.expectedDisplayHz : 0.0;
+                trace.preparationMs=beforeRenderMs+livePreparationMs;
+                trace.cueMs=subtitleCueWorkMs;
+                trace.compositionMs=subtitlePreparationWallMs;
+                trace.drawCalls=drawCalls;
+                trace.renderRetried=hookRender.retried;
+                trace.peakSweepPhase=peakSweepPhase;
+                trace.path=temporalRenderer.ProcessingPath();
+                if (outputTraceEnabled) outputCorrelationTrace.Observe(trace,correlationNow);
+                if (incidentTraceEnabled) {
+                    OutputIncidentTrace::Record event{};
+                    event.base=trace;
+                    event.processId=GetCurrentProcessId();
+                    event.rendererInstance=diagnosticInstanceId.c_str();
+                    event.attemptId=incidentAttempt;
+                    event.attemptOutcome=1;
+                    event.frameSubmitState=1;
+                    event.presentIdKnown=record.presentId!=0 && vpOwnedSwapchain==nullptr;
+                    const auto floorPacket=temporalRenderer.DescribePacket(preFallbackSource);
+                    const auto selectedPacket=temporalRenderer.DescribePacket(record.selectedSourceSequence);
+                    event.floorSignature=floorPacket.signature;
+                    event.floorPts=floorPacket.pts;
+                    event.floorPacketComplete=floorPacket.found && floorPacket.complete;
+                    event.floorPacketHasSubtitle=floorPacket.found && floorPacket.hasSubtitle;
+                    event.selectedSignature=selectedPacket.signature;
+                    event.selectedPacketComplete=selectedPacket.found && selectedPacket.complete;
+                    event.selectedPacketHasSubtitle=selectedPacket.found && selectedPacket.hasSubtitle;
+                    event.floorField=floorPacket.found && std::strcmp(trace.path,"complete_packet_library_mix")==0
+                        ? DeadlineDispatchTrace::ProgressiveField : DeadlineDispatchTrace::UnknownField;
+                    event.selectedField=selectedPacket.found && std::strcmp(trace.path,"complete_packet_library_mix")==0
+                        ? DeadlineDispatchTrace::ProgressiveField : DeadlineDispatchTrace::UnknownField;
+                    event.fallbackReason=temporalRenderer.SubtitleFallbackReason();
+                    event.floorSourceFactFound=incidentFloorFact!=nullptr;
+                    event.floorSnapshotMatching=incidentFloorMapping;
+                    event.floorProofReason=temporalRenderer.Active()?1:0;
+                    if (temporalRenderer.Active() && preFallbackSource) event.floorProofReason=2;
+                    if (incidentFloorFact) {
+                        const auto& fact=*incidentFloorFact;
+                        const auto& id=fact.captionOwnershipIdentity;
+                        event.floorProofSource=fact.sourceSequence;
+                        event.floorProofGeneration=fact.sourceGeneration;
+                        event.floorProofSourceFrame=id.sourceFrameNumber;
+                        event.floorProofCaptureTimestamp=id.captureTimestamp;
+                        event.floorProofAnalysisDomain=id.analysisDomainKey;
+                        event.floorProofPolicy=fact.captionOwnershipPolicy;
+                        event.floorProofContinuity=fact.captionOwnershipContinuity;
+                        event.floorProofFormat=id.sourceFormatGeneration;
+                        event.floorProofViewport=fact.viewportEpoch;
+                        event.floorProofContract=fact.presentation.outputContract;
+                        const bool sameIdentity=fact.sourceGeneration==frameGeneration &&
+                            fact.sourceSequence==preFallbackSource && id.transportGeneration==frameGeneration &&
+                            id.acceptedSequence==preFallbackSource;
+                        const bool sameContext=id.sourceFormatGeneration==subtitleIdentity.sourceFormatGeneration &&
+                            id.rendererGeneration==subtitleIdentity.rendererGeneration &&
+                            id.analysisDomainKey==subtitleIdentity.analysisDomainKey &&
+                            fact.captionOwnershipPolicy==localBoundaryPolicyGeneration &&
+                            fact.captionOwnershipContinuity==localBoundaryContinuityGeneration &&
+                            fact.viewportEpoch==viewportRequestSerial &&
+                            fact.presentation.outputContract==temporalOutputContract;
+                        event.floorFactConfirmedAbsent=fact.captionConfirmedAbsent;
+                        event.floorProofIdentityMatch=sameIdentity;
+                        event.floorProofContextMatch=sameContext;
+                        event.floorProofReason=!sameIdentity?3:!sameContext?4:!incidentFloorMapping?5:8;
+                        if (sameIdentity && sameContext && incidentFloorMapping) {
+                            if (fact.captionConfirmedAbsent) {event.floorCueStatus=2;event.floorProofReason=6;}
+                            else if (fact.captionOwnershipProof.qualified &&
+                                fact.captionOwnershipProof.status==QualifiedSubtitlePresentationStatus::Qualified &&
+                                !fact.captionOwnershipProof.preparedErasureOnly &&
+                                SameAnalysisFrameIdentity(fact.captionOwnershipProof.identity,id))
+                                {event.floorCueStatus=1;event.floorProofReason=7;}
+                        }
+                    }
+                    event.sourceCrop={renderImage.crop.x0,renderImage.crop.y0,renderImage.crop.x1,renderImage.crop.y1};
+                    event.targetCrop={target.crop.x0,target.crop.y0,target.crop.x1,target.crop.y1};
+                    const auto peak=renderParams.peak_detect_params?renderParams.peak_detect_params->analysis_crop:pl_rect2df{};
+                    event.peakCrop={peak.x0,peak.y0,peak.x1,peak.y1};
+                    event.peakEnabledKnown=true;
+                    event.peakEnabled=renderParams.peak_detect_params!=nullptr && peakSweepPhase!=3;
+                    const auto& processing=temporalRenderer.ProcessingSnapshot();
+                    event.sourceRendererCreations=processing.sourceRendererCreations;
+                    event.sourceRendererHistoryFlushes=processing.sourceRendererHistoryFlushes;
+                    // This deliberately covers only observed context, not the
+                    // library's complete render-parameter/cache validity key.
+                    uint64_t fingerprint=1469598103934665603ULL;
+                    const auto fold=[&](uint64_t v) {fingerprint^=v;fingerprint*=1099511628211ULL;};
+                    fold(frameGeneration);fold(pictureProcessingEpoch);fold(viewportRequestSerial);
+                    fold(temporalOutputContract);fold(vpOwnedSwapchainGeneration);
+                    fold(event.peakEnabled?1:0);fold(static_cast<uint64_t>(peakSweepPhase+1));
+                    fold(subtitleIdentity.sourceFormatGeneration);fold(subtitleIdentity.analysisDomainKey);
+                    fold(localBoundaryPolicyGeneration);fold(localBoundaryContinuityGeneration);
+                    fold(static_cast<uint64_t>(target.color.primaries));fold(static_cast<uint64_t>(target.color.transfer));
+                    fold(static_cast<uint64_t>(target.repr.sys));fold(static_cast<uint64_t>(target.repr.levels));
+                    fold(target.profile.signature);
+                    event.contextFingerprint=fingerprint?fingerprint:1;
+                    outputIncidentTrace.Observe(event,correlationNow);
+                }
+            }
+            if(smActiveTraceEnabled) {
+                SmActiveWorkTrace::Event observed{};
+                auto& context=observed.context;
+                context.generation=frameGeneration;context.viewport=viewportRequestSerial;
+                context.processingEpoch=pictureProcessingEpoch;context.outputContract=temporalOutputContract;
+                context.displayGeneration=vpOwnedSwapchainGeneration;context.sourceFormat=subtitleIdentity.sourceFormatGeneration;
+                context.analysisDomain=subtitleIdentity.analysisDomainKey;context.policy=localBoundaryPolicyGeneration;
+                context.continuity=localBoundaryContinuityGeneration;context.subtitleMode=static_cast<int>(sourceSubtitleMode);
+                context.mixing=temporalRenderer.Mixing();context.nativeComposition=temporalRenderer.NativeCompositionRequired();
+                context.targetTransfer=static_cast<uint64_t>(target.color.transfer);
+                context.targetPrimaries=static_cast<uint64_t>(target.color.primaries);
+                context.targetRepresentation=static_cast<uint64_t>(target.repr.sys);
+                context.targetLevels=static_cast<uint64_t>(target.repr.levels);context.targetProfile=target.profile.signature;
+                context.peakEnabled=renderParams.peak_detect_params!=nullptr && peakSweepPhase!=3;
+                observed.source=sourceSequence;observed.sourceFrame=record.sourceFrameNumber;
+                observed.floor=preFallbackSource;observed.selected=record.selectedSourceSequence;
+                observed.output=observed.submission=renderLoadSubmissionSerial;
+                observed.submitQpc=record.submitQpc;observed.qpcHz=sample.qpcFrequency;
+                observed.repeat=SmActiveWorkTrace::IsRepeat(repeatedTemporalOutput,cadenceRepeat);
+                observed.gpuRequested=frameGpuTiming.Issued();observed.composed=subtitleCompositionSucceeded;
+                observed.subtitleReused=reuseSubtitlePreparation;observed.nlsRetry=hookRender.retried;
+                observed.fallbackActive=temporalRenderer.SubtitleFallbackActive();
+                observed.fallbackReason=temporalRenderer.SubtitleFallbackReason();
+                observed.cueId=subtitleBoxResult.detected?subtitleBoxResult.cue:0;
+                observed.cueStatus=subtitleBoxResult.detected && !subtitleBoxResult.confirmationPending && !subtitleBoxResult.held?1:
+                    currentNoCaptionConfirmed?2:0;
+                observed.cueDecision=temporalRenderer.CompleteCompositionSelected()?temporalRenderer.CueBoundaryDecisionName():"not-complete-path";
+                observed.activeMs=beforeRenderMs+livePreparationMs+renderMs;
+                observed.preRenderMs=repeatedTemporalOutput?0:preRenderTimings.activeMs;
+                observed.renderLockWaitMs=repeatedTemporalOutput?0:preRenderTimings.renderLockWaitMs;
+                observed.preparationMs=livePreparationMs;observed.renderMs=renderMs;observed.swapMs=swapBlockMs;
+                observed.lookaheadMs=preRenderTimings.lookaheadMs;observed.uploadMs=record.sourceUploadCpuMs;
+                observed.subtitleCueMs=subtitleCueWorkMs;observed.subtitlePrepareMs=subtitlePreparationWallMs;
+                observed.referenceScanMs=subtitleReferenceScanMs;observed.continuationSeedMs=subtitleContinuationSeedMs;
+                observed.referenceSamples=subtitleReferenceSamples;observed.drawWallMs=drawWallMs;
+                observed.invocationWallMs=std::chrono::duration<double,std::milli>(renderInvocationEnd-renderStart).count();
+                observed.postRenderMs=std::chrono::duration<double,std::milli>(renderCallbacksEnd-renderInvocationEnd).count();
+                observed.hdrStatusMs=std::chrono::duration<double,std::milli>(renderEnd-renderCallbacksEnd).count();
+                observed.sourceBudgetMs=captureRateHz>0?1000.0/captureRateHz:0;
+                observed.displayBudgetMs=sample.expectedDisplayHz>0?1000.0/sample.expectedDisplayHz:0;
+                observed.queueDepth=static_cast<unsigned>(queueDepthAfterDequeue);observed.queueAgeMs=oldestQueuedAgeMs;
+                observed.drawCalls=drawCalls;observed.peakEnabledKnown=true;observed.peakEnabled=context.peakEnabled;
+                if(renderParams.peak_detect_params) {
+                    const auto& crop=renderParams.peak_detect_params->analysis_crop;
+                    observed.peakCropX0=crop.x0;observed.peakCropY0=crop.y0;
+                    observed.peakCropX1=crop.x1;observed.peakCropY1=crop.y1;
+                }
+                const auto floorPacket=temporalRenderer.DescribePacket(preFallbackSource);
+                const auto selectedPacket=temporalRenderer.DescribePacket(record.selectedSourceSequence);
+                observed.floorSignature=floorPacket.signature;observed.packetSignature=selectedPacket.signature;
+                observed.dispatchObserved=drawCalls>0;
+                observed.peakCount=dispatchTrace.peakCount;observed.peakUnknown=dispatchTrace.peakUnknown;
+                observed.peakOverflow=dispatchTrace.peakOverflow;observed.peakSources=dispatchTrace.peakSources;
+                observed.peakSignatures=dispatchTrace.peakSignatures;observed.peakInputSignatures=dispatchTrace.peakInputSignatures;
+                observed.frameCount=dispatchTrace.frameCount;observed.frameUnknown=dispatchTrace.frameUnknown;
+                observed.callbackCount=dispatchTrace.callbackCount;observed.missingInfo=dispatchTrace.missingInfo;
+                observed.tagOverflow=dispatchTrace.tagOverflow;observed.tagMismatch=dispatchTrace.tagMismatch;
+                observed.candidateCount=static_cast<unsigned>(dispatchTrace.candidateCount);
+                observed.candidateOverflow=dispatchTrace.candidateOverflow;observed.candidates=dispatchTrace.mixCandidates;
+                observed.flushReasons=dispatchTrace.rendererFlushReasons;
+                smActiveTrace.Observe(observed,correlationNow);DrainSmActiveTrace();
+            }
             // Total active CPU submission/wait work, including the preparation
             // row as a subset. Present/VSync waiting is reported separately.
             processingPerformance.RecordDraw({frameGeneration,pictureProcessingEpoch,
@@ -21160,7 +21318,7 @@ releaseDriftBaseRetention =
                 }
                 // Keep the worst observed frame, even if it arrives after many smaller overruns.
                 constexpr double activeOverrunThresholdMs=12.0;
-                if (!temporalRenderer.Mixing())
+                if (legacyActiveWorkTrace && !temporalRenderer.Mixing())
                 {
                     const size_t lane=!libplaceboPassTimersSuspended ? 1 :
                         frameGpuTiming.Issued() ? 0 : 2;
@@ -21169,7 +21327,7 @@ releaseDriftBaseRetention =
                     totals.draw.Add(drawWallMs);
                     if (activeSubmissionMs>=activeOverrunThresholdMs) ++totals.over12Ms;
                 }
-                if (!temporalRenderer.Mixing() && activeSubmissionMs>=activeOverrunThresholdMs)
+                if (legacyActiveWorkTrace && !temporalRenderer.Mixing() && activeSubmissionMs>=activeOverrunThresholdMs)
                 {
                     ++activeOverrunCount;
                     if (activeSubmissionMs>activeOverrunPeak.activeMs)
@@ -21203,6 +21361,17 @@ releaseDriftBaseRetention =
                     processed.subtitleFallbackOutputs-oldProcessing.subtitleFallbackOutputs,
                     temporalRenderer.SubtitleFallbackReason(),
                     subtitlePacketCaptures,subtitlePacketReuses,subtitlePacketRevisions);
+                if(cueBoundaryTrialEnabled) {
+                    DEBUGLOG_ENHANCED("VP cue-boundary trial: mixed_draws=%llu floor_unknown=%llu floor_changed=%llu floor_context=%llu floor_no_admissible=%llu avoided_older_fallback=%llu last_decision=%s evidence_present_total=%llu evidence_absent_total=%llu evidence_unknown_total=%llu evidence_rejected_total=%llu evidence_total_ms=%.3f evidence_peak_ms=%.3f",
+                        processed.cueTrialMixedOutputs-oldProcessing.cueTrialMixedOutputs,
+                        processed.cueTrialFloorOnlyUnknown-oldProcessing.cueTrialFloorOnlyUnknown,
+                        processed.cueTrialFloorOnlyChanged-oldProcessing.cueTrialFloorOnlyChanged,
+                        processed.cueTrialFloorOnlyContext-oldProcessing.cueTrialFloorOnlyContext,
+                        processed.cueTrialFloorOnlyNoAdmissible-oldProcessing.cueTrialFloorOnlyNoAdmissible,
+                        processed.cueTrialAvoidedFallback-oldProcessing.cueTrialAvoidedFallback,
+                        temporalRenderer.CueBoundaryDecisionName(),cueEvidencePresent,cueEvidenceAbsent,
+                        cueEvidenceUnknown,cueEvidenceRejected,cueEvidenceTotalMs,cueEvidencePeakMs);
+                }
                 lastPictureProcessingStatistics=processed;
                 const auto worker=lookaheadMeasurementWorker.Snapshot();
                 const auto& old=previousWorkerMetrics;
@@ -21762,6 +21931,13 @@ releaseDriftBaseRetention =
 			lastRenderedEotf = state.eotf;
 			lastRenderedColorspace = state.colorspace;
 		}
+        if (incidentTraceEnabled && (!rendered || !submitted))
+            outputIncidentTrace.ObserveUnsubmitted(frameGeneration,viewportRequestSerial,
+                sourceSequence,videoFrame.GetCounter(),incidentAttempt,!rendered?2:3,!rendered?9:10,(!rendered&&submitted)?2:0,GetTickCount64());
+        if (outputTraceEnabled && (!rendered || !submitted))
+            outputCorrelationTrace.Deferred(frameGeneration,sourceSequence,
+                !rendered ? OutputCorrelationTrace::DeferReason::RenderFailed
+                          : OutputCorrelationTrace::DeferReason::SubmitFailed);
         lastRenderPresentationPaused=presentationAttempt.Deferred(rendered,submitted);
 		return rendered && submitted;
 	}
@@ -22053,6 +22229,15 @@ releaseDriftBaseRetention =
         LogFrameStamp(stamp,record);
         ++successfulPresentCount;
         ++renderLoadSubmissionSerial;
+        if(smActiveTraceEnabled) {
+            smActiveTrace.ObserveCachedSubmit(record.generation,record.presentationEpoch,
+                renderLoadSubmissionSerial,record.submitQpc,frequency.QuadPart,GetTickCount64());
+            DrainSmActiveTrace();
+        }
+        if (outputTraceEnabled)
+            outputCorrelationTrace.ObserveCachedRepeat(record, renderLoadSubmissionSerial, GetTickCount64());
+        if (incidentTraceEnabled)
+            outputIncidentTrace.ObserveCachedRepeat(record,renderLoadSubmissionSerial,++incidentAttemptSerial,GetTickCount64());
         ++displayRefreshRepeats;
         lastFramePacingSubmitQpc = started;
         // A repeat carries no fresh source/queue timing observation.
@@ -27131,6 +27316,7 @@ void LibplaceboVideoRenderer::RenderLoop()
                     sourceSubtitleMode==SubtitlePreviewMode::GeneratedGrayBackground;
                 const uint64_t temporalCaptureEpoch=frameGeneration*1315423911ULL+
                     static_cast<uint64_t>(sourceSubtitleMode)+1ULL;
+                m_impl->temporalRenderer.SetCueBoundaryTrial(m_impl->cueBoundaryTrialEnabled);
                 m_impl->temporalRenderer.Begin(m_impl->activeSettings.motion,captureRateHz,
                     m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire),
                     state&&state->displayMode&&state->displayMode->IsInterlaced(),

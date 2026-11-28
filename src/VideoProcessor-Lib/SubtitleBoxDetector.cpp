@@ -5,6 +5,7 @@
 #include <cmath>
 #include <chrono>
 #include <limits>
+#include <cstdlib>
 
 namespace
 {
@@ -174,12 +175,51 @@ namespace
 
 
 }
+SubtitleBoxDetector::SubtitleBoxDetector()
+{
+    char* value=nullptr;size_t length=0;
+    if(_dupenv_s(&value,&length,"VP_SUBTITLE_TOPOLOGY_REUSE")==0 && value)
+        m_topologyEnabled=value[0]=='1' && value[1]=='\0';
+    std::free(value);
+}
+
+void SubtitleBoxDetector::InvalidateTopology()
+{
+    for(auto& pass:m_topologyPasses)pass=TopologyPass{};
+    m_topologyNextSlot=0;
+}
+
+void SubtitleBoxDetector::SetTopologyReuseContext(uint64_t transport,uint64_t formatGeneration,
+    uint64_t domain,uint64_t renderer,uint64_t viewport,uint64_t policy,uint64_t continuity,
+    uint64_t sequence,uint64_t sourceFrame,uint64_t timestamp,unsigned stride,bool discontinuity)
+{
+    if(!m_topologyEnabled)return;
+    const bool valid=transport && formatGeneration && domain && renderer && viewport &&
+        policy && continuity && sequence && sourceFrame && timestamp && stride;
+    const auto& old=m_topologyContext;
+    const bool sameEpoch=old.valid && valid && old.transport==transport && old.format==formatGeneration &&
+        old.domain==domain && old.renderer==renderer && old.viewport==viewport &&
+        old.policy==policy && old.continuity==continuity && old.stride==stride;
+    const bool sameFrame=sameEpoch && sequence==old.sequence && sourceFrame==old.sourceFrame && timestamp==old.timestamp;
+    const bool nextFrame=sameEpoch && sequence>old.sequence && sequence-old.sequence==stride &&
+        sourceFrame>old.sourceFrame && sourceFrame-old.sourceFrame==stride && timestamp>old.timestamp;
+    if(discontinuity || (!sameFrame && !nextFrame))InvalidateTopology();
+    m_topologyContext={transport,formatGeneration,domain,renderer,viewport,policy,continuity,
+        sequence,sourceFrame,timestamp,stride,valid && !discontinuity};
+}
+
 int SubtitleBoxDetector::SamplingStep(int width, int height)
 {
     return std::max({1, (width + 959) / 960, (height + 539) / 540});
 }
 
 void SubtitleBoxDetector::Reset()
+{
+    InvalidateTopology();m_topologyContext={};
+    ResetForFreshFrame();
+}
+
+void SubtitleBoxDetector::ResetForFreshFrame()
 {
     m_discardedCard={};
     m_discardedSamples.clear();m_currentDiscardedSamples.clear();
@@ -500,13 +540,83 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
             if(black(r.left-2,y) || black(r.right+1,y))return true;
         return false;
     };
+    // Only component traversal order is cached. The raw sampled mask is freshly
+    // created above and each component's entire rectangle plus 8-neighbour halo
+    // must match before replay. No old luma, labels, decisions or output pixels
+    // are reused. Scratch and retained topology are capped on the worker heap.
+    constexpr size_t TopologyPixelLimit=65536;
+    const bool topologyTrial=m_topologyEnabled && m_topologyContext.valid;
+    const auto sameRect=[](const SubtitleBoxRect& a,const SubtitleBoxRect& b) {
+        return a.left==b.left && a.top==b.top && a.right==b.right && a.bottom==b.bottom;
+    };
+    TopologyPass* priorTopology=nullptr;
+    TopologyPass nextTopology;
+    bool topologyCollect=topologyTrial;
+    size_t topologyCompareRemaining=65536; // Bound total verification work per Detect.
+    if(topologyTrial) {
+        for(auto& pass:m_topologyPasses)if(pass.valid && pass.w==w && pass.h==h &&
+            pass.step==step && pass.top==top && pass.bottom==bottom && pass.pictureTop==pictureTop &&
+            pass.pictureBottom==pictureBottom && pass.topEnd==topEnd &&
+            pass.bottomStart==bottomStart && pass.nearBar==nearBarDistance &&
+            pass.optimization==m_optimizationMode && pass.script==int(m_scriptHint) &&
+            pass.sourceWidth==source.width && pass.sourceHeight==source.height &&
+            pass.rowBytes==source.rowBytes && pass.chromaRowBytes==source.chromaRowBytes &&
+            pass.format==source.format && pass.encoding==source.encoding &&
+            pass.colorspace==source.colorspace && pass.range==source.range &&
+            pass.alignment==source.rgbBitAlignment && pass.discarded==discardedBottomOnly &&
+            (!discardedBottomOnly || sameRect(pass.discardedRect,*discardedCard))) {priorTopology=&pass;break;}
+        nextTopology.w=w;nextTopology.h=h;nextTopology.step=step;nextTopology.top=top;nextTopology.bottom=bottom;
+        nextTopology.topEnd=topEnd;nextTopology.bottomStart=bottomStart;nextTopology.nearBar=nearBarDistance;
+        nextTopology.pictureTop=pictureTop;nextTopology.pictureBottom=pictureBottom;nextTopology.sourceSequence=m_topologyContext.sequence;
+        nextTopology.optimization=m_optimizationMode;nextTopology.script=int(m_scriptHint);
+        nextTopology.sourceWidth=source.width;nextTopology.sourceHeight=source.height;
+        nextTopology.rowBytes=source.rowBytes;nextTopology.chromaRowBytes=source.chromaRowBytes;
+        nextTopology.format=source.format;nextTopology.encoding=source.encoding;
+        nextTopology.colorspace=source.colorspace;nextTopology.range=source.range;
+        nextTopology.alignment=source.rgbBitAlignment;nextTopology.discarded=discardedBottomOnly;
+        if(discardedBottomOnly)nextTopology.discardedRect=*discardedCard;
+        nextTopology.raw=evidence.rawInk;
+    }
     for(int y=0;y<h;++y) for(int x=0;x<w;++x)
     {
         if(y>=topEnd && y<bottomStart) break;
         const int origin=y*w+x;
         if(m_mask[origin]!=1) continue;
         Line component{{x,y,x+1,y+1},0,1};
-        m_flood.clear(); m_flood.push_back(origin); m_mask[origin]=2;
+        bool reused=false;
+        if(priorTopology) {
+            const auto it=std::lower_bound(priorTopology->components.begin(),priorTopology->components.end(),origin,
+                [](const TopologyComponent& c,int value){return c.origin<value;});
+            if(it!=priorTopology->components.end() && it->origin==origin &&
+                m_topologyContext.sequence>priorTopology->sourceSequence &&
+                m_topologyContext.sequence-priorTopology->sourceSequence==m_topologyContext.stride) {
+                const auto& b=it->bounds;bool match=true,budgetExceeded=false;
+                const int left=(std::max)(0,b.left-1),right=(std::min)(w,b.right+1);
+                // Compare exact masked 64-bit segments in each row; row starts
+                // need not be word-aligned. Bound work even for nested bboxes.
+                for(int yy=(std::max)(0,b.top-1);yy<(std::min)(h,b.bottom+1) && match;++yy) {
+                    const size_t first=size_t(yy)*w+left,last=size_t(yy)*w+right;
+                    for(size_t word=first/64;word<=(last-1)/64;++word) {
+                        const size_t lo=(std::max)(first,word*64),hi=(std::min)(last,(word+1)*64);
+                        const size_t cells=hi-lo;
+                        if(cells>topologyCompareRemaining) {match=false;budgetExceeded=true;break;}
+                        topologyCompareRemaining-=cells;m_diagnostics.topologyComparedCells+=cells;
+                        uint64_t mask=~uint64_t{0};
+                        if(lo%64)mask &= (~uint64_t{0} << (lo%64));
+                        if(hi%64)mask &= ((uint64_t{1} << (hi%64))-1);
+                        if((priorTopology->raw[word]^evidence.rawInk[word])&mask) {match=false;break;}
+                    }
+                }
+                if(budgetExceeded)++m_diagnostics.topologyBudgetSkips;
+                if(match && it->count && it->offset+it->count<=priorTopology->pixels.size()) {
+                    m_flood.assign(priorTopology->pixels.begin()+it->offset,priorTopology->pixels.begin()+it->offset+it->count);
+                    for(int pixel:m_flood)m_mask[pixel]=2;
+                    reused=true;++m_diagnostics.topologyReuseHits;
+                }
+            }
+        }
+        if(!reused) {m_flood.clear();m_flood.push_back(origin);m_mask[origin]=2;
+            if(topologyTrial)++m_diagnostics.topologyReuseMisses;}
         for(size_t q=0;q<m_flood.size();++q)
         {
             const int i=m_flood[q], cy=i/w, cx=i-cy*w;
@@ -517,12 +627,20 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
             component.topBarInk += cy < top;
             component.bottomBarInk += cy >= bottom;
             component.box=Union(component.box,{cx,cy,cx+1,cy+1});
-            for(int dy=-1;dy<=1;++dy) for(int dx=-1;dx<=1;++dx)
+            if(!reused)for(int dy=-1;dy<=1;++dy) for(int dx=-1;dx<=1;++dx)
             {
                 const int nx=cx+dx, ny=cy+dy;
                 if(nx<0||nx>=w||ny<0||ny>=h) continue;
                 const int n=ny*w+nx;
                 if(m_mask[n]==1) { m_mask[n]=2; m_flood.push_back(n); }
+            }
+        }
+        if(topologyCollect) {
+            if(m_flood.size()>TopologyPixelLimit-nextTopology.pixels.size() || nextTopology.components.size()>=768) {
+                topologyCollect=false;++m_diagnostics.topologyBudgetSkips;
+            } else {
+                nextTopology.components.push_back({origin,component.box,nextTopology.pixels.size(),m_flood.size()});
+                nextTopology.pixels.insert(nextTopology.pixels.end(),m_flood.begin(),m_flood.end());
             }
         }
         const int cw=Width(component.box), ch=Height(component.box);
@@ -560,6 +678,17 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
             }
         }
         if(nextComponentLabel>=MaxComponents) { m_workLimit=true;m_diagnosticReason="component-budget";m_diagnosticComponentCount=nextComponentLabel;return false; }
+    }
+    if(topologyTrial) {
+        if(topologyCollect) {
+            nextTopology.valid=true;
+            TopologyPass* destination=priorTopology;
+            if(!destination) {destination=&m_topologyPasses[m_topologyNextSlot];m_topologyNextSlot=(m_topologyNextSlot+1)%m_topologyPasses.size();}
+            // A second pass with the same key/source must not displace the
+            // prior-source lease or count as new temporal evidence.
+            if(!destination->valid || destination->sourceSequence!=m_topologyContext.sequence)
+                *destination=std::move(nextTopology);
+        } else if(priorTopology) *priorTopology=TopologyPass{};
     }
     // Reconnect a detached dot to the stroke immediately above it (for example
     // '?' or '!'). Its baseline belongs to the complete glyph; using only the
@@ -2699,7 +2828,7 @@ SubtitleBoxResult SubtitleBoxDetector::Analyze(const AnalysisLumaSource& source,
         source.width!=m_width || source.height!=m_height || top!=m_top || bottom!=m_bottom ||
         sequence<m_sequence || discardedBottomOnly!=m_discardedBottomOnly)
     {
-        Reset(); m_discardedBottomOnly=discardedBottomOnly; m_generation=source.generation; m_viewport=viewportGeneration;
+        ResetForFreshFrame(); m_discardedBottomOnly=discardedBottomOnly; m_generation=source.generation; m_viewport=viewportGeneration;
         m_width=source.width; m_height=source.height; m_top=top; m_bottom=bottom;
     }
     if(m_hasSequence && sequence==m_sequence) {++m_diagnostics.sameFrameReuses;return m_result;}
@@ -2741,6 +2870,7 @@ SubtitleBoxResult SubtitleBoxDetector::Analyze(const AnalysisLumaSource& source,
             m_discardedCard.right==card.right && m_discardedCard.bottom==card.bottom &&
             m_currentDiscardedSamples==m_discardedSamples)
         {
+            if(m_detailedDiagnostics)++m_diagnostics.finiteCardReuses;
             ++m_result.observations;
             return m_result;
         }
@@ -2751,11 +2881,25 @@ SubtitleBoxResult SubtitleBoxDetector::Analyze(const AnalysisLumaSource& source,
     SubtitleBoxRect box; int lines=0; std::array<uint64_t,16> signature{};
     // Preserve the established overlap detector. Only widen nomination when
     // that detector finds no valid cue; near-picture noise cannot displace it.
+    const double overlapBefore=m_detailedDiagnostics?m_diagnostics.detectElapsedMs:0.0;
     bool detected=Detect(source,top,bottom,box,lines,signature,0,discardedBottomOnly?&m_discardedCard:nullptr);
+    if(m_detailedDiagnostics) {
+        const double elapsed=m_diagnostics.detectElapsedMs-overlapBefore;
+        ++m_diagnostics.overlapPasses;
+        m_diagnostics.overlapElapsedMs+=elapsed;
+        m_diagnostics.overlapPeakMs=(std::max)(m_diagnostics.overlapPeakMs,elapsed);
+    }
     bool topSearchComplete=!m_workLimit && m_topSearchComplete;
     bool bottomSearchComplete=!m_workLimit && m_bottomSearchComplete;
     if(!detected && m_nearBarDistance>0 && !discardedBottomOnly) {
+        const double widenedBefore=m_detailedDiagnostics?m_diagnostics.detectElapsedMs:0.0;
         detected=Detect(source,top,bottom,box,lines,signature,m_nearBarDistance,nullptr);
+        if(m_detailedDiagnostics) {
+            const double elapsed=m_diagnostics.detectElapsedMs-widenedBefore;
+            ++m_diagnostics.widenedPasses;
+            m_diagnostics.widenedElapsedMs+=elapsed;
+            m_diagnostics.widenedPeakMs=(std::max)(m_diagnostics.widenedPeakMs,elapsed);
+        }
         // The widened pass is the final configured search result. Do not let
         // a complete narrower attempt mask an incomplete widened scan.
         topSearchComplete=!m_workLimit && m_topSearchComplete;

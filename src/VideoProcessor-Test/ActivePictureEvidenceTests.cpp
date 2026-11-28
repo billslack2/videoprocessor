@@ -3801,34 +3801,29 @@ namespace VideoProcessorTest
             Assert::AreEqual(int(ActivePictureClassification::FULL_RASTER_TRUSTED),int(proof.retention.activePicture.classification));
         }
 
-        TEST_METHOD(UnknownSubtitleRetentionPreservesSubmittedHorizontalFillThroughFinalPolicy)
+        TEST_METHOD(SubtitleHoldCannotOverrideNativeFramingOrConfiguredFill)
         {
             using namespace AlphaSourceCrop;
             LoggedRelocatedCaptionFixture f;
             const auto raw=EvaluateActivePicturePresentationRetention(f.Source(),f.base);
             const auto proof=EvaluateQualifiedSubtitlePresentationEvidence(f.Source(),raw,f.Input());
-            auto displayed=f.base;displayed.left=28;displayed.right=3810;
-            const auto state=CommitQualifiedSubtitlePresentationHold({},proof,f.observation.identity,displayed,
-                SubtitlePreviewMode::GeneratedGrayBackground,0,0,1000,true,false,10000000);
-            Assert::IsTrue(state.available);
-            QualifiedSubtitleUnknownHoldInput input;
-            input.previous=state;input.currentIdentity=f.observation.identity;
-            ++input.currentIdentity.acceptedSequence;++input.currentIdentity.sourceFrameNumber;
-            input.currentIdentity.captureTimestamp+=417000;
-            input.captureClockFrequency=10000000;input.physicalBase=f.base;
-            input.mode=SubtitlePreviewMode::GeneratedGrayBackground;
-            input.measurementUnknown=input.retentionCurrent=true;
-            const auto hold=EvaluateQualifiedSubtitleUnknownHold(f.Source(),raw,input);
-            Assert::IsTrue(hold.retained);
-            Assert::AreEqual(28,hold.bounds.left);Assert::AreEqual(3810,hold.bounds.right);
+            Assert::IsTrue(proof.qualified);
             FinalAspectLimitFillInput fill;
             fill.crop.automaticCropEnabled=fill.crop.sharedGeometryAvailable=true;
+            fill.crop.classification=ActivePictureClassification::BAR_CROP_TRUSTED;
             fill.crop.geometry=f.base;fill.crop.frameSourceGeneration=fill.crop.geometrySourceGeneration=1;
-            fill.crop.frameSourceSequence=input.currentIdentity.acceptedSequence;
+            fill.crop.frameSourceSequence=f.observation.identity.acceptedSequence+1;
+            fill.crop.framePresentationEpoch=f.observation.identity.viewportGeneration;
             fill.crop.rasterWidth=3840;fill.crop.rasterHeight=2160;
             fill.presentation.applyCrop=true;
-            fill.presentation.owner=DecisionOwner::SUBMITTED_SCOPE_RETENTION;
+            fill.presentation.owner=DecisionOwner::OUTWARD_FIT;
             fill.presentation.sourceBounds=f.base;
+            fill.presentation.sourceBounds.bottom=2100;
+            fill.presentation.confirmedFitOwnership.available=true;
+            fill.protectedCaptionFit=fill.currentConfirmedPresentationConflict=true;
+            fill.recoveryBoundedPresentation=true;
+            fill.evidence.crop=fill.crop;
+            fill.evidence.presentationEpoch=fill.crop.framePresentationEpoch;
             fill.configuredScreenActive=true;fill.configured.screenAspect=2.35;
             fill.configured.cropWiderContentToFillScreen=fill.configured.widerLimitConfigured=true;
             fill.configured.widerAspectLimit=2.42;
@@ -3836,10 +3831,10 @@ namespace VideoProcessorTest
             fill.configured.narrowerAspectLimit=2.32;
             const auto actual=EvaluateFinalAspectLimitFill(fill);
             Assert::IsTrue(actual.applied);
-            Assert::AreEqual(hold.bounds.left,actual.sourceBounds.left);
-            Assert::AreEqual(hold.bounds.right,actual.sourceBounds.right);
-            Assert::AreEqual(hold.bounds.top,actual.sourceBounds.top);
-            Assert::AreEqual(hold.bounds.bottom,actual.sourceBounds.bottom);
+            Assert::AreEqual(28,actual.sourceBounds.left);
+            Assert::AreEqual(3810,actual.sourceBounds.right);
+            Assert::AreEqual(f.base.top,actual.sourceBounds.top);
+            Assert::AreEqual(f.base.bottom,actual.sourceBounds.bottom);
         }
 
         TEST_METHOD(QualifiedSubtitleNativeProofReportsBoundedCpuCost)
@@ -5903,15 +5898,8 @@ namespace VideoProcessorTest
                 Assert::IsFalse(QualifyCaptionFitWithinPadding(owner,24,24).available,
                     L"Caption-only ownership must not invent permission for the opposite uncertainty guard.");
                 const auto ownership=QualifyCaptionFitWithinPadding(owner,24,24,selected);
-                Assert::IsTrue(ownership.available,L"Exact-current independently retained guard keeps caption FIT ownership usable.");
-                for(int fault=0;fault<4;++fault) {
-                    auto invalid=selected;
-                    if(fault==0)++invalid.trustedBounds.top;
-                    if(fault==1)invalid.subtitlePresentationGuardAvailable=false;
-                    if(fault==2)invalid.subtitlePresentationGuard.top-=2;
-                    if(fault==3)invalid.subtitlePresentationGuard.top=invalid.trustedBounds.top+2;
-                    Assert::IsFalse(QualifyCaptionFitWithinPadding(owner,24,24,invalid).available);
-                }
+                Assert::IsFalse(ownership.available,
+                    L"Even exact current caption pixels cannot acquire movie crop authority.");
                 PresentationRecoveryInput recovery;
                 crop.framePresentationEpoch=identity.viewportGeneration;
                 recovery.crop=crop;recovery.candidate=result;
@@ -5924,9 +5912,11 @@ namespace VideoProcessorTest
                 recovery.observedTrustedCrop=selected.trustedBounds;
                 recovery.observationClassification=ActivePictureClassification::BAR_CROP_TRUSTED;
                 const auto finalPresentation=EvaluatePresentationRecovery(recovery);
-                Assert::IsTrue(finalPresentation.presentation.applyCrop);
-                Assert::AreEqual(result.sourceBounds.top,finalPresentation.presentation.sourceBounds.top);
-                Assert::AreEqual(result.sourceBounds.bottom,finalPresentation.presentation.sourceBounds.bottom);
+                const auto movie=ResolveMoviePresentation(recovery,finalPresentation.presentation);
+                Assert::IsTrue(movie.applyCrop);
+                Assert::IsFalse(movie.confirmedFitOwnership.available);
+                Assert::AreEqual(selected.trustedBounds.top,movie.sourceBounds.top);
+                Assert::AreEqual(selected.trustedBounds.bottom,movie.sourceBounds.bottom);
                 Assert::AreEqual(source.width,RecoverSubtitleInspectionBarsFromWorkerProof(source,proof.candidate,
                     source.generation,ActivePictureClassification::BAR_CROP_TRUSTED,proof,identity,47,23,
                     SubtitleScriptHint::Latin,true,false).rasterWidth);

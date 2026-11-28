@@ -264,6 +264,8 @@
     </ClCompile>
     <ClCompile Include="RendererDependencyTests.cpp"><ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild></ClCompile>
     <ClCompile Include="MotionRendererTests.cpp"><ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild></ClCompile>
+    <ClCompile Include="OutputCorrelationTraceTests.cpp"><ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild></ClCompile>
+    <ClCompile Include="OutputIncidentTraceTests.cpp"><ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild></ClCompile>
     <ClCompile Include="LibplaceboRenderParametersTests.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
@@ -327,6 +329,7 @@
     <ClCompile Include="ActivePictureMeasurementCacheTests.cpp" />
     <ClCompile Include="ReconstructionMotionTests.cpp"><ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild></ClCompile>
     <ClCompile Include="ProcessingPerformanceWindowTests.cpp" />
+    <ClCompile Include="SmActiveWorkTraceTests.cpp" />
     <ClCompile Include="LocalBoundaryDiagnosticsTests.cpp" />
     <ClCompile Include="LocalBoundaryRefinementTests.cpp" />
     <ClCompile Include="SparseEntryEpisodeRecoveryTests.cpp" />
@@ -401,6 +404,7 @@
     <ClCompile Include="LookaheadPerformanceWindowTests.cpp" />
     <ClCompile Include="PreparedPictureEvidenceTests.cpp" />
     <ClCompile Include="OptionalAnalysisWorkerTests.cpp" />
+    <ClCompile Include="TemporalCueEvidenceTests.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="PreparedOutwardWindowTests.cpp" />

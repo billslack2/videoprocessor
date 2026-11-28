@@ -142,7 +142,35 @@ inline bool RefineSubtitleOpaqueCardAttempt(const AnalysisLumaSource& source,
                 const bool isDark = p.luma <= darkLimit;
                 const bool isInk = ink(p);
                 const bool coverage = isDark || (std::abs(int(p.chromaU) - inkU) <= 80 && std::abs(int(p.chromaV) - inkV) <= 80);
-                if (x == innerLeft || x + stride >= innerRight) sideDark = sideDark && isDark;
+                // A narrow but genuinely black native margin can be smaller
+                // than the sampling stride. The first interior grid sample
+                // then lands on the accepted glyph rather than the margin.
+                // Keep the finite outer-side witnesses: current native pixels
+                // must show a black margin followed by contiguous core ink
+                // inside the seed. Uncertain antialias pixels fall back.
+                const auto sideHasCurrentBlackMargin = [&](bool leftSide) {
+                    if (!isInk || x < seed.left || x >= seed.right ||
+                        y < seed.top || y >= seed.bottom) return false;
+                    const int first = leftSide ? left : right - 1;
+                    const int direction = leftSide ? 1 : -1;
+                    bool seenBlack = false, seenInk = false;
+                    for (int sx = first; leftSide ? sx <= x : sx >= x; sx += direction) {
+                        AnalysisLumaSample boundary;
+                        if (!sample(sx, y, boundary)) return false;
+                        if (!seenInk && boundary.luma <= darkLimit) {
+                            seenBlack = true;
+                            continue;
+                        }
+                        if (!seenBlack || sx < seed.left || sx >= seed.right || !ink(boundary))
+                            return false;
+                        seenInk = true;
+                    }
+                    return seenBlack && seenInk;
+                };
+                if (x == innerLeft)
+                    sideDark = sideDark && (isDark || sideHasCurrentBlackMargin(true));
+                if (x + stride >= innerRight)
+                    sideDark = sideDark && (isDark || sideHasCurrentBlackMargin(false));
                 ++tested; bad += !coverage; black += isDark;
                 if (x >= centerLeft && x < centerRight) {
                     ++centerTested; centerBad += !coverage; centerBlack += isDark;

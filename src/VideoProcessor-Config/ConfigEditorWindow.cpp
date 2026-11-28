@@ -7542,11 +7542,12 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         auto* offset = addText(QStringLiteral("Bar-edge padding / Classic padding"), QStringLiteral("offset_pixels"), QStringLiteral("source pixels"));
         offset->setValidator(new QIntValidator(0,500,offset));
         offset->setToolTip(QStringLiteral("Reserves this many source pixels at the bar-facing edge: below bottom subtitles or above top subtitles. Text is vertically centered in the remaining final subtitle background, including accepted original backing. Floating boxes keep this gap outside the box. In Classic, this is the original subtitle padding."));
-        auto* offZoomHold = addText(QStringLiteral("Hold zoom for"), QStringLiteral("off_zoom_hold_seconds"), QStringLiteral("seconds"));
+        auto* offZoomHold = addText(QStringLiteral("Legacy fit hold (inactive)"), QStringLiteral("off_zoom_hold_seconds"), QStringLiteral("seconds"));
         auto* offZoomValidator = new QDoubleValidator(0,30,3,offZoomHold);
         offZoomValidator->setNotation(QDoubleValidator::StandardNotation);
         offZoomHold->setValidator(offZoomValidator);
-        offZoomHold->setToolTip(QStringLiteral("Keep the fitted view for this long after subtitles or playback controls disappear. The view fits the visible content, including controls outside the picture."));
+        offZoomHold->setReadOnly(true);
+        offZoomHold->setToolTip(QStringLiteral("Preserved for configuration compatibility. Caption-driven fit and zoom holds are disabled: subtitles never resize the movie. Classic same-size shifting has separate controls."));
         auto* commonForm=form;
         form = addCollapsibleSection(QStringLiteral("classic"), QStringLiteral("Classic picture movement"), QString(), true);
         auto* classicSection=profileFieldsLayout->itemAt(profileFieldsLayout->count()-1)->widget();

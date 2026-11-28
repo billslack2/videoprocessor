@@ -53,6 +53,62 @@ TEST_CLASS(SubtitleMeasurementWorkerTests) {
             o.ink=ink;AttachCanonicalSubtitleContinuityInk(o,Source());return o;
         }
     };
+    TEST_METHOD(BackedCueShadowChecksCurrentSourceAndNeverCreatesAuthority) {
+        CrossingCue f;auto observation=f.Observation(10,1898);
+        observation.identity.analysisDomainKey=19;observation.identity.viewportGeneration=0;observation.text.cue=77;
+        observation.text.lineCapturePanels[0]=observation.text.capturePanel;
+        SubtitleBoxPreview preview;preview.available=true;preview.current=observation;
+        preview.policyGeneration=observation.policyGeneration;preview.continuityGeneration=observation.continuityGeneration;
+        SubtitleBackedCueShadow::Seed seed;
+        Assert::IsTrue(SubtitleBackedCueShadow::ExtractAccepted(preview,observation.text,seed));
+        SubtitleBackedCueShadow shadow;Assert::IsTrue(shadow.SetSeed(seed));
+        auto next=observation;next.identity=Identity(11);next.identity.analysisDomainKey=19;next.identity.viewportGeneration=0;
+        next.text.topSearchComplete=next.text.bottomSearchComplete=true;
+        auto r=shadow.Observe(f.Source(),next);
+        Assert::AreEqual(int(SubtitleBackedCueShadow::Result::Match),int(r.decision));
+        Assert::IsTrue(r.samples>0);Assert::AreEqual(uint64_t(1),r.seedGap);
+        Assert::AreEqual(3,shadow.CompareFullResult(next));
+        auto wrongBar=next;++wrongBar.barEvidence.bottom;
+        Assert::AreEqual(0,shadow.CompareFullResult(wrongBar));
+        auto incomplete=next;incomplete.text.workLimit=true;
+        Assert::AreEqual(0,shadow.CompareFullResult(incomplete));
+        auto changedPanel=next;++changedPanel.text.lineCapturePanels[0].left;
+        Assert::AreEqual(4,shadow.CompareFullResult(changedPanel));
+        // Changing an acquired glyph is a mismatch even when geometry remains.
+        f.pixels[size_t(1864)*3840+1440]=uint16_t(64<<6);
+        next.identity=Identity(12);next.identity.analysisDomainKey=19;next.identity.viewportGeneration=0;
+        r=shadow.Observe(f.Source(),next);
+        Assert::AreEqual(int(SubtitleBackedCueShadow::Result::Changed),int(r.decision));
+        Assert::IsFalse(next.analysisRefresh);Assert::IsFalse(next.pendingRefresh);
+        // An invalidated comparison cannot be reused as crop, absence, cleanup or current-source evidence.
+        next.identity=Identity(13);next.identity.analysisDomainKey=19;
+        Assert::AreEqual(int(SubtitleBackedCueShadow::Result::Unknown),int(shadow.Observe(f.Source(),next).decision));
+    }
+    TEST_METHOD(TopologyViewportEpochZeroIsValidAndDistinct) {
+        Assert::AreEqual(uint64_t(1),EncodeSubtitleTopologyViewport(0));
+        Assert::AreEqual(uint64_t(2),EncodeSubtitleTopologyViewport(1));
+        Assert::AreEqual(uint64_t(0),EncodeSubtitleTopologyViewport(UINT64_MAX));
+    }
+    TEST_METHOD(BackedCueShadowHandlesInputCadenceAndInvalidation) {
+        CrossingCue f;auto o=f.Observation(10,1898);o.identity.analysisDomainKey=19;
+        o.text.cue=77;o.text.lineCapturePanels[0]=o.text.capturePanel;o.analysisStride=2;
+        SubtitleBoxPreview p;p.available=true;p.current=o;p.policyGeneration=o.policyGeneration;p.continuityGeneration=o.continuityGeneration;
+        SubtitleBackedCueShadow::Seed seed;Assert::IsTrue(SubtitleBackedCueShadow::ExtractAccepted(p,o.text,seed));
+        SubtitleBackedCueShadow shadow;Assert::IsTrue(shadow.SetSeed(seed));
+        auto next=o;next.identity=Identity(12);next.identity.analysisDomainKey=19;
+        Assert::AreEqual(int(SubtitleBackedCueShadow::Result::Match),int(shadow.Observe(f.Source(),next).decision));
+        next.identity=Identity(14);next.identity.analysisDomainKey=19;
+        Assert::AreEqual(int(SubtitleBackedCueShadow::Result::Match),int(shadow.Observe(f.Source(),next).decision));
+        next.identity=Identity(18);next.identity.analysisDomainKey=19;
+        Assert::AreEqual(int(SubtitleBackedCueShadow::Result::Unknown),int(shadow.Observe(f.Source(),next).decision));
+        Assert::IsTrue(shadow.SetSeed(seed));next.identity=Identity(12);next.identity.analysisDomainKey=20;
+        Assert::AreEqual(int(SubtitleBackedCueShadow::Result::Unknown),int(shadow.Observe(f.Source(),next).decision));
+        Assert::IsTrue(shadow.SetSeed(seed));next.identity=Identity(12);next.identity.analysisDomainKey=19;
+        ++next.identity.viewportGeneration;
+        Assert::AreEqual(int(SubtitleBackedCueShadow::Result::Unknown),int(shadow.Observe(f.Source(),next).decision));
+        p.current.pendingRefresh=true;
+        Assert::IsFalse(SubtitleBackedCueShadow::ExtractAccepted(p,o.text,seed));
+    }
     TEST_METHOD(CurrentSharedGlyphSupportDoesNotRequireACrossingPlane) {
         CrossingCue f;auto o=f.Observation(1,1898);o.text.anchor=o.text.lineBounds[0];
         const auto source=f.Source();
@@ -382,6 +438,32 @@ public:
         Assert::AreEqual<uint64_t>(1,rejected.rejectedInputs);
         Assert::AreEqual<uint64_t>(0,detector.TakeDiagnostics().analyzeCalls);
     }
+    TEST_METHOD(DetailedDetectorTelemetrySeparatesPassesWithoutChangingResults) {
+        auto pixels=Pixels();
+        std::fill(pixels.begin(),pixels.begin()+160*90,uint16_t(64<<6));
+        const auto source=Source(pixels);
+        SubtitleBoxDetector control,measured;
+        control.SetNearBarDistance(20);measured.SetNearBarDistance(20);
+        measured.SetDetailedDiagnostics(true);
+        const auto baseline=control.Analyze(source,12,78,17,1);
+        const auto observed=measured.Analyze(source,12,78,17,1);
+        Assert::AreEqual(baseline.detected,observed.detected);
+        Assert::AreEqual(baseline.lineCount,observed.lineCount);
+        Assert::IsTrue(baseline.signature==observed.signature);
+        const auto silent=control.TakeDiagnostics();
+        const auto details=measured.TakeDiagnostics();
+        Assert::AreEqual<uint64_t>(0,silent.overlapPasses);
+        Assert::AreEqual<uint64_t>(0,silent.widenedPasses);
+        Assert::AreEqual<uint64_t>(1,details.overlapPasses);
+        Assert::AreEqual<uint64_t>(1,details.widenedPasses);
+        Assert::AreEqual<uint64_t>(2,details.detectPasses);
+        Assert::IsTrue(details.overlapElapsedMs>=0.0 && details.widenedElapsedMs>=0.0);
+        Assert::IsTrue(details.detectElapsedMs+0.000001>=details.overlapElapsedMs+details.widenedElapsedMs);
+        Assert::AreEqual<uint64_t>(0,measured.TakeDiagnostics().overlapPasses);
+        measured.SetDetailedDiagnostics(false);
+        measured.Analyze(source,12,78,18,1);
+        Assert::AreEqual<uint64_t>(0,measured.TakeDiagnostics().overlapPasses);
+    }
     TEST_METHOD(WorkerTelemetryDistinguishesCompletedJobsFromDetectorWorkAndFailures) {
         SubtitleMeasurementWorker worker;
         const auto key=WorkerKey(17,0xA11CE);
@@ -409,6 +491,27 @@ public:
         Assert::AreEqual(failed.jobElapsedMs,failed.failedJobElapsedMs);
         Assert::AreEqual(failed.jobElapsedMs,failed.jobPeakMs);
         Assert::AreEqual<uint64_t>(0,worker.TakeDiagnostics().completedJobs);
+    }
+    TEST_METHOD(DetailedWorkerTelemetryAggregatesDetectorPassesPerJob) {
+        SubtitleMeasurementWorker worker;
+        auto pixels=PixelsWithCurrentBars();
+        const auto source=Source(pixels);
+        auto key=Ready(17).current;
+        key.nearBarDistance=20;
+        worker.Submit(key,[key,source](SubtitleMeasurementSampler& sampler,const SubtitleBarTrackingReference& prior) {
+            sampler.SetDetailedDiagnostics(true);
+            return sampler.Measure(source,key,prior,24);
+        });
+        SubtitleBoxObservation ready;
+        Assert::IsTrue(WaitForTake(worker,key,ready));
+        const auto details=worker.TakeDiagnostics();
+        Assert::AreEqual<uint64_t>(1,details.completedJobs);
+        Assert::IsTrue(details.overlapPasses>0);
+        Assert::AreEqual(details.detectPasses,details.overlapPasses+details.widenedPasses);
+        Assert::IsTrue(details.detectElapsedMs+0.000001>=details.overlapElapsedMs+details.widenedElapsedMs);
+        Assert::IsTrue(details.physicalRegroupAttempts>=details.physicalRegroupCompleted);
+        Assert::IsTrue(details.guardRegroupAttempts>=details.guardRegroupCompleted);
+        Assert::AreEqual<uint64_t>(0,worker.TakeDiagnostics().overlapPasses);
     }
     TEST_METHOD(WorkerTelemetryAggregatesMultipleMeasurementsPerJob) {
         SubtitleMeasurementWorker worker;

@@ -22,9 +22,10 @@ inline bool SubtitlePreviewOverridesClassicHandling(SubtitlePreviewMode mode)
         mode==SubtitlePreviewMode::GeneratedGrayBackground;
 }
 
-inline bool SubtitlePreviewRequiresFullRaster(SubtitlePreviewMode mode)
+inline bool SubtitlePreviewRequiresFullRaster(SubtitlePreviewMode)
 {
-    return mode==SubtitlePreviewMode::GreenBox;
+    // Subtitle diagnostics may overlay the picture, never choose its crop.
+    return false;
 }
 
 inline SubtitlePreviewMode NextSubtitlePreviewMode(SubtitlePreviewMode mode)

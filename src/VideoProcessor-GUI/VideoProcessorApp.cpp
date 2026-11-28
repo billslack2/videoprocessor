@@ -1395,6 +1395,21 @@ BOOL CVideoProcessorApp::InitInstance()
         if (config.Load()) config.TryGetBool("logging", "auto_raster_diagnostics", enabled);
         AnalysisDiagnosticTrace::Instance().SetAutoRasterCapture(enabled);
         DebugLog::Log("Automatic raster diagnostic: enabled=%d metadata_only=1 cooldown_s=60 max_captures=3", enabled ? 1 : 0);
+
+        // Enhanced logging or a test launcher enables incident capture. Native
+        // frames are bounded and can be explicitly disabled in config or launcher.
+        wchar_t value[2] = {};
+        const bool testCapture = GetEnvironmentVariableW(L"VP_AUTO_FRAMING_CAPTURE", value, _countof(value)) == 1 && value[0] == L'1';
+        bool captureFrames = true;
+        if (config.Load()) config.TryGetBool("logging", "auto_framing_capture_frames", captureFrames);
+        value[0] = L'\0'; value[1] = L'\0';
+        if (GetEnvironmentVariableW(L"VP_AUTO_FRAMING_FRAMES", value, _countof(value)) == 1 &&
+            (value[0] == L'0' || value[0] == L'1'))
+            captureFrames = value[0] == L'1';
+        const bool framingCapture = DebugLog::IsEnhancedLoggingEnabled() || testCapture;
+        AnalysisDiagnosticTrace::Instance().SetAutoFramingCapture(framingCapture, captureFrames);
+        DebugLog::Log("Automatic framing diagnostic: enabled=%d frames_requested=%d source=enhanced-or-test exact_trigger_frame=not_guaranteed",
+            framingCapture ? 1 : 0, captureFrames ? 1 : 0);
     }
 
     if (cpuCheckRequested || avx2ProbeRequested)

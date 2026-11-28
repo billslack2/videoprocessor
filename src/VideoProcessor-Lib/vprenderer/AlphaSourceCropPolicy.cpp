@@ -2040,6 +2040,20 @@ namespace AlphaSourceCrop
 			bounds.trustedBarAxes == ActivePictureBounds::BarAxes::NONE;
 	}
 
+    bool HasPublishedFullRasterPresentationAuthority(bool geometryAvailable,
+        const ActivePictureBounds& geometry, ActivePictureClassification classification,
+        ActivePictureAuthorityOrigin origin, uint64_t geometrySourceGeneration,
+        uint64_t frameSourceGeneration, int rasterWidth, int rasterHeight)
+    {
+        return geometryAvailable && frameSourceGeneration &&
+            geometrySourceGeneration == frameSourceGeneration &&
+            origin == ActivePictureAuthorityOrigin::NATIVE &&
+            classification == ActivePictureClassification::FULL_RASTER_TRUSTED &&
+            ValidBounds(geometry, rasterWidth, rasterHeight) &&
+            SameBounds(geometry, FullRaster(rasterWidth, rasterHeight)) &&
+            geometry.trustedBarAxes == ActivePictureBounds::BarAxes::NONE;
+    }
+
 	bool UpdateFullRasterPresentationAuthority(bool previouslyAuthoritative,
 		ActivePictureClassification currentClassification,
 		bool currentBoundsAreFullRaster, ActivePictureAuthorityOrigin origin)
@@ -2629,7 +2643,7 @@ namespace AlphaSourceCrop
         if (automaticCropRequested)
             return true;
         if (!fill.cropNarrowerContentToFillScreen && !fill.cropWiderContentToFillScreen)
-            return subtitleFitEnabled;
+            return false;
 
         auto contentFill = fill;
         contentFill.contentReferenceAvailable = true;
@@ -4063,114 +4077,16 @@ namespace AlphaSourceCrop
     ConfirmedFitOwnershipEvidence QualifyConfirmedFitOwnership(
         const ConfirmedFitOwnershipInput& input)
     {
-        ConfirmedFitOwnershipEvidence result;
-        const auto& native = input.nativeBase;
-        const auto& approved = input.approvedBounds;
-        const int width = native.rasterWidth, height = native.rasterHeight;
-        if (!input.current || !input.confirmed || !input.sourceGeneration || !input.sourceSequence ||
-            (input.origin != ConfirmedFitOwnershipOrigin::CURRENT_CAPTION &&
-             input.origin != ConfirmedFitOwnershipOrigin::CURRENT_UI_OVERLAY &&
-             input.origin != ConfirmedFitOwnershipOrigin::CURRENT_BAR_CONTENT) ||
-            !ValidBounds(native,width,height) || !HasAuthorityForCroppedAxes(native,width,height) ||
-            !CropEdgesAreChromaAligned(native,width,height) ||
-            !ValidBounds(approved,width,height) || !CropEdgesAreChromaAligned(approved,width,height) ||
-            !ValidBounds(input.evidenceBounds,width,height) ||
-            !ContainedBounds(approved,native) || SameBounds(approved,native) ||
-            !ContainedBounds(approved,input.evidenceBounds))
-            return result;
-        if (input.origin == ConfirmedFitOwnershipOrigin::CURRENT_CAPTION &&
-            ContainedBounds(native,input.evidenceBounds))
-            return result; // An inside-only cue cannot originate an outward FIT.
-        if (input.origin == ConfirmedFitOwnershipOrigin::CURRENT_UI_OVERLAY ||
-            input.origin == ConfirmedFitOwnershipOrigin::CURRENT_BAR_CONTENT)
-        {
-            // Every expanding edge must have independently current bar pixels.
-            // Classic additionally requires an overlay-like shape.
-            // A mixed UI/picture pair cannot turn broad dense FIT into a caption.
-            if (native.trustedBarAxes != ActivePictureBounds::BarAxes::TOP_BOTTOM ||
-                native.left != 0 || native.right != width ||
-                approved.left != native.left || approved.right != native.right ||
-                (!input.upperContent && !input.lowerContent) ||
-                (input.origin == ConfirmedFitOwnershipOrigin::CURRENT_UI_OVERLAY &&
-                    ((input.upperContent && !input.upperOverlayLike) ||
-                     (input.lowerContent && !input.lowerOverlayLike))) ||
-                (approved.top < native.top && !input.upperContent) ||
-                (approved.bottom > native.bottom && !input.lowerContent) ||
-                (input.upperContent && (input.evidenceBounds.top >= native.top ||
-                    approved.top >= native.top)) ||
-                (input.lowerContent && (input.evidenceBounds.bottom <= native.bottom ||
-                    approved.bottom <= native.bottom)))
-                return result;
-        }
-        if (input.origin == ConfirmedFitOwnershipOrigin::CURRENT_BAR_CONTENT)
-        {
-            PresentationEnvelopeGeometryInput measured;
-            measured.trustedPicture = native;
-            measured.observedContent = input.evidenceBounds;
-            measured.observedContentAvailable = true;
-            measured.expandTop = input.upperContent;
-            measured.expandBottom = input.lowerContent;
-            measured.horizontalPadding = input.horizontalPadding;
-            measured.verticalPadding = input.verticalPadding;
-            const auto bounded = BuildPresentationEnvelope(measured);
-            if (!bounded.valid || !bounded.expanded || !SameBounds(bounded.bounds, approved))
-                return result; // No authority beyond the measured content and padding.
-        }
-        result.available = true;
-        result.origin = input.origin;
-        result.nativeBase = native;
-        result.approvedBounds = approved;
-        result.sourceGeneration = input.sourceGeneration;
-        result.sourceSequence = input.sourceSequence;
-        result.presentationEpoch = input.presentationEpoch;
-        return result;
+        // Subtitle/UI layout has no movie-framing authority, regardless of
+        // confidence, source identity or a legacy ownership capsule.
+        return {};
     }
 
     static ConfirmedFitOwnershipEvidence QualifyCaptionFitWithinPaddingImpl(
         const ConfirmedFitOwnershipInput& input,int horizontalPadding,int verticalPadding,
         const ActivePictureEvidence* physicalEvidence)
     {
-        if(input.origin!=ConfirmedFitOwnershipOrigin::CURRENT_CAPTION)
-            return {};
-        const auto qualified=QualifyConfirmedFitOwnership(input);
-        if(!qualified.available)return {};
-        PresentationEnvelopeGeometryInput caption;
-        caption.trustedPicture=input.nativeBase;
-        caption.observedContent=input.evidenceBounds;
-        caption.observedContentAvailable=true;
-        caption.expandLeft=input.evidenceBounds.left<input.nativeBase.left;
-        caption.expandTop=input.evidenceBounds.top<input.nativeBase.top;
-        caption.expandRight=input.evidenceBounds.right>input.nativeBase.right;
-        caption.expandBottom=input.evidenceBounds.bottom>input.nativeBase.bottom;
-        caption.horizontalPadding=horizontalPadding;caption.verticalPadding=verticalPadding;
-        auto maximum=BuildPresentationEnvelope(caption);
-        if (physicalEvidence) {
-            const auto& measured=physicalEvidence->trustedBounds;
-            const auto& guard=physicalEvidence->subtitlePresentationGuard;
-            const auto& native=input.nativeBase;
-            const int maxGuard=2*std::max(2,native.rasterHeight/540);
-            if (!physicalEvidence->available || !physicalEvidence->strongCurrentBarMeasurement ||
-                !physicalEvidence->subtitlePresentationGuardAvailable ||
-                physicalEvidence->classification!=ActivePictureClassification::BAR_CROP_TRUSTED ||
-                physicalEvidence->authorityOrigin!=ActivePictureAuthorityOrigin::NATIVE ||
-                measured.left!=native.left || measured.top!=native.top || measured.right!=native.right ||
-                measured.bottom!=native.bottom || measured.rasterWidth!=native.rasterWidth ||
-                measured.rasterHeight!=native.rasterHeight || measured.trustedBarAxes!=native.trustedBarAxes ||
-                native.trustedBarAxes!=ActivePictureBounds::BarAxes::TOP_BOTTOM ||
-                !ValidBounds(guard,native.rasterWidth,native.rasterHeight) ||
-                !CropEdgesAreChromaAligned(guard,native.rasterWidth,native.rasterHeight) ||
-                guard.left!=native.left || guard.right!=native.right || guard.top>native.top ||
-                guard.bottom<native.bottom || native.top-guard.top>maxGuard || guard.bottom-native.bottom>maxGuard)
-                return {};
-            // The caption owns only its pixels and padding; the current worker
-            // guard independently retains uncertainty on the opposite edge.
-            maximum.bounds.top=std::min(maximum.bounds.top,guard.top);
-            maximum.bounds.bottom=std::max(maximum.bounds.bottom,guard.bottom);
-        }
-        if(!maximum.valid || !maximum.expanded ||
-            !ContainedBounds(maximum.bounds,input.approvedBounds))
-            return {};
-        return qualified;
+        return {};
     }
     ConfirmedFitOwnershipEvidence QualifyCaptionFitWithinPadding(
         const ConfirmedFitOwnershipInput& input,int horizontalPadding,int verticalPadding)
@@ -4187,62 +4103,55 @@ namespace AlphaSourceCrop
         const ActivePictureBounds& native, const ActivePictureBounds& actual,
         uint64_t generation, uint64_t sequence, uint64_t epoch)
     {
-        const int width=native.rasterWidth,height=native.rasterHeight;
-        return proof.available && generation && sequence &&
-            (proof.origin==ConfirmedFitOwnershipOrigin::CURRENT_CAPTION ||
-             proof.origin==ConfirmedFitOwnershipOrigin::CURRENT_UI_OVERLAY ||
-             proof.origin==ConfirmedFitOwnershipOrigin::CURRENT_BAR_CONTENT) &&
-            proof.sourceGeneration==generation && proof.sourceSequence==sequence &&
-            proof.presentationEpoch==epoch && SameTrustedCropContract(proof.nativeBase,native) &&
-            ValidBounds(native,width,height) && HasAuthorityForCroppedAxes(native,width,height) &&
-            CropEdgesAreChromaAligned(native,width,height) &&
-            ValidBounds(actual,width,height) && CropEdgesAreChromaAligned(actual,width,height) &&
-            ContainedBounds(actual,native) && !SameBounds(actual,native) &&
-            ValidBounds(proof.approvedBounds,width,height) && SameBounds(proof.approvedBounds,actual);
+        return false;
     }
 
     static bool HasCurrentConfirmedOutwardCandidate(const PresentationRecoveryInput& input,
         const Decision& proposed)
     {
-        const auto& accepted=input.candidate;
-        const auto& crop=input.crop;
-        // Native refinement and presentation expansion are independent. A label
-        // cannot supply (or discard) exact current caption/content ownership.
-        return crop.sharedGeometryAvailable && crop.authorityOrigin==ActivePictureAuthorityOrigin::NATIVE &&
-            crop.geometrySourceGeneration==crop.frameSourceGeneration &&
-            input.presentationEpoch==crop.framePresentationEpoch &&
-            ValidBounds(crop.geometry,crop.rasterWidth,crop.rasterHeight) &&
-            accepted.applyCrop && proposed.applyCrop && !accepted.verticallyTranslated && !proposed.verticallyTranslated &&
-            accepted.owner!=DecisionOwner::FULL_RASTER && proposed.owner!=DecisionOwner::FULL_RASTER &&
-            SameBounds(accepted.sourceBounds,proposed.sourceBounds) &&
-            MatchesConfirmedFitOwnership(input.confirmedFitOwnership,crop.geometry,proposed.sourceBounds,
-                crop.frameSourceGeneration,crop.frameSourceSequence,input.presentationEpoch);
+        return false;
     }
+
+    static bool HasAcceptedTranslationCandidate(const PresentationRecoveryInput& input,
+        const Decision& proposed);
 
     static bool HasConfirmedPresentationCandidate(const PresentationRecoveryInput& input,
         const Decision& proposed)
     {
-        // Recovery/inspection resolution is not caption ownership. In
-        // particular, a dense FIT label cannot authorize a full-raster flash.
-        const auto& accepted=input.candidate;
-        if (accepted.owner==DecisionOwner::OUTWARD_FIT ||
-            (ContainedBounds(accepted.sourceBounds,input.crop.geometry) &&
-             !SameBounds(accepted.sourceBounds,input.crop.geometry)))
-            return HasCurrentConfirmedOutwardCandidate(input,proposed);
-        // Keep the actual confirmed translation contract, including Classic UI.
-        return input.confirmedPresentationResolved && input.measurementCurrent && input.retentionEvaluated &&
-            input.crop.frameSourceGeneration != 0 && input.crop.frameSourceSequence != 0 &&
-            input.retentionSourceGeneration == input.crop.frameSourceGeneration &&
-            input.retentionSourceSequence == input.crop.frameSourceSequence &&
-            SameTrustedCropContract(input.retentionBounds, input.crop.geometry) &&
-            accepted.applyCrop && proposed.applyCrop &&
+        return HasAcceptedTranslationCandidate(input, proposed);
+    }
+
+    // Reuse the current same-base translation owner across optional
+    // measurement gaps. This preserves geometry only, never earlier pixels.
+    static bool HasAcceptedTranslationCandidate(const PresentationRecoveryInput& input,
+        const Decision& proposed)
+    {
+        const auto& crop = input.crop;
+        const auto& accepted = input.candidate;
+        const auto& base = crop.geometry;
+        return crop.frameSourceGeneration && crop.frameSourceSequence &&
+            input.presentationEpoch == crop.framePresentationEpoch &&
+            crop.sharedGeometryAvailable &&
+            crop.geometrySourceGeneration == crop.frameSourceGeneration &&
+            (crop.authorityOrigin == ActivePictureAuthorityOrigin::NATIVE ||
+             crop.authorityOrigin == ActivePictureAuthorityOrigin::SPARSE_TRANSITION_EXPERIMENT ||
+             crop.authorityOrigin == ActivePictureAuthorityOrigin::REMEMBERED_EDGE_RETURN) &&
+            crop.classification == ActivePictureClassification::BAR_CROP_TRUSTED &&
+            crop.verticalTranslationActive &&
+            crop.verticalTranslationSourceGeneration == crop.frameSourceGeneration &&
+            SameTrustedCropContract(crop.verticalTranslationBase, base) &&
+            accepted.applyCrop && accepted.verticallyTranslated &&
             accepted.owner == DecisionOwner::VERTICAL_TRANSLATION &&
-            accepted.owner == proposed.owner &&
-            accepted.verticallyTranslated == proposed.verticallyTranslated &&
-            accepted.verticalTranslationPixels == proposed.verticalTranslationPixels &&
-            ValidBounds(accepted.sourceBounds, input.crop.rasterWidth, input.crop.rasterHeight) &&
-            CropEdgesAreChromaAligned(accepted.sourceBounds, input.crop.rasterWidth, input.crop.rasterHeight) &&
-            SameBounds(accepted.sourceBounds, proposed.sourceBounds);
+            proposed.applyCrop && proposed.verticallyTranslated &&
+            proposed.owner == DecisionOwner::VERTICAL_TRANSLATION &&
+            accepted.verticalTranslationPixels == crop.verticalTranslationPixels &&
+            proposed.verticalTranslationPixels == accepted.verticalTranslationPixels &&
+            SameBounds(accepted.sourceBounds, proposed.sourceBounds) &&
+            ValidBounds(accepted.sourceBounds, crop.rasterWidth, crop.rasterHeight) &&
+            CropEdgesAreChromaAligned(accepted.sourceBounds, crop.rasterWidth, crop.rasterHeight) &&
+            accepted.sourceBounds.left == base.left && accepted.sourceBounds.right == base.right &&
+            accepted.sourceBounds.top == base.top + accepted.verticalTranslationPixels &&
+            accepted.sourceBounds.bottom == base.bottom + accepted.verticalTranslationPixels;
     }
 
 	NearBlackBoundedPresentationDecision EvaluateNearBlackBoundedPresentation(
@@ -4294,15 +4203,7 @@ namespace AlphaSourceCrop
             !crop.movingPictureHold.competingPresentation)
         {
             const auto& accepted = input.candidate;
-            const bool acceptedTranslation = accepted.applyCrop && accepted.verticallyTranslated &&
-                accepted.owner == DecisionOwner::VERTICAL_TRANSLATION && crop.verticalTranslationActive &&
-                crop.verticalTranslationSourceGeneration == generation &&
-                SameTrustedCropContract(crop.verticalTranslationBase, base) &&
-                ValidBounds(accepted.sourceBounds, crop.rasterWidth, crop.rasterHeight) &&
-                CropEdgesAreChromaAligned(accepted.sourceBounds, crop.rasterWidth, crop.rasterHeight) &&
-                accepted.sourceBounds.left == base.left && accepted.sourceBounds.right == base.right &&
-                accepted.sourceBounds.top == base.top + accepted.verticalTranslationPixels &&
-                accepted.sourceBounds.bottom == base.bottom + accepted.verticalTranslationPixels;
+            const bool acceptedTranslation = HasAcceptedTranslationCandidate(input, accepted);
             if (HasConfirmedPresentationCandidate(input, accepted) || acceptedTranslation)
                 return result;
             result.presentation = {};
@@ -4989,84 +4890,8 @@ namespace AlphaSourceCrop
 	CaptionBoundedFitAcquisitionDecision BuildCaptionBoundedFitAcquisition(
 		const CaptionBoundedFitAcquisitionInput& input)
 	{
-		CaptionBoundedFitAcquisitionDecision result;
-		if (!input.crop || !input.initialAcquisition ||
-			!input.translationProposed || !input.captionConfirmed)
-			return result;
-		const Input& crop = *input.crop;
-		if (!crop.automaticCropEnabled ||
-			crop.nearBlackEpisodeFullRaster || crop.nearBlackEpisodeRetainCrop ||
-			crop.presentationFailOpen || crop.fullRasterPresentationAuthoritative ||
-			!crop.sharedGeometryAvailable ||
-			!crop.latestObservationSupportsCrop ||
-			crop.classification != ActivePictureClassification::BAR_CROP_TRUSTED ||
-			crop.outwardPresentationActive || crop.outwardExpansionAvailable ||
-			crop.frameSourceGeneration == 0 || crop.frameSourceSequence == 0 ||
-			crop.geometrySourceGeneration != crop.frameSourceGeneration ||
-			input.captionSourceGeneration != crop.frameSourceGeneration ||
-			input.captionSourceSequence != crop.frameSourceSequence)
-		{
-			result.reason = "caption and trusted picture lack current acquisition authority";
-			return result;
-		}
-		const ActivePictureBounds& picture = crop.geometry;
-		const ActivePictureBounds& caption = input.captionBounds;
-		if (!ValidBounds(picture, crop.rasterWidth, crop.rasterHeight) ||
-			!ValidBounds(caption, crop.rasterWidth, crop.rasterHeight) ||
-			!CropEdgesAreChromaAligned(picture, crop.rasterWidth, crop.rasterHeight) ||
-			picture.trustedBarAxes != ActivePictureBounds::BarAxes::TOP_BOTTOM ||
-			caption.left < picture.left || caption.right > picture.right ||
-			caption.right <= picture.left || caption.left >= picture.right)
-		{
-			result.reason = "caption is not bounded by the trusted vertical picture";
-			return result;
-		}
-		const bool crossesTop = caption.top < picture.top;
-		const bool crossesBottom = caption.bottom > picture.bottom;
-		if (crossesTop == crossesBottom)
-		{
-			result.reason = "caption does not extend one trusted vertical edge";
-			return result;
-		}
-		// The current visible scan is a veto only. It cannot create a crop or
-		// enlarge the caption proof. Require its identity and exact base first.
-		if (!crop.currentVisibleBoundsAvailable ||
-			crop.currentVisibleSourceGeneration != crop.frameSourceGeneration ||
-			crop.currentVisibleSourceSequence != crop.frameSourceSequence ||
-			!SameTrustedCropContract(crop.currentVisibleBase, picture) ||
-			!ValidBounds(crop.currentVisibleBounds,
-				crop.rasterWidth, crop.rasterHeight) ||
-			!ContainedBounds(crop.currentVisibleBounds, picture))
-		{
-			result.reason = "current visible witness is unavailable or unpaired";
-			return result;
-		}
-		ActivePictureBounds envelope = picture;
-		if (crossesTop)
-			envelope.top = std::max(0, (caption.top - 2) & ~1);
-		else
-			envelope.bottom = std::min(crop.rasterHeight,
-				(caption.bottom + 3) & ~1);
-		envelope.aspectRatio = static_cast<double>(
-			envelope.right - envelope.left) /
-			std::max(1, envelope.bottom - envelope.top);
-		envelope.trustedBarAxes = ActivePictureBounds::BarAxes::NONE;
-		if (!ValidBounds(envelope, crop.rasterWidth, crop.rasterHeight) ||
-			!CropEdgesAreChromaAligned(envelope,
-				crop.rasterWidth, crop.rasterHeight) ||
-			!ContainedBounds(envelope, picture) ||
-			!ContainedBounds(envelope, caption) ||
-			!ContainedBounds(envelope, crop.currentVisibleBounds) ||
-			(envelope.top == 0 && envelope.bottom == crop.rasterHeight))
-		{
-			result.reason = "caption envelope excludes current visible pixels";
-			return result;
-		}
-		result.available = true;
-		result.bounds = envelope;
-		result.reason = "current confirmed caption bounds trusted picture";
-		return result;
-	}
+        return {};
+    }
 
     // Optional screen fill changes the displayed raster, not the proved physical
     // picture. Accept that difference only from the selected source's immutable
@@ -5093,285 +4918,7 @@ namespace AlphaSourceCrop
     {
         ColdMaskedCaptionPresentationDecision result;
         result.episodeState = input.episode;
-        if (!input.crop) return result;
-        const auto& crop = *input.crop;
-        const uint64_t generation = crop.frameSourceGeneration;
-        const uint64_t sequence = crop.frameSourceSequence;
-        const auto& picture = input.strictPicture;
-        const auto& caption = input.captionBounds;
-        // Reuse only an envelope that was actually presented in this episode.
-        // An identical decoded source may repeat indefinitely without a new vote.
-        // Each advancing source needs a fresh current-pixel safety witness and
-        // must follow the last displayed source, so a worker gap cannot renew authority.
-        const auto& held = input.episode.boundedPresentation;
-        const bool sameEpisode = generation && sequence &&
-            input.episode.mode == NearBlackPresentationMode::FULL_RASTER &&
-            input.episode.sourceGeneration == generation &&
-            input.episode.presentationEpoch == crop.framePresentationEpoch &&
-            input.episode.boundedPresentationAvailable &&
-            input.episode.boundedPresentationSequence >=
-                input.episode.fullRasterStartedSourceSequence &&
-            input.episode.fullRasterStartedSourceSequence != 0;
-        const bool currentObservation = input.currentObservationAvailable &&
-            input.observationSourceGeneration == generation &&
-            input.observationSourceSequence == sequence &&
-            ValidBounds(input.currentObservation, crop.rasterWidth, crop.rasterHeight);
-        const bool currentRetention = input.currentRetentionEvaluated &&
-            input.retentionSourceGeneration == generation &&
-            input.retentionSourceSequence == sequence &&
-            SameTrustedCropContract(input.retentionBase, crop.geometry);
-        const bool pairedVisible = crop.currentVisibleBoundsAvailable &&
-            crop.currentVisibleSourceGeneration == generation &&
-            crop.currentVisibleSourceSequence == sequence &&
-            SameTrustedCropContract(crop.currentVisibleBase, crop.geometry) &&
-            ValidBounds(crop.currentVisibleBounds, crop.rasterWidth, crop.rasterHeight) &&
-            ContainedBounds(held, crop.currentVisibleBounds);
-        const bool heldAdmitted = input.previousAdmission.available &&
-            input.previousAdmission.sourceGeneration == generation &&
-            input.previousAdmission.presentationEpoch == crop.framePresentationEpoch &&
-            SameTrustedCropContract(input.previousAdmission.trustedCrop, crop.geometry);
-        // The caption has disappeared. Reuse the already admitted physical base
-        // only when this exact native sample finds its excluded bands clean.
-        // This releases presentation ownership; it establishes no new picture.
-        const bool cleanNativeBase = sameEpisode && heldAdmitted &&
-            !input.sceneBoundary && !input.captionMeasured &&
-            input.captionAbsenceConfirmed &&
-            input.currentNativeTrusted && currentObservation && currentRetention &&
-            input.currentRetentionSafe && input.currentExcludedBandsPixelSafe &&
-            !input.currentOutwardVisible &&
-            crop.automaticCropEnabled && crop.nearBlackEpisodeFullRaster &&
-            !crop.presentationFailOpen && !crop.fullRasterPresentationAuthoritative &&
-            !crop.movingPictureTransition && !crop.pictureTransitionHandoff.active &&
-            crop.sharedGeometryAvailable && crop.geometrySourceGeneration == generation &&
-            crop.classification == ActivePictureClassification::BAR_CROP_TRUSTED &&
-            ValidBounds(crop.geometry, crop.rasterWidth, crop.rasterHeight) &&
-            CropEdgesAreChromaAligned(crop.geometry, crop.rasterWidth, crop.rasterHeight) &&
-            crop.geometry.left == 0 && crop.geometry.right == crop.rasterWidth &&
-            crop.geometry.trustedBarAxes == ActivePictureBounds::BarAxes::TOP_BOTTOM &&
-            ValidBounds(input.currentNativeBounds, crop.rasterWidth, crop.rasterHeight) &&
-            input.currentNativeBounds.left == 0 &&
-            input.currentNativeBounds.right == crop.rasterWidth &&
-            input.currentNativeBounds.trustedBarAxes == ActivePictureBounds::BarAxes::TOP_BOTTOM &&
-            ContainedBounds(crop.geometry, input.currentNativeBounds) &&
-            ContainedBounds(crop.geometry, input.currentObservation) &&
-            (!crop.currentVisibleBoundsAvailable ||
-             (crop.currentVisibleSourceGeneration == generation &&
-              crop.currentVisibleSourceSequence == sequence &&
-              SameTrustedCropContract(crop.currentVisibleBase, crop.geometry) &&
-              ValidBounds(crop.currentVisibleBounds, crop.rasterWidth, crop.rasterHeight) &&
-              ContainedBounds(crop.geometry, crop.currentVisibleBounds)));
-        // A caption-free frame is evidence, not a presentation handoff. Count
-        // only distinct consecutive decoded sources against the legacy 250 ms
-        // revalidation dwell; repeats preserve a vote without adding one.
-        if (cleanNativeBase && !input.cadenceRepeat &&
-            sequence > result.episodeState.captionCleanLastSourceSequence)
-        {
-            const bool continues = result.episodeState.captionCleanSamples &&
-                result.episodeState.captionCleanLastSourceSequence + 1 == sequence &&
-                SameTrustedCropContract(result.episodeState.captionCleanBase, crop.geometry);
-            result.episodeState.captionCleanSamples = continues
-                ? std::min(NearBlackCropRevalidationSamples(input.framesPerSecond),
-                    result.episodeState.captionCleanSamples + 1) : 1;
-            result.episodeState.captionCleanLastSourceSequence = sequence;
-            result.episodeState.captionCleanBase = crop.geometry;
-        }
-        else if (!cleanNativeBase && !input.cadenceRepeat &&
-                 sequence > result.episodeState.captionCleanLastSourceSequence)
-        {
-            result.episodeState.captionCleanSamples = 0;
-            result.episodeState.captionCleanLastSourceSequence = 0;
-            result.episodeState.captionCleanBase = {};
-        }
-        // Reuse the episode's existing exact-entry seven-source proof when a
-        // dark Scope has no outward pixels. Unlike caption disappearance, this
-        // native-only certificate works even if the subtitle worker is pending.
-        const bool nativeCleanEntry = (input.episode.mode == NearBlackPresentationMode::FULL_RASTER ||
-                input.episode.mode == NearBlackPresentationMode::RETAIN_CROP) &&
-            input.episode.sourceGeneration == generation &&
-            input.episode.presentationEpoch == crop.framePresentationEpoch &&
-            input.episode.revalidationNativeDarkRun &&
-            input.episode.revalidationSamples >=
-                NearBlackCropRevalidationSamples(input.framesPerSecond) &&
-            input.episode.revalidationLastSourceSequence == sequence &&
-            input.episode.entryTrustedCropAvailable &&
-            input.episode.entryTrustedCropOrigin == ActivePictureAuthorityOrigin::NATIVE &&
-            SameTrustedCropContract(input.episode.entryTrustedCrop, crop.geometry) &&
-            currentObservation && currentRetention &&
-            input.currentExcludedBandsPixelSafe && !input.currentOutwardVisible &&
-            !input.sceneBoundary && crop.automaticCropEnabled &&
-            ((input.episode.mode == NearBlackPresentationMode::FULL_RASTER && crop.nearBlackEpisodeFullRaster) ||
-             (input.episode.mode == NearBlackPresentationMode::RETAIN_CROP && crop.nearBlackEpisodeRetainCrop)) &&
-            !crop.presentationFailOpen && !crop.fullRasterPresentationAuthoritative &&
-            !crop.movingPictureTransition && !crop.pictureTransitionHandoff.active &&
-            crop.sharedGeometryAvailable &&
-            crop.geometrySourceGeneration == generation &&
-            crop.classification == ActivePictureClassification::BAR_CROP_TRUSTED &&
-            ValidBounds(crop.geometry, crop.rasterWidth, crop.rasterHeight) &&
-            CropEdgesAreChromaAligned(crop.geometry, crop.rasterWidth, crop.rasterHeight) &&
-            crop.geometry.left == 0 && crop.geometry.right == crop.rasterWidth &&
-            crop.geometry.trustedBarAxes == ActivePictureBounds::BarAxes::TOP_BOTTOM &&
-            ContainedBounds(crop.geometry, input.currentObservation);
-        if (nativeCleanEntry)
-        {
-            result.available = true;
-            result.releasedToBase = true;
-            result.nativeCleanBase = true;
-            result.presentation.sourceBounds = crop.geometry;
-            result.presentation.applyCrop = true;
-            result.presentation.owner = DecisionOwner::TRUSTED_CROP;
-            result.presentation.reason = "seven current native clean Scope sources nominate physical picture";
-            result.reason = "dark native Scope awaits selected safe presentation";
-            return result;
-        }
-        if (cleanNativeBase && result.episodeState.captionCleanSamples >=
-            NearBlackCropRevalidationSamples(input.framesPerSecond))
-        {
-            result.available = true;
-            result.releasedToBase = true;
-            result.presentation.sourceBounds = crop.geometry;
-            result.presentation.applyCrop = true;
-            result.presentation.owner = DecisionOwner::TRUSTED_CROP;
-            result.presentation.reason = "current clean native bars restore admitted physical picture";
-            result.reason = "current native pixel-safe return to presented picture base";
-            return result;
-        }
-        const bool identicalSource = input.cadenceRepeat &&
-            sequence == input.episode.boundedPresentationPresentedSequence;
-        const bool boundedGap = !input.cadenceRepeat &&
-            sequence == input.episode.boundedPresentationPresentedSequence + 1;
-        if (sameEpisode && heldAdmitted && (!input.strictProofCurrent || input.cadenceRepeat) &&
-            !input.sceneBoundary &&
-            crop.automaticCropEnabled && crop.nearBlackEpisodeFullRaster &&
-            !crop.presentationFailOpen && !crop.fullRasterPresentationAuthoritative &&
-            !crop.movingPictureTransition && !crop.pictureTransitionHandoff.active &&
-            crop.sharedGeometryAvailable &&
-            crop.geometrySourceGeneration == generation &&
-            crop.classification == ActivePictureClassification::BAR_CROP_TRUSTED &&
-            ValidBounds(crop.geometry, crop.rasterWidth, crop.rasterHeight) &&
-            ValidBounds(held, crop.rasterWidth, crop.rasterHeight) &&
-            CropEdgesAreChromaAligned(held, crop.rasterWidth, crop.rasterHeight) &&
-            ContainedBounds(held, crop.geometry) &&
-            currentObservation && currentRetention &&
-            ContainedBounds(held, input.currentObservation) &&
-            ((identicalSource && (input.currentRetentionSafe || pairedVisible)) ||
-             (boundedGap && (input.currentRetentionSafe || pairedVisible))))
-        {
-            result.available = true;
-            result.held = true;
-            result.presentation.sourceBounds = held;
-            result.presentation.applyCrop = true;
-            result.presentation.outwardExpanded = true;
-            result.presentation.owner = DecisionOwner::OUTWARD_FIT;
-            result.presentation.reason = "presented dark caption envelope retained by current pixels";
-            result.reason = "same episode and current visible pixels preserve admitted envelope";
-            return result;
-        }
-        if (!generation || !sequence ||
-            (input.episode.mode != NearBlackPresentationMode::FULL_RASTER &&
-             input.episode.mode != NearBlackPresentationMode::RETAIN_CROP) ||
-            input.episode.sourceGeneration != generation ||
-            input.episode.presentationEpoch != crop.framePresentationEpoch ||
-            input.sceneBoundary || input.cadenceRepeat ||
-            !input.strictProofCurrent || !input.captionConfirmed ||
-            input.proofSourceGeneration != generation ||
-            input.proofSourceSequence != sequence ||
-            input.proofPresentationEpoch != crop.framePresentationEpoch ||
-            input.captionSourceGeneration != generation ||
-            input.captionSourceSequence != sequence ||
-            input.observationSourceGeneration != generation ||
-            input.observationSourceSequence != sequence ||
-            !input.currentRetentionEvaluated ||
-            input.retentionSourceGeneration != generation ||
-            input.retentionSourceSequence != sequence ||
-            !SameTrustedCropContract(input.retentionBase, crop.geometry) ||
-            !crop.automaticCropEnabled ||
-            !(crop.nearBlackEpisodeFullRaster || crop.nearBlackEpisodeRetainCrop) ||
-            (input.episode.mode == NearBlackPresentationMode::RETAIN_CROP &&
-             (!input.episode.entryTrustedCropAvailable ||
-              !input.previousAdmission.available ||
-              input.previousAdmission.sourceGeneration != generation ||
-              input.previousAdmission.presentationEpoch != crop.framePresentationEpoch ||
-              !SameTrustedCropContract(input.previousAdmission.trustedCrop,
-                  input.episode.entryTrustedCrop))) ||
-            !crop.sharedGeometryAvailable ||
-            !crop.latestObservationSupportsCrop ||
-            crop.geometrySourceGeneration != generation ||
-            crop.classification != ActivePictureClassification::BAR_CROP_TRUSTED ||
-            crop.presentationFailOpen || crop.fullRasterPresentationAuthoritative ||
-            crop.movingPictureTransition || crop.pictureTransitionHandoff.active ||
-            !SameTrustedCropContract(picture, crop.geometry))
-        {
-            result.reason = "dark caption proof or source authority is stale or competing";
-            return result;
-        }
-        if (!ValidBounds(picture, crop.rasterWidth, crop.rasterHeight) ||
-            !CropEdgesAreChromaAligned(picture, crop.rasterWidth, crop.rasterHeight) ||
-            picture.trustedBarAxes != ActivePictureBounds::BarAxes::TOP_BOTTOM ||
-            picture.left != 0 || picture.right != crop.rasterWidth ||
-            !ValidBounds(caption, crop.rasterWidth, crop.rasterHeight) ||
-            caption.left < picture.left || caption.right > picture.right ||
-            !input.currentObservationAvailable ||
-            !ValidBounds(input.currentObservation, crop.rasterWidth, crop.rasterHeight))
-        {
-            result.reason = "guarded full-width picture, caption, or current observation is invalid";
-            return result;
-        }
-        const bool above = caption.top < picture.top;
-        const bool below = caption.bottom > picture.bottom;
-        if (above == below)
-        {
-            result.reason = "caption must extend exactly one physical picture edge";
-            return result;
-        }
-        ActivePictureBounds envelope = picture;
-        if (above) envelope.top = std::max(0, (caption.top - 2) & ~1);
-        else envelope.bottom = std::min(crop.rasterHeight, (caption.bottom + 3) & ~1);
-        // The current retention witness can extend a pixel beyond measured
-        // caption ink. Include it before chroma alignment rather than rejecting
-        // a safe complete envelope or silently cropping that pixel.
-        if (crop.currentVisibleBoundsAvailable &&
-            crop.currentVisibleSourceGeneration == generation &&
-            crop.currentVisibleSourceSequence == sequence &&
-            SameTrustedCropContract(crop.currentVisibleBase, picture) &&
-            ValidBounds(crop.currentVisibleBounds, crop.rasterWidth, crop.rasterHeight))
-        {
-            envelope.top = std::max(0, std::min(envelope.top,
-                crop.currentVisibleBounds.top) & ~1);
-            envelope.bottom = std::min(crop.rasterHeight,
-                (std::max(envelope.bottom, crop.currentVisibleBounds.bottom) + 1) & ~1);
-        }
-        envelope.trustedBarAxes = ActivePictureBounds::BarAxes::NONE;
-        envelope.aspectRatio = double(envelope.right - envelope.left) /
-            std::max(1, envelope.bottom - envelope.top);
-        if (!ValidBounds(envelope, crop.rasterWidth, crop.rasterHeight) ||
-            !CropEdgesAreChromaAligned(envelope, crop.rasterWidth, crop.rasterHeight) ||
-            !ContainedBounds(envelope, picture) ||
-            !ContainedBounds(envelope, caption) ||
-            !ContainedBounds(envelope, input.currentObservation) ||
-            SameBounds(envelope, FullRaster(crop.rasterWidth, crop.rasterHeight)))
-        {
-            result.reason = "bounded crop excludes current picture, caption, or observed pixels";
-            return result;
-        }
-        if (!crop.currentVisibleBoundsAvailable ||
-            crop.currentVisibleSourceGeneration != generation ||
-             crop.currentVisibleSourceSequence != sequence ||
-             !SameTrustedCropContract(crop.currentVisibleBase, picture) ||
-             !ValidBounds(crop.currentVisibleBounds, crop.rasterWidth, crop.rasterHeight) ||
-             !ContainedBounds(envelope, crop.currentVisibleBounds))
-        {
-            result.reason = "bounded crop excludes current visible witness";
-            return result;
-        }
-        result.available = true;
-        result.rebasedFromRetainedCrop =
-            input.episode.mode == NearBlackPresentationMode::RETAIN_CROP;
-        result.presentation.sourceBounds = envelope;
-        result.presentation.applyCrop = true;
-        result.presentation.outwardExpanded = true;
-        result.presentation.owner = DecisionOwner::OUTWARD_FIT;
-        result.presentation.reason = "exact dark native picture and caption bounded together";
-        result.reason = "current guarded native picture and caption envelope";
+        result.reason = "subtitle layout cannot change movie framing";
         return result;
     }
     Decision RetainColdTranslatedPresentation(
@@ -5381,48 +4928,9 @@ namespace AlphaSourceCrop
         const EstablishedSubtitleTranslationInput& translation,
         const Input& translatedCrop)
     {
-        const auto& anchor = episode.previous;
-        if (!bounded.available || !bounded.held ||
-            !anchor.presentedTranslationAvailable ||
-            anchor.mode != NearBlackPresentationMode::FULL_RASTER ||
-            !anchor.boundedPresentationAvailable ||
-            !episode.sourceGeneration || !episode.sourceSequence ||
-            episode.sourceGeneration != translatedCrop.frameSourceGeneration ||
-            episode.sourceSequence != translatedCrop.frameSourceSequence ||
-            episode.presentationEpoch != translatedCrop.framePresentationEpoch ||
-            !SameTrustedCropContract(anchor.entryTrustedCrop,
-                translatedCrop.geometry) ||
-            !translatedCrop.verticalTranslationActive ||
-            translatedCrop.verticalTranslationSourceGeneration !=
-                episode.sourceGeneration ||
-            translatedCrop.verticalTranslationPixels !=
-                translation.resolvedTranslationPixels ||
-            !CanRetainEstablishedScopeForSubtitle(
-                episode, previousAdmission, translation))
-            return bounded.presentation;
-        auto current = translatedCrop;
-        current.nearBlackEpisodeFullRaster = false;
-        current.nearBlackEpisodeRetainCrop = false;
-        const auto candidate = Evaluate(current);
-        if (!candidate.applyCrop ||
-            candidate.owner != DecisionOwner::VERTICAL_TRANSLATION ||
-            !candidate.verticallyTranslated ||
-            candidate.verticalTranslationPixels !=
-                translation.resolvedTranslationPixels)
-            return bounded.presentation;
-        // A settled owner cannot invent a new pose from a held caption. An
-        // engaging/releasing drift may move only inside the interval certified
-        // by CanRetainEstablishedScopeForSubtitle on this exact source.
-        const bool certifiedDrift = translation.engagingTranslation ||
-            (translation.presentation.action == VerticalBarPresentationAction::NONE &&
-             translation.releaseIntervalAvailable);
-        if (!certifiedDrift &&
-            (candidate.verticalTranslationPixels !=
-                anchor.presentedTranslationPixels ||
-             !SameBounds(candidate.sourceBounds,
-                anchor.presentedTranslationBounds)))
-            return bounded.presentation;
-        return candidate;
+        Decision result;
+        result.reason = "cold caption framing owner removed";
+        return result;
     }
 
     ColdMaskedCaptionCommitDecision CommitColdMaskedCaptionPresentation(
@@ -5430,165 +4938,7 @@ namespace AlphaSourceCrop
     {
         ColdMaskedCaptionCommitDecision result;
         result.state = input.currentEpisode;
-        const auto action = input.action;
-        if (!input.renderedAndSubmitted || action == ColdMaskedCaptionCommitAction::NONE ||
-            !input.sourceGeneration || !input.selectedSourceSequence ||
-            input.selectedSourceSequence > input.currentSourceSequence ||
-            !input.proposalStartSequence ||
-            input.currentEpisode.sourceGeneration != input.sourceGeneration ||
-            input.currentEpisode.presentationEpoch != input.presentationEpoch ||
-            input.currentEpisode.mode != input.proposalMode ||
-            !input.currentAdmission.available ||
-            input.currentAdmission.sourceGeneration != input.sourceGeneration ||
-            input.currentAdmission.presentationEpoch != input.presentationEpoch ||
-            !SameTrustedCropContract(input.currentAdmission.trustedCrop,
-                input.selectedBase) ||
-            !ValidBounds(input.selectedBase, input.selectedBase.rasterWidth,
-                input.selectedBase.rasterHeight) ||
-            !CropEdgesAreChromaAligned(input.selectedBase,
-                input.selectedBase.rasterWidth, input.selectedBase.rasterHeight))
-            return result;
-        const bool fullEpisode =
-            input.proposalMode == NearBlackPresentationMode::FULL_RASTER &&
-            input.currentEpisode.fullRasterStartedSourceSequence ==
-                input.proposalStartSequence;
-        const bool retainedEpisode =
-            input.proposalMode == NearBlackPresentationMode::RETAIN_CROP &&
-            input.currentEpisode.startedSourceSequence ==
-                input.proposalStartSequence &&
-            input.proposalEntryCropAvailable &&
-            input.currentEpisode.entryTrustedCropAvailable &&
-            SameTrustedCropContract(input.currentEpisode.entryTrustedCrop,
-                input.proposalEntryCrop);
-        if (!fullEpisode && !retainedEpisode)
-            return result;
-        if (action == ColdMaskedCaptionCommitAction::CLEAN_BASE)
-        {
-            const bool captionClean =
-                input.currentEpisode.captionCleanSamples >=
-                    NearBlackCropRevalidationSamples(input.framesPerSecond) &&
-                SameTrustedCropContract(input.currentEpisode.captionCleanBase,
-                    input.selectedBase) &&
-                input.currentEpisode.captionCleanLastSourceSequence >=
-                    input.selectedSourceSequence;
-            const bool nativeClean =
-                input.currentEpisode.revalidationNativeDarkRun &&
-                input.currentEpisode.revalidationSamples >=
-                    NearBlackCropRevalidationSamples(input.framesPerSecond) &&
-                input.currentEpisode.revalidationLastSourceSequence >=
-                    input.selectedSourceSequence &&
-                input.currentEpisode.entryTrustedCropAvailable &&
-                input.currentEpisode.entryTrustedCropOrigin ==
-                    ActivePictureAuthorityOrigin::NATIVE &&
-                SameTrustedCropContract(input.currentEpisode.entryTrustedCrop,
-                    input.selectedBase);
-            // The selected packet may include the user's admitted horizontal
-            // aspect-limit fill. It must carry its own exact fill witness; the
-            // newest live admission cannot authorize a delayed selected output.
-            const bool selectedHorizontalFill = HasSelectedHorizontalFillWitness(
-                input.selectedAdmission, input.selectedBase, input.selectedActualBounds,
-                input.sourceGeneration, input.selectedSourceSequence, input.presentationEpoch);
-            if ((!captionClean && !nativeClean) ||
-                input.selectedActualOwner != DecisionOwner::TRUSTED_CROP ||
-                (!SameBounds(input.selectedActualBounds, input.selectedBase) && !selectedHorizontalFill))
-                return result;
-            NearBlackPresentationEpisodeState retained;
-            retained.mode = NearBlackPresentationMode::RETAIN_CROP;
-            retained.sourceGeneration = input.sourceGeneration;
-            retained.presentationEpoch = input.presentationEpoch;
-            retained.startedSourceSequence = input.selectedSourceSequence;
-            retained.entryTrustedCropAvailable = true;
-            retained.entryTrustedCrop = input.selectedBase;
-            retained.entryTrustedCropOrigin = ActivePictureAuthorityOrigin::NATIVE;
-            result.state = retained;
-            result.committed = true;
-            result.reason = "selected clean source completed source-rate base release";
-            return result;
-        }
-        if (input.currentEpisode.boundedPresentationAvailable &&
-            input.selectedSourceSequence <=
-                input.currentEpisode.boundedPresentationPresentedSequence)
-        {
-            result.reason = "selected source already committed";
-            return result;
-        }
-        if (action == ColdMaskedCaptionCommitAction::TRANSLATED &&
-            (!ValidBounds(input.selectedTranslatedBounds,
-                input.selectedBase.rasterWidth, input.selectedBase.rasterHeight) ||
-             !CropEdgesAreChromaAligned(input.selectedTranslatedBounds,
-                input.selectedBase.rasterWidth, input.selectedBase.rasterHeight) ||
-             !input.selectedTranslationPixels ||
-             input.selectedTranslatedBounds.left != input.selectedBase.left ||
-             input.selectedTranslatedBounds.right != input.selectedBase.right ||
-             !((input.selectedTranslatedBounds.top ==
-                    input.selectedBase.top + input.selectedTranslationPixels &&
-                 input.selectedTranslatedBounds.bottom ==
-                    input.selectedBase.bottom + input.selectedTranslationPixels) ||
-                (input.selectedTranslatedBounds.top ==
-                    input.selectedEnvelope.top + input.selectedTranslationPixels &&
-                 input.selectedTranslatedBounds.bottom ==
-                    input.selectedEnvelope.bottom + input.selectedTranslationPixels))))
-            return result;
-        if (!input.proofSourceSequence ||
-            input.proofSourceSequence < input.proposalStartSequence ||
-            input.proofSourceSequence > input.selectedSourceSequence ||
-            !ValidBounds(input.selectedEnvelope,
-                input.selectedBase.rasterWidth, input.selectedBase.rasterHeight) ||
-            !CropEdgesAreChromaAligned(input.selectedEnvelope,
-                input.selectedBase.rasterWidth, input.selectedBase.rasterHeight) ||
-            !ContainedBounds(input.selectedEnvelope, input.selectedBase))
-            return result;
-        if (retainedEpisode)
-        {
-            // The old wide crop remains owner until this exact selected frame
-            // submits. Rebase physical authority and visible envelope together.
-            result.state.mode = NearBlackPresentationMode::FULL_RASTER;
-            result.state.startedAtFullRaster = true;
-            result.state.startedSourceSequence = input.proofSourceSequence;
-            result.state.fullRasterStartedSourceSequence = input.proofSourceSequence;
-            result.state.entryTrustedCropAvailable = true;
-            result.state.entryTrustedCrop = input.selectedBase;
-            result.state.entryTrustedCropOrigin = ActivePictureAuthorityOrigin::NATIVE;
-        }
-        const bool newCaptionAuthority = retainedEpisode ||
-            !input.currentEpisode.boundedPresentationAvailable ||
-            input.proofSourceSequence >
-                input.currentEpisode.boundedPresentationSequence;
-        if (action == ColdMaskedCaptionCommitAction::TRANSLATED)
-        {
-            result.state.entryTrustedCropAvailable = true;
-            result.state.entryTrustedCrop = input.selectedBase;
-            result.state.entryTrustedCropOrigin = ActivePictureAuthorityOrigin::NATIVE;
-            result.state.presentedTranslationAvailable = true;
-            result.state.presentedTranslationBounds = input.selectedTranslatedBounds;
-            result.state.presentedTranslationPixels = input.selectedTranslationPixels;
-            result.state.presentedTranslationSourceSequence =
-                input.selectedSourceSequence;
-        }
-        else if (newCaptionAuthority)
-        {
-            result.state.presentedTranslationAvailable = false;
-            result.state.presentedTranslationBounds = {};
-            result.state.presentedTranslationPixels = 0;
-            result.state.presentedTranslationSourceSequence = 0;
-        }
-        result.state.boundedPresentationAvailable = true;
-        result.state.boundedPresentationFailed = false;
-        result.state.boundedPresentation = input.selectedEnvelope;
-        result.state.boundedPresentationSequence = input.proofSourceSequence;
-        result.state.boundedPresentationPresentedSequence = input.selectedSourceSequence;
-        if (newCaptionAuthority)
-        {
-            result.state.captionCleanSamples = 0;
-            result.state.captionCleanLastSourceSequence = 0;
-            result.state.captionCleanBase = {};
-        }
-        result.committed = true;
-        result.reason = action == ColdMaskedCaptionCommitAction::TRANSLATED
-            ? "selected translation kept a bounded fallback in the raw-dark episode"
-            : retainedEpisode
-                ? "selected bounded output atomically replaced retained wide crop"
-                : "selected bounded output continued dark caption owner";
+        result.reason = "subtitle layout cannot commit movie framing";
         return result;
     }
 
@@ -5596,87 +4946,7 @@ namespace AlphaSourceCrop
         const CaptionConfirmationPresentationHoldInput& input)
     {
         CaptionConfirmationPresentationHoldDecision result;
-        const auto reject = [&](const char* reason) {
-            result.reason = reason;
-            return result; // Rejection never preserves or extends a prior lease.
-        };
-        if (!input.eligible || input.competingPresentation ||
-            (!input.pendingConfirmation && !input.zeroEngage) ||
-            !input.pictureCurrentTrusted || !input.captionCurrentMeasured ||
-            !input.nearBlackEvaluated || input.nearBlack)
-            return reject("confirmation hold lacks current eligibility");
-        if (!input.sourceGeneration || !input.sourceSequence || !input.analysisDomainKey ||
-            input.pictureGeneration != input.sourceGeneration || input.pictureSequence != input.sourceSequence ||
-            input.captionGeneration != input.sourceGeneration || input.captionSequence != input.sourceSequence ||
-            input.visibleGeneration != input.sourceGeneration || input.visibleSequence != input.sourceSequence ||
-            input.retentionGeneration != input.sourceGeneration || input.retentionSequence != input.sourceSequence ||
-            !SameTrustedCropContract(input.retentionBase, input.picture))
-            return reject("confirmation hold evidence identity mismatch");
-        const auto& picture = input.picture;
-        const auto& caption = input.caption;
-        const int width = picture.rasterWidth, height = picture.rasterHeight;
-        if (!ValidBounds(picture, width, height) || !CropEdgesAreChromaAligned(picture, width, height) ||
-            picture.trustedBarAxes != ActivePictureBounds::BarAxes::TOP_BOTTOM ||
-            picture.left != 0 || picture.right != width || picture.top <= 0 || picture.bottom >= height ||
-            !ValidBounds(caption, width, height) || caption.left < picture.left || caption.right > picture.right ||
-            !ValidBounds(input.visibleBounds, width, height) || !ContainedBounds(input.visibleBounds, picture))
-            return reject("confirmation hold geometry unavailable");
-        const bool top = caption.top < picture.top, bottom = caption.bottom > picture.bottom;
-        const double target = input.targetTranslationPixels;
-        if (top == bottom || !std::isfinite(target) || std::abs(target) <= 0.5 ||
-            (top != (target < 0)) || picture.top + target < 0 || picture.bottom + target > height)
-            return reject("confirmation hold target does not match caption");
-        // A conservative rectangular envelope, not a claim that every pixel
-        // inside it is text. It must contain the entire current visible witness.
-        auto envelope = picture;
-        if (top) envelope.top = std::max(0, (caption.top - 2) & ~1);
-        else envelope.bottom = std::min(height, (caption.bottom + 3) & ~1);
-        if (!ContainedBounds(envelope, caption) || !ContainedBounds(envelope, input.visibleBounds))
-            return reject("confirmation hold has unexplained visible content");
-
-        const auto& rendered = input.lastRendered;
-        if (!rendered.available || rendered.sourceGeneration != input.sourceGeneration ||
-            rendered.analysisDomainKey != input.analysisDomainKey || rendered.sourceFormatKey != input.sourceFormatKey ||
-            rendered.presentationEpoch != input.presentationEpoch ||
-            !rendered.sourceSequence || rendered.sourceSequence > input.sourceSequence ||
-            input.sourceSequence - rendered.sourceSequence > 1 || rendered.tick > input.currentTick ||
-            input.currentTick - rendered.tick > 500 ||
-            !ValidBounds(rendered.bounds, width, height) || !CropEdgesAreChromaAligned(rendered.bounds, width, height) ||
-            !ContainedBounds(rendered.bounds, envelope))
-            return reject("confirmation hold lacks continuous containing presentation");
-
-        if (input.previous.active)
-        {
-            const auto& prior = input.previous;
-            if (prior.anchor.sourceGeneration != input.sourceGeneration ||
-                prior.anchor.analysisDomainKey != input.analysisDomainKey ||
-                prior.anchor.sourceFormatKey != input.sourceFormatKey ||
-                prior.anchor.presentationEpoch != input.presentationEpoch ||
-                !SameBounds(prior.anchor.bounds, rendered.bounds) ||
-                !SameTrustedCropContract(prior.picture, picture) ||
-                std::abs(prior.targetTranslationPixels - target) > 0.5 ||
-                !prior.lastSequence || input.sourceSequence < prior.lastSequence ||
-                input.sourceSequence - prior.lastSequence > 1 ||
-                (input.sourceSequence == prior.lastSequence && !input.cadenceRepeat) ||
-                input.currentTick < prior.startedTick || input.currentTick - prior.startedTick >= 500)
-                return reject("confirmation hold context changed or expired");
-            result.state = prior;
-        }
-        else
-        {
-            if (input.cadenceRepeat || rendered.sourceSequence == input.sourceSequence)
-                return reject("confirmation hold cannot originate on a repeated frame");
-            result.state.active = true;
-            result.state.anchor = rendered;
-            result.state.picture = picture;
-            result.state.firstSequence = input.sourceSequence;
-            result.state.startedTick = input.currentTick;
-            result.state.targetTranslationPixels = target;
-        }
-        result.state.lastSequence = input.sourceSequence;
-        result.hold = true;
-        result.bounds = result.state.anchor.bounds;
-        result.reason = "last rendered presentation contains current picture and caption while target confirms";
+        result.reason = "subtitle confirmation cannot hold movie framing";
         return result;
     }
 
@@ -6070,6 +5340,36 @@ namespace AlphaSourceCrop
 		auto result = input.previous;
         const auto finish=[&](const char* reason) {
             if(outcomeReason)*outcomeReason=reason;
+            // Ordering belongs only to the optional receipt. Baseline native,
+            // confirmed-fit and envelope commits always retain their own semantics.
+            const auto& old=input.previous;
+            const auto& stamp=old.submittedFullWidthEpisode;
+            if (input.frameSubmitted && old.submittedFullWidthReceiptSequence &&
+                stamp.sourceGeneration==input.sourceGeneration && stamp.presentationEpoch==input.presentationEpoch &&
+                input.sourceSequence<=old.submittedFullWidthReceiptSequence) {
+                const bool equal=input.sourceSequence==old.submittedFullWidthReceiptSequence;
+                const bool newNative=equal && input.nativeCropAvailable && result.available &&
+                    SameTrustedCropContract(input.nativeCrop,result.crop) &&
+                    !SameTrustedCropContract(result.crop,old.submittedFullWidthNative);
+                const auto& packet=input.selectedAdmission;
+                const bool owned=equal && packet.available && input.nativeCropAvailable &&
+                    packet.sourceGeneration==input.sourceGeneration && packet.presentationEpoch==input.presentationEpoch &&
+                    packet.authorityOrigin==ActivePictureAuthorityOrigin::NATIVE &&
+                    SameTrustedCropContract(packet.trustedCrop,input.nativeCrop) &&
+                    MatchesConfirmedFitOwnership(packet.confirmedFitOwnership,input.nativeCrop,input.submittedBounds,
+                        input.sourceGeneration,input.sourceSequence,input.presentationEpoch);
+                result.submittedFullWidthReceiptSequence=old.submittedFullWidthReceiptSequence;
+                result.submittedFullWidthEpisode=stamp;
+                result.submittedFullWidthNative=old.submittedFullWidthNative;
+                // NLS contexts can change without changing source sequence or
+                // picture/viewport generations. This only clears a receipt.
+                // Unsubmitted and strictly older outputs cannot revoke a receipt.
+                const bool nlsContext = equal && input.invalidateFullWidthReceiptForNlsContext;
+                if ((equal && input.fullRasterAuthority) || newNative || owned || nlsContext) {
+                    result.submittedFullWidthEpisode.start=0;
+                    result.submittedFullWidthNative={};
+                }
+            }
             return result;
         };
 		if (!input.frameSubmitted)
@@ -6097,6 +5397,51 @@ namespace AlphaSourceCrop
 			result = {};
 		else if (input.sourceSequence < result.lastSubmittedSourceSequence)
 			return finish("nonmonotonic-source");
+        const auto& packet = input.selectedAdmission;
+        const auto& episode = packet.selectedFullWidthEpisode;
+        const auto& actual = input.submittedBounds;
+        const auto& native = input.nativeCrop;
+        const bool followsSideFill = previousSameContext &&
+            HasSubmittedOptionalFill(result,input.sourceGeneration,input.sourceSequence,
+                input.presentationEpoch,native.rasterWidth,native.rasterHeight) &&
+            result.submittedOptionalFillSourceSequence < input.sourceSequence &&
+            input.sourceSequence-result.submittedOptionalFillSourceSequence == 1 &&
+            result.submittedOptionalFillScreenAspect == episode.screenAspect;
+        const bool continueEpisode = previousSameContext && result.submittedFullWidthEpisode.Matches(episode);
+        const int step = std::max(2,native.rasterHeight/540);
+        const bool packetCurrent = packet.optionalFillSourceSequence == input.sourceSequence &&
+            episode.sourceGeneration == input.sourceGeneration && episode.presentationEpoch == input.presentationEpoch;
+        // Intervening unresolved submissions can carry the same episode without arming it.
+        const bool carry = !input.invalidateFullWidthReceiptForNlsContext &&
+            continueEpisode && packetCurrent && !packet.confirmedFitOwnership.available &&
+            (!input.nativeCropAvailable || SameTrustedCropContract(result.submittedFullWidthNative,native));
+        const bool arm = !input.invalidateFullWidthReceiptForNlsContext &&
+            followsSideFill && packetCurrent && packet.selectedFullWidthFallback && episode.start && episode.start <= input.sourceSequence &&
+            packet.optionalFillSourceSequence == input.sourceSequence && packet.available &&
+            packet.sourceGeneration == input.sourceGeneration && packet.presentationEpoch == input.presentationEpoch &&
+            packet.authorityOrigin == ActivePictureAuthorityOrigin::NATIVE &&
+            input.nativeCropAvailable && input.authorityOrigin == ActivePictureAuthorityOrigin::NATIVE &&
+            SameTrustedCropContract(result.crop,native) && SameTrustedCropContract(packet.trustedCrop,native) &&
+            native.trustedBarAxes == ActivePictureBounds::BarAxes::TOP_BOTTOM &&
+            native.left == 0 && native.right == native.rasterWidth &&
+            !packet.optionalFillApplied && !packet.samplingEnvelopeFillApplied &&
+            !packet.confirmedFitOwnership.available &&
+            (input.selectedOwner == DecisionOwner::OUTWARD_FIT || input.selectedOwner == DecisionOwner::NEAR_BLACK_EPISODE ||
+             input.selectedOwner == DecisionOwner::SUBMITTED_SCOPE_RETENTION || input.selectedOwner == DecisionOwner::TRUSTED_CROP) &&
+            ValidBounds(actual,native.rasterWidth,native.rasterHeight) &&
+            CropEdgesAreChromaAligned(actual,native.rasterWidth,native.rasterHeight) &&
+            actual.left == native.left && actual.right == native.right &&
+            actual.top <= native.top && actual.top >= native.top-step &&
+            actual.bottom >= native.bottom && actual.bottom <= native.bottom+step;
+        if (arm || carry || result.submittedFullWidthEpisode.start) {
+            result.submittedFullWidthReceiptSequence=input.sourceSequence;
+            if (arm) result.submittedFullWidthNative=native;
+            if (arm || carry) result.submittedFullWidthEpisode=episode;
+            else {
+                result.submittedFullWidthEpisode.start=0;
+                result.submittedFullWidthNative={};
+            }
+        }
         const bool selectedOptionalFill = HasSelectedNativeOptionalFill(input);
         const bool priorOptionalFill = HasSubmittedOptionalFill(result,input.sourceGeneration,
             input.sourceSequence,input.presentationEpoch,input.submittedBounds.rasterWidth,
@@ -6225,7 +5570,8 @@ namespace AlphaSourceCrop
 	}
 
     UncertainPicturePresentationDecision ResolveUncertainPicturePresentation(
-        const PresentationRecoveryInput& input, const Decision& proposed)
+        const PresentationRecoveryInput& input, const Decision& proposed,
+        UncertainPictureTrace* trace)
     {
         UncertainPicturePresentationDecision result;
         result.presentation = proposed;
@@ -6237,14 +5583,32 @@ namespace AlphaSourceCrop
             crop.frameSourceGeneration != 0 &&
             crop.classification == ActivePictureClassification::FULL_RASTER_TRUSTED &&
             SameBounds(crop.geometry, raster);
+        const bool anchorCurrent = IsCurrentSubmittedNativeScopeAnchor(anchor,
+            crop.frameSourceGeneration, crop.frameSourceSequence, input.presentationEpoch,
+            crop.rasterWidth, crop.rasterHeight);
+        // Published native authority is independent of whether this renderer
+        // has already submitted a frame using it.
+        const bool publishedNativeCurrent = crop.sharedGeometryAvailable &&
+            crop.frameSourceGeneration && crop.frameSourceSequence &&
+            input.presentationEpoch == crop.framePresentationEpoch &&
+            crop.authorityOrigin == ActivePictureAuthorityOrigin::NATIVE &&
+            crop.geometrySourceGeneration == crop.frameSourceGeneration &&
+            crop.classification == ActivePictureClassification::BAR_CROP_TRUSTED &&
+            ValidBounds(crop.geometry, crop.rasterWidth, crop.rasterHeight);
+        if (trace) {
+            trace->committedFull = committedFull;
+            trace->anchorCurrent = anchorCurrent;
+        }
         if (!crop.automaticCropEnabled || crop.fullRasterPresentationAuthoritative ||
-            committedFull || !IsCurrentSubmittedNativeScopeAnchor(anchor, crop.frameSourceGeneration,
-                crop.frameSourceSequence, input.presentationEpoch,
-                crop.rasterWidth, crop.rasterHeight))
+            committedFull || (!publishedNativeCurrent && !anchorCurrent))
             return result;
 
-        if (HasConfirmedPresentationCandidate(input, proposed))
+        const auto& native = publishedNativeCurrent ? crop.geometry : anchor.crop;
+
+        if (HasConfirmedPresentationCandidate(input, proposed) ||
+            HasAcceptedTranslationCandidate(input, proposed))
         {
+            if (trace) trace->exitPath = 1;
             if(HasCurrentConfirmedOutwardCandidate(input,proposed))
                 result.presentation.confirmedFitOwnership=input.confirmedFitOwnership;
             return result;
@@ -6261,9 +5625,9 @@ namespace AlphaSourceCrop
             crop.verticalFitConfirmationPending || crop.verticalInspectionPending ||
             (input.observationClassification == ActivePictureClassification::PROVISIONAL &&
              !crop.frameLocalPresentationRetentionSafe);
-        // Recovery may already have proposed a valid native crop even though it
-        // could not inspect this frame. That is not proof that a displayed overlay
-        // disappeared. Preserve its submitted extent before the cropped fast path.
+        // Missing inspection cannot establish that an earlier presentation
+        // envelope remains current. Route it through native retention rather
+        // than carrying its unconfirmed extent into the cropped fast path.
         const bool retainSubmittedEnvelope = submittedEnvelope && unresolvedInspection &&
             crop.sharedGeometryAvailable && crop.geometrySourceGeneration == crop.frameSourceGeneration &&
             SameTrustedCropContract(crop.geometry, anchor.crop) &&
@@ -6289,73 +5653,86 @@ namespace AlphaSourceCrop
             input.observation.left >= anchor.crop.left && input.observation.right <= anchor.crop.right &&
             input.observation.top >= anchor.crop.top - step &&
             input.observation.bottom <= anchor.crop.bottom + step;
-        // An outward FIT synthesized from ambiguous vertical occupancy is
-        // still a proposed presentation, even when it stops just short of the
-        // raster edge. It needs the same independent confirmation as full FIT.
-        // Native replacements and independently owned side/translation paths
-        // retain their existing fast paths.
+        // The historical trace field covers an unconfirmed geometry change
+        // on either axis. Provisional occupancy is not a second AR authority.
         const bool unconfirmedVerticalFit =
-            !proposed.verticallyTranslated &&
-            crop.authorityOrigin == ActivePictureAuthorityOrigin::NATIVE &&
-            crop.sharedGeometryAvailable && crop.geometrySourceGeneration == crop.frameSourceGeneration &&
-            SameTrustedCropContract(crop.geometry, anchor.crop) &&
-            anchor.crop.trustedBarAxes == ActivePictureBounds::BarAxes::TOP_BOTTOM &&
-            anchor.crop.left == 0 && anchor.crop.right == crop.rasterWidth &&
-            proposed.sourceBounds.left == anchor.crop.left && proposed.sourceBounds.right == anchor.crop.right &&
-            ContainedBounds(proposed.sourceBounds, anchor.crop) &&
-            !SameBounds(proposed.sourceBounds, anchor.crop) &&
-            !crop.movingPictureTransition && !crop.pictureTransitionHandoff.active;
+            !SameBounds(proposed.sourceBounds, native);
+        if (trace) {
+            trace->submittedEnvelope = submittedEnvelope;
+            trace->unresolvedInspection = unresolvedInspection;
+            trace->retainSubmittedEnvelope = retainSubmittedEnvelope;
+            trace->currentSampling = currentSampling;
+            trace->retainedSamplingExtent = retainedSamplingExtent;
+            trace->unconfirmedVerticalFit = unconfirmedVerticalFit;
+        }
         if (proposed.applyCrop && ValidBounds(proposed.sourceBounds, crop.rasterWidth, crop.rasterHeight) &&
             !SameBounds(proposed.sourceBounds, raster) && !retainSubmittedEnvelope && !retainedSamplingExtent &&
-            !unconfirmedVerticalFit)
+            !unconfirmedVerticalFit) {
+            if (trace) trace->exitPath = 2;
             return result;
-        auto bounds = anchor.crop;
-        auto include = [&](const ActivePictureBounds& extent) {
-            bounds.left = std::min(bounds.left, extent.left) & ~1;
-            bounds.top = std::min(bounds.top, extent.top) & ~1;
-            bounds.right = std::min(crop.rasterWidth,
-                (std::max(bounds.right, extent.right) + 1) & ~1);
-            bounds.bottom = std::min(crop.rasterHeight,
-                (std::max(bounds.bottom, extent.bottom) + 1) & ~1);
-        };
-        // Retain only an envelope that actually reached the display. A late or
-        // repeated analysis result cannot replace it or narrow it speculatively.
-        if (anchor.submittedEnvelopeAvailable &&
-            anchor.submittedEnvelopeSourceSequence >= anchor.lastSubmittedSourceSequence &&
-            anchor.submittedEnvelopeSourceSequence <= crop.frameSourceSequence &&
-            ValidBounds(anchor.submittedEnvelope, crop.rasterWidth, crop.rasterHeight) &&
-            ContainedBounds(anchor.submittedEnvelope, anchor.crop))
-            include(anchor.submittedEnvelope);
-
-        // Current visible samples remain acquisition/inspection evidence.
-        // Without an independently confirmed presentation owner they cannot
-        // originate a new envelope around this already submitted native crop.
-        // Only its actually submitted envelope above supplies continuity here.
-        // A safe outer-band scan can still find actual edge pixels one sampling
-        // step outside the old crop. Include those pixels; never relabel them black.
-        if (currentSampling && input.observation.left >= anchor.crop.left &&
-            input.observation.right <= anchor.crop.right &&
-            input.observation.top >= anchor.crop.top - step &&
-            input.observation.bottom <= anchor.crop.bottom + step)
-        {
-            include(input.observation);
-            result.currentPixelExtent = true;
         }
+
+        if (trace) trace->exitPath = 3;
+        // The accepted native picture is the source-aspect authority. Neither
+        // an unconfirmed prior envelope nor provisional sampling can replace
+        // it here. Confirmed caption/translation owners returned above, and a
+        // genuine native transition goes through the publication model.
         result.retained = true;
-        result.nativeCrop = anchor.crop;
-        result.expanded = !SameBounds(bounds, anchor.crop);
-        bounds.aspectRatio = double(bounds.right - bounds.left) /
-            std::max(1, bounds.bottom - bounds.top);
-        if (result.expanded) bounds.trustedBarAxes = ActivePictureBounds::BarAxes::NONE;
+        result.nativeCrop = native;
         result.presentation = {};
-        result.presentation.sourceBounds = bounds;
-        result.presentation.applyCrop = !SameBounds(bounds, raster);
-        result.presentation.outwardExpanded = result.expanded;
-        result.presentation.owner = result.expanded ? DecisionOwner::OUTWARD_FIT :
-            DecisionOwner::SUBMITTED_SCOPE_RETENTION;
-        result.presentation.reason = result.expanded
-            ? "uncertain picture preserves submitted AR and measured outward pixels"
-            : "uncertain picture retains last submitted native AR; full raster unproven";
+        result.presentation.sourceBounds = native;
+        result.presentation.applyCrop = !SameBounds(native, raster);
+        result.presentation.owner = DecisionOwner::SUBMITTED_SCOPE_RETENTION;
+        result.presentation.reason =
+            "uncertain picture retains accepted native AR; full raster unproven";
+        return result;
+    }
+
+    bool HasCurrentPublishedMovieGeometry(const Input& crop, uint64_t presentationEpoch)
+    {
+        // These fields are the core model's published snapshot, not a fresh
+        // subtitle/occupancy measurement. Guarded publication origins remain
+        // eligible; an unaccepted sparse estimate does not.
+        return crop.frameSourceGeneration && crop.frameSourceSequence &&
+            presentationEpoch == crop.framePresentationEpoch && crop.sharedGeometryAvailable &&
+            crop.geometrySourceGeneration == crop.frameSourceGeneration &&
+            (crop.authorityOrigin == ActivePictureAuthorityOrigin::NATIVE ||
+             crop.authorityOrigin == ActivePictureAuthorityOrigin::SPARSE_TRANSITION_EXPERIMENT ||
+             crop.authorityOrigin == ActivePictureAuthorityOrigin::REMEMBERED_EDGE_RETURN) &&
+            ((crop.classification == ActivePictureClassification::BAR_CROP_TRUSTED &&
+              HasAuthorityForCroppedAxes(crop.geometry,crop.rasterWidth,crop.rasterHeight)) ||
+             (crop.classification == ActivePictureClassification::FULL_RASTER_TRUSTED &&
+              SameBounds(crop.geometry,FullRaster(crop.rasterWidth,crop.rasterHeight)) &&
+              crop.geometry.trustedBarAxes == ActivePictureBounds::BarAxes::NONE)) &&
+            ValidBounds(crop.geometry,crop.rasterWidth,crop.rasterHeight) &&
+            crop.geometry.rasterWidth == crop.rasterWidth && crop.geometry.rasterHeight == crop.rasterHeight;
+    }
+
+    Decision ResolveMoviePresentation(const PresentationRecoveryInput& input,
+        const Decision& proposed)
+    {
+        const auto& crop = input.crop;
+        const auto raster = FullRaster(crop.rasterWidth, crop.rasterHeight);
+        const bool contextCurrent = crop.frameSourceGeneration && crop.frameSourceSequence &&
+            input.presentationEpoch == crop.framePresentationEpoch;
+        const bool published=HasCurrentPublishedMovieGeometry(crop,input.presentationEpoch);
+        const bool anchored = contextCurrent && IsCurrentSubmittedNativeScopeAnchor(input.submittedScopeAnchor,
+            crop.frameSourceGeneration,crop.frameSourceSequence,input.presentationEpoch,crop.rasterWidth,crop.rasterHeight);
+        const bool useNative = crop.automaticCropEnabled && (published || anchored);
+        const auto base = useNative ? (published ? crop.geometry : input.submittedScopeAnchor.crop) : raster;
+
+        if (useNative && published && HasAcceptedTranslationCandidate(input,proposed)) {
+            auto result=proposed;
+            result.confirmedFitOwnership={};
+            return result;
+        }
+        Decision result;
+        result.sourceBounds=base;
+        result.applyCrop=!SameBounds(base,raster);
+        result.owner=result.applyCrop
+            ? (published ? DecisionOwner::TRUSTED_CROP : DecisionOwner::SUBMITTED_SCOPE_RETENTION)
+            : DecisionOwner::FULL_RASTER;
+        result.reason="detector-approved movie framing; subtitle layout has no crop authority";
         return result;
     }
 
@@ -6451,8 +5828,7 @@ namespace AlphaSourceCrop
         const auto& anchor = input.evidence.submittedScopeAnchor;
         const auto& native = anchor.crop;
         const auto& presentation = input.presentation;
-        if (!input.configuredScreenActive || input.currentConfirmedPresentationConflict ||
-            input.protectedCaptionFit || input.nlsPresentationFailOpen || input.nlsOwnsPresentationGeometry ||
+        if (!input.configuredScreenActive || input.nlsPresentationFailOpen || input.nlsOwnsPresentationGeometry ||
             input.uncertainPicture.expanded || !crop.automaticCropEnabled ||
             !crop.sharedGeometryAvailable || crop.geometrySourceGeneration != crop.frameSourceGeneration ||
             crop.authorityOrigin != ActivePictureAuthorityOrigin::NATIVE ||
@@ -6495,7 +5871,7 @@ namespace AlphaSourceCrop
         return true;
     }
 
-    AspectLimitFillDecision EvaluateFinalAspectLimitFill(const FinalAspectLimitFillInput& input)
+    static AspectLimitFillDecision EvaluateFinalAspectLimitFillCandidate(const FinalAspectLimitFillInput& input)
     {
         AspectLimitFillDecision result;
         result.sourceBounds = input.presentation.sourceBounds;
@@ -6507,36 +5883,23 @@ namespace AlphaSourceCrop
             return EvaluateFixedAspectCrop(fixed);
         }
         const auto& submittedFillAnchor = input.evidence.submittedScopeAnchor;
-        if (input.currentConfirmedPresentationConflict && input.presentation.applyCrop &&
-            SameBounds(input.presentation.sourceBounds,submittedFillAnchor.crop) &&
-            SameTrustedCropContract(input.crop.geometry,submittedFillAnchor.crop) &&
-            HasSubmittedOptionalFill(submittedFillAnchor,input.crop.frameSourceGeneration,
-                input.crop.frameSourceSequence,input.crop.framePresentationEpoch,
-                input.crop.rasterWidth,input.crop.rasterHeight))
-        {
-            // A fresh independent conflict must win on measured sources too;
-            // changing the recovery route cannot reapply the conflicting fill.
-            result.reason = "current confirmed presentation conflict retires submitted side fill";
-            return result;
-        }
+
         const bool retainedPresentation = input.uncertainPicture.retained ||
             input.recoveryBoundedPresentation || input.nearBlackBoundedPresentation ||
             input.nearBlackRetainedScopeFallback || input.nearBlackFailOpenProposal;
         if (retainedPresentation && TryRetainSubmittedNativeOptionalFill(input,result))
             return result;
-        if (input.protectedCaptionFit || input.nlsPresentationFailOpen ||
+        if (input.nlsPresentationFailOpen ||
             input.uncertainPicture.expanded ||
             (!input.uncertainPicture.retained && (input.recoveryBoundedPresentation ||
              input.nearBlackBoundedPresentation || input.nearBlackRetainedScopeFallback ||
              input.nearBlackFailOpenProposal)))
         {
-            if (!input.protectedCaptionFit && !input.nlsPresentationFailOpen &&
+            if (!input.nlsPresentationFailOpen &&
                 !input.nlsOwnsPresentationGeometry && input.configuredScreenActive &&
                 TryFillBoundedVerticalSamplingEnvelope(input, result))
                 return result;
-            result.reason = input.protectedCaptionFit
-                ? "known inward caption return preserves picture and caption; aspect-limit fill withheld"
-                : "recovery preserves the complete visible envelope; aspect-limit fill withheld";
+            result.reason = "recovery preserves the complete visible envelope; aspect-limit fill withheld";
             return result;
         }
         if (input.nlsOwnsPresentationGeometry)
@@ -6562,6 +5925,40 @@ namespace AlphaSourceCrop
         else if (input.crop.geometrySourceGeneration == input.crop.frameSourceGeneration)
             fill.contentReferenceBounds = input.crop.geometry;
         return EvaluateAspectLimitFill(fill);
+    }
+
+    AspectLimitFillDecision EvaluateFinalAspectLimitFill(const FinalAspectLimitFillInput& requested)
+    {
+        auto input=requested;
+        auto movieEvidence=input.evidence;
+        movieEvidence.crop=input.crop;
+        movieEvidence.candidate=input.presentation;
+        input.presentation=ResolveMoviePresentation(movieEvidence,input.presentation);
+        input.protectedCaptionFit=false;
+        input.currentConfirmedPresentationConflict=false;
+        input.recoveryBoundedPresentation=false;
+        input.nearBlackBoundedPresentation=false;
+        input.nearBlackRetainedScopeFallback=false;
+        input.nearBlackFailOpenProposal=false;
+        input.uncertainPicture.retained=input.presentation.applyCrop;
+        input.uncertainPicture.expanded=false;
+        input.uncertainPicture.currentPixelExtent=false;
+        input.uncertainPicture.presentation=input.presentation;
+        if (input.presentation.owner==DecisionOwner::SUBMITTED_SCOPE_RETENTION) {
+            input.crop.sharedGeometryAvailable=true;
+            input.crop.geometry=input.presentation.sourceBounds;
+            input.crop.geometrySourceGeneration=input.crop.frameSourceGeneration;
+            input.crop.classification=ActivePictureClassification::BAR_CROP_TRUSTED;
+            input.crop.authorityOrigin=ActivePictureAuthorityOrigin::NATIVE;
+        }
+        input.crop.fullRasterPresentationAuthoritative=
+            input.crop.frameSourceSequence && movieEvidence.presentationEpoch==input.crop.framePresentationEpoch &&
+            HasPublishedFullRasterPresentationAuthority(input.crop.sharedGeometryAvailable,input.crop.geometry,
+                input.crop.classification,input.crop.authorityOrigin,input.crop.geometrySourceGeneration,
+                input.crop.frameSourceGeneration,input.crop.rasterWidth,input.crop.rasterHeight);
+        // Current user policy acts on the accepted movie base. Old caption or
+        // full-width episode receipts are diagnostic history, never a veto.
+        return EvaluateFinalAspectLimitFillCandidate(input);
     }
 
 	Decision Evaluate(const Input& input)

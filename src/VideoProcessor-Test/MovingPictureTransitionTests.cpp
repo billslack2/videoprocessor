@@ -559,13 +559,14 @@ namespace Tests
         }
         TEST_METHOD(SubtitleAssistedQuietEndpointPublishesWithCaptionStillPresent)
         {
+            for(int endpointSteps : {18,26}) {
             CaptionMotionPixels pixels;MotionSequence s;ActivePictureTransitionModel model;
             for(uint64_t frame=1;frame<=4;++frame)
                 model.Observe({s.input.trustedGeometry,frame,true,ActivePictureClassification::BAR_CROP_TRUSTED,24});
             bool published=false;bool becameActive=false;
             ActivePictureBounds endpoint;
-            for(int frame=0;frame<40 && !published;++frame) {
-                const int top=s.input.trustedGeometry.top-2*(std::min)(frame+1,18);
+            for(int frame=0;frame<60 && !published;++frame) {
+                const int top=s.input.trustedGeometry.top-2*(std::min)(frame+1,endpointSteps);
                 pixels.Draw(top,2160-top);const auto proof=pixels.Proof(s.identity);
                 Assert::IsTrue(proof.accepted,L"The caption remains independently detected throughout endpoint confirmation.");
                 s.input.evidence=proof.evidence;s.input.outwardCandidate=proof.candidate;endpoint=proof.candidate;
@@ -579,7 +580,9 @@ namespace Tests
                 ConstrainMovingPictureTransition(s.motion,admission);
                 const auto transition=model.Observe(admission.observation);
                 s.input.previousOutward=admission.outward.state;
-                if(frame<18)Assert::IsFalse(transition.publish,L"Continuous native movement cannot publish an intermediate crop.");
+                if(frame<endpointSteps || endpointSteps==18)Assert::IsFalse(transition.publish,
+                    L"Continuous motion and an endpoint within the established 5% aspect band cannot publish a new format.");
+                if(endpointSteps==18)Assert::IsTrue(transition.stableBounds.SameRectangleAndAxes(s.input.trustedGeometry));
                 if(transition.publish) {
                     Assert::IsFalse(s.motion.active,L"Endpoint publication must wait for freshly proved quiet picture edges.");
                     Assert::AreEqual(endpoint.top,transition.bounds.top);Assert::AreEqual(endpoint.bottom,transition.bounds.bottom);
@@ -589,7 +592,10 @@ namespace Tests
                 }
                 ++s.identity.acceptedSequence;++s.identity.sourceFrameNumber;s.identity.captureTimestamp+=417083;
             }
-            Assert::IsTrue(becameActive && published,L"A stable endpoint must publish through normal admission while the subtitle remains present.");
+            Assert::IsTrue(becameActive,L"Both ranges must exercise the actual subtitle-assisted moving-picture path.");
+            Assert::AreEqual(endpointSteps==26,published,
+                L"Only the material endpoint may publish after quiet confirmation; a 4.29% endpoint must retain the established aspect.");
+            }
         }
         TEST_METHOD(CurrentNativePictureProofSettlesRampAfterCaptionLeavesTheBar)
         {
@@ -1973,7 +1979,10 @@ namespace Tests
                     if(d.publish)logical=d.bounds; }
                 MovingPictureTransitionState motion;
                 OutwardPictureConfirmationState outward;
-                const int tops[]={256,255,254,252,250,248,247,244,242,240,238,236,234,232,230,228};
+                // Start beyond the 5% aspect gate so the queued onset veto is
+                // genuinely exercised. Tiny initial changes are rejected by
+                // the aspect gate before any queued-motion comparison.
+                const int tops[]={228,227,226,224,222,220,219,216,214,212,210,208,206,204,202,200};
                 unsigned endpointPublications=0;
                 for(int i=0;i<36;++i,++sequence)
                 {
@@ -1981,7 +1990,7 @@ namespace Tests
                     MotionSequence sample;
                     sample.input.trustedGeometry=sample.input.presentationBeforeObservation=logical;
                     sample.input.retention.expansionBase=logical;
-                    const int top=i<16?tops[i]:228;
+                    const int top=i<16?tops[i]:200;
                     sample.Target(top);
                     sample.input.evidence.classification=missing?ActivePictureClassification::PROVISIONAL:ActivePictureClassification::BAR_CROP_TRUSTED;
                     sample.input.retention.expansionStripsAvailable=!missing;
@@ -2027,7 +2036,7 @@ namespace Tests
                     if(missing)Assert::IsFalse(onset||queuedOnset,L"Unknown pixels cannot renew current onset interest.");
                 }
                 Assert::IsFalse(motion.active||motion.awaitingPublication);
-                Assert::AreEqual(228,logical.top);
+                Assert::AreEqual(200,logical.top);
                 Assert::AreEqual(1u,endpointPublications,L"A stable endpoint must publish once, through ordinary authority.");
             }
             if(futureReady)Assert::IsTrue(blockedReadyWindows>=2,L"The test must exercise actual valid queued proofs in both history loops.");
@@ -2130,7 +2139,7 @@ namespace Tests
         }
         TEST_METHOD(StationaryQueuedNativeChangeKeepsImmediateOrdinaryAdoption)
         {
-            for(int top : {244,68})
+            for(int top : {244,228,68})
             {
                 MotionSequence s;s.Target(top);s.input.sourceSequence=s.identity.acceptedSequence;
                 s.input.retention.activePicture=s.input.evidence;
@@ -2146,11 +2155,12 @@ namespace Tests
                 Assert::IsFalse(ConstrainBufferedMovingPictureOnset(proof,s.identity,s.input,admission));
                 ActivePictureTransitionModel model;
                 for(uint64_t sequence=1;sequence<40;++sequence)model.Observe({s.input.trustedGeometry,sequence,true,ActivePictureClassification::BAR_CROP_TRUSTED,24});
-                Assert::IsTrue(ValidateBufferedPictureExpansion(proof,s.identity,s.input,
+                const bool material=top!=244; // 244 is only 3.83% from the established aspect.
+                Assert::AreEqual(material,ValidateBufferedPictureExpansion(proof,s.identity,s.input,
                     model.WouldAdmitGeometryChange(MakeActivePictureObservation(s.input.evidence,s.input.sourceSequence,24))));
                 // The ordinary renderer clears its satisfied temporal deferral.
                 admission.observation=MakeActivePictureObservation(s.input.evidence,s.input.sourceSequence,24);
-                Assert::IsTrue(model.AdoptPublishedDecision(proof.decision.transition,s.input.evidence.classification,
+                Assert::AreEqual(material,model.AdoptPublishedDecision(proof.decision.transition,s.input.evidence.classification,
                     admission.observation.transitionDeferred,nullptr,&s.input.evidence.axisEvidence,true));
             }
         }

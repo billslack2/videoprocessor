@@ -659,7 +659,7 @@ namespace SubtitleBoxLookahead
                 result.independentBarAnalysis=result.barAuthority &&
                     result.pictureTop>0 && result.pictureBottom<source.height;
                 if (result.barAuthority) {
-                    scanner.Reset();
+                    scanner.ResetForFreshFrame();
                     result.text=scanner.Analyze(source,result.pictureTop,result.pictureBottom,
                         identity.acceptedSequence,identity.viewportGeneration);
                     result.ink=scanner.InkSnapshot();
@@ -682,7 +682,7 @@ namespace SubtitleBoxLookahead
                     result.barEvidence.bottom<source.height &&
                     std::abs(result.barEvidence.top-result.pictureTop)<=nativeTolerance &&
                     std::abs(result.barEvidence.bottom-result.pictureBottom)<=nativeTolerance;
-                if(!discardedBottomOnly)scanner.Reset();
+                if(!discardedBottomOnly)scanner.ResetForFreshFrame();
                 result.text=scanner.Analyze(source,discardedBottomOnly?0:result.pictureTop,result.pictureBottom,
                     identity.acceptedSequence,identity.viewportGeneration,discardedBottomOnly);
                 result.ink=scanner.InkSnapshot();
@@ -763,7 +763,7 @@ namespace SubtitleBoxLookahead
                 std::abs(bounds.bottom-priorBar.pictureBottom)>(std::max)(2,source.height/540)))
         {
             result.trackedBottomHypothesisAttempted=true;
-            scanner.Reset();
+            scanner.ResetForFreshFrame();
             const auto provisional=scanner.Analyze(source,result.pictureTop,priorBar.pictureBottom,
                 identity.acceptedSequence,identity.viewportGeneration);
             const auto provisionalInk=scanner.InkSnapshot();
@@ -798,7 +798,7 @@ namespace SubtitleBoxLookahead
         const bool missingBottom=bounds.top>0 && result.pictureBottom==source.height;
         const bool missingTop=bounds.bottom<source.height && result.pictureTop==0;
         if(!provisionalMeasurement && (missingBottom || missingTop)) {
-            scanner.Reset();
+            scanner.ResetForFreshFrame();
             const int probeTop=missingTop?source.height/3:result.pictureTop;
             const int probeBottom=missingBottom?source.height*2/3:result.pictureBottom;
             const auto candidate=scanner.Analyze(source,probeTop,probeBottom,
@@ -825,7 +825,7 @@ namespace SubtitleBoxLookahead
         if (result.barAuthority || result.barTrackingAuthority)
         {
             if (!provisionalMeasurement) {
-                scanner.Reset();
+                scanner.ResetForFreshFrame();
                 result.text = scanner.Analyze(source, result.pictureTop, result.pictureBottom,
                     identity.acceptedSequence, identity.viewportGeneration);
                 result.ink = scanner.InkSnapshot();

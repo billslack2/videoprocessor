@@ -338,6 +338,7 @@ namespace MainConfigSchema
 			ConfigSchema::Boolean("enabled"),
 			ConfigSchema::Boolean("debug"),
 			ConfigSchema::Boolean("auto_raster_diagnostics"),
+			ConfigSchema::Boolean("auto_framing_capture_frames"),
 			ConfigSchema::Any("debug_log_retention")
 		};
 		return ConfigSchema::ValidateSection(
