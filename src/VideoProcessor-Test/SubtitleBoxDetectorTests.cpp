@@ -2884,10 +2884,13 @@ public:
     }
     TEST_METHOD(ThreeLineCardKeepsIndependentInnerSideWhenShadowTouchesOuterSide) {
         for(int shadowTop : {260,275})
+        for(int shadowInset : {4,10})
         for(bool topSide : {false,true}) for(bool rightSide : {false,true}) {
             auto f=Frame();PanelToBar(f,206,250,434);
             Text(f,241,255,12);Text(f,215,279,16);Text(f,297,303,3);
-            Fill(f,202,shadowTop,207,315,64);
+            // Ten pixels exceeds half the 14px glyph height, matching the
+            // real three-line speaker label whose backing joins a scene shadow.
+            Fill(f,206-shadowInset,shadowTop,207,315,64);
             if(rightSide)for(int y=0;y<H;++y)for(int x=0;x<W/2;++x)
                 std::swap(f[y*W+x],f[y*W+W-1-x]);
             if(topSide)for(int y=0;y<H/2;++y)for(int x=0;x<W;++x)

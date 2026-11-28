@@ -265,16 +265,19 @@ inline bool RefineSubtitleOpaqueCardAttempt(const AnalysisLumaSource& source,
     };
     // A robe/shadow touching one side can produce a corroborated wider run
     // over the lower half of a real card. Try nearby independently witnessed
-    // inner sides too; never infer a side or widen into the scene. All trials
+    // inner sides up to one glyph height inward too. A scene shadow can join
+    // more than half a glyph of a real card (the three-line speaker-label
+    // capture does this). This only nominates independently corroborated
+    // edges; never infer a side or widen into the scene. All trials
     // share the original sample budget and the same opaque/finite-card proof.
     std::vector<Run> trials{candidates[selected]};
     auto appendInnerTrials = [&]() {
         for (const auto& c : candidates) {
             const auto& outer = candidates[selected];
             const bool leftInset = std::abs(c.right - outer.right) <= stride &&
-                c.left > outer.left + stride && c.left - outer.left <= glyphHeight / 2;
+                c.left > outer.left + stride && c.left - outer.left <= glyphHeight;
             const bool rightInset = std::abs(c.left - outer.left) <= stride &&
-                c.right < outer.right - stride && outer.right - c.right <= glyphHeight / 2;
+                c.right < outer.right - stride && outer.right - c.right <= glyphHeight;
             if (!leftInset && !rightInset) continue;
             bool duplicate = false, supported = false;
             for (const auto& prior : trials)
