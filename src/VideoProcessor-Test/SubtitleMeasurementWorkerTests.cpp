@@ -213,14 +213,23 @@ TEST_CLASS(SubtitleMeasurementWorkerTests) {
     }
     TEST_METHOD(BackingPaddingEstimateProductionSamplerUsesQueuedFormatGeneration) {
         constexpr uint64_t format=16737396327766010546ull;
-        CrossingCue frame;auto source=frame.Source();source.generation=format;
+        CrossingCue frame;
+        // Dedicated positive fixture: symmetric sixty-four-pixel physical
+        // backing margins keep fixed cleanup fringe below the eighty-percent
+        // current-black threshold. Preserve the original glyph strokes.
+        for(int y=1798;y<1898;++y)for(int x=1376;x<2468;++x)
+            if(y<1862 || x<1440 || x>=2404)
+                frame.pixels[size_t(y)*3840+x]=uint16_t(64<<6);
+        auto source=frame.Source();source.generation=format;
         auto key=frame.Observation(10,1898);
         key.identity.sourceFormatGeneration=format;key.identity.analysisDomainKey=19;
         key.sharedPicture.identity=key.identity;
         SubtitleMeasurementSampler sampler;
         const auto measured=sampler.Measure(source,key,{},24.0);
         Assert::IsTrue(measured.analyzed && measured.text.detected);
-        Assert::IsTrue(measured.text.cleanupEstimate.Valid());
+        const std::string cleanupReason=measured.text.cleanupEstimateReason;
+        const std::wstring cleanupDiagnostic(cleanupReason.begin(),cleanupReason.end());
+        Assert::IsTrue(measured.text.cleanupEstimate.Valid(),cleanupDiagnostic.c_str());
         Assert::AreEqual(key.identity.acceptedSequence,measured.text.cleanupEstimateSource);
         Assert::AreEqual(uint64_t(1),measured.text.cleanupEstimateGeneration);
         const auto& id=measured.identity;
