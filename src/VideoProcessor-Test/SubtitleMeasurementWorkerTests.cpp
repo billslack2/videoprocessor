@@ -160,7 +160,7 @@ TEST_CLASS(SubtitleMeasurementWorkerTests) {
         // A merged dark scene without independently finite outside edges may
         // not seed padding merely because its sourcePanel is very wide.
         SubtitleBackingPaddingEstimate darkHistory;
-        for(int y=90;y<160;++y)for(int x=0;x<320;++x)f.pixels[size_t(y)*320+x]=uint16_t(64<<6);
+        for(int y=20;y<160;++y)for(int x=0;x<320;++x)f.pixels[size_t(y)*320+x]=uint16_t(64<<6);
         auto dark=current;dark.identity=Identity(2);dark.text.provenSourcePanel={};
         darkHistory.Apply(f.Source(),dark);Assert::IsFalse(dark.text.cleanupEstimate.Valid());
     }
