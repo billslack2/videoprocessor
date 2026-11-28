@@ -101,7 +101,7 @@ TEST_CLASS(SubtitleMeasurementWorkerTests) {
         history.Apply(f.Source(),cue);
         Assert::IsTrue(cue.text.cleanupEstimate.Valid());
         Assert::AreEqual(120,cue.text.cleanupEstimate.left);Assert::AreEqual(200,cue.text.cleanupEstimate.right);
-        Assert::AreEqual(125,cue.text.cleanupEstimate.top);Assert::AreEqual(146,cue.text.cleanupEstimate.bottom);
+        Assert::AreEqual(124,cue.text.cleanupEstimate.top);Assert::AreEqual(146,cue.text.cleanupEstimate.bottom);
         Assert::IsTrue(std::string(cue.text.cleanupEstimateReason)=="glyph-relative-default");
         Assert::IsTrue(cue.text.cleanupEstimateSamples<=284);
         // An independent finite measurement at the maximum includes the five
@@ -110,6 +110,23 @@ TEST_CLASS(SubtitleMeasurementWorkerTests) {
         history.Apply(f.Source(),maximum);
         Assert::AreEqual(118,maximum.text.cleanupEstimate.left);Assert::AreEqual(118,maximum.text.cleanupEstimate.top);
         Assert::AreEqual(202,maximum.text.cleanupEstimate.right);Assert::AreEqual(154,maximum.text.cleanupEstimate.bottom);
+    }
+    TEST_METHOD(BackingPaddingUnknownEdgesCoverCapturedNinetyEightPixelGlyphHeadroom) {
+        // Native source933 has98px glyphs at1678 and backing beginning1638.
+        // Dark scenery can hide both probe boundaries; defaults must cover it.
+        std::vector<uint16_t> pixels(size_t(3840)*2160*3/2,uint16_t(64<<6));
+        AnalysisLumaSource source;source.data=reinterpret_cast<const uint8_t*>(pixels.data());
+        source.dataBytes=pixels.size()*2;source.width=3840;source.height=2160;
+        source.rowBytes=source.chromaRowBytes=7680;source.format=AnalysisLumaFormat::P010;source.generation=2;
+        SubtitleBoxObservation o;o.identity=Identity(1);o.width=3840;o.height=2160;
+        o.pictureTop=276;o.pictureBottom=1884;o.analyzed=true;o.nearBarDistance=20;
+        o.text.detected=true;o.text.lineCount=1;o.text.bounds=o.text.lineBounds[0]={1115,1678,2716,1776};
+        auto ink=std::make_shared<SubtitleInkSnapshot>();ink->paletteValid=true;ink->blackLimit=96;ink->inkFloor=500;o.ink=ink;
+        SubtitleBackingPaddingEstimate history;history.Apply(source,o);
+        Assert::IsTrue(o.text.cleanupEstimate.Valid());
+        Assert::IsTrue(o.text.cleanupEstimate.top<=1638,L"Unknown edges must not leave the captured top border uncovered");
+        Assert::IsTrue(o.text.cleanupEstimate.top>=1678-98);
+        Assert::IsTrue(o.text.cleanupEstimateSamples<=284);
     }
     TEST_METHOD(BackingPaddingSameVerifiedCueRetainsEnvelopeWhenMeasuredHistoryExpires) {
         PaddingFrame f;SubtitleBackingPaddingEstimate history;auto first=f.Cue(1,true);
@@ -120,7 +137,7 @@ TEST_CLASS(SubtitleMeasurementWorkerTests) {
         Assert::AreEqual(123,lostEdges.text.cleanupEstimate.top);
         Assert::AreEqual(151,lostEdges.text.cleanupEstimate.bottom);
         auto newCue=f.Cue(603);newCue.text.signature.fill(9);history.Apply(f.Source(),newCue);
-        Assert::AreEqual(120,newCue.text.cleanupEstimate.left);Assert::AreEqual(125,newCue.text.cleanupEstimate.top);
+        Assert::AreEqual(120,newCue.text.cleanupEstimate.left);Assert::AreEqual(124,newCue.text.cleanupEstimate.top);
         Assert::AreEqual(146,newCue.text.cleanupEstimate.bottom);
         // Defaults and retained coordinates do not renew measured history.
         Assert::IsTrue(std::string(newCue.text.cleanupEstimateReason)=="glyph-relative-default");
@@ -131,7 +148,7 @@ TEST_CLASS(SubtitleMeasurementWorkerTests) {
         auto partial=f.Cue(1);history.Apply(f.Source(),partial);
         Assert::IsTrue(partial.text.cleanupEstimate.Valid());
         Assert::AreEqual(130,partial.text.cleanupEstimate.left);Assert::AreEqual(200,partial.text.cleanupEstimate.right);
-        Assert::AreEqual(125,partial.text.cleanupEstimate.top);Assert::AreEqual(146,partial.text.cleanupEstimate.bottom);
+        Assert::AreEqual(124,partial.text.cleanupEstimate.top);Assert::AreEqual(146,partial.text.cleanupEstimate.bottom);
         std::fill(f.pixels.begin(),f.pixels.begin()+320*180,uint16_t(300<<6));
         auto bright=f.Cue(2);history.Apply(f.Source(),bright);
         Assert::IsFalse(bright.text.cleanupEstimate.Valid());
@@ -156,7 +173,7 @@ TEST_CLASS(SubtitleMeasurementWorkerTests) {
             case 7:{auto ink=std::make_shared<SubtitleInkSnapshot>(*current.ink);ink->inkU+=80;current.ink=ink;break;}
             }
             history.Apply(source,current);Assert::IsTrue(current.text.cleanupEstimate.Valid());
-            Assert::AreEqual(120,current.text.cleanupEstimate.left);Assert::AreEqual(125,current.text.cleanupEstimate.top);
+            Assert::AreEqual(120,current.text.cleanupEstimate.left);Assert::AreEqual(124,current.text.cleanupEstimate.top);
             Assert::AreEqual(146,current.text.cleanupEstimate.bottom);
         }
     }
@@ -168,7 +185,7 @@ TEST_CLASS(SubtitleMeasurementWorkerTests) {
         top.text.sourcePanel={128,38,192,54};
         history.Apply(f.Source(),top);Assert::IsTrue(top.text.cleanupEstimate.Valid());
         Assert::AreEqual(120,top.text.cleanupEstimate.left);Assert::AreEqual(36,top.text.cleanupEstimate.top);
-        Assert::AreEqual(200,top.text.cleanupEstimate.right);Assert::AreEqual(57,top.text.cleanupEstimate.bottom);
+        Assert::AreEqual(200,top.text.cleanupEstimate.right);Assert::AreEqual(58,top.text.cleanupEstimate.bottom);
     }
     TEST_METHOD(BackingPaddingDefaultsRemainBoundToExactQueuedSourceContext) {
         PaddingFrame f;SubtitleBackingPaddingEstimate history;auto current=f.Cue(10);

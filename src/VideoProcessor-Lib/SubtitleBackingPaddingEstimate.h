@@ -217,9 +217,9 @@ public:
         }
         if(sampleUnavailable) {t.cleanupEstimateSamples=edgeSamples+topSamples;t.cleanupEstimateReason="native-sample-unavailable";return;}
         bool usedDefault=false;
-        if(!measuredTop) {top=historyTop>0?historyTop:(upper?0.25:0.35);usedDefault|=historyTop<=0;}
+        if(!measuredTop) {top=historyTop>0?historyTop:(upper?0.25:0.40);usedDefault|=historyTop<=0;}
         if(!measuredSide) {side=historySide>0?historySide:0.75;usedDefault|=historySide<=0;}
-        if(!measuredBottom) {bottom=historyBottom>0?historyBottom:(upper?0.35:0.25);usedDefault|=historyBottom<=0;}
+        if(!measuredBottom) {bottom=historyBottom>0?historyBottom:(upper?0.40:0.25);usedDefault|=historyBottom<=0;}
         // Five percent of the selected padding, never picture/raster dimensions.
         const int padTop=(std::min)(glyphHeight,int(std::ceil(top*glyphHeight*1.05)));
         const int padBottom=(std::min)(glyphHeight,int(std::ceil(bottom*glyphHeight*1.05)));

@@ -11,7 +11,7 @@ padding is too narrow. The movie detector and movie framing remain independent.
 The trial keeps estimated backing coverage separate from measured card rectangles
 and glyph ownership. Each margin uses current finite measurements first, recent
 compatible measured padding second, and existing glyph-relative defaults last:
-75% of a line's glyph height at each side, 35% toward the picture and 25% toward
+75% of a line's glyph height at each side, 40% toward the picture and 25% toward
 the adjacent bar. Five percent is added to padding once; every resulting margin
 is capped at one glyph height and clipped to the picture. An unresolved edge is
 not itself evidence that the backing became smaller.
@@ -33,3 +33,7 @@ This approximates ambiguous backing corners. It cannot recover hidden real pictu
 detail; spatial reconstruction seams may remain even after black backing removal.
 Native replay and rendered output checks are recorded in the isolated build identity.
 Live HDMI timing and viewer replay remain separate qualification steps.
+
+Native source933 exposed three missed top rows with the35% fallback on98px glyphs.
+The source-coverage picture-facing default is calibrated to40%; display styling
+remains unchanged. Measured edges and compatible history retain priority.
