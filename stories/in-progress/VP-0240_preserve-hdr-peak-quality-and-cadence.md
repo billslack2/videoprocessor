@@ -484,3 +484,10 @@ Exact production-sampler sequence replay preserves source metadata/context and c
 Pinned x64 Release all-phase build completed successfully (20261128-163215-183-all.json). Broad CPU qualification passed1098/1098, zero skipped (backing-matched-qualified.trx). Focused GPU checks pending player closure; current player remains the earlier v1 package. No new build handoff, beta merge, source publication or live deployment yet.
 
 
+
+### 2026-11-28 — matched backing v3 ready for viewer testing
+
+After viewer closed v1,3/3 focused GPU checks passed on cc2210bf4005321cc37c7c51aaa08e35ac53dda3 (2m2s): API388 selected dependency, transparent-yellow backing cleanup and native HDR history across repeated outputs.1098/1098 CPU checks and successful all-phase x64 Release build remain qualification; full GPU suite deferred. No live visual/timing success claimed.
+
+Isolated package E:\codex\videoprocessor\vp0240-three-line-subtitle-20261128\artifacts\backing-padding-test-v3-20261128, launcher Start backing padding v3 test.cmd. Matching Config starts using staged private Qt/VC dependencies, captures startup screenshot and self-exits0. Both compatible renderer-family caches and matching runtime hashes verified. Isolated user configuration/state copied; active deployment unchanged. Enhanced and automatic framing/native capture enabled. BUILD-IDENTITY.json contains exact source, tests, Config/cache/runtime hashes and matched native replay geometry. Player SHA256 2AEB6A3A7D8822A0481CC36DD1C3A6389E990E9D32F44BC08CBC2CD053C1499D; beta renderer1F30C5BE86E9CC2BF9CD77D73DB6B87C940250C4F2E024005058253328D982BC. Prior packages and rollback pins retained; no source merge/publication or live deployment. Status InProgress pending viewer replay of marked borders and live cadence.
+
