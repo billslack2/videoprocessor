@@ -27,6 +27,70 @@ using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
 namespace Tests {
 TEST_CLASS(SubtitleCutPasteTests) {
+    TEST_METHOD(AcceptedMovieDonorsRemainStableWhenSubtitlePlanesAndMaskShrink) {
+        SubtitleDonorGeometryTracker tracker;
+        SubtitleBoxObservation o;o.width=640;o.height=360;o.identity={1,10,10,1000,2,3,4,5};
+        o.policyGeneration=6;o.continuityGeneration=7;
+        SubtitleBoxResult text;text.detected=true;text.cue=8;
+        SubtitleCutPasteGeometry g;g.valid=true;g.pictureTop=55;g.pictureBottom=305;
+        g.source={180,250,460,350};g.content={200,270,440,340};g.glyphLines[0]=g.content;
+        g.destination={180,220,460,315};g.generatedCleanup={180,250,460,315};
+        const SubtitleBoxRect movie{8,45,632,315};
+        Assert::IsTrue(tracker.Apply(g,movie,text,o));const auto stable=g.donorExclusion;
+        auto next=g;next.pictureTop=75;next.pictureBottom=290;
+        next.source={190,260,450,350};next.content={205,275,435,340};next.glyphLines[0]=next.content;
+        next.generatedCleanup={200,270,440,290};next.generatedCleanupExclusion={};
+        ++o.identity.acceptedSequence;
+        Assert::IsTrue(tracker.Apply(next,movie,text,o));
+        Assert::AreEqual(stable.left,next.donorExclusion.left);Assert::AreEqual(stable.top,next.donorExclusion.top);
+        Assert::AreEqual(stable.right,next.donorExclusion.right);Assert::AreEqual(stable.bottom,next.donorExclusion.bottom);
+        Assert::AreEqual(45,next.acceptedMovie.top);Assert::AreEqual(315,next.acceptedMovie.bottom);
+        Assert::AreEqual(75,next.pictureTop);Assert::AreEqual(290,next.pictureBottom);
+        Assert::AreEqual(200,next.generatedCleanup.left);Assert::AreEqual(270,next.generatedCleanup.top);
+        Assert::AreEqual(220,next.destination.top);
+        for(int delta:{-20,-4,-3,3,4,20}) {
+            next.pictureTop=55+delta;next.pictureBottom=305-delta;++o.identity.acceptedSequence;
+            Assert::IsTrue(tracker.Apply(next,movie,text,o));
+            Assert::AreEqual(stable.top,next.donorExclusion.top);Assert::AreEqual(45,next.acceptedMovie.top);
+        }
+    }
+    TEST_METHOD(AcceptedMovieDonorsGrowSafelyAndStaleCueCannotRewriteHistory) {
+        SubtitleDonorGeometryTracker tracker;SubtitleBoxObservation o;o.width=640;o.height=360;
+        o.identity={1,10,10,1000,2,3,4,5};o.policyGeneration=6;o.continuityGeneration=7;
+        SubtitleBoxResult text;text.detected=true;text.cue=8;
+        SubtitleCutPasteGeometry g;g.valid=true;g.source=g.content=g.generatedCleanup={180,250,460,315};
+        const SubtitleBoxRect movie{8,45,632,315};Assert::IsTrue(tracker.Apply(g,movie,text,o));
+        auto grown=g;grown.generatedCleanup={170,240,470,315};++o.identity.acceptedSequence;
+        Assert::IsTrue(tracker.Apply(grown,movie,text,o));
+        Assert::AreEqual(170,grown.donorExclusion.left);Assert::AreEqual(240,grown.donorExclusion.top);
+        auto stale=g;stale.generatedCleanup={20,60,620,315};o.identity.acceptedSequence=9;
+        Assert::IsTrue(tracker.Apply(stale,movie,text,o));
+        auto next=g;o.identity.acceptedSequence=12;Assert::IsTrue(tracker.Apply(next,movie,text,o));
+        Assert::AreEqual(170,next.donorExclusion.left);Assert::AreEqual(240,next.donorExclusion.top);
+        ++o.continuityGeneration;++o.identity.acceptedSequence;
+        Assert::IsTrue(tracker.Apply(next,movie,text,o));Assert::AreEqual(180,next.donorExclusion.left);
+        Assert::AreEqual(250,next.donorExclusion.top);
+        next.generatedCleanup={170,240,470,315};++o.identity.acceptedSequence;
+        Assert::IsTrue(tracker.Apply(next,movie,text,o));
+        next.generatedCleanup={200,270,440,300};next.source=next.content=next.generatedCleanup;
+        ++text.cue;++o.identity.acceptedSequence;
+        Assert::IsTrue(tracker.Apply(next,movie,text,o));Assert::AreEqual(200,next.donorExclusion.left);
+        const SubtitleBoxRect changedMovie{16,60,624,300};++o.identity.acceptedSequence;
+        Assert::IsTrue(tracker.Apply(next,changedMovie,text,o));
+        Assert::AreEqual(60,next.acceptedMovie.top);Assert::AreEqual(300,next.acceptedMovie.bottom);
+        Assert::AreEqual(270,next.donorExclusion.top);
+        Assert::IsFalse(tracker.Apply(next,{},text,o));Assert::IsFalse(next.acceptedMovie.Valid());
+    }
+    TEST_METHOD(WhollyBarCueRetainsExplicitMovieDonorsWithoutMovieErasure) {
+        SubtitleDonorGeometryTracker tracker;SubtitleBoxObservation o;o.width=640;o.height=360;
+        o.identity={1,10,10,1000,2,3,4,5};SubtitleBoxResult text;text.detected=true;text.cue=8;
+        SubtitleCutPasteGeometry g;g.valid=true;g.pictureTop=45;g.pictureBottom=315;
+        g.source=g.content={180,320,460,350};g.glyphLines[0]=g.content;g.destination={180,280,460,310};
+        Assert::IsTrue(tracker.Apply(g,{8,45,632,315},text,o));
+        Assert::IsTrue(g.acceptedMovie.Valid());Assert::IsFalse(g.donorExclusion.Valid());
+        Assert::IsFalse(g.generatedCleanup.Valid());Assert::AreEqual(320,g.content.top);
+        Assert::AreEqual(280,g.destination.top);
+    }
     TEST_METHOD(CurrentPaddingEstimateChangesOnlyCleanupAndDonorExclusion) {
         SubtitleBoxObservation o;o.width=640;o.height=360;o.pictureTop=45;o.pictureBottom=315;
         o.analyzed=true;o.text.detected=true;o.identity.transportGeneration=7;o.identity.acceptedSequence=100;
@@ -2034,6 +2098,20 @@ struct SubtitleShaderGpuFixture {
             input.repr.bits.bit_shift=6;
         }
     }
+    bool BindFixtureHook(const pl_hook* shader,SubtitleCutPasteGeometry geometry,int mode,
+        pl_color_transfer transfer,const SubtitleGeneratedGrayStyle& style={},int fill=0,
+        SubtitleCompositionPhase phase=SubtitleCompositionPhase::All) {
+        // Every fixture declares its movie rectangle independently of subtitle
+        // planes. Never infer a production domain from raw caption geometry.
+        if(geometry.valid && (mode==3 || mode==5) && !geometry.donorExclusion.Valid()) {
+            SubtitleBoxObservation current;current.width=input.planes[0].texture->params.w;
+            current.height=input.planes[0].texture->params.h;
+            SubtitleBoxResult text;text.detected=true;text.cue=1;
+            SubtitleDonorGeometryTracker tracker;
+            if(!tracker.Apply(geometry,geometry.acceptedMovie,text,current))return false;
+        }
+        return BindSubtitleCutPasteHook(shader,geometry,mode,transfer,style,fill,phase);
+    }
     static SubtitleCutPasteGeometry Geometry(bool overlap=false,bool narrow=false) {
         SubtitleCutPasteGeometry g;
         g.valid=true;g.source={20,48,44,60};g.content={24,50,40,58};
@@ -2045,7 +2123,7 @@ struct SubtitleShaderGpuFixture {
         }
         g.generatedCleanup=g.source;
         g.pictureCapture=g.source;g.glyphLines[0]=g.content;
-        g.pictureTop=8;g.pictureBottom=62;
+        g.pictureTop=8;g.pictureBottom=62;g.acceptedMovie={0,8,64,62};
         g.roundedCorners=true;g.extendToBar=false;
         return g;
     }
@@ -2094,7 +2172,7 @@ struct SubtitleShaderGpuFixture {
         Assert::IsTrue(pl_renderer_get_hdr_metadata(renderer,&before),L"HDR fixture must establish peak history");
         for(int mode:{1,3,5}) {
             auto geometry=Geometry();
-            Assert::IsTrue(BindSubtitleCutPasteHook(hook,geometry,mode,input.color.transfer));
+            Assert::IsTrue(BindFixtureHook(hook,geometry,mode,input.color.transfer));
             pl_frame composed{};
             Assert::IsTrue(ComposeSubtitleBeforeCrop(preparation,device->gpu,input,hook,&allTexture,composed));
             pl_hdr_metadata after{};
@@ -2115,7 +2193,7 @@ struct SubtitleShaderGpuFixture {
             L"control: a no-peak pass on the shared renderer reproduces the old reset");
     }
     void VerifyTransparentLayerDoesNotCopyPicture(bool reduced,int mode) {
-        auto g=Geometry();g.pictureTop=8;g.pictureBottom=48;
+        auto g=Geometry();g.pictureTop=8;g.pictureBottom=48;g.acceptedMovie={0,8,64,48};
         g.source={20,48,44,60};g.content={24,50,40,58};
         g.glyphLines[0]=g.content;g.pictureCapture={};g.generatedCleanup={};
         g.destination={12,24,52,38};g.extendToBar=false;
@@ -2133,7 +2211,7 @@ struct SubtitleShaderGpuFixture {
         SubtitleGeneratedGrayStyle style;
         style.opacity=0.0f;style.blurPixels=0.0f;style.borderOpacity=0.0f;
         style.maxLuminance=1.0f;
-        Assert::IsTrue(BindSubtitleCutPasteHook(hook,g,mode,input.color.transfer,
+        Assert::IsTrue(BindFixtureHook(hook,g,mode,input.color.transfer,
             style,0,SubtitleCompositionPhase::LayerOnly));
         pl_frame layer{};
         Assert::IsTrue(ComposeSubtitleLayerBeforeCrop(preparation,device->gpu,input,hook,&layerTexture,layer));
@@ -2176,12 +2254,12 @@ struct SubtitleShaderGpuFixture {
     void VerifyAttachedPanelSamplingGuard(bool top,bool rounded) {
         auto geometry=Geometry();
         geometry.fromTopBar=top;geometry.roundedCorners=rounded;geometry.extendToBar=true;
-        geometry.pictureTop=16;geometry.pictureBottom=48;
+        geometry.pictureTop=16;geometry.pictureBottom=48;geometry.acceptedMovie={0,16,64,48};
         geometry.source=geometry.content=top?SubtitleBoxRect{20,4,44,14}:SubtitleBoxRect{20,50,44,60};
         geometry.destination=top?SubtitleBoxRect{20,20,44,30}:SubtitleBoxRect{20,34,44,44};
         geometry.glyphLines[0]=geometry.content;
         pl_frame layer{};
-        Assert::IsTrue(BindSubtitleCutPasteHook(hook,geometry,3,input.color.transfer,
+        Assert::IsTrue(BindFixtureHook(hook,geometry,3,input.color.transfer,
             {},0,SubtitleCompositionPhase::LayerOnly));
         Assert::IsTrue(ComposeSubtitleLayerBeforeCrop(preparation,device->gpu,input,hook,&layerTexture,layer));
         // Sample the layer at fractional positions straddling the viewport/bar
@@ -2202,7 +2280,7 @@ struct SubtitleShaderGpuFixture {
         Assert::IsTrue(Pixel(pixels,32,top?12:51)[3]<0.001f,
             L"sampling guard must remain bounded near the bar edge");
         geometry.extendToBar=false;
-        Assert::IsTrue(BindSubtitleCutPasteHook(hook,geometry,3,input.color.transfer,
+        Assert::IsTrue(BindFixtureHook(hook,geometry,3,input.color.transfer,
             {},0,SubtitleCompositionPhase::LayerOnly));
         Assert::IsTrue(ComposeSubtitleLayerBeforeCrop(preparation,device->gpu,input,hook,&layerTexture,layer));
         staging=pl_tex_create(device->gpu,&params);copy.src=layerTexture;copy.dst=staging;pl_tex_blit(device->gpu,&copy);
@@ -2212,7 +2290,7 @@ struct SubtitleShaderGpuFixture {
     void VerifyViewportClippedCoverage(int mode,bool top,bool rounded) {
         auto geometry=Geometry(false,true);
         geometry.fromTopBar=top;geometry.roundedCorners=rounded;
-        geometry.pictureTop=8;geometry.pictureBottom=56;
+        geometry.pictureTop=8;geometry.pictureBottom=56;geometry.acceptedMovie={0,8,64,56};
         geometry.source=geometry.content=geometry.generatedCleanup=geometry.pictureCapture=
             top?SubtitleBoxRect{20,4,44,16}:SubtitleBoxRect{20,48,44,60};
         geometry.glyphLines[0]=geometry.content;
@@ -2227,7 +2305,7 @@ struct SubtitleShaderGpuFixture {
             top?geometry.destination.bottom:geometry.destination.top,
             L"fixture must clip the picture-facing rounded edge");
         pl_frame layer{};
-        Assert::IsTrue(BindSubtitleCutPasteHook(hook,geometry,mode,input.color.transfer,
+        Assert::IsTrue(BindFixtureHook(hook,geometry,mode,input.color.transfer,
             {},false,SubtitleCompositionPhase::LayerOnly));
         Assert::IsTrue(ComposeSubtitleLayerBeforeCrop(preparation,device->gpu,input,hook,&layerTexture,layer));
         pl_tex_params params{};params.w=params.h=64;params.format=layerTexture->params.format;
@@ -2245,7 +2323,7 @@ struct SubtitleShaderGpuFixture {
     }
     void VerifyPreparedBarContentErasure(int mode,bool top) {
         auto geometry=Geometry();
-        geometry.fromTopBar=top;geometry.pictureTop=16;geometry.pictureBottom=48;
+        geometry.fromTopBar=top;geometry.pictureTop=16;geometry.pictureBottom=48;geometry.acceptedMovie={0,16,64,48};
         geometry.source=top?SubtitleBoxRect{20,4,44,18}:SubtitleBoxRect{20,46,44,60};
         geometry.content=top?SubtitleBoxRect{24,6,40,16}:SubtitleBoxRect{24,48,40,58};
         geometry.glyphLines[0]=geometry.content;
@@ -2272,7 +2350,7 @@ struct SubtitleShaderGpuFixture {
         pl_tex_transfer_params upload{};upload.tex=inputTexture;upload.ptr=pixels.data();
         Assert::IsTrue(pl_tex_upload(device->gpu,&upload));
         pl_frame clean{};
-        Assert::IsTrue(BindSubtitleCutPasteHook(hook,geometry,mode,input.color.transfer,
+        Assert::IsTrue(BindFixtureHook(hook,geometry,mode,input.color.transfer,
             {},false,SubtitleCompositionPhase::CleanupOnly));
         Assert::IsTrue(ComposeSubtitleBeforeCrop(preparation,device->gpu,input,hook,&cleanTexture,clean));
         pl_frame beforeTarget{};beforeTarget.num_planes=1;
@@ -2309,7 +2387,7 @@ struct SubtitleShaderGpuFixture {
         geometry.generatedCleanupExclusion=geometry.generatedCleanup;
         geometry.glyphLines[0]=geometry.content;
         geometry.destination=top?SubtitleBoxRect{24,28,40,37}:SubtitleBoxRect{24,27,40,36};
-        geometry.pictureTop=16;geometry.pictureBottom=48;
+        geometry.pictureTop=16;geometry.pictureBottom=48;geometry.acceptedMovie={0,16,64,48};
         geometry.fromTopBar=top;geometry.extendToBar=false;
         geometry.sourceSupportRequired=true;
         // Keep source padding broad for cleanup checks while mapping the copied
@@ -2344,7 +2422,7 @@ struct SubtitleShaderGpuFixture {
         auto params=pl_render_fast_params;params.dither_params=nullptr;
         Assert::IsTrue(pl_render_image(renderer,&input,&beforeTarget,&params));
         SubtitleGeneratedGrayStyle style;style.blurPixels=mode==5?3.0f:0.0f;
-        Assert::IsTrue(BindSubtitleCutPasteHook(hook,geometry,mode,input.color.transfer,
+        Assert::IsTrue(BindFixtureHook(hook,geometry,mode,input.color.transfer,
             style,0,SubtitleCompositionPhase::CleanupOnly));
         pl_frame clean{};
         Assert::IsTrue(ComposeSubtitleBeforeCrop(preparation,device->gpu,input,hook,&cleanTexture,clean));
@@ -2377,7 +2455,7 @@ struct SubtitleShaderGpuFixture {
         SubtitleGeneratedGrayStyle transparent;
         transparent.opacity=0.0f;transparent.blurPixels=0.0f;
         transparent.borderOpacity=0.0f;transparent.maxLuminance=1.0f;
-        Assert::IsTrue(BindSubtitleCutPasteHook(hook,geometry,1,input.color.transfer,
+        Assert::IsTrue(BindFixtureHook(hook,geometry,1,input.color.transfer,
             transparent,0,SubtitleCompositionPhase::LayerOnly));
         pl_frame layer{};
         Assert::IsTrue(ComposeSubtitleLayerBeforeCrop(preparation,device->gpu,input,hook,&layerTexture,layer));
@@ -2404,7 +2482,7 @@ struct SubtitleShaderGpuFixture {
         geometry.glyphLines[0]=line0;geometry.glyphLines[1]=line1;geometry.glyphLines[2]={};
         geometry.generatedCleanup={};geometry.generatedCleanupExclusion={};
         geometry.generatedCleanupRowCount=0;
-        geometry.pictureTop=16;geometry.pictureBottom=48;
+        geometry.pictureTop=16;geometry.pictureBottom=48;geometry.acceptedMovie={0,16,64,48};
         geometry.fromTopBar=top;geometry.extendToBar=false;
         geometry.destination=top?SubtitleBoxRect{24,24,40,34}:SubtitleBoxRect{24,26,40,36};
         geometry.centeredGlyphMapping=true;geometry.glyphScale=1.0f;
@@ -2451,7 +2529,7 @@ struct SubtitleShaderGpuFixture {
         auto params=pl_render_fast_params;params.dither_params=nullptr;
         Assert::IsTrue(pl_render_image(renderer,&input,&beforeTarget,&params));
         SubtitleGeneratedGrayStyle style;style.blurPixels=mode==5?3.0f:0.0f;
-        Assert::IsTrue(BindSubtitleCutPasteHook(hook,geometry,mode,input.color.transfer,
+        Assert::IsTrue(BindFixtureHook(hook,geometry,mode,input.color.transfer,
             style,0,SubtitleCompositionPhase::CleanupOnly));
         pl_frame clean{};
         Assert::IsTrue(ComposeSubtitleBeforeCrop(preparation,device->gpu,input,hook,&cleanTexture,clean));
@@ -2474,11 +2552,68 @@ struct SubtitleShaderGpuFixture {
                 L"the adjacent live picture remains untouched");
         }
     }
+    void VerifyAcceptedMoviePoisonAndStableDonors() {
+        const SubtitleBoxRect movie{8,16,56,48};
+        for(bool top:{false,true})for(bool support:{false,true})for(int fill:{0,1,2,3}) {
+            const auto mirror=[&](SubtitleBoxRect r) {return top?SubtitleBoxRect{r.left,64-r.bottom,r.right,64-r.top}:r;};
+            auto g=Geometry();g.pictureTop=0;g.pictureBottom=64;g.acceptedMovie=movie;
+            g.source=mirror({8,30,56,60});g.content=mirror({24,34,40,42});g.glyphLines[0]=g.content;
+            g.generatedCleanup=mirror({8,30,56,48});g.generatedCleanupExclusion={};
+            g.destination=mirror({20,18,44,28});g.fromTopBar=top;g.sourceSupportRequired=support;
+            SubtitleBoxObservation current;current.width=current.height=64;current.identity={1,1,1,1000,2,3,4,5};
+            SubtitleBoxResult text;text.detected=true;text.cue=1;SubtitleDonorGeometryTracker tracker;
+            Assert::IsTrue(tracker.Apply(g,movie,text,current));const auto veto=g.donorExclusion;
+            auto shrunk=g;shrunk.source=shrunk.generatedCleanup=mirror({16,34,48,48});
+            shrunk.content=mirror({24,36,40,42});shrunk.glyphLines[0]=shrunk.content;
+            shrunk.generatedCleanupExclusion={};shrunk.pictureTop=20;shrunk.pictureBottom=44;
+            ++current.identity.acceptedSequence;Assert::IsTrue(tracker.Apply(shrunk,movie,text,current));
+            Assert::AreEqual(veto.top,shrunk.donorExclusion.top);Assert::AreEqual(veto.left,shrunk.donorExclusion.left);
+            SubtitleGeneratedGrayStyle style;style.blurPixels=4;style.opacity=0;
+            std::array<float,4> reference{};
+            for(int scene=0;scene<3;++scene) {
+                std::vector<uint8_t> pixels(64*64*4,255);
+                for(int y=0;y<64;++y)for(int x=0;x<64;++x) {
+                    const size_t i=size_t(y*64+x)*4;
+                    const bool inside=x>=movie.left && x<movie.right && y>=movie.top && y<movie.bottom;
+                    const bool oldOnly=x>=veto.left && x<veto.right && y>=veto.top && y<veto.bottom &&
+                        !(x>=shrunk.generatedCleanup.left && x<shrunk.generatedCleanup.right &&
+                          y>=shrunk.generatedCleanup.top && y<shrunk.generatedCleanup.bottom);
+                    for(int c=0;c<3;++c) {
+                        int value=60+((x*3+y*5+c*23)%100);
+                        if(!inside || oldOnly)value=scene==0?0:(c==1?0:255);
+                        else if(scene==2 && !(x>=veto.left && x<veto.right && y>=veto.top && y<veto.bottom))
+                            value=c==1?240:10; // independently advancing current movie donors
+                        pixels[i+c]=uint8_t(value);
+                    }
+                }
+                pl_tex_transfer_params upload{};upload.tex=inputTexture;upload.ptr=pixels.data();
+                Assert::IsTrue(pl_tex_upload(device->gpu,&upload));
+                const auto& geometry=scene==0?g:shrunk;
+                Assert::IsTrue(BindFixtureHook(hook,geometry,5,input.color.transfer,style,fill,SubtitleCompositionPhase::CleanupOnly));
+                pl_frame clean{};Assert::IsTrue(ComposeSubtitleBeforeCrop(preparation,device->gpu,input,hook,&cleanTexture,clean));
+                auto target=input;target.planes[0].texture=allOutput;
+                auto params=pl_render_fast_params;params.dither_params=nullptr;
+                Assert::IsTrue(pl_render_image(renderer,&clean,&target,&params));
+                const auto output=ReadLinear(allOutput);const auto sample=Pixel(output,32,top?27:36);
+                if(scene==0)reference=sample;
+                else if(scene==1)for(int c=0;c<3;++c)
+                    Assert::IsTrue(std::abs(reference[c]-sample[c])<0.004f,
+                        L"raw subtitle planes, mask shrink and poison outside accepted movie/inside old veto must not change donors");
+                else {
+                    float change=0;for(int c=0;c<3;++c)change=(std::max)(change,std::abs(reference[c]-sample[c]));
+                    Assert::IsTrue(change>0.03f,L"stable geometry must still sample advancing current movie pixels");
+                }
+            }
+            auto missing=shrunk;missing.acceptedMovie={};
+            Assert::IsFalse(BindSubtitleCutPasteHook(hook,missing,5,input.color.transfer,style,fill),
+                L"missing accepted movie domain cannot fall back to subtitle planes");
+        }
+    }
     void VerifySurroundMovingTextureDoesNotAmplifySmallFrameChanges() {
         auto g=Geometry();g.source=g.content=g.generatedCleanup={16,24,48,56};
         g.glyphLines[0]={};g.pictureCapture={};g.destination={20,8,44,20};
-        g.pictureTop=4;g.pictureBottom=64;
-        Assert::IsTrue(BindSubtitleCutPasteHook(hook,g,3,input.color.transfer,{},3,SubtitleCompositionPhase::CleanupOnly));
+        g.pictureTop=4;g.pictureBottom=64;g.acceptedMovie={0,4,64,64};
+        Assert::IsTrue(BindFixtureHook(hook,g,3,input.color.transfer,{},3,SubtitleCompositionPhase::CleanupOnly));
         std::vector<uint8_t> previousInput;
         std::vector<float> previousOutput,firstOutput;
         float worstGain=0.0f,worstExcess=0.0f;
@@ -2530,10 +2665,10 @@ struct SubtitleShaderGpuFixture {
         Assert::IsTrue(inputTexture!=nullptr);input.planes[0].texture=inputTexture;input.crop={0,0,3840,2160};
         auto g=Geometry();g.source=g.content=g.generatedCleanup={1100,1750,2700,1880};
         g.glyphLines[0]={};g.pictureCapture={};g.destination={1100,1450,2700,1580};
-        g.pictureTop=280;g.pictureBottom=1880;
+        g.pictureTop=280;g.pictureBottom=1880;g.acceptedMovie={0,280,3840,1880};
         SubtitleGeneratedGrayStyle style;style.blurPixels=0;
         for(int fill:{0,2,3}) {
-            Assert::IsTrue(BindSubtitleCutPasteHook(hook,g,5,input.color.transfer,style,fill,SubtitleCompositionPhase::CleanupOnly));
+            Assert::IsTrue(BindFixtureHook(hook,g,5,input.color.transfer,style,fill,SubtitleCompositionPhase::CleanupOnly));
             pl_frame clean{};
             for(int i=0;i<3;++i)Assert::IsTrue(ComposeSubtitleBeforeCrop(preparation,device->gpu,input,hook,&cleanTexture,clean));
             pl_gpu_finish(device->gpu);
@@ -2549,7 +2684,7 @@ struct SubtitleShaderGpuFixture {
         const auto flip=[&](SubtitleBoxRect r) {return top?SubtitleBoxRect{r.left,64-r.bottom,r.right,64-r.top}:r;};
         g.source=g.content=g.generatedCleanup=flip({8,38,56,56});
         g.glyphLines[0]={};g.pictureCapture={};g.destination=flip({16,8,48,20});
-        g.pictureTop=top?8:0;g.pictureBottom=top?64:56;
+        g.pictureTop=top?8:0;g.pictureBottom=top?64:56;g.acceptedMovie={0,top?8:0,64,top?64:56};
         // A sloping color ramp stands in for a skin/clothing contour. The
         // undamaged frame supplies independent ground truth for the removed area.
         std::vector<uint8_t> pixels(64*64*4,255),truth=pixels;
@@ -2567,7 +2702,7 @@ struct SubtitleShaderGpuFixture {
         pl_tex_transfer_params up{};up.tex=inputTexture;up.ptr=pixels.data();
         Assert::IsTrue(pl_tex_upload(device->gpu,&up));
         const auto render=[&](int fill) {
-            Assert::IsTrue(BindSubtitleCutPasteHook(hook,g,3,input.color.transfer,{},fill,SubtitleCompositionPhase::CleanupOnly));
+            Assert::IsTrue(BindFixtureHook(hook,g,3,input.color.transfer,{},fill,SubtitleCompositionPhase::CleanupOnly));
             pl_frame clean{};
             Assert::IsTrue(ComposeSubtitleBeforeCrop(preparation,device->gpu,input,hook,&cleanTexture,clean));
             auto target=input;target.planes[0].texture=allOutput;
@@ -2604,7 +2739,7 @@ struct SubtitleShaderGpuFixture {
     void VerifySurroundDonors(bool barAttached,int spatialFill=2) {
         auto g=Geometry();g.source=g.content=g.generatedCleanup={16,24,48,56};
         g.glyphLines[0]={};g.pictureCapture={};g.destination={20,12,44,20};
-        g.pictureTop=4;g.pictureBottom=barAttached?56:64;
+        g.pictureTop=4;g.pictureBottom=barAttached?56:64;g.acceptedMovie={0,4,64,barAttached?56:64};
         std::vector<uint8_t> pixels(64*64*4,255);
         for(int y=0;y<64;++y)for(int x=0;x<64;++x) {
             const size_t i=(y*64+x)*4;
@@ -2622,7 +2757,7 @@ struct SubtitleShaderGpuFixture {
         const auto signature=hook->signature;
         auto render=[&](int fill) {
             const auto started=std::chrono::steady_clock::now();
-            Assert::IsTrue(BindSubtitleCutPasteHook(hook,g,3,input.color.transfer,{},fill,SubtitleCompositionPhase::CleanupOnly));
+            Assert::IsTrue(BindFixtureHook(hook,g,3,input.color.transfer,{},fill,SubtitleCompositionPhase::CleanupOnly));
             Assert::AreEqual(signature,hook->signature,L"Dynamic fill selection must retain parsed shader identity");
             pl_frame clean{};
             Assert::IsTrue(ComposeSubtitleBeforeCrop(preparation,device->gpu,input,hook,&cleanTexture,clean));
@@ -2723,11 +2858,11 @@ struct SubtitleShaderGpuFixture {
         const auto signature=hook->signature;
         SubtitleGeneratedGrayStyle style;style.blurPixels=mode==5?3.0f:0.0f;
         pl_frame all{},clean{},layer{};
-        Assert::IsTrue(BindSubtitleCutPasteHook(hook,geometry,mode,input.color.transfer,style,0,SubtitleCompositionPhase::All));
+        Assert::IsTrue(BindFixtureHook(hook,geometry,mode,input.color.transfer,style,0,SubtitleCompositionPhase::All));
         Assert::IsTrue(ComposeSubtitleBeforeCrop(preparation,device->gpu,input,hook,&allTexture,all));
-        Assert::IsTrue(BindSubtitleCutPasteHook(hook,geometry,mode,input.color.transfer,style,0,SubtitleCompositionPhase::CleanupOnly));
+        Assert::IsTrue(BindFixtureHook(hook,geometry,mode,input.color.transfer,style,0,SubtitleCompositionPhase::CleanupOnly));
         Assert::IsTrue(ComposeSubtitleBeforeCrop(preparation,device->gpu,input,hook,&cleanTexture,clean));
-        Assert::IsTrue(BindSubtitleCutPasteHook(hook,geometry,mode,input.color.transfer,style,0,SubtitleCompositionPhase::LayerOnly));
+        Assert::IsTrue(BindFixtureHook(hook,geometry,mode,input.color.transfer,style,0,SubtitleCompositionPhase::LayerOnly));
         Assert::IsTrue(ComposeSubtitleLayerBeforeCrop(preparation,device->gpu,input,hook,&layerTexture,layer));
         Assert::AreEqual(signature,hook->signature,L"Current row masks never change the parsed shader identity.");
         const auto target=[&](pl_tex texture) {
@@ -2810,7 +2945,7 @@ struct SubtitleShaderGpuFixture {
         Assert::IsTrue(pl_render_image(renderer,&donorFrame,&allTarget,&params));
         const auto expectedDonor=ReadLinear(allOutput);
         for(bool packetOffsets:{false,true}) {
-            Assert::IsTrue(BindSubtitleCutPasteHook(hook,geometry,mode,input.color.transfer,style,0,SubtitleCompositionPhase::CleanupOnly));
+            Assert::IsTrue(BindFixtureHook(hook,geometry,mode,input.color.transfer,style,0,SubtitleCompositionPhase::CleanupOnly));
             Assert::IsTrue(ComposeSubtitleBeforeCrop(preparation,device->gpu,input,hook,&cleanTexture,clean,true));
             auto temporalTarget=target(splitOutput);
             Assert::IsTrue(pl_render_image(renderer,&clean,&temporalTarget,&params));
@@ -2839,16 +2974,16 @@ struct SubtitleShaderGpuFixture {
             }
         }
         auto malformed=geometry;malformed.generatedCleanupRowCount=129;
-        Assert::IsFalse(BindSubtitleCutPasteHook(hook,malformed,mode,input.color.transfer,style));
+        Assert::IsFalse(BindFixtureHook(hook,malformed,mode,input.color.transfer,style));
         malformed=geometry;malformed.generatedCleanupRows[1]=malformed.generatedCleanupRows[0];
-        Assert::IsFalse(BindSubtitleCutPasteHook(hook,malformed,mode,input.color.transfer,style));
+        Assert::IsFalse(BindFixtureHook(hook,malformed,mode,input.color.transfer,style));
         malformed=geometry;malformed.generatedCleanupExclusion=geometry.generatedCleanup;
-        Assert::IsFalse(BindSubtitleCutPasteHook(hook,malformed,mode,input.color.transfer,style),
+        Assert::IsFalse(BindFixtureHook(hook,malformed,mode,input.color.transfer,style),
             L"A narrow legacy rectangle cannot masquerade as the exclusion envelope of a wider current contour.");
         auto stale=current.identity;++stale.acceptedSequence;
         auto noCurrentMask=ApplyCurrentSubtitleBackingLip(SubtitleCutPasteGeometry{},proof,stale,7,8);
         noCurrentMask.valid=true;
-        Assert::IsTrue(BindSubtitleCutPasteHook(hook,noCurrentMask,mode,input.color.transfer,style,0,SubtitleCompositionPhase::CleanupOnly));
+        Assert::IsTrue(BindFixtureHook(hook,noCurrentMask,mode,input.color.transfer,style,0,SubtitleCompositionPhase::CleanupOnly));
         Assert::AreEqual(signature,hook->signature,L"Disabling a current contour clears dynamic authority without a new shader.");
     }
     void VerifyFreshBackingLipCleanupAndOriginalWidth(int mode,bool top,int reduction,int spatialFill=0,bool transparent=false,bool floating=false,bool brightPicturePadding=false) {
@@ -2858,7 +2993,7 @@ struct SubtitleShaderGpuFixture {
         SubtitleCutPasteGeometry base;
         base.valid=true;base.source=mirror({22,brightPicturePadding?44:50,42,58});base.content=mirror({26,51,38,57});
         base.glyphLines[0]=base.content;base.layoutContent=base.content;
-        base.destination=mirror({20,32,44,44});base.pictureTop=16;base.pictureBottom=48;
+        base.destination=mirror({20,32,44,44});base.pictureTop=16;base.pictureBottom=48;base.acceptedMovie={0,16,64,48};
         base.displayPictureLeft=0;base.displayPictureRight=64;base.displayPictureTop=16;base.displayPictureBottom=48;
         base.placementLimits={0,16,64,48};base.fromTopBar=top;
         base.roundedCorners=false;base.extendToBar=!floating;
@@ -2929,7 +3064,7 @@ struct SubtitleShaderGpuFixture {
         auto params=pl_render_fast_params;params.dither_params=nullptr;
         auto beforeTarget=target(allOutput),afterTarget=target(splitOutput);
         upload(true);pl_frame clean{};
-        Assert::IsTrue(BindSubtitleCutPasteHook(hook,geometry,mode,input.color.transfer,style,spatialFill,SubtitleCompositionPhase::CleanupOnly));
+        Assert::IsTrue(BindFixtureHook(hook,geometry,mode,input.color.transfer,style,spatialFill,SubtitleCompositionPhase::CleanupOnly));
         Assert::IsTrue(ComposeSubtitleBeforeCrop(preparation,device->gpu,input,hook,&cleanTexture,clean));
         Assert::IsTrue(pl_render_image(renderer,&input,&beforeTarget,&params));
         Assert::IsTrue(pl_render_image(renderer,&clean,&afterTarget,&params));
@@ -2955,7 +3090,7 @@ struct SubtitleShaderGpuFixture {
             for(int x=geometry.content.left;x<geometry.content.right;++x)
                 Assert::IsTrue(Pixel(after,x,y)[0]<0.001f,L"Original bar glyph erasure remains the unchanged exact content path.");
         pl_frame layer{};
-        Assert::IsTrue(BindSubtitleCutPasteHook(hook,geometry,mode,input.color.transfer,style,spatialFill,SubtitleCompositionPhase::LayerOnly));
+        Assert::IsTrue(BindFixtureHook(hook,geometry,mode,input.color.transfer,style,spatialFill,SubtitleCompositionPhase::LayerOnly));
         Assert::IsTrue(ComposeSubtitleLayerBeforeCrop(preparation,device->gpu,input,hook,&layerTexture,layer));
         pl_tex_params stagingParams{};stagingParams.w=stagingParams.h=64;stagingParams.format=layerTexture->params.format;
         stagingParams.blit_dst=true;stagingParams.host_readable=true;
@@ -2994,7 +3129,7 @@ struct SubtitleShaderGpuFixture {
             }
             // Direct composition must repair the old cap just as CleanupOnly
             // does, while the new yellow glyph layer leaves its gutters clear.
-            Assert::IsTrue(BindSubtitleCutPasteHook(hook,geometry,mode,input.color.transfer,style,spatialFill,SubtitleCompositionPhase::All));
+            Assert::IsTrue(BindFixtureHook(hook,geometry,mode,input.color.transfer,style,spatialFill,SubtitleCompositionPhase::All));
             pl_frame all{};
             Assert::IsTrue(ComposeSubtitleBeforeCrop(preparation,device->gpu,input,hook,&allTexture,all));
             Assert::IsTrue(pl_render_image(renderer,&all,&beforeTarget,&params));
@@ -3017,7 +3152,7 @@ struct SubtitleShaderGpuFixture {
         nextIdentity.captureTimestamp+=41708;upload(false);
         const auto noLip=ApplyCurrentSubtitleBackingLip(base,proof,nextIdentity,7,8);
         Assert::IsFalse(noLip.generatedCleanup.Valid());
-        Assert::IsTrue(BindSubtitleCutPasteHook(hook,noLip,mode,input.color.transfer,style,spatialFill,SubtitleCompositionPhase::CleanupOnly));
+        Assert::IsTrue(BindFixtureHook(hook,noLip,mode,input.color.transfer,style,spatialFill,SubtitleCompositionPhase::CleanupOnly));
         Assert::IsTrue(ComposeSubtitleBeforeCrop(preparation,device->gpu,input,hook,&cleanTexture,clean));
         Assert::IsTrue(pl_render_image(renderer,&input,&beforeTarget,&params));
         Assert::IsTrue(pl_render_image(renderer,&clean,&afterTarget,&params));
@@ -3032,7 +3167,7 @@ struct SubtitleShaderGpuFixture {
             return top ? SubtitleBoxRect{r.left,64-r.bottom,r.right,64-r.top}:r;
         };
         SubtitleCutPasteGeometry g{};g.valid=true;g.sourceSupportRequired=true;
-        g.pendingGlyphsOnly=pending;g.pictureTop=16;g.pictureBottom=48;
+        g.pendingGlyphsOnly=pending;g.pictureTop=16;g.pictureBottom=48;g.acceptedMovie={0,16,64,48};
         const auto sourceRect=[&](SubtitleBoxRect r) {
             if(crossing){r.top-=5;r.bottom-=5;}
             return mirror(r);
@@ -3059,7 +3194,7 @@ struct SubtitleShaderGpuFixture {
             }
             pl_tex_transfer_params upload{};upload.tex=inputTexture;upload.ptr=pixels.data();
             Assert::IsTrue(pl_tex_upload(device->gpu,&upload));
-            Assert::IsTrue(BindSubtitleCutPasteHook(hook,g,5,input.color.transfer,style,3,SubtitleCompositionPhase::LayerOnly));
+            Assert::IsTrue(BindFixtureHook(hook,g,5,input.color.transfer,style,3,SubtitleCompositionPhase::LayerOnly));
             pl_frame layer{};
             Assert::IsTrue(ComposeSubtitleLayerBeforeCrop(preparation,device->gpu,input,hook,&layerTexture,layer));
             return ReadPreparedRaster(layer);
@@ -3104,7 +3239,7 @@ struct SubtitleShaderGpuFixture {
         auto geometry=Geometry();geometry.valid=false;
         for(int phase=0;phase<3;++phase) {
             const auto* selectedHook=phase==2?nullptr:hook;
-            Assert::IsTrue(BindSubtitleCutPasteHook(hook,geometry,3,input.color.transfer,{},
+            Assert::IsTrue(BindFixtureHook(hook,geometry,3,input.color.transfer,{},
                 0,phase==1?SubtitleCompositionPhase::CleanupOnly:SubtitleCompositionPhase::All),
                 L"Opaque coverage hook binding failed");
             std::vector<float> opaque;
@@ -3163,7 +3298,7 @@ struct SubtitleShaderGpuFixture {
     }
     void VerifyRealSourceAlphaRemainsComposited() {
         const auto original=input;auto geometry=Geometry();geometry.valid=false;
-        Assert::IsTrue(BindSubtitleCutPasteHook(hook,geometry,3,input.color.transfer),
+        Assert::IsTrue(BindFixtureHook(hook,geometry,3,input.color.transfer),
             L"Real-alpha control hook binding failed");
         for(auto alphaMode:{PL_ALPHA_INDEPENDENT,PL_ALPHA_PREMULTIPLIED}) {
             input.repr.alpha=alphaMode;
@@ -3219,13 +3354,13 @@ struct SubtitleShaderGpuFixture {
         style.blurPixels=backgroundMode==5?4.0f:0.0f;
         style.borderWidth=2.0f;style.borderOpacity=0.65f;
         pl_frame all{},clean{},layer{};
-        Assert::IsTrue(BindSubtitleCutPasteHook(hook,geometry,backgroundMode,input.color.transfer,
+        Assert::IsTrue(BindFixtureHook(hook,geometry,backgroundMode,input.color.transfer,
             style,spatialFill,SubtitleCompositionPhase::All),L"All-phase hook binding failed");
         Assert::IsTrue(ComposeSubtitleBeforeCrop(preparation,device->gpu,input,hook,&allTexture,all),L"All-phase composition failed");
-        Assert::IsTrue(BindSubtitleCutPasteHook(hook,geometry,backgroundMode,input.color.transfer,
+        Assert::IsTrue(BindFixtureHook(hook,geometry,backgroundMode,input.color.transfer,
             style,spatialFill,SubtitleCompositionPhase::CleanupOnly),L"Cleanup-phase hook binding failed");
         Assert::IsTrue(ComposeSubtitleBeforeCrop(preparation,device->gpu,input,hook,&cleanTexture,clean),L"Cleanup-phase composition failed");
-        Assert::IsTrue(BindSubtitleCutPasteHook(hook,geometry,backgroundMode,input.color.transfer,
+        Assert::IsTrue(BindFixtureHook(hook,geometry,backgroundMode,input.color.transfer,
             style,spatialFill,SubtitleCompositionPhase::LayerOnly),L"Layer-phase hook binding failed");
         Assert::IsTrue(ComposeSubtitleLayerBeforeCrop(preparation,device->gpu,input,hook,&layerTexture,layer),L"Layer-phase composition failed");
         Assert::IsTrue(layer.repr.alpha==PL_ALPHA_INDEPENDENT,L"Layer alpha metadata was lost");
@@ -3358,7 +3493,7 @@ struct SubtitleShaderGpuFixture {
         }
         if(backgroundMode==3 && !overlap && !narrow) {
             auto disabled=geometry;disabled.valid=false;
-            Assert::IsTrue(BindSubtitleCutPasteHook(hook,disabled,backgroundMode,
+            Assert::IsTrue(BindFixtureHook(hook,disabled,backgroundMode,
                 input.color.transfer,style,spatialFill,SubtitleCompositionPhase::LayerOnly));
             pl_frame emptyLayer{};
             Assert::IsTrue(ComposeSubtitleLayerBeforeCrop(preparation,device->gpu,input,
@@ -3528,6 +3663,9 @@ public:
     TEST_METHOD(MeasuredBackingIsCoveredByActualBlackAndReconstructionGpuLayers) {
         SubtitleShaderGpuFixture rgb(PL_COLOR_TRC_SRGB);
         rgb.Run(3,false,true,true);rgb.Run(5,false,true,true);
+    }
+    TEST_METHOD(AcceptedMovieDonorsRejectPoisonAndRemainStableAcrossMaskShrink) {
+        SubtitleShaderGpuFixture gpu;gpu.VerifyAcceptedMoviePoisonAndStableDonors();
     }
     TEST_METHOD(BlackAndReconstructionLayersPreserveAlphaAndComposition) {
         for(const auto transfer:{PL_COLOR_TRC_LINEAR,PL_COLOR_TRC_SRGB,PL_COLOR_TRC_PQ,PL_COLOR_TRC_HLG}) {

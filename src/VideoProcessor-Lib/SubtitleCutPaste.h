@@ -319,6 +319,10 @@ struct SubtitleCutPasteGeometry
     unsigned generatedCleanupRowCount=0;
     // Donor exclusion only: includes the measured edge collar, never erasure.
     SubtitleBoxRect generatedCleanupExclusion;
+    // Explicit AR-owner movie domain and stable cue sampling veto. Neither
+    // supplies physical subtitle ownership nor changes the current erase mask.
+    SubtitleBoxRect acceptedMovie, donorExclusion;
+    bool donorFromTop=false;
     std::array<SubtitleBoxRect,3> glyphLines{};
     // Display-only mapping, applied after stable placement. Source ownership and
     // source cleanup stay in the original raster. Default keeps the exact old path.
@@ -336,6 +340,59 @@ struct SubtitleCutPasteGeometry
     bool fromTopBar = false;
 };
 
+// Preserve only sampling geometry, never pixels or erasure authority. Current
+// cleanup may change while the same cue remains accepted; its donor veto may
+// grow for safety but cannot shrink back on a weaker background measurement.
+class SubtitleDonorGeometryTracker {
+public:
+    void Reset() {m_valid=false;m_exclusion={};m_cue=0;}
+    bool Apply(SubtitleCutPasteGeometry& g,const SubtitleBoxRect& movie,
+        const SubtitleBoxResult& accepted,const SubtitleBoxObservation& current) {
+        g.acceptedMovie={};g.donorExclusion={};
+        if(!g.valid || !movie.Valid() || movie.left<0 || movie.top<0 ||
+            movie.right>current.width || movie.bottom>current.height || !accepted.detected) {
+            Reset();return false;
+        }
+        auto unite=[](const SubtitleBoxRect& a,const SubtitleBoxRect& b) {
+            return !a.Valid()?b:!b.Valid()?a:SubtitleBoxRect{(std::min)(a.left,b.left),
+                (std::min)(a.top,b.top),(std::max)(a.right,b.right),(std::max)(a.bottom,b.bottom)};
+        };
+        auto exclusion=unite(g.generatedCleanupExclusion,g.generatedCleanup);
+        exclusion=unite(exclusion,g.source);exclusion=unite(exclusion,g.content);
+        for(const auto& row:g.glyphLines)exclusion=unite(exclusion,row);
+        if(!exclusion.Valid()) {Reset();return false;}
+        exclusion={(std::max)(movie.left,exclusion.left),(std::max)(movie.top,exclusion.top),
+            (std::min)(movie.right,exclusion.right),(std::min)(movie.bottom,exclusion.bottom)};
+        if(!exclusion.Valid())exclusion={};
+        // A wholly bar-side cue has no movie-pixel donor veto.
+        const auto& a=m_identity;const auto& b=current.identity;
+        const bool context=m_valid && !current.discontinuity &&
+            m_width==current.width && m_height==current.height &&
+            m_policy==current.policyGeneration && m_continuity==current.continuityGeneration &&
+            a.transportGeneration==b.transportGeneration && a.sourceFormatGeneration==b.sourceFormatGeneration &&
+            a.viewportGeneration==b.viewportGeneration && a.rendererGeneration==b.rendererGeneration &&
+            a.analysisDomainKey==b.analysisDomainKey;
+        const bool same=context && m_cue==accepted.cue &&
+            m_movie.left==movie.left && m_movie.top==movie.top &&
+            m_movie.right==movie.right && m_movie.bottom==movie.bottom;
+        if(context && b.acceptedSequence<=a.acceptedSequence) {
+            // A late optional result can serve only its own current-source
+            // draw. It cannot rewrite donor geometry used by later sources.
+            g.acceptedMovie=movie;g.donorExclusion=same?unite(m_exclusion,exclusion):exclusion;
+            g.donorFromTop=same?m_fromTop:g.fromTopBar;return true;
+        }
+        if(same)exclusion=unite(m_exclusion,exclusion);
+        else m_fromTop=g.fromTopBar;
+        g.acceptedMovie=movie;g.donorExclusion=exclusion;g.donorFromTop=m_fromTop;
+        m_movie=movie;m_exclusion=exclusion;m_identity=current.identity;m_cue=accepted.cue;
+        m_width=current.width;m_height=current.height;m_policy=current.policyGeneration;
+        m_continuity=current.continuityGeneration;m_valid=true;return true;
+    }
+private:
+    SubtitleBoxRect m_movie,m_exclusion;ActivePictureFrameIdentity m_identity;
+    uint64_t m_cue=0,m_policy=0,m_continuity=0;
+    int m_width=0,m_height=0;bool m_valid=false,m_fromTop=false;
+};
 inline void LimitSubtitleCleanupToLocalProof(SubtitleCutPasteGeometry& g) {
     if(!g.cleanupLimit.Valid())return;
     const auto clamp=[&](SubtitleBoxRect& r) {
@@ -451,6 +508,7 @@ inline SubtitleCutPasteGeometry FitSubtitleToVisiblePicture(SubtitleCutPasteGeom
 {
     if(!g.valid || !visible.Valid() || gap<0) { g.valid=false;return g; }
     g.displayPictureLeft=visible.left;g.displayPictureTop=visible.top;g.displayPictureRight=visible.right;g.displayPictureBottom=visible.bottom;
+    g.acceptedMovie=visible; // Explicit caller-owned movie domain, separate from sampling planes.
     // Reconcile only the few raster rows where the independent subtitle edge
     // differs from the AR owner's physical edge. These are composition-local
     // coordinates: neither detection nor AR state is changed. A real viewport

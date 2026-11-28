@@ -4836,6 +4836,7 @@ struct LibplaceboVideoRenderer::Impl
     std::array<AnalysisLumaSample,32*18> subtitleTemporalSamples{};
     SubtitlePaddingGuard subtitlePaddingGuard;
     SubtitleLayoutAnchor subtitleLayoutAnchor;
+    SubtitleDonorGeometryTracker subtitleDonorGeometry;
     SubtitleBackingLipContinuity subtitleBackingLipContinuity;
     ActivePictureBounds scopeSubtitleAnalysisBounds;
     SubtitlePictureAuthority subtitleSharedPicture;
@@ -5791,7 +5792,7 @@ struct LibplaceboVideoRenderer::Impl
 			pl_mpv_user_shader_destroy(&nlsHook);
             pl_mpv_user_shader_destroy(&subtitleCutPasteHook);
             subtitleCutPasteHookFailed = false;
-            subtitleCutPastePresentation.Reset(); subtitleLayoutAnchor.Reset(); subtitleBackingLipContinuity.Reset();
+            subtitleCutPastePresentation.Reset(); subtitleLayoutAnchor.Reset(); subtitleBackingLipContinuity.Reset(); subtitleDonorGeometry.Reset();
 			temporalRenderer.Clear();
             subtitlePreparationRenderer.Reset();
             pl_renderer_destroy(&renderer);
@@ -9855,7 +9856,7 @@ struct LibplaceboVideoRenderer::Impl
                 subtitlePendingGuard.Reset();
                 subtitlePaddingGuard.Reset();
                 subtitleCutPastePresentation.Reset();
-                subtitleLayoutAnchor.Reset(); subtitleBackingLipContinuity.Reset();
+                subtitleLayoutAnchor.Reset(); subtitleBackingLipContinuity.Reset(); subtitleDonorGeometry.Reset();
                 lastRenderedCaptionAnchor = {};
                 captionConfirmationHold = {};
                 DebugLog::Log("Alpha subtitle presentation update: AR authority, history and admission preserved; subtitle placement refreshed; viewport=%llu",
@@ -10563,7 +10564,7 @@ struct LibplaceboVideoRenderer::Impl
         subtitleStabilityTelemetry.Reset();
         subtitlePaddingGuard.Reset();
         subtitleCutPastePresentation.Reset();
-        subtitleLayoutAnchor.Reset(); subtitleBackingLipContinuity.Reset();
+        subtitleLayoutAnchor.Reset(); subtitleBackingLipContinuity.Reset(); subtitleDonorGeometry.Reset();
         subtitleTemporalValid = false;
         subtitleTemporalCleanFrames = 0;
     }
@@ -15309,12 +15310,15 @@ struct LibplaceboVideoRenderer::Impl
                     activeSettings.subtitlePaddingPolicy.glyphRelative?&displayBounds:nullptr,cueContinuation);
                 // Final placement must fit the AR owner's picture, not an
                 // independently sampled subtitle bar edge (which can differ by pixels).
-                const SubtitleBoxRect visiblePicture = heldCaptionSearch.discardedBottomOnly
-                    ? SubtitleBoxRect{0,heldCaptionSearch.bounds.top,width,heldCaptionSearch.bounds.bottom}
-                    : configuredScreenActive && nlsGeometryAvailable &&
-                    nlsGeometrySourceGeneration == frameGeneration
+                // Background sampling has exactly one movie-geometry owner.
+                // Caption measurements cannot supply a substitute picture domain.
+                const SubtitleBoxRect acceptedMovie = nlsGeometryAvailable &&
+                    nlsGeometrySourceGeneration == frameGeneration &&
+                    nlsGeometrySourceFormatKey == subtitleIdentity.sourceFormatGeneration &&
+                    nlsGeometry.rasterWidth == width && nlsGeometry.rasterHeight == height
                     ? SubtitleBoxRect{nlsGeometry.left,nlsGeometry.top,nlsGeometry.right,nlsGeometry.bottom}
-                    : SubtitleBoxRect{0,detectedMove.pictureTop,width,detectedMove.pictureBottom};
+                    : SubtitleBoxRect{};
+                const SubtitleBoxRect visiblePicture = acceptedMovie;
                 // Text scale is display-only. Apply after physical viewport
                 // fitting; source extraction, cleanup and AR authority stay intact.
                 auto move=ApplySubtitleTextReduction(FitSubtitleToVisiblePicture(detectedMove,
@@ -15404,6 +15408,19 @@ struct LibplaceboVideoRenderer::Impl
                 }
                 const bool estimatedCleanupApplied=ApplyCurrentSubtitleEstimatedCleanup(move,
                     subtitlePreview->current,subtitleIdentity);
+                const bool donorGeometryAvailable=subtitleDonorGeometry.Apply(move,
+                    acceptedMovie,subtitleBoxResult,subtitlePreview->current);
+                if(!donorGeometryAvailable) {
+                    move.valid=false;
+                    if(sourceSequence%24==0) DEBUGLOG_ENHANCED("SUBTITLE BACKGROUND: frame=%llu reason=accepted-movie-unavailable current-source-fallback=1",sourceSequence);
+                }
+                if(DebugLog::IsEnhancedLoggingEnabled() && sourceSequence%24==0) {
+                    DebugLog::Log("SUBTITLE BACKGROUND: frame=%llu cue=%llu available=%d movie=%d,%d-%d,%d donor_exclusion=%d,%d-%d,%d cleanup=%d,%d-%d,%d",
+                        sourceSequence,subtitleBoxResult.cue,donorGeometryAvailable?1:0,
+                        move.acceptedMovie.left,move.acceptedMovie.top,move.acceptedMovie.right,move.acceptedMovie.bottom,
+                        move.donorExclusion.left,move.donorExclusion.top,move.donorExclusion.right,move.donorExclusion.bottom,
+                        move.generatedCleanup.left,move.generatedCleanup.top,move.generatedCleanup.right,move.generatedCleanup.bottom);
+                }
                 if(DebugLog::IsEnhancedLoggingEnabled() && subtitlePreview->current.text.detected) {
                     const auto& estimate=subtitlePreview->current.text;
                     auto estimateTrace=AnalysisTraceRecord(subtitleIdentity,this,"subtitle-cleanup-estimate",estimate.cleanupEstimateReason);
@@ -15542,7 +15559,7 @@ struct LibplaceboVideoRenderer::Impl
                     }
                 }
             }
-            else { subtitleCutPastePresentation.Reset(); subtitleLayoutAnchor.Reset(); subtitleBackingLipContinuity.Reset(); }
+            else { subtitleCutPastePresentation.Reset(); subtitleLayoutAnchor.Reset(); subtitleBackingLipContinuity.Reset(); subtitleDonorGeometry.Reset(); }
             const bool subtitleVisible=subtitleBoxResult.detected &&
                 (!subtitleCutPasteTest || subtitleHookBound);
             const auto transition=subtitleStabilityTelemetry.Observe(subtitlePreview->current,
@@ -15709,7 +15726,7 @@ struct LibplaceboVideoRenderer::Impl
         else {
             TraceSubtitleVisit(analysisCache.get(),SubtitleTraceVisit::MeasurementDisabled,subtitleIdentity,
                 localBoundaryPolicyGeneration,localBoundaryContinuityGeneration,"live-presentation","consume","measurement-disabled");
-            subtitlePendingGuard.Reset(); subtitleBoxPresentation.Reset(); subtitleCueContinuation.Reset(); subtitleStabilityTelemetry.Reset(); subtitlePaddingGuard.Reset(); subtitleBoxResult = {}; subtitleCutPastePresentation.Reset(); subtitleLayoutAnchor.Reset(); subtitleBackingLipContinuity.Reset();
+            subtitlePendingGuard.Reset(); subtitleBoxPresentation.Reset(); subtitleCueContinuation.Reset(); subtitleStabilityTelemetry.Reset(); subtitlePaddingGuard.Reset(); subtitleBoxResult = {}; subtitleCutPastePresentation.Reset(); subtitleLayoutAnchor.Reset(); subtitleBackingLipContinuity.Reset(); subtitleDonorGeometry.Reset();
         }
 
         if(!reuseSubtitlePreparation) {

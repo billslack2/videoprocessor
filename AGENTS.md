@@ -45,6 +45,20 @@ Keep gradual-motion protection for ongoing ramps. Regress abrupt return to
 scope with captions alongside Mandalorian gradual expansion and Eternals
 hard-cut expansion. Verify the submitted crop and caption preservation.
 
+## Subtitle reconstruction geometry
+
+- The accepted native movie rectangle is the sole picture domain for subtitle
+  background reconstruction, including all four donor sampling limits. Subtitle
+  measurements, held caption envelopes and raw bar observations cannot replace it.
+- Keep placement viewport, glyph/backing ownership and background donor geometry
+  distinct. A changing cleanup mask must not shrink/revert the donor geometry for
+  an unchanged accepted cue. Donor state contains coordinates, never old movie pixels.
+- Missing accepted geometry disables optional reconstruction and preserves current
+  source video progression. Never invent movie bounds from subtitle detection.
+- Regress fixed accepted AR with fluctuating subtitle planes/cleanup; asymmetric
+  horizontal crops; accepted AR/context/cue changes; missing authority and current
+  source fallback. Check shader sampling, not only the displayed AR statistic.
+
 ## Stories
 
 - Stories are tracked in `C:\Users\bslac\vp\story-tracker\stories`.
