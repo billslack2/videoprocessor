@@ -11,3 +11,13 @@ Correction: cover the union of accepted source backing and current repair candid
 No new image scan, GPU pass, wait, frame hold, queue depth or AR decision. Coordinate clipping is bounded; contour work runs only when contours exist. Existing native HDR history, exact-current capture/ownership and normal current-source progression remain required. New sampled backing logs expose final backing bounds and whether cleanup was clipped.
 
 Qualification: private original frames7160-7161 exercise the actual native source edge and full planning order with the recorded1599estimate; a deliberately larger later estimate must not resize the cue or escape the mask. The preceding padding-history acquisition is unavailable, so the test explicitly injects the recorded heuristic candidate rather than claiming to reproduce its discovery. These source frames are from a paused scene. Moving-current-pixel GPU controls, both bars, rounded-corner sentinels and All/CleanupOnly/LayerOnly checks supplement them; previous original22moving-frame glyph recovery stays in the regression set. Physical scanout/live worst critical-path timing remain viewer checks. Private movie pixels stay outside Git.
+
+API388-only retirement completion: user clarified the older API360 backend should
+already have been removed. Ancestor73020cc2 retired its UI selection and migrated
+old configured names, but left build/package requirements and dormant loader/cache
+branches. This trial removes the old project, dependency tree, loader family flag,
+standard/staging/package requirements and legacy-only prototype stager. Only the
+current API388 renderer and matching cache ship. Its historical vprenderer-beta
+path remains for compatibility. Old configured names still migrate to VP Renderer;
+unrelated DirectShow renderers and installer obsolete-file/rollback support remain.
+Prior source pins, previous test packages and the active deployment are untouched.

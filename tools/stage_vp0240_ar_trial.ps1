@@ -133,7 +133,7 @@ if ($receipt.phase -ne 'all' -or $receipt.exitCode -ne 0 -or
 $targets = @($receipt.arguments | Where-Object { $_ -like '/t:*' })
 if ($targets.Count -ne 1) { throw 'The build receipt must record the all-phase targets.' }
 $actualTargets = $targets[0].Substring(3).Split(';') | ForEach-Object { $_ -replace ':Rebuild$', '' }
-foreach ($target in @('VideoProcessor-GUI','VideoProcessor-VPRenderer','VideoProcessor-VPRendererBeta',
+foreach ($target in @('VideoProcessor-GUI','VideoProcessor-VPRendererBeta',
     'VideoProcessor-ConfigDiscovery','VideoProcessor-Config','VideoProcessor-OutputProbe')) {
     if ($actualTargets -notcontains $target) { throw "Build receipt is missing target $target." }
 }
@@ -162,7 +162,6 @@ foreach ($entry in $priorIdentity.files) {
 # from a recorded clean-HEAD build and verify the individual binary sidecars.
 $ownedBinaries = [ordered]@{
     'VideoProcessor-GUI.exe' = 'VideoProcessor.exe'
-    'vprenderer\VideoProcessorVPRenderer.dll' = 'vprenderer\VideoProcessorVPRenderer.dll'
     'vprenderer-beta\VideoProcessorVPRendererBeta.dll' = 'vprenderer-beta\VideoProcessorVPRendererBeta.dll'
     'VideoProcessorConfig.exe' = 'config\VideoProcessorConfig.exe'
     'VideoProcessorConfigDiscovery.dll' = 'config\VideoProcessorConfigDiscovery.dll'
@@ -226,7 +225,7 @@ try {
     }
 
     $manifest = Get-Content -LiteralPath (Join-Path $payload 'RELEASE-MANIFEST.json') -Raw | ConvertFrom-Json
-    $families = [ordered]@{ vprenderer = 'libplacebo'; 'vprenderer-beta' = 'libplaceboBeta' }
+    $families = [ordered]@{ 'vprenderer-beta' = 'libplaceboBeta' }
     $cachePlan = @(foreach ($family in $families.Keys) {
         $cacheRelative = "$family\VideoProcessorShaderCache.bin"
         $previousSeed = @($priorIdentity.cacheSeed | Where-Object { $_.path -eq $cacheRelative })

@@ -44,7 +44,6 @@ if ($manifest.schemaVersion -ne 1 -or -not $manifest.files) {
 $sourceRoots = @{
     build = $BuildRoot
     repository = $repositoryRoot
-    libplacebo = Join-Path $repositoryRoot '3rdparty\libplacebo'
     libplaceboBeta = Join-Path $repositoryRoot '3rdparty\libplacebo-beta'
     nvapi = Join-Path $repositoryRoot '3rdparty\nvapi'
     vcRedist = Split-Path -Parent $VcRedistPath
@@ -104,24 +103,21 @@ if (@($expected | Where-Object {
     [IO.Path]::GetFileName($_) -match '^(msvcp140.*|vcruntime140.*|mfc140.*|concrt140)\.dll$'
 }).Count) { throw 'Ship the official runtime installer, not loose Microsoft runtime DLLs.' }
 
+# Only the promoted API-388 runtime is supported. Old installed files may be
+# backed up by the installer, but can never enter a new package or fallback.
+if ($manifest.canonicalPluginDirectory -ne 'vprenderer-beta') { throw 'The current renderer directory must be vprenderer-beta.' }
+if (@($expected | Where-Object { $_ -like 'vprenderer\*' -or ([IO.Path]::GetFileName($_) -match '^libplacebo-\d+\.dll$' -and [IO.Path]::GetFileName($_) -ne 'libplacebo-388.dll') }).Count) {
+    throw 'The retired API-360 renderer must not ship.'
+}
 $privateDlls = @(
     'libdovi.dll', 'libgcc_s_seh-1.dll', 'liblcms2-2.dll',
-    'libplacebo-360.dll', 'libshaderc_shared.dll',
+    'libplacebo-388.dll', 'libshaderc_shared.dll',
     'libspirv-cross-c-shared.dll', 'libstdc++-6.dll',
     'libwinpthread-1.dll', 'vulkan-1.dll'
 )
 foreach ($name in $privateDlls) {
-    if ($expected.Contains($name)) {
-        throw "Plugin-private dependency is incorrectly staged at release root: $name"
-    }
-    if (-not $expected.Contains("vprenderer\$name")) {
-        throw "Plugin-private dependency is missing from the canonical plugin directory: $name"
-    }
-}
-foreach ($name in $privateDlls) {
-    $betaName = $name.Replace('libplacebo-360.dll', 'libplacebo-388.dll')
-    if ($expected.Contains($betaName) -or -not $expected.Contains("vprenderer-beta\$betaName")) {
-        throw "Beta renderer private dependency is missing or incorrectly staged: $betaName"
+    if ($expected.Contains($name) -or -not $expected.Contains("vprenderer-beta\$name")) {
+        throw "Current renderer private dependency is missing or incorrectly staged: $name"
     }
 }
 if ($expected.Contains('config\platforms\qoffscreen.dll')) {

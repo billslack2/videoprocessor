@@ -64,7 +64,7 @@ namespace
 		return directory;
 	}
 
-	PluginExports LoadPlugin(bool beta)
+	PluginExports LoadPlugin()
 	{
 		PluginExports result;
 		const std::wstring executableDirectory = ExecutableDirectory();
@@ -72,13 +72,13 @@ namespace
 			return result;
 
 		const std::wstring pluginPath =
-			OptionalRendererLayout::PluginPath(executableDirectory, beta);
+			OptionalRendererLayout::PluginPath(executableDirectory);
 		DebugLog::Log(
 			"VP Renderer plugin probe: path=%ls",
 			pluginPath.c_str());
 		std::wstring missingPath;
 		if (OptionalRendererLayout::FindMissingRuntimeFile(
-			executableDirectory, missingPath, beta))
+			executableDirectory, missingPath))
 		{
 			DebugLog::Log(
 				"VP Renderer plugin unavailable: missing required file path=%ls",
@@ -114,7 +114,7 @@ namespace
 
 		const auto isBeta = reinterpret_cast<bool (__cdecl*)()>(
             GetProcAddress(result.module, VP_LIBPLACEBO_FLAVOR_EXPORT));
-        if (!isBeta || isBeta() != beta) {
+        if (!isBeta || !isBeta()) {
             DebugLog::Log("VP Renderer plugin flavor mismatch: path=%ls", pluginPath.c_str());
             FreeLibrary(result.module);
             return PluginExports{};
@@ -160,23 +160,19 @@ namespace
 		return result;
 	}
 
-	const PluginExports& GetPlugin(bool beta)
+	const PluginExports& GetPlugin()
 	{
-		// Keep a validated plugin loaded for the process lifetime. Renderer objects
-		// and callbacks may remain active until late in application shutdown.
-		if (beta) {
-			static const PluginExports plugin = LoadPlugin(true);
-			return plugin;
-		}
-		static const PluginExports plugin = LoadPlugin(false);
+		// Keep the validated current plugin loaded for the process lifetime.
+		// Renderer objects and callbacks may remain active until shutdown.
+		static const PluginExports plugin = LoadPlugin();
 		return plugin;
 	}
 }
 
 
-bool LibplaceboPluginVideoRenderer::IsAvailable(bool beta)
+bool LibplaceboPluginVideoRenderer::IsAvailable()
 {
-	return GetPlugin(beta).module != nullptr;
+	return GetPlugin().module != nullptr;
 }
 
 
@@ -187,9 +183,9 @@ LibplaceboPluginVideoRenderer::LibplaceboPluginVideoRenderer(
 	ITimingClock* timingClock,
 	bool useFrameQueue,
 	size_t frameQueueMaxSize,
-	VideoConversionOverride videoConversionOverride, bool beta)
+	VideoConversionOverride videoConversionOverride)
 {
-	const PluginExports& plugin = GetPlugin(beta);
+	const PluginExports& plugin = GetPlugin();
 	if (!plugin.module)
 		throw std::runtime_error("optional libplacebo renderer plugin is unavailable");
 

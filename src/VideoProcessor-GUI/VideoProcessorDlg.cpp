@@ -9600,7 +9600,7 @@ void CVideoProcessorDlg::RenderStart()
 				timingClock,
 				GetRendererVideoFrameUseQueue(),
 				alphaQueueCapacity,
-				videoConversionOverride, selectedRenderer->libplaceboBeta);
+				videoConversionOverride);
 			BindRendererResetSink();
 
 			ApplyUnifiedProfileSnapshot(profileSnapshot, false);
@@ -11539,8 +11539,8 @@ void CVideoProcessorDlg::RebuildRendererCombo()
 
 	DirectShowVideoRendererIds(rendererIds);
 #if defined(_WIN64)
-	if (RendererId::IsLibplaceboAvailable(true))
-		rendererIds.push_back(RendererId::Libplacebo(true));
+	if (RendererId::IsLibplaceboAvailable())
+		rendererIds.push_back(RendererId::Libplacebo());
 #endif
 
 	// VP Renderer is always first; remaining eligible renderers are shown in the

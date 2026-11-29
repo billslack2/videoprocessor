@@ -25,7 +25,7 @@ std::vector<RendererId> RendererId::OrderForDisplay(
 	const std::vector<RendererId>& rendererIds)
 {
 	std::vector<RendererId> externalRendererIds;
-	std::vector<RendererId> alphaRendererIds;
+	std::vector<RendererId> vpRendererIds;
 	for (const auto& rendererId : rendererIds)
 	{
 		CString normalizedRendererName(rendererId.name);
@@ -34,30 +34,26 @@ std::vector<RendererId> RendererId::OrderForDisplay(
 			continue;
 
 		if (rendererId.backend == RendererBackend::LIBPLACEBO)
-			alphaRendererIds.push_back(rendererId);
+			vpRendererIds.push_back(rendererId);
 		else
 			externalRendererIds.push_back(rendererId);
 	}
 
-	// The promoted renderer is the first choice when no renderer is configured.
-	std::stable_sort(alphaRendererIds.begin(), alphaRendererIds.end(),
-		[](const RendererId& left, const RendererId& right) {
-			return left.libplaceboBeta && !right.libplaceboBeta;
-		});
+	// The current VP renderer is the first choice when no renderer is configured.
 	std::sort(externalRendererIds.begin(), externalRendererIds.end());
 	std::reverse(externalRendererIds.begin(), externalRendererIds.end());
-	alphaRendererIds.insert(
-		alphaRendererIds.end(),
+	vpRendererIds.insert(
+		vpRendererIds.end(),
 		externalRendererIds.begin(),
 		externalRendererIds.end());
-	return alphaRendererIds;
+	return vpRendererIds;
 }
 
 
 bool RendererId::MatchesConfiguredName(const CString& configuredName) const
 {
 	return name.CompareNoCase(configuredName) == 0 ||
-		(backend == RendererBackend::LIBPLACEBO && libplaceboBeta &&
+		(backend == RendererBackend::LIBPLACEBO &&
 		 (configuredName.CompareNoCase(TEXT("VP Renderer (Legacy)")) == 0 ||
 		  configuredName.CompareNoCase(TEXT("VP Renderer (Beta)")) == 0 ||
 		  configuredName.CompareNoCase(TEXT("libplacebo")) == 0 ||
@@ -65,20 +61,19 @@ bool RendererId::MatchesConfiguredName(const CString& configuredName) const
 }
 
 
-RendererId RendererId::Libplacebo(bool beta)
+RendererId RendererId::Libplacebo()
 {
 	RendererId id;
-	id.name = beta ? TEXT("VP Renderer") : TEXT("VP Renderer (Legacy)");
-	id.libplaceboBeta = beta;
+	id.name = TEXT("VP Renderer");
 	id.backend = RendererBackend::LIBPLACEBO;
 	return id;
 }
 
 
-bool RendererId::IsLibplaceboAvailable(bool beta)
+bool RendererId::IsLibplaceboAvailable()
 {
 #if defined(_WIN64)
-	return LibplaceboPluginVideoRenderer::IsAvailable(beta);
+	return LibplaceboPluginVideoRenderer::IsAvailable();
 #else
 	return false;
 #endif

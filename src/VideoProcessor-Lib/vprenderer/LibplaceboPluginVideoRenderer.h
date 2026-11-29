@@ -11,7 +11,7 @@
 class LibplaceboPluginVideoRenderer final : public IVideoRenderer
 {
 public:
-	static bool IsAvailable(bool beta = false);
+	static bool IsAvailable();
 
 	LibplaceboPluginVideoRenderer(
 		IRendererCallback& callback,
@@ -20,7 +20,7 @@ public:
 		ITimingClock* timingClock,
 		bool useFrameQueue,
 		size_t frameQueueMaxSize,
-		VideoConversionOverride videoConversionOverride, bool beta = false);
+		VideoConversionOverride videoConversionOverride);
 	~LibplaceboPluginVideoRenderer() override;
 
 	size_t GetConvertedQueueSize() override;

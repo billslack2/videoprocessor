@@ -640,17 +640,10 @@ namespace
 		}
 	}
 
-#if defined(VP_LIBPLACEBO_BETA)
 	constexpr const char* SHADER_CACHE_RELATIVE_PATH =
 		"vprenderer-beta\\VideoProcessorShaderCache.bin";
 	constexpr const char* SHADER_CACHE_CLEAR_RELATIVE_PATH =
 		"vprenderer-beta\\VideoProcessorShaderCache.clear";
-#else
-	constexpr const char* SHADER_CACHE_RELATIVE_PATH =
-		"vprenderer\\VideoProcessorShaderCache.bin";
-	constexpr const char* SHADER_CACHE_CLEAR_RELATIVE_PATH =
-		"vprenderer\\VideoProcessorShaderCache.clear";
-#endif
 	constexpr size_t MAX_SHADER_CACHE_FILE_SIZE =
 		256u * 1024u * 1024u;
 	std::mutex g_runtimeDisplayRuleMutex;
@@ -706,11 +699,7 @@ namespace
 	template<typename T>
 	const T& LibplaceboExportedData(const char* exportName)
 	{
-#if defined(VP_LIBPLACEBO_BETA)
         HMODULE module = GetModuleHandleW(L"libplacebo-388.dll");
-#else
-        HMODULE module = GetModuleHandleW(L"libplacebo-360.dll");
-#endif
 		if (!module)
 			throw std::runtime_error("libplacebo runtime was not preloaded");
 
@@ -1280,11 +1269,7 @@ namespace
 		// instead of rejecting the complete configuration.
 		if (variable == "renderer")
 		{
-#if defined(VP_LIBPLACEBO_BETA)
             value = "VP Renderer";
-#else
-            value = "VP Renderer (Legacy)";
-#endif
 			return true;
 		}
 		return StateVariables::LookupVideoState(state, variable, value);
@@ -22483,11 +22468,7 @@ LibplaceboVideoRenderer::LibplaceboVideoRenderer(
 		DebugLog::Log("display: restored runtime manual rule '%s' for new renderer",
 			m_manualDisplayRule.c_str());
 	m_callback.OnRendererDetailString(
-#if defined(VP_LIBPLACEBO_BETA)
         TEXT("VP Renderer"), m_callbackGeneration);
-#else
-        TEXT("VP Renderer (Legacy)"), m_callbackGeneration);
-#endif
 }
 
 
@@ -24015,11 +23996,7 @@ void LibplaceboVideoRenderer::ApplyViewportTarget(
 		configured ? aspect : 0.0,
 		static_cast<unsigned long long>(requestSerial));
 
-#if defined(VP_LIBPLACEBO_BETA)
     const auto* rendererName = TEXT("VP Renderer");
-#else
-    const auto* rendererName = TEXT("VP Renderer (Legacy)");
-#endif
 	CString details;
 	if (configured)
 		details.Format(TEXT("%s - Screen: %.4f:1"), rendererName, aspect);

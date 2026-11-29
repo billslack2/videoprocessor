@@ -65,8 +65,10 @@ namespace VideoProcessorTest
         TEST_METHOD(CurrentRendererUsesItsPrivatePluginAndRuntime)
         {
             using namespace OptionalRendererLayout;
-            Assert::IsTrue(PluginPath(L"C:\\VP", true) == L"C:\\VP\\vprenderer-beta\\VideoProcessorVPRendererBeta.dll");
-            Assert::AreEqual(L"libplacebo-388.dll", PrivateDependencies(true)[3]);
+            Assert::IsTrue(PluginPath(L"C:\\VP") == L"C:\\VP\\vprenderer-beta\\VideoProcessorVPRendererBeta.dll");
+            Assert::AreEqual(L"vprenderer-beta", DirectoryName());
+            Assert::AreEqual(L"VideoProcessorVPRendererBeta.dll", PluginFileName());
+            Assert::AreEqual(L"libplacebo-388.dll", PrivateDependencies()[3]);
         }
 		TEST_METHOD(AspectOsdMapsEveryNamedFormat)
 		{
@@ -430,11 +432,11 @@ namespace VideoProcessorTest
 				L"VideoProcessor-vp0107-" +
 				std::to_wstring(GetCurrentProcessId());
 			const std::wstring pluginDirectory =
-				OptionalRendererLayout::Directory(root, true);
+				OptionalRendererLayout::Directory(root);
 			std::wstring missing;
 			Assert::IsTrue(OptionalRendererLayout::FindMissingRuntimeFile(
-				root, missing, true));
-			Assert::AreEqual(OptionalRendererLayout::PluginPath(root, true).c_str(),
+				root, missing));
+			Assert::AreEqual(OptionalRendererLayout::PluginPath(root).c_str(),
 				missing.c_str());
 			CreateDirectoryW(root.c_str(), nullptr);
 			Assert::IsTrue(CreateDirectoryW(pluginDirectory.c_str(), nullptr) != FALSE);
@@ -446,22 +448,42 @@ namespace VideoProcessorTest
 				Assert::IsTrue(file != INVALID_HANDLE_VALUE);
 				CloseHandle(file);
 			};
-			touch(OptionalRendererLayout::PluginPath(root, true));
+			const std::wstring retiredDirectory =
+				OptionalRendererLayout::Join(root, L"vprenderer");
+			Assert::IsTrue(CreateDirectoryW(retiredDirectory.c_str(), nullptr) != FALSE);
+			// Previous API 360 files cannot satisfy the current renderer's
+			// private runtime contract or become a loader fallback.
+			touch(OptionalRendererLayout::Join(retiredDirectory,
+				L"VideoProcessorVPRenderer.dll"));
+			// Populate a complete old-family directory so this also proves
+			// the loader cannot silently fall back to a usable API 360 set.
+			for (const wchar_t* dependency : OptionalRendererLayout::PrivateDependencies())
+			{
+				std::wstring retiredDependency(dependency);
+				if (retiredDependency == L"libplacebo-388.dll")
+					retiredDependency = L"libplacebo-360.dll";
+				touch(OptionalRendererLayout::Join(retiredDirectory,
+					retiredDependency.c_str()));
+			}
+			Assert::IsTrue(OptionalRendererLayout::FindMissingRuntimeFile(root, missing));
+			Assert::AreEqual(OptionalRendererLayout::PluginPath(root).c_str(),
+				missing.c_str());
+			touch(OptionalRendererLayout::PluginPath(root));
 			for (size_t index = 0;
-				index + 1 < OptionalRendererLayout::PrivateDependencies(true).size();
+				index + 1 < OptionalRendererLayout::PrivateDependencies().size();
 				++index)
 			{
 				touch(OptionalRendererLayout::Join(pluginDirectory,
-					OptionalRendererLayout::PrivateDependencies(true)[index]));
+					OptionalRendererLayout::PrivateDependencies()[index]));
 			}
 
 			const wchar_t* finalDependency =
-				OptionalRendererLayout::PrivateDependencies(true).back();
+				OptionalRendererLayout::PrivateDependencies().back();
 			// A same-named root/PATH-style decoy must not satisfy the private
 			// plugin contract.
 			touch(OptionalRendererLayout::Join(root, finalDependency));
 			Assert::IsTrue(OptionalRendererLayout::FindMissingRuntimeFile(
-				root, missing, true));
+				root, missing));
 			Assert::AreEqual(OptionalRendererLayout::Join(
 				pluginDirectory, finalDependency).c_str(),
 				missing.c_str());
@@ -469,16 +491,27 @@ namespace VideoProcessorTest
 			touch(OptionalRendererLayout::Join(
 				pluginDirectory, finalDependency));
 			Assert::IsFalse(OptionalRendererLayout::FindMissingRuntimeFile(
-				root, missing, true));
+				root, missing));
 			DeleteFileW(OptionalRendererLayout::Join(root, finalDependency).c_str());
-			DeleteFileW(OptionalRendererLayout::PluginPath(root, true).c_str());
+			DeleteFileW(OptionalRendererLayout::PluginPath(root).c_str());
 			for (const wchar_t* dependency :
-				OptionalRendererLayout::PrivateDependencies(true))
+				OptionalRendererLayout::PrivateDependencies())
 			{
 				DeleteFileW(OptionalRendererLayout::Join(
 					pluginDirectory, dependency).c_str());
 			}
 			RemoveDirectoryW(pluginDirectory.c_str());
+			DeleteFileW(OptionalRendererLayout::Join(retiredDirectory,
+				L"VideoProcessorVPRenderer.dll").c_str());
+			for (const wchar_t* dependency : OptionalRendererLayout::PrivateDependencies())
+			{
+				std::wstring retiredDependency(dependency);
+				if (retiredDependency == L"libplacebo-388.dll")
+					retiredDependency = L"libplacebo-360.dll";
+				DeleteFileW(OptionalRendererLayout::Join(retiredDirectory,
+					retiredDependency.c_str()).c_str());
+			}
+			RemoveDirectoryW(retiredDirectory.c_str());
 			RemoveDirectoryW(root.c_str());
 		}
 	};

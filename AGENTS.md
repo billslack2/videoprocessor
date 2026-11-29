@@ -85,7 +85,7 @@ hard-cut expansion. Verify the submitted crop and caption preservation.
   failure as a missing SDK. Keep the SDK outside source worktrees.
 - Use `pwsh -NoProfile -File tools/build_release.ps1` from the source root.
   Every source-built project uses v143 / MSVC **14.44.35207**, including the
-  player, static libraries, both renderers, MFC, Qt config and diagnostic tools.
+  player, static libraries, the current API-388 renderer, MFC, Qt config and diagnostic tools.
   Install the matching x64 MFC/ATL component alongside the compiler. The wrapper
   selects one VS 2022-or-newer MSBuild host for the entire build.
   `-IncludeTests` also builds both test projects; it does not run tests.
@@ -141,7 +141,7 @@ hard-cut expansion. Verify the submitted crop and caption preservation.
 - Always deploy from a successfully completed x64 Release build. Never deploy
   Debug binaries.
 - Treat `VideoProcessor.exe` and
-  `vprenderer\VideoProcessorVPRenderer.dll` as one versioned runtime pair.
+  `vprenderer-beta\VideoProcessorVPRendererBeta.dll` as one versioned runtime pair.
   Every VP deployment must back up and replace both files from the same x64
   Release build/commit, even when the implementation change appears confined
   to the host executable. Verify that both deployed hashes match their build
@@ -269,3 +269,14 @@ ROI halos and donor exclusions are sampling domains, never paint authority.
 Preserve exact-current glyph/capture proof, native AR authority, normal video
 progression and split Smooth Motion composition. Regress moving current picture
 outside the box/corners and original backing larger than reduced text.
+
+## API 388 is the only supported libplacebo renderer
+
+The former API-360 renderer is retired, not a fallback. Build and package only
+VideoProcessor-VPRendererBeta with libplacebo-388.dll and its private dependencies.
+The historical vprenderer-beta directory/DLL name remains for compatibility; it
+is the single current VP Renderer. Keep old configured renderer names migrating
+to VP Renderer, without exposing or loading the removed backend. Isolated trials
+include only the matching API-388 shader cache. Do not restore two-family build,
+package or cache requirements. Existing user installs, rollback packages and
+installer rollback/obsolete-file handling are preserved unless explicitly requested.

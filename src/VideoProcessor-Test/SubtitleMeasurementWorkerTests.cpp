@@ -2,6 +2,7 @@
 #include "CppUnitTest.h"
 #include <SubtitleMeasurementWorker.h>
 #include <SubtitleEstimatedCleanup.h>
+#include <SubtitleBackingPresentation.h>
 #include "SubtitleTerminalCrossingFixture.h"
 #include "SubtitleCurrentExtractionFixture.h"
 #include <atomic>
