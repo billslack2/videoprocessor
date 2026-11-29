@@ -21,8 +21,8 @@ inline SubtitleGaussianRegion ComputeSubtitleGaussianRegion(const SubtitleCutPas
     radius=(std::min)(radius,30.0f);r.active=true;r.step=radius>=4?2.0f:1.0f;
     const int displayTop=g.acceptedMovie.top,displayBottom=g.acceptedMovie.bottom;
     float left=float(g.destination.left)-6,right=float(g.destination.right)+6;
-    float top=float(g.extendToBar && g.donorFromTop ? (std::min)(g.destination.top,displayTop) : g.destination.top);
-    float bottom=float(g.extendToBar && !g.donorFromTop ? (std::max)(g.destination.bottom,displayBottom) : g.destination.bottom);
+    float top=float(g.extendToBar && g.fromTopBar ? (std::min)(g.destination.top,displayTop) : g.destination.top);
+    float bottom=float(g.extendToBar && !g.fromTopBar ? (std::max)(g.destination.bottom,displayBottom) : g.destination.bottom);
     const auto cleanup=g.donorExclusion;
     if(cleanup.Valid()) {
         left=(std::min)(left,float(cleanup.left));right=(std::max)(right,float(cleanup.right));

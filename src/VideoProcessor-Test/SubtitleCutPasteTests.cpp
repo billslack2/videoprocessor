@@ -2751,7 +2751,8 @@ struct SubtitleShaderGpuFixture {
         auto g=Geometry();
         const auto flip=[&](SubtitleBoxRect r) {return top?SubtitleBoxRect{r.left,64-r.bottom,r.right,64-r.top}:r;};
         g.source=g.content=g.generatedCleanup=flip({8,38,56,56});
-        g.glyphLines[0]={};g.pictureCapture={};g.destination=flip({16,8,48,20});
+        // This fixture tests donors around a known local draw box, not relocation.
+        g.glyphLines[0]={};g.pictureCapture={};g.destination=g.generatedCleanup;
         g.pictureTop=top?8:0;g.pictureBottom=top?64:56;g.acceptedMovie={0,top?8:0,64,top?64:56};
         // A sloping color ramp stands in for a skin/clothing contour. The
         // undamaged frame supplies independent ground truth for the removed area.
@@ -2806,7 +2807,8 @@ struct SubtitleShaderGpuFixture {
     }
     void VerifySurroundDonors(bool barAttached,int spatialFill=2) {
         auto g=Geometry();g.source=g.content=g.generatedCleanup={16,24,48,56};
-        g.glyphLines[0]={};g.pictureCapture={};g.destination={20,12,44,20};
+        // Match the planned draw box to the independently colored local edges.
+        g.glyphLines[0]={};g.pictureCapture={};g.destination=g.generatedCleanup;
         g.pictureTop=4;g.pictureBottom=barAttached?56:64;g.acceptedMovie={0,4,64,barAttached?56:64};
         std::vector<uint8_t> pixels(64*64*4,255);
         for(int y=0;y<64;++y)for(int x=0;x<64;++x) {
