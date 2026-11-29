@@ -2753,7 +2753,7 @@ struct SubtitleShaderGpuFixture {
         g.source=g.content=g.generatedCleanup=flip({8,38,56,56});
         // This fixture tests donors around a known local draw box, not relocation.
         g.glyphLines[0]={};g.pictureCapture={};g.destination=g.generatedCleanup;
-        g.pictureTop=top?8:0;g.pictureBottom=top?64:56;g.acceptedMovie={0,top?8:0,64,top?64:56};
+        g.pictureTop=top?8:0;g.pictureBottom=top?64:56;g.acceptedMovie={0,top?8:0,64,top?64:56};g.fromTopBar=top;
         // A sloping color ramp stands in for a skin/clothing contour. The
         // undamaged frame supplies independent ground truth for the removed area.
         std::vector<uint8_t> pixels(64*64*4,255),truth=pixels;
@@ -3053,7 +3053,8 @@ struct SubtitleShaderGpuFixture {
         auto stale=current.identity;++stale.acceptedSequence;
         auto noCurrentMask=ApplyCurrentSubtitleBackingLip(SubtitleCutPasteGeometry{},proof,stale,7,8);
         noCurrentMask.valid=true;
-        Assert::IsTrue(BindFixtureHook(hook,noCurrentMask,mode,input.color.transfer,style,0,SubtitleCompositionPhase::CleanupOnly));
+        Assert::IsFalse(BindFixtureHook(hook,noCurrentMask,mode,input.color.transfer,style,0,SubtitleCompositionPhase::CleanupOnly),
+            L"Missing accepted movie and known destination cannot authorize optional reconstruction.");
         Assert::AreEqual(signature,hook->signature,L"Disabling a current contour clears dynamic authority without a new shader.");
     }
     void VerifyFreshBackingLipCleanupAndOriginalWidth(int mode,bool top,int reduction,int spatialFill=0,bool transparent=false,bool floating=false,bool brightPicturePadding=false) {
