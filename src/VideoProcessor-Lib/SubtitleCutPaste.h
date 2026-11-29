@@ -699,24 +699,29 @@ public:
             std::abs(m_geometry.displayPictureRight-g.displayPictureRight)<=edgeTolerance &&
             std::abs(m_geometry.displayPictureBottom-g.displayPictureBottom)<=edgeTolerance &&
             m_geometry.glyphScale==g.glyphScale && m_padding==padding && m_offset==offset &&
-            m_geometry.roundedCorners==g.roundedCorners && m_float==floatBackground &&
-            m_geometry.backgroundGuarded==g.backgroundGuarded;
+            m_geometry.roundedCorners==g.roundedCorners && m_float==floatBackground;
         const bool visualMatch=SameFreshSubtitleGlyphs(m_text,text);
         const bool same=sameIdentity && (m_cue==text.cue || visualMatch);
+        bool retainGlyphTransform=false;
         if(same) {
             const auto& box=m_geometry.destination;
             // A reused output box must still fit the current AR-selected visible
             // picture. This never reuses old source card, mask or cleanup pixels.
             if(box.left>=limits.left && box.right<=limits.right &&
                 box.top>=limits.top && box.bottom<=limits.bottom) {
+                retainGlyphTransform=true;
                 g.destination=box;
                 g.glyphTranslateX=m_geometry.glyphTranslateX;
                 g.glyphTranslateY=m_geometry.glyphTranslateY;
             }
         }
         // Keep the stable cue envelope, including any newly accepted backing.
-        // Vertical growth recenters once; blank-edge jitter stays frozen upstream.
+        // Background growth does not re-decide the unchanged cue's glyph anchor.
         g=CoverMeasuredSubtitleBacking(g);
+        if(retainGlyphTransform) {
+            g.glyphTranslateX=m_geometry.glyphTranslateX;
+            g.glyphTranslateY=m_geometry.glyphTranslateY;
+        }
         m_geometry=g;m_reference=preview.current;m_reference.ink.reset();m_reference.text={};
         m_text=text;m_cue=text.cue;m_policy=preview.policyGeneration;m_continuity=preview.continuityGeneration;
         m_padding=padding;m_offset=offset;m_float=floatBackground;m_valid=true;

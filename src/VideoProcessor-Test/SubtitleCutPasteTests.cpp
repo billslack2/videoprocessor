@@ -691,7 +691,7 @@ public:
             Assert::AreEqual(g.glyphTranslateY,held.glyphTranslateY);
         }
     }
-    TEST_METHOD(FreshCardCoverageRecentersVerticallyAndRetainsHorizontalAnchor) {
+    TEST_METHOD(FreshBackingCoverageAndGuardChangesNeverRepositionSameCueGlyphs) {
         for(bool top:{false,true}) {
             auto p=Preview();auto text=Text();text.lineCount=1;text.lineBounds[0]=text.bounds;
             auto g=ComputeSubtitleCutPaste(text.bounds,640,360,45,315,10,15);
@@ -705,13 +705,17 @@ public:
             const auto first=anchor.Consume(g,text,p,10,15,false);
             auto fresh=g;fresh.layoutCoverage=fresh.generatedCleanup=top?SubtitleBoxRect{160,45,460,90}:SubtitleBoxRect{160,270,460,315};
             fresh.glyphTranslateX+=5;fresh.glyphTranslateY+=3;
+            fresh.backgroundGuarded=true;fresh.source.left-=3;fresh.pictureCapture=text.bounds;
             const auto covered=anchor.Consume(fresh,text,p,10,15,false);
             Assert::AreEqual(first.glyphTranslateX,covered.glyphTranslateX);
-            Assert::AreEqual(first.glyphTranslateY+0.5f*(covered.destination.top+covered.destination.bottom-
-                first.destination.top-first.destination.bottom),covered.glyphTranslateY);
+            Assert::AreEqual(first.glyphTranslateY,covered.glyphTranslateY);
+            Assert::IsTrue(SubtitleBoxLookahead::SameLine(fresh.source,covered.source,0));
+            Assert::IsTrue(SubtitleBoxLookahead::SameLine(fresh.pictureCapture,covered.pictureCapture,0));
+            Assert::IsTrue(SubtitleBoxLookahead::SameLine(fresh.generatedCleanup,covered.generatedCleanup,0));
             Assert::IsTrue(covered.destination.left<=148 && covered.destination.right>=472);
             Assert::IsTrue(top?covered.destination.bottom>=102:covered.destination.top<=258);
-            auto local=fresh;local.cleanupLimit=local.generatedCleanup;
+            auto local=fresh;local.backgroundGuarded=false;local.source.left-=2;
+            local.cleanupLimit=local.generatedCleanup;
             local.layoutCoverage={0,45,640,315};
             const auto held=anchor.Consume(local,text,p,10,15,false);
             Assert::IsTrue(SubtitleBoxLookahead::SameLine(covered.destination,held.destination,0),
