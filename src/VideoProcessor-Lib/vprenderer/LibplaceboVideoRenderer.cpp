@@ -15472,6 +15472,77 @@ struct LibplaceboVideoRenderer::Impl
                         move.displayPictureLeft,move.displayPictureTop,move.displayPictureRight,move.displayPictureBottom,
                         move.pictureTop,move.pictureBottom);
                 }
+                if(DebugLog::IsEnhancedLoggingEnabled() && (layoutChanged ||
+                    (subtitleBoxResult.detected && !move.valid && !cadenceRepeat && sourceSequence%24==0))) {
+                    // State only: no new scans, texture reads, waits or decisions.
+                    const auto& current=subtitlePreview->current;
+                    const auto acceptedCapture=SubtitleGlyphCaptureBounds(subtitleBoxResult,width,height);
+                    const auto currentCapture=SubtitleGlyphCaptureBounds(current.text,width,height);
+                    const auto resolvedCapture=SubtitleGlyphCaptureBounds(subtitlePreview->text,width,height);
+                    const auto& verified=current.glyphLocalVerifiedBounds;
+                    const auto holdFlags=subtitleBoxPresentation.TemplateDecisionFlags();
+                    const auto rejectFlags=subtitleCutPastePresentation.LastRejectFlags();
+                    const auto rejectReason=subtitleCutPastePresentation.LastRejectReason();
+                    const bool currentSupport=SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(current);
+                    const uint32_t supportFlags=(SubtitleBoxLookahead::HasSharedNativeGeometry(current)?1u:0u) |
+                        (current.analyzed?2u:0u) | (!current.analysisRefresh?4u:0u) | (!current.pendingRefresh?8u:0u) |
+                        (current.text.detected?16u:0u) | (!current.text.held?32u:0u) | (!current.text.workLimit?64u:0u) |
+                        (current.ink?128u:0u) | (current.ink && current.ink->rawEvidenceComplete?256u:0u) |
+                        (current.ink && current.ink->paletteValid?512u:0u) | (verified.Valid()?1024u:0u) |
+                        (SameAnalysisFrameIdentity(current.identity,current.glyphSupportIdentity)?2048u:0u) |
+                        (current.policyGeneration==current.glyphSupportPolicy?4096u:0u) |
+                        (current.continuityGeneration==current.glyphSupportContinuity?8192u:0u) |
+                        (current.pictureTop==current.glyphSupportTop && current.pictureBottom==current.glyphSupportBottom?16384u:0u) |
+                        (((current.glyphLocalTop!=current.glyphLocalBottom) ||
+                          (current.sharedNativePhysicalSupport && current.barAuthority && current.barEvidence.available &&
+                           current.barEvidence.top>0 && current.barEvidence.bottom<current.height))?32768u:0u);
+                    DebugLog::Log("SUBTITLE PIPELINE DECISION: frame=%llu source_frame=%llu repeat=%d cue=%llu decision=%s hold_flags=0x%08x reject=%s reject_flags=0x%x detected_move=%d final_move=%d current_support=%d support_flags=0x%x donor=%d raw_held=%d accepted_held=%d raw_lines=%d accepted_lines=%d resolved_lines=%d local=%d/%d physical=%d accepted_near=%d/%d accepted_work_limit=%d accepted_capture=%d,%d-%d,%d current_capture=%d,%d-%d,%d resolved_capture=%d,%d-%d,%d verified=%d,%d-%d,%d",
+                        sourceSequence,subtitleIdentity.sourceFrameNumber,cadenceRepeat?1:0,subtitleBoxResult.cue,
+                        subtitleBoxPresentation.DecisionReason(),holdFlags,rejectReason,rejectFlags,
+                        detectedMove.valid?1:0,move.valid?1:0,currentSupport?1:0,supportFlags,donorGeometryAvailable?1:0,
+                        current.text.held?1:0,subtitleBoxResult.held?1:0,current.text.lineCount,
+                        subtitleBoxResult.lineCount,subtitlePreview->text.lineCount,
+                        current.glyphLocalTop?1:0,current.glyphLocalBottom?1:0,current.sharedNativePhysicalSupport?1:0,
+                        subtitleBoxResult.nearBarEligibilityMeasured?1:0,subtitleBoxResult.nearBarEligible?1:0,
+                        subtitleBoxResult.workLimit?1:0,
+                        acceptedCapture.left,acceptedCapture.top,acceptedCapture.right,acceptedCapture.bottom,
+                        currentCapture.left,currentCapture.top,currentCapture.right,currentCapture.bottom,
+                        resolvedCapture.left,resolvedCapture.top,resolvedCapture.right,resolvedCapture.bottom,
+                        verified.left,verified.top,verified.right,verified.bottom);
+                    auto event=AnalysisTraceRecord(subtitleIdentity,this,"subtitle-compose-eligibility",rejectReason);
+                    event.kind=AnalysisDiagnosticRecordKindV1::Event;
+                    event.policyGeneration=subtitlePreview->policyGeneration;
+                    event.continuityGeneration=subtitlePreview->continuityGeneration;
+                    event.sourceWidth=width;event.sourceHeight=height;event.cadenceRepeat=cadenceRepeat?1:0;
+                    event.counters[0]=subtitleBoxResult.cue;
+                    event.counters[1]=current.glyphSupportIdentity.acceptedSequence;
+                    event.counters[2]=current.glyphSupportIdentity.transportGeneration;
+                    event.counters[3]=current.glyphSupportIdentity.viewportGeneration;
+                    event.counters[4]=current.glyphSupportIdentity.rendererGeneration;
+                    event.counters[5]=current.glyphSupportPolicy;event.counters[6]=current.glyphSupportContinuity;
+                    event.counters[7]=current.glyphSupportIdentity.sourceFormatGeneration;
+                    event.metrics[0]=holdFlags;event.metrics[1]=rejectFlags;
+                    event.metrics[2]=detectedMove.valid?1.0:0.0;event.metrics[3]=move.valid?1.0:0.0;
+                    event.metrics[4]=currentSupport?1.0:0.0;event.metrics[5]=current.text.held?1.0:0.0;
+                    event.metrics[6]=subtitleBoxResult.held?1.0:0.0;
+                    event.metrics[7]=current.text.lineCount;event.metrics[8]=subtitleBoxResult.lineCount;
+                    event.metrics[9]=subtitlePreview->text.lineCount;
+                    event.metrics[10]=current.glyphLocalTop?1.0:0.0;event.metrics[11]=current.glyphLocalBottom?1.0:0.0;
+                    event.metrics[12]=current.sharedNativePhysicalSupport?1.0:0.0;
+                    event.metrics[13]=subtitleBoxResult.nearBarEligibilityMeasured?1.0:0.0;
+                    event.metrics[14]=subtitleBoxResult.nearBarEligible?1.0:0.0;
+                    event.metrics[15]=subtitleBoxResult.workLimit?1.0:0.0;
+                    event.metrics[16]=supportFlags;event.metrics[17]=donorGeometryAvailable?1.0:0.0;
+                    event.metrics[18]=current.pictureTop;event.metrics[19]=current.pictureBottom;
+                    event.metrics[20]=current.glyphSupportTop;event.metrics[21]=current.glyphSupportBottom;
+                    event.metrics[22]=(current.barAuthority?1u:0u) | (current.barEvidence.available?2u:0u) |
+                        (current.barEvidence.top>0?4u:0u) | (current.barEvidence.bottom<current.height?8u:0u);
+                    AnalysisTraceRect(event.previous,acceptedCapture);AnalysisTraceRect(event.candidate,currentCapture);
+                    AnalysisTraceRect(event.measured,verified);AnalysisTraceRect(event.subtitle,resolvedCapture);
+                    AnalysisTraceRect(event.displayed,move.destination);AnalysisTraceRect(event.published,acceptedMovie);
+                    strncpy_s(event.detail,subtitleBoxPresentation.DecisionReason(),_TRUNCATE);
+                    AnalysisDiagnosticTrace::Emit(event);
+                }
                 subtitleLoggedLayout=move;subtitleLayoutCue=subtitleBoxResult.cue;
                 subtitleMoveValid=move.valid;
                 if (move.valid)

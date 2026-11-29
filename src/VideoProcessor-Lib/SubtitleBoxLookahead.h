@@ -2559,7 +2559,7 @@ public:
         m_hasPendingPictureGlyphAcquisition = false;
         m_expansionEvidence.clear();
         m_hasPrevious = false; m_bridgedFrames = 0;
-        m_diagnosticWeakMs=0;m_decisionReason="reset";m_referenceSamples=0;m_referenceRefresh="reset";m_refreshedReference={};
+        m_diagnosticWeakMs=0;m_templateDecisionFlags=0;m_decisionReason="reset";m_referenceSamples=0;m_referenceRefresh="reset";m_refreshedReference={};
         m_weakTemplateMilliseconds = 0; m_weakTemplateExhausted = false;
         m_handoffResult={};m_handoffSources=0;m_handoffActive=false;
         m_handoffMilliseconds=0;m_handoffReason="reset";m_handoffProof={};
@@ -2588,6 +2588,11 @@ public:
             m_previous.continuityGeneration,visible.detected ? visible.cue : 0};
     }
     const char* DecisionReason() const { return m_decisionReason; }
+    // Diagnostic only: valid high bit, then current-template, grouping,
+    // capture-containment, visible-template, weak-template, held, fewer current
+    // rows and fewer resolved rows in bits0..7; bit8 marks containment checked,
+    // bit9 the reference capture and bit10 backing proof. Never changes decisions.
+    uint32_t TemplateDecisionFlags() const { return m_templateDecisionFlags; }
     const SubtitleBoxLookahead::InkMatchDiagnostics& InkDiagnostics() const { return m_inkDiagnostic; }
     double WeakHoldMilliseconds() const { return m_diagnosticWeakMs; }
     unsigned HandoffSources() const { return m_handoffSources; }
@@ -2698,6 +2703,7 @@ public:
         bool backlogPendingPixelsVerified = false,
         const SubtitleCueContinuation* cueContinuation = nullptr)
     {
+        m_templateDecisionFlags=0;
         // Pin a certified comparison grid at acquisition. Never reinterpret a
         // legacy acquired mask on a different grid midway through its cue.
         const bool canonical=SubtitleBoxLookahead::HasCanonicalContinuity(inputPreview.current) &&
@@ -3051,6 +3057,13 @@ public:
         const bool templateHeld=!backlogReassociation && templateStillVisible &&
             (weakTemplateEligible || !groupingMatches || !captureContainsReference ||
                 preview.current.text.lineCount<m_result.lineCount || preview.text.lineCount<m_result.lineCount);
+        m_templateDecisionFlags=0x80000000u | (currentTemplateEligible?1u:0u) |
+            (groupingMatches?2u:0u) | (captureContainsReference?4u:0u) |
+            (templateStillVisible?8u:0u) | (weakTemplateEligible?16u:0u) |
+            (templateHeld?32u:0u) | (preview.current.text.lineCount<m_result.lineCount?64u:0u) |
+            (preview.text.lineCount<m_result.lineCount?128u:0u) |
+            (currentTemplateEligible && m_inkDiagnostic.backingConfirmed && m_result.capturePanelMeasured?256u:0u) |
+            (m_result.capturePanelMeasured?512u:0u) | (m_inkDiagnostic.backingConfirmed?1024u:0u);
         if (templateStillVisible) same=true;
         // Backlog re-association uses only this source scan, never queued future
         // grouping or a previous presentation's detection result.
@@ -3692,6 +3705,7 @@ private:
     double m_diagnosticWeakMs=0;
     SubtitleBoxLookahead::InkMatchDiagnostics m_inkDiagnostic;
     const char* m_decisionReason = "reset";
+    uint32_t m_templateDecisionFlags=0;
     double m_weakTemplateMilliseconds = 0.0;
     bool m_weakTemplateExhausted = false;
     SubtitleBoxResult m_result;

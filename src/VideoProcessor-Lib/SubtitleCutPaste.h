@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 
 struct SubtitleBoxPadding
@@ -780,21 +781,32 @@ inline SubtitleCutPasteSample MapSubtitleCutPastePixel(
 class SubtitleCutPastePresentation
 {
 public:
-    void Reset() { m_geometry={};m_reference={};m_cue=0;m_policy=m_continuity=0;m_sourcePanel={};m_stablePanel={};m_stableText={};m_stableReference={};m_stablePolicy=m_stableContinuity=0;m_stableFromTop=false;m_relativeDisplay=false;m_backingReason="reset";m_backingHeld=0;m_guardedCue=false; }
+    void Reset() { m_geometry={};m_reference={};m_cue=0;m_policy=m_continuity=0;m_sourcePanel={};m_stablePanel={};m_stableText={};m_stableReference={};m_stablePolicy=m_stableContinuity=0;m_stableFromTop=false;m_relativeDisplay=false;m_backingReason="reset";m_lastRejectReason="none";m_lastRejectFlags=0;m_backingHeld=0;m_guardedCue=false; }
     void SetBackgroundGuard(SubtitleBackgroundGuardPolicy policy) {
         if(!(m_backgroundGuard==policy)) {Reset();m_backgroundGuard=policy;}
     }
     const char* BackingDecisionReason() const { return m_backingReason; }
+    const char* LastRejectReason() const { return m_lastRejectReason; }
+    uint32_t LastRejectFlags() const { return m_lastRejectFlags; }
     uint64_t HeldBackingMeasurements() const { return m_backingHeld; }
     SubtitleCutPasteGeometry Consume(const SubtitleBoxResult& text,
         const SubtitleBoxPreview& preview, SubtitleBoxPadding padding={}, int gap=0,
         const SubtitleBoxRect* displayBounds=nullptr,
         const SubtitleCueContinuation* cueContinuation=nullptr)
     {
+        m_lastRejectReason="none";m_lastRejectFlags=0;
+        const auto reject=[&](const char* reason,uint32_t flags=0) {
+            Reset();m_lastRejectReason=reason;m_lastRejectFlags=flags;
+            return SubtitleCutPasteGeometry{};
+        };
         if (!text.detected || !text.bounds.Valid() || !preview.available ||
             !preview.current.analyzed || !SubtitleBoxLookahead::HasSubtitleGeometry(preview.current) || text.workLimit ||
             (text.nearBarEligibilityMeasured && !text.nearBarEligible)) {
-            Reset();return {};
+            const uint32_t flags=(!text.detected?1u:0u) | (!text.bounds.Valid()?2u:0u) |
+                (!preview.available?4u:0u) | (!preview.current.analyzed?8u:0u) |
+                (!SubtitleBoxLookahead::HasSubtitleGeometry(preview.current)?16u:0u) |
+                (text.workLimit?32u:0u) | ((text.nearBarEligibilityMeasured && !text.nearBarEligible)?64u:0u);
+            return reject("input-precondition",flags);
         }
         const auto& current=preview.current;
         // A held cue can nominate coordinates; it cannot bypass this frame's
@@ -815,10 +827,11 @@ public:
             if(!next.content.Valid() || next.source.left>next.content.left || next.source.top>next.content.top ||
                 next.source.right<next.content.right || next.source.bottom<next.content.bottom)next.valid=false;
             m_backingReason="pending-current-bar-glyphs-only";
+            if(!next.valid)m_lastRejectReason="pending-bar-geometry-invalid";
             return next;
         }
         if(current.sharedNativeGeometry && !SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(current)) {
-            Reset();return {};
+            return reject("current-shared-glyph-support");
         }
         if(cueContinuation && cueContinuation->valid && cueContinuation->localGlyphsOnly &&
             current.sharedPicture.required && current.pictureAuthorityUnavailableForMeasurement &&
@@ -843,7 +856,7 @@ public:
                 SubtitleCueContinuation::Contains(cueContinuation->sampledBounds,m_geometry.source) &&
                 LocalContentAndGlyphsStayInProvenBar(m_geometry,*cueContinuation) &&
                 CoordinateOnlyGeometry(m_geometry) && !m_sourcePanel.Valid() && !m_stablePanel.Valid();
-            if(!localMatch) {Reset();return {};}
+            if(!localMatch) return reject("local-continuation-mismatch");
             auto held=m_geometry;
             // A current glyph lease carries placement coordinates only. The
             // output cannot reuse source capture, old backing or cleanup masks.
@@ -858,7 +871,9 @@ public:
             // Temporary CURRENT glyphs must not borrow the remembered source
             // card, capture rectangle or cleanup. Only placement is retained.
             if(current.discontinuity || current.pendingRefresh || current.analysisRefresh ||
-                !current.text.detected || current.text.held || current.text.workLimit)return {};
+                !current.text.detected || current.text.held || current.text.workLimit) {
+                m_lastRejectReason="pending-current-unavailable";return {};
+            }
             auto currentText=current.text;currentText.cue=text.cue;
             currentText.confirmationPending=false;
             SubtitleCutPastePresentation fresh;
@@ -876,6 +891,11 @@ public:
                 next.pictureIntrusion|=m_geometry.pictureIntrusion;
             }
             m_backingReason="current-owned-contraction-only";
+            if(!next.valid) {
+                m_lastRejectReason=std::strcmp(fresh.LastRejectReason(),"none")!=0 ?
+                    fresh.LastRejectReason() : "pending-geometry-invalid";
+                m_lastRejectFlags=fresh.LastRejectFlags();
+            }
             return next;
         }
         const bool glyphLocal=current.glyphLocalTop || current.glyphLocalBottom;
@@ -907,7 +927,7 @@ public:
         };
         if(glyphLocal && (!current.text.detected ||
             !containsLocal(SubtitleGlyphCaptureBounds(text,current.width,current.height)))) {
-            Reset();return {};
+            return reject("capture-outside-current-local-proof");
         }
         if(cueContinuation && cueContinuation->Matches(current.identity,preview.policyGeneration,
                 preview.continuityGeneration,current.sharedPicture.bounds) &&
@@ -930,7 +950,7 @@ public:
         }
         if(cueContinuation && cueContinuation->valid) {
             // A certificate cannot authorize new padding, backing or placement.
-            Reset();m_backingReason="current-cue-geometry-rejected";return {};
+            Reset();m_backingReason="current-cue-geometry-rejected";m_lastRejectReason="continuation-geometry-rejected";return {};
         }
         bool sameDisplayCue=!glyphLocal && !m_reference.glyphLocalTop && !m_reference.glyphLocalBottom && m_relativeDisplay==(displayBounds!=nullptr) && m_geometry.valid && !current.discontinuity && m_cue==text.cue &&
             m_policy==preview.policyGeneration && m_continuity==preview.continuityGeneration &&
@@ -1009,7 +1029,7 @@ public:
                 if(top<bottom && (row.left<clipped.left || row.right>clipped.right ||
                     top<clipped.top || bottom>clipped.bottom))containsInk=false;
             }
-            if(!containsInk) {Reset();return {};}
+            if(!containsInk) return reject("current-panel-misses-accepted-ink");
             panel=clipped;cappedRecoveredPanel=true;
         }
         if(freshProof && sameDisplayCue && !text.revised)panel=m_sourcePanel;
@@ -1096,8 +1116,9 @@ public:
             current.pictureTop,current.pictureBottom,padding,gap,&panel,current.nearBarDistance,
             &captureInPicture,
             text.nearBarEligibilityMeasured && text.nearBarEligible);
+        if(!next.valid)m_lastRejectReason="computed-native-layout-invalid";
         if(cappedRecoveredPanel && next.valid && next.fromTopBar!=m_stableFromTop) {
-            Reset();return {};
+            return reject("recovered-caption-side-changed");
         }
         if(next.valid) {
             // The frozen display envelope controls appearance, never clipping.
@@ -1117,8 +1138,9 @@ public:
             if(next.fromTopBar)next.destination.bottom+=extraHeight;
             else next.destination.top-=extraHeight;
             next.source=envelope;
-            if(next.destination.top<current.pictureTop || next.destination.bottom>current.pictureBottom)
-                next.valid=false;
+            if(next.destination.top<current.pictureTop || next.destination.bottom>current.pictureBottom) {
+                next.valid=false;m_lastRejectReason="display-envelope-outside-analysis-picture";
+            }
         }
         // Freeze a display-only glyph envelope for the cue; current masks remain
         // authoritative for extraction. A cue that touched picture never floats
@@ -1279,6 +1301,8 @@ private:
     uint64_t m_stablePolicy=0,m_stableContinuity=0;
     bool m_stableFromTop=false;
     const char* m_backingReason="reset";
+    const char* m_lastRejectReason="none";
+    uint32_t m_lastRejectFlags=0;
     uint64_t m_backingHeld=0;
     SubtitleBoxPadding m_padding;
     int m_gap=0;
