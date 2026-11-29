@@ -236,3 +236,16 @@ and pass its actual Compile smoke before handing off a runnable build.
 ## Black-backed terminal glyphs
 
 Caption glyph ownership must include finite punctuation on verified current black backing inside or across accepted picture bounds. Do not restrict terminal recovery to lines entirely in encoded bars. Retain native shape, palette, dark-ring, unique-line and bounded-worker checks. Regress the real detector-owned mask through current pixel/worker proof; a hand-authored ink mask cannot exercise ownership omissions. AR remains independent.
+
+## Current glyph extraction is separate from cue placement
+
+An acquired cue may keep its output bounds/transform/corners while its exact-current
+worker-owned line/capture/backing fields change. Never require blank historical
+line envelopes to fit current ownership, and never make those envelopes pixel
+authority. Refresh only after strict acquired-pixel matching, complete current
+proof and containment of all acquired and subsequently confirmed glyph footprints.
+Reuse the existing comparison traversal; do not add render-path pixel scans/waits.
+Keep immutable acquired ink, new-glyph confirmation and current proof limits.
+Regress successive margin contractions/expansions, local/physical support, both
+bars, one to three rows, repeated outputs, lost real components and stale proof.
+Final output plan remains fixed; capture/cleanup stay current; native AR/HDR stay independent.

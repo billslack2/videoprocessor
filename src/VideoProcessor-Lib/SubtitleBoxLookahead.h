@@ -1422,12 +1422,34 @@ namespace SubtitleBoxLookahead
     // Small overlapping horizontal windows
     // prevent unrelated unchanged words from diluting a local text change.
     inline bool StableBlackBacking(const SubtitleBoxObservation&,const SubtitleBoxObservation&);
+    // A retained cue footprint may nominate coordinates, never current pixels.
+    // Require its complete footprint in the union of current per-line capture
+    // masks and, when local, in this source's verified native rectangle.
+    inline bool CurrentGlyphCaptureContains(const SubtitleBoxObservation& current,
+        const SubtitleBoxRect& required)
+    {
+        if(!required.Valid())return false;
+        if(current.glyphLocalTop || current.glyphLocalBottom) {
+            const auto& v=current.glyphLocalVerifiedBounds;
+            if(!v.Valid() || required.left<v.left || required.top<v.top ||
+                required.right>v.right || required.bottom>v.bottom)return false;
+        }
+        const int leading=SubtitleBoxDetector::SamplingStep(current.width,current.height)-1;
+        for(int row=0;row<current.text.lineCount && row<3;++row) {
+            const auto& r=current.text.lineBounds[row];
+            if(r.Valid() && required.left>=(std::max)(0,r.left-leading-2) &&
+                required.top>=(std::max)(0,r.top-leading) &&
+                required.right<=(std::min)(current.width,r.right+2) && required.bottom<=r.bottom)return true;
+        }
+        return false;
+    }
     struct InkMatchDiagnostics {
         unsigned minimumCoverage=100, maximumDifference=0;
         unsigned componentOwned=0,componentCovered=0,tinyFringeAllowances=0;
         int line=-1;
         const char* reason="not-compared";
         bool backingConfirmed=false;
+        bool currentCaptureContainsReferenceInk=true;
         unsigned contextMismatch=0;
         // Missing reference/current ink, reference detection/work, current work,
         // reference line count, grid shape, invalid line bounds respectively.
@@ -1518,6 +1540,17 @@ namespace SubtitleBoxLookahead
                         const size_t next=size_t(ny-top)*roiWidth+nx-left;
                         if(!visited[next]) {visited[next]=1;pending.push_back(int(next));}
                     }
+                }
+                // The component traversal already computed its native extent.
+                // A current line may lose blank detector margins, but never a
+                // known glyph or its native antialias fringe. This is coordinate
+                // evidence only; current worker pixel ownership is still required.
+                if(diagnostic) {
+                    const SubtitleBoxRect component{(std::max)(0,minX*old.step-2),
+                        (std::max)(0,old.sourceRows[size_t(minY)]-2),
+                        (std::min)(current.width,maxX*old.step+3),
+                        (std::min)(current.height,old.sourceRows[size_t(maxY)]+3)};
+                    diagnostic->currentCaptureContainsReferenceInk &= CurrentGlyphCaptureContains(current,component);
                 }
                 if(!backedTracking && owned>=4 && covered*100<owned*85) {
                     // At this sampling scale one fringe pixel is 17--20% of a
@@ -2559,7 +2592,7 @@ public:
         m_hasPendingPictureGlyphAcquisition = false;
         m_expansionEvidence.clear();
         m_hasPrevious = false; m_bridgedFrames = 0;
-        m_diagnosticWeakMs=0;m_templateDecisionFlags=0;m_decisionReason="reset";m_referenceSamples=0;m_referenceRefresh="reset";m_refreshedReference={};
+        m_diagnosticWeakMs=0;m_templateDecisionFlags=0;m_currentExtractionRefreshed=false;m_currentExtractionUnavailable=false;m_decisionReason="reset";m_referenceSamples=0;m_referenceRefresh="reset";m_refreshedReference={};
         m_weakTemplateMilliseconds = 0; m_weakTemplateExhausted = false;
         m_handoffResult={};m_handoffSources=0;m_handoffActive=false;
         m_handoffMilliseconds=0;m_handoffReason="reset";m_handoffProof={};
@@ -2593,6 +2626,7 @@ public:
     // rows and fewer resolved rows in bits0..7; bit8 marks containment checked,
     // bit9 the reference capture and bit10 backing proof. Never changes decisions.
     uint32_t TemplateDecisionFlags() const { return m_templateDecisionFlags; }
+    bool CurrentExtractionRefreshed() const { return m_currentExtractionRefreshed; }
     const SubtitleBoxLookahead::InkMatchDiagnostics& InkDiagnostics() const { return m_inkDiagnostic; }
     double WeakHoldMilliseconds() const { return m_diagnosticWeakMs; }
     unsigned HandoffSources() const { return m_handoffSources; }
@@ -2703,7 +2737,7 @@ public:
         bool backlogPendingPixelsVerified = false,
         const SubtitleCueContinuation* cueContinuation = nullptr)
     {
-        m_templateDecisionFlags=0;
+        m_templateDecisionFlags=0;m_currentExtractionRefreshed=false;
         // Pin a certified comparison grid at acquisition. Never reinterpret a
         // legacy acquired mask on a different grid midway through its cue.
         const bool canonical=SubtitleBoxLookahead::HasCanonicalContinuity(inputPreview.current) &&
@@ -2772,7 +2806,9 @@ public:
         if (m_hasPrevious && SameAnalysisFrameIdentity(m_previous.current.identity,preview.current.identity) &&
             m_previous.policyGeneration == preview.policyGeneration &&
             m_previous.continuityGeneration == preview.continuityGeneration &&
-            m_previous.current.scriptHint==preview.current.scriptHint) return m_handoffActive?m_handoffResult:m_result;
+            m_previous.current.scriptHint==preview.current.scriptHint)
+            return m_currentExtractionUnavailable ? SubtitleBoxResult{} : (m_handoffActive?m_handoffResult:m_result);
+        m_currentExtractionUnavailable=false;
         const bool currentSharedPicture=preview.current.sharedPicture.AvailableFor(
             preview.current.identity,preview.current.width,preview.current.height);
         const bool sharedContinuation=cueContinuation && currentSharedPicture &&
@@ -3225,6 +3261,41 @@ public:
             CaptureExtensionInk(preview.current,confirmedExtension);
         }
         if (result.detected && !bridged && !templateHeld) result.held=false;
+        bool currentCaptureContainsExtensions=true;
+        if(currentTemplateEligible && m_inkDiagnostic.currentCaptureContainsReferenceInk)
+            for(const auto& extension:m_expansionEvidence) {
+                const auto& r=extension.bounds;
+                const SubtitleBoxRect footprint{(std::max)(0,r.left-2),(std::max)(0,r.top-2),
+                    (std::min)(preview.current.width,r.right+2),(std::min)(preview.current.height,r.bottom+2)};
+                currentCaptureContainsExtensions &= SubtitleBoxLookahead::CurrentGlyphCaptureContains(preview.current,footprint);
+            }
+        if(m_result.detected && currentTemplateEligible && !hasNovelExtension &&
+            SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(preview.current) &&
+            (!m_inkDiagnostic.currentCaptureContainsReferenceInk || !currentCaptureContainsExtensions)) {
+            // Matching raw strokes do not authorize clipping an acquired or
+            // subsequently confirmed glyph out of current extraction. Keep cue
+            // metadata for recovery, but expose no composition on this source.
+            result=m_result;result.held=true;result.revised=false;
+            m_currentExtractionUnavailable=true;
+        }
+        if(result.detected && result.cue==m_result.cue && currentTemplateEligible && groupingMatches &&
+            !bridged && !hasNovelExtension && !result.confirmationPending &&
+            result.lineCount==preview.current.text.lineCount &&
+            m_inkDiagnostic.currentCaptureContainsReferenceInk && currentCaptureContainsExtensions &&
+            SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(preview.current)) {
+            // The acquired box is a drawing plan, not current extraction or
+            // cleanup authority. Keep its identity/layout while adopting this
+            // exact worker result's complete, verified glyph and backing fields.
+            // Both retained and ordinary resolved results can carry older or
+            // queued per-line envelopes. Never turn those envelopes into pixels.
+            const auto tracked=result;
+            result=preview.current.text;
+            result.bounds=tracked.bounds;result.anchor=tracked.anchor;
+            result.signature=tracked.signature;result.anchorSignature=tracked.anchorSignature;
+            result.cue=tracked.cue;result.observations=tracked.observations;
+            result.held=tracked.held;result.revised=tracked.revised;
+            m_currentExtractionRefreshed=true;
+        }
         m_diagnosticWeakMs=m_weakTemplateMilliseconds;
         m_decisionReason = result.detected
             ? (pendingBacklogReassociation ? "backlog-pending-current-pixels" :
@@ -3239,6 +3310,7 @@ public:
             : m_weakTemplateMilliseconds+frameMs>holdMs+0.000001 && m_weakTemplateMilliseconds>0 ? "grace-expired"
             : !expansionStillVisible ? "companion-ink-changed"
             : !currentTemplatePixelsMatch ? "glyph-proof-lost-or-changed" : "unconfirmed-detection";
+        if(m_currentExtractionUnavailable)m_decisionReason="current-glyph-footprint-unavailable";
         if (!result.detected) {
             m_inkReference={};m_expansionEvidence.clear();
             m_bridgedFrames=0;
@@ -3270,7 +3342,7 @@ public:
         m_previous.current.text = result;
         m_result = result; m_hasPrevious = true;
         m_barTrackingReference = SubtitleBoxLookahead::AdvanceBarTrackingReference(preview.current);
-        return result;
+        return m_currentExtractionUnavailable ? SubtitleBoxResult{} : result;
     }
 private:
     SubtitleAcceptedCueSeedCertificate m_acceptedCueSeedCertificate;
@@ -3706,6 +3778,7 @@ private:
     SubtitleBoxLookahead::InkMatchDiagnostics m_inkDiagnostic;
     const char* m_decisionReason = "reset";
     uint32_t m_templateDecisionFlags=0;
+    bool m_currentExtractionRefreshed=false,m_currentExtractionUnavailable=false;
     double m_weakTemplateMilliseconds = 0.0;
     bool m_weakTemplateExhausted = false;
     SubtitleBoxResult m_result;

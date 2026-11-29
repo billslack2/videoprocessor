@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "CppUnitTest.h"
 #include <SubtitleCutPaste.h>
+#include "SubtitleCurrentExtractionFixture.h"
 #include <SubtitleTemporalFill.h>
 #include <SubtitleCutPasteShader.h>
 #include <SubtitleBackingLip.h>
@@ -27,6 +28,101 @@ using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
 namespace Tests {
 TEST_CLASS(SubtitleCutPasteTests) {
+    TEST_METHOD(CurrentOwnedExtractionKeepsKnownPlanAcrossChangingMarginsAndRepeatedOutputs) {
+        using F=CurrentExtractionFixture;
+        unsigned checked=0;
+        for(bool top:{false,true})for(int lines:{1,2,3})for(int edge:{0,1,2,3}) {
+            F f(top,lines);std::vector<SubtitleBoxObservation> frames;
+            for(int margin:{8,8,8,0,1,0,4,0,8,0,0,0})
+                frames.push_back(f.Measure(100+frames.size(),edge,margin));
+            SubtitleBoxPresentation tracker;SubtitleCutPastePresentation cutter;SubtitleLayoutAnchor anchor;
+            SubtitleDonorGeometryTracker donors;SubtitleCutPasteGeometry initial;
+            for(size_t i=0;i+2<frames.size();++i) {
+                const auto& o=frames[i];
+                auto p=SubtitleBoxLookahead::Resolve(&frames[i],3,o.policyGeneration,o.continuityGeneration);
+                // Exercise a complete already-nominated cue. Companion discovery
+                // and future row pruning are independently regressed elsewhere.
+                p.text=o.text;p.currentLinesConfirmed=true;p.matchingFrames=3;
+                Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(o));
+                const auto accepted=tracker.Consume(p,250,1000.0/24);
+                auto g=F::Compose(cutter,anchor,accepted,p);
+                Assert::IsTrue(g.valid,L"A complete unchanged current cue must stay composed as blank margins vary");
+                Assert::AreEqual(lines,accepted.lineCount);
+                const auto currentCapture=SubtitleGlyphCaptureBounds(o.text,o.width,o.height);
+                Assert::IsTrue(F::SameRect(currentCapture,g.content),L"Extraction must use current lines, never the retained envelope");
+                const auto currentLines=SubtitleGlyphCaptureLines(o.text,o.width,o.height);
+                for(int row=0;row<lines;++row)Assert::IsTrue(F::SameRect(currentLines[row],g.glyphLines[row]));
+                if(o.glyphLocalTop || o.glyphLocalBottom) {
+                    Assert::IsTrue(F::Contains(o.glyphLocalVerifiedBounds,g.pictureCapture));
+                    if(g.generatedCleanup.Valid() && !o.text.provenSourcePanel.Valid())
+                        Assert::IsTrue(F::Contains(o.glyphLocalVerifiedBounds,g.generatedCleanup));
+                }
+                const SubtitleBoxRect movie{0,o.pictureTop,o.width,o.pictureBottom};
+                Assert::IsTrue(donors.Apply(g,movie,accepted,o));
+                Assert::IsTrue(F::SameRect(movie,g.acceptedMovie));
+                if(i==0)initial=g;
+                Assert::IsTrue(F::SameRect(initial.destination,g.destination));
+                Assert::AreEqual(initial.glyphScale,g.glyphScale);
+                Assert::AreEqual(initial.glyphTranslateX,g.glyphTranslateX);
+                Assert::AreEqual(initial.glyphTranslateY,g.glyphTranslateY);
+                Assert::AreEqual(initial.roundedCorners,g.roundedCorners);
+                for(int repeat=0;repeat<2;++repeat) {
+                    const auto repeated=tracker.Consume(p,250,1000.0/60);
+                    const auto again=F::Compose(cutter,anchor,repeated,p);
+                    Assert::IsTrue(again.valid && F::SameRect(g.destination,again.destination));
+                    Assert::IsTrue(F::SameRect(currentCapture,again.content));
+                    Assert::AreEqual(g.glyphTranslateX,again.glyphTranslateX);
+                    Assert::AreEqual(g.glyphTranslateY,again.glyphTranslateY);
+                }
+                ++checked;
+            }
+        }
+        Assert::AreEqual(240u,checked);
+        Logger::WriteMessage("current-extraction-matrix=240; rows=1-3; edges=4; bars=2; repeated-outputs=480");
+    }
+    TEST_METHOD(CurrentExtractionRejectsMissingProofWithoutBorrowingOldPixels) {
+        using F=CurrentExtractionFixture;
+        for(bool top:{false,true})for(int fault=0;fault<6;++fault) {
+            F f(top);SubtitleBoxPresentation tracker;SubtitleCutPastePresentation cutter;SubtitleLayoutAnchor anchor;
+            auto first=f.Measure(100,1,8);auto p=F::Preview(first);
+            const auto acquired=tracker.Consume(p);Assert::IsTrue(F::Compose(cutter,anchor,acquired,p).valid);
+            auto current=f.Measure(101,1,0);const auto movie=current.sharedPicture.bounds;
+            switch(fault) {
+            case 0:--current.glyphSupportIdentity.acceptedSequence;break;
+            case 1:current.pendingRefresh=true;break;
+            case 2:current.analysisRefresh=true;break;
+            case 3:current.text.detected=false;break;
+            case 4:current.text.workLimit=true;break;
+            case 5:{auto ink=std::make_shared<SubtitleInkSnapshot>(*current.ink);ink->rawEvidenceComplete=false;current.ink=ink;break;}
+            }
+            p=F::Preview(current);const auto rejected=tracker.Consume(p);
+            const auto g=F::Compose(cutter,anchor,rejected,p);
+            Assert::IsFalse(g.valid);Assert::IsFalse(g.pictureCapture.Valid());Assert::IsFalse(g.generatedCleanup.Valid());
+            Assert::AreEqual(movie.top,current.sharedPicture.bounds.top);Assert::AreEqual(movie.bottom,current.sharedPicture.bounds.bottom);
+            Assert::AreEqual(uint64_t(101),current.identity.acceptedSequence);
+        }
+    }
+    TEST_METHOD(CurrentExtractionCannotClipAcquiredOwnedComponentsDespiteMatchingRawInk) {
+        using F=CurrentExtractionFixture;
+        for(bool top:{false,true}) {
+            F f(top);SubtitleBoxPresentation tracker;SubtitleCutPastePresentation cutter;SubtitleLayoutAnchor anchor;
+            auto o=f.Measure(100,1,8);auto p=F::Preview(o);
+            auto t=tracker.Consume(p);Assert::IsTrue(F::Compose(cutter,anchor,t,p).valid);
+            o=f.Measure(101,1,0);p=F::Preview(o);t=tracker.Consume(p);
+            Assert::IsTrue(F::Compose(cutter,anchor,t,p).valid);
+            o=f.Measure(102,1,0);
+            int last=0;for(int row=1;row<o.text.lineCount;++row)
+                if(o.text.lineBounds[row].right>o.text.lineBounds[last].right)last=row;
+            o.text.lineBounds[last].right-=2*SubtitleBoxDetector::SamplingStep(o.width,o.height);
+            o.glyphLocalVerifiedBounds=SubtitleGlyphCaptureBounds(o.text,o.width,o.height);
+            p=F::Preview(o);t=tracker.Consume(p);
+            Assert::IsFalse(tracker.InkDiagnostics().currentCaptureContainsReferenceInk,
+                L"Known components in the immutable acquisition reference cannot disappear into a smaller current envelope");
+            Assert::IsFalse(tracker.CurrentExtractionRefreshed());
+            Assert::IsFalse(F::Compose(cutter,anchor,t,p).valid);
+        }
+    }
+
     TEST_METHOD(AcceptedMovieDonorsRemainStableWhenSubtitlePlanesAndMaskShrink) {
         SubtitleDonorGeometryTracker tracker;
         SubtitleBoxObservation o;o.width=640;o.height=360;o.identity={1,10,10,1000,2,3,4,5};

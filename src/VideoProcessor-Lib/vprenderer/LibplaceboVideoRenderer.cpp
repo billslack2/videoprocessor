@@ -15496,10 +15496,10 @@ struct LibplaceboVideoRenderer::Impl
                         (((current.glyphLocalTop!=current.glyphLocalBottom) ||
                           (current.sharedNativePhysicalSupport && current.barAuthority && current.barEvidence.available &&
                            current.barEvidence.top>0 && current.barEvidence.bottom<current.height))?32768u:0u);
-                    DebugLog::Log("SUBTITLE PIPELINE DECISION: frame=%llu source_frame=%llu repeat=%d cue=%llu decision=%s hold_flags=0x%08x reject=%s reject_flags=0x%x detected_move=%d final_move=%d current_support=%d support_flags=0x%x donor=%d raw_held=%d accepted_held=%d raw_lines=%d accepted_lines=%d resolved_lines=%d local=%d/%d physical=%d accepted_near=%d/%d accepted_work_limit=%d accepted_capture=%d,%d-%d,%d current_capture=%d,%d-%d,%d resolved_capture=%d,%d-%d,%d verified=%d,%d-%d,%d",
+                    DebugLog::Log("SUBTITLE PIPELINE DECISION: frame=%llu source_frame=%llu repeat=%d cue=%llu decision=%s hold_flags=0x%08x reject=%s reject_flags=0x%x detected_move=%d final_move=%d current_support=%d support_flags=0x%x donor=%d current_extraction=%d raw_held=%d accepted_held=%d raw_lines=%d accepted_lines=%d resolved_lines=%d local=%d/%d physical=%d accepted_near=%d/%d accepted_work_limit=%d accepted_capture=%d,%d-%d,%d current_capture=%d,%d-%d,%d resolved_capture=%d,%d-%d,%d verified=%d,%d-%d,%d",
                         sourceSequence,subtitleIdentity.sourceFrameNumber,cadenceRepeat?1:0,subtitleBoxResult.cue,
                         subtitleBoxPresentation.DecisionReason(),holdFlags,rejectReason,rejectFlags,
-                        detectedMove.valid?1:0,move.valid?1:0,currentSupport?1:0,supportFlags,donorGeometryAvailable?1:0,
+                        detectedMove.valid?1:0,move.valid?1:0,currentSupport?1:0,supportFlags,donorGeometryAvailable?1:0,subtitleBoxPresentation.CurrentExtractionRefreshed()?1:0,
                         current.text.held?1:0,subtitleBoxResult.held?1:0,current.text.lineCount,
                         subtitleBoxResult.lineCount,subtitlePreview->text.lineCount,
                         current.glyphLocalTop?1:0,current.glyphLocalBottom?1:0,current.sharedNativePhysicalSupport?1:0,
@@ -15522,6 +15522,7 @@ struct LibplaceboVideoRenderer::Impl
                     event.counters[5]=current.glyphSupportPolicy;event.counters[6]=current.glyphSupportContinuity;
                     event.counters[7]=current.glyphSupportIdentity.sourceFormatGeneration;
                     event.metrics[0]=holdFlags;event.metrics[1]=rejectFlags;
+                    event.metrics[23]=subtitleBoxPresentation.CurrentExtractionRefreshed()?1.0:0.0;
                     event.metrics[2]=detectedMove.valid?1.0:0.0;event.metrics[3]=move.valid?1.0:0.0;
                     event.metrics[4]=currentSupport?1.0:0.0;event.metrics[5]=current.text.held?1.0:0.0;
                     event.metrics[6]=subtitleBoxResult.held?1.0:0.0;
