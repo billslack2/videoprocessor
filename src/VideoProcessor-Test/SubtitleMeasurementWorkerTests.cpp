@@ -1,11 +1,15 @@
 #include "pch.h"
 #include "CppUnitTest.h"
 #include <SubtitleMeasurementWorker.h>
+#include "SubtitleTerminalCrossingFixture.h"
 #include <atomic>
 #include <chrono>
 #include <mutex>
 #include <thread>
 #include <vector>
+#include <fstream>
+#include <string>
+#include <cstdlib>
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
 namespace Tests {
@@ -333,6 +337,108 @@ TEST_CLASS(SubtitleMeasurementWorkerTests) {
         Assert::AreEqual(int(SubtitleBackedCueShadow::Result::Unknown),int(shadow.Observe(f.Source(),next).decision));
         p.current.pendingRefresh=true;
         Assert::IsFalse(SubtitleBackedCueShadow::ExtractAccepted(p,o.text,seed));
+    }
+    TEST_METHOD(SyntheticCrossingCaptionsKeepCurrentSupportAcrossSamplingPhases) {
+        for(int py=0;py<4;++py)for(int px=0;px<4;++px) {
+            TerminalCrossingFixture fixture(px,py);
+            const auto result=MeasureTerminalCrossing(fixture);
+            Assert::IsTrue(result.analyzed && result.text.detected);
+            Assert::AreEqual(2,result.text.lineCount);
+            Assert::IsTrue(result.glyphLocalBottom && SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(result));
+            Assert::IsTrue(ProveCurrentSubtitleGlyphBacking(fixture.Source(),result.text,result.ink.get()).accepted);
+            Assert::AreEqual(276,result.pictureTop);Assert::AreEqual(1884,result.pictureBottom);
+            Assert::AreEqual(276,result.sharedPicture.bounds.top);Assert::AreEqual(1884,result.sharedPicture.bounds.bottom);
+        }
+    }
+    TEST_METHOD(SyntheticCrossingCaptionsRejectNonblackBackingAndIncompatiblePalette) {
+        for(int variant=0;variant<2;++variant) {
+            TerminalCrossingFixture fixture;
+            for(int y=1820;y<1884;++y)for(int x=2824;x<2866;++x) {
+                if(variant==0) {
+                    if((fixture.words[size_t(y)*TerminalCrossingFixture::Width+x]>>6)<397)
+                        fixture.SetY(x,y,72);
+                } else if((fixture.words[size_t(y)*TerminalCrossingFixture::Width+x]>>6)>=397)
+                    fixture.SetUV(x,y,640,512);
+            }
+            const auto result=MeasureTerminalCrossing(fixture);
+            Assert::IsFalse(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(result));
+            Assert::AreEqual(276,result.pictureTop);Assert::AreEqual(1884,result.pictureBottom);
+        }
+    }
+    TEST_METHOD(NativeCrossingQuestionMarkKeepsOwnedInkAndCurrentWorkerSupport) {
+        char* path=nullptr;size_t length=0;
+        _dupenv_s(&path,&length,"VP_NATIVE_TERMINAL_REPLAY");
+        const std::string root=path?path:"";std::free(path);
+        if(root.empty()) {
+            Assert::Inconclusive(L"Set VP_NATIVE_TERMINAL_REPLAY to the private native capture; no movie pixels are stored in the repository.");return;
+        }
+        for(const char* frame:{"frame-000001","frame-000032","frame-000064"}) {
+            const std::string stem=root+"/"+frame;
+            std::ifstream metadata(stem+".txt");
+            int width,height,rowBytes,chromaRowBytes,format,encoding,colorspace,top,bottom,script,range;
+            metadata>>width>>height>>rowBytes>>chromaRowBytes>>format>>encoding>>colorspace>>top>>bottom>>script>>range;
+            std::string version;metadata>>version;
+            SubtitleBoxObservation key;auto& id=key.identity;
+            metadata>>id.transportGeneration>>id.acceptedSequence>>id.sourceFrameNumber>>id.captureTimestamp
+                >>id.sourceFormatGeneration>>id.viewportGeneration>>id.rendererGeneration>>id.analysisDomainKey
+                >>key.policyGeneration>>key.continuityGeneration>>key.nearBarDistance>>key.optimizationMode;
+            Assert::IsTrue(bool(metadata) && version=="identity_v1");
+            Assert::AreEqual(3840,width);Assert::AreEqual(2160,height);
+            Assert::AreEqual(276,top);Assert::AreEqual(1884,bottom);
+            std::ifstream file(stem+".bin",std::ios::binary|std::ios::ate);
+            Assert::IsTrue(bool(file));const auto bytes=file.tellg();Assert::IsTrue(bytes>0);
+            std::vector<uint8_t> pixels(static_cast<size_t>(bytes));file.seekg(0);
+            file.read(reinterpret_cast<char*>(pixels.data()),pixels.size());Assert::IsTrue(bool(file));
+            AnalysisLumaSource source;source.data=pixels.data();source.dataBytes=pixels.size();
+            source.width=width;source.height=height;source.rowBytes=rowBytes;source.chromaRowBytes=chromaRowBytes;
+            source.format=static_cast<AnalysisLumaFormat>(format);source.encoding=static_cast<VideoFrameEncoding>(encoding);
+            source.colorspace=static_cast<ColorSpace>(colorspace);source.range=static_cast<AnalysisLumaRange>(range);
+            source.generation=id.sourceFormatGeneration;key.width=width;key.height=height;
+            key.scriptHint=static_cast<SubtitleScriptHint>(script);key.sharedPicture.required=true;
+            key.sharedPicture.identity=id;key.sharedPicture.bounds={0,top,width,bottom,width,height};
+            SubtitleMeasurementSampler sampler;const auto result=sampler.Measure(source,key,{},24);
+            Assert::IsTrue(result.analyzed && result.text.detected);
+            Assert::AreEqual(2,result.text.lineCount);
+            Assert::IsTrue(result.sharedNativeGeometry && result.glyphLocalBottom &&
+                SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(result));
+            Assert::AreEqual(top,result.pictureTop);Assert::AreEqual(bottom,result.pictureBottom);
+            Assert::AreEqual(0,result.sharedPicture.bounds.left);Assert::AreEqual(width,result.sharedPicture.bounds.right);
+            Assert::AreEqual(top,result.sharedPicture.bounds.top);Assert::AreEqual(bottom,result.sharedPicture.bounds.bottom);
+            Assert::IsTrue(bool(result.ink));const auto& ink=*result.ink;
+            const auto row=std::lower_bound(ink.sourceRows.begin(),ink.sourceRows.end(),1828);
+            Assert::IsTrue(row!=ink.sourceRows.end() && *row==1828);
+            Assert::IsTrue(ink.Get(2832/ink.step,int(row-ink.sourceRows.begin()),true),
+                L"The bright question-mark head must be detector-owned, not merely included in line bounds.");
+            Assert::IsTrue(ProveCurrentSubtitleGlyphBacking(source,result.text,result.ink.get()).accepted,
+                L"The original strict current-pixel proof must pass without permitting unowned bright pixels.");
+            if(std::string(frame)=="frame-000001") {
+                const auto original=pixels;
+                for(int variant=0;variant<2;++variant) {
+                    pixels=original;source.data=pixels.data();
+                    auto* values=reinterpret_cast<uint16_t*>(pixels.data());
+                    for(int y=1823;y<1881;++y)for(int x=2826;x<2863;++x) {
+                        if(variant==0) {
+                            // Corrupt only the two-pixel halo; keep the exact
+                            // question-mark core rather than erasing the glyph.
+                            if(x<2828 || x>=2861 || y<1825 || y>=1879)
+                                values[size_t(y)*(rowBytes/2)+x]=uint16_t(72<<6);
+                        } else if((values[size_t(y)*(rowBytes/2)+x]>>6)>=397) {
+                            const size_t uv=size_t(rowBytes/2)*height+size_t(y)*(chromaRowBytes/2)+(x&~1);
+                            values[uv]=uint16_t(700<<6);
+                        }
+                    }
+                    AnalysisLumaSample core;Assert::IsTrue(source.Sample(2832,1828,core));
+                    Assert::AreEqual(568,int(core.luma),L"Negative controls must preserve the bright question-mark core.");
+                    auto negativeKey=key;negativeKey.identity.acceptedSequence+=100+variant;
+                    negativeKey.sharedPicture.identity=negativeKey.identity;
+                    SubtitleMeasurementSampler negativeSampler;
+                    const auto rejected=negativeSampler.Measure(source,negativeKey,{},24);
+                    Assert::IsFalse(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(rejected),
+                        L"Nonblack backing or incompatible palette cannot gain glyph support from proximity.");
+                    Assert::AreEqual(top,rejected.pictureTop);Assert::AreEqual(bottom,rejected.pictureBottom);
+                }
+            }
+        }
     }
     TEST_METHOD(CurrentSharedGlyphSupportDoesNotRequireACrossingPlane) {
         CrossingCue f;auto o=f.Observation(1,1898);o.text.anchor=o.text.lineBounds[0];

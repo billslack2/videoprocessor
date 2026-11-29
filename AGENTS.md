@@ -232,3 +232,7 @@ and pass its actual Compile smoke before handing off a runnable build.
   bounds; an already established same-cue output box is not unknown.
 - Regress exact output rectangles and local reflected source coordinates, not
   just pixel stability under an arbitrarily changed drawing location.
+
+## Black-backed terminal glyphs
+
+Caption glyph ownership must include finite punctuation on verified current black backing inside or across accepted picture bounds. Do not restrict terminal recovery to lines entirely in encoded bars. Retain native shape, palette, dark-ring, unique-line and bounded-worker checks. Regress the real detector-owned mask through current pixel/worker proof; a hand-authored ink mask cannot exercise ownership omissions. AR remains independent.

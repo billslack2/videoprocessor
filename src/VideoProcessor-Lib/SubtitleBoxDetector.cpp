@@ -2453,10 +2453,11 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
                 component.left>=seed.left;
             const int terminalExtension=extendsLeft ? seed.left-component.left :
                 extendsRight ? component.right-seed.right : 0;
-            const bool terminalInMeasuredBar =
-                (seed.bottom<=pictureTop && component.bottom<=pictureTop) ||
-                (seed.top>=pictureBottom && component.top>=pictureBottom);
-            bool terminalAttachedGlyph=!strongSearch && attached && terminalInMeasuredBar &&
+            // Picture-side reads already require the current finite backing
+            // interior. Apply the same glyph, palette, dark-ring and unique-line
+            // checks when a black-backed caption crosses the accepted AR edge;
+            // that edge does not decide ownership of a terminal character.
+            bool terminalAttachedGlyph=!strongSearch && attached &&
                 (extendsLeft!=extendsRight) && terminalExtension>0 &&
                 terminalExtension<=(std::max)(2*step,seedHeight/4) &&
                 component.top>=seed.top && component.bottom<=seed.bottom &&
