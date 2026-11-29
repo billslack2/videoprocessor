@@ -2664,6 +2664,18 @@ struct SubtitleShaderGpuFixture {
         geometry.pictureTop=16;geometry.pictureBottom=48;geometry.acceptedMovie={0,16,64,48};
         geometry.fromTopBar=top;geometry.extendToBar=false;
         geometry.sourceSupportRequired=true;
+        // Acquire the panel through the production coverage rule. A detached
+        // glyph destination cannot grant an independent cleanup footprint.
+        const auto relocatedGlyph=geometry.destination;
+        const auto originalCapture=geometry.pictureCapture;
+        const auto originalCleanup=geometry.generatedCleanup;
+        geometry.placementLimits=geometry.acceptedMovie;
+        geometry=CoverMeasuredSubtitleBacking(geometry);
+        Assert::IsTrue(SubtitleBoxLookahead::SameLine(originalCapture,geometry.pictureCapture,0));
+        Assert::IsTrue(SubtitleBoxLookahead::SameLine(originalCleanup,geometry.generatedCleanup,0));
+        const auto backing=SubtitleGeneratedBackingBounds(geometry);
+        Assert::IsTrue(backing.left<=support.left && backing.right>=support.right &&
+            backing.top<=geometry.generatedCleanup.top && backing.bottom>=geometry.generatedCleanup.bottom);
         // Keep source padding broad for cleanup checks while mapping the copied
         // glyph body directly into its destination rectangle.
         geometry.centeredGlyphMapping=true;geometry.glyphScale=1.0f;
@@ -2740,11 +2752,16 @@ struct SubtitleShaderGpuFixture {
         pl_tex_blit_params copy{};copy.src=layerTexture;copy.dst=staging;
         pl_tex_blit(device->gpu,&copy);
         const auto layerPixels=ReadLinear(staging);pl_tex_destroy(device->gpu,&staging);
-        for(int y=geometry.destination.top;y<geometry.destination.bottom;++y)
-            for(int x=geometry.destination.left;x<geometry.destination.right;++x)
+        for(int y=0;y<64;++y)for(int x=0;x<64;++x) {
+            const bool movedGlyph=x>=relocatedGlyph.left && x<relocatedGlyph.right &&
+                y>=relocatedGlyph.top && y<relocatedGlyph.bottom;
+            if(movedGlyph)
                 Assert::IsTrue(Pixel(layerPixels,x,y)[3]>0.99f,
                     L"the same strict-source contract preserves the current glyph in its relocated layer");
-        Assert::IsTrue(Pixel(layerPixels,3,32)[3]<0.001f);
+            else
+                Assert::IsTrue(Pixel(layerPixels,x,y)[3]<0.001f,
+                    L"expanded backing padding and unrelated picture cannot become glyph layer pixels");
+        }
     }
     void VerifyPendingSharedGlyphOnlyPreservesUnownedPixels(bool top,int mode) {
         auto geometry=Geometry();
