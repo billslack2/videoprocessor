@@ -517,3 +517,10 @@ Final pinned x64Release allphase build20261128-182038-379-all.json succeeded;119
 
 GPUtests andisolatedpackage remainpending becausecurrentv3playerPID30664isopen; userwasaskedtocloseitunderagreedGPUconditions. FullGPU suite remainsdeferred. Largerrepairregions mayincreaseGPU pixelworkdespitenonewpass; livecriticalpath/visualreplayrequired. No newtestlauncher handedoffyet. StoryInProgress.
 
+
+### 2026-11-28 — backing envelope trial packaged; GPU checks deferred
+
+The viewer explicitly requested stopping GPU checks and trying the build now. The focused GPU run was interrupted; no complete GPU qualification is claimed and no further test run is authorized by this request. The matching Release build and 1,190 CPU checks passed before packaging.
+
+Ready isolated package: E:\codex\videoprocessor\vp0240-three-line-subtitle-20261128\artifacts\backing-envelope-test-20261128. Launcher: Start backing envelope test.cmd. Source: c9a52cf5beded57eb037539c467cc10ac352c2df. Includes accepted-AR background sampling, bounded backing defaults, matching Config/private dependencies, both compatible renderer caches, copied v3 configuration/state and automatic framing capture. Active deployment was preserved. Config startup was not rerun for this package under the skip-checks instruction; BUILD-IDENTITY.json records that and the interrupted GPU status. Player SHA-256: 3B7211218CD77E156B247C34F7AD2FCB3A981F44F6258C328D8C4B1DA5309701. Beta renderer SHA-256: ED9A30E30D2C9DE94770908F72262649994F0579070A5B09B1ED9678F1E46FF0. Native replay receipt is included without raw movie frames. Live appearance and performance remain unverified; full GPU suite remains deferred. No source merge or publication. In Progress pending viewer feedback.
+
