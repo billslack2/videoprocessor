@@ -102,7 +102,7 @@ private:
             {28,18},{27,22},{24,26},{21,29},{18,33},{17,38},{17,50}};
         const auto distance=[](double x,double y,const Pt& a,const Pt& b) {
             const double dx=b.x-a.x,dy=b.y-a.y,den=dx*dx+dy*dy;
-            const double t=den?std::clamp(((x-a.x)*dx+(y-a.y)*dy)/den,0.0,1.0):0.0;
+            const double t=den?(std::max)(0.0,(std::min)(1.0,((x-a.x)*dx+(y-a.y)*dy)/den)):0.0;
             const double ex=x-(a.x+t*dx),ey=y-(a.y+t*dy);return ex*ex+ey*ey;
         };
         const int x0=left-1,x1=left+34,y0=top,y1=top+55;

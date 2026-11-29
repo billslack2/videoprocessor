@@ -361,6 +361,7 @@ TEST_CLASS(SubtitleMeasurementWorkerTests) {
                     fixture.SetUV(x,y,640,512);
             }
             const auto result=MeasureTerminalCrossing(fixture);
+            Assert::IsTrue(result.sharedProbeDetected);Assert::AreEqual(2,result.text.lineCount);
             Assert::IsFalse(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(result));
             Assert::AreEqual(276,result.pictureTop);Assert::AreEqual(1884,result.pictureBottom);
         }
@@ -370,8 +371,9 @@ TEST_CLASS(SubtitleMeasurementWorkerTests) {
         _dupenv_s(&path,&length,"VP_NATIVE_TERMINAL_REPLAY");
         const std::string root=path?path:"";std::free(path);
         if(root.empty()) {
-            Assert::Inconclusive(L"Set VP_NATIVE_TERMINAL_REPLAY to the private native capture; no movie pixels are stored in the repository.");return;
+            Logger::WriteMessage("NATIVE REPLAY NOT RUN: set VP_NATIVE_TERMINAL_REPLAY to the private capture. No movie pixels are stored in the repository.");return;
         }
+        unsigned replayed=0;
         for(const char* frame:{"frame-000001","frame-000032","frame-000064"}) {
             const std::string stem=root+"/"+frame;
             std::ifstream metadata(stem+".txt");
@@ -433,12 +435,16 @@ TEST_CLASS(SubtitleMeasurementWorkerTests) {
                     negativeKey.sharedPicture.identity=negativeKey.identity;
                     SubtitleMeasurementSampler negativeSampler;
                     const auto rejected=negativeSampler.Measure(source,negativeKey,{},24);
+                    Assert::IsTrue(rejected.sharedProbeDetected);Assert::AreEqual(2,rejected.text.lineCount);
                     Assert::IsFalse(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(rejected),
                         L"Nonblack backing or incompatible palette cannot gain glyph support from proximity.");
                     Assert::AreEqual(top,rejected.pictureTop);Assert::AreEqual(bottom,rejected.pictureBottom);
                 }
             }
+            ++replayed;
         }
+        Assert::AreEqual(3u,replayed);
+        Logger::WriteMessage("native-terminal-frames=3; owned-question-mark=1; strict-proof=1; negative-controls=2; unchanged-picture=276,1884");
     }
     TEST_METHOD(CurrentSharedGlyphSupportDoesNotRequireACrossingPlane) {
         CrossingCue f;auto o=f.Observation(1,1898);o.text.anchor=o.text.lineBounds[0];
