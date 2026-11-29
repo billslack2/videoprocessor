@@ -406,6 +406,7 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
             >>key.policyGeneration>>key.continuityGeneration>>key.nearBarDistance>>key.optimizationMode;
         Assert::IsTrue(bool(meta) && version=="identity_v1");
         Assert::AreEqual(3840,width);Assert::AreEqual(2160,height);
+        Assert::AreEqual(uint64_t(4318+frameNumber-3),id.acceptedSequence);
         Assert::AreEqual(274,top);Assert::AreEqual(1884,bottom);
         if(frameNumber>3) {
             Assert::AreEqual(priorAcceptedSequence+1,id.acceptedSequence);
@@ -434,6 +435,7 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
         source.colorspace=static_cast<ColorSpace>(colorspace);
         source.range=static_cast<AnalysisLumaRange>(range);
         source.generation=id.sourceFormatGeneration;
+        Assert::IsTrue(source.format==AnalysisLumaFormat::DecodedDolbyVision422);
         key.width=width;key.height=height;
         key.scriptHint=static_cast<SubtitleScriptHint>(script);
         key.sharedPicture.required=true;
@@ -446,6 +448,7 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
             L"every preserved source identity must provide exact current shared-picture glyph support");
         Assert::IsTrue(bool(current.ink) && current.ink->rawEvidenceComplete && current.ink->paletteValid);
 
+        Assert::AreEqual(0,dashX%current.ink->step);
         const auto dashRow=std::lower_bound(
             current.ink->sourceRows.begin(),current.ink->sourceRows.end(),dashY);
         Assert::IsTrue(dashRow!=current.ink->sourceRows.end() && *dashRow==dashY);
@@ -473,12 +476,16 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
                         if(x<1318 || x>=1339 || y<1720 || y>=1729)
                             samples[size_t(y)*(rowBytes/2)+x]=uint16_t(128<<6);
                     } else {
-                        const size_t uv=size_t(rowBytes/2)*height+size_t(y)*(chromaRowBytes/2)+(x&~1);
+                        const int chromaY=source.format==AnalysisLumaFormat::P010 ? y/2 : y;
+                        const size_t uv=size_t(rowBytes/2)*height+size_t(chromaY)*(chromaRowBytes/2)+(x&~1);
+                        Assert::IsTrue(uv+1<bytes.size()/sizeof(uint16_t));
                         samples[uv]=uint16_t(700<<6);
                     }
                 }
                 SubtitleMeasurementSampler independent;
                 const auto rejected=independent.Measure(source,key,{},24.0);
+                Assert::IsTrue(rejected.analyzed && rejected.text.detected && rejected.text.lineCount==2 &&
+                    rejected.ink && rejected.ink->rawEvidenceComplete,L"negative must retain the current caption body");
                 bool wronglyOwned=false;
                 if(rejected.ink) {
                     const auto row=std::lower_bound(rejected.ink->sourceRows.begin(),rejected.ink->sourceRows.end(),dashY);

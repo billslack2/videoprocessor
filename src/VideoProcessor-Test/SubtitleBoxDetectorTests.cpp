@@ -3,6 +3,7 @@
 #include <SubtitleBoxDetector.h>
 #include <SubtitleBoxLookahead.h>
 #include <SubtitleOpaqueCardRefinement.h>
+#include <algorithm>
 #include <vector>
 #include <RendererConfigView.h>
 #include <RendererProfileConfig.h>
@@ -1640,6 +1641,70 @@ public:
         Assert::IsTrue(r.bounds.left<=222 && r.bounds.right>=418,
             L"the bar-crossing line is a minimum span; a wider companion line must expand the union");
     }
+    TEST_METHOD(DetachedSolidStrokeUsesCurrentInteriorAtEitherLineEdge) {
+        constexpr int scale=6,width=W*scale,height=H*scale;
+        constexpr int pictureTop=45*scale,pictureBottom=315*scale;
+        const int step=SubtitleBoxDetector::SamplingStep(width,height);
+        auto measure=[&](bool rightSide,int perturbation,bool expectOwned) {
+            auto base=Frame();
+            // The black backing reaches one raster edge, so it has a useful
+            // current dark interior but no complete measured rectangle.
+            PanelToBar(base,0,270,430);
+            Text(base,230,280,15,800);
+            Text(base,183,304,18,800); // current bar-connected anchor row
+            Fill(base,219,286,223,288,800); // solid 100%-density leading dash
+            auto native=ScaledFixture(base,scale,true);
+            if(rightSide)for(int y=0;y<height;++y)for(int x=0;x<width/2;++x)
+                std::swap(native[size_t(y)*width+x],native[size_t(y)*width+width-1-x]);
+
+            int dashLeft=219*scale,dashRight=223*scale;
+            const int dashTop=286*scale,dashBottom=288*scale;
+            if(rightSide) {
+                const int mirroredLeft=width-dashRight;
+                dashRight=width-dashLeft;dashLeft=mirroredLeft;
+            }
+            if(perturbation==1) {
+                // Keep the dash's luma/color core intact; break only its
+                // two-pixel current black ring.
+                for(int y=dashTop-2;y<dashBottom+2;++y)for(int x=dashLeft-2;x<dashRight+2;++x)
+                    if(x<dashLeft || x>=dashRight || y<dashTop || y>=dashBottom)
+                        native[size_t(y)*width+x]=uint16_t(128<<6);
+            } else if(perturbation==2) {
+                // P210 has full-height interleaved UV. Change U only under
+                // the unchanged dash luma, preserving all original Y samples.
+                const size_t uvBase=size_t(width)*height;
+                for(int y=dashTop;y<dashBottom;++y)for(int x=dashLeft;x<dashRight;++x)
+                    native[uvBase+size_t(y)*width+(x&~1)]=uint16_t(900<<6);
+            }
+
+            auto source=ScaledSource(native,scale,true);
+            SubtitleBoxDetector detector;
+            detector.SetNearBarDistance(20);
+            const auto result=detector.Analyze(source,pictureTop,pictureBottom,1,1);
+            Assert::IsTrue(result.detected,L"the two-row cue must remain detected in each current-pixel variant");
+            Assert::AreEqual(2,result.lineCount);
+            Assert::IsTrue(result.capturePanel.Valid(),
+                L"current card-interior evidence must remain available without a complete card rectangle");
+            const auto ink=detector.InkSnapshot();
+            Assert::IsNotNull(ink.get());
+            Assert::IsTrue(ink->rawEvidenceComplete);
+            const int sampleX=((dashLeft+step-1)/step)*step;
+            const int sampleY=((dashTop+step-1)/step)*step+step;
+            const auto row=std::lower_bound(ink->sourceRows.begin(),ink->sourceRows.end(),sampleY);
+            Assert::IsTrue(row!=ink->sourceRows.end() && *row==sampleY);
+            const int col=sampleX/step,rowIndex=static_cast<int>(row-ink->sourceRows.begin());
+            if(perturbation==1)
+                Assert::IsTrue(ink->Get(col,rowIndex,false),L"the unchanged dash core remains raw ink when only backing is broken");
+            Assert::AreEqual(expectOwned,ink->Get(col,rowIndex,true),
+                L"only a current same-palette stroke with its dark ring can receive ownership");
+        };
+
+        measure(false,0,true);
+        measure(true,0,true);
+        measure(false,1,false);
+        measure(false,2,false);
+    }
+
     TEST_METHOD(DetachedLeadingDashBeyondHalfGlyphGapStaysInSubtitleBounds) {
         auto f=Frame();
         PanelToBar(f,110,270,430);

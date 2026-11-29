@@ -2290,6 +2290,69 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
     std::array<bool,3> recoveredRows{};
     std::array<bool,3> strongRecoveredRows{};
     std::array<SubtitleBoxRect,3> certifiedTerminalCapture{};
+    std::array<SubtitleBoxRect,3> certifiedSidecarCapture{};
+    struct CompactSidecarNomination {
+        SubtitleBoxRect coarseBounds;
+        uint16_t label=0;
+        int distance=0,ink=0;
+    };
+    std::array<std::vector<CompactSidecarNomination>,3> compactSidecarNominations{};
+    for(int selected=0;selected<lineCount;++selected) {
+        const auto& interior=cardInteriors[selected];
+        if(!interior.Valid())continue;
+        const auto& seed=lineBoxes[selected];
+        const SubtitleBoxRect nativeSeed{seed.left*step,seed.top*step,
+            (std::min)(source.width,seed.right*step),(std::min)(source.height,seed.bottom*step)};
+        const int seedHeight=Height(nativeSeed);
+        auto& nominations=compactSidecarNominations[selected];
+        for(const auto& component:m_components) {
+            if(!component.label || componentOwners[component.label] || component.ink<3)continue;
+            const SubtitleBoxRect candidate{component.box.left*step,component.box.top*step,
+                (std::min)(source.width,component.box.right*step),
+                (std::min)(source.height,component.box.bottom*step)};
+            const int cw=Width(candidate),ch=Height(candidate);
+            const int horizontalGap=(std::max)({0,nativeSeed.left-candidate.right,
+                candidate.left-nativeSeed.right});
+            const int verticalGap=(std::max)({0,nativeSeed.top-candidate.bottom,
+                candidate.top-nativeSeed.bottom});
+            const int rowOverlap=(std::min)(nativeSeed.bottom,candidate.bottom)-
+                (std::max)(nativeSeed.top,candidate.top);
+            const bool detachedSide=candidate.right<=nativeSeed.left ||
+                candidate.left>=nativeSeed.right;
+            if(!detachedSide || horizontalGap>60 || verticalGap>seedHeight/3 ||
+                ch<=0 || ch>=seedHeight/2 || cw<ch*2 || cw>seedHeight/2 ||
+                rowOverlap*3<ch*2 || candidate.left<interior.left+2 ||
+                candidate.right>interior.right-2 || candidate.top<interior.top+2 ||
+                candidate.bottom>interior.bottom-2)continue;
+            const int distance=verticalGap*2+horizontalGap;
+            bool unique=true;
+            for(int other=0;other<lineCount;++other)if(other!=selected) {
+                const auto& row=lineBoxes[other];
+                const int overlap=(std::min)(candidate.bottom,row.bottom*step)-
+                    (std::max)(candidate.top,row.top*step);
+                const int otherHorizontalGap=(std::max)({0,row.left*step-candidate.right,
+                    candidate.left-row.right*step});
+                const int otherVerticalGap=(std::max)({0,row.top*step-candidate.bottom,
+                    candidate.top-row.bottom*step});
+                if(otherVerticalGap*2+otherHorizontalGap<=distance+(std::max)(2,step) ||
+                    (overlap>0 && overlap*3>=(std::min)(ch,Height(row)*step))) {
+                    unique=false;break;
+                }
+            }
+            if(!unique)continue;
+            CompactSidecarNomination nomination{candidate,component.label,distance,component.ink};
+            const auto better=[](const auto& a,const auto& b) {
+                return a.distance!=b.distance ? a.distance<b.distance : a.ink>b.ink;
+            };
+            const auto position=std::lower_bound(nominations.begin(),nominations.end(),
+                nomination,better);
+            if(nominations.size()<4)nominations.insert(position,nomination);
+            else if(position!=nominations.end()) {
+                nominations.insert(position,nomination);
+                nominations.pop_back();
+            }
+        }
+    }
     size_t nativeSamples=0;
     constexpr size_t NativeSampleLimit=65536;
     // Finish ordinary recovery for every row first. Strong recovery consumes
@@ -2299,7 +2362,10 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
     for(int selected=0;selected<lineCount;++selected) {
         const bool strongSearch=recoveryPhase==1;
         const auto& boundedCard=boundedCards[selected];
-        if(strongSearch && !boundedCard.Valid())continue;
+        const auto& sidecarNominations=compactSidecarNominations[selected];
+        const bool compactSidecarSearch=strongSearch && !sidecarNominations.empty();
+        const bool sidecarOnlySearch=compactSidecarSearch && !boundedCard.Valid();
+        if(strongSearch && !boundedCard.Valid() && !compactSidecarSearch)continue;
         const auto coarse=lineBoxes[selected];
         const SubtitleBoxRect seed{coarse.left*step,coarse.top*step,
             (std::min)(source.width,coarse.right*step),(std::min)(source.height,coarse.bottom*step)};
@@ -2317,9 +2383,23 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
         const int seedHeight=Height(seed);
         const int NativeHop=strongSearch?(std::max)(15,(std::min)(60,seedHeight/2)):15;
         const int NativeReach=strongSearch?(std::max)(60,(std::min)(120,seedHeight)):60;
-        const SubtitleBoxRect roi{(std::max)(interior.left+1,seed.left-NativeReach),
-            (std::max)(0,seed.top-NativeReach),(std::min)(interior.right-1,seed.right+NativeReach),
-            (std::min)(source.height,seed.bottom+NativeReach)};
+        SubtitleBoxRect roi;
+        if(sidecarOnlySearch) {
+            int left=source.width,top=source.height,right=0,bottom=0;
+            const int fringe=step+2;
+            for(const auto& candidate:sidecarNominations) {
+                left=(std::min)(left,candidate.coarseBounds.left-fringe);
+                top=(std::min)(top,candidate.coarseBounds.top-fringe);
+                right=(std::max)(right,candidate.coarseBounds.right+fringe);
+                bottom=(std::max)(bottom,candidate.coarseBounds.bottom+fringe);
+            }
+            roi={(std::max)(interior.left+1,left),(std::max)(0,top),
+                (std::min)(interior.right-1,right),(std::min)(source.height,bottom)};
+        } else {
+            roi={(std::max)(interior.left+1,seed.left-NativeReach),
+                (std::max)(0,seed.top-NativeReach),(std::min)(interior.right-1,seed.right+NativeReach),
+                (std::min)(source.height,seed.bottom+NativeReach)};
+        }
         if(!roi.Valid())continue;
         const int rw=Width(roi),rh=Height(roi);
         const size_t cells=size_t(rw)*rh;
@@ -2390,26 +2470,45 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
             const int horizontalGap=(std::max)({0,seed.left-component.right,component.left-seed.right});
             const int verticalGap=(std::max)({0,seed.top-component.bottom,component.top-seed.bottom});
             const int rowOverlap=(std::min)(seed.bottom,component.bottom)-(std::max)(seed.top,component.top);
+            const CompactSidecarNomination* sidecarNomination=nullptr;
+            if(strongSearch)for(const auto& candidate:sidecarNominations) {
+                const int fringe=step;
+                if(component.left>=candidate.coarseBounds.left-fringe &&
+                    component.right<=candidate.coarseBounds.right+fringe &&
+                    component.top>=candidate.coarseBounds.top-fringe &&
+                    component.bottom<=candidate.coarseBounds.bottom+fringe) {
+                    sidecarNomination=&candidate;break;
+                }
+            }
+            const bool compactSidecarGlyph=sidecarNomination && interior.Valid() &&
+                !attached &&
+                component.left>=interior.left+2 && component.right<=interior.right-2 &&
+                component.top>=interior.top+2 && component.bottom<=interior.bottom-2 &&
+                ch<seedHeight/2 && verticalGap<=seedHeight/3 && horizontalGap<=60 &&
+                rowOverlap*3>=ch*2 && cw>=ch*2 && cw<=seedHeight/2 &&
+                (component.right<=seed.left || component.left>=seed.right);
             // All scripts share box confidence. Arabic keeps its joined-word
             // width, and detached marks must belong to the original row; a
             // wider search must never turn nearby dots into a new word/row.
-            // A short, wide component can sit just beyond either row edge when it shares the baseline; the existing bounded-card, palette, dark-ring, unique-row and sample-budget checks still apply.
-            bool strongGlyph=strongSearch && !attached && boundedCard.Valid() &&
+            // A short, wide orphan can use the current measured card interior
+            // only when a coarse component nominated its local native probe.
+            // It still needs exact source label coverage, palette, dark ring,
+            // unique-row ownership and the shared sample budget.
+            const bool boundedCardGlyph=strongSearch && !attached && boundedCard.Valid() &&
                 component.left>=boundedCard.left+2 && component.right<=boundedCard.right-2 &&
                 component.top>=boundedCard.top+2 && component.bottom<=boundedCard.bottom-2 &&
                 ch<=seedHeight*3 && cw<=seedHeight*JoinedWordMaxGlyphHeights &&
                 horizontalGap<=(std::min)(60,seedHeight/2) &&
                 ((ch>=seedHeight/2 && rowOverlap>=seedHeight/3) ||
                  (ch<seedHeight/2 && verticalGap<=seedHeight/3 &&
-                  ((component.left<seed.right && component.right>seed.left) ||
-                   (horizontalGap<=(std::min)(60,seedHeight/2) && rowOverlap*3>=ch*2 &&
-                    cw>=ch*2 && cw<=seedHeight/2 &&
-                    (component.right<=seed.left || component.left>=seed.right))))) &&
+                  component.left<seed.right && component.right>seed.left));
+            bool strongGlyph=(boundedCardGlyph || compactSidecarGlyph) &&
                 m_flood.size()>=size_t((std::max)(3,ch/2)) &&
                 m_flood.size()*100>=size_t(cw)*ch*2 &&
-                m_flood.size()*100<=size_t(cw)*ch*75;
+                (m_flood.size()*100<=size_t(cw)*ch*75 ||
+                 (compactSidecarGlyph && m_flood.size()*100<=size_t(cw)*ch*100));
             if(strongGlyph) {
-                unsigned matchingColor=0;
+                unsigned matchingColor=0;bool sidecarLabelSeen=false;
                 for(int index:m_flood) {
                     const auto& value=m_nativeCardSamples[index];
                     matchingColor+=std::abs(int(value.chromaU)-inkU)<=32 &&
@@ -2420,11 +2519,14 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
                     if(row==evidence.sourceRows.end() || *row!=sy)continue;
                     const size_t pixel=size_t(row-evidence.sourceRows.begin())*w+sx/step;
                     const auto label=m_labels[pixel];
+                    sidecarLabelSeen=sidecarLabelSeen ||
+                        (sidecarNomination && label==sidecarNomination->label);
                     if((recoveredOwners[pixel] && recoveredOwners[pixel]!=selected+1) ||
                         (label && componentOwners[label] && componentOwners[label]!=lineIndices[selected]+1))
                         strongGlyph=false;
                 }
-                strongGlyph=strongGlyph && matchingColor*100>=m_flood.size()*90;
+                strongGlyph=strongGlyph && matchingColor*100>=m_flood.size()*90 &&
+                    (!compactSidecarGlyph || sidecarLabelSeen);
                 for(int other=0;other<lineCount && strongGlyph;++other)if(other!=selected) {
                     const auto& row=lineBoxes[other];
                     const int overlap=(std::min)(component.bottom,row.bottom*step)-
@@ -2544,7 +2646,10 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
             nativeCapture[selected]=Union(nativeCapture[selected],component);
             if(strongGlyph || terminalAttachedGlyph) {
                 recoveredRows[selected]=true;
-                if(strongGlyph) strongRecoveredRows[selected]=true;
+                if(strongGlyph && !compactSidecarGlyph)strongRecoveredRows[selected]=true;
+                if(compactSidecarGlyph)certifiedSidecarCapture[selected]=
+                    certifiedSidecarCapture[selected].Valid() ?
+                    Union(certifiedSidecarCapture[selected],component) : component;
                 if(terminalAttachedGlyph) certifiedTerminalCapture[selected]=
                     certifiedTerminalCapture[selected].Valid() ?
                     Union(certifiedTerminalCapture[selected],component) : component;
@@ -2562,7 +2667,17 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
                 }
             }
         };
-        for(int pass=0;pass<4 && nativeSamples<NativeSampleLimit;++pass) {
+        if(compactSidecarSearch) for(const auto& candidate:sidecarNominations) {
+            const int fringe=step+2;
+            const int scanLeft=(std::max)(roi.left,candidate.coarseBounds.left-fringe);
+            const int scanRight=(std::min)(roi.right,candidate.coarseBounds.right+fringe);
+            const int scanTop=(std::max)(roi.top,candidate.coarseBounds.top-fringe);
+            const int scanBottom=(std::min)(roi.bottom,candidate.coarseBounds.bottom+fringe);
+            for(int yy=scanTop;yy<scanBottom && nativeSamples<NativeSampleLimit;++yy)
+                for(int xx=scanLeft;xx<scanRight && nativeSamples<NativeSampleLimit;++xx)
+                    inspect(xx,yy);
+        }
+        if(!sidecarOnlySearch) for(int pass=0;pass<4 && nativeSamples<NativeSampleLimit;++pass) {
             const auto previous=nativeCapture[selected];
             const int left=(std::max)(roi.left,previous.left-NativeHop);
             const int right=(std::min)(roi.right,previous.right+NativeHop);
@@ -2588,7 +2703,13 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
         // Terminal ownership certifies its own sampled component, not every
         // ordinary attached fragment accumulated while exploring this row.
         // Keep the legacy strong-card extent when that independent route won.
-        const auto& r=strongRecoveredRows[i] ? nativeCapture[i] : certifiedTerminalCapture[i];
+        SubtitleBoxRect r{};
+        if(strongRecoveredRows[i])r=nativeCapture[i];
+        else {
+            if(certifiedTerminalCapture[i].Valid())r=certifiedTerminalCapture[i];
+            if(certifiedSidecarCapture[i].Valid())r=r.Valid()
+                ? Union(r,certifiedSidecarCapture[i]):certifiedSidecarCapture[i];
+        }
         lineBoxes[i]=Union(lineBoxes[i],{r.left/step,r.top/step,
             (r.right+step-1)/step,(r.bottom+step-1)/step});
         box=Union(box,lineBoxes[i]);
