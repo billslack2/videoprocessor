@@ -3610,7 +3610,7 @@ struct SubtitleShaderGpuFixture {
         SubtitleGeneratedGrayStyle style;style.blurPixels=30.0f;style.opacity=0.65f;
         style.maxLuminance=1.0f;style.borderOpacity=0.0f;style.borderWidth=0.0f;
         const auto render=[&](int sourceIndex) {
-            const auto pixels=GeneratedBackingSource(top,sourceIndex);
+            auto pixels=GeneratedBackingSource(top,sourceIndex);
             pl_tex_transfer_params upload{};upload.tex=inputTexture;upload.ptr=pixels.data();
             Assert::IsTrue(pl_tex_upload(device->gpu,&upload),L"generated backing source upload failed");
             const auto current=ReadPreparedRaster(input);
