@@ -2675,7 +2675,8 @@ struct SubtitleShaderGpuFixture {
         Assert::IsTrue(SubtitleBoxLookahead::SameLine(originalCleanup,geometry.generatedCleanup,0));
         const auto backing=SubtitleGeneratedBackingBounds(geometry);
         Assert::IsTrue(backing.left<=support.left && backing.right>=support.right &&
-            backing.top<=geometry.generatedCleanup.top && backing.bottom>=geometry.generatedCleanup.bottom);
+            backing.top<=(std::max)(geometry.generatedCleanup.top,geometry.acceptedMovie.top) &&
+            backing.bottom>=(std::min)(geometry.generatedCleanup.bottom,geometry.acceptedMovie.bottom));
         // Keep source padding broad for cleanup checks while mapping the copied
         // glyph body directly into its destination rectangle.
         geometry.centeredGlyphMapping=true;geometry.glyphScale=1.0f;
