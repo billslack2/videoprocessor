@@ -715,10 +715,11 @@ public:
                 g.glyphTranslateY=m_geometry.glyphTranslateY;
             }
         }
-        // Keep the stable cue envelope, including any newly accepted backing.
-        // Background growth does not re-decide the unchanged cue's glyph anchor.
-        g=CoverMeasuredSubtitleBacking(g);
+        // A same-cue box is the acquired drawing plan; cleanup cannot resize it.
+        if(!retainGlyphTransform)g=CoverMeasuredSubtitleBacking(g);
         if(retainGlyphTransform) {
+            g.destination=m_geometry.destination;
+            g.roundedCorners=m_geometry.roundedCorners;g.extendToBar=m_geometry.extendToBar;
             g.glyphTranslateX=m_geometry.glyphTranslateX;
             g.glyphTranslateY=m_geometry.glyphTranslateY;
         }

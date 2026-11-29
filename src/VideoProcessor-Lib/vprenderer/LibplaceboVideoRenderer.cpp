@@ -15325,8 +15325,6 @@ struct LibplaceboVideoRenderer::Impl
                     visiblePicture, activeSettings.subtitleMoveInset),
                     activeSettings.subtitleTextReductionPercent, safeSubtitlePadding,
                     activeSettings.subtitleRoundedCorners, activeSettings.subtitleFloatBackground);
-                move=subtitleLayoutAnchor.Consume(move,subtitleBoxResult,*subtitlePreview,
-                    safeSubtitlePadding,activeSettings.subtitleMoveInset,activeSettings.subtitleFloatBackground);
                 // Display backing width is independent of reduced letters. Keep
                 // both decorations outside the stable glyph/layout caches.
                 move=PreserveExtendedSubtitleBackingWidth(move,safeSubtitlePadding,
@@ -15408,6 +15406,10 @@ struct LibplaceboVideoRenderer::Impl
                 }
                 const bool estimatedCleanupApplied=ApplyCurrentSubtitleEstimatedCleanup(move,
                     subtitlePreview->current,subtitleIdentity);
+                // Final cue layout owns the drawn rectangle. All coverage/width
+                // preparation happens first; later measurements cannot resize it.
+                move=subtitleLayoutAnchor.Consume(move,subtitleBoxResult,*subtitlePreview,
+                    safeSubtitlePadding,activeSettings.subtitleMoveInset,activeSettings.subtitleFloatBackground);
                 const bool donorGeometryAvailable=subtitleDonorGeometry.Apply(move,
                     acceptedMovie,subtitleBoxResult,subtitlePreview->current);
                 if(!donorGeometryAvailable) {

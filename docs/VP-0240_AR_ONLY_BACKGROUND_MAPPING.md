@@ -1,21 +1,19 @@
-# AR-only subtitle background mapping trial
+# Accepted AR and stable local subtitle drawing
 
-Background sample coordinates and weights now depend only on the accepted native
-movie rectangle, source-space output point and configured fill mode. Captions,
-cleanup masks and donor-envelope metadata do not select or disable the mapping.
-Mirror folds the outer quarters into the movie's central half; stretch maps into
-that band upright; the two spatial modes use five fixed cross taps. Every tap is
-clamped inside accepted movie bounds. Gaussian preparation applies the same map
-throughout its input, avoiding a band-edge branch or mask-dependent switch.
+The central-half sampler introduced in d860 was rejected: it was stable but copied
+picture from the wrong place. Its destination-invariance test encoded the wrong
+contract. Restore the established local mirror/stretch/surround behavior and use
+the known final subtitle drawing rectangle as its reference, clipped to accepted
+AR bounds. Detector masks and backing confidence cannot resize that same-cue box
+or move its mirror. A genuinely changed drawing rectangle moves the mirror.
 
-This is an experimental approximation for the required near-top/bottom black-backed
-captions. The central band is not guaranteed clean for centered or unusually tall
-captions, and it cannot recover hidden detail. Main-picture pixels, glyph ownership,
-AR detection, native HDR analysis, capture queues and video scheduling are unchanged.
-The work ROI remains a globally aligned coverage optimization, not sampling authority.
+Keep configured rounded corners and glyph placement fixed for an established cue.
+Current source/capture/cleanup evidence remains current and separate. Unknown
+bounds may be estimated; known measured bounds and established cue placement are
+not unknown. The final layout owner runs after width and coverage preparation.
 
-The focused GPU test varies subtitle geometry directly, including empty and
-out-of-domain legacy donor metadata. It compares common repaired pixels, with blur
-on/off, and checks outside-picture poison, current-pixel updates and a true AR
-change. The original shader failed the invariance assertion in an executed reference
-run. Passing the replacement and live visual/timing qualification remain separate.
+Tests must assert exact same-cue box dimensions, glyph transform and corner policy,
+plus exact reflected source coordinates using recognizable image rows/columns.
+Pixel invariance alone is insufficient: a stable but wrongly located image fails.
+The RC6 source tag is a rendering reference, not a verified pin for the viewer's
+previous working package. No AR detector, native HDR or video-wait changes.

@@ -211,9 +211,24 @@ hard-cut expansion. Verify the submitted crop and caption preservation.
 
 ## Stable subtitle background mapping
 
-Reconstruction sample positions and weights must be functions of current pixel
-coordinates, acceptedMovie and the configured fill mode only. Subtitle masks,
-glyphs, cleanup bounds and cue history may control coverage, never the mapping.
+Reconstruction uses the established LOCAL fill relative to the known, stable
+final subtitle drawing rectangle, clipped to acceptedMovie. Fixed AR plus fixed
+planned drawing geometry must produce the same sampling as detector measurements
+change. A genuinely changed planned rectangle must move its local mirror too.
+Do not replace local drawing with an arbitrary central/global donor band.
 Regress geometry changes directly, not only a tracker that hides those changes.
 Any shader geometry contract change must also update the production bootstrap
 and pass its actual Compile smoke before handing off a runnable build.
+
+## Same-cue subtitle drawing is fixed
+
+- Hard user requirement: an established subtitle cue keeps the same output box
+  size, position, glyph transform and rounded-corner treatment. Backing confidence,
+  cleanup estimates and changing measurements must not resize/recenter that box.
+- Preserve the established local drawing/mirror behavior. Feed accepted AR bounds
+  into that renderer as picture limits; do not substitute a central/global donor
+  band or invent another reconstruction policy. Use the known planned draw area.
+- Known measured subtitle/backing bounds take priority. Estimate only unknown
+  bounds; an already established same-cue output box is not unknown.
+- Regress exact output rectangles and local reflected source coordinates, not
+  just pixel stability under an arbitrarily changed drawing location.

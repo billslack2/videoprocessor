@@ -617,10 +617,10 @@ public:
         auto candidate=first;candidate.generatedCleanup={190,300,440,315};candidate.extendToBar=true;
         candidate.glyphTranslateX+=20;
         const auto held=anchor.Consume(candidate,text,p,{},15,true);
-        Assert::IsTrue(held.extendToBar);
+        Assert::AreEqual(acquired.extendToBar,held.extendToBar);
         Assert::AreEqual(acquired.glyphTranslateX,held.glyphTranslateX);
-        Assert::IsTrue(held.destination.right>=452,
-            L"confirmed cleanup intrusion expands the background with a margin, without moving glyphs");
+        Assert::IsTrue(SubtitleBoxLookahead::SameLine(acquired.destination,held.destination,0),
+            L"fresh cleanup cannot resize the acquired same-cue display box");
         Assert::AreEqual(440,held.generatedCleanup.right,
             L"intrusion proof still grants the exact wider cleanup footprint");
     }
@@ -712,8 +712,9 @@ public:
             Assert::IsTrue(SubtitleBoxLookahead::SameLine(fresh.source,covered.source,0));
             Assert::IsTrue(SubtitleBoxLookahead::SameLine(fresh.pictureCapture,covered.pictureCapture,0));
             Assert::IsTrue(SubtitleBoxLookahead::SameLine(fresh.generatedCleanup,covered.generatedCleanup,0));
-            Assert::IsTrue(covered.destination.left<=148 && covered.destination.right>=472);
-            Assert::IsTrue(top?covered.destination.bottom>=102:covered.destination.top<=258);
+            Assert::IsTrue(SubtitleBoxLookahead::SameLine(first.destination,covered.destination,0));
+            Assert::AreEqual(first.roundedCorners,covered.roundedCorners);
+            Assert::AreEqual(first.extendToBar,covered.extendToBar);
             auto local=fresh;local.backgroundGuarded=false;local.source.left-=2;
             local.cleanupLimit=local.generatedCleanup;
             local.layoutCoverage={0,45,640,315};
@@ -2584,6 +2585,46 @@ struct SubtitleShaderGpuFixture {
                 L"the adjacent live picture remains untouched");
         }
     }
+    void VerifyKnownDrawBoxLocalMirror() {
+        std::vector<uint8_t> pixels(64*64*4,255);
+        for(int y=0;y<64;++y)for(int x=0;x<64;++x) {
+            const size_t i=size_t(y*64+x)*4;
+            pixels[i]=uint8_t(y*3);pixels[i+1]=uint8_t(((x/4+y/4)%2)?192:64);pixels[i+2]=uint8_t(30+x);
+        }
+        pl_tex_transfer_params upload{};upload.tex=inputTexture;upload.ptr=pixels.data();
+        Assert::IsTrue(pl_tex_upload(device->gpu,&upload));
+        auto g=Geometry();g.acceptedMovie={8,8,56,56};g.destination={8,36,56,52};
+        g.source=g.content={20,44,44,60};g.glyphLines[0]=g.content;g.pictureCapture={};
+        g.generatedCleanup={8,36,56,56};g.generatedCleanupExclusion={};g.donorExclusion={};
+        g.pictureTop=0;g.pictureBottom=64;g.fromTopBar=false;
+        SubtitleGeneratedGrayStyle style;style.opacity=0;style.blurPixels=0;style.maxLuminance=1;
+        const auto render=[&](const SubtitleCutPasteGeometry& geometry,int mode) {
+            Assert::IsTrue(BindSubtitleCutPasteHook(hook,geometry,5,input.color.transfer,style,mode,SubtitleCompositionPhase::CleanupOnly));
+            pl_frame clean{};Assert::IsTrue(ComposeSubtitleBeforeCrop(preparation,device->gpu,input,hook,&cleanTexture,clean));
+            auto target=input;target.planes[0].texture=allOutput;auto params=pl_render_fast_params;params.dither_params=nullptr;
+            Assert::IsTrue(pl_render_image(renderer,&clean,&target,&params));
+            return Pixel(ReadLinear(allOutput),32,44);
+        };
+        std::array<float,4> mirror{};
+        for(int mode:{0,1,2,3}) {
+            const auto known=render(g,mode);if(mode==0)mirror=known;
+            auto noisy=g;noisy.source={2,28,62,63};noisy.content={12,40,52,54};noisy.glyphLines[0]=noisy.content;
+            noisy.pictureCapture=noisy.content;noisy.sourceSupportRequired=true;
+            noisy.generatedCleanup={12,38,52,55};noisy.generatedCleanupExclusion={1,20,63,63};
+            noisy.donorExclusion={0,0,64,64};noisy.pictureTop=3;noisy.pictureBottom=61;
+            const auto unchanged=render(noisy,mode);
+            for(int c=0;c<3;++c)Assert::IsTrue(std::abs(known[c]-unchanged[c])<0.004f,
+                L"fixed accepted movie and known draw box must ignore changing masks, glyph bounds and donor estimates");
+        }
+        // RC6-family bottom mirror: knownTop36 => safeEdge34; at y44.5,
+        // sourceY=2*34-44.5-1=22.5, exactly native row22 (not a global band).
+        Assert::IsTrue(std::abs(mirror[0]-66.0f/255.0f)<0.008f);
+        Assert::IsTrue(std::abs(mirror[1]-192.0f/255.0f)<0.008f);
+        auto moved=g;moved.destination.top=32;const auto local=render(moved,0);
+        // Moving the known top to32 gives safe30 and native row14.
+        Assert::IsTrue(std::abs(local[0]-42.0f/255.0f)<0.008f);
+        Assert::IsTrue(std::abs(local[0]-mirror[0])>0.05f);
+    }
     void VerifyAcceptedMoviePoisonAndStableDonors() {
         const SubtitleBoxRect movie{7,8,55,56};
         for(bool top:{false,true})for(int fill:{0,1,2,3})for(float blur:{0.0f,4.0f}) {
@@ -2600,7 +2641,7 @@ struct SubtitleShaderGpuFixture {
             auto g=Geometry();g.acceptedMovie=movie;g.pictureTop=8;g.pictureBottom=56;
             g.source=mirror({16,46,48,62});g.content=g.glyphLines[0]=mirror({24,48,40,54});
             g.destination=mirror({18,44,46,54});g.generatedCleanup=mirror({16,46,48,56});
-            g.donorExclusion=g.generatedCleanup;g.generatedCleanupExclusion=g.generatedCleanup;g.donorFromTop=top;
+            g.donorExclusion=g.generatedCleanup;g.generatedCleanupExclusion=g.generatedCleanup;g.donorFromTop=top;g.fromTopBar=top;
             SubtitleGeneratedGrayStyle style;style.blurPixels=blur;style.opacity=0;
             const auto draw=[&](const SubtitleCutPasteGeometry& geometry,int sampleX=32,int sampleY=-1) {
                 Assert::IsTrue(BindSubtitleCutPasteHook(hook,geometry,5,input.color.transfer,style,fill,SubtitleCompositionPhase::CleanupOnly));
@@ -2617,12 +2658,12 @@ struct SubtitleShaderGpuFixture {
                 changed.generatedCleanup=mirror(variant%2?SubtitleBoxRect{12,44,52,56}:SubtitleBoxRect{24,48,40,54});
                 changed.generatedCleanupExclusion=changed.generatedCleanup;
                 changed.source=mirror({10,40,54,63});changed.content=changed.glyphLines[0]=mirror({26,48,38,54});
-                changed.pictureCapture=changed.content;changed.destination=mirror({14,42,50,55});
+                changed.pictureCapture=changed.content; // Known drawn destination stays fixed.
                 changed.pictureTop=3;changed.pictureBottom=61;
                 for(int x:{28,32,36})for(int y:{49,50,51}) {
                     const int sy=top?63-y:y;const auto expected=draw(g,x,sy),result=draw(changed,x,sy);
                     for(int c=0;c<3;++c)Assert::IsTrue(std::abs(expected[c]-result[c])<0.004f,
-                        L"Same movie pixels and accepted AR must produce identical background despite subtitle geometry changes");
+                        L"Same movie and known drawn box must produce identical background despite source/mask estimate changes");
                 }
             }
             upload(1);const auto poison=draw(g);
@@ -2630,9 +2671,9 @@ struct SubtitleShaderGpuFixture {
             upload(2);const auto current=draw(g);float difference=0;
             for(int c=0;c<3;++c)difference=(std::max)(difference,std::abs(reference[c]-current[c]));
             Assert::IsTrue(difference>0.03f,L"Mapping must use current movie pixels, never cached picture");
-            upload(0);auto ar=g;ar.acceptedMovie={4,4,60,52};const auto moved=draw(ar);difference=0;
+            upload(0);auto ar=g;ar.acceptedMovie=top?SubtitleBoxRect{4,8,60,28}:SubtitleBoxRect{4,36,60,56};const auto moved=draw(ar);difference=0;
             for(int c=0;c<3;++c)difference=(std::max)(difference,std::abs(reference[c]-moved[c]));
-            Assert::IsTrue(difference>0.002f,L"A true accepted movie change must update the mapping");
+            Assert::IsTrue(difference>0.002f,L"An accepted movie boundary crossing the local donor must clamp its sampled point");
             auto missing=g;missing.acceptedMovie={};Assert::IsFalse(BindSubtitleCutPasteHook(hook,missing,5,input.color.transfer,style,fill));
         }
     }
@@ -3690,6 +3731,9 @@ public:
     TEST_METHOD(MeasuredBackingIsCoveredByActualBlackAndReconstructionGpuLayers) {
         SubtitleShaderGpuFixture rgb(PL_COLOR_TRC_SRGB);
         rgb.Run(3,false,true,true);rgb.Run(5,false,true,true);
+    }
+    TEST_METHOD(KnownDrawBoxLocalMirrorUsesExpectedNearbyStripe) {
+        SubtitleShaderGpuFixture gpu;gpu.VerifyKnownDrawBoxLocalMirror();
     }
     TEST_METHOD(AcceptedMovieDonorsRejectPoisonAndRemainStableAcrossMaskShrink) {
         SubtitleShaderGpuFixture gpu;gpu.VerifyAcceptedMoviePoisonAndStableDonors();
