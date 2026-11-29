@@ -545,191 +545,53 @@ float subtitleGlyphAlpha(vec3 rgb) {
     float nearNeutral=1.0-smoothstep(0.10,0.28,hi-lo);
     return smoothstep(0.15,0.50,lo)*nearNeutral;
 }
-// Replace only the old subtitle footprint inside the picture. Stretch samples
-// an upright strip outside all measured card and glyph bounds; mirror remains
-// the fallback. Preserve the black bar and feather the footprint's edges.
-float subtitleSafeDonorEdge(bool fromTop) {
-    return clamp((fromTop ? donor_bottom+2.0 : donor_top-2.0),movie_top,movie_bottom);
-}
-float subtitleSafeDonorLeft() { return donor_left; }
-float subtitleSafeDonorRight() { return donor_right; }
 )GLSL";
     static const char commonMiddle[]=R"GLSL(
-bool subtitleStretchAvailable() {
-    bool fromTop=donor_from_top>0.5;
-    float height=movie_bottom-movie_top;
-    float safeEdge=subtitleSafeDonorEdge(fromTop);
-    float clean=fromTop ? movie_bottom-safeEdge : safeEdge-movie_top;
-    float edgeGap=fromTop ? donor_top-movie_top : movie_bottom-donor_bottom;
-    float donorGap=fromTop ? safeEdge-donor_bottom : donor_top-safeEdge;
-    float fillHeight=min(movie_bottom,donor_bottom)-
-        max(movie_top,donor_top);
-    return cleanup_fill_mode>0.5 && cleanup_fill_mode<1.5 && height>1.0 && fillHeight>2.0 &&
-        clean>=0.5*height && edgeGap<=0.1*height &&
-        donorGap<=max(64.0,2.0*fillHeight) &&
-        donor_right>donor_left &&
-        donor_bottom>donor_top;
+// Fixed accepted-movie donor policy for near-top/bottom black-backed captions.
+// The central half is the donor band. Caption masks, glyphs, inferred backing,
+// cue history and detector planes never change coordinates or kernel weights.
+// Central-band captions are outside this policy's supported placement contract.
+vec4 subtitleMovieDonorBounds() {
+    float height=max(movie_bottom-movie_top,1.0);
+    float low=min(movie_bottom-0.5,movie_top+0.25*height+0.5);
+    float high=max(low,movie_top+0.75*height-0.5);
+    return vec4(movie_left+0.5,low,movie_right-0.5,high);
 }
-vec3 subtitleStretchedPicture(vec2 p) {
-    bool fromTop=donor_from_top>0.5;
-    float fillTop=max(movie_top,donor_top);
-    float fillBottom=min(movie_bottom,donor_bottom);
-    float fillHeight=max(fillBottom-fillTop,1.0);
-    float safeEdge=subtitleSafeDonorEdge(fromTop);
-    float clean=fromTop ? movie_bottom-safeEdge : safeEdge-movie_top;
-    float donorHeight=min(clean,min(fillHeight,max(8.0,0.65*fillHeight)));
-    float fraction=clamp((p.y-fillTop)/fillHeight,0.0,1.0);
-    float edgeY=fromTop ? safeEdge+0.5 : safeEdge-0.5;
-    float startY=fromTop ? edgeY : edgeY-donorHeight;
-    float sampleY=clamp(startY+fraction*donorHeight,movie_top+0.5,movie_bottom-0.5);
-    float x=clamp(p.x,movie_left+0.5,movie_right-0.5);
-    vec3 stretched=subtitleLinear(HOOKED_tex(vec2(x,sampleY)*HOOKED_pt).rgb);
-    vec3 edge=subtitleLinear(HOOKED_tex(vec2(x,edgeY)*HOOKED_pt).rgb);
-    float fromEdge=fromTop ? fillBottom-p.y : p.y-fillTop;
-    return mix(edge,stretched,smoothstep(0.0,min(20.0,0.25*fillHeight),fromEdge));
-}
-// Bounded spatial reconstruction: at most two samples per usable edge.
-// Both taps remain beyond ALL removal/glyph bounds. Blend in linear light;
-// the outer edge gets most weight so it joins its neighbouring real picture.
-// No frame history, search iterations, or geometry-specific shader source.
-vec3 subtitleSurroundingPicture(vec2 p) {
-    vec4 edges=vec4(subtitleSafeDonorLeft()-1.5,subtitleSafeDonorRight()+1.5,
-        subtitleSafeDonorEdge(false)-0.5,subtitleSafeDonorEdge(true)+0.5);
-    vec3 sum=vec3(0.0);float weights=0.0;
-    // Uniform loop bound (always eight in this mode) keeps texture sampling
-    // and transfer decoding at ONE compiled call site, not eight expanded ones.
-    int count=4*int(clamp(cleanup_fill_mode,0.0,2.0));
-    for(int tap=0;tap<count;tap++) {
-        int side=tap/2;bool mirrored=(tap-2*side)!=0;
-        vec2 edge=p,dir=vec2(0.0);float d=0.0,available=-1.0;
-        if(side==0) {
-            edge.x=edges.x;dir.x=-1.0;d=p.x-donor_left;available=edges.x-(movie_left+0.5);
-        } else if(side==1) {
-            edge.x=edges.y;dir.x=1.0;d=donor_right-p.x;available=movie_right-0.5-edges.y;
-        } else if(side==2) {
-            edge.y=edges.z;dir.y=-1.0;d=p.y-donor_top;available=edges.z-movie_top-0.5;
-        } else {
-            edge.y=edges.w;dir.y=1.0;d=donor_bottom-p.y;available=movie_bottom-0.5-edges.w;
-        }
-        if(available<0.0)continue;
-        edge=clamp(edge,vec2(movie_left+0.5,movie_top+0.5),vec2(movie_right-0.5,movie_bottom-0.5));
-        d=max(0.0,d);float w=1.0/((d+2.0)*(d+2.0));
-        w*=mirrored?0.35:0.65;
-        vec2 donor=edge+dir*min(available,(mirrored?1.0:0.35)*d);
-        sum+=w*subtitleLinear(HOOKED_tex(clamp(donor,vec2(movie_left+0.5,movie_top+0.5),
-            vec2(movie_right-0.5,movie_bottom-0.5))*HOOKED_pt).rgb);weights+=w;
-    }
-    return weights>0.0 ? sum/weights : vec3(0.0);
-}
-// Fixed, current-frame reconstruction. Donor positions and normalized weights
-// depend only on geometry, never on image gradients or color comparisons. This
-// keeps small frame changes from moving the sampling pattern and causing shimmer.
-vec3 subtitleStableSurroundingPicture(vec2 p) {
-    vec4 edges=vec4(subtitleSafeDonorLeft()-1.5,subtitleSafeDonorRight()+1.5,
-        subtitleSafeDonorEdge(false)-0.5,subtitleSafeDonorEdge(true)+0.5);
-    vec2 lo=vec2(movie_left+0.5,movie_top+0.5),hi=vec2(movie_right-0.5,movie_bottom-0.5);
-    float seam=clamp(0.20*min(donor_right-donor_left,
-        donor_bottom-donor_top),6.0,20.0);
-    vec3 sum=vec3(0.0);float weights=0.0;
-    int count=2*int(clamp(cleanup_fill_mode,0.0,2.0));
-    for(int side=0;side<count;side++) {
-        vec2 edge=p,dir=vec2(0.0);float d=0.0,available=-1.0;
-        if(side==0) {
-            edge.x=edges.x;dir.x=-1.0;d=p.x-donor_left;available=edges.x-(movie_left+0.5);
-        } else if(side==1) {
-            edge.x=edges.y;dir.x=1.0;d=donor_right-p.x;available=movie_right-0.5-edges.y;
-        } else if(side==2) {
-            edge.y=edges.z;dir.y=-1.0;d=p.y-donor_top;available=edges.z-movie_top-0.5;
-        } else {
-            edge.y=edges.w;dir.y=1.0;d=donor_bottom-p.y;available=movie_bottom-0.5-edges.w;
-        }
-        if(available<0.0)continue;
-        edge=clamp(edge,lo,hi);d=max(0.0,d);
-        vec2 tangent=vec2(-dir.y,dir.x);
-        float radius=min(2.0,0.25*d);
-        vec3 boundary=vec3(0.0),filled=vec3(0.0);
-        // One transfer-decoding site, five fixed taps per available edge.
-        // Positive, normalized weights make this a non-amplifying linear
-        // operator in scene light while the accepted geometry is unchanged.
-        int taps=2*int(clamp(cleanup_fill_mode,0.0,2.0))+1;
-        for(int tap=0;tap<taps;tap++) {
-            vec2 donor=edge;
-            if(tap==1)donor-=tangent*radius;
-            else if(tap==2)donor+=tangent*radius;
-            else if(tap>=3)donor+=dir*min(available,(tap==3?0.35:1.0)*d);
-            vec3 color=subtitleLinear(HOOKED_tex(clamp(donor,lo,hi)*HOOKED_pt).rgb);
-            if(tap<3)boundary+=(tap==0?0.5:0.25)*color;
-            else filled+=(tap==3?0.65:0.35)*color;
-        }
-        // A slightly wider transition joins the clean boundary to the fixed
-        // interior fill. Never blend the original subtitle/card pixels back in.
-        filled=mix(boundary,filled,smoothstep(0.0,seam,d));
-        float w=1.0/((d+0.5)*(d+0.5));
-        sum+=w*filled;weights+=w;
-    }
-    return weights>0.0 ? sum/weights : vec3(0.0);
+vec2 subtitleMovieDonorPoint(vec2 p,bool mirror) {
+    float height=max(movie_bottom-movie_top,1.0);
+    float u=clamp((p.y-movie_top)/height,0.0,1.0);
+    // Mirror folds the outer quarters into the central half. Stretch keeps
+    // the source upright and maps the full movie height into that same band.
+    float v=mirror ? (u<0.25 ? 0.5-u : u>0.75 ? 1.5-u : u) : 0.25+0.5*u;
+    vec4 bounds=subtitleMovieDonorBounds();
+    return clamp(vec2(p.x,movie_top+v*height),bounds.xy,bounds.zw);
 }
 vec3 subtitleGeneratedRawFill(vec2 p) {
     if(p.x<movie_left || p.x>=movie_right || p.y<movie_top || p.y>=movie_bottom)return vec3(0.0);
-    if(donor_right<=donor_left || donor_bottom<=donor_top)
-        return subtitleLinear(HOOKED_tex(p*HOOKED_pt).rgb);
-    if(cleanup_fill_mode>2.5) return subtitleStableSurroundingPicture(p);
-    if(cleanup_fill_mode>1.5) return subtitleSurroundingPicture(p);
-    bool fromTop=donor_from_top>0.5;
-    float safeEdge=subtitleSafeDonorEdge(fromTop);
-    bool stretched=subtitleStretchAvailable();
-    bool mirrorAvailable=fromTop ? safeEdge<movie_bottom-1.0 : safeEdge>movie_top+1.0;
-    vec3 filled=vec3(0.0);
-    if(stretched) filled=subtitleStretchedPicture(p);
-    else if(mirrorAvailable) {
-        float sampleY=fromTop
-            ? clamp(2.0*safeEdge-p.y,safeEdge+0.5,movie_bottom-0.5)
-            : clamp(2.0*safeEdge-p.y-1.0,movie_top+0.5,safeEdge-0.5);
-        filled=subtitleLinear(HOOKED_tex(vec2(clamp(p.x,movie_left+0.5,movie_right-0.5),sampleY)*HOOKED_pt).rgb);
+    bool spatial=cleanup_fill_mode>1.5;
+    bool mirror=cleanup_fill_mode<0.5 || spatial;
+    vec2 donor=subtitleMovieDonorPoint(p,mirror);
+    if(!spatial)return subtitleLinear(HOOKED_tex(donor*HOOKED_pt).rgb);
+    vec4 bounds=subtitleMovieDonorBounds();
+    vec3 sum=vec3(0.0);
+    // Five fixed native-pixel cross taps. Mode2 uses equal weights; mode3
+    // favours the centre. Larger blur remains the configured Gaussian pass.
+    for(int tap=0;tap<5;++tap) {
+        vec2 offset=vec2(0.0);
+        if(tap==1)offset=vec2(-1.0,0.0);
+        else if(tap==2)offset=vec2(1.0,0.0);
+        else if(tap==3)offset=vec2(0.0,-1.0);
+        else if(tap==4)offset=vec2(0.0,1.0);
+        float weight=cleanup_fill_mode>2.5 ? (tap==0?0.5:0.125) : 0.2;
+        vec2 samplePos=clamp(donor+offset,bounds.xy,bounds.zw);
+        sum+=weight*subtitleLinear(HOOKED_tex(samplePos*HOOKED_pt).rgb);
     }
-    float donorLeft=subtitleSafeDonorLeft()-1.5;
-    float donorRight=subtitleSafeDonorRight()+1.5;
-    bool hasLeft=donorLeft>=movie_left+0.5;
-    bool hasRight=donorRight<=movie_right-0.5;
-    if(!hasLeft && !hasRight) return filled;
-    vec3 a=filled,b=filled;
-    if(hasLeft) a=subtitleLinear(HOOKED_tex(vec2(donorLeft,p.y)*HOOKED_pt).rgb);
-    if(hasRight) b=subtitleLinear(HOOKED_tex(vec2(donorRight,p.y)*HOOKED_pt).rgb);
-    if(!hasLeft) a=b;
-    if(!hasRight) b=a;
-    vec3 side=mix(a,b,clamp((p.x-donor_left)/max(donor_right-donor_left,1.0),0.0,1.0));
-    if(!stretched && !mirrorAvailable)return side;
-    float edge=min(p.x-donor_left,donor_right-p.x);
-    return mix(side,filled,smoothstep(0.0,24.0,edge)*(fromTop ? step(donor_bottom+1.0,movie_bottom) : step(movie_top+1.0,donor_top)));
+    return sum;
 }
-// Backdrop sampling is separate from source erasure. A current glyph in an
-// encoded bar still lies inside the Gaussian halo of the relocated backing.
-// Exclude its bilinear footprint without expanding any cleanup/crop authority.
-bool subtitleBackdropGlyphTouchesRect(vec2 p,vec4 line) {
-    vec2 lo=max(line.xy,vec2(picture_capture_left,picture_capture_top));
-    vec2 hi=min(line.zw,vec2(picture_capture_right,picture_capture_bottom));
-    return hi.x>lo.x && hi.y>lo.y && p.x>lo.x-0.5 && p.x<hi.x+0.5 &&
-        p.y>lo.y-0.5 && p.y<hi.y+0.5;
-}
-bool subtitleBackdropTouchesGlyph(vec2 p) {
-    return source_support_required>0.5 &&
-        (subtitleBackdropGlyphTouchesRect(p,vec4(glyph_0_left,glyph_0_top,glyph_0_right,glyph_0_bottom)) ||
-         subtitleBackdropGlyphTouchesRect(p,vec4(glyph_1_left,glyph_1_top,glyph_1_right,glyph_1_bottom)) ||
-         subtitleBackdropGlyphTouchesRect(p,vec4(glyph_2_left,glyph_2_top,glyph_2_right,glyph_2_bottom)));
-}
-// Reconstruct first, then filter the combined real/generated scene. Testing
-// the footprint as well as the center prevents bilinear samples just outside
-// a card edge from pulling its black backing or glyphs into the overlay.
 vec3 subtitleCleanBackdropSample(vec2 p) {
-    p=clamp(p,vec2(movie_left+0.5,movie_top+0.5),vec2(movie_right-0.5,movie_bottom-0.5));
-    // The sampling veto remains stable when the current erasure mask shrinks.
-    // Include bilinear support so old-only veto fringes cannot enter a blur.
-    bool donor=donor_right>donor_left && donor_bottom>donor_top &&
-        p.x>donor_left-0.5 && p.x<donor_right+0.5 &&
-        p.y>donor_top-0.5 && p.y<donor_bottom+0.5;
-    if(donor || subtitleCleanupTouchesSample(p) || subtitleBackdropTouchesGlyph(p))
-        return subtitleGeneratedRawFill(p);
-    return subtitleLinear(HOOKED_tex(p*HOOKED_pt).rgb);
+    // Apply the same continuous AR-only map throughout the Gaussian input.
+    return subtitleGeneratedRawFill(clamp(p,vec2(movie_left+0.5,movie_top+0.5),
+        vec2(movie_right-0.5,movie_bottom-0.5)));
 }
 vec3 subtitleCappedBacking(vec3 backing) {
     float luminance=dot(backing,vec3(0.2126,0.7152,0.0722));
@@ -1129,8 +991,7 @@ inline bool BindSubtitleCutPasteHook(const pl_hook* hook,
     const auto& movie=geometry.acceptedMovie;
     const auto& donor=geometry.donorExclusion;
     if(geometry.valid && (backgroundMode==3 || backgroundMode==5) &&
-        (!movie.Valid() || (donor.Valid() && (donor.left<movie.left || donor.right>movie.right ||
-         donor.top<movie.top || donor.bottom>movie.bottom))))return false;
+        !movie.Valid())return false;
     static const char* names[]={"enabled","composition_phase","source_left","source_top","source_right","source_bottom",
         "destination_left","destination_top","destination_right","destination_bottom","background_mode",
         "glyph_scale","glyph_translate_x","glyph_translate_y","panel_flags",

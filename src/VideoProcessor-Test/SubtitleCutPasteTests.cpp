@@ -2581,60 +2581,55 @@ struct SubtitleShaderGpuFixture {
         }
     }
     void VerifyAcceptedMoviePoisonAndStableDonors() {
-        const SubtitleBoxRect movie{8,16,56,48};
-        for(bool top:{false,true})for(bool support:{false,true})for(int fill:{0,1,2,3}) {
-            const auto mirror=[&](SubtitleBoxRect r) {return top?SubtitleBoxRect{r.left,64-r.bottom,r.right,64-r.top}:r;};
-            auto g=Geometry();g.pictureTop=0;g.pictureBottom=64;g.acceptedMovie=movie;
-            g.source=mirror({8,30,56,60});g.content=mirror({24,34,40,42});g.glyphLines[0]=g.content;
-            g.generatedCleanup=mirror({8,30,56,48});g.generatedCleanupExclusion={};
-            g.destination=mirror({20,18,44,28});g.fromTopBar=top;g.sourceSupportRequired=support;
-            SubtitleBoxObservation current;current.width=current.height=64;current.identity={1,1,1,1000,2,3,4,5};
-            SubtitleBoxResult text;text.detected=true;text.cue=1;SubtitleDonorGeometryTracker tracker;
-            Assert::IsTrue(tracker.Apply(g,movie,text,current));const auto veto=g.donorExclusion;
-            auto shrunk=g;shrunk.source=shrunk.generatedCleanup=mirror({16,34,48,48});
-            shrunk.content=mirror({24,36,40,42});shrunk.glyphLines[0]=shrunk.content;
-            shrunk.generatedCleanupExclusion={};shrunk.pictureTop=20;shrunk.pictureBottom=44;
-            ++current.identity.acceptedSequence;Assert::IsTrue(tracker.Apply(shrunk,movie,text,current));
-            Assert::AreEqual(veto.top,shrunk.donorExclusion.top);Assert::AreEqual(veto.left,shrunk.donorExclusion.left);
-            SubtitleGeneratedGrayStyle style;style.blurPixels=4;style.opacity=0;
-            std::array<float,4> reference{};
-            for(int scene=0;scene<3;++scene) {
-                std::vector<uint8_t> pixels(64*64*4,255);
-                for(int y=0;y<64;++y)for(int x=0;x<64;++x) {
-                    const size_t i=size_t(y*64+x)*4;
-                    const bool inside=x>=movie.left && x<movie.right && y>=movie.top && y<movie.bottom;
-                    const bool oldOnly=x>=veto.left && x<veto.right && y>=veto.top && y<veto.bottom &&
-                        !(x>=shrunk.generatedCleanup.left && x<shrunk.generatedCleanup.right &&
-                          y>=shrunk.generatedCleanup.top && y<shrunk.generatedCleanup.bottom);
-                    for(int c=0;c<3;++c) {
-                        int value=60+((x*3+y*5+c*23)%100);
-                        if(!inside || oldOnly)value=scene==0?0:(c==1?0:255);
-                        else if(scene==2 && !(x>=veto.left && x<veto.right && y>=veto.top && y<veto.bottom))
-                            value=c==1?240:10; // independently advancing current movie donors
-                        pixels[i+c]=uint8_t(value);
-                    }
+        const SubtitleBoxRect movie{7,8,55,56};
+        for(bool top:{false,true})for(int fill:{0,1,2,3})for(float blur:{0.0f,4.0f}) {
+            std::vector<uint8_t> pixels(64*64*4,255);
+            const auto upload=[&](int scene) {
+                for(int y=0;y<64;++y)for(int x=0;x<64;++x)for(int c=0;c<3;++c) {
+                    const bool inside=x>=7 && x<55 && y>=8 && y<56;
+                    pixels[size_t(y*64+x)*4+c]=uint8_t(!inside?(scene==1?255:0):
+                        scene==2?(c==1?230:20):40+(x*3+y*5+c*17)%120);
                 }
-                pl_tex_transfer_params upload{};upload.tex=inputTexture;upload.ptr=pixels.data();
-                Assert::IsTrue(pl_tex_upload(device->gpu,&upload));
-                const auto& geometry=scene==0?g:shrunk;
-                Assert::IsTrue(BindFixtureHook(hook,geometry,5,input.color.transfer,style,fill,SubtitleCompositionPhase::CleanupOnly));
+                pl_tex_transfer_params t{};t.tex=inputTexture;t.ptr=pixels.data();Assert::IsTrue(pl_tex_upload(device->gpu,&t));
+            };
+            const auto mirror=[&](SubtitleBoxRect r){return top?SubtitleBoxRect{r.left,64-r.bottom,r.right,64-r.top}:r;};
+            auto g=Geometry();g.acceptedMovie=movie;g.pictureTop=8;g.pictureBottom=56;
+            g.source=mirror({16,46,48,62});g.content=g.glyphLines[0]=mirror({24,48,40,54});
+            g.destination=mirror({18,44,46,54});g.generatedCleanup=mirror({16,46,48,56});
+            g.donorExclusion=g.generatedCleanup;g.generatedCleanupExclusion=g.generatedCleanup;g.donorFromTop=top;
+            SubtitleGeneratedGrayStyle style;style.blurPixels=blur;style.opacity=0;
+            const auto draw=[&](const SubtitleCutPasteGeometry& geometry,int sampleX=32,int sampleY=-1) {
+                Assert::IsTrue(BindSubtitleCutPasteHook(hook,geometry,5,input.color.transfer,style,fill,SubtitleCompositionPhase::CleanupOnly));
                 pl_frame clean{};Assert::IsTrue(ComposeSubtitleBeforeCrop(preparation,device->gpu,input,hook,&cleanTexture,clean));
-                auto target=input;target.planes[0].texture=allOutput;
-                auto params=pl_render_fast_params;params.dither_params=nullptr;
+                auto target=input;target.planes[0].texture=allOutput;auto params=pl_render_fast_params;params.dither_params=nullptr;
                 Assert::IsTrue(pl_render_image(renderer,&clean,&target,&params));
-                const auto output=ReadLinear(allOutput);const auto sample=Pixel(output,32,top?27:36);
-                if(scene==0)reference=sample;
-                else if(scene==1)for(int c=0;c<3;++c)
-                    Assert::IsTrue(std::abs(reference[c]-sample[c])<0.004f,
-                        L"raw subtitle planes, mask shrink and poison outside accepted movie/inside old veto must not change donors");
-                else {
-                    float change=0;for(int c=0;c<3;++c)change=(std::max)(change,std::abs(reference[c]-sample[c]));
-                    Assert::IsTrue(change>0.03f,L"stable geometry must still sample advancing current movie pixels");
+                return Pixel(ReadLinear(allOutput),sampleX,sampleY<0?(top?13:50):sampleY);
+            };
+            upload(0);const auto reference=draw(g);
+            for(int variant=0;variant<6;++variant) {
+                auto changed=g;
+                changed.donorExclusion=variant==0?SubtitleBoxRect{}:mirror(variant%2?SubtitleBoxRect{10,38,54,56}:SubtitleBoxRect{24,48,40,54});
+                if(variant==5)changed.donorExclusion={0,0,64,64};
+                changed.generatedCleanup=mirror(variant%2?SubtitleBoxRect{12,44,52,56}:SubtitleBoxRect{24,48,40,54});
+                changed.generatedCleanupExclusion=changed.generatedCleanup;
+                changed.source=mirror({10,40,54,63});changed.content=changed.glyphLines[0]=mirror({26,48,38,54});
+                changed.pictureCapture=changed.content;changed.destination=mirror({14,42,50,55});
+                changed.pictureTop=3;changed.pictureBottom=61;
+                for(int x:{28,32,36})for(int y:{49,50,51}) {
+                    const int sy=top?63-y:y;const auto expected=draw(g,x,sy),result=draw(changed,x,sy);
+                    for(int c=0;c<3;++c)Assert::IsTrue(std::abs(expected[c]-result[c])<0.004f,
+                        L"Same movie pixels and accepted AR must produce identical background despite subtitle geometry changes");
                 }
             }
-            auto missing=shrunk;missing.acceptedMovie={};
-            Assert::IsFalse(BindSubtitleCutPasteHook(hook,missing,5,input.color.transfer,style,fill),
-                L"missing accepted movie domain cannot fall back to subtitle planes");
+            upload(1);const auto poison=draw(g);
+            for(int c=0;c<3;++c)Assert::IsTrue(std::abs(reference[c]-poison[c])<0.004f,L"Outside accepted movie pixels cannot supply background");
+            upload(2);const auto current=draw(g);float difference=0;
+            for(int c=0;c<3;++c)difference=(std::max)(difference,std::abs(reference[c]-current[c]));
+            Assert::IsTrue(difference>0.03f,L"Mapping must use current movie pixels, never cached picture");
+            upload(0);auto ar=g;ar.acceptedMovie={4,4,60,52};const auto moved=draw(ar);difference=0;
+            for(int c=0;c<3;++c)difference=(std::max)(difference,std::abs(reference[c]-moved[c]));
+            Assert::IsTrue(difference>0.002f,L"A true accepted movie change must update the mapping");
+            auto missing=g;missing.acceptedMovie={};Assert::IsFalse(BindSubtitleCutPasteHook(hook,missing,5,input.color.transfer,style,fill));
         }
     }
     void VerifySurroundMovingTextureDoesNotAmplifySmallFrameChanges() {

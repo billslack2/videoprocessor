@@ -208,3 +208,12 @@ hard-cut expansion. Verify the submitted crop and caption preservation.
   frames with `VP_AUTO_FRAMING_FRAMES=1` unless the user opts out. Keep frame,
   disk and queue limits, do not block live video, and disclose that the exact
   triggering frame is not prebuffered and may be missing.
+
+## Stable subtitle background mapping
+
+Reconstruction sample positions and weights must be functions of current pixel
+coordinates, acceptedMovie and the configured fill mode only. Subtitle masks,
+glyphs, cleanup bounds and cue history may control coverage, never the mapping.
+Regress geometry changes directly, not only a tracker that hides those changes.
+Any shader geometry contract change must also update the production bootstrap
+and pass its actual Compile smoke before handing off a runnable build.
