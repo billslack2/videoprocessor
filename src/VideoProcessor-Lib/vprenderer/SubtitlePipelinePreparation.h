@@ -94,6 +94,16 @@ struct SubtitlePipelinePreparationRequest {
         geometry.content = geometry.destination;
         geometry.pictureCapture = geometry.destination;
         geometry.generatedCleanup = geometry.source;
+        // Bootstrap draws use a declared synthetic full-raster movie. This
+        // compiles the production graph; it never infers live movie authority
+        // from subtitle sampling planes or presents these dummy pixels.
+        geometry.acceptedMovie = {0, 0, w, h};
+        geometry.donorExclusion = {
+            (std::max)(0, geometry.generatedCleanup.left),
+            (std::max)(0, geometry.generatedCleanup.top),
+            (std::min)(w, geometry.generatedCleanup.right),
+            (std::min)(h, geometry.generatedCleanup.bottom)};
+        geometry.donorFromTop = false;
         geometry.glyphLines[0] = geometry.source;
         geometry.glyphScale = 1.0f;
         const auto processing = CaptureSubtitleSourceProcessingOptions(options->params);

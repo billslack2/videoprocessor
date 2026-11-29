@@ -236,6 +236,18 @@ struct SubtitlePacketHoldFixture {
 };
 }
 TEST_CLASS(MotionRendererTests){public:
+    TEST_METHOD(SubtitlePreparationBootstrapCompilesWithExplicitMovieDomain) {
+        GpuFixture g;
+        auto params=pl_render_fast_params;params.deinterlace_params=nullptr;
+        SubtitleGeneratedGrayStyle style;style.blurPixels=4;
+        SubtitlePipelinePreparationRequest request(g.input,params,true,style,3);
+        CComPtr<IDXGIDevice> dxgi;CComPtr<IDXGIAdapter> adapter;DXGI_ADAPTER_DESC description{};
+        Assert::IsTrue(SUCCEEDED(g.device->device->QueryInterface(IID_PPV_ARGS(&dxgi))));
+        Assert::IsTrue(SUCCEEDED(dxgi->GetAdapter(&adapter))&&SUCCEEDED(adapter->GetDesc(&description)));
+        request.adapter=description.AdapterLuid;request.featureLevel=g.device->device->GetFeatureLevel();
+        Assert::IsTrue(request.Compile(nullptr),
+            L"production startup Compile must warm composition, cleanup and layer shaders with explicit synthetic movie authority");
+    }
     TEST_METHOD(SubtitlePreparationWarmsCompletePacketMix) {
         GpuFixture g;
         struct Cache { pl_cache value=pl_cache_create(nullptr); ~Cache(){pl_cache_destroy(&value);} } cache;
@@ -326,6 +338,9 @@ TEST_CLASS(MotionRendererTests){public:
                 geometry.source={8+shift,54,55,61};geometry.destination={8+shift,36,55,43};
                 geometry.content=geometry.destination;geometry.pictureCapture=geometry.destination;
                 geometry.generatedCleanup=geometry.source;geometry.glyphLines[0]=geometry.source;
+                // Match the independently declared full-raster bootstrap movie.
+                geometry.acceptedMovie={0,0,64,64};
+                geometry.donorExclusion=geometry.generatedCleanup;geometry.donorFromTop=false;
                 style.blurPixels=radius;
                 style.opacity=shift==0?0.0f:0.75f;
                 style.maxLuminance=shift==0?1.0f:0.25f;
