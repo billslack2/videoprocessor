@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "CppUnitTest.h"
 #include <SubtitleMeasurementWorker.h>
+#include <SubtitleEstimatedCleanup.h>
 #include "SubtitleTerminalCrossingFixture.h"
 #include "SubtitleCurrentExtractionFixture.h"
 #include <atomic>
@@ -565,6 +566,93 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
     Assert::AreEqual(22u,checked);
     Logger::WriteMessage("native-leading-replay=22-original-contiguous-frames; current-dash-owned=1; strict-proof=1; stable-plan=1");
 }
+
+    TEST_METHOD(NativeBackingEstimateUsesOneAnchoredFootprint) {
+        char* value=nullptr;size_t length=0;
+        _dupenv_s(&value,&length,"VP_NATIVE_BACKING_REPLAY");
+        const std::string root=value?value:"";std::free(value);
+        if(root.empty()) {Logger::WriteMessage("NATIVE BACKING REPLAY NOT RUN: set VP_NATIVE_BACKING_REPLAY; private movie pixels are not in Git.");return;}
+        SubtitleMeasurementSampler sampler;SubtitleCutPastePresentation cutter;
+        SubtitleLayoutAnchor anchor;SubtitlePaddingGuard paddingGuard;
+        SubtitleBoxRect acquired;float tx=0,ty=0;
+        const auto contains=[](const SubtitleBoxRect& a,const SubtitleBoxRect& b) {
+            return a.Valid() && b.Valid() && a.left<=b.left && a.top<=b.top && a.right>=b.right && a.bottom>=b.bottom;
+        };
+        for(int frame=1;frame<=2;++frame) {
+            std::ostringstream name;name<<"/frame-"<<std::setw(6)<<std::setfill('0')<<frame;
+            const auto stem=root+name.str();std::ifstream meta(stem+".txt");
+            int w=0,h=0,rb=0,cb=0,fmt=0,enc=0,cs=0,top=0,bottom=0,script=0,range=0;
+            meta>>w>>h>>rb>>cb>>fmt>>enc>>cs>>top>>bottom>>script>>range;
+            std::string version;meta>>version;SubtitleBoxObservation key;auto& id=key.identity;
+            meta>>id.transportGeneration>>id.acceptedSequence>>id.sourceFrameNumber>>id.captureTimestamp
+                >>id.sourceFormatGeneration>>id.viewportGeneration>>id.rendererGeneration>>id.analysisDomainKey
+                >>key.policyGeneration>>key.continuityGeneration>>key.nearBarDistance>>key.optimizationMode;
+            Assert::IsTrue(bool(meta) && version=="identity_v1");
+            Assert::AreEqual(3840,w);Assert::AreEqual(2160,h);
+            Assert::AreEqual(uint64_t(7159+frame),id.acceptedSequence);
+            Assert::AreEqual(274,top);Assert::AreEqual(1884,bottom);
+            std::ifstream input(stem+".bin",std::ios::binary|std::ios::ate);
+            Assert::IsTrue(bool(input));const auto size=input.tellg();Assert::IsTrue(size>0);
+            std::vector<uint8_t> bytes(static_cast<size_t>(size));input.seekg(0);
+            input.read(reinterpret_cast<char*>(bytes.data()),bytes.size());Assert::IsTrue(bool(input));
+            AnalysisLumaSource source;source.data=bytes.data();source.dataBytes=bytes.size();
+            source.width=w;source.height=h;source.rowBytes=rb;source.chromaRowBytes=cb;
+            source.format=static_cast<AnalysisLumaFormat>(fmt);source.encoding=static_cast<VideoFrameEncoding>(enc);
+            source.colorspace=static_cast<ColorSpace>(cs);source.range=static_cast<AnalysisLumaRange>(range);
+            source.generation=id.sourceFormatGeneration;
+            Assert::IsTrue(source.format==AnalysisLumaFormat::DecodedDolbyVision422);
+            AnalysisLumaSample above,backing;
+            Assert::IsTrue(source.Sample(1200,1636,above) && source.Sample(1200,1638,backing));
+            Assert::IsTrue(above.luma>100 && backing.luma<=2,L"native frame must retain the measured picture/backing edge");
+            key.width=w;key.height=h;key.scriptHint=static_cast<SubtitleScriptHint>(script);
+            key.sharedPicture.required=true;key.sharedPicture.identity=id;
+            key.sharedPicture.bounds={0,top,w,bottom,w,h};
+            auto current=sampler.Measure(source,key,{},23.976);
+            Assert::IsTrue(current.text.detected && current.text.lineCount==2);
+            Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(current));
+            // The exact native source owns the glyphs. Inject only the recorded
+            // heuristic candidate to isolate planning from unavailable earlier
+            // padding-history acquisition; it is not a measured source edge.
+            auto& t=current.text;t.cleanupEstimate=frame==1?SubtitleBoxRect{1033,1599,2800,1884}:
+                SubtitleBoxRect{1000,1500,2850,1884};
+            t.cleanupEstimateSamples=187;t.cleanupEstimateSource=id.acceptedSequence;
+            t.cleanupEstimateGeneration=id.transportGeneration;
+            t.cleanupEstimateContext={{id.transportGeneration,id.acceptedSequence,id.sourceFrameNumber,id.captureTimestamp,
+                id.sourceFormatGeneration,id.viewportGeneration,id.rendererGeneration,id.analysisDomainKey,
+                current.policyGeneration,current.continuityGeneration}};
+            SubtitleBoxPreview preview;preview.available=true;preview.current=current;preview.text=current.text;
+            preview.policyGeneration=current.policyGeneration;preview.continuityGeneration=current.continuityGeneration;
+            auto accepted=current.text;accepted.cue=49;
+            SubtitlePaddingPolicy policy;policy.glyphRelative=true;policy.minimumHeadroomPixels=30;
+            const auto padding=paddingGuard.Consume(accepted,preview,{},policy);
+            const auto display=paddingGuard.DisplayBounds();
+            auto move=cutter.Consume(accepted,preview,padding,10,&display);
+            move=ApplySubtitleTextReduction(FitSubtitleToVisiblePicture(move,{0,top,w,bottom},10),30,padding,true,false);
+            move=PreserveExtendedSubtitleBackingWidth(move,padding,true);
+            Assert::IsTrue(ApplyCurrentSubtitleEstimatedCleanup(move,current,id));
+            const auto sourceCapture=move.pictureCapture;
+            move=anchor.Consume(move,accepted,preview,padding,10,false);
+            Assert::IsTrue(move.valid);
+            if(frame==1) {
+                Assert::IsTrue(move.destination.top<=1599,L"recorded cleanup coverage must enter the acquired backing plan");
+                Assert::IsTrue(contains(SubtitleGeneratedBackingBounds(move),{1044,1638,2798,1884}),
+                    L"new backing must cover the original native backing position");
+                acquired=move.destination;tx=move.glyphTranslateX;ty=move.glyphTranslateY;
+            } else {
+                Assert::IsTrue(contains(acquired,move.destination) && contains(move.destination,acquired),
+                    L"late wider estimate cannot change the same cue backing");
+                Assert::AreEqual(tx,move.glyphTranslateX);Assert::AreEqual(ty,move.glyphTranslateY);
+                Assert::IsTrue(ConstrainSubtitleCleanupToBacking(move));
+            }
+            ConstrainSubtitleCleanupToBacking(move);
+            Assert::IsTrue(contains(SubtitleGeneratedBackingBounds(move),move.generatedCleanup));
+            Assert::IsTrue(contains(sourceCapture,move.pictureCapture) && contains(move.pictureCapture,sourceCapture));
+            Assert::AreEqual(top,move.acceptedMovie.top);Assert::AreEqual(bottom,move.acceptedMovie.bottom);
+            Assert::AreEqual(0,move.acceptedMovie.left);Assert::AreEqual(w,move.acceptedMovie.right);
+            Assert::AreEqual(id.acceptedSequence,current.identity.acceptedSequence);
+        }
+        Logger::WriteMessage("native-backing-inputs=2; original-source=7160-7161; recorded-estimate=1599; original-edge=1638; acquired-cover=1; late-estimate-clipped=1; cue-plan-fixed=1");
+    }
 
     TEST_METHOD(NativeMovingCueExtractionRetainsPlanAcrossVerifiedEnvelopeChanges) {
         char* value=nullptr;size_t length=0;_dupenv_s(&value,&length,"VP_NATIVE_MOTION_REPLAY");

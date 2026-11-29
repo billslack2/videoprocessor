@@ -56,8 +56,8 @@ struct SubtitleBoxResult
     // Complete finite-card proof from this frame, for cleanup only.
     // Never grants glyph ownership or inherits destination padding.
     SubtitleBoxRect provenSourcePanel;
-    // Worker-verified heuristic cleanup only. Never measured backing, glyph
-    // ownership, physical picture evidence, or display/crop geometry.
+    // Worker-verified heuristic backing candidate, not a measured edge. May
+    // inform acquired display backing; never glyph or movie crop authority.
     SubtitleBoxRect cleanupEstimate;
     unsigned cleanupEstimateSamples = 0;
     const char* cleanupEstimateReason = "none";

@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstring>
 #include <vector>
+#include <utility>
 #include <chrono>
 #include <memory>
 #include <SubtitlePreviewMode.h>
@@ -2156,6 +2157,103 @@ public:
         Assert::IsTrue(SubtitleBoxLookahead::HasSharedNativeGeometry(preview.current),
             L"the negative glyph result retains the shared AR rectangle");
     }
+    TEST_METHOD(GeneratedBackingAndLateCleanupShareFrozenFootprint) {
+        const auto sameRect=[](const SubtitleBoxRect& a,const SubtitleBoxRect& b) {
+            return a.left==b.left && a.top==b.top && a.right==b.right && a.bottom==b.bottom;
+        };
+        const auto contains=[](const SubtitleBoxRect& outer,const SubtitleBoxRect& inner) {
+            return outer.Valid() && inner.Valid() && outer.left<=inner.left && outer.top<=inner.top &&
+                outer.right>=inner.right && outer.bottom>=inner.bottom;
+        };
+        const auto intersection=[](const SubtitleBoxRect& a,const SubtitleBoxRect& b) {
+            SubtitleBoxRect r{(std::max)(a.left,b.left),(std::max)(a.top,b.top),
+                (std::min)(a.right,b.right),(std::min)(a.bottom,b.bottom)};
+            return r.Valid()?r:SubtitleBoxRect{};
+        };
+        for(bool top:{false,true}) {
+            SubtitleCutPasteGeometry base{};base.valid=true;
+            base.acceptedMovie={0,16,64,48};base.placementLimits={12,16,52,48};
+            base.pictureTop=16;base.pictureBottom=48;
+            base.displayPictureLeft=0;base.displayPictureRight=64;
+            base.displayPictureTop=16;base.displayPictureBottom=48;
+            base.destination=top?SubtitleBoxRect{20,24,44,48}:SubtitleBoxRect{20,16,44,40};
+            base.fromTopBar=top;base.roundedCorners=true;base.extendToBar=false;
+            const SubtitleBoxRect originalCard=top?SubtitleBoxRect{14,30,50,46}:SubtitleBoxRect{14,18,50,34};
+            base.source=base.pictureCapture=originalCard;
+            base.content=top?SubtitleBoxRect{22,33,42,41}:SubtitleBoxRect{22,23,42,31};
+            base.glyphLines[0]=base.layoutContent=base.content;
+            base.layoutCoverage=base.generatedCleanup=originalCard;
+            const auto initialDestination=base.destination;
+            base=CoverMeasuredSubtitleBacking(base);
+            const auto frozenDestination=base.destination;
+            const auto backing=SubtitleGeneratedBackingBounds(base);
+            Assert::IsTrue(!sameRect(initialDestination,frozenDestination),
+                L"first acquisition enlarges the generated backing to cover the original measured card");
+            Assert::IsTrue(contains(backing,originalCard),L"the generated backing covers the original larger source card");
+            Assert::IsTrue(originalCard.right-originalCard.left>base.content.right-base.content.left &&
+                originalCard.bottom-originalCard.top>base.content.bottom-base.content.top,
+                L"the fixture keeps the accepted card larger than the glyph envelope");
+
+            SubtitleCutPasteGeometry acquired=base;
+            acquired.generatedCleanup=originalCard;
+            acquired.generatedCleanupExclusion=originalCard;
+            ConstrainSubtitleCleanupToBacking(acquired);
+            Assert::IsTrue(contains(backing,acquired.generatedCleanup));
+            Assert::IsTrue(sameRect(originalCard,acquired.generatedCleanup),
+                L"fresh cleanup retains the exact accepted original-card footprint");
+
+            for(float scale:{1.0f,0.5f,0.25f}) {
+                auto g=acquired;g.glyphScale=scale;g.centeredGlyphMapping=true;
+                g.glyphTranslateX=(g.destination.left+g.destination.right)*0.5f-
+                    scale*(g.content.left+g.content.right)*0.5f;
+                g.glyphTranslateY=(g.destination.top+g.destination.bottom)*0.5f-
+                    scale*(g.content.top+g.content.bottom)*0.5f;
+                Assert::IsTrue(sameRect(frozenDestination,g.destination),
+                    L"same-cue text reduction never resizes the fixed output box");
+                Assert::IsTrue(sameRect(backing,SubtitleGeneratedBackingBounds(g)));
+                Assert::IsTrue(sameRect(originalCard,g.generatedCleanup),
+                    L"glyph scaling leaves the source backing and cleanup unchanged");
+
+                // A later broad padding estimate is current cleanup evidence,
+                // but cannot enlarge this cue's already acquired backing.
+                const SubtitleBoxRect estimate=top?SubtitleBoxRect{8,18,56,48}:
+                    SubtitleBoxRect{8,16,56,46};
+                g.generatedCleanup=estimate;g.generatedCleanupExclusion=estimate;
+                Assert::IsTrue(ConstrainSubtitleCleanupToBacking(g),
+                    L"late cleanup is clipped to the fixed generated backing");
+                const auto bounded=intersection(intersection(estimate,backing),base.placementLimits);
+                Assert::IsTrue(sameRect(bounded,g.generatedCleanup));
+                Assert::IsTrue(contains(backing,g.generatedCleanup));
+                Assert::IsTrue(contains(backing,g.generatedCleanupExclusion));
+                Assert::AreEqual(0u,g.generatedCleanupRowCount);
+
+                // Row-contour case: common cleanup must exactly span the row
+                // range, as required by the production binding validator.
+                auto contour=acquired;
+                const int firstRow=originalCard.top+1;
+                contour.generatedCleanup={8,firstRow,56,firstRow+2};
+                contour.generatedCleanupExclusion=estimate;
+                contour.generatedCleanupRows[0]={8,firstRow,56,firstRow+1};
+                contour.generatedCleanupRows[1]={8,firstRow+1,56,firstRow+2};
+                contour.generatedCleanupRowCount=2;
+                Assert::IsTrue(ConstrainSubtitleCleanupToBacking(contour));
+                Assert::AreEqual(2u,contour.generatedCleanupRowCount);
+                Assert::AreEqual(firstRow,contour.generatedCleanup.top);
+                Assert::AreEqual(firstRow+2,contour.generatedCleanup.bottom);
+                Assert::IsTrue(contains(backing,contour.generatedCleanupExclusion));
+                for(unsigned row=0;row<contour.generatedCleanupRowCount;++row) {
+                    Assert::IsTrue(contains(backing,contour.generatedCleanupRows[row]));
+                    Assert::IsTrue(contour.generatedCleanupRows[row].left>=contour.generatedCleanup.left &&
+                        contour.generatedCleanupRows[row].right<=contour.generatedCleanup.right);
+                }
+                Assert::IsTrue(sameRect(frozenDestination,g.destination));
+                Assert::IsTrue(sameRect(base.pictureCapture,g.pictureCapture),
+                    L"late padding and cleanup do not grant new source capture authority");
+                Assert::IsTrue(sameRect(base.acceptedMovie,g.acceptedMovie),
+                    L"the measured movie rectangle remains independent of backing cleanup");
+            }
+        }
+    }
 };
 namespace {
 struct SubtitleShaderGpuFixture {
@@ -3430,6 +3528,136 @@ struct SubtitleShaderGpuFixture {
         Assert::IsTrue(worst<0.0006f,message.c_str());
     }
 
+    static float GeneratedBackingPanelDistance(const SubtitleCutPasteGeometry& g,float x,float y) {
+        const float radius=g.roundedCorners?std::min(28.0f,
+            std::min(float(g.destination.right-g.destination.left),
+                float(g.destination.bottom-g.destination.top))*0.18f):0.0f;
+        const float panelLeft=float(g.destination.left)-6.0f;
+        const float panelRight=float(g.destination.right)+6.0f;
+        float panelTop=float(g.destination.top),panelBottom=float(g.destination.bottom);
+        const bool fromTop=g.fromTopBar,attached=g.extendToBar;
+        const int displayTop=g.displayPictureBottom>g.displayPictureTop?g.displayPictureTop:g.pictureTop;
+        const int displayBottom=g.displayPictureBottom>g.displayPictureTop?g.displayPictureBottom:g.pictureBottom;
+        if(attached&&fromTop)panelTop=float((std::min)(g.destination.top,displayTop)-2);
+        if(attached&&!fromTop)panelBottom=float((std::max)(g.destination.bottom,displayBottom)+2);
+        const bool clippedTop=!fromTop&&g.destination.top<=displayTop;
+        const bool clippedBottom=fromTop&&g.destination.bottom>=displayBottom;
+        const float squareExtension=(std::max)(2.0f*radius,2.0f);
+        const float loY=panelTop-(((attached&&fromTop)||clippedTop)?squareExtension:0.0f);
+        const float hiY=panelBottom+(((attached&&!fromTop)||clippedBottom)?squareExtension:0.0f);
+        const float halfX=(panelRight-panelLeft)*0.5f,halfY=(hiY-loY)*0.5f;
+        const float centerX=(panelLeft+panelRight)*0.5f,centerY=(loY+hiY)*0.5f;
+        const float qx=std::abs(x-centerX)-(halfX-radius);
+        const float qy=std::abs(y-centerY)-(halfY-radius);
+        return std::sqrt((std::max)(qx,0.0f)*(std::max)(qx,0.0f)+
+            (std::max)(qy,0.0f)*(std::max)(qy,0.0f))+
+            (std::min)((std::max)(qx,qy),0.0f)-radius;
+    }
+
+    std::vector<uint8_t> GeneratedBackingSource(bool top,int frame) const {
+        const auto mirror=[&](SubtitleBoxRect r) {
+            return top?r:SubtitleBoxRect{r.left,64-r.bottom,r.right,64-r.top};
+        };
+        const auto card=mirror({18,28,46,46}),glyph=mirror({22,33,42,41});
+        std::vector<uint8_t> pixels(64*64*4,255);
+        for(int y=0;y<64;++y)for(int x=0;x<64;++x) {
+            const size_t i=size_t(y*64+x)*4;
+            if(y<16||y>=48)pixels[i]=pixels[i+1]=pixels[i+2]=12;
+            else {
+                pixels[i]=uint8_t(58+(x*3+y*2+frame*19)%145);
+                pixels[i+1]=uint8_t(52+(x+y*5+frame*23)%151);
+                pixels[i+2]=uint8_t(48+(x*2+y*3+frame*13)%157);
+            }
+            if(x>=card.left&&x<card.right&&y>=card.top&&y<card.bottom)
+                pixels[i]=pixels[i+1]=pixels[i+2]=2;
+            if(x>=glyph.left&&x<glyph.right&&y>=glyph.top&&y<glyph.bottom)
+                pixels[i]=pixels[i+1]=pixels[i+2]=245;
+            pixels[i+3]=255;
+        }
+        return pixels;
+    }
+
+    void VerifyGeneratedBackingCleanupUsesExactRoundedPanel(bool top,
+        SubtitleCompositionPhase phase) {
+        const auto mirror=[&](SubtitleBoxRect r) {
+            return top?r:SubtitleBoxRect{r.left,64-r.bottom,r.right,64-r.top};
+        };
+        const SubtitleBoxRect originalCard=mirror({18,28,46,46});
+        const SubtitleBoxRect content=mirror({22,33,42,41});
+        SubtitleCutPasteGeometry g{};g.valid=true;g.acceptedMovie={0,16,64,48};
+        g.pictureTop=16;g.pictureBottom=48;g.placementLimits=g.acceptedMovie;
+        g.displayPictureLeft=0;g.displayPictureRight=64;
+        g.displayPictureTop=16;g.displayPictureBottom=48;
+        g.destination=top?SubtitleBoxRect{16,24,48,48}:SubtitleBoxRect{16,16,48,40};
+        g.source=originalCard;g.content=content;g.pictureCapture=originalCard;g.glyphLines[0]=content;
+        g.fromTopBar=top;g.roundedCorners=true;g.extendToBar=false;
+        g.centeredGlyphMapping=true;g.glyphScale=0.5f;
+        g.glyphTranslateX=(g.destination.left+g.destination.right)*0.5f-
+            g.glyphScale*(content.left+content.right)*0.5f;
+        g.glyphTranslateY=(g.destination.top+g.destination.bottom)*0.5f-
+            g.glyphScale*(content.top+content.bottom)*0.5f;
+        // Deliberately broader than both the measured source card and the new
+        // panel. The pixel writer must intersect it with the rounded silhouette.
+        g.generatedCleanup=top?SubtitleBoxRect{8,18,56,48}:SubtitleBoxRect{8,16,56,46};
+        g.generatedCleanupExclusion=g.generatedCleanup;
+        g.donorExclusion=originalCard; // Keep this a write-mask test, not donor admission.
+        const auto backing=SubtitleGeneratedBackingBounds(g);
+        Assert::IsTrue(backing.Valid());
+        Assert::IsTrue(backing.left<=originalCard.left&&backing.right>=originalCard.right&&
+            backing.top<=originalCard.top&&backing.bottom>=originalCard.bottom,
+            L"the reduced text remains covered at the original source-card position");
+
+        SubtitleGeneratedGrayStyle style;style.blurPixels=30.0f;style.opacity=0.65f;
+        style.maxLuminance=1.0f;style.borderOpacity=0.0f;style.borderWidth=0.0f;
+        const auto render=[&](int sourceIndex) {
+            const auto pixels=GeneratedBackingSource(top,sourceIndex);
+            pl_tex_transfer_params upload{};upload.tex=inputTexture;upload.ptr=pixels.data();
+            Assert::IsTrue(pl_tex_upload(device->gpu,&upload),L"generated backing source upload failed");
+            const auto current=ReadPreparedRaster(input);
+            Assert::IsTrue(BindFixtureHook(hook,g,5,input.color.transfer,style,3,phase),
+                L"generated backing hook bind failed");
+            pl_frame composed{};
+            if(phase==SubtitleCompositionPhase::LayerOnly)
+                Assert::IsTrue(ComposeSubtitleLayerBeforeCrop(preparation,device->gpu,input,hook,&layerTexture,composed));
+            else
+                Assert::IsTrue(ComposeSubtitleBeforeCrop(preparation,device->gpu,input,hook,
+                    phase==SubtitleCompositionPhase::All?&allTexture:&cleanTexture,composed));
+            return std::make_pair(current,ReadPreparedRaster(composed));
+        };
+        const auto first=render(0),second=render(1);
+        unsigned untouched=0,roundedCorners=0;
+        for(int y=16;y<48;++y)for(int x=0;x<64;++x) {
+            const float px=float(x)+0.5f,py=float(y)+0.5f;
+            const bool inBounds=px>=backing.left&&px<backing.right&&py>=backing.top&&py<backing.bottom;
+            const float distance=GeneratedBackingPanelDistance(g,px,py);
+            const bool inMask=inBounds&&distance<0.75f;
+            if(!inMask) {
+                for(const auto* result:{&first,&second}) {
+                    const auto before=Pixel(result->first,x,y),after=Pixel(result->second,x,y);
+                    if(phase==SubtitleCompositionPhase::LayerOnly)
+                        Assert::IsTrue(after[3]<0.001f,
+                            L"the generated layer has zero alpha outside the exact rounded mask");
+                    else for(int c=0;c<3;++c)
+                        Assert::IsTrue(std::abs(before[c]-after[c])<0.005f,
+                            L"blur and broad cleanup estimates cannot modify pixels outside the panel mask");
+                }
+                if(inBounds&&distance>=0.75f)++roundedCorners;
+                ++untouched;
+            }
+        }
+        Assert::IsTrue(untouched>0&&roundedCorners>0,
+            L"the fixture must check live pixels beyond the panel and in rounded corners");
+        if(phase!=SubtitleCompositionPhase::LayerOnly) {
+            const int backingY=top?38:25;
+            const auto repaired=Pixel(first.second,32,backingY);
+            Assert::IsTrue(repaired[0]>0.02f&&repaired[1]>0.02f&&repaired[2]>0.02f,
+                L"cleanup must repair the current black source backing inside the rounded panel");
+            const auto next=Pixel(second.second,32,backingY);
+            Assert::IsTrue(std::abs(repaired[0]-next[0])+std::abs(repaired[1]-next[1])+std::abs(repaired[2]-next[2])>0.002f,
+                L"the same cue must use changed current-source pixels without changing its box");
+        }
+    }
+
     std::vector<float> ReadPreparedRaster(pl_frame composed) {
         composed.crop={0,0,64,64};composed.rotation=PL_ROTATION_0;
         pl_frame target{};target.num_planes=1;target.planes[0].texture=allOutput;
@@ -3850,6 +4078,12 @@ public:
         SubtitleShaderGpuFixture gpu(PL_COLOR_TRC_SRGB);
         for(bool top:{false,true})for(bool pending:{false,true})for(int edge:{0,1,2,3})for(bool crossing:{false,true})
             if(!pending || !crossing)gpu.VerifyBlurBackdropExcludesCurrentSourceGlyphs(top,pending,edge,crossing);
+    }
+    TEST_METHOD(BlurredBackingCleanupMatchesTheFixedRoundedPanelAtBothBars) {
+        SubtitleShaderGpuFixture gpu(PL_COLOR_TRC_SRGB);
+        for(bool top:{false,true})for(auto phase:{SubtitleCompositionPhase::All,
+            SubtitleCompositionPhase::CleanupOnly,SubtitleCompositionPhase::LayerOnly})
+            gpu.VerifyGeneratedBackingCleanupUsesExactRoundedPanel(top,phase);
     }
     TEST_METHOD(SharedNativeStrictSourceSupportCleansOnlyCurrentPixelsAndCopiesGlyphAtBothBars) {
         SubtitleShaderGpuFixture rgb(PL_COLOR_TRC_SRGB);

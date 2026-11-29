@@ -15410,6 +15410,10 @@ struct LibplaceboVideoRenderer::Impl
                 // preparation happens first; later measurements cannot resize it.
                 move=subtitleLayoutAnchor.Consume(move,subtitleBoxResult,*subtitlePreview,
                     safeSubtitlePadding,activeSettings.subtitleMoveInset,activeSettings.subtitleFloatBackground);
+                // One anchored backing owns every generated repair/blur write.
+                // Late padding estimates cannot paint outside that fixed cue box.
+                const bool cleanupClippedToBacking=(subtitleCutPasteBackground==3 || subtitleCutPasteBackground==5) &&
+                    ConstrainSubtitleCleanupToBacking(move);
                 const bool donorGeometryAvailable=subtitleDonorGeometry.Apply(move,
                     acceptedMovie,subtitleBoxResult,subtitlePreview->current);
                 if(!donorGeometryAvailable) {
@@ -15417,11 +15421,13 @@ struct LibplaceboVideoRenderer::Impl
                     if(sourceSequence%24==0) DEBUGLOG_ENHANCED("SUBTITLE BACKGROUND: frame=%llu reason=accepted-movie-unavailable current-source-fallback=1",sourceSequence);
                 }
                 if(DebugLog::IsEnhancedLoggingEnabled() && sourceSequence%24==0) {
-                    DebugLog::Log("SUBTITLE BACKGROUND: frame=%llu cue=%llu available=%d movie=%d,%d-%d,%d donor_exclusion=%d,%d-%d,%d cleanup=%d,%d-%d,%d",
+                    const auto backing=SubtitleGeneratedBackingBounds(move);
+                    DebugLog::Log("SUBTITLE BACKGROUND: frame=%llu cue=%llu available=%d movie=%d,%d-%d,%d donor_exclusion=%d,%d-%d,%d cleanup=%d,%d-%d,%d backing=%d,%d-%d,%d cleanup_clipped=%d",
                         sourceSequence,subtitleBoxResult.cue,donorGeometryAvailable?1:0,
                         move.acceptedMovie.left,move.acceptedMovie.top,move.acceptedMovie.right,move.acceptedMovie.bottom,
                         move.donorExclusion.left,move.donorExclusion.top,move.donorExclusion.right,move.donorExclusion.bottom,
-                        move.generatedCleanup.left,move.generatedCleanup.top,move.generatedCleanup.right,move.generatedCleanup.bottom);
+                        move.generatedCleanup.left,move.generatedCleanup.top,move.generatedCleanup.right,move.generatedCleanup.bottom,
+                        backing.left,backing.top,backing.right,backing.bottom,cleanupClippedToBacking?1:0);
                 }
                 if(DebugLog::IsEnhancedLoggingEnabled() && subtitlePreview->current.text.detected) {
                     const auto& estimate=subtitlePreview->current.text;

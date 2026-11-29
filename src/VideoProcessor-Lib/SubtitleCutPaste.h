@@ -549,13 +549,73 @@ inline SubtitleCutPasteGeometry FitSubtitleToVisiblePicture(SubtitleCutPasteGeom
     return g;
 }
 
+// The visible generated backing is the sole output footprint. Gaussian halos
+// and donor exclusions are sampling domains, never additional paint domains.
+inline SubtitleBoxRect SubtitleGeneratedBackingBounds(const SubtitleCutPasteGeometry& g)
+{
+    if(!g.valid || !g.destination.Valid())return {};
+    const bool display=g.displayPictureBottom>g.displayPictureTop;
+    const int top=display?g.displayPictureTop:g.pictureTop;
+    const int bottom=display?g.displayPictureBottom:g.pictureBottom;
+    return {g.destination.left-6,
+        g.extendToBar && g.fromTopBar?(std::min)(g.destination.top,top)-2:g.destination.top,
+        g.destination.right+6,
+        g.extendToBar && !g.fromTopBar?(std::max)(g.destination.bottom,bottom)+2:g.destination.bottom};
+}
+// Source proof remains separate. Only its current repair candidates are clipped;
+// the shader additionally applies this same backing's rounded silhouette.
+inline bool ConstrainSubtitleCleanupToBacking(SubtitleCutPasteGeometry& g)
+{
+    if(!g.valid)return false;
+    auto bounds=SubtitleGeneratedBackingBounds(g);
+    const auto movie=g.placementLimits.Valid()?g.placementLimits:g.acceptedMovie;
+    if(movie.Valid())bounds={(std::max)(bounds.left,movie.left),(std::max)(bounds.top,movie.top),
+        (std::min)(bounds.right,movie.right),(std::min)(bounds.bottom,movie.bottom)};
+    else {bounds.top=(std::max)(bounds.top,g.pictureTop);bounds.bottom=(std::min)(bounds.bottom,g.pictureBottom);}
+    bool changed=false;
+    const auto clip=[&](SubtitleBoxRect& r) {
+        if(!r.Valid())return;
+        const auto old=r;
+        r={(std::max)(r.left,bounds.left),(std::max)(r.top,bounds.top),
+           (std::min)(r.right,bounds.right),(std::min)(r.bottom,bounds.bottom)};
+        if(!bounds.Valid() || !r.Valid())r={};
+        changed|=old.left!=r.left || old.top!=r.top || old.right!=r.right || old.bottom!=r.bottom;
+    };
+    clip(g.generatedCleanup);clip(g.generatedCleanupExclusion);
+    if(g.generatedCleanupRowCount>g.generatedCleanupRows.size()) {
+        g.valid=false;g.generatedCleanupRows={};g.generatedCleanupRowCount=0;return true;
+    }
+    if(!g.generatedCleanupRowCount)return changed;
+    std::array<SubtitleBoxRect,128> rows{};
+    unsigned first=g.generatedCleanupRowCount,last=0;
+    for(unsigned i=0;i<g.generatedCleanupRowCount;++i) {
+        auto r=g.generatedCleanupRows[i];const int y=r.top;
+        clip(r);rows[i]=r.Valid()?r:SubtitleBoxRect{0,y,0,y+1};
+        if(r.Valid()){first=(std::min)(first,i);last=i+1;}
+    }
+    const unsigned count=last>first?last-first:0;
+    changed|=count!=g.generatedCleanupRowCount;
+    g.generatedCleanupRows={};
+    for(unsigned i=0;i<count;++i)g.generatedCleanupRows[i]=rows[first+i];
+    g.generatedCleanupRowCount=count;
+    return changed;
+}
+
 // Cover the accepted original backing, then center vertically in its usable area. A local
 // glyph-only proof has no reliable outer card boundary and keeps the native-glyph
 // padding fallback. This is display coverage only: never enlarge cleanup/capture.
 inline SubtitleCutPasteGeometry CoverMeasuredSubtitleBacking(SubtitleCutPasteGeometry g)
 {
-    if(!g.valid || !g.destination.Valid() || g.cleanupLimit.Valid())return g;
-    const auto coverage=g.layoutCoverage.Valid()?g.layoutCoverage:g.generatedCleanup;
+    if(!g.valid || !g.destination.Valid())return g;
+    auto coverage=g.layoutCoverage;
+    const auto include=[&](const SubtitleBoxRect& r) {
+        if(!r.Valid())return;
+        coverage=coverage.Valid()?SubtitleBoxRect{(std::min)(coverage.left,r.left),(std::min)(coverage.top,r.top),
+            (std::max)(coverage.right,r.right),(std::max)(coverage.bottom,r.bottom)}:r;
+    };
+    include(g.generatedCleanup);
+    for(unsigned i=0;i<g.generatedCleanupRowCount && i<g.generatedCleanupRows.size();++i)
+        include(g.generatedCleanupRows[i]);
     const auto limits=g.placementLimits;
     if(!coverage.Valid() || !limits.Valid())return g;
     const SubtitleBoxRect visible{(std::max)(coverage.left,limits.left),

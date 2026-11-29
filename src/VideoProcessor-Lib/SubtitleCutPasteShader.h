@@ -23,11 +23,6 @@ inline SubtitleGaussianRegion ComputeSubtitleGaussianRegion(const SubtitleCutPas
     float left=float(g.destination.left)-6,right=float(g.destination.right)+6;
     float top=float(g.extendToBar && g.fromTopBar ? (std::min)(g.destination.top,displayTop) : g.destination.top);
     float bottom=float(g.extendToBar && !g.fromTopBar ? (std::max)(g.destination.bottom,displayBottom) : g.destination.bottom);
-    const auto cleanup=g.donorExclusion;
-    if(cleanup.Valid()) {
-        left=(std::min)(left,float(cleanup.left));right=(std::max)(right,float(cleanup.right));
-        top=(std::min)(top,float(cleanup.top));bottom=(std::max)(bottom,float(cleanup.bottom));
-    }
     const float halo=std::ceil(radius)+2;
     r.left=std::floor((left-halo)/r.step)*r.step;r.top=std::floor((top-halo)/r.step)*r.step;
     r.width=std::ceil((right+halo-r.left)/r.step);r.height=std::ceil((bottom+halo-r.top)/r.step);
@@ -853,7 +848,17 @@ vec4 hook() {
              (generated_border_width<=0.0 || generated_border_opacity<=0.0));
         bool inPanel=p.x>=destination_left-subtitlePanelSideExtension() && p.x<destination_right+subtitlePanelSideExtension() &&
             p.y>=subtitlePanelTop() && p.y<subtitlePanelBottom();
-        bool inCleanup=subtitleInGeneratedCleanup(p);
+        bool generatedPanel=background_mode>4.5 || (background_mode>2.5 && background_mode<3.5);
+        bool inPicture=p.x>=movie_left && p.x<movie_right && p.y>=movie_top && p.y<movie_bottom;
+        // Reject unrelated live picture before any rounded-distance or fill work.
+        // Bar-side source glyph clearing remains separate and stays black.
+        if(generatedPanel && inPicture && !inPanel)
+            return layerOnly?vec4(0.0):HOOKED_tex(HOOKED_pos);
+        float panelMask=background_mode>1.5 ? (inPanel?subtitleRoundedPanelMask(p):0.0) : 1.0;
+        if(generatedPanel && inPicture && panelMask<=0.0)
+            return layerOnly?vec4(0.0):HOOKED_tex(HOOKED_pos);
+        bool inCleanup=subtitleInGeneratedCleanup(p) &&
+            (!generatedPanel || (inPanel && panelMask>0.0));
         // One evaluation and one compiled call site, shared by composition
         // and source cleanup. The default also clears original bar glyphs.
         vec3 generatedBackdrop=vec3(0.0);
@@ -882,11 +887,14 @@ vec4 hook() {
                     (layerOnly ? vec4(0.0) : HOOKED_tex(HOOKED_pos));
             }
             vec3 original=subtitleLinear(HOOKED_tex(HOOKED_pos).rgb);
-            if(inCleanup && (background_mode>4.5 ||
-                (background_mode>2.5 && background_mode<3.5 && !layerOnly)))
-                original=generatedBackdrop;
-            // Cleanup precedes rounded destination composition, so its
-            // antialiased corners reveal only the repaired current picture.
+            // Opaque backing composition replaces the original card itself.
+            // Its rounded edge must reveal raw live picture, never a preblurred
+            // rectangular cleanup tile. Transparent style still repairs its
+            // current source backing beneath the glyph-only layer.
+            if(inCleanup && background_mode>4.5 && transparentBackground)
+                original=mix(original,generatedBackdrop,panelMask);
+            // The opaque backing owns original-card removal and its AA edge.
+            // Transparent glyph-only output uses the masked repair above.
             vec3 backing=original;
             // Use the same smooth current-frame cleanup in overlap and vacated
             // source pixels, avoiding a black seam through the moved line.
@@ -931,7 +939,6 @@ vec4 hook() {
             glyphColor*=vec3(text_color_r,text_color_g,text_color_b);
             // Generated blend/solid panels follow a rounded rectangle. The
             // antialiased edge reveals the live destination pixels beneath it.
-            float panelMask=background_mode>1.5 ? subtitleRoundedPanelMask(p) : 1.0;
             vec3 canvas=mix(original,backing,panelMask);
             float borderAlpha=0.0;
             vec3 borderColor=vec3(generated_border_r,generated_border_g,generated_border_b);
@@ -969,11 +976,15 @@ vec4 hook() {
         if(layerOnly)return vec4(0.0);
         // The original card can extend beyond display padding and beyond the
         // copied glyph rectangle. Remove it before testing the sampling extent.
-        if(background_mode>4.5 && subtitleInGeneratedCleanup(p)) {
-            return vec4(subtitleSignal(generatedBackdrop),1.0);
+        if(generatedPanel && inCleanup) {
+            // The later opaque layer owns its AA edge. Repair only its opaque
+            // core here to avoid applying that edge twice in split composition.
+            // Transparent style has no backing layer, so it owns one masked repair.
+            float repairMask=transparentBackground?panelMask:step(0.99999,panelMask);
+            if(repairMask<=0.0)return HOOKED_tex(HOOKED_pos);
+            vec3 original=subtitleLinear(HOOKED_tex(HOOKED_pos).rgb);
+            return vec4(subtitleSignal(mix(original,generatedBackdrop,repairMask)),1.0);
         }
-        if(background_mode>2.5 && background_mode<3.5 && inCleanup)
-            return vec4(subtitleSignal(generatedBackdrop),1.0);
         if(p.x>=source_left && p.x<source_right && p.y>=source_top && p.y<source_bottom) {
             if(source_support_required>0.5 && !(p.x>=picture_capture_left && p.x<picture_capture_right &&
                 p.y>=picture_capture_top && p.y<picture_capture_bottom))return HOOKED_tex(HOOKED_pos);

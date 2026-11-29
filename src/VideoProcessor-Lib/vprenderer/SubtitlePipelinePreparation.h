@@ -98,6 +98,13 @@ struct SubtitlePipelinePreparationRequest {
         // compiles the production graph; it never infers live movie authority
         // from subtitle sampling planes or presents these dummy pixels.
         geometry.acceptedMovie = {0, 0, w, h};
+        geometry.pictureTop=geometry.displayPictureTop=0;
+        geometry.pictureBottom=geometry.displayPictureBottom=h;
+        geometry.displayPictureLeft=0;geometry.displayPictureRight=w;
+        geometry.placementLimits=geometry.acceptedMovie;
+        geometry.layoutCoverage=geometry.generatedCleanup;
+        geometry=CoverMeasuredSubtitleBacking(geometry);
+        ConstrainSubtitleCleanupToBacking(geometry);
         geometry.donorExclusion = {
             (std::max)(0, geometry.generatedCleanup.left),
             (std::max)(0, geometry.generatedCleanup.top),

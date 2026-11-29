@@ -2,8 +2,9 @@
 #include <SubtitleCutPaste.h>
 #include <SubtitleBoxLookahead.h>
 
-// A worker-verified padding estimate owns cleanup only. It is never a source
-// capture, glyph mask, placement, physical picture or movie-framing decision.
+// A worker-verified padding estimate may inform acquired backing coverage.
+// The anchored backing later clips its repair candidates. It never supplies
+// source capture, glyph ownership, physical picture or movie-framing authority.
 inline bool ApplyCurrentSubtitleEstimatedCleanup(SubtitleCutPasteGeometry& g,
     const SubtitleBoxObservation& current, const ActivePictureFrameIdentity& identity)
 {

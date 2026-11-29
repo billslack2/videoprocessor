@@ -256,3 +256,16 @@ unique-row proof pass. Do not require short marks to overlap an existing word
 horizontally or borrow ownership from a held cue. Regress original moving input
 sequences through ownership, current proof and final composition, with palette
 and backing negatives; retain native AR/HDR and live-source progression.
+
+## One subtitle backing footprint
+
+The final new backing must cover the original backing position. It may be larger
+because of configured padding or bounded estimates; glyph reduction cannot shrink
+it below that coverage. Plan that footprint before cue anchoring and keep its
+position, size and corners fixed for the same cue. All visible generated cleanup,
+backdrop blur, tint and border writes must use that same rounded backing mask.
+A late estimate cannot create an independent erase/blur strip outside it. Gaussian
+ROI halos and donor exclusions are sampling domains, never paint authority.
+Preserve exact-current glyph/capture proof, native AR authority, normal video
+progression and split Smooth Motion composition. Regress moving current picture
+outside the box/corners and original backing larger than reduced text.
