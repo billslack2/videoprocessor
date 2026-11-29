@@ -776,20 +776,23 @@ public:
             auto base=ComputeSubtitleCutPaste(ink,3840,2160,276,1884,{20,30,20},22,&card,0,&card);
             base=FitSubtitleToVisiblePicture(base,visible,22);Assert::IsTrue(base.valid);
             auto fallback=base;fallback.cleanupLimit=card;
-            const auto glyphOnly=ApplySubtitleTextReduction(fallback,percent,{20,30,20},rounded,true);
+            const auto localProof=ApplySubtitleTextReduction(fallback,percent,{20,30,20},rounded,true);
             const auto out=ApplySubtitleTextReduction(base,percent,{20,30,20},rounded,true);
             const int margin=rounded?12:2;
             Assert::IsTrue(out.valid && out.extendToBar);
             Assert::IsTrue(out.destination.left<=card.left-margin && out.destination.right>=card.right+margin);
             Assert::IsTrue(top?out.destination.bottom>=card.bottom+margin:out.destination.top<=card.top-margin);
-            Assert::AreEqual(glyphOnly.glyphTranslateX,out.glyphTranslateX);
+            Assert::AreEqual(localProof.glyphTranslateX,out.glyphTranslateX);
             const float centerY=out.glyphScale*(ink.top+ink.bottom)+2*out.glyphTranslateY;
             Assert::IsTrue(std::abs(centerY-out.destination.top-out.destination.bottom)<0.01f,
                 L"text centers in final coverage after reserving the edge strip");
             Assert::IsTrue(SubtitleBoxLookahead::SameLine(base.generatedCleanup,out.generatedCleanup,0));
             Assert::IsTrue(SubtitleBoxLookahead::SameLine(base.pictureCapture,out.pictureCapture,0));
-            if(percent==75)Assert::IsTrue(glyphOnly.destination.right-glyphOnly.destination.left<out.destination.right-out.destination.left,
-                L"ambiguous local proof uses glyph padding; measured cards retain full native coverage");
+            Assert::IsTrue(SubtitleBoxLookahead::SameLine(localProof.destination,out.destination,0),
+                L"local pixel proof cannot shrink the new backing below known original coverage");
+            Assert::IsTrue(SubtitleBoxLookahead::SameLine(base.pictureCapture,localProof.pictureCapture,0));
+            Assert::IsTrue(SubtitleBoxLookahead::SameLine(card,localProof.cleanupLimit,0),
+                L"display coverage must not enlarge local cleanup proof");
         }
     }
     TEST_METHOD(FinalBackgroundCentersTextAfterReservingConfiguredEdgePixels) {
