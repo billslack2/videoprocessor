@@ -3896,7 +3896,8 @@ TEST_METHOD(ConfirmedExtensionOutsideCurrentCaptureIsNotPublishedAsNarrowCue) {
     Assert::IsTrue(acquired.detected);
     tracker.Consume(Resolve({lock}));
 
-    auto partial=addRetainedExtension(withCurrentSupport(LowerOnlyCue(3)));
+    auto partial=addRetainedExtension(withCurrentSupport(Cue(3,true)));
+    partial.text.lineBounds[0].left=158;partial.text.bounds.left=154;
     auto following=partial;
     following.identity=Identity(4);
     following.sharedPicture.identity=following.identity;
@@ -3934,6 +3935,16 @@ TEST_METHOD(ConfirmedExtensionOutsideCurrentCaptureIsNotPublishedAsNarrowCue) {
     const auto repeated=tracker.Consume(Resolve({contracted}));
     Assert::IsFalse(repeated.detected,
         L"repeating the rejected source cannot resurrect a cached prior extraction");
+    auto combined=contracted;combined.identity=Identity(6);
+    combined.sharedPicture.identity=combined.identity;combined.glyphSupportIdentity=combined.identity;
+    auto combinedInk=std::make_shared<SubtitleInkSnapshot>(*combined.ink);
+    AddNewGlyph(*combinedInk,480,318);combined.ink=std::move(combinedInk);
+    Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(combined));
+    Assert::IsTrue(SubtitleBoxLookahead::ConfidentSameInk(first,combined));
+    Assert::IsFalse(tracker.Consume(Resolve({combined})).detected,
+        L"unrelated new ink cannot bypass a missing previously accepted glyph footprint");
+    Assert::IsFalse(tracker.Consume(Resolve({combined})).detected);
+
 }
 
     TEST_METHOD(ExpandedBoxRequiresTheSameAddedGlyphsToRemainVisible) {

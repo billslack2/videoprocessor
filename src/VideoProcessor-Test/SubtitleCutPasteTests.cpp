@@ -28,6 +28,24 @@ using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
 namespace Tests {
 TEST_CLASS(SubtitleCutPasteTests) {
+    TEST_METHOD(CurrentComponentCaptureSupportsAdjacentMasksWithoutBridgingGaps) {
+        SubtitleBoxObservation o;o.width=640;o.height=360;o.text.lineCount=2;
+        o.glyphLocalBottom=true;o.glyphLocalVerifiedBounds={190,290,330,340};
+        o.text.lineBounds[0]={200,300,320,318};o.text.lineBounds[1]={200,318,320,336};
+        Assert::IsTrue(SubtitleBoxLookahead::CurrentGlyphCaptureContains(o,{210,312,310,324}));
+        o.text.lineBounds[1].top=320;
+        Assert::IsFalse(SubtitleBoxLookahead::CurrentGlyphCaptureContains(o,{210,312,310,324}));
+        o.text.lineBounds[1].top=318;o.glyphLocalVerifiedBounds.right=300;
+        Assert::IsFalse(SubtitleBoxLookahead::CurrentGlyphCaptureContains(o,{210,312,310,324}));
+        o.glyphLocalVerifiedBounds.right=330;o.text.lineCount=3;
+        o.text.lineBounds[0]={200,300,320,312};o.text.lineBounds[1]={200,312,320,324};
+        o.text.lineBounds[2]={200,324,320,336};
+        Assert::IsTrue(SubtitleBoxLookahead::CurrentGlyphCaptureContains(o,{210,306,310,330}));
+        o.text.lineBounds[1].right=280;
+        Assert::IsFalse(SubtitleBoxLookahead::CurrentGlyphCaptureContains(o,{210,306,310,330}));
+
+    }
+
     TEST_METHOD(CurrentOwnedExtractionKeepsKnownPlanAcrossChangingMarginsAndRepeatedOutputs) {
         using F=CurrentExtractionFixture;
         unsigned checked=0;
@@ -61,6 +79,12 @@ TEST_CLASS(SubtitleCutPasteTests) {
                         (std::max)(fresh.right,complete.right),(std::max)(fresh.bottom,complete.bottom)};
                     if(g.generatedCleanup.Valid())Assert::IsTrue(F::Contains(fresh,g.generatedCleanup),
                         L"cleanup uses only this frame's glyph proof and complete finite-card proof");
+                } else if(g.generatedCleanup.Valid()) {
+                    auto fresh=o.glyphLocalVerifiedBounds;
+                    for(const auto& panel:{o.text.sourcePanel,o.text.provenSourcePanel})if(panel.Valid())
+                        fresh={(std::min)(fresh.left,panel.left),(std::min)(fresh.top,panel.top),
+                            (std::max)(fresh.right,panel.right),(std::max)(fresh.bottom,panel.bottom)};
+                    Assert::IsTrue(F::Contains(fresh,g.generatedCleanup),L"physical cleanup stays within current backing fields");
                 }
                 const SubtitleBoxRect movie{0,o.pictureTop,o.width,o.pictureBottom};
                 Assert::IsTrue(donors.Apply(g,movie,accepted,o));

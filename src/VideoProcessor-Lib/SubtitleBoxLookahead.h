@@ -1435,14 +1435,39 @@ namespace SubtitleBoxLookahead
                 required.right>v.right || required.bottom>v.bottom)return false;
         }
         const int leading=SubtitleBoxDetector::SamplingStep(current.width,current.height)-1;
+        std::array<SubtitleBoxRect,3> masks{};
+        std::array<int,8> edges{};edges[0]=required.left;edges[1]=required.right;
+        int count=0,edgeCount=2;
         for(int row=0;row<current.text.lineCount && row<3;++row) {
-            const auto& r=current.text.lineBounds[row];
-            if(r.Valid() && required.left>=(std::max)(0,r.left-leading-2) &&
-                required.top>=(std::max)(0,r.top-leading) &&
-                required.right<=(std::min)(current.width,r.right+2) && required.bottom<=r.bottom)return true;
+            const auto& r=current.text.lineBounds[row];if(!r.Valid())continue;
+            const SubtitleBoxRect capture{(std::max)(0,r.left-leading-2),(std::max)(0,r.top-leading),
+                (std::min)(current.width,r.right+2),r.bottom};
+            if(required.left>=capture.left && required.top>=capture.top &&
+                required.right<=capture.right && required.bottom<=capture.bottom)return true;
+            const SubtitleBoxRect clipped{(std::max)(required.left,capture.left),(std::max)(required.top,capture.top),
+                (std::min)(required.right,capture.right),(std::min)(required.bottom,capture.bottom)};
+            if(clipped.Valid()) {masks[count++]=clipped;edges[edgeCount++]=clipped.left;edges[edgeCount++]=clipped.right;}
         }
-        return false;
+        // Rare connected/tall components can span adjacent current line masks.
+        // Exact rectangle-union coverage, bounded to3 masks/8 x edges; no scan,
+        // allocation or tolerance. Ordinary one-line components returned above.
+        std::sort(edges.begin(),edges.begin()+edgeCount);
+        for(int x=1;x<edgeCount;++x) {
+            if(edges[x]==edges[x-1])continue;
+            int covered=required.top;
+            for(int pass=0;pass<count && covered<required.bottom;++pass) {
+                int next=covered;
+                for(int mask=0;mask<count;++mask) {
+                    const auto& c=masks[mask];
+                    if(c.left<=edges[x-1] && c.right>=edges[x] && c.top<=covered)next=(std::max)(next,c.bottom);
+                }
+                if(next==covered)return false;covered=next;
+            }
+            if(covered<required.bottom)return false;
+        }
+        return count>0;
     }
+
     struct InkMatchDiagnostics {
         unsigned minimumCoverage=100, maximumDifference=0;
         unsigned componentOwned=0,componentCovered=0,tinyFringeAllowances=0;
@@ -3270,7 +3295,7 @@ public:
                     (std::min)(preview.current.width,r.right+2),r.bottom};
                 currentCaptureContainsExtensions &= SubtitleBoxLookahead::CurrentGlyphCaptureContains(preview.current,footprint);
             }
-        if(m_result.detected && currentTemplateEligible && !hasNovelExtension &&
+        if(m_result.detected && currentTemplateEligible &&
             SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(preview.current) &&
             (!m_inkDiagnostic.currentCaptureContainsReferenceInk || !currentCaptureContainsExtensions)) {
             // Matching raw strokes do not authorize clipping an acquired or
