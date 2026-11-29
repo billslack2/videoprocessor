@@ -1108,9 +1108,15 @@ inline bool BindSubtitleCutPasteHook(const pl_hook* hook,
     const auto& movie=geometry.acceptedMovie;
     // These uniforms describe the known final drawn box, never raw backing.
     // Synthetic callers know their planned destination as well.
+    // The configured bar extension is part of the known drawn area. Its far
+    // side cannot supply picture donors from inside the native black backing.
+    // The local picture-facing and horizontal anchors remain the fixed box.
     const SubtitleBoxRect donor{(std::max)(movie.left,geometry.destination.left),
-        (std::max)(movie.top,geometry.destination.top),(std::min)(movie.right,geometry.destination.right),
-        (std::min)(movie.bottom,geometry.destination.bottom)};
+        geometry.extendToBar && geometry.fromTopBar ? movie.top :
+            (std::max)(movie.top,geometry.destination.top),
+        (std::min)(movie.right,geometry.destination.right),
+        geometry.extendToBar && !geometry.fromTopBar ? movie.bottom :
+            (std::min)(movie.bottom,geometry.destination.bottom)};
     if(geometry.valid && (backgroundMode==3 || backgroundMode==5) &&
         (!movie.Valid() || !donor.Valid()))return false;
     static const char* names[]={"enabled","composition_phase","source_left","source_top","source_right","source_bottom",

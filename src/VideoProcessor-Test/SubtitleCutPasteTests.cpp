@@ -2596,7 +2596,7 @@ struct SubtitleShaderGpuFixture {
         auto g=Geometry();g.acceptedMovie={8,8,56,56};g.destination={8,36,56,52};
         g.source=g.content={20,44,44,60};g.glyphLines[0]=g.content;g.pictureCapture={};
         g.generatedCleanup={8,36,56,56};g.generatedCleanupExclusion={};g.donorExclusion={};
-        g.pictureTop=0;g.pictureBottom=64;g.fromTopBar=false;
+        g.pictureTop=0;g.pictureBottom=64;g.fromTopBar=false;g.extendToBar=true;
         SubtitleGeneratedGrayStyle style;style.opacity=0;style.blurPixels=0;style.maxLuminance=1;
         const auto render=[&](const SubtitleCutPasteGeometry& geometry,int mode) {
             Assert::IsTrue(BindSubtitleCutPasteHook(hook,geometry,5,input.color.transfer,style,mode,SubtitleCompositionPhase::CleanupOnly));
@@ -3147,7 +3147,7 @@ struct SubtitleShaderGpuFixture {
                 // Both modes reconstruct the vacated native picture. Black mode owns only the relocated backdrop color.
                 const bool repaired=value>0.02f;
                 if(!repaired) {
-                    const auto message=std::wstring(L"lip cleanup mode=")+std::to_wstring(mode)+L" top="+std::to_wstring(top)+
+                    const auto message=std::wstring(L"lip cleanup mode=")+std::to_wstring(mode)+L" fill="+std::to_wstring(spatialFill)+L" top="+std::to_wstring(top)+
                         L" reduction="+std::to_wstring(reduction)+L" x="+std::to_wstring(x)+L" y="+std::to_wstring(y)+
                         L" channel="+std::to_wstring(c)+L" value="+std::to_wstring(value)+
                         L" before="+std::to_wstring(Pixel(before,x,y)[c]);
