@@ -2393,6 +2393,7 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
             // All scripts share box confidence. Arabic keeps its joined-word
             // width, and detached marks must belong to the original row; a
             // wider search must never turn nearby dots into a new word/row.
+            // A short, wide component can sit just beyond either row edge when it shares the baseline; the existing bounded-card, palette, dark-ring, unique-row and sample-budget checks still apply.
             bool strongGlyph=strongSearch && !attached && boundedCard.Valid() &&
                 component.left>=boundedCard.left+2 && component.right<=boundedCard.right-2 &&
                 component.top>=boundedCard.top+2 && component.bottom<=boundedCard.bottom-2 &&
@@ -2400,7 +2401,10 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
                 horizontalGap<=(std::min)(60,seedHeight/2) &&
                 ((ch>=seedHeight/2 && rowOverlap>=seedHeight/3) ||
                  (ch<seedHeight/2 && verticalGap<=seedHeight/3 &&
-                  component.left<seed.right && component.right>seed.left)) &&
+                  ((component.left<seed.right && component.right>seed.left) ||
+                   (horizontalGap<=(std::min)(60,seedHeight/2) && rowOverlap*3>=ch*2 &&
+                    cw>=ch*2 && cw<=seedHeight/2 &&
+                    (component.right<=seed.left || component.left>=seed.right))))) &&
                 m_flood.size()>=size_t((std::max)(3,ch/2)) &&
                 m_flood.size()*100>=size_t(cw)*ch*2 &&
                 m_flood.size()*100<=size_t(cw)*ch*75;

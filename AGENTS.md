@@ -249,3 +249,10 @@ Keep immutable acquired ink, new-glyph confirmation and current proof limits.
 Regress successive margin contractions/expansions, local/physical support, both
 bars, one to three rows, repeated outputs, lost real components and stale proof.
 Final output plan remains fixed; capture/cleanup stay current; native AR/HDR stay independent.
+
+Detached leading/trailing short strokes on current verified black backing are
+caption components when their native size, baseline, palette, dark ring and
+unique-row proof pass. Do not require short marks to overlap an existing word
+horizontally or borrow ownership from a held cue. Regress original moving input
+sequences through ownership, current proof and final composition, with palette
+and backing negatives; retain native AR/HDR and live-source progression.
