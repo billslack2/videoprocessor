@@ -31,10 +31,10 @@ private DLLs, and unexpected files.
     platforms\, styles\, tls\
   shaders\
     Adaptive sharpen.hlsl, Debanding mild.hlsl, Denoise.hlsl
-    Invert.hlsl, NLS.hlsl, NLS.glsl
-  vprenderer\
-    VideoProcessorVPRenderer.dll
-    libplacebo-360.dll and its private imported DLLs
+    Invert.hlsl, NLS.hlsl, NLS.glsl, NLSPlus.glsl
+  vprenderer-beta\
+    VideoProcessorVPRendererBeta.dll
+    libplacebo-388.dll and its private imported DLLs
     README.txt
     third_party_licenses\
 ```
@@ -90,14 +90,14 @@ from Microsoft's official location.
 
 ## Optional renderer contract
 
-`vprenderer\` is the only supported optional-renderer directory. The host loads
-`vprenderer\VideoProcessorVPRenderer.dll` by absolute path with
+`vprenderer-beta\` is the only supported optional-renderer directory. The host loads
+`vprenderer-beta\VideoProcessorVPRendererBeta.dll` by absolute path with
 `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`. Consequently
 the plugin's libplacebo, Shaderc, SPIRV-Cross, GCC, libdovi, Little CMS,
 winpthreads, and Vulkan imports resolve only beside the plugin or from System32;
 they must not appear in the application root or be accepted from `PATH`.
 
-The host and plugin form one versioned pair. Omitting the entire `vprenderer\`
+The host and plugin form one versioned pair. Omitting the entire `vprenderer-beta\`
 directory safely makes VP Renderer unavailable. If the directory is present but
 incomplete, startup diagnostics identify the exact missing private file before
 Windows attempts to load the plugin.
@@ -106,9 +106,9 @@ Windows attempts to load the plugin.
 
 Both DirectShow/madVR and VP Renderer resolve configured shader filenames from
 the executable-relative `shaders\` directory. That is the sole packaged shader
-tree. There is no `vprenderer\shaders\` fallback or duplicate.
+tree. There is no `vprenderer-beta\shaders\` fallback or duplicate.
 
-`vprenderer\VideoProcessorShaderCache.bin`, `VideoProcessor.state`, log files,
+`vprenderer-beta\VideoProcessorShaderCache.bin`, `VideoProcessor.state`, log files,
 and configuration are mutable operator data. They are not release inputs. The
 empty `logs\` directory is created in every release for operator clarity; the
 logger independently creates it on startup when it is absent. The manifest

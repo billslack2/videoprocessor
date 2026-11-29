@@ -103,3 +103,7 @@ Require ($configTests -match 'selectedCache\(directory\.filePath\(promoted\s*\?\
     'Config cache-clear tests do not target the 388 cache as the selected renderer.'
 
 Write-Host 'Current renderer contract: only libplacebo API 388 is built, packaged, staged, offered, cached and resolved.'
+$layoutDoc=Read-RepoText 'docs/VP-0107_RELEASE_LAYOUT.md'
+Require ($layoutDoc -match 'libplacebo-388\.dll' -and $layoutDoc -notmatch 'libplacebo-360\.dll|VideoProcessorVPRenderer\.dll') 'Shipped release layout must document only API 388.'
+Require ((Read-RepoText 'VideoProcessor.cfg') -notmatch 'Legacy\) keeps 7\.360') 'Sample configuration still claims a legacy backend is selectable.'
+Require ((Read-RepoText 'packaging/release-manifest.json') -notmatch 'VideoProcessorVPRenderer\.dll') 'Manifest descriptions still name the retired plugin.'
