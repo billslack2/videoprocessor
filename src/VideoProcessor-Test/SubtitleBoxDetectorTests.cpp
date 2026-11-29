@@ -1647,9 +1647,10 @@ public:
         const int step=SubtitleBoxDetector::SamplingStep(width,height);
         auto measure=[&](bool rightSide,int perturbation,bool expectOwned) {
             auto base=Frame();
-            // The black backing reaches one raster edge, so it has a useful
-            // current dark interior but no complete measured rectangle.
-            PanelToBar(base,0,270,430);
+            // One side is measured; the opposite side blends into dark scene.
+            // Keep the orphan inside its own row's measured current interior,
+            // without complete-card ownership bypassing the local ring proof.
+            PanelToBar(base,180,270,W);
             Text(base,231,280,15,800);
             Text(base,183,304,18,800); // current bar-connected anchor row
             Fill(base,219,286,223,288,800); // solid 100%-density leading dash
@@ -1699,6 +1700,8 @@ public:
             Assert::AreEqual(2,result.lineCount);
             Assert::IsTrue(result.capturePanel.Valid(),
                 L"current card-interior evidence must remain available without a complete card rectangle");
+            Assert::IsFalse(result.provenSourcePanel.Valid(),
+                L"the fixture must exercise local ownership rather than complete-card completion");
             const auto ink=detector.InkSnapshot();
             Assert::IsNotNull(ink.get());
             Assert::IsTrue(ink->rawEvidenceComplete);
