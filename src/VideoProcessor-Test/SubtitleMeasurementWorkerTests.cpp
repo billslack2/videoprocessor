@@ -411,6 +411,7 @@ TEST_CLASS(SubtitleMeasurementWorkerTests) {
                 Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(current));
                 const auto p=CurrentExtractionFixture::Preview(current);
                 const auto text=tracker.Consume(p,250,1000.0/24);
+                if(i>0)Assert::IsTrue(tracker.CurrentExtractionRefreshed());
                 auto g=CurrentExtractionFixture::Compose(cutter,anchor,text,p);
                 Assert::IsTrue(g.valid,L"Captured moving-cue failure must stay composed through old/current envelope changes");
                 Assert::IsTrue(CurrentExtractionFixture::SameRect(SubtitleGlyphCaptureBounds(current.text,w,h),g.content));

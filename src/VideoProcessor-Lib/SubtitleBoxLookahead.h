@@ -1543,13 +1543,14 @@ namespace SubtitleBoxLookahead
                 }
                 // The component traversal already computed its native extent.
                 // A current line may lose blank detector margins, but never a
-                // known glyph or its native antialias fringe. This is coordinate
+                // known glyph or its native horizontal AA fringe (vertical capture
+                // uses sampled rows, without an added AA margin). This is coordinate
                 // evidence only; current worker pixel ownership is still required.
                 if(diagnostic) {
                     const SubtitleBoxRect component{(std::max)(0,minX*old.step-2),
-                        (std::max)(0,old.sourceRows[size_t(minY)]-2),
+                        old.sourceRows[size_t(minY)],
                         (std::min)(current.width,maxX*old.step+3),
-                        (std::min)(current.height,old.sourceRows[size_t(maxY)]+3)};
+                        (std::min)(current.height,old.sourceRows[size_t(maxY)]+1)};
                     diagnostic->currentCaptureContainsReferenceInk &= CurrentGlyphCaptureContains(current,component);
                 }
                 if(!backedTracking && owned>=4 && covered*100<owned*85) {
@@ -3265,8 +3266,8 @@ public:
         if(currentTemplateEligible && m_inkDiagnostic.currentCaptureContainsReferenceInk)
             for(const auto& extension:m_expansionEvidence) {
                 const auto& r=extension.bounds;
-                const SubtitleBoxRect footprint{(std::max)(0,r.left-2),(std::max)(0,r.top-2),
-                    (std::min)(preview.current.width,r.right+2),(std::min)(preview.current.height,r.bottom+2)};
+                const SubtitleBoxRect footprint{(std::max)(0,r.left-2),r.top,
+                    (std::min)(preview.current.width,r.right+2),r.bottom};
                 currentCaptureContainsExtensions &= SubtitleBoxLookahead::CurrentGlyphCaptureContains(preview.current,footprint);
             }
         if(m_result.detected && currentTemplateEligible && !hasNovelExtension &&

@@ -45,6 +45,7 @@ TEST_CLASS(SubtitleCutPasteTests) {
                 p.text=o.text;p.currentLinesConfirmed=true;p.matchingFrames=3;
                 Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(o));
                 const auto accepted=tracker.Consume(p,250,1000.0/24);
+                if(i>0)Assert::IsTrue(tracker.CurrentExtractionRefreshed(),L"each complete new source must take the current extraction path");
                 auto g=F::Compose(cutter,anchor,accepted,p);
                 Assert::IsTrue(g.valid,L"A complete unchanged current cue must stay composed as blank margins vary");
                 Assert::AreEqual(lines,accepted.lineCount);
@@ -54,8 +55,12 @@ TEST_CLASS(SubtitleCutPasteTests) {
                 for(int row=0;row<lines;++row)Assert::IsTrue(F::SameRect(currentLines[row],g.glyphLines[row]));
                 if(o.glyphLocalTop || o.glyphLocalBottom) {
                     Assert::IsTrue(F::Contains(o.glyphLocalVerifiedBounds,g.pictureCapture));
-                    if(g.generatedCleanup.Valid() && !o.text.provenSourcePanel.Valid())
-                        Assert::IsTrue(F::Contains(o.glyphLocalVerifiedBounds,g.generatedCleanup));
+                    auto fresh=o.glyphLocalVerifiedBounds;
+                    const auto& complete=o.text.provenSourcePanel;
+                    if(complete.Valid())fresh={(std::min)(fresh.left,complete.left),(std::min)(fresh.top,complete.top),
+                        (std::max)(fresh.right,complete.right),(std::max)(fresh.bottom,complete.bottom)};
+                    if(g.generatedCleanup.Valid())Assert::IsTrue(F::Contains(fresh,g.generatedCleanup),
+                        L"cleanup uses only this frame's glyph proof and complete finite-card proof");
                 }
                 const SubtitleBoxRect movie{0,o.pictureTop,o.width,o.pictureBottom};
                 Assert::IsTrue(donors.Apply(g,movie,accepted,o));
@@ -68,6 +73,7 @@ TEST_CLASS(SubtitleCutPasteTests) {
                 Assert::AreEqual(initial.roundedCorners,g.roundedCorners);
                 for(int repeat=0;repeat<2;++repeat) {
                     const auto repeated=tracker.Consume(p,250,1000.0/60);
+                    Assert::IsFalse(tracker.CurrentExtractionRefreshed(),L"same source repeats do not repeat the extraction decision");
                     const auto again=F::Compose(cutter,anchor,repeated,p);
                     Assert::IsTrue(again.valid && F::SameRect(g.destination,again.destination));
                     Assert::IsTrue(F::SameRect(currentCapture,again.content));
@@ -114,10 +120,24 @@ TEST_CLASS(SubtitleCutPasteTests) {
             int last=0;for(int row=1;row<o.text.lineCount;++row)
                 if(o.text.lineBounds[row].right>o.text.lineBounds[last].right)last=row;
             o.text.lineBounds[last].right-=2*SubtitleBoxDetector::SamplingStep(o.width,o.height);
-            o.glyphLocalVerifiedBounds=SubtitleGlyphCaptureBounds(o.text,o.width,o.height);
+            // This is only a proposed narrower extraction. Its authority must
+            // come from a real fresh proof, never from its own rectangle.
+            bool omittedOwnedSample=false;
+            const auto proposedCapture=SubtitleGlyphCaptureBounds(o.text,o.width,o.height);
+            for(int row=0;row<o.ink->height;++row)for(int x=0;x<o.ink->width;++x) {
+                const int sx=x*o.ink->step,sy=o.ink->sourceRows[size_t(row)];
+                if(o.ink->Get(x,row,true) && sx>=proposedCapture.right) {
+                    omittedOwnedSample=true;
+                    Assert::IsFalse(SubtitleBoxLookahead::CurrentGlyphCaptureContains(o,{sx,sy,sx+1,sy+1}));
+                }
+            }
+            Assert::IsTrue(omittedOwnedSample,L"the negative must actually omit an owned sample");
+            const auto proof=ProveCurrentSubtitleGlyphBacking(f.frame.Source(),o.text,o.ink.get());
+            if(proof.accepted)o.glyphLocalVerifiedBounds=proof.verifiedBounds;
+            else {o.text.detected=false;o.glyphLocalVerifiedBounds={};}
             p=F::Preview(o);t=tracker.Consume(p);
-            Assert::IsFalse(tracker.InkDiagnostics().currentCaptureContainsReferenceInk,
-                L"Known components in the immutable acquisition reference cannot disappear into a smaller current envelope");
+            if(proof.accepted)Assert::IsFalse(tracker.InkDiagnostics().currentCaptureContainsReferenceInk,
+                L"known components outside a genuinely re-proved smaller ROI still cannot be clipped");
             Assert::IsFalse(tracker.CurrentExtractionRefreshed());
             Assert::IsFalse(F::Compose(cutter,anchor,t,p).valid);
         }

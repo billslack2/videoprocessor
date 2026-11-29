@@ -3862,6 +3862,80 @@ public:
         Assert::IsTrue(extension.left<=420 && extension.right>=480,
             L"a joined word wider than twice the line height remains eligible on the established baseline");
     }
+TEST_METHOD(ConfirmedExtensionOutsideCurrentCaptureIsNotPublishedAsNarrowCue) {
+    const auto withCurrentSupport=[](SubtitleBoxObservation o) {
+        o.sharedNativeGeometry=true;
+        o.sharedPicture.required=true;
+        o.sharedPicture.identity=o.identity;
+        o.sharedPicture.bounds={0,45,640,315,640,360,640.0/270,
+            ActivePictureBounds::BarAxes::TOP_BOTTOM};
+        o.glyphLocalBottom=true;
+        o.glyphLocalVerifiedBounds={140,300,500,360};
+        o.glyphSupportIdentity=o.identity;
+        o.glyphSupportPolicy=o.policyGeneration;
+        o.glyphSupportContinuity=o.continuityGeneration;
+        o.glyphSupportTop=o.pictureTop;
+        o.glyphSupportBottom=o.pictureBottom;
+        auto ink=std::make_shared<SubtitleInkSnapshot>(*o.ink);
+        ink->rawEvidenceComplete=true;
+        ink->paletteValid=true;
+        o.ink=std::move(ink);
+        return o;
+    };
+    const auto addRetainedExtension=[](SubtitleBoxObservation o) {
+        auto ink=std::make_shared<SubtitleInkSnapshot>(*o.ink);
+        AddNewGlyph(*ink,160,318);
+        o.ink=std::move(ink);
+        return o;
+    };
+
+    auto first=withCurrentSupport(Cue(1,true));
+    auto lock=withCurrentSupport(Cue(2,true));
+    SubtitleBoxPresentation tracker;
+    const auto acquired=tracker.Consume(Resolve({first,lock}));
+    Assert::IsTrue(acquired.detected);
+    tracker.Consume(Resolve({lock}));
+
+    auto partial=addRetainedExtension(withCurrentSupport(LowerOnlyCue(3)));
+    auto following=partial;
+    following.identity=Identity(4);
+    following.sharedPicture.identity=following.identity;
+    following.glyphSupportIdentity=following.identity;
+    const auto expanded=tracker.Consume(Resolve({partial,following}));
+    Assert::IsTrue(expanded.detected);
+    Assert::AreEqual(acquired.cue,expanded.cue);
+    Assert::IsTrue(expanded.bounds.left<acquired.bounds.left,
+        L"the two-source addition must first become an accepted extension");
+    const auto held=tracker.Consume(Resolve({following}));
+    Assert::IsTrue(!held.detected || held.cue==acquired.cue);
+
+    // Preserve every source ink sample, including the accepted extension, but
+    // present a fresh detector extraction that reports only the original rows.
+    // Extra two-pixel margins keep the original acquired component footprint
+    // fully inside current line captures, isolating the learned extension gate.
+    auto contracted=withCurrentSupport(Cue(5,true));
+    contracted.text.lineBounds[0]={198,316,442,334};
+    contracted.text.lineBounds[1]={238,336,402,350};
+    contracted.text.bounds={194,312,446,354};
+    contracted=addRetainedExtension(std::move(contracted));
+    Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(contracted));
+    Assert::IsTrue(SubtitleBoxLookahead::ConfidentSameInk(first,contracted),
+        L"the original acquired glyphs remain strictly present in this current source");
+
+    const auto result=tracker.Consume(Resolve({contracted}));
+    Assert::IsFalse(tracker.CurrentExtractionRefreshed(),
+        L"the contracted per-line extraction cannot pass the accepted-extension footprint check");
+    const auto currentLines=SubtitleGlyphCaptureLines(result,contracted.width,contracted.height);
+    const bool containsLearnedGlyph=std::any_of(currentLines.begin(),currentLines.end(),[](const auto& r) {
+        return r.Valid() && r.left<=158 && r.top<=316 && r.right>=170 && r.bottom>=334;
+    });
+    Assert::IsTrue(!result.detected || containsLearnedGlyph,
+        L"when current extraction omits a still-visible accepted glyph, reject this composition; never publish a narrower detected capture");
+    const auto repeated=tracker.Consume(Resolve({contracted}));
+    Assert::IsFalse(repeated.detected,
+        L"repeating the rejected source cannot resurrect a cached prior extraction");
+}
+
     TEST_METHOD(ExpandedBoxRequiresTheSameAddedGlyphsToRemainVisible) {
         auto first=Cue(1,true),lock=Cue(2,true);
         SubtitleBoxPresentation tracker;
