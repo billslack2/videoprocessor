@@ -1650,25 +1650,39 @@ public:
             // The black backing reaches one raster edge, so it has a useful
             // current dark interior but no complete measured rectangle.
             PanelToBar(base,0,270,430);
-            Text(base,230,280,15,800);
+            Text(base,231,280,15,800);
             Text(base,183,304,18,800); // current bar-connected anchor row
             Fill(base,219,286,223,288,800); // solid 100%-density leading dash
             auto native=ScaledFixture(base,scale,true);
             if(rightSide)for(int y=0;y<height;++y)for(int x=0;x<width/2;++x)
                 std::swap(native[size_t(y)*width+x],native[size_t(y)*width+width-1-x]);
 
-            int dashLeft=219*scale,dashRight=223*scale;
-            const int dashTop=286*scale,dashBottom=288*scale;
+            // Remove the 24x12 nearest-neighbor dash from the 640x360 base.
+            // The measured native component is 22x9 at x%4==1,y%4==0;
+            // coarse nomination sees a 20x12 alias, while native proof sees
+            // the compact horizontal stroke.
+            int oldLeft=219*scale,oldRight=223*scale;
+            if(rightSide) {
+                const int mirroredLeft=width-oldRight;
+                oldRight=width-oldLeft;oldLeft=mirroredLeft;
+            }
+            for(int y=286*scale;y<288*scale;++y)for(int x=oldLeft;x<oldRight;++x)
+                native[size_t(y)*width+x]=uint16_t(64<<6);
+
+            int dashLeft=1317,dashRight=1339;
+            constexpr int dashTop=1720,dashBottom=1729;
             if(rightSide) {
                 const int mirroredLeft=width-dashRight;
                 dashRight=width-dashLeft;dashLeft=mirroredLeft;
             }
+            for(int y=dashTop;y<dashBottom;++y)for(int x=dashLeft;x<dashRight;++x)
+                native[size_t(y)*width+x]=uint16_t(800<<6);
             if(perturbation==1) {
                 // Keep the dash's luma/color core intact; break only its
-                // two-pixel current black ring.
+                // two-pixel current black ring with known picture-level luma.
                 for(int y=dashTop-2;y<dashBottom+2;++y)for(int x=dashLeft-2;x<dashRight+2;++x)
                     if(x<dashLeft || x>=dashRight || y<dashTop || y>=dashBottom)
-                        native[size_t(y)*width+x]=uint16_t(128<<6);
+                        native[size_t(y)*width+x]=uint16_t(200<<6);
             } else if(perturbation==2) {
                 // P210 has full-height interleaved UV. Change U only under
                 // the unchanged dash luma, preserving all original Y samples.
@@ -1690,6 +1704,14 @@ public:
             Assert::IsTrue(ink->rawEvidenceComplete);
             const int sampleX=((dashLeft+step-1)/step)*step;
             const int sampleY=((dashTop+step-1)/step)*step+step;
+            AnalysisLumaSample core;
+            Assert::IsTrue(source.Sample(sampleX,sampleY,core));
+            Assert::AreEqual(800,int(core.luma),L"negative controls preserve the native dash luma");
+            if(perturbation==1) {
+                AnalysisLumaSample ring;
+                Assert::IsTrue(source.Sample(dashLeft-1,sampleY,ring));
+                Assert::AreEqual(200,int(ring.luma),L"the backing negative uses nonblack picture-level luma");
+            }
             const auto row=std::lower_bound(ink->sourceRows.begin(),ink->sourceRows.end(),sampleY);
             Assert::IsTrue(row!=ink->sourceRows.end() && *row==sampleY);
             const int col=sampleX/step,rowIndex=static_cast<int>(row-ink->sourceRows.begin());

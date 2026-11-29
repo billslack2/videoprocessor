@@ -2319,8 +2319,10 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
                 (std::max)(nativeSeed.top,candidate.top);
             const bool detachedSide=candidate.right<=nativeSeed.left ||
                 candidate.left>=nativeSeed.right;
+            // The coarse box is quantized to the detector step; full-resolution
+            // ownership below repeats the strict 2:1 width-to-height check.
             if(!detachedSide || horizontalGap>60 || verticalGap>seedHeight/3 ||
-                ch<=0 || ch>=seedHeight/2 || cw<ch*2 || cw>seedHeight/2 ||
+                ch<=0 || ch>=seedHeight/2 || cw+2*step<ch*2 || cw>seedHeight/2 ||
                 rowOverlap*3<ch*2 || candidate.left<interior.left+2 ||
                 candidate.right>interior.right-2 || candidate.top<interior.top+2 ||
                 candidate.bottom>interior.bottom-2)continue;
@@ -2355,21 +2357,23 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
     }
     size_t nativeSamples=0;
     constexpr size_t NativeSampleLimit=65536;
-    // Finish ordinary recovery for every row first. Strong recovery consumes
-    // only the remaining shared budget and cannot change legacy hop/chain or
-    // attached-component behavior (particularly joined Arabic words).
-    for(int recoveryPhase=0;recoveryPhase<2;++recoveryPhase)
+    // Spend a small targeted pass on already-nominated detached side strokes
+    // before ordinary recovery can consume the shared native-sample budget.
+    // Ordinary and legacy strong recovery keep their existing order afterward.
+    for(int recoveryPhase=0;recoveryPhase<3;++recoveryPhase)
     for(int selected=0;selected<lineCount;++selected) {
-        const bool strongSearch=recoveryPhase==1;
+        const bool compactSidecarPhase=recoveryPhase==0;
+        const bool strongSearch=recoveryPhase==2;
         const auto& boundedCard=boundedCards[selected];
         const auto& sidecarNominations=compactSidecarNominations[selected];
-        const bool compactSidecarSearch=strongSearch && !sidecarNominations.empty();
-        const bool sidecarOnlySearch=compactSidecarSearch && !boundedCard.Valid();
-        if(strongSearch && !boundedCard.Valid() && !compactSidecarSearch)continue;
+        const bool compactSidecarSearch=compactSidecarPhase && !sidecarNominations.empty();
+        const bool sidecarOnlySearch=compactSidecarPhase;
         const auto coarse=lineBoxes[selected];
         const SubtitleBoxRect seed{coarse.left*step,coarse.top*step,
             (std::min)(source.width,coarse.right*step),(std::min)(source.height,coarse.bottom*step)};
-        if(!strongSearch)nativeCapture[selected]=seed;
+        if(compactSidecarPhase)nativeCapture[selected]=seed;
+        if(compactSidecarPhase && !compactSidecarSearch)continue;
+        if(strongSearch && !boundedCard.Valid())continue;
         auto interior=cardInteriors[selected];
         // The physical bar is already verified backing. Complete adjacent
         // native glyph pixels there too; no visible rectangular card edge is
@@ -2471,7 +2475,7 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
             const int verticalGap=(std::max)({0,seed.top-component.bottom,component.top-seed.bottom});
             const int rowOverlap=(std::min)(seed.bottom,component.bottom)-(std::max)(seed.top,component.top);
             const CompactSidecarNomination* sidecarNomination=nullptr;
-            if(strongSearch)for(const auto& candidate:sidecarNominations) {
+            if(compactSidecarPhase)for(const auto& candidate:sidecarNominations) {
                 const int fringe=step;
                 if(component.left>=candidate.coarseBounds.left-fringe &&
                     component.right<=candidate.coarseBounds.right+fringe &&
@@ -2563,7 +2567,7 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
             // interior. Apply the same glyph, palette, dark-ring and unique-line
             // checks when a black-backed caption crosses the accepted AR edge;
             // that edge does not decide ownership of a terminal character.
-            bool terminalAttachedGlyph=!strongSearch && attached &&
+            bool terminalAttachedGlyph=!compactSidecarPhase && !strongSearch && attached &&
                 (extendsLeft!=extendsRight) && terminalExtension>0 &&
                 terminalExtension<=(std::max)(2*step,seedHeight/4) &&
                 component.top>=seed.top && component.bottom<=seed.bottom &&
@@ -2623,7 +2627,7 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
                         terminalAttachedGlyph=false;
                 }
             }
-            if(strongSearch && !strongGlyph)return;
+            if((strongSearch || compactSidecarPhase) && !strongGlyph)return;
             // Standalone marks need surrounding black and a bounded footprint.
             // Strong local evidence may override the usual 1.5x height / 2x
             // width, but not color, stroke density, row ownership or backing.
