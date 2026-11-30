@@ -10621,6 +10621,12 @@ QWidget* ConfigEditorWindow::createLogsPage()
         "Include detailed diagnostics in the VP log and write additional live telemetry files."));
     layout->addWidget(enhanced);
 
+    auto* counter = bindCheckField(QStringLiteral("Always show frame counter"),
+        QStringLiteral("logging"), QStringLiteral("always_show_frame_counter"), false);
+    counter->setObjectName(QStringLiteral("config.logging.always_show_frame_counter"));
+    counter->setToolTip(QStringLiteral("Show the frame counter even when the statistics OSD is hidden. Takes effect when the renderer starts."));
+    layout->addWidget(counter);
+
     auto* retention = new QSpinBox;
     retention->setObjectName(QStringLiteral("config.logging.debug_log_retention"));
     retention->setAccessibleName(QStringLiteral("Log retention"));

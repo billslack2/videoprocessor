@@ -4849,6 +4849,15 @@ struct LibplaceboVideoRenderer::Impl
 	std::mutex statsOverlayMutex;
 	std::vector<uint8_t> statsOverlayPixels;
 	std::atomic_bool statsOverlayVisible{ false };
+    const bool alwaysShowFrameCounter = [] {
+        ConfigFile config;
+        bool enabled = false;
+        if (config.Load()) config.TryGetBool("logging", "always_show_frame_counter", enabled);
+        return enabled;
+    }();
+    bool FrameCounterVisible() const {
+        return alwaysShowFrameCounter || statsOverlayVisible.load(std::memory_order_acquire);
+    }
 	int statsOverlayWidth = 0;
 	int statsOverlayHeight = 0;
 	int statsOverlayStride = 0;
@@ -20533,7 +20542,7 @@ releaseDriftBaseRetention =
         else displayRepeatValid = false;
         displayVsyncClock.SkipMissed(SteadyClockNowNs());
 		Stamp stamp{};
-        if(rendered && DebugLog::IsEnhancedLoggingEnabled()){
+        if(rendered && (FrameCounterVisible() || DebugLog::IsEnhancedLoggingEnabled())){
             stamp.generation=frameGeneration;
             stamp.selected=temporalRenderer.Active()?temporalRenderer.SelectedPacketSequence():sourceSequence;
             stamp.output=renderLoadSubmissionSerial+1;
@@ -22199,7 +22208,7 @@ releaseDriftBaseRetention =
         bool drawn=false;
     };
     void DrawFrameStamp(IDXGISwapChain* chain,Stamp& stamp) {
-        if(!stamp.output || !chain)return;
+        if(!stamp.output || !chain || !FrameCounterVisible())return;
         const auto start=PerformanceCounterNow();
         CComPtr<ID3D11Texture2D> buffer;
         CComPtr<ID3D11DeviceContext> context;
@@ -22210,7 +22219,7 @@ releaseDriftBaseRetention =
         stamp.drawTicks=PerformanceCounterNow()-start;
     }
     void LogFrameStamp(const Stamp& stamp,const AlphaPresentationRecord& record) {
-        if(stamp.output)DebugLog::Log("VP frame stamp: G%llu S%llu O%llu present_id=%u source=%llu repeat=%d drawn=%d cpu_ticks=%lld",
+        if(stamp.output && DebugLog::IsEnhancedLoggingEnabled())DebugLog::Log("VP frame stamp: G%llu S%llu O%llu present_id=%u source=%llu repeat=%d drawn=%d cpu_ticks=%lld",
             stamp.generation,stamp.selected,stamp.output,record.presentId,record.sourceSequence,
             record.cadenceRepeat?1:0,stamp.drawn?1:0,stamp.drawTicks);
     }
@@ -22288,7 +22297,7 @@ releaseDriftBaseRetention =
             pl_frame_clear(d3d11->gpu, &target, black);
         }
         Stamp stamp{};
-        if(compatible && DebugLog::IsEnhancedLoggingEnabled()){
+        if(compatible && (FrameCounterVisible() || DebugLog::IsEnhancedLoggingEnabled())){
             stamp.generation=displayRepeatRecord.generation;
             stamp.selected=displayRepeatRecord.selectedSourceSequence;
             stamp.output=renderLoadSubmissionSerial+1;
