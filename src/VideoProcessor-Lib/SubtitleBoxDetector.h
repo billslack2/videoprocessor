@@ -134,6 +134,10 @@ public:
     SubtitleBoxResult Analyze(const AnalysisLumaSource& source, int pictureTop,
         int pictureBottom, uint64_t sequence, uint64_t viewportGeneration,
         bool discardedBottomOnly = false);
+    // Worker supplies this only for the accepted picture measurement.
+    void SetBarCueReference(const SubtitleBoxRect& box,std::shared_ptr<const SubtitleInkSnapshot> ink) {
+        m_barCueBox=box;m_barCueInk=std::move(ink);
+    }
     void Reset();
     // A known fresh-frame measurement resets detector output but preserves only
     // context-bound, exactly verified component traversal. It grants no evidence.
@@ -159,6 +163,9 @@ public:
     // UHD is sampled at 960x540: one quarter per axis, one sixteenth of pixels.
     static int SamplingStep(int width, int height);
 private:
+    bool m_usedBarPalette=false;
+    SubtitleBoxRect m_barCueBox{};
+    std::shared_ptr<const SubtitleInkSnapshot> m_barCueInk;
     struct TopologyContext {
         uint64_t transport=0, format=0, domain=0, renderer=0, viewport=0;
         uint64_t policy=0, continuity=0, sequence=0, sourceFrame=0, timestamp=0;

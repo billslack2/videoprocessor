@@ -145,9 +145,39 @@ public:
             (!candidate.Matches(m_lastHeldCropCandidate) || key.discontinuity))
             m_scanner.Reset();
         m_lastHeldCropCandidate=candidate.discardedBottomOnly ? candidate : SubtitleInspectionCandidate{};
+        const auto& previous=m_barCueReference;
+        const auto& bounds=key.sharedPicture.bounds;
+        const auto& priorBounds=previous.sharedPicture.bounds;
+        const auto& id=key.identity;const auto& old=previous.identity;
+        const bool useBarCue=previous.ink && !key.discontinuity &&
+            key.sharedPicture.AvailableFor(id,key.width,key.height) &&
+            previous.sharedPicture.AvailableFor(old,key.width,key.height) &&
+            id.transportGeneration==old.transportGeneration && id.sourceFormatGeneration==old.sourceFormatGeneration &&
+            id.rendererGeneration==old.rendererGeneration && id.viewportGeneration==old.viewportGeneration &&
+            id.analysisDomainKey==old.analysisDomainKey && key.policyGeneration==previous.policyGeneration &&
+            key.continuityGeneration==previous.continuityGeneration && key.scriptHint==previous.scriptHint &&
+            key.optimizationMode==previous.optimizationMode && key.nearBarDistance==previous.nearBarDistance &&
+            key.analysisStride==previous.analysisStride && id.acceptedSequence>old.acceptedSequence &&
+            id.acceptedSequence-old.acceptedSequence==key.analysisStride && id.sourceFrameNumber>old.sourceFrameNumber &&
+            id.sourceFrameNumber-old.sourceFrameNumber==key.analysisStride && id.captureTimestamp>old.captureTimestamp &&
+            bounds.left==priorBounds.left && bounds.right==priorBounds.right &&
+            bounds.top==priorBounds.top && bounds.bottom==priorBounds.bottom;
+        m_scanner.SetBarCueReference(previous.text.bounds,useBarCue ? previous.ink : nullptr);
         auto result=SubtitleBoxLookahead::Measure(m_scanner,source,{},key.identity,key.discontinuity,
             prior,key.policyGeneration,key.continuityGeneration,key.sharedPicture);
+        m_scanner.SetBarCueReference({},{});
         result.analysisStride=key.analysisStride;
+        m_barCueReference.ink.reset();
+        if(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(result) && !result.discontinuity &&
+            !result.inspectionCandidateUsed && result.text.bounds.Valid() &&
+            (result.text.bounds.bottom<=bounds.top || result.text.bounds.top>=bounds.bottom)) {
+            m_barCueReference.identity=id;m_barCueReference.sharedPicture=key.sharedPicture;
+            m_barCueReference.policyGeneration=key.policyGeneration;
+            m_barCueReference.continuityGeneration=key.continuityGeneration;
+            m_barCueReference.scriptHint=key.scriptHint;m_barCueReference.nearBarDistance=key.nearBarDistance;
+            m_barCueReference.optimizationMode=key.optimizationMode;m_barCueReference.analysisStride=key.analysisStride;
+            m_barCueReference.text.bounds=result.text.bounds;m_barCueReference.ink=result.ink;
+        }
         if(m_shadowEnabled && sample.decision==SubtitleBackedCueShadow::Result::Match) {
             // The ordinary current-source scan remains the independent reference.
             const int relation=m_shadow.CompareFullResult(result);
@@ -420,6 +450,7 @@ private:
     SubtitleBackingPaddingEstimate m_backingPadding,m_pictureBackingPadding,m_guardBackingPadding;
     SubtitleDisplayedRecovery m_displayed;
     SubtitleBarMissTrace m_barMissTrace;
+    SubtitleBoxObservation m_barCueReference;
     bool m_displayedEnabled=false;
     SubtitleStrokeTrial m_stroke;
     bool m_strokeEnabled=false;

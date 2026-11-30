@@ -237,6 +237,7 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
     int pictureBottom, SubtitleBoxRect& box, int& lineCount,
     std::array<uint64_t,16>& signature, int nearBarDistance, const SubtitleBoxRect* discardedCard)
 {
+    m_usedBarPalette=false;
     const bool discardedBottomOnly=discardedCard!=nullptr;
     ++m_diagnostics.detectPasses;
     SubtitleDiagnosticElapsedScope diagnosticElapsed{m_diagnostics.detectElapsedMs,m_diagnostics.detectPeakMs};
@@ -350,6 +351,49 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
     uint32_t brightCount=0;
     for(int v=std::min(1023,bar+80);v<1024;++v) brightCount+=barHistogram[v];
     auto inkHistogram=barHistogram;
+    // Calibrate from this frame's strokes before searching for a panel in the
+    // picture. The template nominates a palette, never grants glyph ownership.
+    int referenceFloor=bar+80;
+    const auto& hint=m_barCueBox;
+    if(!discardedCard && nearBarDistance==0 && m_barCueInk && m_barCueInk->paletteValid &&
+        m_barCueInk->step==step && m_barCueInk->sourceRows.size()==static_cast<size_t>(h) &&
+        m_barCueInk->width==w && m_barCueInk->height==h &&
+        hint.Valid() && hint.left>=0 && hint.right<=source.width &&
+        hint.top>=0 && hint.bottom<=source.height &&
+        (hint.bottom<=pictureTop || hint.top>=pictureBottom)) {
+        const auto& old=*m_barCueInk;
+        const int left=(hint.left+step-1)/step,right=(hint.right+step-1)/step;
+        const auto& rows=old.sourceRows;
+        const auto firstRow=std::lower_bound(rows.begin(),rows.end(),hint.top);
+        const auto lastRow=std::lower_bound(firstRow,rows.end(),hint.bottom);
+        const int first=static_cast<int>(firstRow-rows.begin());
+        const int last=static_cast<int>(lastRow-rows.begin());
+        if((right-left)*(last-first)<=16384) {
+            std::array<uint32_t,1024> currentInk{};
+            unsigned expected=0,matching=0,background=0,dark=0;
+            const int floor=bar+(std::max)(32,(old.inkFloor-old.blackLimit)/8);
+            for(int y=first;y<last;++y)for(int x=left;x<right;++x) {
+                const int i=y*w+x;const auto value=m_luma[i];const auto uv=m_chroma[i];
+                if(old.Get(x,y,true)) {
+                    ++expected;
+                    if(value>=floor && std::abs(int(uv&1023)-old.inkU)<=80 &&
+                        std::abs(int(uv>>16)-old.inkV)<=80){
+                        ++matching;
+                        ++currentInk[value];
+                    }
+                } else if(old.Black(x,y)) {
+                    ++background;
+                    dark+=value<=bar+24;
+                }
+            }
+            if(expected>=12 && matching*100>=expected*75 && background>=12 && dark*100>=background*90) {
+                m_usedBarPalette=true;
+                inkHistogram=currentInk;
+                brightCount=matching;
+                referenceFloor=floor;
+            }
+        }
+    }
     auto locallyDarkInk=[&](int x,int y) {
         if(x<2 || x>=w-2 || y<2 || y>=h-2 ||
             (y>=topEnd-2 && y<bottomStart+2))return false;
@@ -407,7 +451,7 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
     // scenery can erase a small caption's local evidence and force a scene-wide
     // fallback. Every palette must come from bar ink or a supported local row.
     const int calibrationWordGap=std::max(8,h/12);
-    for(int y=0;y<h;++y) {
+    for(int y=0;!m_usedBarPalette && y<h;++y) {
         for(size_t i=0;i<pendingBands.size();) {
             if(y-pendingBands[i].box.bottom>1) {
                 considerCalibration(pendingBands[i]);
@@ -458,10 +502,10 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
     // Do not learn "text" from scattered scene edges when no supported row
     // exists: that circular evidence admitted jacket folds beside an empty bar.
     if(!brightCount){m_diagnosticReason="no-bright-ink";return false;}
-    cumulative=0;int ink=std::min(1023,bar+80);
+    cumulative=0;int ink=std::min(1023,referenceFloor);
     const uint32_t inkQuantile=(brightCount*3+3)/4;
     for(;ink<1023;++ink){cumulative+=inkHistogram[ink];if(cumulative>=inkQuantile)break;}
-    const int threshold=bar+std::max(64,(ink-bar)*70/100);
+    const int threshold=bar+std::max(m_usedBarPalette?32:64,(ink-bar)*70/100);
     std::array<uint32_t,1024> histU{},histV{};uint32_t colors=0;
     // A local palette only admits pixels in the nominated band. Walk that
     // rectangle directly; the bar-derived palette still uses both full bars.
@@ -469,14 +513,15 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
     const int paletteRight=localPalette ? calibration.box.right : w;
     const int paletteTop=localPalette ? calibration.box.top : 0;
     const int paletteBottom=localPalette ? calibration.box.bottom : h;
-    for(int y=paletteTop;y<paletteBottom;++y)if(localPalette || y<top || y>=bottom)
+    for(int y=paletteTop;!m_usedBarPalette && y<paletteBottom;++y)if(localPalette || y<top || y>=bottom)
         for(int x=paletteLeft;x<paletteRight;++x)
             if(m_luma[y*w+x]>=threshold && (!localPalette || locallyDarkInk(x,y))) {
                 const auto uv=m_chroma[y*w+x];++histU[uv&1023];++histV[uv>>16];++colors;
             }
     auto median=[colors](const std::array<uint32_t,1024>& histogram){
         uint32_t count=0;for(int i=0;i<1024;++i)if((count+=histogram[i])>colors/2)return i;return 512;};
-    const int inkU=median(histU),inkV=median(histV);
+    const int inkU=m_usedBarPalette?m_barCueInk->inkU:median(histU);
+    const int inkV=m_usedBarPalette?m_barCueInk->inkV:median(histV);
     const int radius=std::max(3,h/180);
     for(int y=0;y<h;++y)
     {
@@ -3032,6 +3077,20 @@ SubtitleBoxResult SubtitleBoxDetector::Analyze(const AnalysisLumaSource& source,
     // that detector finds no valid cue; near-picture noise cannot displace it.
     const double overlapBefore=m_detailedDiagnostics?m_diagnostics.detectElapsedMs:0.0;
     bool detected=Detect(source,top,bottom,box,lines,signature,0,discardedBottomOnly?&m_discardedCard:nullptr);
+    if(m_usedBarPalette) {
+        // A prior cue can calibrate a new measurement only at its established
+        // location. If grouping failed or chose another region, reacquire normally.
+        bool foundReferenceRow=false;
+        for(int i=0;detected && i<lines;++i) {
+            const auto& line=m_currentLineBounds[i];
+            foundReferenceRow |= line.Valid() && line.right>m_barCueBox.left && line.left<m_barCueBox.right &&
+                line.bottom>m_barCueBox.top && line.top<m_barCueBox.bottom;
+        }
+        if(!foundReferenceRow) {
+            m_barCueInk.reset();
+            if(!m_workLimit)detected=Detect(source,top,bottom,box,lines,signature,0,nullptr);
+        }
+    }
     if(m_detailedDiagnostics) {
         const double elapsed=m_diagnostics.detectElapsedMs-overlapBefore;
         ++m_diagnostics.overlapPasses;
@@ -3055,7 +3114,7 @@ SubtitleBoxResult SubtitleBoxDetector::Analyze(const AnalysisLumaSource& source,
         bottomSearchComplete=!m_workLimit && m_bottomSearchComplete;
     }
     auto diagnostics=[&]() {
-        m_result.diagnosticReason=detected?"detected":m_diagnosticReason;
+        m_result.diagnosticReason=detected ? (m_usedBarPalette ? "detected-current-bar-strokes" : "detected") : m_diagnosticReason;
         m_result.diagnosticComponentCount=m_diagnosticComponentCount;
         m_result.diagnosticPictureGlyphProofRequired=m_diagnosticPictureGlyphProofRequired;
         m_result.diagnosticCoreGlyphCount=m_diagnosticCoreGlyphCount;

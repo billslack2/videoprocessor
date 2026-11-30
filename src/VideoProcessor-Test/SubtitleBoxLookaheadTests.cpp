@@ -6489,6 +6489,45 @@ TEST_METHOD(ConfirmedExtensionOutsideCurrentCaptureIsNotPublishedAsNarrowCue) {
             Logger::WriteMessage(report.c_str());
         }
     }
+    TEST_METHOD(EstablishedBarCueMeasuresDimMovingGlyphsButReleasesEmptyBar) {
+        constexpr int width=3840,height=2160;
+        std::vector<uint16_t> pixels(size_t(width)*height*2,512<<6);
+        AnalysisLumaSource source;source.data=reinterpret_cast<const uint8_t*>(pixels.data());
+        source.dataBytes=pixels.size()*2;source.width=width;source.height=height;
+        source.rowBytes=source.chromaRowBytes=width*2;source.format=AnalysisLumaFormat::P210;
+        source.range=AnalysisLumaRange::Full;source.generation=1;
+        SubtitleMeasurementSampler sampler;
+        SubtitleBoxObservation key;key.width=width;key.height=height;key.nearBarDistance=20;
+        key.policyGeneration=2;key.continuityGeneration=4;key.scriptHint=SubtitleScriptHint::Latin;
+        key.sharedPicture.required=true;key.sharedPicture.bounds={0,384,width,1776,width,height};
+        auto measure=[&](unsigned sequence,int brightness,int shift,int letters,bool extraRow=false) {
+            std::fill_n(pixels.begin(),size_t(width)*height,0);
+            std::fill(pixels.begin()+width*384,pixels.begin()+width*1776,(100+sequence)<<6);
+            for(int line=0;line<(extraRow?2:1);++line)for(int j=0;j<letters;++j) {
+                const int x=1770+j*48+shift,y=1934-line*68;
+                for(int dy=0;dy<52;++dy)for(int dx=0;dx<28;++dx)
+                    if(dx<6 || dx>=22 || dy<6 || dy>=46)
+                        pixels[(y+dy)*width+x+dx]=uint16_t(brightness<<6);
+            }
+            key.identity={6,sequence,sequence,uint64_t(sequence)*41708,99,1,1,5};
+            key.sharedPicture.identity=key.identity;
+            return sampler.Measure(source,key,{},24);
+        };
+        Assert::IsTrue(measure(1,510,0,7).text.detected);
+        for(unsigned i=2;i<=4;++i) {
+            auto dim=measure(i,84-int(i)*8,i>2?1:0,7);
+            Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(dim));
+            Assert::AreEqual(1,dim.text.lineCount);
+            Assert::AreEqual(uint64_t(i),dim.glyphSupportIdentity.sourceFrameNumber);
+        }
+        auto expanded=measure(5,68,1,7,true);
+        Assert::AreEqual(2,expanded.text.lineCount,L"new row must be grouped from current pixels");
+        Assert::IsFalse(measure(6,0,0,0).text.detected);
+        auto replacement=measure(7,510,0,3);
+        Assert::IsTrue(replacement.text.detected && replacement.text.bounds.right<1950);
+        ++key.continuityGeneration;
+        Assert::IsFalse(measure(8,60,0,3).text.detected,L"new context must acquire independently");
+    }
     TEST_METHOD(NativeReplayLocalGlyphProofSupportsSubtitleOnlyPlacement) {
         char* pathValue=nullptr;size_t pathSize=0;
         _dupenv_s(&pathValue,&pathSize,"VP_SUBTITLE_REPLAY_PATH");
