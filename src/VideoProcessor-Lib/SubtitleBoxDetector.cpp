@@ -1681,6 +1681,14 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
             if(markWidth>scale*3 || markHeight>scale*2) continue;
             const int horizontalGap=(std::max)({0,core.left-mark.right,mark.left-core.right});
             const int verticalGap=(std::max)({0,core.top-mark.bottom,mark.top-core.bottom});
+            // A dot level with an established bar line has already had its
+            // same-row attachment opportunity. A distant dot must not get a
+            // second chance as a separate symbol on a different line.
+            if(!barMarkReach.empty() && barMarkReach[lineIndex]>0 && verticalGap==0 &&
+                markHeight<=glyphHeight/2+1 && markWidth<=glyphHeight/2+1) {
+                best=m_lines.size();
+                break;
+            }
             if(horizontalGap>(std::max)(8,scale*3) || verticalGap>scale*2) continue;
             // Select the nearest text baseline before deciding whether the
             // mark is a separate-row symbol. Otherwise a lower-row fragment

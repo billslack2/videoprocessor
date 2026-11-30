@@ -2863,6 +2863,19 @@ public:
                 L"A broad unrelated bright patch cannot borrow the line's backing proof.");
         }
     }
+    TEST_METHOD(DistantDotBesideShorterBarLineCannotMergeTwoCaptionRows) {
+        auto pixels=Frame();
+        Text(pixels,193,317,19);Text(pixels,244,340,12);
+        Fill(pixels,448,349,451,352,510);
+        auto source=Source(pixels);
+        SubtitleBoxDetector detector;
+        const auto text=detector.Analyze(source,45,315,1,1,false,true);
+        Assert::IsTrue(text.detected);
+        Assert::AreEqual(2,text.lineCount);
+        Assert::IsTrue(text.bounds.right<448);
+        Assert::IsTrue(ProveCurrentSubtitleGlyphBacking(source,text,detector.InkSnapshot().get(),
+            64000,false,true).accepted);
+    }
     TEST_METHOD(TinyTrailingPeriodJoinsConfirmedLettersButCannotSeedText) {
         auto f=Frame();PanelToBar(f,190,298,365);Text(f,200,308,12);
         Fill(f,355,320,356,322,510); // Two analysis pixels; not a letter component.
