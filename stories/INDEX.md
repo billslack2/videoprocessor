@@ -6,9 +6,9 @@ story may have ordered child-task IDs as defined below.
 
 ## Registry state
 
-- Last assigned root story: `VP-0240`
-- Next root story number: `VP-0241`
-- Total indexed items: 257
+- Last assigned root story: `VP-0241`
+- Next root story number: `VP-0242`
+- Total indexed items: 258
 
 ## Story locations
 
@@ -303,6 +303,7 @@ they must not contain requirements that are absent from this file.
 | VP-0238 | Backlog | Qualify direct Magewell P010 capture and delivery to madVR at UHD 59.94 |
 | VP-0239 | Backlog | Stabilize raised-matte framing on compressed YTTV content |
 | VP-0240 | In Progress | Preserve HDR tone mapping while reducing peak analysis cost |
+| VP-0241 | Backlog | Automatically recover a stalled renderer restart after HDMI resync |
 
 ## Codex story workflow
 
