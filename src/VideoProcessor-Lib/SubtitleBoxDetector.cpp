@@ -450,9 +450,15 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
     for(;ink<1023;++ink){cumulative+=inkHistogram[ink];if(cumulative>=inkQuantile)break;}
     const int threshold=bar+std::max(64,(ink-bar)*70/100);
     std::array<uint32_t,1024> histU{},histV{};uint32_t colors=0;
-    for(int y=0;y<h;++y)if(y<top || y>=bottom || localPalette)
-        for(int x=0;x<w;++x)
-            if(m_luma[y*w+x]>=threshold && (!localPalette || calibrationPixel(x,y))) {
+    // A local palette only admits pixels in the nominated band. Walk that
+    // rectangle directly; the bar-derived palette still uses both full bars.
+    const int paletteLeft=localPalette ? calibration.box.left : 0;
+    const int paletteRight=localPalette ? calibration.box.right : w;
+    const int paletteTop=localPalette ? calibration.box.top : 0;
+    const int paletteBottom=localPalette ? calibration.box.bottom : h;
+    for(int y=paletteTop;y<paletteBottom;++y)if(localPalette || y<top || y>=bottom)
+        for(int x=paletteLeft;x<paletteRight;++x)
+            if(m_luma[y*w+x]>=threshold && (!localPalette || locallyDarkInk(x,y))) {
                 const auto uv=m_chroma[y*w+x];++histU[uv&1023];++histV[uv>>16];++colors;
             }
     auto median=[colors](const std::array<uint32_t,1024>& histogram){
