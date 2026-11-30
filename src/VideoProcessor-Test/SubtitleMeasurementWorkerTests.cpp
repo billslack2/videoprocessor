@@ -3,6 +3,7 @@
 #include <SubtitleMeasurementWorker.h>
 #include <SubtitleEstimatedCleanup.h>
 #include <SubtitleBackingPresentation.h>
+#include <SubtitleCueContinuation.h>
 #include "SubtitleTerminalCrossingFixture.h"
 #include "SubtitleCurrentExtractionFixture.h"
 #include <atomic>
@@ -997,6 +998,67 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
         }
         Assert::AreEqual(3u,checked);Assert::AreEqual(6u,repeats);
         Logger::WriteMessage("native-booster-inputs=3; exact-current=3; no-composition-loss=1; same-cue=1; stable-plan=1; repeated-outputs=6");
+    }
+
+    TEST_METHOD(NativeMovingBoosterRetainsGlyphOwnershipAndAnchoredDrawingAcrossGroupingMiss) {
+        char* value=nullptr;size_t length=0;_dupenv_s(&value,&length,"VP_NATIVE_BOOSTER_REPLAY");
+        const std::string root=value?value:"";std::free(value);
+        if(root.empty()){Logger::WriteMessage("NATIVE BOOSTER GROUPING MISS NOT RUN.");return;}
+        SubtitleMeasurementSampler sampler;SubtitleBoxPresentation tracker;
+        SubtitleCutPastePresentation cutter;SubtitleLayoutAnchor anchor;SubtitleCueContinuationGuard guard;
+        SubtitleCutPasteGeometry original;uint64_t cue=0;
+        for(int frame=17;frame<=19;++frame) {
+            std::vector<uint8_t> bytes;AnalysisLumaSource source;SubtitleBoxObservation key;
+            LoadCapturedSource(root,frame,bytes,source,key);
+            source.generation=key.identity.transportGeneration;
+            auto current=sampler.Measure(source,key,{},23.976);
+            Assert::IsTrue(current.text.detected);
+            Assert::AreEqual(uint64_t(1195+frame),current.identity.acceptedSequence);
+            if(frame==18) {
+                // Preserve the native moving source, independent bar dip and
+                // current raw classifications. Only grouping/ownership is lost.
+                Assert::AreEqual(current.height,current.barEvidence.bottom);
+                auto raw=std::make_shared<SubtitleInkSnapshot>(*current.ink);
+                std::fill(raw->ownedInk.begin(),raw->ownedInk.end(),0);
+                current.ink=raw;current.text.detected=false;
+                current.glyphLocalVerifiedBounds={};
+                current.glyphLocalBottom=current.glyphLocalTop=current.sharedNativePhysicalSupport=false;
+            }
+            auto preview=SubtitleBoxLookahead::Resolve(&current,1,current.policyGeneration,current.continuityGeneration);
+            for(int output=0;output<3;++output) {
+                SubtitleCueContinuation proof;
+                if(guard.NeedsCurrentProof(preview))
+                    proof=guard.Prepare(preview,source,key.sharedPicture.bounds,250,1000.0/23.976);
+                const auto* verified=proof.valid?&proof:nullptr;
+                auto text=tracker.Consume(preview,250,1000.0/23.976,nullptr,false,false,verified);
+                Assert::IsTrue(text.detected);
+                if(frame==18) {
+                    Assert::IsTrue(proof.valid && text.held && proof.samples>0 && proof.samples<=65536);
+                    unsigned strokeSamples=0;
+                    const auto& ink=*proof.ink;
+                    for(int y=0;y<ink.height;++y) {
+                        if(ink.sourceRows[y]<text.lineBounds[0].top || ink.sourceRows[y]>=text.lineBounds[0].bottom)continue;
+                        for(int x=text.lineBounds[0].left/ink.step;x*ink.step<text.lineBounds[0].right;++x)
+                            strokeSamples+=proof.OwnsCurrentSample(x,y);
+                    }
+                    Assert::IsTrue(strokeSamples>100);
+                } else if(output==0)
+                    Assert::IsTrue(guard.Remember(preview,text,key.sharedPicture.bounds,source));
+                const SubtitleBoxPadding padding{75,35,25};
+                auto move=cutter.Consume(text,preview,padding,10,nullptr,verified);
+                move=ApplySubtitleTextReduction(FitSubtitleToVisiblePicture(move,{0,current.pictureTop,
+                    current.width,current.pictureBottom},10),30,padding,true,false);
+                move=anchor.Consume(move,text,preview,padding,10,false);
+                ConstrainSubtitleCleanupToBacking(move);
+                Assert::IsTrue(move.valid);
+                if(frame==17 && output==0){original=move;cue=text.cue;}
+                Assert::AreEqual(cue,text.cue);
+                Assert::IsTrue(SubtitleBoxLookahead::SameLine(original.destination,move.destination,0));
+                Assert::AreEqual(original.glyphTranslateX,move.glyphTranslateX);
+                Assert::AreEqual(original.glyphTranslateY,move.glyphTranslateY);
+            }
+        }
+        Logger::WriteMessage("native-booster-grouping-miss-inputs=3; held-source=1213; current-ownership=1; anchored-outputs=9");
     }
 
     TEST_METHOD(CurrentSharedGlyphSupportDoesNotRequireACrossingPlane) {

@@ -2824,17 +2824,6 @@ public:
             m_decisionReason="pending-bar-glyph-cue-mismatch";
             return {};
         }
-        if(preview.current.sharedNativeGeometry &&
-            !SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(preview.current)) {
-            m_decisionReason="shared-geometry-await-current-glyph-support";
-            return {};
-        }
-        if (m_hasPrevious && SameAnalysisFrameIdentity(m_previous.current.identity,preview.current.identity) &&
-            m_previous.policyGeneration == preview.policyGeneration &&
-            m_previous.continuityGeneration == preview.continuityGeneration &&
-            m_previous.current.scriptHint==preview.current.scriptHint)
-            return m_currentExtractionUnavailable ? SubtitleBoxResult{} : (m_handoffActive?m_handoffResult:m_result);
-        m_currentExtractionUnavailable=false;
         const bool currentSharedPicture=preview.current.sharedPicture.AvailableFor(
             preview.current.identity,preview.current.width,preview.current.height);
         const bool sharedContinuation=cueContinuation && currentSharedPicture &&
@@ -2847,6 +2836,9 @@ public:
             cueContinuation->MatchesLocal(preview.current.identity,preview.policyGeneration,
                 preview.continuityGeneration,preview.current.width,preview.current.height,
                 m_result,m_previous.current.identity);
+        if(sharedContinuation && m_hasPrevious && m_result.held &&
+            SameAnalysisFrameIdentity(m_previous.current.identity,preview.current.identity))
+            return m_result;
         if(cueContinuation && m_hasPrevious && m_result.detected &&
             (sharedContinuation || localContinuation) &&
             SameAnalysisFrameIdentity(cueContinuation->previousIdentity,m_previous.current.identity) &&
@@ -2863,6 +2855,17 @@ public:
             m_refreshedReference={};
             return m_result;
         }
+        if(preview.current.sharedNativeGeometry &&
+            !SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(preview.current)) {
+            m_decisionReason="shared-geometry-await-current-glyph-support";
+            return {};
+        }
+        if (m_hasPrevious && SameAnalysisFrameIdentity(m_previous.current.identity,preview.current.identity) &&
+            m_previous.policyGeneration == preview.policyGeneration &&
+            m_previous.continuityGeneration == preview.continuityGeneration &&
+            m_previous.current.scriptHint==preview.current.scriptHint)
+            return m_currentExtractionUnavailable ? SubtitleBoxResult{} : (m_handoffActive?m_handoffResult:m_result);
+        m_currentExtractionUnavailable=false;
         auto continuityPreview=preview;
         if(m_refreshedReference.ink &&
             SameAnalysisFrameIdentity(m_refreshedReference.identity,preview.current.identity) &&

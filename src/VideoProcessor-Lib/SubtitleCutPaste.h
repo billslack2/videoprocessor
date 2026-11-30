@@ -890,9 +890,11 @@ public:
             if(!next.valid)m_lastRejectReason="pending-bar-geometry-invalid";
             return next;
         }
-        if(current.sharedNativeGeometry && !SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(current)) {
+        if(current.sharedNativeGeometry && !SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(current) &&
+            !(cueContinuation && text.held && current.sharedPicture.AvailableFor(
+                current.identity,current.width,current.height) && cueContinuation->Matches(
+                    current.identity,preview.policyGeneration,preview.continuityGeneration,text,current.sharedPicture.bounds)))
             return reject("current-shared-glyph-support");
-        }
         if(cueContinuation && cueContinuation->valid && cueContinuation->localGlyphsOnly &&
             current.sharedPicture.required && current.pictureAuthorityUnavailableForMeasurement &&
             !current.sharedPicture.AvailableFor(current.identity,current.width,current.height)) {

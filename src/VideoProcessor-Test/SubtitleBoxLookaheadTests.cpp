@@ -1293,6 +1293,77 @@ public:
         Assert::AreEqual(0,missing.current.pictureTop);Assert::IsFalse(missing.current.text.detected);
         Assert::IsTrue(missing.current.ink==nullptr);
     }
+    TEST_METHOD(SharedPictureContinuesEstablishedCueOnCurrentWorkerInkDuringGroupingMiss) {
+        ContinuationFixture f;SubtitleCueContinuationGuard guard;
+        SubtitleBoxPresentation presentation;SubtitleCutPastePresentation compositor;
+        auto& first=f.acquired.current;
+        first.sharedNativeGeometry=first.sharedNativePhysicalSupport=true;
+        first.barEvidence.available=true;first.barEvidence.top=first.pictureTop;
+        first.barEvidence.bottom=first.pictureBottom;
+        first.glyphLocalVerifiedBounds=first.text.bounds;first.glyphSupportIdentity=first.identity;
+        first.glyphSupportPolicy=first.policyGeneration;first.glyphSupportContinuity=first.continuityGeneration;
+        first.glyphSupportTop=first.pictureTop;first.glyphSupportBottom=first.pictureBottom;
+        const auto acquired=presentation.Consume(f.acquired);
+        Assert::IsTrue(acquired.detected && guard.Remember(f.acquired,acquired,f.base,f.Native()));
+        const auto original=compositor.Consume(acquired,f.acquired);
+        Assert::IsTrue(original.valid);
+        auto miss=[&](uint64_t sequence) {
+            auto p=f.Missing(sequence);
+            // The accepted native picture is still in use while the subtitle
+            // sampler has lost the bottom bar and cannot group the caption.
+            p.current.pictureBottom=f.base.bottom;p.current.barEvidence.bottom=p.current.height;
+            p.current.sharedNativePhysicalSupport=false;p.current.glyphLocalVerifiedBounds={};
+            auto ink=std::make_shared<SubtitleInkSnapshot>(*first.ink);
+            std::fill(ink->ownedInk.begin(),ink->ownedInk.end(),0);
+            // Moving foreground next to the backing changes independently.
+            const size_t pixel=size_t(300)*640+230+sequence;
+            ink->rawInk[pixel/64]|=uint64_t(1)<<(pixel%64);
+            p.current.ink=ink;
+            return p;
+        };
+        for(int i=0;i<5;++i) {
+            auto cursor=guard;auto p=miss(2);
+            auto changed=std::make_shared<SubtitleInkSnapshot>(*p.current.ink);
+            if(i==0)std::fill(changed->rawInk.begin(),changed->rawInk.end(),0);
+            if(i==1)std::fill(changed->blackBacking.begin(),changed->blackBacking.end(),0);
+            if(i==2)changed->inkU+=128;
+            if(i==3)p.current.discontinuity=true;
+            if(i==4)p.current.cadenceSkipped=true;
+            p.current.ink=changed;
+            Assert::IsFalse(cursor.Prepare(p,f.Native(),f.base,90,40).valid);
+        }
+        for(uint64_t sequence:{2u,3u}) {
+            auto p=miss(sequence);
+            Assert::IsTrue(guard.NeedsCurrentProof(p));
+            const auto proof=guard.Prepare(p,f.Native(),f.base,90,40);
+            Assert::IsTrue(proof.valid);
+            Assert::IsTrue(proof.ink==p.current.ink);
+            Assert::IsFalse(p.current.ink->Get(240,310,true));
+            Assert::IsTrue(proof.OwnsCurrentSample(240,310));
+            Assert::IsFalse(proof.OwnsCurrentSample(244,315));
+            Assert::IsFalse(proof.OwnsCurrentSample(1,1));
+            Assert::IsTrue(proof.samples>0 && proof.samples<=65536);
+            Assert::AreEqual("current-worker-cue-pixels",proof.reason);
+            const auto held=presentation.Consume(p,90,40,nullptr,false,false,&proof);
+            Assert::IsTrue(held.detected && held.held);Assert::AreEqual(acquired.cue,held.cue);
+            const auto draw=compositor.Consume(held,p,{},0,nullptr,&proof);
+            Assert::IsTrue(draw.valid);
+            Assert::IsTrue(SubtitleCueContinuation::SameRect(original.source,draw.source));
+            Assert::IsTrue(SubtitleCueContinuation::SameRect(original.destination,draw.destination));
+            const auto repeated=guard.Prepare(p,f.Native(),f.base,90,40);
+            Assert::IsTrue(repeated.valid && repeated.elapsedMs==proof.elapsedMs);
+            Assert::IsTrue(presentation.Consume(p,90,40,nullptr,false,false,&repeated).held);
+            auto stale=proof;++stale.identity.acceptedSequence;
+            auto separated=compositor;Assert::IsFalse(separated.Consume(held,p,{},0,nullptr,&stale).valid);
+        }
+        auto exhausted=guard;
+        Assert::IsFalse(exhausted.Prepare(miss(4),f.Native(),f.base,90,40).valid);
+        auto restored=f.acquired;restored.current.identity=miss(4).current.identity;
+        restored.current.sharedPicture.identity=restored.current.glyphSupportIdentity=restored.current.identity;
+        const auto live=presentation.Consume(restored);
+        Assert::IsTrue(live.detected && !live.held);Assert::AreEqual(acquired.cue,live.cue);
+        Assert::IsTrue(compositor.Consume(live,restored).valid);
+    }
     TEST_METHOD(PresentationConsumeKeepsCueAndGeometryAcrossMissingEdgeAndRecovery) {
         ContinuationFixture f;SubtitleCueContinuationGuard guard;
         SubtitleBoxPresentation presentation;SubtitleCutPastePresentation compositor;
