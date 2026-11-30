@@ -2466,6 +2466,15 @@ struct SubtitleShaderGpuFixture {
         Assert::IsFalse(pl_renderer_get_hdr_metadata(renderer,&reset),
             L"control: a no-peak pass on the shared renderer reproduces the old reset");
     }
+    std::vector<float> ReadExtractedLayer() {
+        pl_tex_params storage{};storage.w=storage.h=64;storage.format=layerTexture->params.format;
+        storage.blit_dst=true;storage.host_readable=true;
+        pl_tex staging=pl_tex_create(device->gpu,&storage);Assert::IsNotNull(staging);
+        pl_tex_blit_params copy{};copy.src=layerTexture;copy.dst=staging;
+        pl_tex_blit(device->gpu,&copy);
+        const auto extracted=ReadLinear(staging);pl_tex_destroy(device->gpu,&staging);
+        return extracted;
+    }
     void VerifyTransparentLayerDoesNotCopyPicture(bool reduced,int mode) {
         auto g=Geometry();g.pictureTop=8;g.pictureBottom=48;g.acceptedMovie={0,8,64,48};
         g.source={20,48,44,60};g.content={24,50,40,58};
@@ -2489,12 +2498,7 @@ struct SubtitleShaderGpuFixture {
             style,0,SubtitleCompositionPhase::LayerOnly));
         pl_frame layer{};
         Assert::IsTrue(ComposeSubtitleLayerBeforeCrop(preparation,device->gpu,input,hook,&layerTexture,layer));
-        pl_tex_params storage{};storage.w=storage.h=64;storage.format=layerTexture->params.format;
-        storage.blit_dst=true;storage.host_readable=true;
-        pl_tex staging=pl_tex_create(device->gpu,&storage);Assert::IsNotNull(staging);
-        pl_tex_blit_params copy{};copy.src=layerTexture;copy.dst=staging;
-        pl_tex_blit(device->gpu,&copy);
-        const auto extracted=ReadLinear(staging);pl_tex_destroy(device->gpu,&staging);
+        const auto extracted=ReadExtractedLayer();
         int visible=0;
         for(int y=0;y<64;++y)for(int x=0;x<64;++x) {
             const float alpha=Pixel(extracted,x,y)[3];
@@ -4052,7 +4056,7 @@ public:
         pl_frame layer{};
         Assert::IsTrue(ComposeSubtitleLayerBeforeCrop(gpu.preparation,gpu.device->gpu,
             gpu.input,gpu.hook,&gpu.layerTexture,layer));
-        const auto output=gpu.ReadPreparedRaster(layer);
+        const auto output=gpu.ReadExtractedLayer();
         // This geometry maps the source line up 16 pixels with unit scale.
         for(int x:{24,28,34,38,42})
             Assert::IsTrue(gpu.Pixel(output,x,39)[3]>0.1f,L"Detached current ink disappeared in extraction");
