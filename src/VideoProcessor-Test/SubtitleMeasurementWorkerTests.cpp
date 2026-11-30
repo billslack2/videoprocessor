@@ -886,6 +886,35 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
         key.scriptHint=static_cast<SubtitleScriptHint>(script);key.sharedPicture.required=true;
         key.sharedPicture.identity=id;key.sharedPicture.bounds={0,top,w,bottom,w,h};
     }
+    TEST_METHOD(VerifiedWidthContractionKeepsEstablishedCapture) {
+        char* value=nullptr; size_t length=0;
+        _dupenv_s(&value,&length,"VP_NATIVE_ORBIT_REPLAY");
+        const std::string root=value?value:""; std::free(value);
+        if(root.empty()){Logger::WriteMessage("Native width contraction input unavailable");return;}
+        std::vector<uint8_t> bytes; AnalysisLumaSource source; SubtitleBoxObservation key;
+        LoadCapturedSource(root,1,bytes,source,key);
+        SubtitleMeasurementSampler sampler;
+        auto measured=sampler.Measure(source,key,{},23.976);
+        Assert::IsTrue(measured.text.detected);
+        SubtitleWorkerCueRecovery recovery;
+        recovery.Apply(source,measured,23.976);
+        const auto acquired=measured.text;
+        ++key.identity.acceptedSequence; ++key.identity.sourceFrameNumber;
+        key.identity.captureTimestamp+=417083;
+        key.sharedPicture.identity=key.identity;
+        auto narrower=sampler.Measure(source,key,{},23.976);
+        const int step=narrower.ink->step;
+        narrower.text.bounds.left+=step; narrower.text.bounds.right-=step;
+        for(int i=0;i<narrower.text.lineCount;++i) {
+            narrower.text.lineBounds[i].left+=step;
+            narrower.text.lineBounds[i].right-=step;
+        }
+        recovery.Apply(source,narrower,23.976);
+        Assert::IsTrue(SubtitleBoxLookahead::SameLine(acquired.bounds,narrower.text.bounds,0));
+        Assert::IsTrue(SubtitleBoxLookahead::SameLine(acquired.capturePanel,narrower.text.capturePanel,0));
+        Logger::WriteMessage("native-width-contraction=verified");
+    }
+
     TEST_METHOD(NativeThreeLineCueRecoversTopRowThroughShadowJoinedToCard) {
         char* value=nullptr; size_t length=0; _dupenv_s(&value,&length,"VP_NATIVE_ORBIT_REPLAY");
         const std::string root=value?value:""; std::free(value);

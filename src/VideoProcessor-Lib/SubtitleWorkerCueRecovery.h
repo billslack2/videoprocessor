@@ -22,7 +22,7 @@ public:
             (!m_last.captureTimestamp || id.captureTimestamp>m_last.captureTimestamp) &&
             seq-m_reference.identity.acceptedSequence<=5 && std::isfinite(fps) && fps>0 &&
             (seq-m_reference.identity.acceptedSequence)*1000.0<=250.0*fps+0.001 &&
-            (c.text.lineCount<m_reference.text.lineCount || rejected) &&
+            (c.text.lineCount<m_reference.text.lineCount || rejected || NarrowerSameRows(c)) &&
             c.policyGeneration==m_reference.policyGeneration && c.continuityGeneration==m_reference.continuityGeneration &&
             c.optimizationMode==m_reference.optimizationMode && c.pictureTop==m_reference.pictureTop &&
             c.pictureBottom==m_reference.pictureBottom && c.sharedPicture.bounds.left==m_reference.sharedPicture.bounds.left &&
@@ -34,6 +34,13 @@ public:
         if(strong){m_reference=c;m_last=id;}
     }
 private:
+    bool NarrowerSameRows(const SubtitleBoxObservation& c) const {
+        const auto& current=c.text.bounds;
+        const auto& prior=m_reference.text.bounds;
+        return c.text.lineCount==m_reference.text.lineCount && current.Valid() &&
+            current.left>=prior.left && current.right<=prior.right &&
+            (current.left>prior.left || current.right<prior.right);
+    }
     bool SameSlots(const SubtitleBoxObservation& c) const {
         const auto& old=m_reference.text;
         if(c.text.lineCount<1 || c.text.lineCount>old.lineCount)return false;
