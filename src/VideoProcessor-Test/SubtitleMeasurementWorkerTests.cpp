@@ -806,9 +806,11 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
             std::fill(pixels.begin(),pixels.begin()+size_t(width)*height,uint16_t(64<<6));
             const int edge=top?64*step:height-64*step;
             const SubtitleBoxRect line{100*step,edge-4*step,140*step+1,edge+4*step+1};
+            // Separated strokes leave real black backing inside the line;
+            // a solid white tile is not valid subtitle backing evidence.
             const auto fill=[&](int luma) {for(int y=line.top;y<line.bottom;++y)
-                std::fill(pixels.begin()+size_t(y)*width+line.left,
-                    pixels.begin()+size_t(y)*width+line.right,uint16_t(luma<<6));};
+                for(int x=line.left;x<line.right;++x)
+                    pixels[size_t(y)*width+x]=uint16_t((((x-line.left)%(8*step)<4*step)?luma:64)<<6);};
             fill(700);
             AnalysisLumaSource source;source.data=reinterpret_cast<uint8_t*>(pixels.data());
             source.dataBytes=pixels.size()*2;source.width=width;source.height=height;
