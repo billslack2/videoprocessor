@@ -10,6 +10,12 @@ A deterministic policy replay injected one 18 ms late callback with a 34 ms work
 
 Requested November 30, 2026. Start with the existing trace and a matched playback comparison. The deliverable is a review with a measured recommendation on worker cost, queue eligibility and how the OSD represents headroom.
 
+## Isolated test build
+
+Use Start baseline.cmd followed by Start trial.cmd in E:/codex/videoprocessor/vp0242-deadline/artifacts/queue-trial-93ffe00a. Exit the player between runs. Both launchers use the same verified x64 Release files, matched counter-trial settings, enhanced logging, and automatic framing capture. Compare the same warm 23.976/24 fps sequence with Smooth Motion off first. Check the ten-second worst submission margins, late counts and VP queue deadline reserve_releases, plus distinct-source gaps in logs/vp.log. An early submit only establishes submission margin. Slot omissions and physical refresh occupancy still require independent evidence.
+
+Final commit 93ffe00a passed 587 selected native tests. All five staged source-built binaries matched the successful test-inclusive incremental build. Startup of the staged Config app and six private runtime/plugin module paths were verified. The single renderer family in this source pin includes a 21,395,304-byte shader cache matched to nine runtime DLL hashes. BUILD-IDENTITY.json records payload hashes and verification results. The offscreen Config suite had 131 passes and four failures. Both layout overflow cases, the queue label alignment check, and updater shutdown messaging reproduced on the matched bfbde9aa baseline. The experimental build awaits live comparison.
+
 ## Why this matters
 
 During 24 fps playback the viewer sees high CPU-worker peaks. Four workers using 4 CPU-ms each can finish in about 4 ms when fully concurrent, or about 16 ms when serialized. The question for playback is which work, if any, delays the next required output. A second concern is whether maintaining the steady-state queue reserve can itself delay a converted, ready frame.
