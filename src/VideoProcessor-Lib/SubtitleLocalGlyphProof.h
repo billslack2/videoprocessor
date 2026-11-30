@@ -258,9 +258,32 @@ inline SubtitleLocalGlyphProof ProveCurrentSubtitleGlyphBacking(
                 std::abs(int(pixel.chromaV)-ink->inkV)<=80;
             const bool owned=ownedAt(ix,iy);
             if(owned) {
-                // A stale mask may not explain even a small missing component.
-                if(!palette || pixel.luma<ink->inkFloor) {
-                    result.reason="current-owned-glyph-unproved";return result;
+                // Native component recovery can own an antialiased edge below
+                // the grouping threshold. Require a current bright core within
+                // one sampling step, in the SAME line; a black/erased sample or
+                // a neighboring line/picture cannot supply that proof.
+                bool currentCore=palette && pixel.luma>=ink->inkFloor;
+                if(!currentCore && palette && pixel.luma>blackLimit) {
+                    for(int radius=1;radius<=(std::max)(1,step-1) && !currentCore;++radius)
+                        for(int dy=-1;dy<=1 && !currentCore;++dy)
+                            for(int dx=-1;dx<=1 && !currentCore;++dx) {
+                                if(!dx && !dy)continue;
+                                const int x=ix*step+dx*radius,yy=y+dy*radius;
+                                bool sameLine=false;
+                                for(int line=0;line<text.lineCount;++line)
+                                    sameLine|=inLine(ix*step,y,line) && inLine(x,yy,line);
+                                if(!sameLine)continue;
+                                if(samples>=budget) {result.reason="local-work-limit";return result;}
+                                ++samples;AnalysisLumaSample core;
+                                currentCore=source.Sample(x,yy,core) && core.luma>=ink->inkFloor &&
+                                    std::abs(int(core.chromaU)-ink->inkU)<=32 &&
+                                    std::abs(int(core.chromaV)-ink->inkV)<=32;
+                            }
+                }
+                if(!currentCore) {
+                    result.reason="current-owned-glyph-unproved";
+                    result.mismatchX=ix*step;result.mismatchY=y;result.mismatchLuma=pixel.luma;
+                    return result;
                 }
                 ++nonblack;
                 for(int line=0;line<text.lineCount;++line)if(inLine(ix*step,y,line)) {

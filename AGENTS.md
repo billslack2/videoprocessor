@@ -280,3 +280,7 @@ to VP Renderer, without exposing or loading the removed backend. Isolated trials
 include only the matching API-388 shader cache. Do not restore two-family build,
 package or cache requirements. Existing user installs, rollback packages and
 installer rollback/obsolete-file handling are preserved unless explicitly requested.
+
+## Current glyph edges do not require a fresh movie boundary
+
+Accepted native movie bounds remain the subtitle picture domain when local bar confidence changes. A recovered native glyph can own a weak antialias sample below the grouping threshold. Current-pixel proof may validate that nonblack, palette-compatible edge against a bright same-line native core within max(1, samplingStep-1) pixels, charged to the existing worker budget. Black/erased samples, foreign palette and brightness outside the line cannot provide proof. Keep native AR/HDR, same-cue drawing and live-source progression unchanged; never add render-thread scans or waits. Regress the original moving emergency-booster frames1212-1214, sampling steps1-4, both bars, corners, missing-core/palette/erasure negatives and repeated outputs.
