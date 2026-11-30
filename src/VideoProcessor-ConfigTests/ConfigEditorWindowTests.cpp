@@ -5879,8 +5879,8 @@ void testRemainingEffectSummaryPrecedence()
             QStringLiteral("config.logging.enabled"));
         logging->setChecked(!logging->isChecked());
         require(effect->text() == QStringLiteral(
-            "Takes effect next start: Logging"),
-            "A logging-only edit did not report next-start behavior");
+            "Apply logging live: Logging"),
+            "A logging-only edit did not report the live logging action");
     }
 
     {
