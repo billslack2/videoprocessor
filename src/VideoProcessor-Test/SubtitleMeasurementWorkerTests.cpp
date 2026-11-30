@@ -862,6 +862,91 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
         Assert::AreEqual(32u,cases);
         Logger::WriteMessage("owned-native-edge-cases=32; sampling-steps=1-4; bars=2; corners=4; negative-controls=96");
     }
+    static void LoadCapturedSource(const std::string& root,int frame,std::vector<uint8_t>& bytes,
+        AnalysisLumaSource& source,SubtitleBoxObservation& key) {
+        std::ostringstream name;name<<"/frame-"<<std::setw(6)<<std::setfill('0')<<frame;
+        const auto stem=root+name.str();std::ifstream meta(stem+".txt");
+        int w,h,rb,cb,fmt,enc,cs,top,bottom,script,range;
+        meta>>w>>h>>rb>>cb>>fmt>>enc>>cs>>top>>bottom>>script>>range;
+        std::string version;meta>>version;auto& id=key.identity;
+        meta>>id.transportGeneration>>id.acceptedSequence>>id.sourceFrameNumber>>id.captureTimestamp
+            >>id.sourceFormatGeneration>>id.viewportGeneration>>id.rendererGeneration>>id.analysisDomainKey
+            >>key.policyGeneration>>key.continuityGeneration>>key.nearBarDistance>>key.optimizationMode;
+        Assert::IsTrue(bool(meta) && version=="identity_v1");
+        std::ifstream input(stem+".bin",std::ios::binary|std::ios::ate);Assert::IsTrue(bool(input));
+        const auto size=input.tellg();Assert::IsTrue(size>0);
+        bytes.resize(static_cast<size_t>(size));input.seekg(0);
+        input.read(reinterpret_cast<char*>(bytes.data()),bytes.size());Assert::IsTrue(bool(input));
+        source.data=bytes.data();source.dataBytes=bytes.size();
+        source.width=w;source.height=h;source.rowBytes=rb;source.chromaRowBytes=cb;
+        source.format=static_cast<AnalysisLumaFormat>(fmt);source.encoding=static_cast<VideoFrameEncoding>(enc);
+        source.colorspace=static_cast<ColorSpace>(cs);source.range=static_cast<AnalysisLumaRange>(range);
+        source.generation=id.sourceFormatGeneration;key.width=w;key.height=h;
+        key.scriptHint=static_cast<SubtitleScriptHint>(script);key.sharedPicture.required=true;
+        key.sharedPicture.identity=id;key.sharedPicture.bounds={0,top,w,bottom,w,h};
+    }
+    TEST_METHOD(NativeThreeLineCueRecoversTopRowThroughShadowJoinedToCard) {
+        char* value=nullptr; size_t length=0; _dupenv_s(&value,&length,"VP_NATIVE_ORBIT_REPLAY");
+        const std::string root=value?value:""; std::free(value);
+        if(root.empty()){Logger::WriteMessage("NATIVE ORBIT REPLAY NOT RUN: set VP_NATIVE_ORBIT_REPLAY.");return;}
+        for(bool moving : {false,true}) {
+            SubtitleMeasurementSampler sampler;
+            std::array<SubtitleBoxObservation,4> observations;
+            for(size_t i=0;i<observations.size();++i) {
+                std::vector<uint8_t> bytes; AnalysisLumaSource source; SubtitleBoxObservation key;
+                LoadCapturedSource(root,static_cast<int>(i)+3,bytes,source,key);
+                if(moving) {
+                    // Change the lower-picture shadow outside the real backing on each input.
+                    for(int y=1530;y<1790;++y) {
+                        auto* row=reinterpret_cast<uint16_t*>(bytes.data()+size_t(y)*source.rowBytes);
+                        const int x=1000+static_cast<int>(i)*36;
+                        std::fill(row+x,row+x+40,uint16_t(160<<6));
+                    }
+                }
+                observations[i]=sampler.Measure(source,key,{},23.976);
+                Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(observations[i]));
+                Assert::AreEqual(3,observations[i].text.lineCount);
+                if(!moving && i==0) {
+                    // Keep all three glyph rows, both lower lines' backing, and the adjacent
+                    // scene shadow. Removing the first row's backing breaks its ownership.
+                    for(int y=1496;y<1632;++y) {
+                        auto* row=reinterpret_cast<uint16_t*>(bytes.data()+size_t(y)*source.rowBytes);
+                        for(int x=1307;x<2533;++x)
+                            if((row[x]>>6)<397)row[x]=uint16_t(256<<6);
+                    }
+                    SubtitleMeasurementSampler independent;
+                    const auto separated=independent.Measure(source,key,{},23.976);
+                    Assert::AreEqual(2,separated.text.lineCount);
+                    Assert::IsTrue(separated.text.bounds.top>1632);
+                }
+            }
+            SubtitleBoxPresentation tracker;
+            SubtitleCutPastePresentation cutter;
+            SubtitleCutPasteGeometry first;
+            uint64_t cue=0;
+            for(size_t i=0;i+1<observations.size();++i) {
+                const auto& current=observations[i];
+                auto preview=SubtitleBoxLookahead::Resolve(&current,2,current.policyGeneration,current.continuityGeneration);
+                auto text=tracker.Consume(preview,250,1000.0/23.976);
+                Assert::AreEqual(3,text.lineCount);
+                const auto drawn=cutter.Consume(text,preview,{75,35,25},10);
+                Assert::IsTrue(drawn.valid);
+                if(!i){cue=text.cue;first=drawn;}
+                Assert::AreEqual(cue,text.cue);
+                Assert::IsTrue(SubtitleBoxLookahead::SameLine(first.destination,drawn.destination,0));
+                for(int y : {1570,1720,1870}) {
+                    bool included=false;
+                    for(int line=0;line<text.lineCount;++line) {
+                        const auto& row=text.lineBounds[line];
+                        included|=row.top<=y && row.bottom>y && row.left<1910 && row.right>1910;
+                    }
+                    Assert::IsTrue(included,L"Each centered row must survive acquisition and presentation.");
+                }
+            }
+        }
+        Logger::WriteMessage("native-orbit-inputs=4; three-rows=3; composed=3; simulated-motion-outputs=3; disconnected-row-excluded=1");
+    }
+
     TEST_METHOD(NativeUnchangedCueSurvivesLocalBarConfidenceDipWithoutReacquisition) {
         char* value=nullptr;size_t length=0;_dupenv_s(&value,&length,"VP_NATIVE_BOOSTER_REPLAY");
         const std::string root=value?value:"";std::free(value);
@@ -870,27 +955,12 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
         SubtitleCutPastePresentation cutter;SubtitleLayoutAnchor anchor;
         SubtitleCutPasteGeometry first;uint64_t cue=0;unsigned checked=0,repeats=0;
         for(int frame=17;frame<=19;++frame) {
-            std::ostringstream name;name<<"/frame-"<<std::setw(6)<<std::setfill('0')<<frame;
-            const auto stem=root+name.str();std::ifstream meta(stem+".txt");
-            int w,h,rb,cb,fmt,enc,cs,top,bottom,script,range;
-            meta>>w>>h>>rb>>cb>>fmt>>enc>>cs>>top>>bottom>>script>>range;
-            std::string version;meta>>version;SubtitleBoxObservation key;auto& id=key.identity;
-            meta>>id.transportGeneration>>id.acceptedSequence>>id.sourceFrameNumber>>id.captureTimestamp
-                >>id.sourceFormatGeneration>>id.viewportGeneration>>id.rendererGeneration>>id.analysisDomainKey
-                >>key.policyGeneration>>key.continuityGeneration>>key.nearBarDistance>>key.optimizationMode;
-            Assert::IsTrue(bool(meta) && version=="identity_v1");
+            std::vector<uint8_t> bytes; AnalysisLumaSource source; SubtitleBoxObservation key;
+            LoadCapturedSource(root,frame,bytes,source,key);
+            const auto& id=key.identity;
             Assert::AreEqual(uint64_t(1195+frame),id.acceptedSequence);
-            std::ifstream input(stem+".bin",std::ios::binary|std::ios::ate);Assert::IsTrue(bool(input));
-            const auto size=input.tellg();Assert::IsTrue(size>0);
-            std::vector<uint8_t> bytes(static_cast<size_t>(size));input.seekg(0);
-            input.read(reinterpret_cast<char*>(bytes.data()),bytes.size());Assert::IsTrue(bool(input));
-            AnalysisLumaSource source;source.data=bytes.data();source.dataBytes=bytes.size();
-            source.width=w;source.height=h;source.rowBytes=rb;source.chromaRowBytes=cb;
-            source.format=static_cast<AnalysisLumaFormat>(fmt);source.encoding=static_cast<VideoFrameEncoding>(enc);
-            source.colorspace=static_cast<ColorSpace>(cs);source.range=static_cast<AnalysisLumaRange>(range);
-            source.generation=id.sourceFormatGeneration;key.width=w;key.height=h;
-            key.scriptHint=static_cast<SubtitleScriptHint>(script);key.sharedPicture.required=true;
-            key.sharedPicture.identity=id;key.sharedPicture.bounds={0,top,w,bottom,w,h};
+            const auto& bounds=key.sharedPicture.bounds;
+            const int w=source.width,h=source.height,top=bounds.top,bottom=bounds.bottom;
             auto current=sampler.Measure(source,key,{},23.976);
             Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(current));
             const auto proof=ProveCurrentSubtitleGlyphBacking(source,current.text,current.ink.get());

@@ -263,31 +263,37 @@ inline bool RefineSubtitleOpaqueCardAttempt(const AnalysisLumaSource& source,
         result.measuredBounds = { outerLeft, cardTop, outerRight, cardBottom };
         return true;
     };
-    // A robe/shadow touching one side can produce a corroborated wider run
-    // over the lower half of a real card. Try nearby independently witnessed
-    // inner sides up to one glyph height inward too. A scene shadow can join
-    // more than half a glyph of a real card (the three-line speaker-label
-    // capture does this). This only nominates independently corroborated
-    // edges; never infer a side or widen into the scene. All trials
-    // share the original sample budget and the same opaque/finite-card proof.
+    // A shadow can join one side of the backing for several glyph widths.
+    // Try the best corroborated inner sides that still span the measured seed.
+    // Each candidate must independently prove the entire opaque interior.
     std::vector<Run> trials{candidates[selected]};
     auto appendInnerTrials = [&]() {
-        for (const auto& c : candidates) {
-            const auto& outer = candidates[selected];
+        const auto& outer = candidates[selected];
+        std::vector<std::pair<int, size_t>> ranked;
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            const auto& c = candidates[i];
             const bool leftInset = std::abs(c.right - outer.right) <= stride &&
-                c.left > outer.left + stride && c.left - outer.left <= glyphHeight;
+                c.left > outer.left + stride;
             const bool rightInset = std::abs(c.left - outer.left) <= stride &&
-                c.right < outer.right - stride && outer.right - c.right <= glyphHeight;
+                c.right < outer.right - stride;
             if (!leftInset && !rightInset) continue;
-            bool duplicate = false, supported = false;
-            for (const auto& prior : trials)
-                duplicate |= std::abs(c.left - prior.left) <= stride &&
-                    std::abs(c.right - prior.right) <= stride;
+            int support = 0;
             for (const auto& witness : candidates)
-                supported |= std::abs(c.left - witness.left) <= stride &&
+                if (std::abs(c.left - witness.left) <= stride &&
                     std::abs(c.right - witness.right) <= stride &&
-                    std::abs(c.y - witness.y) >= stride;
-            if (!duplicate && supported && trials.size() < 4) trials.push_back(c);
+                    std::abs(c.y - witness.y) >= stride) ++support;
+            if (support) ranked.emplace_back(support, i);
+        }
+        std::stable_sort(ranked.begin(), ranked.end(),
+            [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (const auto& entry : ranked) {
+            if (trials.size() >= 4) break;
+            const auto& c = candidates[entry.second];
+            const bool duplicate = std::any_of(trials.begin(), trials.end(), [&](const Run& prior) {
+                return std::abs(c.left - prior.left) <= stride &&
+                    std::abs(c.right - prior.right) <= stride;
+            });
+            if (!duplicate) trials.push_back(c);
         }
     };
     appendInnerTrials();
