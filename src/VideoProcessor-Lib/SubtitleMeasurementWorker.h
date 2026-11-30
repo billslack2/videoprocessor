@@ -8,6 +8,7 @@
 #include <DebugLog.h>
 #include <SubtitleStrokeTrial.h>
 #include <SubtitleDisplayedRecovery.h>
+#include <SubtitleBarMissTrace.h>
 #include <algorithm>
 #include <atomic>
 #include <array>
@@ -410,6 +411,7 @@ public:
         if(m_displayedEnabled && m_displayed.Apply(source,result,fps)) {
             DEBUGLOG_ENHANCED("VP displayed subtitle recovery: generation=%llu source=%llu current_rows=%d",result.identity.transportGeneration,result.identity.acceptedSequence,result.text.lineCount);
         }
+        m_barMissTrace.Observe(source,result);
         AttachCanonicalSubtitleContinuityInk(result,source);
         result.analysisMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
         return result;
@@ -417,6 +419,7 @@ public:
 private:
     SubtitleBackingPaddingEstimate m_backingPadding,m_pictureBackingPadding,m_guardBackingPadding;
     SubtitleDisplayedRecovery m_displayed;
+    SubtitleBarMissTrace m_barMissTrace;
     bool m_displayedEnabled=false;
     SubtitleStrokeTrial m_stroke;
     bool m_strokeEnabled=false;
