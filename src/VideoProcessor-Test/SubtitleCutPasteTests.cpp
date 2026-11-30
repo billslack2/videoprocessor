@@ -4050,7 +4050,8 @@ public:
         }
         pl_tex_transfer_params upload{};upload.tex=gpu.inputTexture;upload.ptr=pixels.data();
         Assert::IsTrue(pl_tex_upload(gpu.device->gpu,&upload));
-        SubtitleGeneratedGrayStyle style;style.opacity=0;style.blurPixels=0;style.borderOpacity=0;
+        SubtitleGeneratedGrayStyle style;
+        style.opacity=0;style.blurPixels=0;style.borderOpacity=0;style.maxLuminance=1.0f;
         Assert::IsTrue(gpu.BindFixtureHook(gpu.hook,g,5,gpu.input.color.transfer,
             style,0,SubtitleCompositionPhase::LayerOnly));
         pl_frame layer{};
