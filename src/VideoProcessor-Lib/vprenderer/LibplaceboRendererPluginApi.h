@@ -27,6 +27,8 @@ static constexpr const char* VP_LIBPLACEBO_DESTROY_EXPORT =
 	"VideoProcessorLibplaceboDestroyRenderer";
 
 static constexpr const char* VP_LIBPLACEBO_ENHANCED_LOG_EXPORT = "VideoProcessorLibplaceboSetEnhancedLogging";
+static constexpr const char* VP_LIBPLACEBO_LOG_OPTIONS_EXPORT = "VideoProcessorLibplaceboSetLogOptions";
+using VideoProcessorLibplaceboSetLogOptionsFn = void (__cdecl *)(bool enabled, bool enhanced, bool counter);
 using VideoProcessorLibplaceboSetEnhancedLoggingFn = void (__cdecl *)(bool);
 
 using VideoProcessorLibplaceboLogSink = void (__cdecl *)(const char* message);

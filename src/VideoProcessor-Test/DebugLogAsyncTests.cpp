@@ -530,6 +530,31 @@ namespace VideoProcessorTest
             Assert::AreEqual(std::string("detail 1"), forwardedLog);
         }
 
+        TEST_METHOD(LiveMasterToggleGatesPluginFormattingAndPreservesEnhancedChoice)
+        {
+            struct Restore {
+                bool requested = DebugLog::IsLoggingRequested();
+                bool enhanced = DebugLog::IsEnhancedLoggingEnabled();
+                ~Restore() {
+                    DebugLog::SetExternalSink(nullptr);
+                    DebugLog::SetEnhancedLoggingEnabled(enhanced);
+                    DebugLog::SetLoggingRequested(requested);
+                }
+            } restore;
+            DebugLog::SetExternalSink(CaptureForwardedLog);
+            DebugLog::SetEnhancedLoggingEnabled(true);
+            DebugLog::SetLoggingRequested(false);
+            forwardedLog = "before";
+            DebugLog::Log("muted");
+            int calls = 0;
+            DEBUGLOG_ENHANCED("detail %d", ++calls);
+            Assert::AreEqual(0, calls);
+            Assert::AreEqual(std::string("before"), forwardedLog);
+            DebugLog::SetLoggingRequested(true);
+            DEBUGLOG_ENHANCED("detail %d", ++calls);
+            Assert::AreEqual(std::string("detail 1"), forwardedLog);
+        }
+
         TEST_METHOD(ProductionFileSinkWritesOneCompleteMaximumSizedBatch)
         {
             TemporaryLogDirectory directory;

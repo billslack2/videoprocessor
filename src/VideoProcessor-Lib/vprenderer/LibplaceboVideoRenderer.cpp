@@ -4514,6 +4514,7 @@ struct LibplaceboVideoRenderer::Impl
 	uint64_t nextFramePacingTraceTick = 0;
 	ScopedDisplayRefreshRate displayRefreshRate;
 	pl_log log = nullptr;
+	enum pl_log_level activeLogLevel = PL_LOG_WARN;
 	pl_d3d11 d3d11 = nullptr;
 	pl_cache cache = nullptr;
 	pl_swapchain swapchain = nullptr;
@@ -4856,7 +4857,7 @@ struct LibplaceboVideoRenderer::Impl
         return enabled;
     }();
     bool FrameCounterVisible() const {
-        return alwaysShowFrameCounter || statsOverlayVisible.load(std::memory_order_acquire);
+        return DebugLog::AlwaysShowCounter(alwaysShowFrameCounter) || statsOverlayVisible.load(std::memory_order_acquire);
     }
 	int statsOverlayWidth = 0;
 	int statsOverlayHeight = 0;
@@ -8743,7 +8744,8 @@ struct LibplaceboVideoRenderer::Impl
 
 		struct pl_log_params logParams{};
 		logParams.log_cb = LibplaceboLog;
-		logParams.log_level = DebugLog::IsEnhancedLoggingEnabled() ? PL_LOG_INFO : PL_LOG_WARN;
+		activeLogLevel = DebugLog::IsEnhancedLoggingEnabled() ? PL_LOG_INFO : PL_LOG_WARN;
+		logParams.log_level = activeLogLevel;
 		log = pl_log_create(PL_API_VER, &logParams);
 		if (!log)
 			throw std::runtime_error("Failed to create libplacebo log context");
@@ -13193,6 +13195,11 @@ struct LibplaceboVideoRenderer::Impl
         ActivePictureMeasurementCache& pixelMeasurements)
 	{
         FrameCriticalPathProbe::Scope criticalPath(criticalPathProbe,frameGeneration,sourceSequence,captureRateHz,callbackQpc);
+        const auto requestedLogLevel = DebugLog::IsEnhancedLoggingEnabled() ? PL_LOG_INFO : PL_LOG_WARN;
+        if (log && activeLogLevel != requestedLogLevel) {
+            pl_log_level_update(log, requestedLogLevel);
+            activeLogLevel = requestedLogLevel;
+        }
         presentationAttempt.Begin();
         lastRenderPresentationPaused=false;
         const auto renderWorkStarted=SteadyClock::now();

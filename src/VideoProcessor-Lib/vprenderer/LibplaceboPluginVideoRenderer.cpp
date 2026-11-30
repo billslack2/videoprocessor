@@ -15,6 +15,18 @@
 namespace
 {
     std::atomic<unsigned> activeDiagnosticProducers{0};
+	std::mutex loggingOptionsMutex;
+	VideoProcessorLibplaceboSetLogOptionsFn setLogOptions = nullptr;
+	VideoProcessorLibplaceboSetEnhancedLoggingFn setLegacyEnhanced = nullptr;
+
+	void PublishLoggingOptionsLocked()
+	{
+		if (setLogOptions)
+			setLogOptions(DebugLog::IsLoggingRequested(), DebugLog::IsEnhancedLoggingEnabled(), DebugLog::AlwaysShowCounter());
+		else if (setLegacyEnhanced)
+			setLegacyEnhanced(DebugLog::IsEnhancedLoggingEnabled());
+	}
+
 	struct PluginExports
 	{
 		HMODULE module = nullptr;
@@ -141,9 +153,14 @@ namespace
             FreeLibrary(result.module);return PluginExports{};
         }
         // The renderer DLL has its own logger and forwards messages to the host.
-        const auto setEnhanced = reinterpret_cast<VideoProcessorLibplaceboSetEnhancedLoggingFn>(
-            GetProcAddress(result.module, VP_LIBPLACEBO_ENHANCED_LOG_EXPORT));
-        if (setEnhanced) setEnhanced(DebugLog::IsEnhancedLoggingEnabled());
+        {
+            std::lock_guard<std::mutex> lock(loggingOptionsMutex);
+            setLogOptions = reinterpret_cast<VideoProcessorLibplaceboSetLogOptionsFn>(
+                GetProcAddress(result.module, VP_LIBPLACEBO_LOG_OPTIONS_EXPORT));
+            setLegacyEnhanced = reinterpret_cast<VideoProcessorLibplaceboSetEnhancedLoggingFn>(
+                GetProcAddress(result.module, VP_LIBPLACEBO_ENHANCED_LOG_EXPORT));
+            PublishLoggingOptionsLocked();
+        }
         auto& recorder=AnalysisDiagnosticTrace::Instance();
         const auto configureDolby = reinterpret_cast<ConfigureDolbyBodySinkFn>(
             GetProcAddress(result.module, VP_DOLBY_BODY_EXPORT));
@@ -169,6 +186,12 @@ namespace
 	}
 }
 
+
+void LibplaceboPluginVideoRenderer::RefreshLoggingOptions()
+{
+	std::lock_guard<std::mutex> lock(loggingOptionsMutex);
+	PublishLoggingOptionsLocked();
+}
 
 bool LibplaceboPluginVideoRenderer::IsAvailable()
 {

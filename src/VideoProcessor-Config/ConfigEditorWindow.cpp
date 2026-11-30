@@ -10624,7 +10624,7 @@ QWidget* ConfigEditorWindow::createLogsPage()
     auto* counter = bindCheckField(QStringLiteral("Always show frame counter"),
         QStringLiteral("logging"), QStringLiteral("always_show_frame_counter"), false);
     counter->setObjectName(QStringLiteral("config.logging.always_show_frame_counter"));
-    counter->setToolTip(QStringLiteral("Show the frame counter even when the statistics OSD is hidden. Takes effect when the renderer starts."));
+    counter->setToolTip(QStringLiteral("Show the frame counter even when the statistics OSD is hidden. Applies to the running player when you save."));
     layout->addWidget(counter);
 
     auto* retention = new QSpinBox;

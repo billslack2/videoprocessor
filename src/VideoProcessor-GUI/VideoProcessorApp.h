@@ -12,11 +12,14 @@
 #include <string>
 
 
+class ConfigFile;
+
 class CVideoProcessorApp:
 	public CWinAppEx
 {
 public:
 	virtual BOOL InitInstance();
+	static void ApplyLoggingConfiguration(const ConfigFile& config, bool forceDiagnosticLog = false);
 	virtual int ExitInstance();
 	BOOL PreTranslateMessage(MSG* message) override;
 	bool RestoreDisplayTopology(const char* reason);

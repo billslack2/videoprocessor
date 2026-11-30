@@ -50,6 +50,7 @@ public:
 	template<typename... Args>
 	static void Log(const char* format, Args... args)
 	{
+		if (!IsLoggingRequested()) return;
 		ExternalSink sink = GetExternalSink().load(std::memory_order_acquire);
 		if (!sink && !GetLoggingEnabled().load(std::memory_order_acquire))
 			return;
@@ -182,6 +183,16 @@ public:
 
 	// Extra telemetry artifacts are intentionally opt-in. Normal logging writes
 	// only vp.log and its bounded archives.
+	static bool IsLoggingRequested() { return requested.load(std::memory_order_acquire); }
+	static void SetLoggingRequested(bool enabled) { requested.store(enabled, std::memory_order_release); }
+
+	static bool AlwaysShowCounter(bool startupDefault = false)
+	{
+		const int value = forcedCounter.load(std::memory_order_acquire);
+		return value < 0 ? startupDefault : value != 0;
+	}
+	static void SetAlwaysShowCounter(bool value) { forcedCounter.store(value ? 1 : 0, std::memory_order_release); }
+
 	static void SetEnhancedLoggingEnabled(bool enabled)
     {
         GetEnhancedLoggingEnabled().store(enabled, std::memory_order_release);
@@ -189,10 +200,13 @@ public:
 
     static bool IsEnhancedLoggingEnabled()
 	{
-		return GetEnhancedLoggingEnabled().load(std::memory_order_acquire);
+		return IsLoggingRequested() && GetEnhancedLoggingEnabled().load(std::memory_order_acquire);
 	}
 
 private:
+	inline static std::atomic<bool> requested{true};
+	// -1 permits a renderer loaded by an older host to use its startup config.
+	inline static std::atomic<int> forcedCounter{-1};
 	friend struct DebugLogTestAccess;
 	using Transport = DebugLogAsync::Transport<>;
 

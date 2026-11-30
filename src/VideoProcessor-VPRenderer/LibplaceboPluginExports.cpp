@@ -8,6 +8,13 @@
 #include <vprenderer/LibplaceboVideoRenderer.h>
 
 
+extern "C" __declspec(dllexport) void __cdecl VideoProcessorLibplaceboSetLogOptions(bool enabled, bool enhanced, bool counter)
+{
+    DebugLog::SetEnhancedLoggingEnabled(enhanced);
+    DebugLog::SetAlwaysShowCounter(counter);
+    DebugLog::SetLoggingRequested(enabled);
+}
+
 extern "C" __declspec(dllexport) void __cdecl VideoProcessorLibplaceboSetEnhancedLogging(bool enabled)
 {
     DebugLog::SetEnhancedLoggingEnabled(enabled);

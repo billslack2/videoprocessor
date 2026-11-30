@@ -12,6 +12,7 @@ class LibplaceboPluginVideoRenderer final : public IVideoRenderer
 {
 public:
 	static bool IsAvailable();
+	static void RefreshLoggingOptions();
 
 	LibplaceboPluginVideoRenderer(
 		IRendererCallback& callback,

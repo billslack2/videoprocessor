@@ -3249,7 +3249,9 @@ bool CVideoProcessorDlg::ApplySavedConfiguration(bool alreadyStaged)
 	if (!alreadyStaged && !StageSavedConfiguration("editor-apply", false))
 		return false;
     // Preserve explicit intent before publication clears the staging fields.
-    const bool reloadCalibrationLut = m_stagedEditorApply;
+    const auto loggingConfig = m_stagedLoggingChanged ? m_stagedConfiguration : nullptr;
+    const bool reloadCalibrationLut = m_stagedEditorApply &&
+        m_stagedConfigurationAction != ConfigurationApplyPolicy::Action::ApplyLogging;
     const auto acceptedAction = m_stagedConfigurationAction;
 	// The target is read when a fullscreen host is created, so publish an
 	// accepted monitor change before any renderer transition. This preserves the
@@ -3288,6 +3290,13 @@ bool CVideoProcessorDlg::ApplySavedConfiguration(bool alreadyStaged)
 			replaceShortcuts ? "replaced" : "retained");
 		break;
 	}
+	case ConfigurationApplyPolicy::Action::ApplyLogging:
+		if (const auto* section = m_stagedConfiguration->GetSectionValues("logging"))
+			m_configurationSnapshot["logging"] = *section;
+		else
+			m_configurationSnapshot.erase("logging");
+		ClearStagedConfiguration();
+		break;
 	case ConfigurationApplyPolicy::Action::ReloadShortcuts:
 		if (!PublishStagedShortcutsOnly()) return false;
 		break;
@@ -3303,6 +3312,11 @@ bool CVideoProcessorDlg::ApplySavedConfiguration(bool alreadyStaged)
 		ClearStagedConfiguration();
 		break;
 	}
+    if (loggingConfig) {
+        CVideoProcessorApp::ApplyLoggingConfiguration(*loggingConfig);
+        DebugLog::Log("Configuration logging applied live: enabled=%d enhanced=%d force_counter=%d",
+            DebugLog::IsLoggingRequested(), DebugLog::IsEnhancedLoggingEnabled(), DebugLog::AlwaysShowCounter());
+    }
     if (reloadCalibrationLut && m_videoRenderer &&
         acceptedAction != ConfigurationApplyPolicy::Action::RestartRenderer &&
         acceptedAction != ConfigurationApplyPolicy::Action::RestartCapture)
@@ -4184,6 +4198,10 @@ bool CVideoProcessorDlg::StageSavedConfiguration(
 				fullscreenMonitorName.c_str();
 		}
 	}
+	m_stagedLoggingChanged = std::any_of(changedValues.begin(), changedValues.end(),
+		[](const ConfigurationApplyPolicy::Change& change) {
+			return ConfigurationApplyPolicy::ClassifyChange(change) == ConfigurationApplyPolicy::Action::ApplyLogging;
+		});
 	m_stagedShortcutsChanged = std::any_of(changedValues.begin(),
 		changedValues.end(), ConfigurationApplyPolicy::IsShortcutAffectingChange);
 	stageAccelerators = stageAccelerators ||
@@ -4980,6 +4998,7 @@ void CVideoProcessorDlg::ClearStagedConfiguration()
 	m_stagedRendererShortcutIndices.clear();
 	m_stagedUnifiedProfileShortcutKeys.clear();
 	m_stagedConfigurationIdentity.clear();
+	m_stagedLoggingChanged = false;
 	m_stagedShortcutsChanged = false;
 	m_stagedEditorApply = false;
 	m_stagedRendererChanged = false;
