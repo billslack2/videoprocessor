@@ -183,15 +183,15 @@ public:
 
 	// Extra telemetry artifacts are intentionally opt-in. Normal logging writes
 	// only vp.log and its bounded archives.
-	static bool IsLoggingRequested() { return requested.load(std::memory_order_acquire); }
-	static void SetLoggingRequested(bool enabled) { requested.store(enabled, std::memory_order_release); }
+	static bool IsLoggingRequested() { return Requested().load(std::memory_order_acquire); }
+	static void SetLoggingRequested(bool enabled) { Requested().store(enabled, std::memory_order_release); }
 
 	static bool AlwaysShowCounter(bool startupDefault = false)
 	{
-		const int value = forcedCounter.load(std::memory_order_acquire);
+		const int value = ForcedCounter().load(std::memory_order_acquire);
 		return value < 0 ? startupDefault : value != 0;
 	}
-	static void SetAlwaysShowCounter(bool value) { forcedCounter.store(value ? 1 : 0, std::memory_order_release); }
+	static void SetAlwaysShowCounter(bool value) { ForcedCounter().store(value ? 1 : 0, std::memory_order_release); }
 
 	static void SetEnhancedLoggingEnabled(bool enabled)
     {
@@ -204,9 +204,17 @@ public:
 	}
 
 private:
-	inline static std::atomic<bool> requested{true};
+	static std::atomic<bool>& Requested()
+	{
+		static std::atomic<bool> requested{true};
+		return requested;
+	}
 	// -1 permits a renderer loaded by an older host to use its startup config.
-	inline static std::atomic<int> forcedCounter{-1};
+	static std::atomic<int>& ForcedCounter()
+	{
+		static std::atomic<int> forcedCounter{-1};
+		return forcedCounter;
+	}
 	friend struct DebugLogTestAccess;
 	using Transport = DebugLogAsync::Transport<>;
 
