@@ -3,6 +3,7 @@
 #include <SubtitleBackedCueShadow.h>
 #include <SubtitleBackingPaddingEstimate.h>
 #include <SubtitleContinuitySampling.h>
+#include <SubtitleWorkerCueRecovery.h>
 #include <AnalysisDiagnosticHooks.h>
 #include <DebugLog.h>
 #include <algorithm>
@@ -95,7 +96,7 @@ public:
     void EnableShadow(bool enabled){m_shadowEnabled=enabled;}
     RegroupDiagnostics TakeRegroupDiagnostics() {auto out=m_regroupDiagnostics;m_regroupDiagnostics={};return out;}
     SubtitleBoxObservation Measure(const AnalysisLumaSource& source,const SubtitleBoxObservation& key,
-        const SubtitleBarTrackingReference& prior,double /*fps*/,
+        const SubtitleBarTrackingReference& prior,double fps,
         const ActivePictureEvidence& nativeEvidence = {}, bool preparePublishedCaption = false) {
         const auto started=std::chrono::steady_clock::now();
         SubtitleBackedCueShadow::Result sample;
@@ -398,6 +399,7 @@ public:
             auto caption=std::make_shared<SubtitleBoxObservation>(*result.publishedGuardCaption);
             m_guardBackingPadding.Apply(source,*caption);result.publishedGuardCaption=std::move(caption);
         }
+        m_cueRecovery.Apply(source,result,fps);
         AttachCanonicalSubtitleContinuityInk(result,source);
         result.analysisMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
         return result;
@@ -409,6 +411,7 @@ private:
     SubtitleBoxObservation m_shadowLastKey{};
     uint64_t m_shadowEpoch=0;
     bool m_shadowEnabled=false;
+    SubtitleWorkerCueRecovery m_cueRecovery;
     SubtitleBoxDetector m_scanner;
     RegroupDiagnostics m_regroupDiagnostics;
     bool m_detailedDiagnostics=false;
