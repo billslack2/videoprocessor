@@ -78,10 +78,16 @@ public:
         auto start=std::chrono::steady_clock::now();
         const auto& ink=*seed.ink;
         bool match=true,narrow=true,wide=true;
+        int index=0,first=-1,failedRows=0; Tap failure{};AnalysisLumaSample measured{};
         for(auto p:strokes){
             AnalysisLumaSample v;if(!src.Sample(p.x,p.y,v))return;
-            match&=p.dark?v.luma<=ink.blackLimit:(v.luma>=ink.inkFloor && std::abs(int(v.chromaU)-ink.inkU)<=80 && std::abs(int(v.chromaV)-ink.inkV)<=80);
+            const bool pass=p.dark?v.luma<=ink.blackLimit:(v.luma>=ink.inkFloor && std::abs(int(v.chromaU)-ink.inkU)<=80 && std::abs(int(v.chromaV)-ink.inkV)<=80);
+            if(!pass){match=false;failedRows|=1<<(index/18);if(first<0){first=index;failure=p;measured=v;}}
+            ++index;
         }
+        if(first>=0)DebugLog::Log("VP stroke mismatch: generation=%llu source=%llu seed=%llu cue=%llu failed_row_mask=%d row_index=%d stroke_index=%d tap=%s xy=%d,%d yuv=%d,%d,%d ink_floor=%d black_limit=%d palette_uv=%d,%d chroma_tolerance=80",
+            b.transportGeneration,b.acceptedSequence,a.acceptedSequence,seed.cue.cue,failedRows,first/18,(first%18)/3,
+            first%3==0?"ink":first%3==1?"left-backing":"right-backing",failure.x,failure.y,int(measured.luma),int(measured.chromaU),int(measured.chromaV),ink.inkFloor,ink.blackLimit,ink.inkU,ink.inkV);
         if(match)for(auto p:guards){
             AnalysisLumaSample v;if(!src.Sample(p.x,p.y,v))return;
             if(v.luma>=ink.inkFloor){wide=false;if(p.narrow){narrow=false;break;}}
