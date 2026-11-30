@@ -18,6 +18,9 @@ public:
         int width=0,height=0,top=0,bottom=0,nearBar=0,optimization=0;
         SubtitleScriptHint script=SubtitleScriptHint::Latin;
         unsigned stride=1;
+        SubtitleBoxRect verified{};
+        int movieLeft=0,movieRight=0;
+        bool recovered=false;
     };
     struct Result {
         enum Decision { Unknown, Match, Changed } decision=Unknown;
@@ -45,6 +48,8 @@ public:
                ap.left!=bp.left || ap.top!=bp.top || ap.right!=bp.right || ap.bottom!=bp.bottom ||
                accepted.lineSignatures[i]!=o.text.lineSignatures[i]) return false;
         }
+        out.verified=o.glyphLocalVerifiedBounds;out.movieLeft=o.sharedPicture.bounds.left;out.movieRight=o.sharedPicture.bounds.right;
+        out.recovered=o.text.diagnosticReason && std::strcmp(o.text.diagnosticReason,"displayed-cue-current-pixels")==0;
         out.identity=o.identity;out.cue=accepted;out.ink=o.ink;out.policy=o.policyGeneration;
         out.continuity=o.continuityGeneration;out.width=o.width;out.height=o.height;
         out.top=o.pictureTop;out.bottom=o.pictureBottom;out.nearBar=o.nearBarDistance;
