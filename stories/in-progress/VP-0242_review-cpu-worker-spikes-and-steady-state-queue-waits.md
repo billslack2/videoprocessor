@@ -2,7 +2,11 @@
 
 ## Status
 
-Backlog
+In progress. Experimental source-phase trial awaiting matched live HDMI comparison.
+
+Trial source 93ffe00a53f0b9f5e1fd465e931338e756de6a2b is local to E:/codex/videoprocessor/vp0242-deadline. It starts from beta 24635341 with the matched experimental runtime bfbde9aa. On progressive 23–25 Hz source-paced input, a prepared head can use the reserve when its expected refill time or latest safe start arrives. Actual startup prefill and the normal Smooth Motion/interlaced release policies are preserved. Baseline and trial launch the same binary with VP_QUEUE_DEADLINE_TRIAL set to 0 or 1. Source deadlines use a fixed offset of target source periods from the capture-clock phase. They are scheduled playout targets. OSD late counts describe submissions with a known deadline. Absolute GPU and physical display timing remain unverified.
+
+A deterministic policy replay injected one 18 ms late callback with a 34 ms work cost and target four. At 23.976 fps the baseline produced a 59.708 ms interval and two late submissions. A latest-safe-start-only trial reduced the interval to 49.416 ms. Adding the expected refill time restored the 41.708 ms interval, with zero modeled misses and the full schedule matching the undisturbed control. The 24 fps case also matched its 41.667 ms control. This is a timing model with fixed work, separate from live HDMI or display evidence.
 
 Requested November 30, 2026. Start with the existing trace and a matched playback comparison. The deliverable is a review with a measured recommendation on worker cost, queue eligibility and how the OSD represents headroom.
 
