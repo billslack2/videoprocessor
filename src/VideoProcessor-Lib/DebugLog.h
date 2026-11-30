@@ -301,7 +301,7 @@ private:
 			return;
 		}
 		FileSink sink{file};
-		GetTransport().Run(sink);
+		GetTransport().Run(sink, IsLoggingRequested);
 		file.close(); // Also outside every producer bookkeeping section.
 	}
 

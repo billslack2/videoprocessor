@@ -120,7 +120,7 @@ namespace DebugLogAsync
         // Only the writer allocates its scratch batch, formats timestamps or
         // calls the sink. Nodes return to the pool before any disk operation.
         template<typename Sink>
-        void Run(Sink& sink)
+        void Run(Sink& sink, bool (*reportEnabled)() = nullptr)
         {
             using Clock = std::chrono::steady_clock;
             auto batch = std::make_unique<std::array<Record, BatchSize>>();
@@ -143,10 +143,12 @@ namespace DebugLogAsync
                 const auto now = Clock::now();
                 if (drainedAndClosed || now - lastReport >= std::chrono::seconds(5))
                 {
-                    const auto started = Clock::now();
-                    const size_t bytes = sink.Report(Snapshot());
-                    TrackWrite(bytes, ElapsedUs(started), false);
-                    needsFlush = true;
+                    if (!reportEnabled || reportEnabled()) {
+                        const auto started = Clock::now();
+                        const size_t bytes = sink.Report(Snapshot());
+                        TrackWrite(bytes, ElapsedUs(started), false);
+                        needsFlush = true;
+                    }
                     lastReport = now;
                 }
                 if (needsFlush && (drainedAndClosed ||

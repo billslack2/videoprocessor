@@ -1327,10 +1327,10 @@ void CVideoProcessorApp::ApplyLoggingConfiguration(const ConfigFile& config, boo
     DebugLog::SetAlwaysShowCounter(counter);
     LibplaceboPluginVideoRenderer::RefreshLoggingOptions();
     if (!forceDiagnosticLog) {
-        bool enabled = false;
-        config.TryGetBool("logging", "auto_raster_diagnostics", enabled);
-        AnalysisDiagnosticTrace::Instance().SetAutoRasterCapture(enabled);
-        DebugLog::Log("Automatic raster diagnostic: enabled=%d metadata_only=1 cooldown_s=60 max_captures=3", enabled ? 1 : 0);
+        bool rasterCapture = false;
+        config.TryGetBool("logging", "auto_raster_diagnostics", rasterCapture);
+        AnalysisDiagnosticTrace::Instance().SetAutoRasterCapture(rasterCapture);
+        DebugLog::Log("Automatic raster diagnostic: enabled=%d metadata_only=1 cooldown_s=60 max_captures=3", rasterCapture ? 1 : 0);
 
         // Enhanced logging or a test launcher enables incident capture. Native
         // frames are bounded and can be explicitly disabled in config or launcher.
