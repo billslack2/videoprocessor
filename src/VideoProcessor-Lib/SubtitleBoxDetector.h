@@ -133,7 +133,7 @@ public:
     void SetDetailedDiagnostics(bool enabled) {m_detailedDiagnostics=enabled;}
     SubtitleBoxResult Analyze(const AnalysisLumaSource& source, int pictureTop,
         int pictureBottom, uint64_t sequence, uint64_t viewportGeneration,
-        bool discardedBottomOnly = false);
+        bool discardedBottomOnly = false, bool acceptedPictureBounds = false);
     // Worker supplies this only for the accepted picture measurement.
     void SetBarCueReference(const SubtitleBoxRect& box,std::shared_ptr<const SubtitleInkSnapshot> ink) {
         m_barCueBox=box;m_barCueInk=std::move(ink);
@@ -205,7 +205,7 @@ private:
         bool actualBarInk = false;
     };
     bool Detect(const AnalysisLumaSource& source, int pictureTop, int pictureBottom,
-        SubtitleBoxRect& box, int& lines, std::array<uint64_t, 16>& signature, int nearBarDistance, const SubtitleBoxRect* discardedCard);
+        SubtitleBoxRect& box, int& lines, std::array<uint64_t, 16>& signature, int nearBarDistance, const SubtitleBoxRect* discardedCard, bool acceptedPictureBounds);
     SubtitleBoxRect m_discardedCard;
     std::vector<uint32_t> m_discardedSamples, m_currentDiscardedSamples;
     // Immutable raw grid for this Analyze call only. Detector scratch remains separate.

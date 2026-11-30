@@ -361,7 +361,8 @@ inline SubtitleLocalGlyphProof ProveCurrentSubtitleGlyphBacking(
     if(insideAcceptedBar)for(int line=0;line<text.lineCount;++line) {
         const auto& row=support[line];
         if(!row.markSamples)continue;
-        const auto nearLetters=row.letters | (row.letters<<1) | (row.letters>>1);
+        const auto neighbors=row.letters | (row.letters<<1) | (row.letters>>1);
+        const auto nearLetters=neighbors | (neighbors<<2) | (neighbors>>2);
         if((row.marks & ~nearLetters).any() || row.markSamples*8>lineOwned[line]) {
             result.reason="unsupported-detached-line-ink";
             return result;

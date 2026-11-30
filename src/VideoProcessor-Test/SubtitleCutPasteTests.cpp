@@ -4028,6 +4028,37 @@ public:
         SubtitleShaderGpuFixture gpu(PL_COLOR_TRC_PQ);
         gpu.VerifyPreparationPreservesHdrHistory();
     }
+    TEST_METHOD(CurrentBarInkCopiesCommaAndTrailingDotsIntoTransparentLayer) {
+        SubtitleShaderGpuFixture gpu(PL_COLOR_TRC_LINEAR);
+        auto g=gpu.Geometry();
+        g.pictureBottom=48;g.acceptedMovie.bottom=48;
+        g.pictureCapture={};g.generatedCleanup={};
+        g.content=g.glyphLines[0]={22,50,43,58};
+        std::vector<uint8_t> pixels(64*64*4,0);
+        for(int y=0;y<64;++y)for(int x=0;x<64;++x) {
+            const bool letter=x>=22 && x<=25 && y>=50 && y<=55;
+            const bool comma=(x==28 && y>=54 && y<=56) || (x==27 && y==57);
+            const bool dots=(x==34 || x==38 || x==42) && y==55;
+            const bool noise=x==47 && y==55;
+            const size_t i=size_t(y*64+x)*4;
+            pixels[i]=pixels[i+1]=pixels[i+2]=(letter || comma || dots || noise)?245:0;
+            pixels[i+3]=255;
+        }
+        pl_tex_transfer_params upload{};upload.tex=gpu.inputTexture;upload.ptr=pixels.data();
+        Assert::IsTrue(pl_tex_upload(gpu.device->gpu,&upload));
+        SubtitleGeneratedGrayStyle style;style.opacity=0;style.blurPixels=0;style.borderOpacity=0;
+        Assert::IsTrue(gpu.BindFixtureHook(gpu.hook,g,5,gpu.input.color.transfer,
+            style,0,SubtitleCompositionPhase::LayerOnly));
+        pl_frame layer{};
+        Assert::IsTrue(ComposeSubtitleLayerBeforeCrop(gpu.preparation,gpu.device->gpu,
+            gpu.input,gpu.hook,&gpu.layerTexture,layer));
+        const auto output=gpu.ReadPreparedRaster(layer);
+        // This geometry maps the source line up 16 pixels with unit scale.
+        for(int x:{24,28,34,38,42})
+            Assert::IsTrue(gpu.Pixel(output,x,39)[3]>0.1f,L"Detached current ink disappeared in extraction");
+        Assert::IsTrue(gpu.Pixel(output,27,41)[3]>0.1f,L"Comma descender was clipped");
+        Assert::IsTrue(gpu.Pixel(output,47,39)[3]<0.01f,L"Out-of-line noise was copied");
+    }
     TEST_METHOD(TransparentLayersPreservePictureAtEveryPanelEdge) {
         for(auto transfer:{PL_COLOR_TRC_SRGB,PL_COLOR_TRC_PQ,PL_COLOR_TRC_HLG}) {
             SubtitleShaderGpuFixture gpu(transfer);

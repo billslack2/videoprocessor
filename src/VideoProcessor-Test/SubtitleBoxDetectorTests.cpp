@@ -2834,14 +2834,14 @@ public:
             Fill(pixels,80+offset,120,150+offset,190,300);
             Text(pixels,228+offset,320,4);
             Text(pixels,293+offset,320,5);
-            const int comma=279+offset, period=358+offset;
+            const int comma=279+offset, period=366+offset;
             Fill(pixels,comma,331,comma+3,337,510);
             Fill(pixels,comma,336,comma+2,339,510);
             for(int n=0;n<dots;++n) Fill(pixels,period+n*6,331,period+n*6+2,334,510);
             Fill(pixels,430,330,433,333,510); // separated bright object in the bar
             auto source=Source(pixels);
             SubtitleBoxDetector detector;
-            const auto text=detector.Analyze(source,45,315,1,1);
+            const auto text=detector.Analyze(source,45,315,1,1,false,true);
             Assert::IsTrue(text.detected);
             Assert::AreEqual(1,text.lineCount);
             const auto row=text.lineBounds[0];

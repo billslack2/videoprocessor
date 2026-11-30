@@ -684,7 +684,7 @@ namespace SubtitleBoxLookahead
                     std::abs(result.barEvidence.bottom-result.pictureBottom)<=nativeTolerance;
                 if(!discardedBottomOnly)scanner.ResetForFreshFrame();
                 result.text=scanner.Analyze(source,discardedBottomOnly?0:result.pictureTop,result.pictureBottom,
-                    identity.acceptedSequence,identity.viewportGeneration,discardedBottomOnly);
+                    identity.acceptedSequence,identity.viewportGeneration,discardedBottomOnly,sharedPictureAvailable);
                 result.ink=scanner.InkSnapshot();
                 result.sharedProbeAttempted=true;
                 result.sharedProbeDetected=result.text.detected;

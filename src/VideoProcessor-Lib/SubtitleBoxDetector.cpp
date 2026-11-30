@@ -235,7 +235,7 @@ void SubtitleBoxDetector::ResetForFreshFrame()
 
 bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTop,
     int pictureBottom, SubtitleBoxRect& box, int& lineCount,
-    std::array<uint64_t,16>& signature, int nearBarDistance, const SubtitleBoxRect* discardedCard)
+    std::array<uint64_t,16>& signature, int nearBarDistance, const SubtitleBoxRect* discardedCard, bool acceptedPictureBounds)
 {
     m_usedBarPalette=false;
     const bool discardedBottomOnly=discardedCard!=nullptr;
@@ -1366,6 +1366,20 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
     std::vector<SubtitleBoxRect> coreExtents;
     coreExtents.reserve(m_lines.size());
     for(const auto& l:m_lines) coreExtents.push_back(l.box);
+    // Freeze each credible bar line's spacing before attaching any marks.
+    // The average horizontal advance includes ordinary spaces; cap it at one
+    // letter height so a wide word gap cannot set the search distance.
+    std::vector<int> barMarkReach;
+    if(acceptedPictureBounds && glyphHeight) {
+        barMarkReach.resize(m_lines.size());
+        for(size_t i=0;i<m_lines.size();++i) {
+            const auto& row=m_lines[i];
+            if(row.components>=2 && Width(row.box)>=2*glyphHeight &&
+                std::abs(row.box.left+row.box.right-w)<=w/3 &&
+                (row.box.bottom<=top || row.box.top>=bottom))
+                barMarkReach[i]=3*(std::min)(glyphHeight,Width(row.box)/row.components);
+        }
+    }
     if(glyphHeight) for(const auto& c:m_components) {
         const auto owner=componentOwners[c.label];
         const bool arabicMarks=m_scriptHint==SubtitleScriptHint::Arabic;
@@ -1395,7 +1409,7 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
             c.ink*100<=componentBoxArea*85;
         if(!detachedHead && (substantial(c) || Height(c.box)>glyphHeight/2+1 ||
             (Width(c.box)>narrowMarkWidth && !horizontalDash))) continue;
-        size_t best=m_lines.size();int bestGap=glyphHeight*2;
+        size_t best=m_lines.size();int bestGap=std::numeric_limits<int>::max();
         int bestAttachmentDistance=std::numeric_limits<int>::max();
         bool ambiguousThaiNearest=false;
         for(size_t i=0;i<m_lines.size();++i) {
@@ -1416,14 +1430,15 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
             // bar line. Its top must overlap the original letter row, and its
             // bottom may extend by at most its own (already limited) height.
             // Use the original row so accepted marks cannot extend this reach.
-            const bool markOnBarLine=l.components>=2 && core.Valid() &&
+            const bool markOnBarLine=!barMarkReach.empty() && barMarkReach[i]>0 &&
                 ((core.bottom<=top && c.box.bottom<=top) ||
                  (core.top>=bottom && c.box.top>=bottom)) &&
                 c.box.top>=core.top && c.box.top<core.bottom &&
                 Width(c.box)<=narrowMarkWidth && Height(c.box)<=glyphHeight/2+1;
             const int belowBaseline=markOnBarLine ?
                 (std::max)(verticalMarkAllowance,Height(c.box)-1) : verticalMarkAllowance;
-            if(gap>scriptMaximumGap ||
+            const int allowedGap=markOnBarLine ? barMarkReach[i] : scriptMaximumGap;
+            if(gap>allowedGap ||
                 (!sparseEdgeCardScale && !thaiRows && gap>=bestGap) ||
                 c.box.top<core.top-verticalMarkAllowance ||
                 c.box.bottom>core.bottom+belowBaseline) continue;
@@ -3018,11 +3033,19 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
     const int padding=std::max({4,source.height/270,step*2+2});
     box={std::max(0,box.left*step-padding),std::max(0,box.top*step-padding),
         std::min(source.width,box.right*step+padding),std::min(source.height,box.bottom*step+padding)};
+    // A native mark can extend a fraction past the padded coarse envelope.
+    // Keep a bar cue's reported bounds consistent with the rows we will copy.
+    if(acceptedPictureBounds)for(int i=0;i<lineCount;++i) {
+        const auto& row=m_currentLineBounds[i];
+        if(row.Valid() && ((box.bottom<=pictureTop && row.bottom<=pictureTop) ||
+                           (box.top>=pictureBottom && row.top>=pictureBottom)))
+            box=Union(box,row);
+    }
     return true;
 }
 
 SubtitleBoxResult SubtitleBoxDetector::Analyze(const AnalysisLumaSource& source,
-    int top,int bottom,uint64_t sequence,uint64_t viewportGeneration,bool discardedBottomOnly)
+    int top,int bottom,uint64_t sequence,uint64_t viewportGeneration,bool discardedBottomOnly,bool acceptedPictureBounds)
 {
     ++m_diagnostics.analyzeCalls;
     SubtitleDiagnosticElapsedScope diagnosticElapsed{m_diagnostics.analyzeElapsedMs,m_diagnostics.analyzePeakMs};
@@ -3087,7 +3110,7 @@ SubtitleBoxResult SubtitleBoxDetector::Analyze(const AnalysisLumaSource& source,
     // Preserve the established overlap detector. Only widen nomination when
     // that detector finds no valid cue; near-picture noise cannot displace it.
     const double overlapBefore=m_detailedDiagnostics?m_diagnostics.detectElapsedMs:0.0;
-    bool detected=Detect(source,top,bottom,box,lines,signature,0,discardedBottomOnly?&m_discardedCard:nullptr);
+    bool detected=Detect(source,top,bottom,box,lines,signature,0,discardedBottomOnly?&m_discardedCard:nullptr,acceptedPictureBounds);
     if(m_usedBarPalette) {
         // A prior cue can calibrate a new measurement only at its established
         // location. If grouping failed or chose another region, reacquire normally.
@@ -3099,7 +3122,7 @@ SubtitleBoxResult SubtitleBoxDetector::Analyze(const AnalysisLumaSource& source,
         }
         if(!foundReferenceRow) {
             m_barCueInk.reset();
-            if(!m_workLimit)detected=Detect(source,top,bottom,box,lines,signature,0,nullptr);
+            if(!m_workLimit)detected=Detect(source,top,bottom,box,lines,signature,0,nullptr,acceptedPictureBounds);
         }
     }
     if(m_detailedDiagnostics) {
@@ -3112,7 +3135,7 @@ SubtitleBoxResult SubtitleBoxDetector::Analyze(const AnalysisLumaSource& source,
     bool bottomSearchComplete=!m_workLimit && m_bottomSearchComplete;
     if(!detected && m_nearBarDistance>0 && !discardedBottomOnly) {
         const double widenedBefore=m_detailedDiagnostics?m_diagnostics.detectElapsedMs:0.0;
-        detected=Detect(source,top,bottom,box,lines,signature,m_nearBarDistance,nullptr);
+        detected=Detect(source,top,bottom,box,lines,signature,m_nearBarDistance,nullptr,acceptedPictureBounds);
         if(m_detailedDiagnostics) {
             const double elapsed=m_diagnostics.detectElapsedMs-widenedBefore;
             ++m_diagnostics.widenedPasses;
