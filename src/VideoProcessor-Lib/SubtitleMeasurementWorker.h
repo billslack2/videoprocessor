@@ -6,6 +6,7 @@
 #include <SubtitleWorkerCueRecovery.h>
 #include <AnalysisDiagnosticHooks.h>
 #include <DebugLog.h>
+#include <SubtitleStrokeTrial.h>
 #include <algorithm>
 #include <atomic>
 #include <array>
@@ -86,13 +87,15 @@ public:
     void ApplyShadowMailbox(SubtitleBackedCueShadow::Seed seed,uint64_t epoch) {
         const auto start=std::chrono::steady_clock::now();
         ++m_shadowDiagnostics.seedBuilds;
+        if(m_strokeEnabled){m_stroke.Learn(seed);m_shadowEpoch=epoch;return;}
         try {if(!m_shadow.SetSeed(std::move(seed)))++m_shadowDiagnostics.seedFailures;}
         catch(...) {m_shadow.Reset();++m_shadowDiagnostics.seedFailures;}
         const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
         m_shadowDiagnostics.seedMs+=ms;m_shadowDiagnostics.seedPeakMs=(std::max)(m_shadowDiagnostics.seedPeakMs,ms);
         m_shadowEpoch=epoch;
     }
-    void InvalidateShadow(uint64_t epoch) {if(m_shadowEpoch!=epoch){m_shadow.Reset();m_shadowEpoch=epoch;}}
+    void InvalidateShadow(uint64_t epoch) {if(m_shadowEpoch!=epoch){m_stroke.Reset();m_shadow.Reset();m_shadowEpoch=epoch;}}
+    void EnableStrokeTrial(bool enabled){m_strokeEnabled=enabled;}
     void EnableShadow(bool enabled){m_shadowEnabled=enabled;}
     RegroupDiagnostics TakeRegroupDiagnostics() {auto out=m_regroupDiagnostics;m_regroupDiagnostics={};return out;}
     SubtitleBoxObservation Measure(const AnalysisLumaSource& source,const SubtitleBoxObservation& key,
@@ -399,6 +402,7 @@ public:
             auto caption=std::make_shared<SubtitleBoxObservation>(*result.publishedGuardCaption);
             m_guardBackingPadding.Apply(source,*caption);result.publishedGuardCaption=std::move(caption);
         }
+        if(m_strokeEnabled)m_stroke.Compare(source,result);
         m_cueRecovery.Apply(source,result,fps);
         AttachCanonicalSubtitleContinuityInk(result,source);
         result.analysisMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
@@ -406,6 +410,8 @@ public:
     }
 private:
     SubtitleBackingPaddingEstimate m_backingPadding,m_pictureBackingPadding,m_guardBackingPadding;
+    SubtitleStrokeTrial m_stroke;
+    bool m_strokeEnabled=false;
     SubtitleBackedCueShadow m_shadow;
     ShadowDiagnostics m_shadowDiagnostics{};
     SubtitleBoxObservation m_shadowLastKey{};
@@ -458,7 +464,12 @@ public:
         out.shadowMailboxDrops=m_shadowMailboxDrops.exchange(0,std::memory_order_relaxed);
         return out;
     }
+    static bool StrokeTrialEnabled() {
+        static const bool enabled=[] {char value[2]{};return GetEnvironmentVariableA("VP_SUBTITLE_STROKE_TRIAL",value,sizeof(value))==1 && value[0]=='1';}();
+        return enabled;
+    }
     static bool BackedShadowEnabled() {
+        if(StrokeTrialEnabled())return true;
         static const bool enabled=[] {char value[2]{};return GetEnvironmentVariableA("VP_SUBTITLE_BACKED_SHADOW",value,sizeof(value))==1 && value[0]=='1';}();
         return enabled;
     }
@@ -819,7 +830,9 @@ private:
             return GetEnvironmentVariableA("VP_OUTPUT_STALL_TRACE",value,sizeof(value))==1 && value[0]=='1';
         }();
         scanner.SetDetailedDiagnostics(detailed);
-        scanner.EnableShadow(BackedShadowEnabled());
+        scanner.EnableStrokeTrial(StrokeTrialEnabled());
+        scanner.EnableShadow(BackedShadowEnabled() && !StrokeTrialEnabled());
+        if(StrokeTrialEnabled())DebugLog::Log("VP subtitle stroke trial: enabled=1 authority=none full_detector=1");
         SubtitleBarTrackingReference previous;
         for(;;) {
             Job job;
