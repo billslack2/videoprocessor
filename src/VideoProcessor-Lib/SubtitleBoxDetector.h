@@ -133,7 +133,10 @@ public:
     void SetDetailedDiagnostics(bool enabled) {m_detailedDiagnostics=enabled;}
     SubtitleBoxResult Analyze(const AnalysisLumaSource& source, int pictureTop,
         int pictureBottom, uint64_t sequence, uint64_t viewportGeneration,
-        bool discardedBottomOnly = false, bool acceptedPictureBounds = false);
+        bool discardedBottomOnly = false);
+    SubtitleBoxResult Analyze(const AnalysisLumaSource& source, int pictureTop,
+        int pictureBottom, uint64_t sequence, uint64_t viewportGeneration,
+        bool discardedBottomOnly, bool acceptedPictureBounds);
     // Worker supplies this only for the accepted picture measurement.
     void SetBarCueReference(const SubtitleBoxRect& box,std::shared_ptr<const SubtitleInkSnapshot> ink) {
         m_barCueBox=box;m_barCueInk=std::move(ink);

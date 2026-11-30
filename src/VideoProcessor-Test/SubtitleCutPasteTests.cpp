@@ -2267,8 +2267,8 @@ struct SubtitleShaderGpuFixture {
     pl_tex inputTexture=nullptr,chromaTexture=nullptr,allTexture=nullptr,cleanTexture=nullptr,layerTexture=nullptr;
     pl_tex allOutput=nullptr,splitOutput=nullptr;
     pl_frame input{};
-    SubtitleShaderGpuFixture(pl_color_transfer transfer=PL_COLOR_TRC_LINEAR,int yuvFormat=0) {
-        pl_d3d11_params d{};d.allow_software=true;
+    SubtitleShaderGpuFixture(pl_color_transfer transfer=PL_COLOR_TRC_LINEAR,int yuvFormat=0,bool software=false) {
+        pl_d3d11_params d{};d.allow_software=true;d.force_software=software;
         device=pl_d3d11_create(nullptr,&d);
         Assert::IsTrue(device!=nullptr,L"Subtitle shader D3D11 fixture unavailable");
         renderer=pl_renderer_create(nullptr,device->gpu);
@@ -4029,7 +4029,7 @@ public:
         gpu.VerifyPreparationPreservesHdrHistory();
     }
     TEST_METHOD(CurrentBarInkCopiesCommaAndTrailingDotsIntoTransparentLayer) {
-        SubtitleShaderGpuFixture gpu(PL_COLOR_TRC_LINEAR);
+        SubtitleShaderGpuFixture gpu(PL_COLOR_TRC_LINEAR,0,true);
         auto g=gpu.Geometry();
         g.pictureBottom=48;g.acceptedMovie.bottom=48;
         g.pictureCapture={};g.generatedCleanup={};

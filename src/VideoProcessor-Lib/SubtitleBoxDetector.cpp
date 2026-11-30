@@ -3045,6 +3045,12 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
 }
 
 SubtitleBoxResult SubtitleBoxDetector::Analyze(const AnalysisLumaSource& source,
+    int top,int bottom,uint64_t sequence,uint64_t viewportGeneration,bool discardedBottomOnly)
+{
+    return Analyze(source,top,bottom,sequence,viewportGeneration,discardedBottomOnly,false);
+}
+
+SubtitleBoxResult SubtitleBoxDetector::Analyze(const AnalysisLumaSource& source,
     int top,int bottom,uint64_t sequence,uint64_t viewportGeneration,bool discardedBottomOnly,bool acceptedPictureBounds)
 {
     ++m_diagnostics.analyzeCalls;
