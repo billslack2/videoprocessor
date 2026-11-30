@@ -1,5 +1,6 @@
 #include "pch.h"
 #include <DebugLog.h>
+#include <vprenderer/OutputFrameStamp.h>
 #include <DebugLogAsync.h>
 #include <DebugLogRetention.h>
 #include "CppUnitTest.h"
@@ -528,6 +529,17 @@ namespace VideoProcessorTest
             DEBUGLOG_ENHANCED("detail %d", ++evaluations);
             Assert::AreEqual(1, evaluations);
             Assert::AreEqual(std::string("detail 1"), forwardedLog);
+        }
+
+        TEST_METHOD(FrameCounterRequiresEnhancedLoggingForOsdAndForcedDisplay)
+        {
+            for (const bool osd : {false, true})
+                for (const bool always : {false, true})
+                    Assert::IsFalse(OutputFrameStamp::Visible(false, osd, always));
+            Assert::IsFalse(OutputFrameStamp::Visible(true, false, false));
+            Assert::IsTrue(OutputFrameStamp::Visible(true, true, false));
+            Assert::IsTrue(OutputFrameStamp::Visible(true, false, true));
+            Assert::IsTrue(OutputFrameStamp::Visible(true, true, true));
         }
 
         TEST_METHOD(LiveMasterToggleGatesPluginFormattingAndPreservesEnhancedChoice)

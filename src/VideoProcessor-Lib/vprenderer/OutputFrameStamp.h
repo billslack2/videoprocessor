@@ -7,6 +7,10 @@
 #include <algorithm>
 
 namespace OutputFrameStamp {
+inline bool Visible(bool enhancedLogging, bool statsOsdVisible, bool alwaysShow) {
+    return enhancedLogging && (statsOsdVisible || alwaysShow);
+}
+
 // Three columns by five rows, high bit at the left.
 inline unsigned Glyph(char c) {
     static const unsigned digits[]={0x7b6f,0x2c97,0x73e7,0x73cf,0x5bc9,

@@ -4857,7 +4857,8 @@ struct LibplaceboVideoRenderer::Impl
         return enabled;
     }();
     bool FrameCounterVisible() const {
-        return DebugLog::AlwaysShowCounter(alwaysShowFrameCounter) || statsOverlayVisible.load(std::memory_order_acquire);
+        return OutputFrameStamp::Visible(DebugLog::IsEnhancedLoggingEnabled(),
+            statsOverlayVisible.load(std::memory_order_acquire), DebugLog::AlwaysShowCounter(alwaysShowFrameCounter));
     }
 	int statsOverlayWidth = 0;
 	int statsOverlayHeight = 0;
@@ -20549,7 +20550,7 @@ releaseDriftBaseRetention =
         else displayRepeatValid = false;
         displayVsyncClock.SkipMissed(SteadyClockNowNs());
 		Stamp stamp{};
-        if(rendered && (FrameCounterVisible() || DebugLog::IsEnhancedLoggingEnabled())){
+        if(rendered && DebugLog::IsEnhancedLoggingEnabled()){
             stamp.generation=frameGeneration;
             stamp.selected=temporalRenderer.Active()?temporalRenderer.SelectedPacketSequence():sourceSequence;
             stamp.output=renderLoadSubmissionSerial+1;
@@ -22304,7 +22305,7 @@ releaseDriftBaseRetention =
             pl_frame_clear(d3d11->gpu, &target, black);
         }
         Stamp stamp{};
-        if(compatible && (FrameCounterVisible() || DebugLog::IsEnhancedLoggingEnabled())){
+        if(compatible && DebugLog::IsEnhancedLoggingEnabled()){
             stamp.generation=displayRepeatRecord.generation;
             stamp.selected=displayRepeatRecord.selectedSourceSequence;
             stamp.output=renderLoadSubmissionSerial+1;

@@ -10624,7 +10624,7 @@ QWidget* ConfigEditorWindow::createLogsPage()
     auto* counter = bindCheckField(QStringLiteral("Always show frame counter"),
         QStringLiteral("logging"), QStringLiteral("always_show_frame_counter"), false);
     counter->setObjectName(QStringLiteral("config.logging.always_show_frame_counter"));
-    counter->setToolTip(QStringLiteral("Show the frame counter even when the statistics OSD is hidden. Applies to the running player when you save."));
+    counter->setToolTip(QStringLiteral("During enhanced logging, also show the frame counter when the statistics OSD is hidden."));
     layout->addWidget(counter);
 
     auto* retention = new QSpinBox;
@@ -10649,13 +10649,15 @@ QWidget* ConfigEditorWindow::createLogsPage()
             std::to_string(count));
         markDirty();
     });
-    auto syncLoggingControls = [enabled, enhanced, retention]
+    auto syncLoggingControls = [enabled, enhanced, counter, retention]
     {
         const bool loggingEnabled = enabled->isChecked();
         enhanced->setEnabled(loggingEnabled);
+        counter->setEnabled(loggingEnabled && enhanced->isChecked());
         retention->setEnabled(loggingEnabled);
     };
     connect(enabled, &QCheckBox::toggled, this, syncLoggingControls);
+    connect(enhanced, &QCheckBox::toggled, this, syncLoggingControls);
     syncLoggingControls();
     layout->addWidget(fieldWithHelp(QStringLiteral("Log files to keep"), retention,
         QStringLiteral("1–100 total files, including the active log. Default: 10. Changes apply when VP next starts.")));
