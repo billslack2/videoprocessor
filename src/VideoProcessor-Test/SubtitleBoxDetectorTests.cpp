@@ -496,6 +496,51 @@ public:
             }
     }
 
+    TEST_METHOD(PictureOnlyLatticeCannotBorrowBlackLetterboxAsSubtitleBacking) {
+        constexpr int width=3840,height=2160,patchWidth=288,patchHeight=56;
+        // Native 10-bit luma codes in this patch all fit in one byte.
+        const std::string path=__FILE__;
+        std::ifstream input(path.substr(0,path.find_last_of("/\\")+1)+
+            "fixtures/benhur-lattice-luma.bin",std::ios::binary);
+        std::vector<uint8_t> patch(patchWidth*patchHeight);
+        Assert::IsTrue(bool(input.read(reinterpret_cast<char*>(patch.data()),patch.size())));
+        std::vector<uint16_t> pixels(size_t(width)*height*2,512<<6);
+        std::fill_n(pixels.begin(),width*height,0);
+        std::fill(pixels.begin()+380*width,pixels.begin()+1776*width,100<<6);
+        auto source=Source(pixels);
+        source.width=width;source.height=height;source.rowBytes=source.chromaRowBytes=width*2;
+        source.format=AnalysisLumaFormat::P210;
+        for(bool upper:{true,false}) {
+            for(int x0:{1104,(width-patchWidth)/2}) {
+                for(int y=0;y<patchHeight;++y) {
+                    auto row=pixels.begin()+(upper?380+y:1775-y)*width+x0;
+                    for(int x=0;x<patchWidth;++x)row[x]=uint16_t(patch[y*patchWidth+x])<<6;
+                }
+                SubtitleBoxDetector detector;
+                detector.SetNearBarDistance(20);
+                detector.SetScriptHint(SubtitleScriptHint::Latin);
+                Assert::IsFalse(detector.Analyze(source,380,1776,1,1).detected);
+                if(upper) {
+                    // Keep the lattice in place while a genuine bottom cue is present.
+                    auto caption=Frame();
+                    PanelToBar(caption,255,290,385);
+                    Text(caption,268,306,8);
+                    for(int y=290;y<324;++y)for(int dy=0;dy<6;++dy) {
+                        auto row=pixels.begin()+(1776+(y-315)*6+dy)*width;
+                        for(int x=255;x<385;++x)
+                            std::fill_n(row+x*6,6,caption[y*W+x]==(64<<6)?0:caption[y*W+x]);
+                    }
+                    auto next=detector.Analyze(source,380,1776,2,1);
+                    Assert::IsTrue(next.detected && next.lineCount==1 &&
+                        next.bounds.top>1500 && next.bounds.bottom>1776);
+                    for(int y=1626;y<1830;++y)
+                        std::fill_n(pixels.begin()+y*width+255*6,130*6,y<1776?100<<6:0);
+                }
+                for(int y=0;y<patchHeight;++y)
+                    std::fill_n(pixels.begin()+(upper?380+y:1775-y)*width+x0,patchWidth,100<<6);
+            }
+        }
+    }
     TEST_METHOD(JacketSceneEdgesCannotCalibrateTextWithoutSupportedRow) {
         for(const char* fixture:{"jacket-shadow-yuv422.bin","jacket-folds-yuv422.bin"}) {
             const int width=3840,height=2160,patchWidth=352,patchHeight=184;

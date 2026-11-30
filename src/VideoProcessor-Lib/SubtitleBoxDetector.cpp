@@ -377,6 +377,19 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
             pictureTop>0?(std::max)(0,r.top*step-pictureTop):source.height,
             pictureBottom<source.height?(std::max)(0,pictureBottom-r.bottom*step):source.height);
         auto opaqueStrip=[&](int y) {
+            // For picture-only ink the movie bar cannot prove a subtitle backing.
+            if(!crosses && (y<top || y>=bottom)) {
+                // The calibration band can include scenery outside a thin
+                // card. Check its picture-facing edge for a continuous black
+                // margin. Final glyph and card checks still run after calibration.
+                const int row=y<top?r.bottom-1:r.top;
+                int run=0;
+                for(int x=r.left;x<r.right;++x) {
+                    run=m_luma[row*w+x]<=bar+4?run+1:0;
+                    if(run*2>=width)return true;
+                }
+                return false;
+            }
             if(y<0 || y>=h || (y>=topEnd && y<bottomStart))return false;
             unsigned black=0;
             for(int x=r.left;x<r.right;++x)black+=m_luma[y*w+x]<=bar+24;
