@@ -1438,8 +1438,11 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
             const int belowBaseline=markOnBarLine ?
                 (std::max)(verticalMarkAllowance,Height(c.box)-1) : verticalMarkAllowance;
             const int allowedGap=markOnBarLine ? barMarkReach[i] : scriptMaximumGap;
+            // Preserve the legacy first-candidate cutoff outside the known
+            // bar. Only a corroborated bar line gets the wider search.
+            const int nearestLimit=best==m_lines.size() && !markOnBarLine ? glyphHeight*2 : bestGap;
             if(gap>allowedGap ||
-                (!sparseEdgeCardScale && !thaiRows && gap>=bestGap) ||
+                (!sparseEdgeCardScale && !thaiRows && gap>=nearestLimit) ||
                 c.box.top<core.top-verticalMarkAllowance ||
                 c.box.bottom>core.bottom+belowBaseline) continue;
             // Thai's tall standalone forms may initially seed a one-component
