@@ -2827,6 +2827,42 @@ public:
                 Assert::IsTrue(result.lineBounds[0].right>=headLeft+32,context.c_str());
             }
     }
+    TEST_METHOD(EstablishedBarLineCapturesCommaAndTrailingPeriodsAcrossMotion) {
+        for(int dots : {1,3}) for(int offset=0;offset<3;++offset) {
+            auto pixels=Frame();
+            // Move the picture and shift the line independently across frames.
+            Fill(pixels,80+offset,120,150+offset,190,300);
+            Text(pixels,228+offset,320,4);
+            Text(pixels,293+offset,320,5);
+            const int comma=279+offset, period=358+offset;
+            Fill(pixels,comma,331,comma+3,337,510);
+            Fill(pixels,comma,336,comma+2,339,510);
+            for(int n=0;n<dots;++n) Fill(pixels,period+n*6,331,period+n*6+2,334,510);
+            Fill(pixels,430,330,433,333,510); // separated bright object in the bar
+            auto source=Source(pixels);
+            SubtitleBoxDetector detector;
+            const auto text=detector.Analyze(source,45,315,1,1);
+            Assert::IsTrue(text.detected);
+            Assert::AreEqual(1,text.lineCount);
+            const auto row=text.lineBounds[0];
+            Assert::IsTrue(row.bottom>=339 && row.right>=period+(dots-1)*6+2);
+            Assert::IsTrue(row.right<430);
+            auto ink=*detector.InkSnapshot();
+            Assert::IsTrue(ProveCurrentSubtitleGlyphBacking(source,text,&ink,64000,false,true).accepted);
+
+            // Row extraction takes the current bright pixels even if the mask
+            // has no label for the interior comma. Its own shape cannot seed a cue.
+            for(int y=330;y<340;++y) for(int x=comma;x<comma+3;++x) {
+                const size_t bit=size_t(y)*ink.width+x;
+                ink.ownedInk[bit/64]&=~(uint64_t{1}<<(bit%64));
+            }
+            Assert::IsFalse(ProveCurrentSubtitleGlyphBacking(source,text,&ink).accepted);
+            Assert::IsTrue(ProveCurrentSubtitleGlyphBacking(source,text,&ink,64000,false,true).accepted);
+            Fill(pixels,comma-1,323,comma+10,337,510);
+            Assert::IsFalse(ProveCurrentSubtitleGlyphBacking(source,text,&ink,64000,false,true).accepted,
+                L"A broad unrelated bright patch cannot borrow the line's backing proof.");
+        }
+    }
     TEST_METHOD(TinyTrailingPeriodJoinsConfirmedLettersButCannotSeedText) {
         auto f=Frame();PanelToBar(f,190,298,365);Text(f,200,308,12);
         Fill(f,355,320,356,322,510); // Two analysis pixels; not a letter component.

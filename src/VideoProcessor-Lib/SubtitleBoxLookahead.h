@@ -692,8 +692,12 @@ namespace SubtitleBoxLookahead
                 result.sharedProbeAnchor=result.text.anchor;
                 result.sharedProbeReason=result.text.diagnosticReason;
                 if(result.text.detected && !result.text.held && !result.text.workLimit) {
+                    const auto& box=result.text.bounds;
+                    const bool insideAcceptedBar=sharedPictureAvailable &&
+                        (box.bottom<=scanBounds.top || box.top>=scanBounds.bottom);
                     const auto proof=currentPhysicalBars ? SubtitleLocalGlyphProof{} :
-                        ProveCurrentSubtitleGlyphBacking(source,result.text,result.ink.get(),64000,discardedBottomOnly);
+                        ProveCurrentSubtitleGlyphBacking(source,result.text,result.ink.get(),64000,
+                            discardedBottomOnly,insideAcceptedBar);
                     result.glyphLocalProofReason=currentPhysicalBars ? "current-physical-source-support" : proof.reason;
                     result.glyphLocalMismatchX=proof.mismatchX;result.glyphLocalMismatchY=proof.mismatchY;
                     result.glyphLocalMismatchLuma=proof.mismatchLuma;

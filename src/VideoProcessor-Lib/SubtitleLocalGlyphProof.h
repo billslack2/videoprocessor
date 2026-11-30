@@ -1,6 +1,7 @@
 #pragma once
 #include <SubtitleBoxDetector.h>
 #include <algorithm>
+#include <bitset>
 #include <cstdlib>
 
 // Current-pixel caption support for a subtitle placement plane only. This
@@ -154,7 +155,8 @@ inline SubtitleLocalGlyphProof ProveLocalSubtitleGlyphBacking(
 // exhaustive native-pixel ownership mask for arbitrary shader extraction.
 inline SubtitleLocalGlyphProof ProveCurrentSubtitleGlyphBacking(
     const AnalysisLumaSource& source, const SubtitleBoxResult& text,
-    const SubtitleInkSnapshot* ink, size_t maxSamples=64000, bool allowNativeFringe=false)
+    const SubtitleInkSnapshot* ink, size_t maxSamples=64000, bool allowNativeFringe=false,
+    bool insideAcceptedBar=false)
 {
     SubtitleLocalGlyphProof result;
     if(!source.IsValid() || !text.detected || text.held || text.confirmationPending ||
@@ -239,6 +241,17 @@ inline SubtitleLocalGlyphProof ProveCurrentSubtitleGlyphBacking(
             if(inLine(ix*step,ink->sourceRows[size_t(iy)],line))return true;
         return false;
     };
+    // In a known bar a few detached current ink samples can belong to a line
+    // without forming separate recognized glyphs. Accumulate horizontal support
+    // in the existing backing traversal; each bin is half a line height wide.
+    struct LineInkSupport {
+        std::bitset<960> letters, marks;
+        unsigned markSamples=0;
+        int binWidth=1;
+    };
+    std::array<LineInkSupport,3> support{};
+    if(insideAcceptedBar)for(int i=0;i<text.lineCount;++i)
+        support[i].binWidth=(std::max)(1,(text.lineBounds[i].bottom-text.lineBounds[i].top)/(2*step));
     unsigned lineOwned[3]{},lineBacking[3]{},lineRows[3]{};
     unsigned tiles[3]{},tested=0,backing=0,nonblack=0;
     size_t samples=0;
@@ -288,6 +301,7 @@ inline SubtitleLocalGlyphProof ProveCurrentSubtitleGlyphBacking(
                 ++nonblack;
                 for(int line=0;line<text.lineCount;++line)if(inLine(ix*step,y,line)) {
                     ++lineOwned[line];lineHasOwned[line]=true;
+                    if(insideAcceptedBar)support[line].letters.set(ix/support[line].binWidth);
                 }
                 continue;
             }
@@ -323,6 +337,15 @@ inline SubtitleLocalGlyphProof ProveCurrentSubtitleGlyphBacking(
                             std::abs(int(core.chromaV)-ink->inkV)<=32;
                     }
             }
+            if(insideAcceptedBar && palette && !adjacent) {
+                for(int line=0;line<text.lineCount;++line)if(inLine(ix*step,y,line)) {
+                    auto& row=support[line];
+                    row.marks.set(ix/row.binWidth);
+                    ++row.markSamples;
+                    adjacent=true;
+                    break;
+                }
+            }
             if(!palette || !adjacent) {
                 result.reason="unowned-local-pixel-not-dark";
                 result.mismatchX=ix*step;result.mismatchY=y;result.mismatchLuma=pixel.luma;return result;
@@ -335,6 +358,15 @@ inline SubtitleLocalGlyphProof ProveCurrentSubtitleGlyphBacking(
         if(lineOwned[line]<6 || lineRows[line]<2 || lineBacking[line]<24) {
             result.reason="current-line-support-incomplete";return result;
         }
+    if(insideAcceptedBar)for(int line=0;line<text.lineCount;++line) {
+        const auto& row=support[line];
+        if(!row.markSamples)continue;
+        const auto nearLetters=row.letters | (row.letters<<1) | (row.letters>>1);
+        if((row.marks & ~nearLetters).any() || row.markSamples*8>lineOwned[line]) {
+            result.reason="unsupported-detached-line-ink";
+            return result;
+        }
+    }
     int supportedTiles=0;
     for(int tile=0;tile<3;++tile)supportedTiles+=tiles[tile]>=8;
     if(backing<48 || supportedTiles<2 || nonblack*2>tested) {

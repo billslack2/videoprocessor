@@ -1412,10 +1412,21 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
             const int maximumGap=terminalDash?glyphHeight*2:glyphHeight/2;
             const int scriptMaximumGap=arabicMarks?glyphHeight:
                 (thaiRows?glyphHeight/2:maximumGap);
+            // A detached mark can hang below the baseline of an established
+            // bar line. Its top must overlap the original letter row, and its
+            // bottom may extend by at most its own (already limited) height.
+            // Use the original row so accepted marks cannot extend this reach.
+            const bool markOnBarLine=l.components>=2 && core.Valid() &&
+                ((core.bottom<=top && c.box.bottom<=top) ||
+                 (core.top>=bottom && c.box.top>=bottom)) &&
+                c.box.top>=core.top && c.box.top<core.bottom &&
+                Width(c.box)<=narrowMarkWidth && Height(c.box)<=glyphHeight/2+1;
+            const int belowBaseline=markOnBarLine ?
+                (std::max)(verticalMarkAllowance,Height(c.box)-1) : verticalMarkAllowance;
             if(gap>scriptMaximumGap ||
                 (!sparseEdgeCardScale && !thaiRows && gap>=bestGap) ||
                 c.box.top<core.top-verticalMarkAllowance ||
-                c.box.bottom>core.bottom+verticalMarkAllowance) continue;
+                c.box.bottom>core.bottom+belowBaseline) continue;
             // Thai's tall standalone forms may initially seed a one-component
             // row. Reassign only to a multi-component base row with a nearby
             // original baseline; a short one-component caption stays intact.
