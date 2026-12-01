@@ -3,6 +3,7 @@
 #include <SubtitleCurrentCue.h>
 #include <SubtitleCutPaste.h>
 #include <SubtitleBackingLip.h>
+#include <SubtitleBackingPresentation.h>
 #include <SubtitleCutPasteShader.h>
 #include <vprenderer/TemporalRenderer.h>
 #include <vprenderer/SourcePreparationReceipt.h>
