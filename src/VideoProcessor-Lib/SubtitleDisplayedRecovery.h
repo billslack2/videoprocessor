@@ -228,9 +228,59 @@ class SubtitleDisplayedRecovery {
     // Check new candidate runs on BOTH sides at this height, including a
     // singleton and changed black backing under previously bright scenery.
     // True additions in either encoded bar are checked separately below.
-    enum class CardCheck { Ordinary, Complete, KeepVerifiedNomination };
+    enum class CardCheck { Ordinary, Complete, BeginNomination, KeepVerifiedNomination };
+    // A remote, unowned highlight can be a thin movie edge with dark flanks.
+    // Trace its connection to an exposed midtone field. A native black margin
+    // even one pixel thick closes the path. This test only retains a hint on
+    // a strong source; the source that would use the hint has no exemption.
+    bool OpensIntoMovie(const AnalysisLumaSource& src,const SubtitleBoxObservation& current,
+        const SubtitleBoxRect& card,int start,int end,int row,int limit,size_t& inspected) const {
+        const auto& ink=*current.ink;const auto& line=seed.cue.lineBounds[0];
+        const int step=ink.step,y=ink.sourceRows[row],height=line.bottom-line.top;
+        const int left=(std::min)({card.left,current.text.bounds.left,current.glyphLocalVerifiedBounds.left});
+        const int right=(std::max)({card.right,current.text.bounds.right,current.glyphLocalVerifiedBounds.right});
+        const auto& capture=current.text.capturePanel;
+        if(!current.glyphLocalVerifiedBounds.Valid() || end-start>2 ||
+            (end*step>left-height && start*step<right+height) ||
+            (capture.Valid() && end*step>capture.left-height && start*step<capture.right+height))return false;
+        const int reach=(std::min)(height/2,12*step);
+        const auto read=[&](int x,int yy,AnalysisLumaSample& q) {
+            if(x<0 || x>=src.width || yy<seed.top || yy>=seed.bottom || inspected>=32768)return false;
+            ++inspected;
+            return src.Sample(x,yy,q);
+        };
+        for(int cell=start;cell<end;++cell) {
+            if(ink.Get(cell,row,true) || seed.ink->Get(cell,row,true))return false;
+            const int x=cell*step;bool open=false;
+            for(int dy : {-1,1}) {
+                bool previousRow[2]{};
+                for(int offset=0;offset<=reach && !open;++offset) {
+                    const int yy=y+dy*offset;AnalysisLumaSample q;
+                    if(!read(x,yy,q) || q.luma<=limit+32)break;
+                    if(offset%step)continue;
+                    for(int side=0;side<2;++side) {
+                        const int dx=side?1:-1;int field=0;
+                        for(int i=1;i<=4*step;++i) {
+                            if(!read(x+dx*i,yy,q) || q.luma<=limit+32)break;
+                            // Continuous midtone pixels away from the bright
+                            // core must extend an entire three grid cells.
+                            field=q.luma+16<seed.ink->inkFloor?field+1:0;
+                            if(field>=3*step)break;
+                        }
+                        // Two adjoining sampled rows must expose the same flank.
+                        open=previousRow[side] && field>=3*step;
+                        previousRow[side]=field>=3*step;
+                        if(open)break;
+                    }
+                }
+                if(open)break;
+            }
+            if(!open)return false;
+        }
+        return true;
+    }
     bool AmbiguousBesideCard(const AnalysisLumaSource& src,const SubtitleInkSnapshot& cur,
-        const SubtitleBoxRect& card,CardCheck check,bool& unresolved) const {
+        const SubtitleBoxRect& card,const SubtitleBoxObservation& current,CardCheck check,bool& unresolved) const {
         const auto& old=*seed.ink;const int step=cur.step;
         const auto first=std::lower_bound(cur.sourceRows.begin(),cur.sourceRows.end(),card.top);
         const auto end=std::lower_bound(first,cur.sourceRows.end(),seed.bottom);
@@ -255,6 +305,36 @@ class SubtitleDisplayedRecovery {
                     if(sx>=0 && sx<cur.width)changed|=cur.Black(sx,y) && !old.Black(sx,y);
                 }
                 if(!changed)continue;
+                // At the physical raster edge the far-side neighborhood does
+                // not exist. Only a strong source can retain the hypothesis:
+                // the entire remote, unowned run and its inboard margin must
+                // form one uninterrupted lit strip right to the visible edge.
+                const bool clippedLeft=start<3,clippedRight=x+2>=cur.width;
+                if((check==CardCheck::BeginNomination || check==CardCheck::KeepVerifiedNomination) &&
+                    (clippedLeft!=clippedRight)) {
+                    const auto& group=current.text.bounds;const int height=group.bottom-group.top;
+                    const int from=clippedLeft?0:(start-3)*step;
+                    const int to=clippedRight?src.width:(std::min)(src.width,(x+3)*step);
+                    bool exposed=group.Valid() && from>=0 && from<to &&
+                        (to+height<=group.left || from>=group.right+height);
+                    for(int cell=start;exposed && cell<x;++cell)
+                        exposed=!cur.Get(cell,y,true) && !old.Get(cell,y,true);
+                    const int lower=(std::min)(sy+step,seed.bottom-1);
+                    if(sy-step<seed.top || lower<=sy)exposed=false;
+                    for(int yy : {sy-step,sy,lower}) {
+                        if(!exposed)break;
+                        for(int xx=from;xx<to;++xx) {
+                            AnalysisLumaSample q;
+                            if(++inspected>32768 || !src.Sample(xx,yy,q))return true;
+                            if(q.luma<=limit+32){exposed=false;break;}
+                        }
+                    }
+                    if(exposed) {
+                        if(!unresolved)DEBUGLOG_ENHANCED("VP subtitle recovery: reason=widened-card-lit-raster-edge source=%llu seed=%llu run=%d-%d y=%d",
+                            last.acceptedSequence,seed.identity.acceptedSequence,start*step,x*step,sy);
+                        unresolved=true;continue;
+                    }
+                }
                 // One black sample at a movie edge is not an enclosing card.
                 // Two dark flanks are ambiguous. With only one, require a
                 // two-dimensional patch of independently lit source on the
@@ -265,7 +345,11 @@ class SubtitleDisplayedRecovery {
                     const int edge=side?x:start-1,dx=side?1:-1;
                     int patchRows=0,edgeRows=0,lo=1024,hi=0;
                     for(int dy=-step;dy<=step;dy+=step) {
-                        const int yy=sy+dy;if(yy>=seed.bottom)continue;
+                        // At the measured movie boundary use the last
+                        // distinct native picture row for the exterior probe.
+                        // A clipped patch still needs two observed rows.
+                        const int yy=(std::min)(sy+dy,seed.bottom-1);
+                        if(dy>0 && yy-sy<(step+1)/2)continue;
                         bool lit=true;int midtones=0,columns=0;
                         for(int i=0;i<3;++i) {
                             const int xx=(edge+dx*i)*step;
@@ -310,6 +394,12 @@ class SubtitleDisplayedRecovery {
                     litField[side]=patchRows>=2 || (edgeRows==3 && hi-lo>=64);
                 }
                 if((dark[0] && dark[1]) || (dark[0] && !litField[1]) || (dark[1] && !litField[0])) {
+                    if((check==CardCheck::BeginNomination || check==CardCheck::KeepVerifiedNomination) &&
+                        OpensIntoMovie(src,current,card,start,x,y,limit,inspected)) {
+                        if(!unresolved)DEBUGLOG_ENHANCED("VP subtitle recovery: reason=widened-card-open-movie-edge source=%llu seed=%llu run=%d-%d y=%d",
+                            last.acceptedSequence,seed.identity.acceptedSequence,start*step,x*step,sy);
+                        unresolved=true;continue;
+                    }
                     // On a strong result, an unresolved one-sided flank can
                     // touch the existing card: the grid cannot observe the
                     // far side of this exterior patch through the opaque
@@ -416,7 +506,7 @@ class SubtitleDisplayedRecovery {
             }
         }
         bool unresolved=false;
-        if(check!=CardCheck::Ordinary && AmbiguousBesideCard(src,cur,card,check,unresolved))return reject("possible-adjacent-card");
+        if(check!=CardCheck::Ordinary && AmbiguousBesideCard(src,cur,card,c,check,unresolved))return reject("possible-adjacent-card");
         if(unresolvedEdge)*unresolvedEdge=unresolved;
         if(NewBackedCompanion(src,cur,line,card))return reject("plausible-companion");
         unsigned boundaryChecks=0;
@@ -655,7 +745,7 @@ public:
                 // Only the original, independent finite-card hypothesis can
                 // survive this conflict, after proving it on this very source.
                 auto checked=c;bool measured=false,unresolved=false;
-                const auto check=firstWidenedSource?CardCheck::KeepVerifiedNomination:CardCheck::Complete;
+                const auto check=firstWidenedSource?CardCheck::KeepVerifiedNomination:CardCheck::BeginNomination;
                 if(RecoverFiniteCurrentCard(src,checked,measured,check,&unresolved)) {
                     if(!firstWidenedSource)firstWidenedSource=b.acceptedSequence;
                     c.displayedSeedReplacementFor=a.acceptedSequence;

@@ -1049,12 +1049,18 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
         // native ink to the reported widened row, then inject the zero-row decision.
         enum class Change { None, Erased, ExtraCharacter, ChangedBacking, ChangedContext,
             WorkLimit, Expired, ExtraCharacterDuringWidening, SignatureCollision, DenseScenery, BackedPoint, NarrowMarginPoint,
-            NarrowMarginDuringWidening, MarkAtCardDuringMiss, AttachedPointDuringWidening, TinyPointDuringWidening };
+            NarrowMarginDuringWidening, MarkAtCardDuringMiss, AttachedPointDuringWidening, TinyPointDuringWidening,
+            RemoteMovieEdge, RemoteBackedPointDuringWidening, RemoteBackedPointDuringMiss,
+            RemoteMovieEdgeDuringMiss, RemoteThinRingDuringWidening,
+            NewPointOnMovingScene, ShiftedPointOnMovingScene, NewLetterOnMovingScene, UnprovenTranslatedScene, RasterEdgeBackedPoint, BottomRowBackedPoint };
         for(const auto change:{Change::None,Change::Erased,Change::ExtraCharacter,Change::ChangedBacking,
                 Change::ChangedContext,Change::WorkLimit,Change::Expired,Change::ExtraCharacterDuringWidening,
                 Change::SignatureCollision,Change::DenseScenery,Change::BackedPoint,Change::NarrowMarginPoint,
                 Change::NarrowMarginDuringWidening,Change::MarkAtCardDuringMiss,Change::AttachedPointDuringWidening,
-                Change::TinyPointDuringWidening}) {
+                Change::TinyPointDuringWidening,Change::RemoteMovieEdge,Change::RemoteBackedPointDuringWidening,
+                Change::RemoteBackedPointDuringMiss,Change::RemoteMovieEdgeDuringMiss,Change::RemoteThinRingDuringWidening,
+                Change::NewPointOnMovingScene,Change::ShiftedPointOnMovingScene,Change::NewLetterOnMovingScene,Change::RasterEdgeBackedPoint,Change::BottomRowBackedPoint,
+                Change::UnprovenTranslatedScene}) {
             auto f=std::make_unique<TerminalCrossingFixture>();
             f->Fill(0,0,f->Width,f->Height,12);
             f->Fill(0,276,3840,1884,180);
@@ -1064,6 +1070,53 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
                 f->Fill(x+8,1832,x+24,1912,12);
             };
             for(int i=0;i<8;++i)letter(1708+52*i+(i==7?20:0));
+            // At S1159 and S1413 the native verifier found a raw run at x2472,y1840
+            // beyond both the displayed and newly measured rows. An open movie edge
+            // and a period on a separate black card both have two dark lateral flanks.
+            const auto remoteMark=[&](int x,bool backed,bool thinRing=false) {
+                if(backed) {
+                    if(thinRing)f->Fill(x-1,1836,x+10,1847,12);
+                    else f->Fill(x-24,1812,x+32,1872,12);
+                    f->Fill(x,1837,x+9,1846,568);
+                } else {
+                    f->Fill(x-12,1840,x+16,1848,12);
+                    f->Fill(x,1832,x+4,1856,568);
+                }
+            };
+            // Preserve adjacent scene features while moving them eight native pixels.
+            // An authored black-backed mark can move with this scene or first appear
+            // on the uncertain source, despite a strong local translation match.
+            const bool movingScene=change==Change::NewPointOnMovingScene || change==Change::ShiftedPointOnMovingScene ||
+                change==Change::NewLetterOnMovingScene || change==Change::UnprovenTranslatedScene;
+            const auto paintMovingScene=[&](bool shifted) {
+                if(!movingScene)return;
+                const int dx=shifted?8:0;
+                f->Fill(1316,1736,1584,1884,180);
+                for(int row=0;row<12;++row)for(int col=0;col<21;++col) {
+                    const int x=1320+12*col+dx,y=1736+12*row;
+                    if((col*7+row*13+row*col)%7<3)f->Fill(x,y,x+8,y+8,12);
+                }
+                for(int i=0;i<9;++i) {
+                    const int x=1360+20*i+dx,y=1780+4*((i*7)%11);
+                    f->Fill(x-4,y-8,x+8,y+16,12);
+                    f->Fill(x,y-12,x+4,y+20,568);
+                }
+                remoteMark(1480+dx,false);
+                if(change==Change::ShiftedPointOnMovingScene || (shifted && change==Change::NewPointOnMovingScene))
+                    remoteMark(1480+dx,true,true);
+                if(shifted && change==Change::NewLetterOnMovingScene) {
+                    f->Fill(1473+dx,1818,1503+dx,1870,12);
+                    f->Fill(1480+dx,1828,1486+dx,1860,568);
+                    f->Fill(1480+dx,1854,1496+dx,1860,568);
+                }
+            };
+            paintMovingScene(false);
+            const auto remoteRawOnly=[&](const SubtitleInkSnapshot& ink,int x) {
+                const auto row=std::lower_bound(ink.sourceRows.begin(),ink.sourceRows.end(),1840);
+                if(row==ink.sourceRows.end() || *row!=1840)return false;
+                const int index=int(row-ink.sourceRows.begin());
+                return ink.Get(x/ink.step,index) && !ink.Get(x/ink.step,index,true);
+            };
             const auto appendCharacter=[&] {
                 // Detached black-backed character beside the original card on the same line.
                 f->Fill(2208,1784,2280,1884,12);
@@ -1118,6 +1171,12 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
                     const int size=change==Change::TinyPointDuringWidening?3:9;
                     f->Fill(2184,1868,2184+size,1868+size,568);
                 }
+                f->Fill(2416,1800,2560,1876,180);
+                const int remoteX=2472+4*i;
+                const bool thinRing=change==Change::RemoteThinRingDuringWidening;
+                const bool remotePeriod=(change==Change::RemoteBackedPointDuringWidening || thinRing) && i==2;
+                const bool remoteEdge=change==Change::RemoteMovieEdge || change==Change::RemoteMovieEdgeDuringMiss;
+                if(remotePeriod || remoteEdge)remoteMark(remoteX,remotePeriod,thinRing);
                 auto widened=sampler.Measure(f->Source(),f->Key(sequence),{},24);
                 Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(widened));
                 auto currentInk=std::make_shared<SubtitleInkSnapshot>(*widened.ink);
@@ -1134,6 +1193,10 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
                 }
                 Assert::IsTrue(owned>0);
                 widened.ink=currentInk;
+                if(remotePeriod || remoteEdge) {
+                    Assert::IsTrue(remoteX>right);
+                    Assert::IsTrue(remoteRawOnly(*widened.ink,remoteX));
+                }
                 // The recorded changed-ownership rejection proves a different grouping signature.
                 if(change!=Change::SignatureCollision)widened.text.signature[0]^=1;
                 widened.text.bounds.right=widened.text.lineBounds[0].right=widened.text.anchor.right=right;
@@ -1152,6 +1215,22 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
             }
             f->Fill(2184,1780,2310,1934,12);
             f->Fill(2184,1780,2310,1884,180);
+            f->Fill(2416,1800,2560,1876,180);
+            if(change==Change::RemoteBackedPointDuringMiss || change==Change::RemoteMovieEdgeDuringMiss)
+                remoteMark(2488,change==Change::RemoteBackedPointDuringMiss);
+            paintMovingScene(true);
+            if(change==Change::RasterEdgeBackedPoint) {
+                // The omitted flank extends beyond x0. A dark sampled border
+                // still separates this new punctuation from the visible movie.
+                f->Fill(0,1856,20,1884,12);
+                f->Fill(4,1868,12,1877,568);
+            }
+            if(change==Change::BottomRowBackedPoint) {
+                // A short backed mark terminating with the movie. The black
+                // native lip can be much thinner than the 4-pixel ink grid.
+                f->Fill(2226,1877,2248,1884,12);
+                f->Fill(2228,1879,2244,1883,568);
+            }
             if(change==Change::Erased)f->Fill(1650,1784,2184,1934,12);
             if(change==Change::ChangedBacking)f->Fill(1650,1784,2184,1824,180);
             if(change==Change::ExtraCharacter)appendCharacter();
@@ -1179,6 +1258,9 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
                     std::fill(raw->ownedInk.begin(),raw->ownedInk.end(),uint64_t{});
                     current.ink=raw;
                 }
+                if(change==Change::RemoteBackedPointDuringMiss || change==Change::RemoteMovieEdgeDuringMiss)
+                    Assert::IsTrue(current.ink && remoteRawOnly(*current.ink,2488));
+                if(movingScene)Assert::IsTrue(current.ink && remoteRawOnly(*current.ink,1488));
                 current.text={}; current.text.topSearchComplete=current.text.bottomSearchComplete=true;
                 current.text.diagnosticReason="card-background-not-dark";
                 current.sharedProbeDetected=current.sharedNativePhysicalSupport=current.glyphLocalTop=current.glyphLocalBottom=false;
@@ -1186,7 +1268,7 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
                 if(change==Change::ChangedContext)++current.continuityGeneration;
                 if(change==Change::WorkLimit)current.text.workLimit=true;
                 const bool recovered=recovery.Apply(f->Source(),current,24);
-                const bool sameCue=change==Change::None || change==Change::SignatureCollision;
+                const bool sameCue=change==Change::None || change==Change::SignatureCollision || change==Change::RemoteMovieEdge;
                 Assert::IsTrue(recovered==(sameCue && miss==0));
                 if(!recovered)continue;
                 Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(current));
@@ -1205,7 +1287,42 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
                 }
             }
         }
-        Logger::WriteMessage("native-widened-card=2258,2270,2282,2290; current-only rescue; single use; cases=16");
+        Logger::WriteMessage("native-widened-card=2258,2270,2282,2290; current-only rescue; single use; cases=27");
+    }
+    TEST_METHOD(OhDearCapturedSourcesIndependentlyReproduceWideningAndRecovery) {
+        char* value=nullptr;size_t length=0;
+        _dupenv_s(&value,&length,"VP_NATIVE_OH_DEAR_REPLAY");
+        const std::string root=value?value:"";std::free(value);
+        if(root.empty()) {
+            Logger::WriteMessage("Private Oh dear native frames unavailable");
+            return;
+        }
+        // These are two distinct captured sources and one bit-identical cadence
+        // repeat. Start cold for each; neither missing source was captured.
+        for(int frame:{1,2,3}) {
+            std::vector<uint8_t> bytes;
+            AnalysisLumaSource src;
+            SubtitleBoxObservation key;
+            LoadCapturedSource(root,frame,bytes,src,key);
+            src.generation=key.identity.transportGeneration;
+            const bool wide=frame!=3;
+            Assert::AreEqual(uint64_t(wide?1415:1445),key.identity.acceptedSequence);
+            Assert::AreEqual(uint64_t(wide?7154:7184),key.identity.sourceFrameNumber);
+            SubtitleMeasurementSampler sampler;
+            const auto current=sampler.Measure(src,key,{},24000./1001.);
+            Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(current));
+            Assert::AreEqual(1,current.text.lineCount);
+            const SubtitleBoxRect expected{1698,1814,wide?2282:2134,1930};
+            Assert::IsTrue(SubtitleBoxLookahead::SameLine(expected,current.text.bounds,0));
+            Assert::IsTrue(current.text.provenSourcePanel.Valid()==!wide);
+            Assert::IsTrue(bool(current.ink));
+            const auto& ink=*current.ink;
+            const auto it=std::lower_bound(ink.sourceRows.begin(),ink.sourceRows.end(),1840);
+            Assert::IsTrue(it!=ink.sourceRows.end() && *it==1840);
+            const int row=int(it-ink.sourceRows.begin());
+            Assert::IsTrue(ink.Get(2492/ink.step,row)==wide);
+            Assert::IsFalse(ink.Get(2492/ink.step,row,true));
+        }
     }
     TEST_METHOD(FiniteCrossingCardRecapturesCurrentGlyphsAndRejectsChangedText) {
         for(int variant=0;variant<10;++variant) {
