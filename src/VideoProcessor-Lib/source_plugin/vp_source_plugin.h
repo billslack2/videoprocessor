@@ -95,6 +95,12 @@ extern "C" {
 #define VP_SOURCE_COLORSPACE_REC_709     3u
 #define VP_SOURCE_COLORSPACE_BT_2020     4u
 
+/* vp_source_state.field_order: progressive, or interlaced with this field
+ * first (VP's DisplayMode::FieldOrder). */
+#define VP_SOURCE_FIELDS_PROGRESSIVE  0u
+#define VP_SOURCE_FIELDS_TOP_FIRST    1u
+#define VP_SOURCE_FIELDS_BOTTOM_FIRST 2u
+
 #define VP_SOURCE_FRAME_DISCONTINUITY   (1u << 0)   /* first frame after a
                                                        seek, file change or
                                                        format change */
@@ -143,6 +149,9 @@ typedef struct vp_source_state {
                                    and R10L only); 0 = the encoding's own
                                    depth */
     vp_source_hdr10    hdr10;
+    uint32_t reserved;
+    uint32_t field_order;       /* VP_SOURCE_FIELDS_*, filled only when
+                                   struct_size covers it */
 } vp_source_state;
 
 /* One cue image on a frame (see Cues at the top). id == 0: none; ignore

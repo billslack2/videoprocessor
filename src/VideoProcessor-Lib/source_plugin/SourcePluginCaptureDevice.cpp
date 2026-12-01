@@ -629,10 +629,10 @@ void SourcePluginCaptureDevice::SendVideoState()
 	state.struct_size = sizeof(state);
 	const int32_t result = m_api->get_state(m_instance, &state);
 
-	DEBUGLOG("Source plugin state: name=%s result=%d valid=%u size=%ux%u rate=%u/%u "
+	DEBUGLOG("Source plugin state: name=%s result=%d valid=%u size=%ux%u rate=%u/%u fields=%u "
 		"encoding=%u bit_depth=%u eotf=%u colorspace=%u mastering=%u light_level=%u",
 		m_nameUtf8.c_str(), result, state.valid, state.width, state.height,
-		state.time_scale, state.frame_duration,
+		state.time_scale, state.frame_duration, state.field_order,
 		state.encoding, state.bit_depth, state.eotf, state.colorspace,
 		state.hdr10.has_mastering, state.hdr10.has_light_level);
 
@@ -675,12 +675,20 @@ void SourcePluginCaptureDevice::SendVideoState()
 		refusal = "the frame size must be even and non-zero";
 	else if (state.time_scale == 0 || state.frame_duration == 0)
 		refusal = "no frame rate";
+	else if (state.field_order > VP_SOURCE_FIELDS_BOTTOM_FIRST)
+		refusal = "unknown field order";
 
 	if (!refusal)
 	{
 		videoState->valid = true;
+		// Interlaced as a capture card declares it: the frame rate, with the
+		// field that comes first, for VP's deinterlacer.
 		videoState->displayMode = std::make_shared<DisplayMode>(
-			state.width, state.height, false, state.time_scale, state.frame_duration);
+			state.width, state.height, state.field_order != VP_SOURCE_FIELDS_PROGRESSIVE,
+			state.time_scale, state.frame_duration,
+			state.field_order == VP_SOURCE_FIELDS_TOP_FIRST ? DisplayMode::FieldOrder::TopFirst :
+			state.field_order == VP_SOURCE_FIELDS_BOTTOM_FIRST ? DisplayMode::FieldOrder::BottomFirst :
+			DisplayMode::FieldOrder::Unknown);
 		videoState->videoFrameEncoding = encoding;
 		videoState->eotf = eotf;
 		videoState->colorspace = colorspace;
