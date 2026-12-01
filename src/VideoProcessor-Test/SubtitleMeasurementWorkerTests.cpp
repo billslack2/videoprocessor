@@ -1052,7 +1052,8 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
             NarrowMarginDuringWidening, MarkAtCardDuringMiss, AttachedPointDuringWidening, TinyPointDuringWidening,
             RemoteMovieEdge, RemoteBackedPointDuringWidening, RemoteBackedPointDuringMiss,
             RemoteMovieEdgeDuringMiss, RemoteThinRingDuringWidening,
-            NewPointOnMovingScene, ShiftedPointOnMovingScene, NewLetterOnMovingScene, UnprovenTranslatedScene, RasterEdgeBackedPoint, BottomRowBackedPoint };
+            NewPointOnMovingScene, ShiftedPointOnMovingScene, NewLetterOnMovingScene, UnprovenTranslatedScene, RasterEdgeBackedPoint, BottomRowBackedPoint,
+            OpenSecondWidening, BackedSecondWidening, OpenSecondMarkOnMiss, NovelSecondMark };
         for(const auto change:{Change::None,Change::Erased,Change::ExtraCharacter,Change::ChangedBacking,
                 Change::ChangedContext,Change::WorkLimit,Change::Expired,Change::ExtraCharacterDuringWidening,
                 Change::SignatureCollision,Change::DenseScenery,Change::BackedPoint,Change::NarrowMarginPoint,
@@ -1060,7 +1061,8 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
                 Change::TinyPointDuringWidening,Change::RemoteMovieEdge,Change::RemoteBackedPointDuringWidening,
                 Change::RemoteBackedPointDuringMiss,Change::RemoteMovieEdgeDuringMiss,Change::RemoteThinRingDuringWidening,
                 Change::NewPointOnMovingScene,Change::ShiftedPointOnMovingScene,Change::NewLetterOnMovingScene,Change::RasterEdgeBackedPoint,Change::BottomRowBackedPoint,
-                Change::UnprovenTranslatedScene}) {
+                Change::UnprovenTranslatedScene,Change::OpenSecondWidening,Change::BackedSecondWidening,
+                Change::OpenSecondMarkOnMiss,Change::NovelSecondMark}) {
             auto f=std::make_unique<TerminalCrossingFixture>();
             f->Fill(0,0,f->Width,f->Height,12);
             f->Fill(0,276,3840,1884,180);
@@ -1111,6 +1113,25 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
                 }
             };
             paintMovingScene(false);
+            // S273 and S559 had the same second-width rejection. The mark
+            // continues vertically into the moving, already grouped object and has
+            // dim native pixels on the left and black on the right at y1876.
+            const auto secondFlank=[&](bool closed,bool previous) {
+                const int dx=previous?-12:0,dy=previous?4:0;
+                const auto rect=[&](int l,int t,int r,int b,int value) {
+                    f->Fill(l+dx,t+dy,r+dx,(std::min)(b+dy,1884),value);
+                };
+                // Independent native shadows travel with the small bright end of the object.
+                for(int k=0;k<4;++k) {
+                    rect(2225+8*k,1851+(k%2)*6,2231+8*k,1859+(k%2)*6,12);
+                }
+                rect(2248,1848,2260,1876,568);
+                rect(2236,1873,2248,1879,50);
+                rect(2236,1880,2248,1882,50);
+                rect(2256,1873,2272,1882,12);
+                if(closed)rect(2247,1874,2257,1881,12);
+                rect(2248,1876,2256,1880,568);
+            };
             const auto remoteRawOnly=[&](const SubtitleInkSnapshot& ink,int x) {
                 const auto row=std::lower_bound(ink.sourceRows.begin(),ink.sourceRows.end(),1840);
                 if(row==ink.sourceRows.end() || *row!=1840)return false;
@@ -1177,13 +1198,20 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
                 const bool remotePeriod=(change==Change::RemoteBackedPointDuringWidening || thinRing) && i==2;
                 const bool remoteEdge=change==Change::RemoteMovieEdge || change==Change::RemoteMovieEdgeDuringMiss;
                 if(remotePeriod || remoteEdge)remoteMark(remoteX,remotePeriod,thinRing);
+                const bool secondEdge=i==1 && (change==Change::OpenSecondWidening ||
+                    change==Change::BackedSecondWidening || change==Change::OpenSecondMarkOnMiss ||
+                    change==Change::NovelSecondMark);
+                const bool priorEdge=i==0 && (change==Change::OpenSecondWidening ||
+                    change==Change::BackedSecondWidening || change==Change::OpenSecondMarkOnMiss);
+                if(i==0 && change==Change::NovelSecondMark)f->Fill(2220,1856,2276,1884,180);
+                if(priorEdge || secondEdge)secondFlank(secondEdge && change==Change::BackedSecondWidening,priorEdge);
                 auto widened=sampler.Measure(f->Source(),f->Key(sequence),{},24);
                 Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(widened));
                 auto currentInk=std::make_shared<SubtitleInkSnapshot>(*widened.ink);
                 unsigned owned=0;
                 for(int row=0;row<currentInk->height;++row) {
                     const int y=currentInk->sourceRows[row];
-                    if(y<1824 || y>=1876)continue;
+                    if(y<1824 || (y>=1876 && !(secondEdge && y==1876) && !(priorEdge && y<=1880)))continue;
                     for(int col=(x+currentInk->step-1)/currentInk->step;col*currentInk->step<x+12;++col) {
                         if(!currentInk->Get(col,row))continue;
                         const size_t bit=size_t(row)*currentInk->width+col;
@@ -1193,6 +1221,11 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
                 }
                 Assert::IsTrue(owned>0);
                 widened.ink=currentInk;
+                if(secondEdge) {
+                    const auto it=std::lower_bound(currentInk->sourceRows.begin(),currentInk->sourceRows.end(),1876);
+                    Assert::IsTrue(it!=currentInk->sourceRows.end() && *it==1876);
+                    for(int cx:{2248,2252})Assert::IsTrue(currentInk->Get(cx/currentInk->step,int(it-currentInk->sourceRows.begin()),true));
+                }
                 if(remotePeriod || remoteEdge) {
                     Assert::IsTrue(remoteX>right);
                     Assert::IsTrue(remoteRawOnly(*widened.ink,remoteX));
@@ -1219,6 +1252,10 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
             if(change==Change::RemoteBackedPointDuringMiss || change==Change::RemoteMovieEdgeDuringMiss)
                 remoteMark(2488,change==Change::RemoteBackedPointDuringMiss);
             paintMovingScene(true);
+            if(change==Change::OpenSecondMarkOnMiss) {
+                f->Fill(2248,1824,2260,1876,568);
+                secondFlank(false,false);
+            }
             if(change==Change::RasterEdgeBackedPoint) {
                 // The omitted flank extends beyond x0. A dark sampled border
                 // still separates this new punctuation from the visible movie.
@@ -1268,7 +1305,8 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
                 if(change==Change::ChangedContext)++current.continuityGeneration;
                 if(change==Change::WorkLimit)current.text.workLimit=true;
                 const bool recovered=recovery.Apply(f->Source(),current,24);
-                const bool sameCue=change==Change::None || change==Change::SignatureCollision || change==Change::RemoteMovieEdge;
+                const bool sameCue=change==Change::None || change==Change::SignatureCollision ||
+                    change==Change::RemoteMovieEdge || change==Change::OpenSecondWidening;
                 Assert::IsTrue(recovered==(sameCue && miss==0));
                 if(!recovered)continue;
                 Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(current));
@@ -1287,7 +1325,7 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
                 }
             }
         }
-        Logger::WriteMessage("native-widened-card=2258,2270,2282,2290; current-only rescue; single use; cases=27");
+        Logger::WriteMessage("native-widened-card=2258,2270,2282,2290; current-only rescue; single use; cases=30");
     }
     TEST_METHOD(OhDearCapturedSourcesIndependentlyReproduceWideningAndRecovery) {
         char* value=nullptr;size_t length=0;
