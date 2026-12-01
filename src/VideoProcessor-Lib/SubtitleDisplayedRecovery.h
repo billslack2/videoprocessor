@@ -361,7 +361,8 @@ class SubtitleDisplayedRecovery {
             return false;
         }
     }
-    bool RecoverFiniteCurrentCard(const AnalysisLumaSource& src,SubtitleBoxObservation& c,bool& measured) const {
+    bool RecoverFiniteCurrentCard(const AnalysisLumaSource& src,SubtitleBoxObservation& c,bool& measured,
+        bool verifyWidenedGrouping=false) const {
         const auto& t=seed.cue;const auto& old=*seed.ink;const auto& cur=*c.ink;
         auto reject=[&](const char* why,int x=0,int y=0){
             DEBUGLOG_ENHANCED("VP subtitle recovery reject: source=%llu reason=finite-card-%s xy=%d,%d",c.identity.acceptedSequence,why,x,y);return false;
@@ -420,7 +421,9 @@ class SubtitleDisplayedRecovery {
                 ink->blackBacking[w]=(ink->blackBacking[w]&~mask)|(black?mask:0);
             }
         }
-        if(HasCompetingCard(src,cur,card))return reject("competing-card-or-incomplete-search");
+        // Only a conflicting wider positive nominates a different row extent.
+        // Verify that full exterior both on the nomination and its one permitted use.
+        if(verifyWidenedGrouping && HasCompetingCard(src,cur,card))return reject("competing-card-or-incomplete-search");
         if(NewBackedCompanion(src,cur,line,card))return reject("plausible-companion");
         unsigned boundaryChecks=0;
         const auto sceneBoundary=[&](int sx,int sy) {
@@ -624,7 +627,7 @@ public:
             std::strcmp(c.text.diagnosticReason,"card-background-not-dark")==0;
         if(firstWidenedSource && (!strong || !OneLineWidening(t,c.text,old.step))) {
             bool measured=false;
-            const bool recovered=missingCard && RecoverFiniteCurrentCard(src,c,measured);
+            const bool recovered=missingCard && RecoverFiniteCurrentCard(src,c,measured,true);
             if(!recovered)reject("widened-card-released");
             // Spend the nomination even after success. The retired token
             // permits the next fresh group to publish but cannot seed this recovery.
@@ -658,7 +661,7 @@ public:
                 // Only the original, independent finite-card hypothesis can
                 // survive this conflict, after proving it on this very source.
                 auto checked=c;bool measured=false;
-                if(RecoverFiniteCurrentCard(src,checked,measured)) {
+                if(RecoverFiniteCurrentCard(src,checked,measured,true)) {
                     if(!firstWidenedSource)firstWidenedSource=b.acceptedSequence;
                     c.displayedSeedReplacementFor=a.acceptedSequence;
                     DEBUGLOG_ENHANCED("VP subtitle recovery: reason=verified-current-card source=%llu seed=%llu first=%llu",

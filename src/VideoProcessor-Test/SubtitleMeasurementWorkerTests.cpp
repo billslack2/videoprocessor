@@ -1469,7 +1469,7 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
         }
     }
     TEST_METHOD(FiniteCrossingCardRecapturesCurrentGlyphsAndRejectsChangedText) {
-        for(int variant=0;variant<10;++variant) {
+        for(int variant=0;variant<11;++variant) {
             auto f=std::make_unique<TerminalCrossingFixture>();
             f->Fill(0,0,f->Width,f->Height,12);
             f->Fill(0,276,3840,1884,180);
@@ -1519,6 +1519,12 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
             if(variant==6)f->Fill(1650,1760,2184,1814,180); // the upper edge loses its opaque margin
             if(variant==8)f->Fill(1740,1860,1744,1864,568); // attached current punctuation
             if(variant==9)f->Fill(1600,1136,2100,1232,568); // distant moving picture detail
+            if(variant==10) {
+                // A busy movie exterior on an ordinary weak grouping has never widened
+                // the measured row. The adjacent-card conflict search belongs only to a
+                // widened hypothesis; the existing finite card and glyph checks suffice.
+                for(int x=320;x<1536;x+=8)f->Fill(x,1784,x+4,1884,568);
+            }
             auto current=sampler.Measure(f->Source(),f->Key(103),{},24);
             const auto currentLine=current.text.lineBounds[0];
             current.text={};current.text.topSearchComplete=current.text.bottomSearchComplete=true;
@@ -1535,7 +1541,7 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
                 const auto row=std::lower_bound(current.ink->sourceRows.begin(),current.ink->sourceRows.end(),1860);
                 Assert::IsTrue(row!=current.ink->sourceRows.end() && *row==1860);
                 Assert::IsTrue(current.ink->Get(1740/current.ink->step,int(row-current.ink->sourceRows.begin()),true));
-            } else if(variant!=8) Assert::IsTrue(recovered==(variant==0 || variant==9));
+            } else if(variant!=8) Assert::IsTrue(recovered==(variant==0 || variant==9 || variant==10));
             if(recovered) {
                 Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(current));
                 Assert::IsTrue(SameAnalysisFrameIdentity(current.identity,current.glyphSupportIdentity));
