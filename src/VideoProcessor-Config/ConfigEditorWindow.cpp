@@ -7542,11 +7542,12 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         auto* offset = addText(QStringLiteral("Bar-edge padding / Classic padding"), QStringLiteral("offset_pixels"), QStringLiteral("source pixels"));
         offset->setValidator(new QIntValidator(0,500,offset));
         offset->setToolTip(QStringLiteral("Reserves this many source pixels at the bar-facing edge: below bottom subtitles or above top subtitles. Text is vertically centered in the remaining final subtitle background, including accepted original backing. Floating boxes keep this gap outside the box. In Classic, this is the original subtitle padding."));
-        auto* offZoomHold = addText(QStringLiteral("Hold zoom for"), QStringLiteral("off_zoom_hold_seconds"), QStringLiteral("seconds"));
+        auto* offZoomHold = addText(QStringLiteral("Legacy fit hold (inactive)"), QStringLiteral("off_zoom_hold_seconds"), QStringLiteral("seconds"));
         auto* offZoomValidator = new QDoubleValidator(0,30,3,offZoomHold);
         offZoomValidator->setNotation(QDoubleValidator::StandardNotation);
         offZoomHold->setValidator(offZoomValidator);
-        offZoomHold->setToolTip(QStringLiteral("Keep the fitted view for this long after subtitles or playback controls disappear. The view fits the visible content, including controls outside the picture."));
+        offZoomHold->setReadOnly(true);
+        offZoomHold->setToolTip(QStringLiteral("Preserved for configuration compatibility. Caption-driven fit and zoom holds are disabled: subtitles never resize the movie. Classic same-size shifting has separate controls."));
         auto* commonForm=form;
         form = addCollapsibleSection(QStringLiteral("classic"), QStringLiteral("Classic picture movement"), QString(), true);
         auto* classicSection=profileFieldsLayout->itemAt(profileFieldsLayout->count()-1)->widget();
@@ -10620,6 +10621,12 @@ QWidget* ConfigEditorWindow::createLogsPage()
         "Include detailed diagnostics in the VP log and write additional live telemetry files."));
     layout->addWidget(enhanced);
 
+    auto* counter = bindCheckField(QStringLiteral("Always show frame counter"),
+        QStringLiteral("logging"), QStringLiteral("always_show_frame_counter"), false);
+    counter->setObjectName(QStringLiteral("config.logging.always_show_frame_counter"));
+    counter->setToolTip(QStringLiteral("During enhanced logging, also show the frame counter when the statistics OSD is hidden."));
+    layout->addWidget(counter);
+
     auto* retention = new QSpinBox;
     retention->setObjectName(QStringLiteral("config.logging.debug_log_retention"));
     retention->setAccessibleName(QStringLiteral("Log retention"));
@@ -10642,13 +10649,15 @@ QWidget* ConfigEditorWindow::createLogsPage()
             std::to_string(count));
         markDirty();
     });
-    auto syncLoggingControls = [enabled, enhanced, retention]
+    auto syncLoggingControls = [enabled, enhanced, counter, retention]
     {
         const bool loggingEnabled = enabled->isChecked();
         enhanced->setEnabled(loggingEnabled);
+        counter->setEnabled(loggingEnabled && enhanced->isChecked());
         retention->setEnabled(loggingEnabled);
     };
     connect(enabled, &QCheckBox::toggled, this, syncLoggingControls);
+    connect(enhanced, &QCheckBox::toggled, this, syncLoggingControls);
     syncLoggingControls();
     layout->addWidget(fieldWithHelp(QStringLiteral("Log files to keep"), retention,
         QStringLiteral("1–100 total files, including the active log. Default: 10. Changes apply when VP next starts.")));

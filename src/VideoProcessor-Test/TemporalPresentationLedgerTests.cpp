@@ -5,6 +5,8 @@
 #include <vprenderer/SubtitleAspectRetention.h>
 #include <vprenderer/TemporalRenderer.h>
 #include <vprenderer/SubmittedOutputGeometryTrace.h>
+#include <vprenderer/FramingIncidentDetector.h>
+#include <limits>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -411,4 +413,185 @@ public:
         Assert::IsTrue(trace.Observe(true,7,8,base,target));
     }
 };
+
+TEST_CLASS(FramingIncidentDetectorTests)
+{
+    static FramingIncident::Sample Baseline() {
+        FramingIncident::Sample s;
+        s.submitted=true;s.context={1,2,3,4,5,6,7};
+        s.currentSource=10841;s.selectedSource=10841;
+        s.source={28.0f,274.0f,3810.0f,1884.0f};
+        s.target={0.4f,137.0f,1999.6f,988.0f};
+        s.nativeAvailable=true;s.nativeBounds={0,274,3840,1884};
+        return s;
+    }
+public:
+    TEST_METHOD(ReportedPartialShrinkCarriesActualSubmittedBeforeAndAfter) {
+        FramingIncident::Detector detector;auto before=Baseline();
+        Assert::IsFalse(detector.Observe(before).triggered,L"Initial geometry only establishes a baseline.");
+        auto after=before;after.currentSource=10842;after.selectedSource=10842;
+        after.source={0.0f,148.0f,3840.0f,1976.0f};
+        after.target={106.1f,137.0f,1893.9f,988.0f};
+        auto event=detector.Observe(after);
+        Assert::IsTrue(event.triggered,L"The observed partial-raster shrink must trigger.");
+        Assert::AreEqual<uint32_t>(3u,event.reasons,L"Movie bounds stayed fixed while source and target changed.");
+        Assert::AreEqual<uint64_t>(10841,event.previous.selectedSource);
+        Assert::AreEqual<uint64_t>(10842,event.current.selectedSource);
+        Assert::AreEqual(274.0f,event.previous.source[1],0.001f);
+        Assert::AreEqual(148.0f,event.current.source[1],0.001f);
+        Assert::AreEqual(1976.0f,event.current.source[3],0.001f);
+        Assert::AreEqual(106.1f,event.current.target[0],0.001f);
+        Assert::IsTrue(event.current.nativeBounds==before.nativeBounds);
+        Assert::IsFalse(detector.Observe(after).triggered,L"A stable crop must not trigger repeatedly.");
+        before.currentSource=10843;before.selectedSource=10843;
+        const auto returned=detector.Observe(before);
+        Assert::IsTrue(returned.triggered,L"A one-frame return is a separate geometry event.");
+        Assert::AreEqual<uint64_t>(10842,returned.previous.selectedSource);
+    }
+    TEST_METHOD(FailedOrInvalidOutputNeverReplacesSubmittedGeometry) {
+        FramingIncident::Detector detector;auto base=Baseline();
+        Assert::IsFalse(detector.Observe(base).triggered);
+        auto fail=base;fail.submitted=false;fail.source[1]=0;fail.currentSource=10842;
+        Assert::IsFalse(detector.Observe(fail).triggered);
+        auto invalid=base;invalid.source[1]=std::numeric_limits<float>::quiet_NaN();invalid.currentSource=10843;
+        Assert::IsFalse(detector.Observe(invalid).triggered);
+        base.currentSource=10844;base.selectedSource=10844;
+        Assert::IsFalse(detector.Observe(base).triggered,L"Neither failure became a submitted reference.");
+        auto visible=base;visible.source[1]=148;visible.currentSource=10845;visible.selectedSource=10845;
+        const auto event=detector.Observe(visible);
+        Assert::IsTrue(event.triggered);Assert::AreEqual<uint64_t>(10841,event.previous.selectedSource);
+        Assert::AreEqual<uint64_t>(10845,event.current.selectedSource);
+    }
+    TEST_METHOD(ContextChangesSilentlyEstablishNewBaseline) {
+        const auto first=Baseline();
+        for (int field=0;field<8;++field) {
+            FramingIncident::Detector detector;Assert::IsFalse(detector.Observe(first).triggered);
+            auto next=first;next.currentSource++;next.selectedSource++;
+            next.source={0,148,3840,1976};next.target={106,137,1894,988};
+            switch(field) {
+                case 0:++next.context.sourceGeneration;break;
+                case 1:++next.context.viewportEpoch;break;
+                case 2:++next.context.formatGeneration;break;
+                case 3:++next.context.domain;break;
+                case 4:++next.context.rendererGeneration;break;
+                case 5:++next.context.policyGeneration;break;
+                case 6:++next.context.continuityGeneration;break;
+                case 7:++next.context.presentationContract;break;
+            }
+            Assert::IsFalse(detector.Observe(next).triggered,L"Never label a new context as a same-context incident.");
+            Assert::IsFalse(detector.Observe(next).triggered);
+        }
+    }
+    TEST_METHOD(SmallChangesAccumulateAndNativeChangeIsOnlyAnAnnotation) {
+        FramingIncident::Detector detector;auto base=Baseline();detector.Observe(base);
+        auto next=base;next.nativeBounds={0,272,3840,1888};
+        Assert::IsFalse(detector.Observe(next).triggered,L"A native observation alone is not a presentation incident.");
+        for(float delta:{5.0f,10.0f,15.0f}) {
+            next.source[1]=base.source[1]+delta;
+            Assert::IsFalse(detector.Observe(next).triggered,L"Subthreshold movement should accumulate against the baseline.");
+        }
+        next.source[1]=base.source[1]+17.0f;next.currentSource=10842;next.selectedSource=10842;
+        const auto event=detector.Observe(next);
+        Assert::IsTrue(event.triggered);Assert::IsTrue((event.reasons&1u)!=0);
+        Assert::IsTrue((event.reasons&4u)!=0,L"Changed native picture is context, not proof of a bad crop.");
+        Assert::IsFalse(detector.Observe(next).triggered);
+    }
+    TEST_METHOD(SourceDiscontinuityResetsEvenOnRepeatedOutput) {
+        FramingIncident::Detector detector;auto base=Baseline();detector.Observe(base);
+        auto reset=base;reset.discontinuity=true;reset.currentSource++;
+        reset.source={0,148,3840,1976};reset.target={106,137,1894,988};
+        Assert::IsFalse(detector.Observe(reset).triggered,L"Source discontinuity starts a new observation baseline.");
+        reset.discontinuity=false;Assert::IsFalse(detector.Observe(reset).triggered);
+        auto after=reset;after.currentSource++;after.selectedSource++;after.source[1]+=40;
+        Assert::IsTrue(detector.Observe(after).triggered);
+    }
+    TEST_METHOD(TemporalSelectedSourceIdentityIsRetainedWithoutInventingFrames) {
+        FramingIncident::Detector detector;auto base=Baseline();base.currentSource=200;base.selectedSource=198;detector.Observe(base);
+        auto repeat=base;repeat.currentSource=201;Assert::IsFalse(detector.Observe(repeat).triggered);
+        auto changed=repeat;changed.currentSource=202;changed.selectedSource=199;changed.target[0]+=25.0f;
+        const auto event=detector.Observe(changed);
+        Assert::IsTrue(event.triggered);Assert::AreEqual<uint64_t>(202,event.current.currentSource);
+        Assert::AreEqual<uint64_t>(199,event.current.selectedSource);
+        Assert::IsTrue((event.reasons&2u)!=0);
+    }
+};
+
+
+TEST_CLASS(FramingIncidentOscillationTests)
+{
+    static FramingIncident::Sample Frame(uint64_t source, uint64_t selected) {
+        FramingIncident::Sample s;s.submitted=true;s.context={1,2,3,4,5,6,7,8};
+        s.currentSource=source;s.selectedSource=selected;
+        s.source={0,276,3840,1884};s.target={0,137,2000,988};
+        s.nativeAvailable=true;s.nativeBounds={0,276,3840,1884};return s;
+    }
+public:
+    TEST_METHOD(RealSmallScopeExcursionReportsTheActualPreviousOutput) {
+        FramingIncident::Detector d;auto a=Frame(1167,1167);
+        Assert::IsFalse(d.Observe(a).triggered);
+        auto b=a;b.currentSource=1168;b.selectedSource=1168;b.source[1]=272;b.source[3]=1886;
+        Assert::IsFalse(d.Observe(b).triggered,L"The excursion is below the ordinary material threshold.");
+        a.currentSource=1169;a.selectedSource=1169;const auto event=d.Observe(a);
+        Assert::IsTrue(event.triggered);Assert::IsTrue((event.reasons&8u)!=0,L"Identify a possible A-B-A, not a proven defect.");
+        Assert::AreEqual(272.0f,event.previous.source[1],0.001f,L"Previous must be the actual submitted B output.");
+        Assert::AreEqual(276.0f,event.current.source[1],0.001f);
+        Assert::AreEqual(276.0f,event.oscillationStart.source[1],0.001f);
+        Assert::AreEqual<uint64_t>(1168,event.previous.selectedSource);
+        Assert::AreEqual<uint64_t>(1169,event.current.selectedSource);
+        Assert::IsFalse(d.Observe(a).triggered,L"A stable return must not start a capture loop.");
+    }
+    TEST_METHOD(RepeatedSmoothMotionOutputCanOscillateWithTheSameSelectedSource) {
+        FramingIncident::Detector d;auto a=Frame(200,198);d.Observe(a);
+        auto b=a;b.currentSource=201;b.source[1]=272;b.source[3]=1886;
+        Assert::IsFalse(d.Observe(b).triggered);
+        a.currentSource=202;const auto event=d.Observe(a);
+        Assert::IsTrue(event.triggered,L"Repeated selected-source output is still actual submitted geometry.");
+        Assert::IsTrue((event.reasons&8u)!=0);Assert::AreEqual<uint64_t>(198,event.previous.selectedSource);
+        Assert::AreEqual<uint64_t>(198,event.current.selectedSource);
+    }
+    TEST_METHOD(OnePixelNoiseAndMonotonicGradualMovementDoNotFormAnOscillation) {
+        FramingIncident::Detector noise;auto a=Frame(1,1);noise.Observe(a);
+        auto b=a;b.currentSource=2;b.selectedSource=2;b.source[1]=275;b.source[3]=1885;
+        Assert::IsFalse(noise.Observe(b).triggered);a.currentSource=3;a.selectedSource=3;
+        Assert::IsFalse(noise.Observe(a).triggered,L"One-pixel rounding noise is not a material oscillation.");
+        FramingIncident::Detector ramp;auto r=Frame(1,1);ramp.Observe(r);
+        for(int i=1;i<=7;++i) {r.currentSource++;r.selectedSource++;r.source[1]=276.0f+2.0f*i;
+            Assert::IsFalse(ramp.Observe(r).triggered,L"A monotonic ramp must not be labeled A-B-A.");}
+    }
+    TEST_METHOD(ContextResetDiscontinuityAndFailedOutputBreakCandidateHistory) {
+        auto a=Frame(1,1);auto b=a;b.currentSource=2;b.selectedSource=2;b.source[1]=272;b.source[3]=1886;
+        FramingIncident::Detector failed;failed.Observe(a);auto bad=b;bad.submitted=false;
+        Assert::IsFalse(failed.Observe(bad).triggered);a.currentSource=3;a.selectedSource=3;
+        Assert::IsFalse(failed.Observe(a).triggered,L"An unsubmitted geometry cannot seed an incident.");
+        for(int which=0;which<3;++which) {
+            FramingIncident::Detector d;auto first=Frame(1,1);d.Observe(first);d.Observe(b);
+            auto after=Frame(3,3);if(which==0)++after.context.viewportEpoch;
+            if(which==1)++after.context.presentationContract;if(which==2)after.discontinuity=true;
+            Assert::IsFalse(d.Observe(after).triggered,L"A new context or source discontinuity resets the comparison.");
+        }
+    }
+    TEST_METHOD(OldExcursionExpiresRatherThanReportingAnUnrelatedLaterReturn) {
+        FramingIncident::Detector d;auto a=Frame(1,1);d.Observe(a);auto b=a;
+        b.currentSource=2;b.selectedSource=2;b.source[1]=272;b.source[3]=1886;
+        Assert::IsFalse(d.Observe(b).triggered);
+        for(uint64_t n=3;n<200;++n) {b.currentSource=n;b.selectedSource=n;Assert::IsFalse(d.Observe(b).triggered);}
+        a.currentSource=200;a.selectedSource=200;
+        Assert::IsFalse(d.Observe(a).triggered,L"A long-stale B→A is not the same short oscillation.");
+    }
+    TEST_METHOD(CapturedTopEdgeReturnsWhileBottomEdgeMovesIndependently) {
+        FramingIncident::Detector d;auto a=Frame(17059,17059);a.source={0,272,3840,1886};
+        Assert::IsFalse(d.Observe(a).triggered);
+        auto b=a;b.currentSource=17063;b.selectedSource=17063;b.source={0,276,3840,1884};
+        Assert::IsFalse(d.Observe(b).triggered);
+        auto c=a;c.currentSource=17070;c.selectedSource=17070;c.source={0,272,3840,1888};
+        const auto event=d.Observe(c);
+        Assert::IsTrue(event.triggered,L"A returning top edge remains evidence even when the bottom edge moves independently.");
+        Assert::IsTrue((event.reasons&8u)!=0);Assert::IsTrue((event.oscillationEdges&2u)!=0);
+        Assert::AreEqual(276.0f,event.previous.source[1],0.001f);
+        Assert::AreEqual(272.0f,event.current.source[1],0.001f);
+        Assert::AreEqual(1888.0f,event.current.source[3],0.001f);
+        Assert::AreEqual(1886.0f,event.oscillationStart.source[3],0.001f);
+    }
+};
+
 }

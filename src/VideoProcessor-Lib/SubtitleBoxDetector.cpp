@@ -5,6 +5,7 @@
 #include <cmath>
 #include <chrono>
 #include <limits>
+#include <cstdlib>
 
 namespace
 {
@@ -174,12 +175,51 @@ namespace
 
 
 }
+SubtitleBoxDetector::SubtitleBoxDetector()
+{
+    char* value=nullptr;size_t length=0;
+    if(_dupenv_s(&value,&length,"VP_SUBTITLE_TOPOLOGY_REUSE")==0 && value)
+        m_topologyEnabled=value[0]=='1' && value[1]=='\0';
+    std::free(value);
+}
+
+void SubtitleBoxDetector::InvalidateTopology()
+{
+    for(auto& pass:m_topologyPasses)pass=TopologyPass{};
+    m_topologyNextSlot=0;
+}
+
+void SubtitleBoxDetector::SetTopologyReuseContext(uint64_t transport,uint64_t formatGeneration,
+    uint64_t domain,uint64_t renderer,uint64_t viewport,uint64_t policy,uint64_t continuity,
+    uint64_t sequence,uint64_t sourceFrame,uint64_t timestamp,unsigned stride,bool discontinuity)
+{
+    if(!m_topologyEnabled)return;
+    const bool valid=transport && formatGeneration && domain && renderer && viewport &&
+        policy && continuity && sequence && sourceFrame && timestamp && stride;
+    const auto& old=m_topologyContext;
+    const bool sameEpoch=old.valid && valid && old.transport==transport && old.format==formatGeneration &&
+        old.domain==domain && old.renderer==renderer && old.viewport==viewport &&
+        old.policy==policy && old.continuity==continuity && old.stride==stride;
+    const bool sameFrame=sameEpoch && sequence==old.sequence && sourceFrame==old.sourceFrame && timestamp==old.timestamp;
+    const bool nextFrame=sameEpoch && sequence>old.sequence && sequence-old.sequence==stride &&
+        sourceFrame>old.sourceFrame && sourceFrame-old.sourceFrame==stride && timestamp>old.timestamp;
+    if(discontinuity || (!sameFrame && !nextFrame))InvalidateTopology();
+    m_topologyContext={transport,formatGeneration,domain,renderer,viewport,policy,continuity,
+        sequence,sourceFrame,timestamp,stride,valid && !discontinuity};
+}
+
 int SubtitleBoxDetector::SamplingStep(int width, int height)
 {
     return std::max({1, (width + 959) / 960, (height + 539) / 540});
 }
 
 void SubtitleBoxDetector::Reset()
+{
+    InvalidateTopology();m_topologyContext={};
+    ResetForFreshFrame();
+}
+
+void SubtitleBoxDetector::ResetForFreshFrame()
 {
     m_discardedCard={};
     m_discardedSamples.clear();m_currentDiscardedSamples.clear();
@@ -195,8 +235,9 @@ void SubtitleBoxDetector::Reset()
 
 bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTop,
     int pictureBottom, SubtitleBoxRect& box, int& lineCount,
-    std::array<uint64_t,16>& signature, int nearBarDistance, const SubtitleBoxRect* discardedCard)
+    std::array<uint64_t,16>& signature, int nearBarDistance, const SubtitleBoxRect* discardedCard, bool acceptedPictureBounds)
 {
+    m_usedBarPalette=false;
     const bool discardedBottomOnly=discardedCard!=nullptr;
     ++m_diagnostics.detectPasses;
     SubtitleDiagnosticElapsedScope diagnosticElapsed{m_diagnostics.detectElapsedMs,m_diagnostics.detectPeakMs};
@@ -310,6 +351,49 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
     uint32_t brightCount=0;
     for(int v=std::min(1023,bar+80);v<1024;++v) brightCount+=barHistogram[v];
     auto inkHistogram=barHistogram;
+    // Calibrate from this frame's strokes before searching for a panel in the
+    // picture. The template nominates a palette, never grants glyph ownership.
+    int referenceFloor=bar+80;
+    const auto& hint=m_barCueBox;
+    if(!discardedCard && nearBarDistance==0 && m_barCueInk && m_barCueInk->paletteValid &&
+        m_barCueInk->step==step && m_barCueInk->sourceRows.size()==static_cast<size_t>(h) &&
+        m_barCueInk->width==w && m_barCueInk->height==h &&
+        hint.Valid() && hint.left>=0 && hint.right<=source.width &&
+        hint.top>=0 && hint.bottom<=source.height &&
+        (hint.bottom<=pictureTop || hint.top>=pictureBottom)) {
+        const auto& old=*m_barCueInk;
+        const int left=(hint.left+step-1)/step,right=(hint.right+step-1)/step;
+        const auto& rows=old.sourceRows;
+        const auto firstRow=std::lower_bound(rows.begin(),rows.end(),hint.top);
+        const auto lastRow=std::lower_bound(firstRow,rows.end(),hint.bottom);
+        const int first=static_cast<int>(firstRow-rows.begin());
+        const int last=static_cast<int>(lastRow-rows.begin());
+        if((right-left)*(last-first)<=16384) {
+            std::array<uint32_t,1024> currentInk{};
+            unsigned expected=0,matching=0,background=0,dark=0;
+            const int floor=bar+(std::max)(32,(old.inkFloor-old.blackLimit)/8);
+            for(int y=first;y<last;++y)for(int x=left;x<right;++x) {
+                const int i=y*w+x;const auto value=m_luma[i];const auto uv=m_chroma[i];
+                if(old.Get(x,y,true)) {
+                    ++expected;
+                    if(value>=floor && std::abs(int(uv&1023)-old.inkU)<=80 &&
+                        std::abs(int(uv>>16)-old.inkV)<=80){
+                        ++matching;
+                        ++currentInk[value];
+                    }
+                } else if(old.Black(x,y)) {
+                    ++background;
+                    dark+=value<=bar+24;
+                }
+            }
+            if(expected>=12 && matching*100>=expected*75 && background>=12 && dark*100>=background*90) {
+                m_usedBarPalette=true;
+                inkHistogram=currentInk;
+                brightCount=matching;
+                referenceFloor=floor;
+            }
+        }
+    }
     auto locallyDarkInk=[&](int x,int y) {
         if(x<2 || x>=w-2 || y<2 || y>=h-2 ||
             (y>=topEnd-2 && y<bottomStart+2))return false;
@@ -337,6 +421,19 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
             pictureTop>0?(std::max)(0,r.top*step-pictureTop):source.height,
             pictureBottom<source.height?(std::max)(0,pictureBottom-r.bottom*step):source.height);
         auto opaqueStrip=[&](int y) {
+            // For picture-only ink the movie bar cannot prove a subtitle backing.
+            if(!crosses && (y<top || y>=bottom)) {
+                // The calibration band can include scenery outside a thin
+                // card. Check its picture-facing edge for a continuous black
+                // margin. Final glyph and card checks still run after calibration.
+                const int row=y<top?r.bottom-1:r.top;
+                int run=0;
+                for(int x=r.left;x<r.right;++x) {
+                    run=m_luma[row*w+x]<=bar+4?run+1:0;
+                    if(run*2>=width)return true;
+                }
+                return false;
+            }
             if(y<0 || y>=h || (y>=topEnd && y<bottomStart))return false;
             unsigned black=0;
             for(int x=r.left;x<r.right;++x)black+=m_luma[y*w+x]<=bar+24;
@@ -354,7 +451,7 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
     // scenery can erase a small caption's local evidence and force a scene-wide
     // fallback. Every palette must come from bar ink or a supported local row.
     const int calibrationWordGap=std::max(8,h/12);
-    for(int y=0;y<h;++y) {
+    for(int y=0;!m_usedBarPalette && y<h;++y) {
         for(size_t i=0;i<pendingBands.size();) {
             if(y-pendingBands[i].box.bottom>1) {
                 considerCalibration(pendingBands[i]);
@@ -405,19 +502,26 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
     // Do not learn "text" from scattered scene edges when no supported row
     // exists: that circular evidence admitted jacket folds beside an empty bar.
     if(!brightCount){m_diagnosticReason="no-bright-ink";return false;}
-    cumulative=0;int ink=std::min(1023,bar+80);
+    cumulative=0;int ink=std::min(1023,referenceFloor);
     const uint32_t inkQuantile=(brightCount*3+3)/4;
     for(;ink<1023;++ink){cumulative+=inkHistogram[ink];if(cumulative>=inkQuantile)break;}
-    const int threshold=bar+std::max(64,(ink-bar)*70/100);
+    const int threshold=bar+std::max(m_usedBarPalette?32:64,(ink-bar)*70/100);
     std::array<uint32_t,1024> histU{},histV{};uint32_t colors=0;
-    for(int y=0;y<h;++y)if(y<top || y>=bottom || localPalette)
-        for(int x=0;x<w;++x)
-            if(m_luma[y*w+x]>=threshold && (!localPalette || calibrationPixel(x,y))) {
+    // A local palette only admits pixels in the nominated band. Walk that
+    // rectangle directly; the bar-derived palette still uses both full bars.
+    const int paletteLeft=localPalette ? calibration.box.left : 0;
+    const int paletteRight=localPalette ? calibration.box.right : w;
+    const int paletteTop=localPalette ? calibration.box.top : 0;
+    const int paletteBottom=localPalette ? calibration.box.bottom : h;
+    for(int y=paletteTop;!m_usedBarPalette && y<paletteBottom;++y)if(localPalette || y<top || y>=bottom)
+        for(int x=paletteLeft;x<paletteRight;++x)
+            if(m_luma[y*w+x]>=threshold && (!localPalette || locallyDarkInk(x,y))) {
                 const auto uv=m_chroma[y*w+x];++histU[uv&1023];++histV[uv>>16];++colors;
             }
     auto median=[colors](const std::array<uint32_t,1024>& histogram){
         uint32_t count=0;for(int i=0;i<1024;++i)if((count+=histogram[i])>colors/2)return i;return 512;};
-    const int inkU=median(histU),inkV=median(histV);
+    const int inkU=m_usedBarPalette?m_barCueInk->inkU:median(histU);
+    const int inkV=m_usedBarPalette?m_barCueInk->inkV:median(histV);
     const int radius=std::max(3,h/180);
     for(int y=0;y<h;++y)
     {
@@ -466,6 +570,7 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
         }
     }
     for(size_t i=0;i<area;++i) if(m_mask[i]) evidence.rawInk[i/64]|=uint64_t{1}<<(i%64);
+    evidence.rawTopEnd=topEnd;evidence.rawBottomStart=bottomStart;
     evidence.rawEvidenceComplete=true;
     // Components preserve short words and punctuation until line grouping.
     // A hard component count caps noisy-frame work and yields no diagnostic.
@@ -500,13 +605,83 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
             if(black(r.left-2,y) || black(r.right+1,y))return true;
         return false;
     };
+    // Only component traversal order is cached. The raw sampled mask is freshly
+    // created above and each component's entire rectangle plus 8-neighbour halo
+    // must match before replay. No old luma, labels, decisions or output pixels
+    // are reused. Scratch and retained topology are capped on the worker heap.
+    constexpr size_t TopologyPixelLimit=65536;
+    const bool topologyTrial=m_topologyEnabled && m_topologyContext.valid;
+    const auto sameRect=[](const SubtitleBoxRect& a,const SubtitleBoxRect& b) {
+        return a.left==b.left && a.top==b.top && a.right==b.right && a.bottom==b.bottom;
+    };
+    TopologyPass* priorTopology=nullptr;
+    TopologyPass nextTopology;
+    bool topologyCollect=topologyTrial;
+    size_t topologyCompareRemaining=65536; // Bound total verification work per Detect.
+    if(topologyTrial) {
+        for(auto& pass:m_topologyPasses)if(pass.valid && pass.w==w && pass.h==h &&
+            pass.step==step && pass.top==top && pass.bottom==bottom && pass.pictureTop==pictureTop &&
+            pass.pictureBottom==pictureBottom && pass.topEnd==topEnd &&
+            pass.bottomStart==bottomStart && pass.nearBar==nearBarDistance &&
+            pass.optimization==m_optimizationMode && pass.script==int(m_scriptHint) &&
+            pass.sourceWidth==source.width && pass.sourceHeight==source.height &&
+            pass.rowBytes==source.rowBytes && pass.chromaRowBytes==source.chromaRowBytes &&
+            pass.format==source.format && pass.encoding==source.encoding &&
+            pass.colorspace==source.colorspace && pass.range==source.range &&
+            pass.alignment==source.rgbBitAlignment && pass.discarded==discardedBottomOnly &&
+            (!discardedBottomOnly || sameRect(pass.discardedRect,*discardedCard))) {priorTopology=&pass;break;}
+        nextTopology.w=w;nextTopology.h=h;nextTopology.step=step;nextTopology.top=top;nextTopology.bottom=bottom;
+        nextTopology.topEnd=topEnd;nextTopology.bottomStart=bottomStart;nextTopology.nearBar=nearBarDistance;
+        nextTopology.pictureTop=pictureTop;nextTopology.pictureBottom=pictureBottom;nextTopology.sourceSequence=m_topologyContext.sequence;
+        nextTopology.optimization=m_optimizationMode;nextTopology.script=int(m_scriptHint);
+        nextTopology.sourceWidth=source.width;nextTopology.sourceHeight=source.height;
+        nextTopology.rowBytes=source.rowBytes;nextTopology.chromaRowBytes=source.chromaRowBytes;
+        nextTopology.format=source.format;nextTopology.encoding=source.encoding;
+        nextTopology.colorspace=source.colorspace;nextTopology.range=source.range;
+        nextTopology.alignment=source.rgbBitAlignment;nextTopology.discarded=discardedBottomOnly;
+        if(discardedBottomOnly)nextTopology.discardedRect=*discardedCard;
+        nextTopology.raw=evidence.rawInk;
+    }
     for(int y=0;y<h;++y) for(int x=0;x<w;++x)
     {
         if(y>=topEnd && y<bottomStart) break;
         const int origin=y*w+x;
         if(m_mask[origin]!=1) continue;
         Line component{{x,y,x+1,y+1},0,1};
-        m_flood.clear(); m_flood.push_back(origin); m_mask[origin]=2;
+        bool reused=false;
+        if(priorTopology) {
+            const auto it=std::lower_bound(priorTopology->components.begin(),priorTopology->components.end(),origin,
+                [](const TopologyComponent& c,int value){return c.origin<value;});
+            if(it!=priorTopology->components.end() && it->origin==origin &&
+                m_topologyContext.sequence>priorTopology->sourceSequence &&
+                m_topologyContext.sequence-priorTopology->sourceSequence==m_topologyContext.stride) {
+                const auto& b=it->bounds;bool match=true,budgetExceeded=false;
+                const int left=(std::max)(0,b.left-1),right=(std::min)(w,b.right+1);
+                // Compare exact masked 64-bit segments in each row; row starts
+                // need not be word-aligned. Bound work even for nested bboxes.
+                for(int yy=(std::max)(0,b.top-1);yy<(std::min)(h,b.bottom+1) && match;++yy) {
+                    const size_t first=size_t(yy)*w+left,last=size_t(yy)*w+right;
+                    for(size_t word=first/64;word<=(last-1)/64;++word) {
+                        const size_t lo=(std::max)(first,word*64),hi=(std::min)(last,(word+1)*64);
+                        const size_t cells=hi-lo;
+                        if(cells>topologyCompareRemaining) {match=false;budgetExceeded=true;break;}
+                        topologyCompareRemaining-=cells;m_diagnostics.topologyComparedCells+=cells;
+                        uint64_t mask=~uint64_t{0};
+                        if(lo%64)mask &= (~uint64_t{0} << (lo%64));
+                        if(hi%64)mask &= ((uint64_t{1} << (hi%64))-1);
+                        if((priorTopology->raw[word]^evidence.rawInk[word])&mask) {match=false;break;}
+                    }
+                }
+                if(budgetExceeded)++m_diagnostics.topologyBudgetSkips;
+                if(match && it->count && it->offset+it->count<=priorTopology->pixels.size()) {
+                    m_flood.assign(priorTopology->pixels.begin()+it->offset,priorTopology->pixels.begin()+it->offset+it->count);
+                    for(int pixel:m_flood)m_mask[pixel]=2;
+                    reused=true;++m_diagnostics.topologyReuseHits;
+                }
+            }
+        }
+        if(!reused) {m_flood.clear();m_flood.push_back(origin);m_mask[origin]=2;
+            if(topologyTrial)++m_diagnostics.topologyReuseMisses;}
         for(size_t q=0;q<m_flood.size();++q)
         {
             const int i=m_flood[q], cy=i/w, cx=i-cy*w;
@@ -517,12 +692,20 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
             component.topBarInk += cy < top;
             component.bottomBarInk += cy >= bottom;
             component.box=Union(component.box,{cx,cy,cx+1,cy+1});
-            for(int dy=-1;dy<=1;++dy) for(int dx=-1;dx<=1;++dx)
+            if(!reused)for(int dy=-1;dy<=1;++dy) for(int dx=-1;dx<=1;++dx)
             {
                 const int nx=cx+dx, ny=cy+dy;
                 if(nx<0||nx>=w||ny<0||ny>=h) continue;
                 const int n=ny*w+nx;
                 if(m_mask[n]==1) { m_mask[n]=2; m_flood.push_back(n); }
+            }
+        }
+        if(topologyCollect) {
+            if(m_flood.size()>TopologyPixelLimit-nextTopology.pixels.size() || nextTopology.components.size()>=768) {
+                topologyCollect=false;++m_diagnostics.topologyBudgetSkips;
+            } else {
+                nextTopology.components.push_back({origin,component.box,nextTopology.pixels.size(),m_flood.size()});
+                nextTopology.pixels.insert(nextTopology.pixels.end(),m_flood.begin(),m_flood.end());
             }
         }
         const int cw=Width(component.box), ch=Height(component.box);
@@ -560,6 +743,17 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
             }
         }
         if(nextComponentLabel>=MaxComponents) { m_workLimit=true;m_diagnosticReason="component-budget";m_diagnosticComponentCount=nextComponentLabel;return false; }
+    }
+    if(topologyTrial) {
+        if(topologyCollect) {
+            nextTopology.valid=true;
+            TopologyPass* destination=priorTopology;
+            if(!destination) {destination=&m_topologyPasses[m_topologyNextSlot];m_topologyNextSlot=(m_topologyNextSlot+1)%m_topologyPasses.size();}
+            // A second pass with the same key/source must not displace the
+            // prior-source lease or count as new temporal evidence.
+            if(!destination->valid || destination->sourceSequence!=m_topologyContext.sequence)
+                *destination=std::move(nextTopology);
+        } else if(priorTopology) *priorTopology=TopologyPass{};
     }
     // Reconnect a detached dot to the stroke immediately above it (for example
     // '?' or '!'). Its baseline belongs to the complete glyph; using only the
@@ -1173,6 +1367,20 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
     std::vector<SubtitleBoxRect> coreExtents;
     coreExtents.reserve(m_lines.size());
     for(const auto& l:m_lines) coreExtents.push_back(l.box);
+    // Freeze each credible bar line's spacing before attaching any marks.
+    // The average horizontal advance includes ordinary spaces; cap it at one
+    // letter height so a wide word gap cannot set the search distance.
+    std::vector<int> barMarkReach;
+    if(acceptedPictureBounds && glyphHeight) {
+        barMarkReach.resize(m_lines.size());
+        for(size_t i=0;i<m_lines.size();++i) {
+            const auto& row=m_lines[i];
+            if(row.components>=2 && Width(row.box)>=2*glyphHeight &&
+                std::abs(row.box.left+row.box.right-w)<=w/3 &&
+                (row.box.bottom<=top || row.box.top>=bottom))
+                barMarkReach[i]=3*(std::min)(glyphHeight,Width(row.box)/row.components);
+        }
+    }
     if(glyphHeight) for(const auto& c:m_components) {
         const auto owner=componentOwners[c.label];
         const bool arabicMarks=m_scriptHint==SubtitleScriptHint::Arabic;
@@ -1202,7 +1410,7 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
             c.ink*100<=componentBoxArea*85;
         if(!detachedHead && (substantial(c) || Height(c.box)>glyphHeight/2+1 ||
             (Width(c.box)>narrowMarkWidth && !horizontalDash))) continue;
-        size_t best=m_lines.size();int bestGap=glyphHeight*2;
+        size_t best=m_lines.size();int bestGap=std::numeric_limits<int>::max();
         int bestAttachmentDistance=std::numeric_limits<int>::max();
         bool ambiguousThaiNearest=false;
         for(size_t i=0;i<m_lines.size();++i) {
@@ -1219,10 +1427,25 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
             const int maximumGap=terminalDash?glyphHeight*2:glyphHeight/2;
             const int scriptMaximumGap=arabicMarks?glyphHeight:
                 (thaiRows?glyphHeight/2:maximumGap);
-            if(gap>scriptMaximumGap ||
-                (!sparseEdgeCardScale && !thaiRows && gap>=bestGap) ||
+            // A detached mark can hang below the baseline of an established
+            // bar line. Its top must overlap the original letter row, and its
+            // bottom may extend by at most its own (already limited) height.
+            // Use the original row so accepted marks cannot extend this reach.
+            const bool markOnBarLine=!barMarkReach.empty() && barMarkReach[i]>0 &&
+                ((core.bottom<=top && c.box.bottom<=top) ||
+                 (core.top>=bottom && c.box.top>=bottom)) &&
+                c.box.top>=core.top && c.box.top<core.bottom &&
+                Width(c.box)<=narrowMarkWidth && Height(c.box)<=glyphHeight/2+1;
+            const int belowBaseline=markOnBarLine ?
+                (std::max)(verticalMarkAllowance,Height(c.box)-1) : verticalMarkAllowance;
+            const int allowedGap=markOnBarLine ? barMarkReach[i] : scriptMaximumGap;
+            // Preserve the legacy first-candidate cutoff outside the known
+            // bar. Only a corroborated bar line gets the wider search.
+            const int nearestLimit=best==m_lines.size() && !markOnBarLine ? glyphHeight*2 : bestGap;
+            if(gap>allowedGap ||
+                (!sparseEdgeCardScale && !thaiRows && gap>=nearestLimit) ||
                 c.box.top<core.top-verticalMarkAllowance ||
-                c.box.bottom>core.bottom+verticalMarkAllowance) continue;
+                c.box.bottom>core.bottom+belowBaseline) continue;
             // Thai's tall standalone forms may initially seed a one-component
             // row. Reassign only to a multi-component base row with a nearby
             // original baseline; a short one-component caption stays intact.
@@ -1462,6 +1685,14 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
             if(markWidth>scale*3 || markHeight>scale*2) continue;
             const int horizontalGap=(std::max)({0,core.left-mark.right,mark.left-core.right});
             const int verticalGap=(std::max)({0,core.top-mark.bottom,mark.top-core.bottom});
+            // A dot level with an established bar line has already had its
+            // same-row attachment opportunity. A distant dot must not get a
+            // second chance as a separate symbol on a different line.
+            if(!barMarkReach.empty() && barMarkReach[lineIndex]>0 && verticalGap==0 &&
+                markHeight<=glyphHeight/2+1 && markWidth<=glyphHeight/2+1) {
+                best=m_lines.size();
+                break;
+            }
             if(horizontalGap>(std::max)(8,scale*3) || verticalGap>scale*2) continue;
             // Select the nearest text baseline before deciding whether the
             // mark is a separate-row symbol. Otherwise a lower-row fragment
@@ -2161,20 +2392,90 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
     std::array<bool,3> recoveredRows{};
     std::array<bool,3> strongRecoveredRows{};
     std::array<SubtitleBoxRect,3> certifiedTerminalCapture{};
+    std::array<SubtitleBoxRect,3> certifiedSidecarCapture{};
+    struct CompactSidecarNomination {
+        SubtitleBoxRect coarseBounds;
+        uint16_t label=0;
+        int distance=0,ink=0;
+    };
+    std::array<std::vector<CompactSidecarNomination>,3> compactSidecarNominations{};
+    for(int selected=0;selected<lineCount;++selected) {
+        const auto& interior=cardInteriors[selected];
+        if(!interior.Valid())continue;
+        const auto& seed=lineBoxes[selected];
+        const SubtitleBoxRect nativeSeed{seed.left*step,seed.top*step,
+            (std::min)(source.width,seed.right*step),(std::min)(source.height,seed.bottom*step)};
+        const int seedHeight=Height(nativeSeed);
+        auto& nominations=compactSidecarNominations[selected];
+        for(const auto& component:m_components) {
+            if(!component.label || componentOwners[component.label] || component.ink<3)continue;
+            const SubtitleBoxRect candidate{component.box.left*step,component.box.top*step,
+                (std::min)(source.width,component.box.right*step),
+                (std::min)(source.height,component.box.bottom*step)};
+            const int cw=Width(candidate),ch=Height(candidate);
+            const int horizontalGap=(std::max)({0,nativeSeed.left-candidate.right,
+                candidate.left-nativeSeed.right});
+            const int verticalGap=(std::max)({0,nativeSeed.top-candidate.bottom,
+                candidate.top-nativeSeed.bottom});
+            const int rowOverlap=(std::min)(nativeSeed.bottom,candidate.bottom)-
+                (std::max)(nativeSeed.top,candidate.top);
+            const bool detachedSide=candidate.right<=nativeSeed.left ||
+                candidate.left>=nativeSeed.right;
+            // The coarse box is quantized to the detector step; full-resolution
+            // ownership below repeats the strict 2:1 width-to-height check.
+            if(!detachedSide || horizontalGap>60 || verticalGap>seedHeight/3 ||
+                ch<=0 || ch>=seedHeight/2 || cw+2*step<ch*2 || cw>seedHeight/2 ||
+                rowOverlap*3<ch*2 || candidate.left<interior.left+2 ||
+                candidate.right>interior.right-2 || candidate.top<interior.top+2 ||
+                candidate.bottom>interior.bottom-2)continue;
+            const int distance=verticalGap*2+horizontalGap;
+            bool unique=true;
+            for(int other=0;other<lineCount;++other)if(other!=selected) {
+                const auto& row=lineBoxes[other];
+                const int overlap=(std::min)(candidate.bottom,row.bottom*step)-
+                    (std::max)(candidate.top,row.top*step);
+                const int otherHorizontalGap=(std::max)({0,row.left*step-candidate.right,
+                    candidate.left-row.right*step});
+                const int otherVerticalGap=(std::max)({0,row.top*step-candidate.bottom,
+                    candidate.top-row.bottom*step});
+                if(otherVerticalGap*2+otherHorizontalGap<=distance+(std::max)(2,step) ||
+                    (overlap>0 && overlap*3>=(std::min)(ch,Height(row)*step))) {
+                    unique=false;break;
+                }
+            }
+            if(!unique)continue;
+            CompactSidecarNomination nomination{candidate,component.label,distance,component.ink};
+            const auto better=[](const auto& a,const auto& b) {
+                return a.distance!=b.distance ? a.distance<b.distance : a.ink>b.ink;
+            };
+            const auto position=std::lower_bound(nominations.begin(),nominations.end(),
+                nomination,better);
+            if(nominations.size()<4)nominations.insert(position,nomination);
+            else if(position!=nominations.end()) {
+                nominations.insert(position,nomination);
+                nominations.pop_back();
+            }
+        }
+    }
     size_t nativeSamples=0;
     constexpr size_t NativeSampleLimit=65536;
-    // Finish ordinary recovery for every row first. Strong recovery consumes
-    // only the remaining shared budget and cannot change legacy hop/chain or
-    // attached-component behavior (particularly joined Arabic words).
-    for(int recoveryPhase=0;recoveryPhase<2;++recoveryPhase)
+    // Spend a small targeted pass on already-nominated detached side strokes
+    // before ordinary recovery can consume the shared native-sample budget.
+    // Ordinary and legacy strong recovery keep their existing order afterward.
+    for(int recoveryPhase=0;recoveryPhase<3;++recoveryPhase)
     for(int selected=0;selected<lineCount;++selected) {
-        const bool strongSearch=recoveryPhase==1;
+        const bool compactSidecarPhase=recoveryPhase==0;
+        const bool strongSearch=recoveryPhase==2;
         const auto& boundedCard=boundedCards[selected];
-        if(strongSearch && !boundedCard.Valid())continue;
+        const auto& sidecarNominations=compactSidecarNominations[selected];
+        const bool compactSidecarSearch=compactSidecarPhase && !sidecarNominations.empty();
+        const bool sidecarOnlySearch=compactSidecarPhase;
         const auto coarse=lineBoxes[selected];
         const SubtitleBoxRect seed{coarse.left*step,coarse.top*step,
             (std::min)(source.width,coarse.right*step),(std::min)(source.height,coarse.bottom*step)};
-        if(!strongSearch)nativeCapture[selected]=seed;
+        if(compactSidecarPhase)nativeCapture[selected]=seed;
+        if(compactSidecarPhase && !compactSidecarSearch)continue;
+        if(strongSearch && !boundedCard.Valid())continue;
         auto interior=cardInteriors[selected];
         // The physical bar is already verified backing. Complete adjacent
         // native glyph pixels there too; no visible rectangular card edge is
@@ -2188,9 +2489,23 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
         const int seedHeight=Height(seed);
         const int NativeHop=strongSearch?(std::max)(15,(std::min)(60,seedHeight/2)):15;
         const int NativeReach=strongSearch?(std::max)(60,(std::min)(120,seedHeight)):60;
-        const SubtitleBoxRect roi{(std::max)(interior.left+1,seed.left-NativeReach),
-            (std::max)(0,seed.top-NativeReach),(std::min)(interior.right-1,seed.right+NativeReach),
-            (std::min)(source.height,seed.bottom+NativeReach)};
+        SubtitleBoxRect roi;
+        if(sidecarOnlySearch) {
+            int left=source.width,top=source.height,right=0,bottom=0;
+            const int fringe=step+2;
+            for(const auto& candidate:sidecarNominations) {
+                left=(std::min)(left,candidate.coarseBounds.left-fringe);
+                top=(std::min)(top,candidate.coarseBounds.top-fringe);
+                right=(std::max)(right,candidate.coarseBounds.right+fringe);
+                bottom=(std::max)(bottom,candidate.coarseBounds.bottom+fringe);
+            }
+            roi={(std::max)(interior.left+1,left),(std::max)(0,top),
+                (std::min)(interior.right-1,right),(std::min)(source.height,bottom)};
+        } else {
+            roi={(std::max)(interior.left+1,seed.left-NativeReach),
+                (std::max)(0,seed.top-NativeReach),(std::min)(interior.right-1,seed.right+NativeReach),
+                (std::min)(source.height,seed.bottom+NativeReach)};
+        }
         if(!roi.Valid())continue;
         const int rw=Width(roi),rh=Height(roi);
         const size_t cells=size_t(rw)*rh;
@@ -2261,22 +2576,45 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
             const int horizontalGap=(std::max)({0,seed.left-component.right,component.left-seed.right});
             const int verticalGap=(std::max)({0,seed.top-component.bottom,component.top-seed.bottom});
             const int rowOverlap=(std::min)(seed.bottom,component.bottom)-(std::max)(seed.top,component.top);
+            const CompactSidecarNomination* sidecarNomination=nullptr;
+            if(compactSidecarPhase)for(const auto& candidate:sidecarNominations) {
+                const int fringe=step;
+                if(component.left>=candidate.coarseBounds.left-fringe &&
+                    component.right<=candidate.coarseBounds.right+fringe &&
+                    component.top>=candidate.coarseBounds.top-fringe &&
+                    component.bottom<=candidate.coarseBounds.bottom+fringe) {
+                    sidecarNomination=&candidate;break;
+                }
+            }
+            const bool compactSidecarGlyph=sidecarNomination && interior.Valid() &&
+                !attached &&
+                component.left>=interior.left+2 && component.right<=interior.right-2 &&
+                component.top>=interior.top+2 && component.bottom<=interior.bottom-2 &&
+                ch<seedHeight/2 && verticalGap<=seedHeight/3 && horizontalGap<=60 &&
+                rowOverlap*3>=ch*2 && cw>=ch*2 && cw<=seedHeight/2 &&
+                (component.right<=seed.left || component.left>=seed.right);
             // All scripts share box confidence. Arabic keeps its joined-word
             // width, and detached marks must belong to the original row; a
             // wider search must never turn nearby dots into a new word/row.
-            bool strongGlyph=strongSearch && !attached && boundedCard.Valid() &&
+            // A short, wide orphan can use the current measured card interior
+            // only when a coarse component nominated its local native probe.
+            // It still needs exact source label coverage, palette, dark ring,
+            // unique-row ownership and the shared sample budget.
+            const bool boundedCardGlyph=strongSearch && !attached && boundedCard.Valid() &&
                 component.left>=boundedCard.left+2 && component.right<=boundedCard.right-2 &&
                 component.top>=boundedCard.top+2 && component.bottom<=boundedCard.bottom-2 &&
                 ch<=seedHeight*3 && cw<=seedHeight*JoinedWordMaxGlyphHeights &&
                 horizontalGap<=(std::min)(60,seedHeight/2) &&
                 ((ch>=seedHeight/2 && rowOverlap>=seedHeight/3) ||
                  (ch<seedHeight/2 && verticalGap<=seedHeight/3 &&
-                  component.left<seed.right && component.right>seed.left)) &&
+                  component.left<seed.right && component.right>seed.left));
+            bool strongGlyph=(boundedCardGlyph || compactSidecarGlyph) &&
                 m_flood.size()>=size_t((std::max)(3,ch/2)) &&
                 m_flood.size()*100>=size_t(cw)*ch*2 &&
-                m_flood.size()*100<=size_t(cw)*ch*75;
+                (m_flood.size()*100<=size_t(cw)*ch*75 ||
+                 (compactSidecarGlyph && m_flood.size()*100<=size_t(cw)*ch*100));
             if(strongGlyph) {
-                unsigned matchingColor=0;
+                unsigned matchingColor=0;bool sidecarLabelSeen=false;
                 for(int index:m_flood) {
                     const auto& value=m_nativeCardSamples[index];
                     matchingColor+=std::abs(int(value.chromaU)-inkU)<=32 &&
@@ -2287,11 +2625,14 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
                     if(row==evidence.sourceRows.end() || *row!=sy)continue;
                     const size_t pixel=size_t(row-evidence.sourceRows.begin())*w+sx/step;
                     const auto label=m_labels[pixel];
+                    sidecarLabelSeen=sidecarLabelSeen ||
+                        (sidecarNomination && label==sidecarNomination->label);
                     if((recoveredOwners[pixel] && recoveredOwners[pixel]!=selected+1) ||
                         (label && componentOwners[label] && componentOwners[label]!=lineIndices[selected]+1))
                         strongGlyph=false;
                 }
-                strongGlyph=strongGlyph && matchingColor*100>=m_flood.size()*90;
+                strongGlyph=strongGlyph && matchingColor*100>=m_flood.size()*90 &&
+                    (!compactSidecarGlyph || sidecarLabelSeen);
                 for(int other=0;other<lineCount && strongGlyph;++other)if(other!=selected) {
                     const auto& row=lineBoxes[other];
                     const int overlap=(std::min)(component.bottom,row.bottom*step)-
@@ -2324,10 +2665,11 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
                 component.left>=seed.left;
             const int terminalExtension=extendsLeft ? seed.left-component.left :
                 extendsRight ? component.right-seed.right : 0;
-            const bool terminalInMeasuredBar =
-                (seed.bottom<=pictureTop && component.bottom<=pictureTop) ||
-                (seed.top>=pictureBottom && component.top>=pictureBottom);
-            bool terminalAttachedGlyph=!strongSearch && attached && terminalInMeasuredBar &&
+            // Picture-side reads already require the current finite backing
+            // interior. Apply the same glyph, palette, dark-ring and unique-line
+            // checks when a black-backed caption crosses the accepted AR edge;
+            // that edge does not decide ownership of a terminal character.
+            bool terminalAttachedGlyph=!compactSidecarPhase && !strongSearch && attached &&
                 (extendsLeft!=extendsRight) && terminalExtension>0 &&
                 terminalExtension<=(std::max)(2*step,seedHeight/4) &&
                 component.top>=seed.top && component.bottom<=seed.bottom &&
@@ -2387,7 +2729,7 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
                         terminalAttachedGlyph=false;
                 }
             }
-            if(strongSearch && !strongGlyph)return;
+            if((strongSearch || compactSidecarPhase) && !strongGlyph)return;
             // Standalone marks need surrounding black and a bounded footprint.
             // Strong local evidence may override the usual 1.5x height / 2x
             // width, but not color, stroke density, row ownership or backing.
@@ -2410,7 +2752,10 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
             nativeCapture[selected]=Union(nativeCapture[selected],component);
             if(strongGlyph || terminalAttachedGlyph) {
                 recoveredRows[selected]=true;
-                if(strongGlyph) strongRecoveredRows[selected]=true;
+                if(strongGlyph && !compactSidecarGlyph)strongRecoveredRows[selected]=true;
+                if(compactSidecarGlyph)certifiedSidecarCapture[selected]=
+                    certifiedSidecarCapture[selected].Valid() ?
+                    Union(certifiedSidecarCapture[selected],component) : component;
                 if(terminalAttachedGlyph) certifiedTerminalCapture[selected]=
                     certifiedTerminalCapture[selected].Valid() ?
                     Union(certifiedTerminalCapture[selected],component) : component;
@@ -2428,7 +2773,17 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
                 }
             }
         };
-        for(int pass=0;pass<4 && nativeSamples<NativeSampleLimit;++pass) {
+        if(compactSidecarSearch) for(const auto& candidate:sidecarNominations) {
+            const int fringe=step+2;
+            const int scanLeft=(std::max)(roi.left,candidate.coarseBounds.left-fringe);
+            const int scanRight=(std::min)(roi.right,candidate.coarseBounds.right+fringe);
+            const int scanTop=(std::max)(roi.top,candidate.coarseBounds.top-fringe);
+            const int scanBottom=(std::min)(roi.bottom,candidate.coarseBounds.bottom+fringe);
+            for(int yy=scanTop;yy<scanBottom && nativeSamples<NativeSampleLimit;++yy)
+                for(int xx=scanLeft;xx<scanRight && nativeSamples<NativeSampleLimit;++xx)
+                    inspect(xx,yy);
+        }
+        if(!sidecarOnlySearch) for(int pass=0;pass<4 && nativeSamples<NativeSampleLimit;++pass) {
             const auto previous=nativeCapture[selected];
             const int left=(std::max)(roi.left,previous.left-NativeHop);
             const int right=(std::min)(roi.right,previous.right+NativeHop);
@@ -2454,7 +2809,13 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
         // Terminal ownership certifies its own sampled component, not every
         // ordinary attached fragment accumulated while exploring this row.
         // Keep the legacy strong-card extent when that independent route won.
-        const auto& r=strongRecoveredRows[i] ? nativeCapture[i] : certifiedTerminalCapture[i];
+        SubtitleBoxRect r{};
+        if(strongRecoveredRows[i])r=nativeCapture[i];
+        else {
+            if(certifiedTerminalCapture[i].Valid())r=certifiedTerminalCapture[i];
+            if(certifiedSidecarCapture[i].Valid())r=r.Valid()
+                ? Union(r,certifiedSidecarCapture[i]):certifiedSidecarCapture[i];
+        }
         lineBoxes[i]=Union(lineBoxes[i],{r.left/step,r.top/step,
             (r.right+step-1)/step,(r.bottom+step-1)/step});
         box=Union(box,lineBoxes[i]);
@@ -2684,11 +3045,25 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
     const int padding=std::max({4,source.height/270,step*2+2});
     box={std::max(0,box.left*step-padding),std::max(0,box.top*step-padding),
         std::min(source.width,box.right*step+padding),std::min(source.height,box.bottom*step+padding)};
+    // A native mark can extend a fraction past the padded coarse envelope.
+    // Keep a bar cue's reported bounds consistent with the rows we will copy.
+    if(acceptedPictureBounds)for(int i=0;i<lineCount;++i) {
+        const auto& row=m_currentLineBounds[i];
+        if(row.Valid() && ((box.bottom<=pictureTop && row.bottom<=pictureTop) ||
+                           (box.top>=pictureBottom && row.top>=pictureBottom)))
+            box=Union(box,row);
+    }
     return true;
 }
 
 SubtitleBoxResult SubtitleBoxDetector::Analyze(const AnalysisLumaSource& source,
     int top,int bottom,uint64_t sequence,uint64_t viewportGeneration,bool discardedBottomOnly)
+{
+    return Analyze(source,top,bottom,sequence,viewportGeneration,discardedBottomOnly,false);
+}
+
+SubtitleBoxResult SubtitleBoxDetector::Analyze(const AnalysisLumaSource& source,
+    int top,int bottom,uint64_t sequence,uint64_t viewportGeneration,bool discardedBottomOnly,bool acceptedPictureBounds)
 {
     ++m_diagnostics.analyzeCalls;
     SubtitleDiagnosticElapsedScope diagnosticElapsed{m_diagnostics.analyzeElapsedMs,m_diagnostics.analyzePeakMs};
@@ -2699,7 +3074,7 @@ SubtitleBoxResult SubtitleBoxDetector::Analyze(const AnalysisLumaSource& source,
         source.width!=m_width || source.height!=m_height || top!=m_top || bottom!=m_bottom ||
         sequence<m_sequence || discardedBottomOnly!=m_discardedBottomOnly)
     {
-        Reset(); m_discardedBottomOnly=discardedBottomOnly; m_generation=source.generation; m_viewport=viewportGeneration;
+        ResetForFreshFrame(); m_discardedBottomOnly=discardedBottomOnly; m_generation=source.generation; m_viewport=viewportGeneration;
         m_width=source.width; m_height=source.height; m_top=top; m_bottom=bottom;
     }
     if(m_hasSequence && sequence==m_sequence) {++m_diagnostics.sameFrameReuses;return m_result;}
@@ -2741,6 +3116,7 @@ SubtitleBoxResult SubtitleBoxDetector::Analyze(const AnalysisLumaSource& source,
             m_discardedCard.right==card.right && m_discardedCard.bottom==card.bottom &&
             m_currentDiscardedSamples==m_discardedSamples)
         {
+            if(m_detailedDiagnostics)++m_diagnostics.finiteCardReuses;
             ++m_result.observations;
             return m_result;
         }
@@ -2751,18 +3127,46 @@ SubtitleBoxResult SubtitleBoxDetector::Analyze(const AnalysisLumaSource& source,
     SubtitleBoxRect box; int lines=0; std::array<uint64_t,16> signature{};
     // Preserve the established overlap detector. Only widen nomination when
     // that detector finds no valid cue; near-picture noise cannot displace it.
-    bool detected=Detect(source,top,bottom,box,lines,signature,0,discardedBottomOnly?&m_discardedCard:nullptr);
+    const double overlapBefore=m_detailedDiagnostics?m_diagnostics.detectElapsedMs:0.0;
+    bool detected=Detect(source,top,bottom,box,lines,signature,0,discardedBottomOnly?&m_discardedCard:nullptr,acceptedPictureBounds);
+    if(m_usedBarPalette) {
+        // A prior cue can calibrate a new measurement only at its established
+        // location. If grouping failed or chose another region, reacquire normally.
+        bool foundReferenceRow=false;
+        for(int i=0;detected && i<lines;++i) {
+            const auto& line=m_currentLineBounds[i];
+            foundReferenceRow |= line.Valid() && line.right>m_barCueBox.left && line.left<m_barCueBox.right &&
+                line.bottom>m_barCueBox.top && line.top<m_barCueBox.bottom;
+        }
+        if(!foundReferenceRow) {
+            m_barCueInk.reset();
+            if(!m_workLimit)detected=Detect(source,top,bottom,box,lines,signature,0,nullptr,acceptedPictureBounds);
+        }
+    }
+    if(m_detailedDiagnostics) {
+        const double elapsed=m_diagnostics.detectElapsedMs-overlapBefore;
+        ++m_diagnostics.overlapPasses;
+        m_diagnostics.overlapElapsedMs+=elapsed;
+        m_diagnostics.overlapPeakMs=(std::max)(m_diagnostics.overlapPeakMs,elapsed);
+    }
     bool topSearchComplete=!m_workLimit && m_topSearchComplete;
     bool bottomSearchComplete=!m_workLimit && m_bottomSearchComplete;
     if(!detected && m_nearBarDistance>0 && !discardedBottomOnly) {
-        detected=Detect(source,top,bottom,box,lines,signature,m_nearBarDistance,nullptr);
+        const double widenedBefore=m_detailedDiagnostics?m_diagnostics.detectElapsedMs:0.0;
+        detected=Detect(source,top,bottom,box,lines,signature,m_nearBarDistance,nullptr,acceptedPictureBounds);
+        if(m_detailedDiagnostics) {
+            const double elapsed=m_diagnostics.detectElapsedMs-widenedBefore;
+            ++m_diagnostics.widenedPasses;
+            m_diagnostics.widenedElapsedMs+=elapsed;
+            m_diagnostics.widenedPeakMs=(std::max)(m_diagnostics.widenedPeakMs,elapsed);
+        }
         // The widened pass is the final configured search result. Do not let
         // a complete narrower attempt mask an incomplete widened scan.
         topSearchComplete=!m_workLimit && m_topSearchComplete;
         bottomSearchComplete=!m_workLimit && m_bottomSearchComplete;
     }
     auto diagnostics=[&]() {
-        m_result.diagnosticReason=detected?"detected":m_diagnosticReason;
+        m_result.diagnosticReason=detected ? (m_usedBarPalette ? "detected-current-bar-strokes" : "detected") : m_diagnosticReason;
         m_result.diagnosticComponentCount=m_diagnosticComponentCount;
         m_result.diagnosticPictureGlyphProofRequired=m_diagnosticPictureGlyphProofRequired;
         m_result.diagnosticCoreGlyphCount=m_diagnosticCoreGlyphCount;

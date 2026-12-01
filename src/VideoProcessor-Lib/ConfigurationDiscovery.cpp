@@ -29,7 +29,7 @@ std::vector<std::wstring> ConfigurationDiscovery::RendererNames(bool hideLegacyR
 	// development output directory that does not contain the plugin even though
 	// the deployed VP installation does, so discovery must not hide the choice
 	// merely because this helper process cannot load it from its own directory.
-	ids.push_back(RendererId::Libplacebo(true));
+	ids.push_back(RendererId::Libplacebo());
 #endif
 	std::vector<std::wstring> names;
 	for (const RendererId& renderer : RendererId::OrderForDisplay(ids))

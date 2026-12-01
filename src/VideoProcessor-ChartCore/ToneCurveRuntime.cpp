@@ -28,11 +28,11 @@ namespace ToneCurveRuntime
             const std::wstring root = configDirectory.substr(0, configDirectory.find_last_of(L"\\/"));
             if (length == 0)
                 failure = L"the Config application's own path";
-            else if (!OptionalRendererLayout::FindMissingRuntimeFile(root, failure, true))
+            else if (!OptionalRendererLayout::FindMissingRuntimeFile(root, failure))
             {
                 // A full path loads the companions from the same folder.
                 const std::wstring file = OptionalRendererLayout::Join(
-                    OptionalRendererLayout::Directory(root, true), L"libplacebo-388.dll");
+                    OptionalRendererLayout::Directory(root), L"libplacebo-388.dll");
                 library = LoadLibraryExW(file.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
                 if (!library) failure = file;
             }

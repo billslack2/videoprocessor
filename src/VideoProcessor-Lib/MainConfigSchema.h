@@ -337,7 +337,9 @@ namespace MainConfigSchema
 		const std::vector<ConfigSchema::KeyRule> loggingRules = {
 			ConfigSchema::Boolean("enabled"),
 			ConfigSchema::Boolean("debug"),
+			ConfigSchema::Boolean("always_show_frame_counter"),
 			ConfigSchema::Boolean("auto_raster_diagnostics"),
+			ConfigSchema::Boolean("auto_framing_capture_frames"),
 			ConfigSchema::Any("debug_log_retention")
 		};
 		return ConfigSchema::ValidateSection(

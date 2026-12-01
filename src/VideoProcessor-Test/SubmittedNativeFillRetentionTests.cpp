@@ -4,6 +4,7 @@
 #include <vprenderer/AlphaSourceCropPolicy.h>
 #include <vprenderer/SubtitleAspectRetention.h>
 #include <limits>
+#include <ActivePictureTransitionModel.h>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 using namespace AlphaSourceCrop;
@@ -161,7 +162,109 @@ TEST_CLASS(SubmittedNativeFillRetentionTests)
         Assert::AreEqual(1896,fill.sourceBounds.bottom);
         return fixture.Selected(frame,fill,true,SubtitlePreviewMode::GeneratedGrayBackground);
     }
+    static void AssertTraceDoesNotAlterDecision(const PresentationRecoveryInput& input,
+        const Decision& proposed, const UncertainPictureTrace& trace,
+        const UncertainPicturePresentationDecision& traced)
+    {
+        const auto normal=ResolveUncertainPicturePresentation(input,proposed);
+        Assert::IsTrue(normal.retained==traced.retained);
+        Assert::IsTrue(normal.expanded==traced.expanded);
+        Assert::IsTrue(normal.currentPixelExtent==traced.currentPixelExtent);
+        AssertSameBounds(normal.nativeCrop,traced.nativeCrop);
+        Assert::IsTrue(normal.nativeCrop.trustedBarAxes==traced.nativeCrop.trustedBarAxes);
+        Assert::IsTrue(normal.nativeCrop.aspectRatio==traced.nativeCrop.aspectRatio);
+        const auto& a=normal.presentation;const auto& b=traced.presentation;
+        AssertSameBounds(a.sourceBounds,b.sourceBounds);
+        Assert::IsTrue(a.sourceBounds.trustedBarAxes==b.sourceBounds.trustedBarAxes);
+        Assert::IsTrue(a.sourceBounds.aspectRatio==b.sourceBounds.aspectRatio);
+        Assert::IsTrue(a.applyCrop==b.applyCrop && a.outwardExpanded==b.outwardExpanded &&
+            a.verticallyTranslated==b.verticallyTranslated && a.verticalTranslationPixels==b.verticalTranslationPixels &&
+            a.horizontalExpansionPixelBounded==b.horizontalExpansionPixelBounded && a.owner==b.owner &&
+            a.withdrawalCause==b.withdrawalCause && a.reason==b.reason);
+        const auto& x=a.confirmedFitOwnership;const auto& y=b.confirmedFitOwnership;
+        Assert::IsTrue(x.available==y.available && x.origin==y.origin &&
+            x.sourceGeneration==y.sourceGeneration && x.sourceSequence==y.sourceSequence &&
+            x.presentationEpoch==y.presentationEpoch);
+        AssertSameBounds(x.nativeBase,y.nativeBase);AssertSameBounds(x.approvedBounds,y.approvedBounds);
+        Assert::IsTrue(x.nativeBase.trustedBarAxes==y.nativeBase.trustedBarAxes &&
+            x.nativeBase.aspectRatio==y.nativeBase.aspectRatio &&
+            x.approvedBounds.trustedBarAxes==y.approvedBounds.trustedBarAxes &&
+            x.approvedBounds.aspectRatio==y.approvedBounds.aspectRatio);
+        // The trace is not authority; its path identifies the evaluated branch.
+        Assert::IsTrue(trace.exitPath>=0 && trace.exitPath<=3);
+    }
 public:
+    TEST_METHOD(UncertainTraceEarlyGateDoesNotAlterPresentation)
+    {
+        Fixture f;f.Seed();auto frame=f.Frame(101,false,true);
+        auto input=frame.evidence;input.crop.automaticCropEnabled=false;
+        UncertainPictureTrace trace;
+        const auto result=ResolveUncertainPicturePresentation(input,frame.presentation,&trace);
+        AssertTraceDoesNotAlterDecision(input,frame.presentation,trace,result);
+        Assert::AreEqual(0,trace.exitPath);Assert::IsTrue(trace.anchorCurrent);
+        Assert::IsFalse(trace.committedFull);Assert::IsFalse(result.retained);
+    }
+    TEST_METHOD(UncertainTraceConfirmedTranslationDoesNotAlterPresentation)
+    {
+        Fixture f;f.Seed();auto frame=f.Frame(101,false,false);
+        auto input=frame.evidence;
+        input.crop.verticalTranslationActive=true;input.crop.verticalTranslationPixels=2;
+        input.crop.verticalTranslationBase=input.crop.geometry;
+        input.crop.verticalTranslationSourceGeneration=input.crop.frameSourceGeneration;
+        Decision proposed=Evaluate(input.crop);
+        Assert::IsTrue(proposed.verticallyTranslated);
+        input.candidate=proposed;input.confirmedPresentationResolved=true;
+        UncertainPictureTrace trace;
+        const auto result=ResolveUncertainPicturePresentation(input,proposed,&trace);
+        AssertTraceDoesNotAlterDecision(input,proposed,trace,result);
+        Assert::AreEqual(1,trace.exitPath);Assert::IsTrue(trace.anchorCurrent);
+        Assert::IsFalse(result.retained);
+    }
+    TEST_METHOD(UncertainTraceCroppedFastPathDoesNotAlterPresentation)
+    {
+        Fixture f;f.Seed();auto frame=f.Frame(101,false,false);
+        auto input=frame.evidence;Decision proposed=frame.presentation;
+        // Exercise the native cropped fast path, not a fabricated translation
+        // label without an accepted Classic translation owner.
+        input.candidate=proposed;input.confirmedPresentationResolved=false;
+        UncertainPictureTrace trace;
+        const auto result=ResolveUncertainPicturePresentation(input,proposed,&trace);
+        AssertTraceDoesNotAlterDecision(input,proposed,trace,result);
+        Assert::AreEqual(2,trace.exitPath);Assert::IsTrue(trace.anchorCurrent);
+        Assert::IsFalse(trace.retainedSamplingExtent);Assert::IsFalse(trace.unconfirmedVerticalFit);
+        Assert::IsFalse(result.retained);
+    }
+    TEST_METHOD(UncertainTraceRecordsCurrentSamplingWithoutChangingPublishedGeometry)
+    {
+        Fixture f;f.Seed();auto frame=f.Frame(101,false,true);
+        auto input=frame.evidence;input.observation.bottom+=2;
+        UncertainPictureTrace trace;
+        const auto result=ResolveUncertainPicturePresentation(input,frame.presentation,&trace);
+        AssertTraceDoesNotAlterDecision(input,frame.presentation,trace,result);
+        Assert::AreEqual(3,trace.exitPath);Assert::IsTrue(trace.anchorCurrent);
+        Assert::IsTrue(trace.currentSampling);Assert::IsTrue(trace.retainedSamplingExtent);
+        Assert::IsFalse(trace.submittedEnvelope);Assert::IsTrue(result.retained);
+        Assert::IsFalse(result.expanded || result.currentPixelExtent);
+        AssertSameBounds(NativeScope(),result.presentation.sourceBounds);
+    }
+    TEST_METHOD(UncertainTraceReportsOldEnvelopeWithoutUsingItAsCurrentGeometry)
+    {
+        Fixture f;f.Seed();auto frame=f.Frame(101,true,true);auto input=frame.evidence;
+        input.submittedScopeAnchor.submittedEnvelopeAvailable=true;
+        input.submittedScopeAnchor.submittedEnvelopeSourceSequence=100;
+        input.submittedScopeAnchor.submittedEnvelope=NativeScope();
+        input.submittedScopeAnchor.submittedEnvelope.bottom+=2;
+        Decision proposed=frame.presentation;proposed.applyCrop=true;
+        proposed.sourceBounds=NativeScope();
+        UncertainPictureTrace trace;
+        const auto result=ResolveUncertainPicturePresentation(input,proposed,&trace);
+        AssertTraceDoesNotAlterDecision(input,proposed,trace,result);
+        Assert::AreEqual(3,trace.exitPath);Assert::IsTrue(trace.submittedEnvelope);
+        Assert::IsTrue(trace.unresolvedInspection);Assert::IsTrue(trace.retainSubmittedEnvelope);
+        Assert::IsFalse(trace.currentSampling);Assert::IsTrue(result.retained);
+        Assert::IsFalse(result.expanded || result.currentPixelExtent);
+        AssertSameBounds(NativeScope(),result.presentation.sourceBounds);
+    }
     TEST_METHOD(LoggedTwoRowVerticalFillRecordsNativePictureContinuity)
     {
         const auto selected = LoggedVerticalFill();
@@ -194,7 +297,7 @@ public:
             Assert::IsFalse(CommitSubmittedNativeScopeAnchor(selected).available);
         }
     }
-    TEST_METHOD(VerticalFillAnchorPreservesSubmittedCaptionEnvelopeAcrossMissingObservation)
+    TEST_METHOD(VerticalFillAnchorCannotPromoteOldCaptionEnvelopeAcrossMissingObservation)
     {
         auto selected = LoggedVerticalFill();
         selected.previous = CommitSubmittedNativeScopeAnchor(selected);
@@ -218,7 +321,7 @@ public:
         const auto fallback=ResolveUncertainPicturePresentation(evidence,Evaluate(evidence.crop));
         Assert::IsTrue(fallback.retained);
         Assert::AreEqual(262,fallback.presentation.sourceBounds.top);
-        Assert::AreEqual(1982,fallback.presentation.sourceBounds.bottom);
+        Assert::AreEqual(1898,fallback.presentation.sourceBounds.bottom);
         AssertSameBounds(selected.nativeCrop,fallback.nativeCrop);
 
         evidence.crop.fullRasterPresentationAuthoritative=true;
@@ -227,6 +330,178 @@ public:
         ++evidence.crop.frameSourceGeneration;
         Assert::IsFalse(ResolveUncertainPicturePresentation(evidence,Evaluate(evidence.crop)).retained);
     }
+    // Policy replay of the observed Nov 28 source 2791 dark-shot failure.
+    // Native input for the exact trigger was not saved; this fixture reproduces
+    // logged bounds/context and the real resolver -> final fill -> submit route.
+    TEST_METHOD(Logged2791RawSamplingCannotChangeEstablishedAspectOrSubmittedFill)
+    {
+        const ActivePictureBounds native{0,274,3840,1884,3840,2160,3840.0/1610.0,
+            ActivePictureBounds::BarAxes::TOP_BOTTOM};
+        ActivePictureTransitionModel model;
+        ActivePictureTransitionDecision accepted;
+        for(uint64_t sequence=2780;sequence<=2790;++sequence)
+            accepted=model.Observe({native,sequence,true,
+                ActivePictureClassification::BAR_CROP_TRUSTED,23.976});
+        Assert::IsTrue(accepted.stable);
+        AssertSameBounds(native,accepted.stableBounds);
+        Fixture fixture;
+        const auto frame = [&](uint64_t sequence,bool missing,bool recovery,
+            const ActivePictureBounds& acceptedNative) {
+            auto input=fixture.Frame(sequence,missing,recovery);
+            input.crop.geometry=acceptedNative;
+            input.presentation=Evaluate(input.crop);
+            input.evidence.crop=input.crop;
+            input.evidence.candidate=input.presentation;
+            input.evidence.retentionBounds=native;
+            input.evidence.observedTrustedCrop=native;
+            input.evidence.observation=missing?ActivePictureBounds{}:native;
+            if(recovery && !missing) {
+                input.evidence.observation.top=272;
+                input.evidence.observation.bottom=sequence%2?1886:1888;
+            }
+            return input;
+        };
+        const auto seed=frame(2790,false,false,accepted.stableBounds);
+        const auto selected=EvaluateFinalAspectLimitFill(seed);
+        Assert::IsTrue(selected.applied);
+        Assert::AreEqual(28,selected.sourceBounds.left);
+        Assert::AreEqual(3810,selected.sourceBounds.right);
+        fixture.Submit(seed,selected,true,SubtitlePreviewMode::GeneratedGrayBackground);
+        const auto initialAnchor=fixture.anchor;
+        const PresentationRect screen{0,0,2000,1125};
+        const auto destination=[&](const ActivePictureBounds& b) {
+            return FitCenteredAspect(double(b.right-b.left)/(b.bottom-b.top),screen).picture;
+        };
+        const auto expectedTarget=destination(selected.sourceBounds);
+        for(uint64_t sequence=2791;sequence<=2910;++sequence) {
+            // Near-black entry, measured/skipped frames, then ordinary exit.
+            auto raw=native;
+            raw.top=272;raw.bottom=sequence%2?1886:1888;
+            raw.aspectRatio=double(raw.right-raw.left)/(raw.bottom-raw.top);
+            accepted=model.Observe({raw,sequence,true,
+                ActivePictureClassification::BAR_CROP_TRUSTED,23.976});
+            Assert::IsTrue(accepted.stable);
+            Assert::IsFalse(accepted.publish);
+            AssertSameBounds(native,accepted.stableBounds);
+            auto current=frame(sequence,sequence%3==0,sequence<2870,accepted.stableBounds);
+            current.uncertainPicture=ResolveUncertainPicturePresentation(
+                current.evidence,current.presentation);
+            current.presentation=current.uncertainPicture.presentation;
+            AssertSameBounds(native,current.presentation.sourceBounds);
+            Assert::IsFalse(current.presentation.outwardExpanded);
+            const auto fill=EvaluateFinalAspectLimitFill(current);
+            Assert::IsTrue(fill.applied);
+            AssertSameBounds(selected.sourceBounds,fill.sourceBounds);
+            const auto actualTarget=destination(fill.sourceBounds);
+            Assert::AreEqual(expectedTarget.left,actualTarget.left);
+            Assert::AreEqual(expectedTarget.top,actualTarget.top);
+            Assert::AreEqual(expectedTarget.right,actualTarget.right);
+            Assert::AreEqual(expectedTarget.bottom,actualTarget.bottom);
+            fixture.Submit(current,fill,true,SubtitlePreviewMode::GeneratedGrayBackground);
+            AssertSameBounds(native,fixture.anchor.crop);
+            if(sequence<2870)
+                Assert::AreEqual(initialAnchor.lastSubmittedSourceSequence,
+                    fixture.anchor.lastSubmittedSourceSequence,
+                    L"Current optional presentation must not renew native picture authority.");
+        }
+    }
+
+    TEST_METHOD(SubtitleEvidenceAndLegacyFitFlagsNeverChangeNativeFillOrDestination)
+    {
+        for(auto mode:{SubtitlePreviewMode::None,SubtitlePreviewMode::BlackBackground,
+            SubtitlePreviewMode::GeneratedGrayBackground})
+        for(auto origin:{ConfirmedFitOwnershipOrigin::CURRENT_CAPTION,
+            ConfirmedFitOwnershipOrigin::CURRENT_UI_OVERLAY}) {
+            Fixture fixture;fixture.Seed();
+            const auto baseline=EvaluateFinalAspectLimitFill(fixture.Frame(101));
+            const PresentationRect screen{0,0,2000,1125};
+            const auto target=[&](const ActivePictureBounds& b) {
+                return FitCenteredAspect(double(b.right-b.left)/(b.bottom-b.top),screen).picture;
+            };
+            const auto expectedTarget=target(baseline.sourceBounds);
+            for(uint64_t sequence=102;sequence<126;++sequence) {
+                auto input=fixture.Frame(sequence,sequence%3==0,sequence%2==0);
+                auto& crop=input.crop;
+                crop.outwardPresentationActive=crop.outwardExpansionAvailable=true;
+                crop.outwardExpansion=crop.geometry;
+                crop.outwardExpansion.top=120;crop.outwardExpansion.bottom=2048;
+                crop.outwardExpansionSourceGeneration=crop.frameSourceGeneration;
+                crop.verticalTranslationConfirmationPending=sequence%2==0;
+                crop.verticalFitConfirmationPending=sequence%2!=0;
+                crop.verticalInspectionPending=true;
+                input.presentation=Evaluate(crop);
+                input.evidence.crop=crop;
+                input.evidence.candidate=input.presentation;
+                input.evidence.confirmedPresentationResolved=true;
+                auto& legacy=input.evidence.confirmedFitOwnership;
+                legacy.available=true;legacy.origin=origin;
+                legacy.nativeBase=crop.geometry;legacy.approvedBounds=crop.outwardExpansion;
+                legacy.sourceGeneration=crop.frameSourceGeneration;
+                legacy.sourceSequence=sequence;legacy.presentationEpoch=crop.framePresentationEpoch;
+                input.presentation.confirmedFitOwnership=legacy;
+                input.evidence.candidate=input.presentation;
+                input.uncertainPicture=ResolveUncertainPicturePresentation(input.evidence,input.presentation);
+                input.presentation=input.uncertainPicture.presentation;
+                // These historical flags cannot retire the detector-approved
+                // fill, even when analysis is current, late, or unavailable.
+                input.protectedCaptionFit=true;
+                input.currentConfirmedPresentationConflict=true;
+                input.samplingCompetingPresentation=true;
+                AssertSameBounds(NativeScope(),input.presentation.sourceBounds);
+                Assert::IsFalse(input.presentation.outwardExpanded);
+                const auto fill=EvaluateFinalAspectLimitFill(input);
+                Assert::IsTrue(fill.applied);
+                AssertSameBounds(baseline.sourceBounds,fill.sourceBounds);
+                const auto destination=target(fill.sourceBounds);
+                Assert::AreEqual(expectedTarget.left,destination.left);
+                Assert::AreEqual(expectedTarget.top,destination.top);
+                Assert::AreEqual(expectedTarget.right,destination.right);
+                Assert::AreEqual(expectedTarget.bottom,destination.bottom);
+                fixture.Submit(input,fill,true,mode,sequence%4==0);
+                AssertSameBounds(NativeScope(),fixture.anchor.crop);
+            }
+        }
+    }
+
+    TEST_METHOD(ClassicSameSizeTranslationPreservesConfiguredFillAndPictureScale)
+    {
+        for(auto origin:{ActivePictureAuthorityOrigin::NATIVE,
+            ActivePictureAuthorityOrigin::SPARSE_TRANSITION_EXPERIMENT,
+            ActivePictureAuthorityOrigin::REMEMBERED_EDGE_RETURN}) {
+        Fixture fixture;fixture.Seed();
+        const auto baseline=EvaluateFinalAspectLimitFill(fixture.Frame(101));
+        for(bool missing:{false,true}) {
+            auto input=fixture.Frame(missing?103:102,missing,true);
+            auto& crop=input.crop;crop.authorityOrigin=origin;
+            crop.verticalTranslationActive=true;
+            crop.verticalTranslationPixels=112;
+            crop.verticalTranslationBase=crop.geometry;
+            crop.verticalTranslationSourceGeneration=crop.frameSourceGeneration;
+            input.presentation=Evaluate(crop);
+            input.evidence.crop=crop;input.evidence.candidate=input.presentation;
+            input.evidence.confirmedPresentationResolved=true;
+            input.uncertainPicture=ResolveUncertainPicturePresentation(input.evidence,input.presentation);
+            input.presentation=input.uncertainPicture.presentation;
+            Assert::IsTrue(input.presentation.verticallyTranslated);
+            const auto fill=EvaluateFinalAspectLimitFill(input);
+            Assert::IsTrue(fill.applied);
+            Assert::AreEqual(baseline.sourceBounds.left,fill.sourceBounds.left);
+            Assert::AreEqual(baseline.sourceBounds.right,fill.sourceBounds.right);
+            Assert::AreEqual(baseline.sourceBounds.top+112,fill.sourceBounds.top);
+            Assert::AreEqual(baseline.sourceBounds.bottom+112,fill.sourceBounds.bottom);
+            const PresentationRect screen{0,0,2000,1125};
+            const auto before=FitCenteredAspect(double(baseline.sourceBounds.right-baseline.sourceBounds.left)/
+                (baseline.sourceBounds.bottom-baseline.sourceBounds.top),screen).picture;
+            const auto after=FitCenteredAspect(double(fill.sourceBounds.right-fill.sourceBounds.left)/
+                (fill.sourceBounds.bottom-fill.sourceBounds.top),screen).picture;
+            Assert::AreEqual(before.right-before.left,after.right-after.left);
+            Assert::AreEqual(before.bottom-before.top,after.bottom-after.top);
+        }
+        }
+    }
+
+
+
     TEST_METHOD(LoggedNativeFillSurvivesThreeMeasuredSkippedNearBlackCyclesWithoutRenewingAr)
     {
         Fixture fixture;fixture.Seed();
@@ -273,22 +548,48 @@ public:
         Assert::IsTrue(fill.retainedSubmittedFill);
         AssertSameBounds(NativeScope(),input.presentation.sourceBounds);
     }
-    TEST_METHOD(ConfirmedConflictCannotBypassTheVetoThroughMeasuredUncertainRetention)
+    TEST_METHOD(SubtitleConflictFlagsCannotVetoCurrentConfiguredMovieFill)
     {
-        for(bool measured:{false,true})for(bool retained:{false,true})
-        {
+        for(bool measured:{false,true})for(bool retained:{false,true}) {
             Fixture fixture;fixture.Seed();auto input=fixture.Frame(101,!measured,true);
             input.uncertainPicture.retained=retained;
             input.uncertainPicture.nativeCrop=NativeScope();input.uncertainPicture.presentation=input.presentation;
-            input.currentConfirmedPresentationConflict=true;
+            input.currentConfirmedPresentationConflict=input.protectedCaptionFit=true;
+            AssertLoggedFill(EvaluateFinalAspectLimitFill(input));
+        }
+    }
+    TEST_METHOD(OldCaptionFullWidthEpisodeCannotDisableCurrentConfiguredFill)
+    {
+        Fixture fixture;fixture.Seed();
+        const NearBlackSideFillEpisode episode{101,2,4,41,53,2.35,2.42,true,7,13};
+        fixture.anchor.submittedOptionalFillAvailable=false;
+        fixture.anchor.submittedFullWidthEpisode=episode;
+        fixture.anchor.submittedFullWidthNative=NativeScope();
+        fixture.anchor.submittedFullWidthReceiptSequence=101;
+        for(uint64_t sequence=102;sequence<145;++sequence) {
+            auto input=fixture.Frame(sequence,sequence%3==0,true);
+            input.nearBlackSideFillEpisode=episode;
+            input.protectedCaptionFit=input.currentConfirmedPresentationConflict=true;
             const auto fill=EvaluateFinalAspectLimitFill(input);
-            Assert::IsFalse(fill.applied);Assert::IsFalse(fill.retainedSubmittedFill);
+            AssertLoggedFill(fill);
+            Assert::IsFalse(fill.nearBlackFullWidthSelection,
+                L"A historical caption presentation is never a veto of current movie fill.");
+        }
+    }
+    TEST_METHOD(ExplicitNlsGeometryOwnershipRemainsIndependentOfCaptionFlags)
+    {
+        for(bool caption:{false,true}) {
+            Fixture fixture;fixture.Seed();auto input=fixture.Frame(101,true,true);
+            input.nlsOwnsPresentationGeometry=true;
+            input.protectedCaptionFit=input.currentConfirmedPresentationConflict=caption;
+            const auto fill=EvaluateFinalAspectLimitFill(input);
+            Assert::IsFalse(fill.applied);
+            AssertSameBounds(NativeScope(),fill.sourceBounds);
         }
     }
     TEST_METHOD(CurrentScreenLimitsAndFillTogglesTakeEffectImmediately)
     {
-        for(int variant=0;variant<6;++variant)
-        {
+        for(int variant=0;variant<6;++variant) {
             Fixture fixture;fixture.Seed();auto input=fixture.Frame(101,true,true);
             if(variant==0)input.configured.screenAspect=2.36;
             if(variant==1)input.configuredScreenActive=false;
@@ -296,14 +597,19 @@ public:
             if(variant==3)input.configured.widerAspectLimit=2.38;
             if(variant==4)input.configured.screenAspect=16.0/9.0;
             if(variant==5)input.configured.screenAspect=0.0;
-            const auto fill=EvaluateFinalAspectLimitFill(input);
-            Assert::IsFalse(fill.applied);Assert::IsFalse(fill.retainedSubmittedFill);
+            auto currentPolicy=input.configured;
+            currentPolicy.trustedContentAuthorityAccepted=input.configuredScreenActive;
+            currentPolicy.sourceBounds=NativeScope();
+            const auto expected=EvaluateAspectLimitFill(currentPolicy);
+            const auto actual=EvaluateFinalAspectLimitFill(input);
+            Assert::AreEqual(expected.applied,actual.applied);
+            AssertSameBounds(expected.sourceBounds,actual.sourceBounds);
+            Assert::IsFalse(actual.retainedSubmittedFill);
         }
     }
-    TEST_METHOD(ChangedSourceEpochNativeBoundsAndRasterCannotBorrowTheCertificate)
+    TEST_METHOD(CurrentCoreOrMatchingAnchorReplacesStaleCertificatesWithoutBorrowingWrongGeometry)
     {
-        for(int variant=0;variant<7;++variant)
-        {
+        for(int variant=0;variant<7;++variant) {
             Fixture fixture;fixture.Seed();auto input=fixture.Frame(101,true,true);
             if(variant==0)++input.crop.frameSourceGeneration;
             if(variant==1)++input.crop.framePresentationEpoch;
@@ -312,9 +618,18 @@ public:
             if(variant==4)input.crop.rasterWidth=1920;
             if(variant==5)input.crop.geometrySourceGeneration=6;
             if(variant==6)++input.evidence.presentationEpoch;
-            const auto fill=EvaluateFinalAspectLimitFill(input);
-            Assert::IsFalse(fill.retainedSubmittedFill);
-            Assert::IsFalse(fill.applied);
+            const bool rasterFallback=variant==0||variant==1||variant==4||variant==6;
+            auto expectedBase=variant==5?NativeScope():input.crop.geometry;
+            if(rasterFallback)expectedBase={0,0,input.crop.rasterWidth,2160,input.crop.rasterWidth,2160,
+                double(input.crop.rasterWidth)/2160.0,ActivePictureBounds::BarAxes::NONE};
+            auto currentPolicy=input.configured;
+            currentPolicy.trustedContentAuthorityAccepted=!rasterFallback;
+            currentPolicy.sourceBounds=expectedBase;
+            const auto expected=EvaluateAspectLimitFill(currentPolicy);
+            const auto actual=EvaluateFinalAspectLimitFill(input);
+            Assert::AreEqual(expected.applied,actual.applied);
+            AssertSameBounds(expected.sourceBounds,actual.sourceBounds);
+            if(variant!=5)Assert::IsFalse(actual.retainedSubmittedFill);
         }
     }
     TEST_METHOD(ProposalAndFailedSubmissionCannotSeedAnOptionalFillWitness)
@@ -333,7 +648,9 @@ public:
             }
             Assert::IsFalse(fixture.anchor.submittedOptionalFillAvailable);
             const auto held=EvaluateFinalAspectLimitFill(fixture.Frame(101,true,true));
-            Assert::IsFalse(held.applied);Assert::IsFalse(held.retainedSubmittedFill);
+            AssertLoggedFill(held);
+            Assert::IsFalse(held.retainedSubmittedFill,
+                L"Fresh core geometry may compute current fill, but failed proposals cannot claim a retained receipt.");
         }
     }
     TEST_METHOD(SelectedWitnessMustMatchSourceAdmissionAndActualCenteredOutput)
@@ -384,24 +701,7 @@ public:
             Assert::IsFalse(result.retainedSubmittedFill);
         }
     }
-    TEST_METHOD(RealExpansionTranslationMovingNlsAndProtectedOwnersAreNeverExempted)
-    {
-        for(int variant=0;variant<10;++variant)
-        {
-            Fixture fixture;fixture.Seed();auto input=fixture.Frame(101,true,true);
-            if(variant==0){input.presentation.outwardExpanded=true;input.presentation.sourceBounds.bottom=2000;}
-            if(variant==1){input.presentation.verticallyTranslated=true;input.presentation.sourceBounds.top+=40;input.presentation.sourceBounds.bottom+=40;}
-            if(variant==2)input.presentation.owner=DecisionOwner::OUTWARD_FIT;
-            if(variant==3)input.crop.movingPictureTransition=true;
-            if(variant==4)input.nlsOwnsPresentationGeometry=true;
-            if(variant==5)input.nlsPresentationFailOpen=true;
-            if(variant==6)input.protectedCaptionFit=true;
-            if(variant==7)input.crop.fullRasterPresentationAuthoritative=true;
-            if(variant==8)input.crop.barCropRefinementHorizontalConflict=true;
-            if(variant==9)input.uncertainPicture.expanded=true;
-            Assert::IsFalse(EvaluateFinalAspectLimitFill(input).retainedSubmittedFill);
-        }
-    }
+
     TEST_METHOD(NoCaptionMovedCueAndHeldUnknownSnapshotKeepTheSameNativeFill)
     {
         for(const auto mode:{SubtitlePreviewMode::None,SubtitlePreviewMode::BlackBackground,
@@ -551,6 +851,10 @@ public:
             Assert::IsTrue(ordinary.selectedAdmission.optionalFillApplied && ordinary.nativeCropAvailable);
         }
     }
+
+
+
+
     TEST_METHOD(RetainedWitnessRecordingDoesNotPermitNewFillDuringRecoveryOrUnsafePlacement)
     {
         Fixture fixture;fixture.Seed();auto input=fixture.Frame(101,true,true);

@@ -35,6 +35,7 @@ struct SubtitleInkSnapshot {
     std::vector<uint64_t> rawInk,ownedInk;
     // Independent sampled near-black evidence, available even if grouping fails.
     std::vector<uint64_t> blackBacking;
+    int rawTopEnd=0,rawBottomStart=-1; // Fully sampled initial search bands, in grid rows.
     bool Black(int x,int y) const {
         if(x<0 || y<0 || x>=width || y>=height)return false;
         const size_t pixel=static_cast<size_t>(y)*width+x;
@@ -56,6 +57,13 @@ struct SubtitleBoxResult
     // Complete finite-card proof from this frame, for cleanup only.
     // Never grants glyph ownership or inherits destination padding.
     SubtitleBoxRect provenSourcePanel;
+    // Worker-verified heuristic backing candidate, not a measured edge. May
+    // inform acquired display backing; never glyph or movie crop authority.
+    SubtitleBoxRect cleanupEstimate;
+    unsigned cleanupEstimateSamples = 0;
+    const char* cleanupEstimateReason = "none";
+    uint64_t cleanupEstimateSource = 0, cleanupEstimateGeneration = 0;
+    std::array<uint64_t,10> cleanupEstimateContext{};
     std::array<SubtitleBoxRect, 3> linePanels{};
     // True measured opaque interior, excluding the outside cleanup fringe.
     // Live detection always marks this measured, including an empty interior
@@ -111,17 +119,40 @@ enum class SubtitleScriptHint : int
 class SubtitleBoxDetector
 {
 public:
+    SubtitleBoxDetector();
     // Diagnostic counters are independent of detection state and survive Reset.
     // Analyze elapsed includes nested Detect elapsed; these are wall durations.
     struct Diagnostics {
         uint64_t analyzeCalls=0,detectPasses=0,rejectedInputs=0,sameFrameReuses=0;
         double analyzeElapsedMs=0,analyzePeakMs=0,detectElapsedMs=0,detectPeakMs=0;
+        uint64_t overlapPasses=0,widenedPasses=0,finiteCardReuses=0;
+        uint64_t topologyReuseHits=0,topologyReuseMisses=0,topologyComparedCells=0,topologyBudgetSkips=0;
+        double overlapElapsedMs=0,overlapPeakMs=0,widenedElapsedMs=0,widenedPeakMs=0;
     };
     Diagnostics TakeDiagnostics() {auto out=m_diagnostics;m_diagnostics={};return out;}
+    Diagnostics DiagnosticsSnapshot() const {return m_diagnostics;}
+    void SetDetailedDiagnostics(bool enabled) {m_detailedDiagnostics=enabled;}
     SubtitleBoxResult Analyze(const AnalysisLumaSource& source, int pictureTop,
         int pictureBottom, uint64_t sequence, uint64_t viewportGeneration,
         bool discardedBottomOnly = false);
+    SubtitleBoxResult Analyze(const AnalysisLumaSource& source, int pictureTop,
+        int pictureBottom, uint64_t sequence, uint64_t viewportGeneration,
+        bool discardedBottomOnly, bool acceptedPictureBounds);
+    // Worker supplies this only for the accepted picture measurement.
+    void SetBarCueReference(const SubtitleBoxRect& box,std::shared_ptr<const SubtitleInkSnapshot> ink) {
+        m_barCueBox=box;m_barCueInk=std::move(ink);
+    }
     void Reset();
+    // A known fresh-frame measurement resets detector output but preserves only
+    // context-bound, exactly verified component traversal. It grants no evidence.
+    void ResetForFreshFrame();
+    void SetTopologyReuseContext(uint64_t transport, uint64_t formatGeneration,
+        uint64_t domain, uint64_t renderer, uint64_t viewport, uint64_t policy,
+        uint64_t continuity, uint64_t sequence, uint64_t sourceFrame,
+        uint64_t timestamp, unsigned analysisStride, bool discontinuity);
+    void SetTopologyReuseEnabledForTesting(bool enabled) {
+        m_topologyEnabled=enabled; InvalidateTopology(); m_topologyContext={};
+    }
     void SetScriptHint(SubtitleScriptHint hint) {
         if(hint==SubtitleScriptHint::GeneralMixed)hint=SubtitleScriptHint::Latin;
         if(m_scriptHint!=hint) {Reset();m_scriptHint=hint;}
@@ -136,7 +167,39 @@ public:
     // UHD is sampled at 960x540: one quarter per axis, one sixteenth of pixels.
     static int SamplingStep(int width, int height);
 private:
+    bool m_usedBarPalette=false;
+    SubtitleBoxRect m_barCueBox{};
+    std::shared_ptr<const SubtitleInkSnapshot> m_barCueInk;
+    struct TopologyContext {
+        uint64_t transport=0, format=0, domain=0, renderer=0, viewport=0;
+        uint64_t policy=0, continuity=0, sequence=0, sourceFrame=0, timestamp=0;
+        unsigned stride=0; bool valid=false;
+    };
+    struct TopologyComponent {
+        int origin=0; SubtitleBoxRect bounds; size_t offset=0, count=0;
+    };
+    struct TopologyPass {
+        bool valid=false, discarded=false;
+        int w=0,h=0,step=0,top=0,bottom=0,topEnd=0,bottomStart=0,nearBar=0;
+        int pictureTop=0,pictureBottom=0; uint64_t sourceSequence=0;
+        int optimization=0, script=0, sourceWidth=0, sourceHeight=0;
+        size_t rowBytes=0,chromaRowBytes=0;
+        AnalysisLumaFormat format=AnalysisLumaFormat::P010;
+        VideoFrameEncoding encoding=VideoFrameEncoding::UNKNOWN;
+        ColorSpace colorspace=ColorSpace::UNKNOWN;
+        AnalysisLumaRange range=AnalysisLumaRange::Unknown;
+        uint8_t alignment=0; SubtitleBoxRect discardedRect;
+        std::vector<uint64_t> raw;
+        std::vector<TopologyComponent> components;
+        std::vector<int> pixels;
+    };
+    void InvalidateTopology();
+    TopologyContext m_topologyContext;
+    std::array<TopologyPass,2> m_topologyPasses{};
+    unsigned m_topologyNextSlot=0;
+    bool m_topologyEnabled=false;
     Diagnostics m_diagnostics;
+    bool m_detailedDiagnostics=false;
     struct Line {
         SubtitleBoxRect box;
         int ink = 0, components = 0, topBarInk = 0, bottomBarInk = 0;
@@ -146,7 +209,7 @@ private:
         bool actualBarInk = false;
     };
     bool Detect(const AnalysisLumaSource& source, int pictureTop, int pictureBottom,
-        SubtitleBoxRect& box, int& lines, std::array<uint64_t, 16>& signature, int nearBarDistance, const SubtitleBoxRect* discardedCard);
+        SubtitleBoxRect& box, int& lines, std::array<uint64_t, 16>& signature, int nearBarDistance, const SubtitleBoxRect* discardedCard, bool acceptedPictureBounds);
     SubtitleBoxRect m_discardedCard;
     std::vector<uint32_t> m_discardedSamples, m_currentDiscardedSamples;
     // Immutable raw grid for this Analyze call only. Detector scratch remains separate.

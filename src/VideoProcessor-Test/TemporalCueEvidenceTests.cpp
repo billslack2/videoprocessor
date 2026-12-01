@@ -1,0 +1,201 @@
+#include "pch.h"
+#include "CppUnitTest.h"
+#include <vprenderer/TemporalCueEvidence.h>
+#include <vprenderer/TemporalRenderer.h>
+#include <limits>
+#include <memory>
+
+using namespace Microsoft::VisualStudio::CppUnitTestFramework;
+
+namespace Tests {
+TEST_CLASS(TemporalCueEvidenceTests) {
+    using Evidence=TemporalRenderer::CueMixEvidence;
+    using Status=Evidence::Status;
+    using Relation=TemporalRenderer::CueMixRelation;
+
+    struct Source {
+        SourcePreparationContext context;
+        SubtitleBoxPreview preview;
+        SubtitleBoxResult accepted;
+        SubtitleCutPasteGeometry placement;
+        bool absent=false,composed=true,complete=true;
+
+        explicit Source(uint64_t sequence=40) {
+            context.identity={2,sequence,100+sequence,sequence*41708,3,4,5,6};
+            context.viewportEpoch=4;
+            context.policyGeneration=7;
+            context.continuityGeneration=8;
+            context.processingEpoch=9;
+            context.resetEpoch=10;
+            context.sceneGeneration=11;
+            context.outputContract=12;
+            context.subtitleMode=3;
+            preview.available=true;
+            preview.policyGeneration=context.policyGeneration;
+            preview.continuityGeneration=context.continuityGeneration;
+            auto& current=preview.current;
+            current.identity=context.identity;
+            current.policyGeneration=context.policyGeneration;
+            current.continuityGeneration=context.continuityGeneration;
+            current.width=640;
+            current.height=360;
+            current.pictureTop=45;
+            current.pictureBottom=315;
+            current.analyzed=true;
+            current.barAuthority=true;
+            auto ink=std::make_shared<SubtitleInkSnapshot>();
+            ink->paletteValid=true;
+            ink->rawEvidenceComplete=true;
+            current.ink=ink;
+            auto& raw=current.text;
+            raw.detected=true;
+            raw.lineCount=1;
+            raw.lineBounds[0]={220,306,400,327};
+            raw.lineSignatures[0][128]=255;
+            raw.bounds=raw.lineBounds[0];
+            accepted=raw;
+            accepted.cue=15;
+            placement.valid=true;
+            placement.source={215,300,405,330};
+            placement.destination={215,275,405,305};
+            placement.content=raw.lineBounds[0];
+            placement.glyphLines[0]={218,304,402,327};
+            placement.pictureTop=45;
+            placement.pictureBottom=315;
+        }
+
+        void ConfirmAbsent() {
+            absent=true;
+            composed=false;
+            accepted={};
+            preview.current.text={};
+            preview.current.text.diagnosticReason="no-bright-ink";
+            preview.current.text.topSearchComplete=true;
+            preview.current.text.bottomSearchComplete=true;
+        }
+
+        void AddLine() {
+            auto& raw=preview.current.text;
+            raw.lineCount=2;
+            raw.lineBounds[1]={240,284,380,305};
+            raw.lineSignatures[1][256]=255;
+            accepted.lineCount=2;
+            accepted.lineBounds[1]=raw.lineBounds[1];
+            accepted.lineSignatures[1]=raw.lineSignatures[1];
+            placement.glyphLines[1]={238,282,382,305};
+        }
+
+        Evidence Build() const {
+            return TemporalCueEvidence::Build<Evidence>(preview,accepted,placement,context,
+                absent,composed,complete);
+        }
+    };
+
+public:
+    TEST_METHOD(PresentMixesAcrossSeparateExactSourcesInSameContext) {
+        const Source earlier(40),later(41);
+        const auto a=earlier.Build(),b=later.Build();
+        Assert::IsTrue(a.status==Status::Present && b.status==Status::Present);
+        Assert::IsTrue(a.glyphFingerprint!=0 && a.placementFingerprint!=0);
+        Assert::AreEqual(a.cue,b.cue);
+        Assert::IsTrue(TemporalRenderer::CompareCueMixEvidence(a,b)==Relation::Compatible);
+    }
+
+    TEST_METHOD(IdentityAndPolicyMismatchesRejectOtherwiseIdenticalGlyphs) {
+        Source source;
+        for(const auto member : {&ActivePictureFrameIdentity::transportGeneration,
+            &ActivePictureFrameIdentity::acceptedSequence,&ActivePictureFrameIdentity::sourceFrameNumber,
+            &ActivePictureFrameIdentity::captureTimestamp,&ActivePictureFrameIdentity::sourceFormatGeneration,
+            &ActivePictureFrameIdentity::viewportGeneration,&ActivePictureFrameIdentity::rendererGeneration,
+            &ActivePictureFrameIdentity::analysisDomainKey}) {
+            ++(source.preview.current.identity.*member);
+            Assert::IsTrue(source.Build().status==Status::Unknown);
+            --(source.preview.current.identity.*member);
+        }
+        ++source.preview.current.policyGeneration;
+        Assert::IsTrue(source.Build().status==Status::Unknown);
+        --source.preview.current.policyGeneration;
+        ++source.preview.continuityGeneration;
+        Assert::IsTrue(source.Build().status==Status::Unknown);
+    }
+
+    TEST_METHOD(ChangingCompositionContextRejectsBlendWithoutChangingGlyphs) {
+        const Source earlier;
+        Source later(41);
+        for(const auto member : {&SourcePreparationContext::processingEpoch,
+            &SourcePreparationContext::resetEpoch,&SourcePreparationContext::sceneGeneration,
+            &SourcePreparationContext::outputContract}) {
+            ++(later.context.*member);
+            Assert::IsTrue(TemporalRenderer::CompareCueMixEvidence(earlier.Build(),later.Build())==
+                Relation::Context);
+            --(later.context.*member);
+        }
+        ++later.context.subtitleMode;
+        Assert::IsTrue(TemporalRenderer::CompareCueMixEvidence(earlier.Build(),later.Build())==
+            Relation::Context);
+    }
+
+    TEST_METHOD(IdenticalCueIdDoesNotAdmitNewInkLineOrLayout) {
+        const Source earlier;
+        Source later(41);
+        auto& sample=later.preview.current.text.lineSignatures[0][129];
+        sample=64;
+        Assert::IsTrue(TemporalRenderer::CompareCueMixEvidence(earlier.Build(),later.Build())==
+            Relation::Changed);
+        sample=0;
+        later.placement.glyphTranslateY=1.0f;
+        Assert::IsTrue(TemporalRenderer::CompareCueMixEvidence(earlier.Build(),later.Build())==
+            Relation::Changed);
+        later.placement.glyphTranslateY=0.0f;
+        later.AddLine();
+        Assert::IsTrue(later.Build().status==Status::Present);
+        Assert::IsTrue(TemporalRenderer::CompareCueMixEvidence(earlier.Build(),later.Build())==
+            Relation::Changed);
+    }
+
+    TEST_METHOD(UnsignedUnownedOrIncompleteGlyphsAreUnknown) {
+        Source source;
+        source.preview.current.text.lineSignatures[0]={};
+        Assert::IsTrue(source.Build().status==Status::Unknown);
+        source.preview.current.text.lineSignatures[0][128]=255;
+        ++source.accepted.lineBounds[0].left;
+        Assert::IsTrue(source.Build().status==Status::Unknown);
+        --source.accepted.lineBounds[0].left;
+        source.accepted.held=true;
+        Assert::IsTrue(source.Build().status==Status::Unknown);
+        source.accepted.held=false;
+        source.preview.current.pendingRefresh=true;
+        Assert::IsTrue(source.Build().status==Status::Unknown);
+        source.preview.current.pendingRefresh=false;
+        source.complete=false;
+        Assert::IsTrue(source.Build().status==Status::Unknown);
+        source.complete=true;
+        source.placement.glyphScale=std::numeric_limits<float>::quiet_NaN();
+        Assert::IsTrue(source.Build().status==Status::Unknown);
+    }
+
+    TEST_METHOD(AbsenceRequiresExactCompletedEmptyScanAndUncomposedPixels) {
+        const Source present;
+        Source blank(41),nextBlank(42);
+        blank.ConfirmAbsent();
+        nextBlank.ConfirmAbsent();
+        auto evidence=blank.Build();
+        Assert::IsTrue(evidence.status==Status::ConfirmedAbsent);
+        Assert::IsTrue(TemporalRenderer::CompareCueMixEvidence(evidence,nextBlank.Build())==
+            Relation::Compatible);
+        Assert::IsTrue(TemporalRenderer::CompareCueMixEvidence(evidence,present.Build())==
+            Relation::Changed);
+        blank.preview.current.text.bottomSearchComplete=false;
+        Assert::IsTrue(blank.Build().status==Status::Unknown);
+        blank.preview.current.text.bottomSearchComplete=true;
+        blank.composed=true;
+        Assert::IsTrue(blank.Build().status==Status::Unknown);
+        blank.composed=false;
+        blank.absent=false;
+        Assert::IsTrue(blank.Build().status==Status::Unknown);
+        blank.absent=true;
+        ++blank.preview.current.identity.acceptedSequence;
+        Assert::IsTrue(blank.Build().status==Status::Unknown);
+    }
+};
+} // namespace Tests

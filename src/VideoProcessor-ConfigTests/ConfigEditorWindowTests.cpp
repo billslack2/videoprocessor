@@ -1240,10 +1240,20 @@ void testDiagnosticPresetDescribesFlagsAndRetentionUsesDefault()
     require(preset->currentData()=="proposed","Preset ignores effective diagnostic flags");
     auto* retention = requireControl<QSpinBox>(window, "config.logging.debug_log_retention");
     require(retention->value() == 10, "Invalid retention does not show runtime default");
-    requireControl<QCheckBox>(window, "config.logging.debug")->setChecked(true);
+    auto* enhanced = requireControl<QCheckBox>(window, "config.logging.debug");
+    auto* counter = requireControl<QCheckBox>(window, "config.logging.always_show_frame_counter");
+    require(!counter->isEnabled(), "Counter should require enhanced logging");
+    enhanced->setChecked(true);
+    require(counter->isEnabled(), "Enhanced logging should enable the counter preference");
+    counter->setChecked(true);
+    enhanced->setChecked(false);
+    require(!counter->isEnabled() && counter->isChecked(), "Disabling enhanced logging should retain the preference");
+    enhanced->setChecked(true);
+    require(counter->isEnabled() && counter->isChecked(), "Re-enabling enhanced logging should restore the preference");
     require(retention->isEnabled(), "Enhanced logging disabled retention");
     requireControl<QCheckBox>(window, "config.logging.enabled")->setChecked(false);
     require(!retention->isEnabled(), "Disabled logging left retention editable");
+    require(!counter->isEnabled(), "Disabled master logging left the counter editable");
     requireControl<QCheckBox>(window,"config.vprenderer.color.diagnostic_disable_compute")->setChecked(true);
     require(preset->currentData()=="custom","Edited flag did not derive Custom");
     requireControl<QCheckBox>(window,"config.vprenderer.color.diagnostic_disable_compute")->setChecked(false);
@@ -5879,8 +5889,8 @@ void testRemainingEffectSummaryPrecedence()
             QStringLiteral("config.logging.enabled"));
         logging->setChecked(!logging->isChecked());
         require(effect->text() == QStringLiteral(
-            "Takes effect next start: Logging"),
-            "A logging-only edit did not report next-start behavior");
+            "Apply logging live: Logging"),
+            "A logging-only edit did not report the live logging action");
     }
 
     {

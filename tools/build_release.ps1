@@ -19,7 +19,7 @@ function Find-BuildHost([string]$range) {
 }
 $targets=@()
 if($Phase -ne 'config') {
-    $targets+=@('VideoProcessor-GUI','VideoProcessor-VPRenderer','VideoProcessor-VPRendererBeta','VideoProcessor-ConfigDiscovery')
+    $targets+=@('VideoProcessor-GUI','VideoProcessor-VPRendererBeta','VideoProcessor-ConfigDiscovery')
     if($IncludeTests){$targets+='VideoProcessor-Test'}
 }
 if($Phase -ne 'runtime') {

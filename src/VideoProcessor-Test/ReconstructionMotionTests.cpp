@@ -3,6 +3,7 @@
 #include <SubtitleCurrentCue.h>
 #include <SubtitleCutPaste.h>
 #include <SubtitleBackingLip.h>
+#include <SubtitleBackingPresentation.h>
 #include <SubtitleCutPasteShader.h>
 #include <vprenderer/TemporalRenderer.h>
 #include <vprenderer/SourcePreparationReceipt.h>
@@ -73,6 +74,7 @@ struct MeasuredReconstructionCue {
     struct { SubtitleCueContinuation proof; SubtitleBoxResult accepted; } decision;
     SubtitleCutPasteGeometry geometry;
     size_t proofReads=0;
+    bool floatBackground=false;
     void Acquire(const NativeReconstructionPixels& pixels,uint64_t sequence) {
         Assert::IsTrue(pixels.hasCue&&sequence>=2);
         const auto source=pixels.Source();
@@ -103,8 +105,8 @@ struct MeasuredReconstructionCue {
         const auto safe=padding.Consume(decision.accepted,preview,{36,24,18},{},proof);
         geometry=compositor.Consume(decision.accepted,preview,safe,24,nullptr,proof);
         geometry=ApplySubtitleTextReduction(FitSubtitleToVisiblePicture(geometry,
-            {0,PictureTop,NativeWidth,PictureBottom},24),30,safe,true,false);
-        geometry=anchor.Consume(geometry,decision.accepted,preview,safe,24,false);
+            {0,PictureTop,NativeWidth,PictureBottom},24),30,safe,true,floatBackground);
+        geometry=PreserveExtendedSubtitleBackingWidth(geometry,safe,!floatBackground);
         Assert::IsTrue(geometry.valid,L"Measured UHD cue did not produce current reconstruction geometry");
         if(!geometry.generatedCleanup.Valid()) {
             const auto cap=backing.Consume(current,preview,decision.accepted,ReconstructionIdentity(sequence),7,8,
@@ -112,6 +114,8 @@ struct MeasuredReconstructionCue {
             Assert::IsTrue(cap.valid,L"Measured UHD backing strip was not currently proved");
             geometry=ApplyCurrentSubtitleBackingLip(geometry,cap,ReconstructionIdentity(sequence),7,8);
         }
+        geometry=anchor.Consume(geometry,decision.accepted,preview,safe,24,floatBackground);
+        ConstrainSubtitleCleanupToBacking(geometry);
         Assert::IsTrue(geometry.valid&&geometry.generatedCleanup.Valid());
         ++proofReads; // Native measurement/admission passes, not sample counts.
     }
@@ -290,10 +294,10 @@ TEST_CLASS(ReconstructionMotionTests) { public:
                     pixels.Fill(x,top+row,x+1,top+row+1,value);
                 }
             }
-            auto cue=std::make_unique<MeasuredReconstructionCue>();cue->Acquire(pixels,2);
+            auto cue=std::make_unique<MeasuredReconstructionCue>();
+            cue->floatBackground=floating;cue->Acquire(pixels,2);
             Assert::IsTrue(cue->geometry.generatedCleanupRowCount>1,
                 L"The regression must use native measured rounded row masks");
-            auto geometry=cue->geometry;geometry.extendToBar=!floating;
             auto g=std::make_unique<ReconstructionMotionGpu>();g->settings.mixer="mitchell_clamp";
             if(clearYellow) {
                 g->style.opacity=0;g->style.blurPixels=0;g->style.borderOpacity=0;
@@ -319,8 +323,8 @@ TEST_CLASS(ReconstructionMotionTests) { public:
             g->temporal.Clear();
             size_t draws=0;
             for(uint64_t sequence=2;sequence<=7;++sequence) {
-                if(sequence>2){cue->Advance(pixels,sequence);geometry=cue->geometry;geometry.extendToBar=!floating;}
-                g->Capture(pixels,sequence,&geometry);
+                if(sequence>2)cue->Advance(pixels,sequence);
+                g->Capture(pixels,sequence,&cue->geometry);
                 for(double pts:g->temporal.outputs) {
                     g->temporal.outputPts=pts;if(!g->temporal.CompositionOutputReady())continue;
                     const auto crop=g->mapped.crop;g->Draw();++draws;
@@ -369,28 +373,94 @@ TEST_CLASS(ReconstructionMotionTests) { public:
             <<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
         Logger::WriteMessage(text.str().c_str());
     }
-    TEST_METHOD(UhdCompletePacketHoldExpiresAndNewMeasuredCueWins) {
-        NativeReconstructionPixels pixels,blank(false,12,2),changed(true,9,1);
-        auto cue=std::make_unique<MeasuredReconstructionCue>();cue->Acquire(pixels,2);
-        auto replacement=std::make_unique<MeasuredReconstructionCue>();replacement->Acquire(changed,6);
-        auto g=std::make_unique<ReconstructionMotionGpu>();g->Capture(pixels,2,&cue->geometry);g->Draw();
-        for(uint64_t sequence=3;sequence<=4;++sequence) {
-            g->Capture(blank,sequence);Assert::IsTrue(g->Select());
-            for(int inserted=0;inserted<6;++inserted) {
-                g->temporal.outputPts=double(sequence-2)/SourceHz+double(inserted)/7.0/SourceHz;
-                Assert::IsTrue(g->Select());g->Draw();
-                Assert::AreEqual(uint64_t(2),g->temporal.SelectedPacketSequence());
-                Assert::AreEqual(uint64_t(2),g->Hdr().sourceSequence);
+    TEST_METHOD(UhdCueTrialUsesCurrentFloorWithNativeHdrAndMissingCue) {
+        using Evidence=TemporalRenderer::CueMixEvidence;
+        using Status=Evidence::Status;
+        NativeReconstructionPixels pixels,blank(false,12,2);
+        // Three independent black/white patch pairs encode source identity.
+        // Both colors share the same HDR tone map; comparing each pair also
+        // tolerates a changing overall luminance mapping.
+        const auto markSource=[](NativeReconstructionPixels& frame,uint64_t source) {
+            for(int bit=0;bit<3;++bit)for(int side=0;side<2;++side) {
+                const int left=256+bit*240+side*100;
+                const bool white=((source&(1u<<bit))!=0)==(side==0);
+                frame.Fill(left,600,left+80,680,white?255:0);
             }
-            Assert::IsTrue(g->YellowPixels()>100,L"Hold must keep the complete repaired picture and glyphs together");
+        };
+        markSource(pixels,2);
+        auto cue=std::make_unique<MeasuredReconstructionCue>();cue->Acquire(pixels,2);
+        auto g=std::make_unique<ReconstructionMotionGpu>();
+        g->settings.mixer="linear";g->temporal.SetCueBoundaryTrial(true);
+        g->Capture(pixels,2,&cue->geometry);
+        Evidence first{};first.status=Status::Present;first.cue=1;
+        first.glyphFingerprint=101;first.placementFingerprint=201;first.contextFingerprint=301;
+        Assert::IsTrue(g->temporal.AnnotateCueMixEvidence(2,first));
+        const auto assertSourcePixels=[&](uint64_t source) {
+            std::vector<uint8_t> rgb(size_t(2000)*1125*4);
+            pl_tex_transfer_params read{};read.tex=g->outputTexture;read.ptr=rgb.data();
+            Assert::IsTrue(pl_tex_download(g->device->gpu,&read));
+            for(int bit=0;bit<3;++bit) {
+                int sum[2]{};
+                for(int side=0;side<2;++side) {
+                    const int x=256+bit*240+side*100+40,y=640;
+                    const int ox=int((x+.5)*2000/NativeWidth);
+                    const int oy=int((y-PictureTop+.5)*1125/(PictureBottom-PictureTop));
+                    const size_t offset=(size_t(oy)*2000+ox)*4;
+                    sum[side]=rgb[offset]+rgb[offset+1]+rgb[offset+2];
+                }
+                const int expected=(source&(1u<<bit))?sum[0]-sum[1]:sum[1]-sum[0];
+                Assert::IsTrue(expected>30,L"HDR output movie marker came from a different source");
+            }
+        };
+        Assert::IsFalse(g->Select());g->Draw();Assert::IsTrue(g->YellowPixels()>100);
+        assertSourcePixels(2);
+        for(uint64_t sequence=3;sequence<=6;++sequence) {
+            markSource(blank,sequence);
+            g->Capture(blank,sequence);
+            Evidence current{};current.contextFingerprint=301;
+            current.status=(sequence==3)?Status::Unknown:Status::ConfirmedAbsent;
+            Assert::IsTrue(g->temporal.AnnotateCueMixEvidence(sequence,current));
+            for(int output=0;output<2;++output) {
+                g->temporal.outputPts=double(sequence-2)/SourceHz+double(output)*.005;
+                Assert::IsFalse(g->Select(),L"Missing optional cue cannot hold an older complete picture");
+                Assert::AreEqual(sequence,g->temporal.FloorPacketSequence());
+                Assert::AreEqual(sequence,g->temporal.SelectedPacketSequence());
+                g->Draw();Assert::AreEqual(sequence,g->Hdr().sourceSequence);
+                assertSourcePixels(sequence);
+            }
+            Assert::AreEqual(size_t(0),g->YellowPixels(),L"Old reconstructed glyph persisted on current source");
         }
-        g->Capture(blank,5);Assert::IsFalse(g->Select());g->Draw();
-        Assert::AreEqual(uint64_t(5),g->temporal.SelectedPacketSequence());
-        Assert::AreEqual(uint64_t(0),g->temporal.LastSubtitleSequence());
-        Assert::AreEqual(size_t(0),g->YellowPixels(),L"Missing cue cannot survive more than two source intervals");
-        g->Capture(changed,6,&replacement->geometry);Assert::IsFalse(g->Select());g->Draw();
-        Assert::AreEqual(uint64_t(6),g->temporal.LastSubtitleSequence());
-        Assert::AreEqual(uint64_t(6),g->Hdr().sourceSequence);Assert::IsTrue(g->YellowPixels()>100);
+        Assert::AreEqual(uint64_t(0),g->temporal.ProcessingSnapshot().subtitleFallbackOutputs);
+        auto parameters=g->Parameters();
+        Assert::IsTrue(parameters.peak_detect_params==&g->peak && !g->peak.allow_delayed,
+            L"The trial changed native high-quality HDR peak-detection options");
+    }
+
+    TEST_METHOD(UhdMissingCueNeverReplaysOldCompleteMoviePacket) {
+        for(bool trial:{false,true}) {
+            NativeReconstructionPixels pixels,blank(false,12,2),changed(true,9,1);
+            auto cue=std::make_unique<MeasuredReconstructionCue>();cue->Acquire(pixels,2);
+            auto replacement=std::make_unique<MeasuredReconstructionCue>();replacement->Acquire(changed,6);
+            auto g=std::make_unique<ReconstructionMotionGpu>();
+            g->temporal.SetCueBoundaryTrial(trial);
+            g->Capture(pixels,2,&cue->geometry);g->Draw();
+            for(uint64_t sequence=3;sequence<=5;++sequence) {
+                g->Capture(blank,sequence);Assert::IsFalse(g->Select());
+                for(int inserted=0;inserted<6;++inserted) {
+                    g->temporal.outputPts=double(sequence-2)/SourceHz+double(inserted)/7.0/SourceHz;
+                    Assert::IsFalse(g->Select());g->Draw();
+                    Assert::AreEqual(sequence,g->temporal.SelectedPacketSequence());
+                    Assert::AreEqual(sequence,g->Hdr().sourceSequence);
+                    Assert::IsFalse(g->temporal.SubtitleFallbackActive());
+                }
+            }
+            Assert::AreEqual(uint64_t(0),g->temporal.LastSubtitleSequence());
+            Assert::AreEqual(size_t(0),g->YellowPixels(),L"Current blank packet must not retain old cue pixels");
+            g->Capture(changed,6,&replacement->geometry);Assert::IsFalse(g->Select());g->Draw();
+            Assert::AreEqual(uint64_t(6),g->temporal.LastSubtitleSequence());
+            Assert::AreEqual(uint64_t(6),g->Hdr().sourceSequence);Assert::IsTrue(g->YellowPixels()>100);
+            Assert::AreEqual(uint64_t(0),g->temporal.ProcessingSnapshot().subtitleFallbackOutputs);
+        }
     }
     TEST_METHOD(UhdInFlightHistoryAndFailedPreparationPreservePacketAuthority) {
         NativeReconstructionPixels pixels,blank(false,12,2);

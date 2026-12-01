@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
@@ -63,6 +64,30 @@ namespace
 		if (lastSlash != std::string::npos)
 			return path.substr(0, lastSlash + 1) + "logs";
 		return "logs";
+	}
+
+	// Called only by the background writer. The output directory may not yet
+	// exist, so check its nearest existing ancestor without creating anything.
+	bool TryGetCaptureFreeBytes(std::string directory, uint64_t& available) noexcept
+	{
+		try {
+			while (!directory.empty()) {
+				const DWORD attrs = GetFileAttributesA(directory.c_str());
+				if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+					ULARGE_INTEGER bytes{};
+					if (!GetDiskFreeSpaceExA(directory.c_str(), &bytes, nullptr, nullptr)) return false;
+					available = bytes.QuadPart;
+					return true;
+				}
+				const size_t slash = directory.find_last_of("\\/");
+				if (slash == std::string::npos || slash == 0) return false;
+				const std::string parent = slash == 2 && directory.size() > 2 && directory[1] == ':'
+					? directory.substr(0, 3) : directory.substr(0, slash);
+				if (parent == directory) return false;
+				directory = parent;
+			}
+		} catch (...) {}
+		return false;
 	}
 
 	std::string ToUtf8(const std::string& value)
@@ -291,10 +316,21 @@ void AnalysisDiagnosticTrace::Submit(
 		return;
 	}
 
+	const bool autoFraming = m_autoFramingCapture.load(std::memory_order_acquire) &&
+		std::strncmp(input.stage, "possible-framing-incident", sizeof(input.stage)) == 0;
 	std::unique_lock<std::mutex> lock(m_mutex, std::try_to_lock);
 	if (!lock.owns_lock())
 	{
 		m_droppedRecords.fetch_add(1, std::memory_order_relaxed);
+		if (autoFraming) {
+			if (!m_autoFramingDroppedIdentityLock.test_and_set(std::memory_order_acquire)) {
+				m_autoFramingDroppedIdentity = input;
+				m_autoFramingDroppedIdentityValid = true;
+				m_autoFramingDroppedIdentityLock.clear(std::memory_order_release);
+			}
+			m_autoFramingDropped.fetch_add(1, std::memory_order_release);
+			m_changed.notify_one();
+		}
 		return;
 	}
 	if (m_recording.load(std::memory_order_acquire) &&
@@ -320,7 +356,7 @@ void AnalysisDiagnosticTrace::Submit(
 
 	const bool recording = m_recording.load(std::memory_order_acquire);
 	const bool captureEligible = recording &&
-		m_captureAcceptedRecords < m_captureRecordLimit;
+		m_captureAcceptedRecords < m_captureSessionRecordLimit;
 	if (recording)
 	{
 		if (captureEligible)
@@ -329,6 +365,59 @@ void AnalysisDiagnosticTrace::Submit(
 			m_droppedRecords.fetch_add(1, std::memory_order_relaxed);
 	}
 
+	if (autoFraming) {
+		++m_autoFramingTriggered;
+		const bool wantFrames = m_autoFramingIncludeFrames.load(std::memory_order_acquire);
+		if (m_autoFramingPending) {
+			++m_autoFramingCoalesced;
+			m_autoFramingLastSuppressed = record;
+			m_autoFramingLastSuppressedReason = "coalesced-pending";
+			m_autoFramingReportPending = true;
+		} else if (m_recording.load(std::memory_order_acquire) || m_captureRequested) {
+			// Keep the current capture, attaching at most its first incident.
+			++m_autoFramingBusy;
+			if (!m_captureAutoFraming) {
+				m_captureAutoFraming = true;
+				m_captureAutoFramingTrigger = record;
+				m_captureAutoFramingFramesRequested = wantFrames;
+				if (wantFrames && !m_includeFrames.load(std::memory_order_acquire))
+					m_captureAutoFramingFrameFallback = "existing-capture-metadata-only";
+				m_autoFramingLastMs = NowMs();
+				++m_autoFramingCount;
+			} else ++m_autoFramingCoalesced;
+			m_autoFramingLastSuppressed = record;
+			m_autoFramingLastSuppressedReason = "existing-capture";
+			m_autoFramingReportPending = true;
+		} else if (m_captureInProgress.load(std::memory_order_acquire)) {
+			++m_autoFramingBusy;
+			m_autoFramingLastSuppressed = record;
+			m_autoFramingLastSuppressedReason = "writer-busy";
+			m_autoFramingReportPending = true;
+		} else if (m_options.maxAutoFramingCaptures &&
+			m_autoFramingCount >= m_options.maxAutoFramingCaptures) {
+			++m_autoFramingLimit;
+			m_autoFramingLastSuppressed = record;
+			m_autoFramingLastSuppressedReason = "session-limit";
+			m_autoFramingReportPending = true;
+		} else if (m_autoFramingLastMs &&
+			NowMs() - m_autoFramingLastMs < m_options.autoFramingCooldownMs) {
+			++m_autoFramingCooldown;
+			m_autoFramingLastSuppressed = record;
+			m_autoFramingLastSuppressedReason = "cooldown";
+			m_autoFramingReportPending = true;
+		} else {
+			m_autoFramingPending = true;
+			m_autoFramingPendingTrigger = record;
+			m_autoFramingPendingFrames = wantFrames;
+		}
+	}
+	// A framing request accepted into the pending slot or attached to an
+	// active capture can coalesce overlapping raster work. Records remain
+	// best-effort and bounded. Do not clear legacy work for a suppressed event.
+	if (autoFraming && AnalysisDiagnosticScheduling::ShouldCoalesceLegacyRaster(
+		m_autoRasterPending, m_autoFramingPending,
+		m_recording.load(std::memory_order_acquire), m_captureRequested))
+		m_autoRasterPending = false;
 	const size_t historyCapacity = std::min(
 		m_options.maxRecordHistory, RECORD_HISTORY_CAPACITY);
 	if (historyCapacity == 0)
@@ -344,10 +433,13 @@ void AnalysisDiagnosticTrace::Submit(
 	slot.record = record;
 	slot.receivedMs = NowMs();
 	slot.captureEligible = captureEligible;
+
 	if (m_autoRasterCapture.load(std::memory_order_acquire) &&
 		strcmp(record.stage, "auto-raster-incident") == 0 &&
-		!m_recording.load(std::memory_order_acquire) &&
-		!m_captureInProgress.load(std::memory_order_acquire) &&
+		AnalysisDiagnosticScheduling::MayQueueLegacyRaster(
+			m_autoFramingPending, m_captureRequested, m_captureAutoFraming,
+			m_recording.load(std::memory_order_acquire),
+			m_captureInProgress.load(std::memory_order_acquire)) &&
 		m_autoRasterCount < 3 &&
 		(m_autoRasterLastMs == 0 || NowMs() - m_autoRasterLastMs >= 60000))
 		m_autoRasterPending = true;
@@ -391,13 +483,30 @@ void AnalysisDiagnosticTrace::SubmitFrame(
 		m_options.maxCaptureFrameBytes, MAX_CAPTURE_FRAME_BYTES);
 	const size_t maxOutstanding = std::min(
 		m_options.maxOutstandingFrames, FRAME_QUEUE_CAPACITY);
-	if (input.dataBytes > maxPacketBytes ||
+	const uint64_t autoFrameLimit = m_options.maxAutoFramingFrames;
+	const uint64_t autoByteLimit = std::min(m_options.maxAutoFramingFrameBytes, maxCaptureBytes);
+	const uint64_t lifetimeAutoLimit = m_options.maxAutoFramingLifetimeFrameBytes;
+	const bool lifetimeAutoExceeded = m_captureAutoFramingOwned &&
+		(m_autoFramingLifetimeFrameBudgetExhausted || input.dataBytes > lifetimeAutoLimit ||
+		 m_autoFramingFrameBytes > lifetimeAutoLimit - input.dataBytes);
+	const bool autoCaptureLimitExceeded = m_captureAutoFramingOwned &&
+		(m_captureFrameIndex >= autoFrameLimit || input.dataBytes > autoByteLimit ||
+		 m_captureFrameBytes > autoByteLimit - input.dataBytes);
+	if (autoCaptureLimitExceeded) m_captureAutoFrameLimitHit = true;
+	if ((m_captureAutoFramingOwned && (autoCaptureLimitExceeded || lifetimeAutoExceeded)) ||
+		input.dataBytes > maxPacketBytes ||
 		input.dataBytes > maxCaptureBytes ||
 		m_captureFrameBytes > maxCaptureBytes - input.dataBytes ||
 		m_outstandingFrames >= maxOutstanding ||
 		m_frameCount >= FRAME_QUEUE_CAPACITY)
 	{
 		m_droppedFrames.fetch_add(1, std::memory_order_relaxed);
+		if (lifetimeAutoExceeded && !m_captureAutoFrameBudgetNoted) {
+			m_autoFramingLifetimeFrameBudgetExhausted = true;
+			m_captureAutoFrameBudgetNoted = true;
+			++m_autoFramingFrameBudgetExhausted;
+			m_autoFramingReportPending = true;
+		}
 		return;
 	}
 
@@ -432,6 +541,13 @@ void AnalysisDiagnosticTrace::SubmitFrame(
 	++m_frameCount;
 	++m_outstandingFrames;
 	m_captureFrameBytes += input.dataBytes;
+	if (m_captureAutoFramingOwned) {
+		if (m_captureFrameIndex >= autoFrameLimit || m_captureFrameBytes >= autoByteLimit)
+			m_captureAutoFrameLimitHit = true;
+		m_autoFramingFrameBytes += input.dataBytes;
+		if (m_autoFramingFrameBytes >= lifetimeAutoLimit)
+			m_autoFramingLifetimeFrameBudgetExhausted = true;
+	}
 	lock.unlock();
 	m_changed.notify_one();
 }
@@ -452,7 +568,7 @@ bool AnalysisDiagnosticTrace::IsRecording() const noexcept
 }
 
 AnalysisDiagnosticCaptureResult AnalysisDiagnosticTrace::StartCapture(
-	bool includeFrames, bool sampleDolbyBody)
+	bool includeFrames, bool sampleDolbyBody, bool automaticFraming)
 {
 	std::lock_guard<std::mutex> lock(m_mutex);
 	const uint64_t now = NowMs();
@@ -489,9 +605,14 @@ AnalysisDiagnosticCaptureResult AnalysisDiagnosticTrace::StartCapture(
 			m_preRoll.push_back(slot.record);
 	}
 
-	if (m_preRoll.size() > m_captureRecordLimit)
+	// Reserve at least half of an automatic capture's budget for records
+	// after the trigger. The trigger itself is independently in the summary.
+	const size_t sessionRecordLimit = automaticFraming ?
+		std::min(m_captureRecordLimit, m_options.maxAutoFramingRecords) : m_captureRecordLimit;
+	const size_t preRollLimit = automaticFraming ? sessionRecordLimit / 2 : sessionRecordLimit;
+	if (m_preRoll.size() > preRollLimit)
 	{
-		const size_t removeCount = m_preRoll.size() - m_captureRecordLimit;
+		const size_t removeCount = m_preRoll.size() - preRollLimit;
 		m_preRoll.erase(m_preRoll.begin(), m_preRoll.begin() + removeCount);
 		m_droppedRecords.fetch_add(removeCount, std::memory_order_relaxed);
 	}
@@ -503,8 +624,29 @@ AnalysisDiagnosticCaptureResult AnalysisDiagnosticTrace::StartCapture(
 	m_captureStopSequence = 0;
 	m_captureDeadlineMs.store(now + m_captureMs, std::memory_order_release);
 	m_captureAcceptedRecords = m_preRoll.size();
+	m_captureSessionRecordLimit = sessionRecordLimit;
 	m_captureFrameBytes = 0;
 	m_captureFrameIndex = 0;
+	m_captureBeginDroppedFrames = m_droppedFrames.load(std::memory_order_relaxed);
+	m_captureAutoFraming = false;
+	m_captureAutoFramingOwned = automaticFraming;
+	m_captureAutoFrameBudgetNoted = false;
+	m_captureAutoFrameLimitHit = false;
+	m_captureAutoFramingFramesRequested = false;
+	m_captureAutoFramingFrameFallback = "none";
+	m_captureAutoFramingTrigger = {};
+	// If a manual capture won the race, associate the waiting incident with it.
+	if (m_autoFramingPending) {
+		m_captureAutoFraming = true;
+		m_captureAutoFramingTrigger = m_autoFramingPendingTrigger;
+		m_captureAutoFramingFramesRequested = m_autoFramingPendingFrames;
+		if (!automaticFraming && m_autoFramingPendingFrames && !includeFrames)
+			m_captureAutoFramingFrameFallback = "existing-capture-metadata-only";
+		m_autoFramingPending = false;
+		if (!automaticFraming) ++m_autoFramingCoalesced;
+		m_autoFramingLastMs = now;
+		++m_autoFramingCount;
+	}
 	m_recordsWritten = 0;
 	m_framesWritten = 0;
 	m_frameBytesWritten = 0;
@@ -545,6 +687,17 @@ AnalysisDiagnosticTraceStatus AnalysisDiagnosticTrace::Status() const
 	status.droppedFrames = m_droppedFrames.load(std::memory_order_relaxed);
 	status.historyOverwrites = m_historyOverwrites;
 	status.writeFailures = m_writeFailures;
+	status.autoFramingTriggered = m_autoFramingTriggered;
+	status.autoFramingCoalesced = m_autoFramingCoalesced;
+	status.autoFramingBusy = m_autoFramingBusy;
+	status.autoFramingCooldown = m_autoFramingCooldown;
+	status.autoFramingLimit = m_autoFramingLimit;
+	status.autoFramingStartFailures = m_autoFramingStartFailures;
+	status.autoFramingDropped = m_autoFramingDropped.load(std::memory_order_relaxed);
+	status.autoFramingFrameBudgetExhausted = m_autoFramingFrameBudgetExhausted;
+	status.autoFramingFrameBytes = m_autoFramingFrameBytes;
+	status.autoFramingLifetimeFrameBudgetExhausted = m_autoFramingLifetimeFrameBudgetExhausted;
+	status.autoFramingDiskGuardFailures = m_autoFramingDiskGuardFailures;
 
 	if (!m_captureDirectory.empty())
 	{
@@ -573,10 +726,98 @@ void AnalysisDiagnosticTrace::WriterThreadProc()
 		{
 			std::unique_lock<std::mutex> lock(m_mutex);
 			m_changed.wait(lock, [this]() {
-				return m_captureRequested || m_autoRasterPending || m_shutdownRequested;
+				return m_captureRequested || m_autoRasterPending || m_autoFramingPending ||
+					m_autoFramingReportPending || m_autoFramingDropped.load(std::memory_order_relaxed) != m_autoFramingReportedDropped || m_shutdownRequested;
 			});
 			if (m_shutdownRequested && !m_captureRequested)
 				break;
+			if (m_autoFramingPending && !m_captureRequested) {
+				const AnalysisDiagnosticRecordV1 trigger = m_autoFramingPendingTrigger;
+				const bool requestedFrames = m_autoFramingPendingFrames;
+				const bool frameBudgetExhausted = requestedFrames &&
+					(m_autoFramingLifetimeFrameBudgetExhausted ||
+					 m_autoFramingFrameBytes >= m_options.maxAutoFramingLifetimeFrameBytes);
+				if (frameBudgetExhausted) {
+					++m_autoFramingFrameBudgetExhausted;
+					m_autoFramingReportPending = true;
+				}
+				// Leave pending set until StartCapture atomically consumes it. A
+				// concurrent manual capture can then attach this exact trigger.
+				lock.unlock();
+				uint64_t freeBytes = 0;
+				const std::string outputRoot = m_options.outputRoot.empty() ? DefaultOutputRoot() : m_options.outputRoot;
+				const bool freeKnown = TryGetCaptureFreeBytes(outputRoot, freeBytes);
+				const uint64_t floor = m_options.minAutoFramingFreeBytes;
+				const uint64_t metadataReserve = m_options.autoFramingMetadataReserveBytes;
+				const bool metadataFits = freeKnown && freeBytes >= floor && freeBytes - floor >= metadataReserve;
+				if (!metadataFits) {
+					lock.lock();
+					if (m_captureAutoFraming && m_captureAutoFramingTrigger.recordSequence == trigger.recordSequence &&
+						(m_recording.load(std::memory_order_acquire) || m_captureRequested)) {
+						DebugLog::Log("Automatic framing diagnostic: coalesced path=%s record=%llu source=%llu",
+							m_captureDirectory.c_str(), trigger.recordSequence, trigger.acceptedSequence);
+					} else {
+						m_autoFramingPending = false;
+						++m_autoFramingDiskGuardFailures;
+						++m_autoFramingStartFailures;
+						m_autoFramingLastSuppressed = trigger;
+						m_autoFramingLastSuppressedReason = freeKnown ? "disk-insufficient" : "disk-unknown";
+						m_autoFramingReportPending = true;
+						DebugLog::Log("Automatic framing diagnostic: disk_guard_failed known=%d free_bytes=%llu floor=%llu reserve=%llu record=%llu generation=%llu source=%llu",
+							freeKnown ? 1 : 0, freeBytes, floor, metadataReserve, trigger.recordSequence, trigger.transportGeneration, trigger.acceptedSequence);
+					}
+					continue;
+				}
+				const bool framesFit = freeBytes - floor - metadataReserve >= m_options.maxAutoFramingFrameBytes;
+				bool actualFrames = requestedFrames && !frameBudgetExhausted && framesFit;
+				const char* fallback = !requestedFrames ? "not-requested" :
+					(frameBudgetExhausted ? "process-frame-budget" : (!framesFit ? "insufficient-disk-reserve" : "none"));
+				auto result = StartCapture(actualFrames, false, true);
+				if (result == AnalysisDiagnosticCaptureResult::FrameCaptureUnavailable) {
+					fallback = "producer-frame-unavailable";
+					actualFrames = false;
+					result = StartCapture(false, false, true);
+				}
+				lock.lock();
+				if (result == AnalysisDiagnosticCaptureResult::Started) {
+					m_captureAutoFramingFrameFallback = fallback;
+					DebugLog::Log("Automatic framing diagnostic: started path=%s record=%llu generation=%llu source=%llu source_frame=%llu requested_frames=%d actual_frames=%d frame_fallback=%s trigger_frame=not_prebuffered",
+						m_captureDirectory.c_str(), trigger.recordSequence, trigger.transportGeneration,
+						trigger.acceptedSequence, trigger.sourceFrameNumber, requestedFrames ? 1 : 0, actualFrames ? 1 : 0, fallback);
+				} else if (m_captureAutoFraming &&
+					m_captureAutoFramingTrigger.recordSequence == trigger.recordSequence &&
+					(m_recording.load(std::memory_order_acquire) || m_captureRequested)) {
+					DebugLog::Log("Automatic framing diagnostic: coalesced path=%s record=%llu generation=%llu source=%llu",
+						m_captureDirectory.c_str(), trigger.recordSequence, trigger.transportGeneration, trigger.acceptedSequence);
+				} else {
+					m_autoFramingPending = false;
+					++m_autoFramingStartFailures;
+					DebugLog::Log("Automatic framing diagnostic: start_failed=%u record=%llu generation=%llu source=%llu",
+						static_cast<unsigned>(result), trigger.recordSequence, trigger.transportGeneration, trigger.acceptedSequence);
+				}
+				continue;
+			}
+			if (!m_captureRequested && (m_autoFramingReportPending ||
+				m_autoFramingDropped.load(std::memory_order_relaxed) != m_autoFramingReportedDropped)) {
+				m_autoFramingReportPending = false;
+				m_autoFramingReportedDropped = m_autoFramingDropped.load(std::memory_order_acquire);
+				AnalysisDiagnosticRecordV1 droppedIdentity{};
+				bool hasDroppedIdentity = false;
+				if (!m_autoFramingDroppedIdentityLock.test_and_set(std::memory_order_acquire)) {
+					hasDroppedIdentity = m_autoFramingDroppedIdentityValid;
+					if (hasDroppedIdentity) droppedIdentity = m_autoFramingDroppedIdentity;
+					m_autoFramingDroppedIdentityValid = false;
+					m_autoFramingDroppedIdentityLock.clear(std::memory_order_release);
+				}
+				DebugLog::Log("Automatic framing diagnostic: suppression_totals coalesced=%llu busy=%llu cooldown=%llu limit=%llu dropped=%llu frame_budget_exhausted=%llu frame_bytes=%llu last_reason=%s last_record=%llu last_generation=%llu last_source=%llu last_frame=%llu most_recent_capture_path=%s path_association=unverified dropped_identity=%d dropped_generation=%llu dropped_source=%llu dropped_frame=%llu",
+					m_autoFramingCoalesced,m_autoFramingBusy,m_autoFramingCooldown,m_autoFramingLimit,m_autoFramingReportedDropped,
+					m_autoFramingFrameBudgetExhausted,m_autoFramingFrameBytes,m_autoFramingLastSuppressedReason,
+					m_autoFramingLastSuppressed.recordSequence,m_autoFramingLastSuppressed.transportGeneration,
+					m_autoFramingLastSuppressed.acceptedSequence,m_autoFramingLastSuppressed.sourceFrameNumber,
+					m_captureDirectory.c_str(),hasDroppedIdentity ? 1 : 0,droppedIdentity.transportGeneration,
+					droppedIdentity.acceptedSequence,droppedIdentity.sourceFrameNumber);
+				continue;
+			}
 			if (m_autoRasterPending && !m_captureRequested) {
 				m_autoRasterPending = false;
 				lock.unlock();
@@ -804,6 +1045,12 @@ void AnalysisDiagnosticTrace::WriteCaptureSummary(
 	uint64_t sessionFrameBytesWritten = 0;
 	uint64_t lifetimeHistoryOverwrites = 0;
 	uint64_t lifetimeWriteFailures = 0;
+	uint64_t sessionDroppedFrames = 0;
+	size_t sessionRecordLimit = 0;
+	bool autoFraming = false, framesRequested = false, autoOwned = false, autoBudgetNoted = false, autoLifetimeExhausted = false, autoCaptureLimitHit = false;
+	const char* frameFallback = "none";
+	uint64_t autoLifetimeBytes = 0;
+	AnalysisDiagnosticRecordV1 trigger{};
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
 		m_dolbySamplePending.store(false, std::memory_order_release);
@@ -813,6 +1060,17 @@ void AnalysisDiagnosticTrace::WriteCaptureSummary(
 		sessionFrameBytesWritten = m_frameBytesWritten;
 		lifetimeHistoryOverwrites = m_historyOverwrites;
 		lifetimeWriteFailures = m_writeFailures;
+		sessionDroppedFrames = m_droppedFrames.load(std::memory_order_relaxed) - m_captureBeginDroppedFrames;
+		sessionRecordLimit = m_captureSessionRecordLimit;
+		autoFraming = m_captureAutoFraming;
+		framesRequested = m_captureAutoFramingFramesRequested;
+		frameFallback = m_captureAutoFramingFrameFallback;
+		autoOwned = m_captureAutoFramingOwned;
+		autoBudgetNoted = m_captureAutoFrameBudgetNoted;
+		autoCaptureLimitHit = m_captureAutoFrameLimitHit;
+		autoLifetimeExhausted = m_autoFramingLifetimeFrameBudgetExhausted;
+		autoLifetimeBytes = m_autoFramingFrameBytes;
+		trigger = m_captureAutoFramingTrigger;
 	}
 	const uint64_t lifetimeDroppedRecords =
 		m_droppedRecords.load(std::memory_order_relaxed);
@@ -848,6 +1106,75 @@ void AnalysisDiagnosticTrace::WriteCaptureSummary(
 				summary << digits[m_dolbyBody[i] >> 4] << digits[m_dolbyBody[i] & 15];
 			summary << "\"},";
 		}
+		if (autoFraming) {
+			summary << "\"autoFramingTrigger\":{\"recordSequence\":" << trigger.recordSequence
+				<< ",\"transportGeneration\":" << trigger.transportGeneration
+				<< ",\"acceptedSequence\":" << trigger.acceptedSequence
+				<< ",\"sourceFrameNumber\":" << trigger.sourceFrameNumber
+				<< ",\"captureTimestamp\":" << trigger.captureTimestamp
+				<< ",\"viewportGeneration\":" << trigger.viewportGeneration
+				<< ",\"policyGeneration\":" << trigger.policyGeneration
+				<< ",\"continuityGeneration\":" << trigger.continuityGeneration
+				<< ",\"rendererInstanceKey\":" << trigger.rendererInstanceKey
+				<< ",\"rendererGeneration\":" << trigger.rendererGeneration
+				<< ",\"sourceFormatGeneration\":" << trigger.sourceFormatGeneration
+				<< ",\"analysisDomainKey\":" << trigger.analysisDomainKey
+				<< ",\"eventTimestampNs\":" << trigger.timestampNs
+				<< ",\"currentSourceSequence\":" << trigger.counters[0]
+				<< ",\"currentIdentityValid\":" << ((trigger.flags & 256u) ? "true" : "false")
+				<< ",\"reasonBits\":" << trigger.resultCode
+				<< ",\"flags\":" << trigger.flags
+				<< ",\"latestObservationAvailable\":" << ((trigger.flags & 512u) ? "true" : "false")
+				<< ",\"latestObservationSequence\":" << trigger.counters[5]
+				<< ",\"selectedIdentityValid\":" << ((trigger.flags & 64u) ? "true" : "false")
+				<< ",\"selectedSequence\":" << trigger.counters[1]
+				<< ",\"previousSelectedSequence\":" << trigger.counters[2]
+				<< ",\"selectedSourceFrameNumber\":" << trigger.counters[3]
+				<< ",\"selectedCaptureTimestamp\":" << trigger.counters[4]
+				<< ",\"automaticCapture\":" << (autoOwned ? "true" : "false")
+				<< ",\"autoFrameLimitsApply\":" << (autoOwned ? "true" : "false")
+				<< ",\"autoFrameCaptureLimitHit\":" << (autoCaptureLimitHit ? "true" : "false")
+				<< ",\"autoFrameBudgetReached\":" << ((autoBudgetNoted || (framesRequested && !includeFrames && autoOwned && (autoLifetimeExhausted || autoLifetimeBytes >= m_options.maxAutoFramingLifetimeFrameBytes))) ? "true" : "false")
+				<< ",\"autoFrameBytesThisProcess\":" << autoLifetimeBytes
+				<< ",\"framesRequested\":" << (framesRequested ? "true" : "false")
+				<< ",\"framesIncluded\":" << (includeFrames ? "true" : "false")
+				<< ",\"frameFallback\":";
+			WriteJsonString(summary,frameFallback);
+			summary << ",\"triggerFramePrebuffered\":false,\"frameCoverage\":\"post-start-best-effort\",\"baselineSource\":[";
+			for (int i=0;i<4;++i) { if (i) summary << ','; summary << trigger.previous[i]; }
+			summary << "],\"displayed\":[";
+			for (int i=0;i<4;++i) { if (i) summary << ','; summary << trigger.displayed[i]; }
+			summary << "],\"baselineNative\":[";
+			for (int i=0;i<4;++i) { if (i) summary << ','; summary << trigger.candidate[i]; }
+			summary << "],\"currentNative\":[";
+			for (int i=0;i<4;++i) { if (i) summary << ','; summary << trigger.published[i]; }
+			summary << "],\"latestObservation\":[";
+			for (int i=0;i<4;++i) { if (i) summary << ','; summary << trigger.measured[i]; }
+			summary << "],\"baselineTarget\":[";
+			for (int i=0;i<4;++i) { if (i) summary << ','; if (std::isfinite(trigger.metrics[i])) summary << std::setprecision(17) << trigger.metrics[i]; else summary << "null"; }
+			summary << "],\"submittedTarget\":[";
+			for (int i=4;i<8;++i) { if (i>4) summary << ','; if (std::isfinite(trigger.metrics[i])) summary << std::setprecision(17) << trigger.metrics[i]; else summary << "null"; }
+			summary << "],\"sourcePts\":";
+			if (std::isfinite(trigger.metrics[8])) summary << std::setprecision(17) << trigger.metrics[8]; else summary << "null";
+			summary << ",\"outputPts\":";
+			if (std::isfinite(trigger.metrics[9])) summary << std::setprecision(17) << trigger.metrics[9]; else summary << "null";
+			summary << ",\"selectedPts\":";
+			if (std::isfinite(trigger.metrics[10])) summary << std::setprecision(17) << trigger.metrics[10]; else summary << "null";
+			if ((static_cast<uint32_t>(trigger.resultCode) & 8u) != 0) {
+				summary << ",\"oscillationSamples\":";
+				if (std::isfinite(trigger.metrics[11])) summary << std::setprecision(17) << trigger.metrics[11]; else summary << "null";
+				summary << ",\"oscillationEdges\":";
+				if (std::isfinite(trigger.metrics[20]) && trigger.metrics[20] >= 0 && trigger.metrics[20] <= 15 && std::floor(trigger.metrics[20]) == trigger.metrics[20]) summary << static_cast<uint32_t>(trigger.metrics[20]); else summary << "null";
+				summary << ",\"oscillationInitialSource\":[";
+				for (int i=12;i<16;++i) { if (i>12) summary << ','; if (std::isfinite(trigger.metrics[i])) summary << std::setprecision(17) << trigger.metrics[i]; else summary << "null"; }
+				summary << "],\"oscillationInitialTarget\":[";
+				for (int i=16;i<20;++i) { if (i>16) summary << ','; if (std::isfinite(trigger.metrics[i])) summary << std::setprecision(17) << trigger.metrics[i]; else summary << "null"; }
+				summary << ']';
+			}
+			summary << ",\"reason\":";
+			WriteJsonString(summary,trigger.reason);
+			summary << "},";
+		}
 		summary << "\"schemaVersion\":1,\"includeFrames\":"
 			<< (includeFrames ? "true" : "false")
 			<< ",\"session\":{\"acceptedRecords\":"
@@ -855,6 +1182,7 @@ void AnalysisDiagnosticTrace::WriteCaptureSummary(
 			<< ",\"recordsWritten\":" << sessionRecordsWritten
 			<< ",\"framesWritten\":" << sessionFramesWritten
 			<< ",\"frameBytesWritten\":" << sessionFrameBytesWritten
+			<< ",\"droppedFrames\":" << sessionDroppedFrames
 			<< "},\"lifetime\":{\"droppedRecords\":"
 			<< lifetimeDroppedRecords
 			<< ",\"droppedFrames\":" << lifetimeDroppedFrames
@@ -863,9 +1191,12 @@ void AnalysisDiagnosticTrace::WriteCaptureSummary(
 			<< "},\"limits\":{\"preRollMs\":" << m_preRollMs
 			<< ",\"captureMs\":" << m_captureMs
 			<< ",\"recordHistoryCapacity\":" << recordHistoryCapacity
-			<< ",\"maxCaptureRecords\":" << m_captureRecordLimit
+			<< ",\"maxCaptureRecords\":" << sessionRecordLimit
 			<< ",\"maxFrameBytes\":" << maxFrameBytes
 			<< ",\"maxCaptureFrameBytes\":" << maxCaptureFrameBytes
+			<< ",\"maxAutoFramingFrames\":" << m_options.maxAutoFramingFrames
+			<< ",\"maxAutoFramingFrameBytes\":" << std::min(m_options.maxAutoFramingFrameBytes, maxCaptureFrameBytes)
+			<< ",\"maxAutoFramingLifetimeFrameBytes\":" << m_options.maxAutoFramingLifetimeFrameBytes
 			<< ",\"maxOutstandingFrames\":" << maxOutstandingFrames
 			<< "},\"lifetimeCounterMeaning\":";
 		WriteJsonString(summary,

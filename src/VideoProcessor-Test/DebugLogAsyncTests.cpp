@@ -1,5 +1,6 @@
 #include "pch.h"
 #include <DebugLog.h>
+#include <vprenderer/OutputFrameStamp.h>
 #include <DebugLogAsync.h>
 #include <DebugLogRetention.h>
 #include "CppUnitTest.h"
@@ -527,6 +528,42 @@ namespace VideoProcessorTest
             DebugLog::SetEnhancedLoggingEnabled(true);
             DEBUGLOG_ENHANCED("detail %d", ++evaluations);
             Assert::AreEqual(1, evaluations);
+            Assert::AreEqual(std::string("detail 1"), forwardedLog);
+        }
+
+        TEST_METHOD(FrameCounterRequiresEnhancedLoggingForOsdAndForcedDisplay)
+        {
+            for (const bool osd : {false, true})
+                for (const bool always : {false, true})
+                    Assert::IsFalse(OutputFrameStamp::Visible(false, osd, always));
+            Assert::IsFalse(OutputFrameStamp::Visible(true, false, false));
+            Assert::IsTrue(OutputFrameStamp::Visible(true, true, false));
+            Assert::IsTrue(OutputFrameStamp::Visible(true, false, true));
+            Assert::IsTrue(OutputFrameStamp::Visible(true, true, true));
+        }
+
+        TEST_METHOD(LiveMasterToggleGatesPluginFormattingAndPreservesEnhancedChoice)
+        {
+            struct Restore {
+                bool requested = DebugLog::IsLoggingRequested();
+                bool enhanced = DebugLog::IsEnhancedLoggingEnabled();
+                ~Restore() {
+                    DebugLog::SetExternalSink(nullptr);
+                    DebugLog::SetEnhancedLoggingEnabled(enhanced);
+                    DebugLog::SetLoggingRequested(requested);
+                }
+            } restore;
+            DebugLog::SetExternalSink(CaptureForwardedLog);
+            DebugLog::SetEnhancedLoggingEnabled(true);
+            DebugLog::SetLoggingRequested(false);
+            forwardedLog = "before";
+            DebugLog::Log("muted");
+            int calls = 0;
+            DEBUGLOG_ENHANCED("detail %d", ++calls);
+            Assert::AreEqual(0, calls);
+            Assert::AreEqual(std::string("before"), forwardedLog);
+            DebugLog::SetLoggingRequested(true);
+            DEBUGLOG_ENHANCED("detail %d", ++calls);
             Assert::AreEqual(std::string("detail 1"), forwardedLog);
         }
 

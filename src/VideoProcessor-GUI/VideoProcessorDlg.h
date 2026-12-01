@@ -568,7 +568,8 @@ protected:
 			ProfileChangeOverlay::DefaultDisplaySeconds;
 	};
 	StagedRuntimeSettings m_stagedRuntimeSettings;
-	std::unique_ptr<ConfigFile> m_stagedConfiguration;
+	std::shared_ptr<ConfigFile> m_stagedConfiguration;
+	bool m_stagedLoggingChanged = false;
 	ConfigurationApplyPolicy::Action m_stagedConfigurationAction =
 		ConfigurationApplyPolicy::Action::SaveOnly;
 	std::string m_stagedConfigurationIdentity;

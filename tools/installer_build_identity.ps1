@@ -28,6 +28,20 @@ function Get-VpSourceIdentity([string]$Root) {
     if ($dirty) { $label += '-dirty-' + $fingerprint.Substring(0,12); $build += '-dirty-' + $fingerprint }
     return [pscustomobject]@{ commit=$commit; dirty=$dirty; fingerprint=$fingerprint; label=$label; build=$build }
 }
+function Get-VpInstallerBuildPaths($Manifest) {
+    foreach ($destination in $Manifest.vcRuntime.buildArtifacts) {
+        $entries = @($Manifest.files | Where-Object { $_.sourceRoot -eq 'build' -and $_.destination -eq $destination })
+        if ($entries.Count -ne 1) { throw "Missing or duplicate build output for $destination" }
+        $entries[0].source
+    }
+}
+
+function Test-VpInstallerReceiptPaths([string[]]$Expected, $Binaries) {
+    $paths = @($Binaries | ForEach-Object { $_.path })
+    if ($paths.Count -ne $Expected.Count) { return $false }
+    return @(Compare-Object $Expected $paths).Count -eq 0
+}
+
 function Get-VpInstallerBaseName([string]$CoreVersion, $Identity) {
     $name = 'VideoProcessorSetup-' + $CoreVersion + '-' + $Identity.label
     return $name

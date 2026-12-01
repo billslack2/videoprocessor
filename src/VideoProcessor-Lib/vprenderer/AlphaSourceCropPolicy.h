@@ -707,10 +707,15 @@ namespace AlphaSourceCrop
 		const KnownFullRasterDarknessBoundaryInput& input);
 
 
-	// Full raster is always outward-safe. Keep that presentation authority
-	// between sparse analysis samples. Native trusted bars withdraw it promptly;
-	// a pending sparse transition preserves it until normal publication.
-	// Ambiguity cannot turn it into crop authority.
+    // Presentation authority derives from the accepted native publication,
+    // not a raw full-raster observation or mere publication eligibility.
+    bool HasPublishedFullRasterPresentationAuthority(bool geometryAvailable,
+        const ActivePictureBounds& geometry, ActivePictureClassification classification,
+        ActivePictureAuthorityOrigin origin, uint64_t geometrySourceGeneration,
+        uint64_t frameSourceGeneration, int rasterWidth, int rasterHeight);
+
+	// Legacy classification reducer: callers must already hold accepted native
+	// publication authority. The live renderer uses the snapshot check above.
 	bool UpdateFullRasterPresentationAuthority(bool previouslyAuthoritative,
 		ActivePictureClassification currentClassification,
 		bool currentBoundsAreFullRaster,
@@ -951,6 +956,8 @@ namespace AlphaSourceCrop
 		ActivePictureBounds sourceBounds;
 		bool applied = false;
         bool samplingEnvelopeFilled = false;
+        bool nearBlackEpisodeContinues = false;
+        bool nearBlackFullWidthSelection = false;
         // Reuses only side fill that already reached successful submission.
         bool retainedSubmittedFill = false;
         bool contentEligible = false;
@@ -964,8 +971,9 @@ namespace AlphaSourceCrop
 
     struct Input;
 
-    // Fill-only profiles may remove bars only for eligible trusted content.
-    // The content reference is the movie picture, never a subtitle envelope.
+	// Fill-only profiles may remove bars only for eligible trusted content.
+	// Subtitle fit cannot enable movie cropping; its legacy parameter is ignored.
+	// The content reference is the movie picture, never a subtitle envelope.
     bool ShouldApplyDynamicSourceCrop(bool automaticCropRequested,
         bool subtitleFitEnabled, const Input& crop, const AspectLimitFillInput& fill);
 
@@ -1450,6 +1458,29 @@ namespace AlphaSourceCrop
 	};
 
 
+    struct NearBlackSideFillEpisode
+    {
+        uint64_t start = 0, policy = 0, continuity = 0, format = 0, domain = 0;
+        double screenAspect = 0.0, widerLimit = 0.0;
+        bool widerLimitConfigured = false;
+        uint64_t sourceGeneration = 0, presentationEpoch = 0;
+        bool Matches(const NearBlackSideFillEpisode& other) const
+        {
+            return start && start == other.start && sourceGeneration == other.sourceGeneration &&
+                presentationEpoch == other.presentationEpoch && policy == other.policy &&
+                continuity == other.continuity && format == other.format && domain == other.domain &&
+                screenAspect == other.screenAspect && widerLimit == other.widerLimit &&
+                widerLimitConfigured == other.widerLimitConfigured;
+        }
+    };
+
+    // A selected cached packet can retain an NLS-era context after the
+    // current request changes. This only invalidates an optional receipt.
+    inline bool InvalidateFullWidthReceiptForNlsContext(bool nlsRequested, bool packetNlsOwned)
+    {
+        return nlsRequested || packetNlsOwned;
+    }
+
 	// Tracks the logical contract of an actually applied crop, independently of
 	// temporary full-raster withdrawals and of diagnostic logging.
 	struct CropPresentationAdmissionState
@@ -1463,6 +1494,10 @@ namespace AlphaSourceCrop
         ActivePictureBounds samplingEnvelopeFillSourceBounds;
         uint64_t samplingEnvelopeFillSourceSequence = 0;
         double samplingEnvelopeFillScreenAspect = 0.0;
+        NearBlackSideFillEpisode selectedFullWidthEpisode;
+        bool selectedFullWidthFallback = false;
+        // Source-packet geometry owner; not evidence that an output was submitted.
+        bool selectedNlsOwnedPresentation = false;
         // Actual optional fill from the immediately preceding presentation.
         bool optionalFillApplied = false;
         bool optionalFillRetained = false;
@@ -1490,6 +1525,9 @@ namespace AlphaSourceCrop
 		uint64_t sourceGeneration = 0;
 		uint64_t presentationEpoch = 0;
 		uint64_t lastSubmittedSourceSequence = 0;
+        NearBlackSideFillEpisode submittedFullWidthEpisode;
+        uint64_t submittedFullWidthReceiptSequence = 0;
+        ActivePictureBounds submittedFullWidthNative;
         // Includes submitted presentation handoffs without renewing native AR.
         uint64_t lastSubmittedPresentationSourceSequence = 0;
         // A submitted outward envelope preserves real visible content while
@@ -1508,6 +1546,8 @@ namespace AlphaSourceCrop
 	{
 		SubmittedNativeScopeAnchor previous;
         CropPresentationAdmissionState selectedAdmission;
+        // Context guard only; does not claim an NLS mapping was submitted.
+        bool invalidateFullWidthReceiptForNlsContext = false;
 		ActivePictureBounds nativeCrop;
 		ActivePictureBounds submittedBounds;
 		ActivePictureAuthorityOrigin authorityOrigin = ActivePictureAuthorityOrigin::NATIVE;
@@ -1603,9 +1643,8 @@ namespace AlphaSourceCrop
 		bool blocked = false;
 	};
 
-	// A current confirmed caption may bound an independently trusted picture
-	// during first crop acquisition. The caption supplies extent, never picture
-	// authority; current visible pixels remain a veto on the final envelope.
+	// Retired compatibility input. Subtitle evidence never supplies picture
+	// extent; BuildCaptionBoundedFitAcquisition always returns unavailable.
 	struct CaptionBoundedFitAcquisitionInput
 	{
 		const Input* crop = nullptr;
@@ -1625,9 +1664,8 @@ namespace AlphaSourceCrop
 	CaptionBoundedFitAcquisitionDecision BuildCaptionBoundedFitAcquisition(
 		const CaptionBoundedFitAcquisitionInput& input);
 
-    // A dark full-raster episode may expose only a current guarded native picture
-    // together with the complete current caption extent. This is a presentation
-    // proposal, never picture authority or an admission by itself.
+    // Retired compatibility capsules for diagnostic/replay schemas. Cold caption
+    // acquisition and commit cannot supply movie framing authority.
     struct ColdMaskedCaptionPresentationInput
     {
         const Input* crop = nullptr;
@@ -1667,9 +1705,8 @@ namespace AlphaSourceCrop
     };
     ColdMaskedCaptionPresentationDecision BuildColdMaskedCaptionPresentation(
         const ColdMaskedCaptionPresentationInput& input);
-    // May retain the last submitted translated pose across one exact current
-    // worker gap. The ordinary owner, native-bar and drift certificates still
-    // govern; otherwise the bounded fit remains the safe fallback.
+    // Retired cold-caption handoff. Actual same-size Classic translation uses
+    // the ordinary current native-base translation contract instead.
     Decision RetainColdTranslatedPresentation(
         const ColdMaskedCaptionPresentationDecision& bounded,
         const NearBlackPresentationEpisodeInput& episode,
@@ -1706,7 +1743,7 @@ namespace AlphaSourceCrop
         bool committed = false;
         const char* reason = "selected output did not commit a cold caption owner";
     };
-    // Called only after the selected output actually rendered and submitted.
+    // Legacy packets cannot commit subtitle-derived movie bounds.
     ColdMaskedCaptionCommitDecision CommitColdMaskedCaptionPresentation(
         const ColdMaskedCaptionCommitInput& input);
     struct CaptionConfirmationPresentationAnchor
@@ -2033,15 +2070,34 @@ namespace AlphaSourceCrop
         Decision presentation;
     };
 
+    // Optional observation only. Values are filled by the actual policy path;
+    // a false value before its branch is reached is not an evaluated result.
+    struct UncertainPictureTrace
+    {
+        int exitPath = 0; // 0 early gate, 1 confirmed, 2 cropped fast path, 3 retained
+        bool committedFull = false, anchorCurrent = false;
+        bool submittedEnvelope = false, unresolvedInspection = false;
+        bool retainSubmittedEnvelope = false, currentSampling = false;
+        bool retainedSamplingExtent = false, unconfirmedVerticalFit = false;
+    };
+
     // Final automatic-picture policy, after recovery and admission. Uncertainty
     // cannot invent full-raster authority or acquire an unsubmitted crop.
     UncertainPicturePresentationDecision ResolveUncertainPicturePresentation(
-        const PresentationRecoveryInput& input, const Decision& proposed);
+        const PresentationRecoveryInput& input, const Decision& proposed,
+        UncertainPictureTrace* trace = nullptr);
 
     // Final optional-fill routing shared by the renderer and policy tests.
     // This is presentation only; it cannot publish native geometry or renew authority.
+    // Shared movie-base selection before NLS/fixed/user fill and at final fill.
+    // Subtitle envelopes, readiness and legacy ownership capsules are ignored.
+    bool HasCurrentPublishedMovieGeometry(const Input& crop, uint64_t presentationEpoch);
+    Decision ResolveMoviePresentation(const PresentationRecoveryInput& input,
+        const Decision& proposed);
+
     struct FinalAspectLimitFillInput
     {
+        NearBlackSideFillEpisode nearBlackSideFillEpisode;
         AspectLimitFillInput configured;
         Input crop;
         Decision presentation;

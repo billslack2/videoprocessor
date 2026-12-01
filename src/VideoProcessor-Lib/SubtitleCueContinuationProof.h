@@ -13,6 +13,17 @@ struct SubtitleCueContinuation {
     ActivePictureBounds physicalBase;
     SubtitleBoxResult accepted;
     std::shared_ptr<const SubtitleInkSnapshot> ink;
+    // The acquisition contributes ownership coordinates only. A worker miss
+    // can lose its grouped mask while current raw ink still verifies a stroke.
+    std::shared_ptr<const SubtitleInkSnapshot> acquisitionInk;
+    bool OwnsCurrentSample(int x,int y) const {
+        if(!valid || !ink || x<0 || y<0 || x>=ink->width || y>=ink->height ||
+            size_t(y)>=ink->sourceRows.size())return false;
+        const int sx=x*ink->step,sy=ink->sourceRows[size_t(y)];
+        if(sx<sampledBounds.left || sx>=sampledBounds.right ||
+            sy<sampledBounds.top || sy>=sampledBounds.bottom)return false;
+        return acquisitionInk ? acquisitionInk->Get(x,y,true) && ink->Get(x,y) : ink->Get(x,y,true);
+    }
     SubtitleBoxRect sampledBounds, backingVerifiedBounds;
     int pictureTop=0,pictureBottom=0;
     unsigned samples=0;

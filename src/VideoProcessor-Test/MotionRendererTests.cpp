@@ -221,9 +221,9 @@ struct SubtitlePacketHoldFixture {
     }
     void AssertOldPixels() {
         const auto glyph=g.Read(32,32),picture=g.Read(4,4),cleanup=g.Read(12,44);
-        Assert::IsTrue(glyph[0]>230&&glyph[1]<20&&glyph[2]<20,L"Held packet lost its red glyph");
-        for(int c=0;c<3;++c)Assert::IsTrue(picture[c]>230,L"Caption was pasted onto the new movie picture");
-        for(int c=0;c<3;++c)Assert::IsTrue(cleanup[c]<20,L"Held packet lost its original source cleanup");
+        Assert::IsTrue(glyph[0]>230&&glyph[1]<20&&glyph[2]<20,L"Seed source lost its red glyph");
+        for(int c=0;c<3;++c)Assert::IsTrue(picture[c]>230,L"Seed picture pixels were not preserved");
+        for(int c=0;c<3;++c)Assert::IsTrue(cleanup[c]<20,L"Seed source lost its own cleanup");
     }
     void AssertNewPixels(bool cue=false) {
         const auto glyph=g.Read(32,32),picture=g.Read(4,4),rawCaption=g.Read(12,44);
@@ -236,6 +236,18 @@ struct SubtitlePacketHoldFixture {
 };
 }
 TEST_CLASS(MotionRendererTests){public:
+    TEST_METHOD(SubtitlePreparationBootstrapCompilesWithExplicitMovieDomain) {
+        GpuFixture g;
+        auto params=pl_render_fast_params;params.deinterlace_params=nullptr;
+        SubtitleGeneratedGrayStyle style;style.blurPixels=4;
+        SubtitlePipelinePreparationRequest request(g.input,params,true,style,3);
+        CComPtr<IDXGIDevice> dxgi;CComPtr<IDXGIAdapter> adapter;DXGI_ADAPTER_DESC description{};
+        Assert::IsTrue(SUCCEEDED(g.device->device->QueryInterface(IID_PPV_ARGS(&dxgi))));
+        Assert::IsTrue(SUCCEEDED(dxgi->GetAdapter(&adapter))&&SUCCEEDED(adapter->GetDesc(&description)));
+        request.adapter=description.AdapterLuid;request.featureLevel=g.device->device->GetFeatureLevel();
+        Assert::IsTrue(request.Compile(nullptr),
+            L"production startup Compile must warm composition, cleanup and layer shaders with explicit synthetic movie authority");
+    }
     TEST_METHOD(SubtitlePreparationWarmsCompletePacketMix) {
         GpuFixture g;
         struct Cache { pl_cache value=pl_cache_create(nullptr); ~Cache(){pl_cache_destroy(&value);} } cache;
@@ -326,6 +338,9 @@ TEST_CLASS(MotionRendererTests){public:
                 geometry.source={8+shift,54,55,61};geometry.destination={8+shift,36,55,43};
                 geometry.content=geometry.destination;geometry.pictureCapture=geometry.destination;
                 geometry.generatedCleanup=geometry.source;geometry.glyphLines[0]=geometry.source;
+                // Match the independently declared full-raster bootstrap movie.
+                geometry.acceptedMovie={0,0,64,64};
+                geometry.donorExclusion=geometry.generatedCleanup;geometry.donorFromTop=false;
                 style.blurPixels=radius;
                 style.opacity=shift==0?0.0f:0.75f;
                 style.maxLuminance=shift==0?1.0f:0.25f;
@@ -686,48 +701,40 @@ TEST_CLASS(MotionRendererTests){public:
         }
     }
 
-    TEST_METHOD(SmoothSubtitlePacketHoldKeepsPixelsTogetherAndExpiresWithoutOutputRenewal) {
-        for(bool confirmedNoCue:{false,true}) {
-            SubtitlePacketHoldFixture f;f.Seed();
-            const auto seed=f.g.temporal.ProcessingSnapshot();
-            for(uint64_t sequence=2;sequence<=3;++sequence) {
+
+    TEST_METHOD(MissingSubtitleNeverReplaysMovieAcrossCueFlagModes) {
+        for(bool trial:{false,true}) for(bool confirmedNoCue:{false,true}) {
+            SubtitlePacketHoldFixture f;f.g.temporal.SetCueBoundaryTrial(trial);f.Seed();
+            for(uint64_t sequence=2;sequence<=7;++sequence) {
                 f.Capture(sequence,false,false,1,1,false,24,confirmedNoCue);
                 for(int output=0;output<4;++output) {
                     f.g.temporal.outputPts=double(sequence-1)/24+output*.005;
-                    Assert::IsTrue(f.Select(11,7));
-                    Assert::AreEqual(uint64_t(1),f.g.temporal.SelectedPacketSequence());
-                    Assert::AreEqual(uint64_t(1),f.g.temporal.SelectedSubtitleSequence());
-                    Assert::AreEqual(0.0,f.g.temporal.SelectedPacketPts());
-                    f.Render(11);f.AssertOldPixels();
+                    Assert::IsFalse(f.Select(11,7));
+                    Assert::IsFalse(f.g.temporal.SubtitleFallbackActive());
+                    Assert::AreEqual(sequence,f.g.temporal.FloorPacketSequence());
+                    Assert::AreEqual(sequence,f.g.temporal.SelectedPacketSequence());
+                    Assert::AreEqual(uint64_t(0),f.g.temporal.SelectedSubtitleSequence());
+                    Assert::AreEqual(double(sequence-1)/24,f.g.temporal.SelectedPacketPts(),1e-9);
+                    f.Render(11);f.AssertNewPixels();
                     RendererHdrStatus hdr;Assert::IsTrue(f.g.temporal.HdrStatusSnapshot(hdr));
-                    Assert::AreEqual(uint64_t(1),hdr.sourceSequence);
-                    Assert::AreEqual(seed.sourceRenders,f.g.temporal.ProcessingSnapshot().sourceRenders,
-                        L"Holding a processed packet must not reprocess current source pixels");
+                    Assert::AreEqual(sequence,hdr.sourceSequence);
                 }
             }
-            // Repeated presentations of the second missing source cannot
-            // become a new valid cue or move the original source lease.
-            for(int repeat=0;repeat<12;++repeat) {
-                Assert::IsTrue(f.Select(11,7));f.Render(11);f.AssertOldPixels();
-            }
-            for(uint64_t sequence=4;sequence<=7;++sequence) {
-                f.Capture(sequence,false,false,1,1,false,24,confirmedNoCue);
-                Assert::IsFalse(f.Select(11,7));f.Render(11);f.AssertNewPixels();
-                Assert::AreEqual(uint64_t(0),f.g.temporal.LastSubtitleSequence());
-            }
+            Assert::AreEqual(uint64_t(0),f.g.temporal.ProcessingSnapshot().subtitleFallbackOutputs);
         }
     }
-    TEST_METHOD(SmoothSubtitlePacketHoldReplacesWithNewCueImmediately) {
+
+    TEST_METHOD(NewCurrentCueWinsWithoutReplayingPreviousMovie) {
         SubtitlePacketHoldFixture f;f.Seed();f.Capture(2,false,false);
-        Assert::IsTrue(f.Select(11,7));f.Render(11);f.AssertOldPixels();
+        Assert::IsFalse(f.Select());f.Render(11);f.AssertNewPixels();
         f.Capture(3,true,false,2);
-        Assert::IsFalse(f.Select(11,7));
-        Assert::AreEqual(uint64_t(3),f.g.temporal.SelectedPacketSequence());
+        Assert::IsFalse(f.Select());Assert::AreEqual(uint64_t(3),f.g.temporal.SelectedPacketSequence());
         f.Render(11);f.AssertNewPixels(true);
         Assert::AreEqual(uint64_t(3),f.g.temporal.LastSubtitleSequence());
         f.Capture(4,false,false);
-        Assert::IsTrue(f.Select(11,7));f.Render(11);f.AssertNewPixels(true);
-        Assert::AreEqual(uint64_t(3),f.g.temporal.LastSubtitleSequence());
+        Assert::IsFalse(f.Select());f.Render(11);f.AssertNewPixels();
+        Assert::AreEqual(uint64_t(4),f.g.temporal.SelectedPacketSequence());
+        Assert::AreEqual(uint64_t(0),f.g.temporal.LastSubtitleSequence());
     }
     TEST_METHOD(SmoothSubtitlePacketHoldRequiresProcessedCueAndCurrentGeometry) {
         // A merely captured cue is not a retained processed packet.
@@ -753,8 +760,8 @@ TEST_CLASS(MotionRendererTests){public:
         SubtitlePacketHoldFixture ownerOnly;ownerOnly.Seed();ownerOnly.Capture(2,false,false);
         auto current=ownerOnly.geometry;current.owner=2;current.cleaned=false;
         Assert::IsTrue(ownerOnly.g.temporal.AnnotatePresentation(2,current));
-        Assert::IsTrue(ownerOnly.Select());ownerOnly.Render(11);ownerOnly.AssertOldPixels();
-        Assert::AreEqual(uint64_t(1),ownerOnly.g.temporal.SelectedPacketSequence());
+        Assert::IsFalse(ownerOnly.Select());ownerOnly.Render(11);ownerOnly.AssertNewPixels();
+        Assert::AreEqual(uint64_t(2),ownerOnly.g.temporal.SelectedPacketSequence());
     }
     TEST_METHOD(SmoothSubtitlePacketHoldClearsAtSourceAndHistoryBoundaries) {
         for(int fault=0;fault<8;++fault) {
@@ -813,84 +820,63 @@ TEST_CLASS(MotionRendererTests){public:
         Assert::AreEqual(uint64_t(0),matched.g.temporal.LastSubtitleSequence());
     }
 
-    TEST_METHOD(SmoothSubtitlePacketHoldUsesFrozenHostContractBeforeTargetAcquisition) {
-        for(int fault=0;fault<4;++fault) {
-            SubtitlePacketHoldFixture f;f.geometry.outputContract=101;f.Seed();
-            f.Capture(2,false,false);
+
+    TEST_METHOD(MissingSubtitleUsesCurrentFloorBeforeTargetAcquisition) {
+        for(bool trial:{false,true}) for(int fault=0;fault<4;++fault) {
+            SubtitlePacketHoldFixture f;f.g.temporal.SetCueBoundaryTrial(trial);
+            f.geometry.outputContract=101;f.Seed();f.Capture(2,false,false);
             auto current=f.geometry;current.cleaned=false;
             if(fault==1)current.outputContract=102;
             if(fault==2)current.outputContract=0;
             Assert::IsTrue(f.g.temporal.AnnotatePresentation(2,current));
-            // The host selects its packet before acquiring the swapchain.
-            // Only the mapped crop/rotation and dimensions exist at this point.
             pl_frame provisional{};provisional.crop=f.g.output.crop;
             auto params=SubtitlePacketHoldFixture::Parameters();
             const uint64_t contract=fault==1||fault==3?102:101;
-            const bool held=f.g.temporal.SelectSubtitleFallback(11,7,f.g.input,
-                provisional,params,64,64,contract);
-            if(fault) {
-                Assert::IsFalse(held,L"Fallback crossed the frozen host output contract");
-                Assert::AreEqual(uint64_t(2),f.g.temporal.SelectedPacketSequence());
-                continue;
-            }
-            Assert::IsTrue(held,L"A pre-acquisition target must use the frozen output contract");
             for(int draw=0;draw<8;++draw) {
                 f.g.temporal.outputPts=1./24+draw*.001;
-                Assert::IsTrue(f.g.temporal.SelectSubtitleFallback(11,7,f.g.input,
+                Assert::IsFalse(f.g.temporal.SelectSubtitleFallback(11,7,f.g.input,
                     provisional,params,64,64,contract));
-                // Acquire the real target only after selection, as the host does.
-                f.Render(11);f.AssertOldPixels();
-                Assert::AreEqual(uint64_t(1),f.g.temporal.SelectedPacketSequence());
-                Assert::AreEqual(uint64_t(1),f.g.temporal.SelectedSubtitleSequence());
+                Assert::AreEqual(uint64_t(2),f.g.temporal.SelectedPacketSequence());
+                f.Render(11);f.AssertNewPixels();
                 RendererHdrStatus hdr;Assert::IsTrue(f.g.temporal.HdrStatusSnapshot(hdr));
-                Assert::AreEqual(uint64_t(1),hdr.sourceSequence);
+                Assert::AreEqual(uint64_t(2),hdr.sourceSequence);
             }
         }
     }
-    TEST_METHOD(SmoothSubtitlePacketHoldRemapsOnlyItsOwnedPacketWhenFinalTargetChanges) {
+
+    TEST_METHOD(MissingSubtitleRemapsCurrentFloorWhenFinalTargetChanges) {
         for(bool cropChanged:{false,true}) {
             SubtitlePacketHoldFixture f;f.geometry.outputContract=101;f.Seed();
             f.Capture(2,false,false);const auto before=f.g.temporal.ProcessingSnapshot();
             pl_frame provisional{};provisional.crop=f.g.output.crop;
             auto params=SubtitlePacketHoldFixture::Parameters();
-            Assert::IsTrue(f.g.temporal.SelectSubtitleFallback(11,7,f.g.input,
+            Assert::IsFalse(f.g.temporal.SelectSubtitleFallback(11,7,f.g.input,
                 provisional,params,64,64,101));
-            // Target acquisition/optional output mapping occurs after selection.
-            // Render must remap the retained complete source, never submit black
-            // or combine its subtitle with the current raw movie picture.
             if(cropChanged)f.g.output.crop={0,8,64,56};
             else f.g.output.color.transfer=PL_COLOR_TRC_GAMMA22;
             f.Render(11);
             Assert::AreEqual(before.sourceRenders+1,f.g.temporal.ProcessingSnapshot().sourceRenders);
-            Assert::IsTrue(std::string(f.g.temporal.SubtitleFallbackReason())=="complete-packet-remapped");
-            auto verifyHeld=[&]() {
+            const auto verifyCurrent=[&](uint64_t sequence) {
                 const auto glyph=f.g.Read(32,32),picture=f.g.Read(4,16);
-                const auto cleanup=f.g.Read(12,cropChanged?41:44);
-                Assert::IsTrue(glyph[0]>230&&glyph[1]<20&&glyph[2]<20);
-                for(int c=0;c<3;++c){Assert::IsTrue(picture[c]>230);Assert::IsTrue(cleanup[c]<20);}
-                Assert::AreEqual(uint64_t(1),f.g.temporal.SelectedPacketSequence());
-                Assert::AreEqual(uint64_t(1),f.g.temporal.SelectedSubtitleSequence());
+                for(int c=0;c<3;++c){Assert::IsTrue(glyph[c]<20);Assert::IsTrue(picture[c]<20);}
+                Assert::AreEqual(sequence,f.g.temporal.SelectedPacketSequence());
+                Assert::AreEqual(uint64_t(0),f.g.temporal.SelectedSubtitleSequence());
                 RendererHdrStatus hdr;Assert::IsTrue(f.g.temporal.HdrStatusSnapshot(hdr));
-                Assert::AreEqual(uint64_t(1),hdr.sourceSequence);
+                Assert::AreEqual(sequence,hdr.sourceSequence);
             };
-            verifyHeld();provisional.crop=f.g.output.crop;
+            verifyCurrent(2);provisional.crop=f.g.output.crop;
             for(int repeat=0;repeat<6;++repeat) {
-                Assert::IsTrue(f.g.temporal.SelectSubtitleFallback(11,7,f.g.input,
+                Assert::IsFalse(f.g.temporal.SelectSubtitleFallback(11,7,f.g.input,
                     provisional,params,64,64,101));
-                f.Render(11);verifyHeld();
+                f.Render(11);verifyCurrent(2);
                 Assert::AreEqual(before.sourceRenders+1,f.g.temporal.ProcessingSnapshot().sourceRenders);
             }
-            f.Capture(3,false,false);
-            Assert::IsTrue(f.g.temporal.SelectSubtitleFallback(11,7,f.g.input,
-                provisional,params,64,64,101));f.Render(11);verifyHeld();
-            f.Capture(4,false,false);
-            Assert::IsFalse(f.g.temporal.SelectSubtitleFallback(11,7,f.g.input,
-                provisional,params,64,64,101));f.Render(11);
-            const auto expired=f.g.Read(32,32),picture=f.g.Read(4,16);
-            for(int c=0;c<3;++c){Assert::IsTrue(expired[c]<20);Assert::IsTrue(picture[c]<20);}
-            Assert::AreEqual(uint64_t(0),f.g.temporal.LastSubtitleSequence());
-            RendererHdrStatus hdr;Assert::IsTrue(f.g.temporal.HdrStatusSnapshot(hdr));
-            Assert::AreEqual(uint64_t(4),hdr.sourceSequence);
+            for(uint64_t sequence=3;sequence<=4;++sequence) {
+                f.Capture(sequence,false,false);
+                Assert::IsFalse(f.g.temporal.SelectSubtitleFallback(11,7,f.g.input,
+                    provisional,params,64,64,101));
+                f.Render(11);verifyCurrent(sequence);
+            }
         }
     }
     TEST_METHOD(SmoothSubtitlePacketHoldRejectsChangedProcessedOutputContract) {
@@ -1099,6 +1085,136 @@ TEST_CLASS(MotionRendererTests){public:
         Assert::IsTrue(blue[2]>200&&blue[0]<20);
         Assert::AreEqual(uint64_t(1),g.temporal.ProcessingSnapshot().sourceRenders);
     }
+#if defined(VP_LIBPLACEBO_BETA)
+    TEST_METHOD(DispatchTraceReportsUnknownAndSourceOverflow) {
+        DeadlineDispatchTrace trace;
+        const char* steps[]={"peak detection"};
+        pl_shader_info_t shader{};shader.steps=steps;shader.num_steps=1;
+        pl_dispatch_info pass{};pass.shader=&shader;pass.last=42;
+        pl_render_info info{};info.pass=&pass;info.stage=PL_RENDER_STAGE_FRAME;info.index=0;
+        trace.currentSource=77;trace.currentSignature=707;trace.currentInputSignature=708;
+        trace.currentField=DeadlineDispatchTrace::ProgressiveField;
+        for(unsigned i=0;i<9;++i)DeadlineDispatchTrace::Observe(&trace,&info);
+        Assert::AreEqual(9u,trace.frameCount);Assert::AreEqual(1u,trace.frameOverflow);
+        Assert::AreEqual(9u,trace.peakCount);Assert::AreEqual(1u,trace.peakOverflow);
+        Assert::AreEqual(0u,trace.peakUnknown);
+        Assert::AreEqual(uint64_t(77),trace.peakSources[0]);
+        Assert::AreEqual(uint64_t(707),trace.peakSignatures[0]);
+        Assert::AreEqual(uint64_t(708),trace.peakInputSignatures[0]);
+        Assert::AreEqual(DeadlineDispatchTrace::ProgressiveField,trace.peakFields[0]);
+        Assert::AreEqual(uint64_t(707),trace.frameSignatures[0]);
+        Assert::AreEqual(uint64_t(708),trace.frameInputSignatures[0]);
+        Assert::AreEqual(DeadlineDispatchTrace::ProgressiveField,trace.frameFields[0]);
+        Assert::AreEqual(uint64_t(42),trace.peakLatestAvailableNs);
+        DeadlineDispatchTrace::Observe(&trace,nullptr);
+        Assert::AreEqual(1u,trace.missingInfo);
+        DeadlineDispatchTrace nested;
+        DeadlineDispatchTrace::SourceTag outer{&nested,10,100,101,0},inner{&nested,20,200,201,1};
+        pl_frame first{},second{};first.user_data=&outer;second.user_data=&inner;
+        Assert::IsTrue(DeadlineDispatchTrace::SourceTag::Acquire(nullptr,&first));
+        Assert::IsTrue(DeadlineDispatchTrace::SourceTag::Acquire(nullptr,&second));
+        DeadlineDispatchTrace::Observe(&nested,&info);
+        Assert::AreEqual(uint64_t(20),nested.peakSources[0]);
+        Assert::AreEqual(uint64_t(200),nested.peakSignatures[0]);
+        Assert::AreEqual(uint64_t(201),nested.peakInputSignatures[0]);
+        Assert::AreEqual(1,nested.peakFields[0]);
+        DeadlineDispatchTrace::SourceTag::Release(nullptr,&second);
+        DeadlineDispatchTrace::Observe(&nested,&info);
+        Assert::AreEqual(uint64_t(10),nested.peakSources[1]);
+        Assert::AreEqual(uint64_t(100),nested.peakSignatures[1]);
+        Assert::AreEqual(uint64_t(101),nested.peakInputSignatures[1]);
+        Assert::AreEqual(0,nested.peakFields[1]);
+        DeadlineDispatchTrace::SourceTag::Release(nullptr,&first);
+        DeadlineDispatchTrace::Observe(&nested,&info);
+        Assert::AreEqual(1u,nested.peakUnknown);
+        Assert::AreEqual(uint64_t(0),nested.peakSignatures[2]);
+        Assert::AreEqual(uint64_t(0),nested.peakInputSignatures[2]);
+        Assert::AreEqual(DeadlineDispatchTrace::UnknownField,nested.peakFields[2]);
+        // Invalid callback order must never be attributed to a source.
+        Assert::IsTrue(DeadlineDispatchTrace::SourceTag::Acquire(nullptr,&first));
+        Assert::IsTrue(DeadlineDispatchTrace::SourceTag::Acquire(nullptr,&second));
+        DeadlineDispatchTrace::SourceTag::Release(nullptr,&first);
+        DeadlineDispatchTrace::Observe(&nested,&info);
+        Assert::AreEqual(1u,nested.tagMismatch);
+        Assert::AreEqual(2u,nested.peakUnknown);
+        for(int i=0;i<9;++i)nested.AddCandidate(uint64_t(i+1));
+        Assert::AreEqual(size_t(8),nested.candidateCount);
+        Assert::AreEqual(1u,nested.candidateOverflow);
+        for(uint64_t i=0;i<9;++i)
+            nested.AddCandidateDetail(i+1,i+100,i+200,i+300,DeadlineDispatchTrace::ProgressiveField,
+                double(i)/10.0,i==1?DeadlineDispatchTrace::CandidateStatus::IncompatibleGeometry:
+                DeadlineDispatchTrace::CandidateStatus::Admitted);
+        Assert::AreEqual(size_t(8),nested.candidateDetailCount);
+        Assert::AreEqual(1u,nested.candidateDetailOverflow);
+        Assert::AreEqual(uint64_t(2),nested.candidateDetails[1].source);
+        Assert::AreEqual(uint64_t(101),nested.candidateDetails[1].packetSignature);
+        Assert::AreEqual(uint64_t(201),nested.candidateDetails[1].inputSignature);
+        Assert::AreEqual(uint64_t(301),nested.candidateDetails[1].mixSignature);
+        Assert::IsTrue(nested.candidateDetails[1].status==DeadlineDispatchTrace::CandidateStatus::IncompatibleGeometry);
+        TemporalRenderer empty;
+        Assert::IsFalse(empty.DescribePacket(1).found);
+    }
+    TEST_METHOD(PeakDispatchTraceIdentifiesSourceAndCacheReuse) {
+        for (const bool complete : {false,true}) {
+            GpuFixture g;
+            MotionConfig::Settings settings;
+            settings.smoothMotion="always";
+            settings.mixer="linear";
+            settings.deinterlace="off";
+            auto source=g.cleanInput;
+            source.color=pl_color_space_hdr10;
+            for (uint64_t sequence=1;sequence<=2;++sequence) {
+                g.UploadComposition(false,0);
+                g.temporal.Begin(settings,24,60,false,0,1,sequence,double(sequence-1)/24,false,complete);
+                Assert::IsTrue(complete?
+                    g.temporal.CaptureCompleteComposition(g.device->gpu,source,sequence,true):
+                    g.temporal.Capture(g.device->gpu,source,sequence));
+            }
+            auto params=pl_render_default_params;
+            params.deband_params=nullptr;
+            params.dither_params=nullptr;
+            params.peak_detect_params=&pl_peak_detect_high_quality_params;
+            unsigned chained=0;
+            DeadlineDispatchTrace fresh;
+            fresh.downstream=[](void* value,const pl_render_info*) { ++*static_cast<unsigned*>(value); };
+            fresh.downstreamData=&chained;
+            params.info_callback=DeadlineDispatchTrace::Observe;
+            params.info_priv=&fresh;
+            g.temporal.outputPts=.5/24;
+            Assert::IsTrue(g.temporal.Render(g.renderer,source,g.output,params,1,&fresh));
+            Assert::AreEqual(2u,fresh.peakCount,L"Both new contributors should dispatch HDR peak detection");
+            Assert::AreEqual(uint64_t(1),fresh.peakSources[0]);
+            Assert::AreEqual(uint64_t(2),fresh.peakSources[1]);
+            Assert::AreEqual(0u,fresh.peakUnknown);
+            Assert::AreEqual(0u,fresh.tagMismatch);
+            Assert::AreEqual(size_t(2),fresh.candidateCount);
+            Assert::AreEqual(size_t(2),fresh.candidateDetailCount);
+            for(size_t i=0;i<2;++i) {
+                Assert::AreEqual(uint64_t(i+1),fresh.candidateDetails[i].source);
+                Assert::AreEqual(DeadlineDispatchTrace::ProgressiveField,fresh.candidateDetails[i].field);
+                Assert::IsTrue(fresh.candidateDetails[i].packetSignature!=0);
+                Assert::AreEqual(fresh.candidateDetails[i].packetSignature,fresh.peakSignatures[i]);
+                Assert::AreEqual(fresh.candidateDetails[i].inputSignature,fresh.peakInputSignatures[i]);
+                Assert::AreEqual(DeadlineDispatchTrace::ProgressiveField,fresh.peakFields[i]);
+                Assert::IsTrue(fresh.candidateDetails[i].status==DeadlineDispatchTrace::CandidateStatus::Admitted);
+            }
+            if(complete) {
+                Assert::AreEqual(2u,fresh.candidateTagged);
+                Assert::AreEqual(0u,fresh.candidateUntagged);
+            }
+            Assert::IsTrue(chained>0 && chained==fresh.callbackCount,L"Existing callback was not chained");
+            const auto instrumentedPixel=g.Read(32,32);
+            DeadlineDispatchTrace reused;
+            params.info_priv=&reused;
+            Assert::IsTrue(g.temporal.Render(g.renderer,source,g.output,params,1,&reused));
+            Assert::AreEqual(0u,reused.peakCount,L"Reused contributors dispatched HDR peak detection again");
+            params.info_callback=nullptr;
+            params.info_priv=nullptr;
+            Assert::IsTrue(g.temporal.Render(g.renderer,source,g.output,params,1));
+            Assert::IsTrue(instrumentedPixel==g.Read(32,32),L"Tracing changed rendered pixels");
+        }
+    }
+#endif
     TEST_METHOD(HdrToneMappedSourceIsReusedAtOutputRate) {
         GpuFixture g;g.CreateP010AlternatingChroma();
         MotionConfig::Settings settings;settings.smoothMotion="always";settings.deinterlace="off";
@@ -1597,6 +1713,202 @@ TEST_CLASS(MotionRendererTests){public:
         const auto blue=g.Draw();
         Assert::AreEqual(uint64_t(3),g.temporal.LastSubtitleSequence());
         Assert::IsTrue(blue[2]>230&&blue[0]<20&&blue[1]<20,L"Opaque blue glyph did not replace the old cue");
+    }
+    // The reference path blends complete pictures, including their glyphs.
+    // The trial may use the scheduled floor only at a proven/unknown cue edge;
+    // equal current evidence must keep ordinary picture interpolation.
+    TEST_METHOD(CueBoundaryTrialUsesScheduledPictureAndKeepsStableCueMix) {
+        constexpr double sourceHz=24000.0/1001.0,displayHz=59.951;
+        using Evidence=TemporalRenderer::CueMixEvidence;
+        using Status=Evidence::Status;
+        // disappearance, appearance, different cues, unchanged cue,
+        // same association ID with different glyphs, UNKNOWN, absent/absent,
+        // changed placement, changed context, incomplete glyph evidence.
+        GpuFixture g;
+        for(int scenario=0;scenario<10;++scenario)for(bool trial:{false,true}) {
+            if(!trial&&scenario>3)continue; // representative old-path controls
+            // Discard packet, temporal and peak history between cases while
+            // retaining this device's compiled shader programs.
+            g.temporal.ResetHistoryAfterSourceGap();
+            g.temporal.SetCueBoundaryTrial(trial);
+            const auto before=g.temporal.ProcessingSnapshot();
+            MotionConfig::Settings settings;
+            settings.smoothMotion="always";settings.mixer="linear";settings.deinterlace="off";
+            TemporalRenderer::PresentationGeometry pose{};
+            pose.valid=true;pose.cleaned=true;pose.visibleSafe=true;
+            pose.familyBase=pose.sourceCrop=pose.verifiedVisible={0,0,64,64};
+            pose.viewportEpoch=1;pose.owner=1;
+            for(uint64_t sequence=1;sequence<=2;++sequence) {
+                const bool first=sequence==1;
+                const bool cue=scenario==0?first:scenario==1?!first:scenario==6?false:true;
+                const bool blue=scenario==2&&!first || scenario==4&&!first;
+                std::vector<float> picture(64*64*4);
+                for(int y=0;y<64;++y)for(int x=0;x<64;++x) {
+                    const size_t offset=(y*64+x)*4;
+                    if(x<16)picture[offset+(first?0:2)]=1.0f; // source-owned motion sentinel
+                    if(cue&&x>=24&&x<40&&y>=24&&y<40)picture[offset+(blue?2:0)]=1.0f;
+                    picture[offset+3]=1.0f;
+                }
+                g.UploadFloatPixels(g.clean,picture);
+                g.temporal.Begin(settings,sourceHz,displayHz,false,0,1,sequence,
+                    double(sequence-1)/sourceHz,false,true);
+                Assert::IsTrue(g.temporal.CaptureCompleteComposition(g.device->gpu,g.cleanInput,sequence,cue));
+                Assert::IsTrue(g.temporal.AnnotatePresentation(sequence,pose));
+                Evidence evidence{};evidence.contextFingerprint=(scenario==8&&!first)?43:42;
+                evidence.status=cue?Status::Present:Status::ConfirmedAbsent;
+                if(scenario==5 && !first)evidence.status=Status::Unknown;
+                if(cue) {
+                    evidence.cue=(scenario==2&&!first)?2:1;
+                    evidence.glyphFingerprint=(scenario==9&&!first)?0:(blue?200:100);
+                    evidence.placementFingerprint=(scenario==7&&!first)?301:300;
+                }
+                if(trial)Assert::IsTrue(g.temporal.AnnotateCueMixEvidence(sequence,evidence));
+            }
+            g.temporal.outputPts=.5/sourceHz;
+            Assert::AreEqual(uint64_t(1),g.temporal.FloorPacketSequence());
+            const auto glyph=g.Draw(),background=g.Read(4,4);
+            const bool boundary=scenario!=3&&scenario!=6;
+            if(trial && boundary) {
+                Assert::IsTrue(background[0]>230&&background[2]<20,
+                    L"Boundary output must use the scheduled floor picture, not a mixed or older picture");
+                if(scenario==1)Assert::IsTrue(glyph[0]<20&&glyph[2]<20,L"Cue appeared before the scheduled floor");
+                else Assert::IsTrue(glyph[0]>230&&glyph[2]<20,L"Selected cue must not blend with a different or missing cue");
+            } else {
+                Assert::IsTrue(background[0]>20&&background[0]<240&&background[2]>20&&background[2]<240,
+                    L"Reference or same-cue outputs must retain source-picture mixing");
+                if(scenario==3)Assert::IsTrue(glyph[0]>230&&glyph[2]<20,L"Unchanged cue lost opacity");
+                if(!trial && (scenario==0||scenario==1))Assert::IsTrue(glyph[0]>20&&glyph[0]<240,
+                    L"Reference cue edge did not preserve its characterized fade");
+                if(!trial && (scenario==2||scenario==4))Assert::IsTrue(glyph[0]>20&&glyph[0]<240&&glyph[2]>20&&glyph[2]<240,
+                    L"Reference different glyphs did not preserve the expected blend");
+            }
+            if(trial) {
+                const auto stats=g.temporal.ProcessingSnapshot();
+                if(boundary)Assert::IsTrue(stats.cueTrialFloorOnlyChanged+stats.cueTrialFloorOnlyUnknown+
+                    stats.cueTrialFloorOnlyContext>before.cueTrialFloorOnlyChanged+
+                    before.cueTrialFloorOnlyUnknown+before.cueTrialFloorOnlyContext,L"No cue-edge decision recorded");
+                else Assert::IsTrue(stats.cueTrialMixedOutputs>before.cueTrialMixedOutputs,
+                    L"Same-cue/empty picture mix was suppressed");
+            }
+        }
+    }
+    TEST_METHOD(CueTrialRetainsScheduledFloorWhenRadiusAndGeometryExcludeAllCandidates) {
+        constexpr double sourceHz=24000.0/1001.0, displayHz=59.951;
+        for(bool trial:{false,true}) {
+            GpuFixture g;g.temporal.SetCueBoundaryTrial(trial);
+            MotionConfig::Settings settings;
+            settings.smoothMotion="always";settings.mixer="linear";settings.deinterlace="off";
+            for(uint64_t sequence=1;sequence<=2;++sequence) {
+                std::vector<float> pixels(64*64*4);
+                for(size_t i=0;i<pixels.size();i+=4) {
+                    pixels[i+(sequence==1?0:2)]=1.0f;pixels[i+3]=1.0f;
+                }
+                g.UploadFloatPixels(g.clean,pixels);
+                // 2.4 source intervals is below the 2.5-interval history
+                // reset threshold, but large enough to put the floor outside
+                // linear's temporal radius at the chosen output PTS.
+                const double pts=(sequence==1?0.0:2.4/sourceHz);
+                g.temporal.Begin(settings,sourceHz,displayHz,false,0,1,sequence,pts,false,true);
+                Assert::IsTrue(g.temporal.CaptureCompleteComposition(g.device->gpu,g.cleanInput,sequence,false));
+                TemporalRenderer::PresentationGeometry pose{};
+                pose.valid=true;pose.cleaned=true;pose.visibleSafe=true;pose.viewportEpoch=1;pose.owner=1;
+                pose.familyBase=sequence==1?pl_rect2d{0,0,64,64}:pl_rect2d{0,2,64,62};
+                pose.sourceCrop=pose.verifiedVisible={0,0,64,64};
+                Assert::IsTrue(g.temporal.AnnotatePresentation(sequence,pose));
+            }
+            g.temporal.outputPts=1.4/sourceHz;
+            Assert::AreEqual(uint64_t(1),g.temporal.FloorPacketSequence());
+            Assert::AreEqual(uint64_t(1),g.temporal.SelectedPacketSequence());
+            auto params=pl_render_default_params;params.dither_params=nullptr;
+            params.deband_params=nullptr;params.peak_detect_params=nullptr;
+            const bool rendered=g.temporal.Render(g.renderer,g.input,g.output,params);
+            if(!trial) {
+                Assert::IsFalse(rendered,L"Reference behavior changed for the empty admitted set");
+            } else {
+                Assert::IsTrue(rendered,L"Trial failed to draw the scheduled floor after geometry rejection");
+                const auto pixel=g.Read(32,32);
+                Assert::IsTrue(pixel[0]>230&&pixel[2]<20,L"Trial drew a future picture instead of the floor");
+                Assert::IsTrue(g.temporal.ProcessingSnapshot().cueTrialFloorOnlyNoAdmissible>0);
+            }
+        }
+    }
+    TEST_METHOD(CueBoundaryEvidenceRejectsLateContradictoryAndDuplicateAnnotations) {
+        using Evidence=TemporalRenderer::CueMixEvidence;
+        using Status=Evidence::Status;
+        GpuFixture g;g.temporal.SetCueBoundaryTrial(true);
+        MotionConfig::Settings settings;
+        settings.smoothMotion="always";settings.mixer="linear";settings.deinterlace="off";
+        Evidence present{};present.status=Status::Present;present.cue=1;
+        present.glyphFingerprint=2;present.placementFingerprint=3;present.contextFingerprint=4;
+        Evidence absent{};absent.status=Status::ConfirmedAbsent;absent.contextFingerprint=4;
+        g.UploadComposition(false,1);
+        g.temporal.Begin(settings,24000.0/1001.0,59.951,false,0,1,1,0,false,true);
+        Assert::IsTrue(g.temporal.CaptureCompleteComposition(g.device->gpu,g.cleanInput,1,true));
+        Assert::IsFalse(g.temporal.AnnotateCueMixEvidence(2,present),L"Future evidence attached to an old packet");
+        Assert::IsFalse(g.temporal.AnnotateCueMixEvidence(1,absent),L"Present cue was annotated absent");
+        Assert::IsTrue(g.temporal.AnnotateCueMixEvidence(1,present));
+        Assert::IsFalse(g.temporal.AnnotateCueMixEvidence(1,present),L"Immutable evidence was overwritten");
+        g.temporal.SetCueBoundaryTrial(true);
+        Assert::IsFalse(g.temporal.AnnotateCueMixEvidence(1,present),L"Idempotent setter reset evidence");
+        g.temporal.Begin(settings,24000.0/1001.0,59.951,false,0,1,2,1001.0/24000.0,false,true);
+        Assert::IsTrue(g.temporal.CaptureCompleteComposition(g.device->gpu,g.cleanInput,2,false));
+        Assert::IsFalse(g.temporal.AnnotateCueMixEvidence(1,present),L"Late worker evidence changed old history");
+        Assert::IsFalse(g.temporal.AnnotateCueMixEvidence(2,present),L"Absent cue was annotated present");
+        Assert::IsTrue(g.temporal.AnnotateCueMixEvidence(2,absent));
+        g.temporal.SetCueBoundaryTrial(false);g.temporal.SetCueBoundaryTrial(true);
+        Assert::IsFalse(g.temporal.AnnotateCueMixEvidence(2,absent),L"Mode toggle resurrected stale proof");
+    }
+    TEST_METHOD(CueBoundaryTrialDoesNotReplayOldMovieWhileSubtitleIsAbsentOrUnknown) {
+        for(bool confirmedNoCue:{false,true}) {
+            SubtitlePacketHoldFixture f;
+            f.g.temporal.SetCueBoundaryTrial(true);
+            const auto capture=[&](uint64_t source,bool cue,bool oldScene) {
+                std::vector<float> picture(64*64*4),layer(64*64*4);
+                for(int y=0;y<64;++y)for(int x=0;x<64;++x) {
+                    const size_t o=(y*64+x)*4;
+                    picture[o]=picture[o+1]=picture[o+2]=oldScene?1.0f:0.0f;
+                    picture[o+3]=1.0f;
+                    if(x>=8&&x<16&&y>=40&&y<48) {
+                        picture[o]=picture[o+2]=0;picture[o+1]=oldScene?0.0f:1.0f;
+                    }
+                    if(cue&&x>=24&&x<40&&y>=24&&y<40) {
+                        layer[o]=1.0f;layer[o+3]=1.0f;
+                    }
+                    // Three binary channels encode this source's identity in
+                    // movie pixels, independently of packet metadata.
+                    if(x>=48&&x<56&&y>=8&&y<16)for(int c=0;c<3;++c)
+                        picture[o+c]=(source&(1u<<c))?1.0f:0.0f;
+                }
+                f.g.Upload(0);f.g.UploadFloatPixels(f.g.clean,picture);f.g.UploadFloatPixels(f.g.layer,layer);
+                f.g.temporal.Begin(f.settings,24000.0/1001.0,59.951,false,0,1,source,
+                    double(source-1)/(24000.0/1001.0),false,true);
+                Assert::IsTrue(f.g.temporal.CaptureComposition(f.g.device->gpu,f.g.cleanInput,
+                    cue?f.g.layer:nullptr,source,{24,24,40,40}));
+                auto pose=f.geometry;pose.cleaned=cue||confirmedNoCue;
+                Assert::IsTrue(f.g.temporal.AnnotatePresentation(source,pose));
+                f.g.temporal.outputPts=double(source-1)/(24000.0/1001.0);
+            };
+            capture(1,true,true);
+            Assert::IsFalse(f.Select(11,7));f.Render(11);f.AssertOldPixels();
+            uint64_t lastSubmitted=1;
+            for(uint64_t source=2;source<=6;++source) {
+                capture(source,false,false);
+                for(int repeat=0;repeat<2;++repeat) {
+                    f.g.temporal.outputPts=double(source-1)/(24000.0/1001.0)+repeat*.005;
+                    Assert::IsFalse(f.Select(),L"Optional subtitle evidence selected an old complete movie picture");
+                    Assert::AreEqual(source,f.g.temporal.FloorPacketSequence());
+                    const auto selected=f.g.temporal.SelectedPacketSequence();
+                    Assert::AreEqual(source,selected,L"Output did not select its scheduled temporal floor");
+                    Assert::IsTrue(selected>=lastSubmitted,L"Selected source moved backward");
+                    f.Render(11);f.AssertNewPixels();
+                    const auto marker=f.g.Read(52,12);
+                    for(int c=0;c<3;++c)Assert::IsTrue((source&(1u<<c))?marker[c]>230:marker[c]<20,
+                        L"Rendered movie pixel marker came from a different source");
+                    lastSubmitted=selected;
+                }
+            }
+            Assert::AreEqual(uint64_t(0),f.g.temporal.ProcessingSnapshot().subtitleFallbackOutputs);
+        }
     }
     TEST_METHOD(CompositionSnapshotsSurviveTextureReuseAndDuplicateCapture){
         GpuFixture g;MotionConfig::Settings settings;settings.smoothMotion="always";

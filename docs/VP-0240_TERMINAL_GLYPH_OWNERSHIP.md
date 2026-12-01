@@ -1,0 +1,9 @@
+# Current terminal glyph ownership on black backing
+
+The November 29 private native capture contains a missed two-line cue: "Remember what you told me / about your mother and the Sand People?" The worker finds both lines, but strict current-pixel verification rejects an unowned sample at 2828,1828 (luma 51), then a bright sample at 2832,1828 (luma 568) if native fringe recovery is enabled. The accepted movie remains 0,276-3840,1884.
+
+The detector already finds the question-mark component at 2828,1825-2861,1879: 650 current pixels, complete, attached to the selected line extent, with a 9px terminal extension. Its selected line crosses the picture boundary. The terminal ownership certificate previously required the whole line to be in an encoded bar, so native capture bounds included this character while the owned-ink mask omitted it. The downstream proof correctly refused to treat those bright pixels as black backing.
+
+Remove only that all-in-bar predicate. Existing picture-side reads still require a valid current finite backing interior. Retain the bounded terminal extension, shape/density, learned palette, readable two-pixel dark ring, unique-line ownership and shared 65536-sample worker budget. Do not relax the downstream proof or change accepted AR, movie framing, HDR, local background drawing, queues or presentation waits.
+
+Baseline private replay rejected 64/64 retained frames; the isolated correction accepted 64/64 with the original strict proof. The private replay test reads external capture files through VP_NATIVE_TERMINAL_REPLAY; no movie pixels are committed. Keep synthetic detector-to-worker coverage as well, because a hand-authored owned mask cannot catch this publication omission. Full live motion and scanout qualification remain separate from a paused native replay.

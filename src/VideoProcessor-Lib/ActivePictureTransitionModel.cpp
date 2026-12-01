@@ -396,16 +396,14 @@ ActivePicturePublicationAdmission ActivePictureTransitionModel::StableRetentionA
 	if (WithinStableGeometryDeadband(m_stable, bounds))
 		return ActivePicturePublicationAdmission::STABLE_GEOMETRY_RETAINED;
 
-	// A contained inset cannot hide new picture outside the accepted frame.
-	// Keep the established format through small AR drift or proportional
-	// zoom-out. Outward growth, translations, and full-raster evidence retain
-	// their normal admission and current-pixel visibility paths.
-	if (m_stableClassification != ActivePictureClassification::BAR_CROP_TRUSTED ||
-		classification != ActivePictureClassification::BAR_CROP_TRUSTED ||
+	// The established aspect has one publication gate, irrespective of whether
+	// the candidate moves inward, outward or reaches the full raster. Compare
+	// against the accepted pixels, never the previous raw observation, so noise
+	// cannot accumulate into a new format through a series of small steps.
+	if ((classification != ActivePictureClassification::BAR_CROP_TRUSTED &&
+		 classification != ActivePictureClassification::FULL_RASTER_TRUSTED) ||
 		bounds.rasterWidth != m_stable.rasterWidth ||
-		bounds.rasterHeight != m_stable.rasterHeight ||
-		bounds.left < m_stable.left || bounds.top < m_stable.top ||
-		bounds.right > m_stable.right || bounds.bottom > m_stable.bottom)
+		bounds.rasterHeight != m_stable.rasterHeight)
 		return ActivePicturePublicationAdmission::ACCEPTED;
 	const int width = bounds.right - bounds.left;
 	const int height = bounds.bottom - bounds.top;
@@ -413,10 +411,20 @@ ActivePicturePublicationAdmission ActivePictureTransitionModel::StableRetentionA
 	const int stableHeight = m_stable.bottom - m_stable.top;
 	if (width <= 0 || height <= 0 || stableWidth <= 0 || stableHeight <= 0)
 		return ActivePicturePublicationAdmission::ACCEPTED;
+	// Cached aspectRatio can be temporally smoothed; dimensions are authoritative.
+	const double relativeAspect = static_cast<double>(width) * stableHeight /
+		(static_cast<double>(height) * stableWidth);
+	const double aspectChangePercent = std::abs(relativeAspect - 1.0) * 100.0;
+	if (aspectChangePercent > 1e-9 && aspectChangePercent <= STABLE_ASPECT_DEADBAND_PERCENT + 1e-9)
+		return ActivePicturePublicationAdmission::STABLE_ASPECT_RETAINED;
 	// A fully contained inset may be an inner composition. Replacing an
 	// established crop requires current opposing matte on both measured axes.
 	// The candidate still goes through ordinary temporal confirmation.
-	if (bounds.left > 0 && bounds.top > 0 &&
+	if (m_stableClassification == ActivePictureClassification::BAR_CROP_TRUSTED &&
+		classification == ActivePictureClassification::BAR_CROP_TRUSTED &&
+		bounds.left >= m_stable.left && bounds.top >= m_stable.top &&
+		bounds.right <= m_stable.right && bounds.bottom <= m_stable.bottom &&
+		bounds.left > 0 && bounds.top > 0 &&
 		bounds.right < bounds.rasterWidth &&
 		bounds.bottom < bounds.rasterHeight)
 	{
@@ -424,12 +432,7 @@ ActivePicturePublicationAdmission ActivePictureTransitionModel::StableRetentionA
 			? ActivePicturePublicationAdmission::ACCEPTED
 			: ActivePicturePublicationAdmission::CONTAINED_COMPOSITION_RETAINED;
 	}
-	// Derive aspect from pixels: cached aspectRatio can be temporally smoothed.
-	const double relativeAspect = static_cast<double>(width) * stableHeight /
-		(static_cast<double>(height) * stableWidth);
-	return std::abs(relativeAspect - 1.0) * 100.0 <= STABLE_ASPECT_DEADBAND_PERCENT
-		? ActivePicturePublicationAdmission::STABLE_ASPECT_RETAINED
-		: ActivePicturePublicationAdmission::ACCEPTED;
+	return ActivePicturePublicationAdmission::ACCEPTED;
 }
 
 bool ActivePictureTransitionModel::RetainsIncompleteInwardFormat(
@@ -1021,6 +1024,24 @@ ActivePictureTransitionModel::CommitCandidate(
 	const ActivePictureObservation& observation,
 	const char* reason)
 {
+	// Every publication route uses the same established-aspect admission,
+	// including spatial cuts and remembered/queued shortcuts that commit before
+	// ordinary candidate confirmation. No route can ratchet the reference.
+	const auto admission = StableRetentionAdmission(m_candidate,
+		m_candidateClassification, &observation.axisEvidence);
+	if (m_hasStable && !m_candidate.SameRectangleAndAxes(m_stable) &&
+		admission != ActivePicturePublicationAdmission::ACCEPTED)
+	{
+		ClearCandidate();
+		ActivePictureTransitionDecision held;
+		held.state = ActivePictureTransitionState::STABLE;
+		held.stable = true;
+		held.bounds = held.stableBounds = m_stable;
+		held.authoritativeClassification = m_stableClassification;
+		held.authorityOrigin = held.stableAuthorityOrigin = m_stableOrigin;
+		held.reason = ActivePicturePublicationAdmissionName(admission);
+		return held;
+	}
 	if (m_candidateOrigin == ActivePictureAuthorityOrigin::SPARSE_TRANSITION_EXPERIMENT &&
 		(!ValidSparseTransitionObservation(observation) || !SameSparseCandidateProof(observation)))
 	{
@@ -1283,14 +1304,15 @@ ActivePictureTransitionDecision ActivePictureTransitionModel::Observe(
 		decision.reason = "exact native evidence verified experimental geometry";
 		return decision;
 	}
-	// History and look-ahead must obey the same retention policy as live
-	// evidence. Test the remembered contract, not its noisy raw recurrence.
-	const auto retention = matchesRecentTrusted
-		? StableRetentionAdmission(recentTrustedBounds, recentTrustedClassification,
-			HasCropAuthority(observation) ? &observation.axisEvidence : nullptr)
-		: (HasCropAuthority(observation)
-			? StableRetentionAdmission(observation.bounds, observation.classification, &observation.axisEvidence)
-			: ActivePicturePublicationAdmission::ACCEPTED);
+	// History can corroborate a current candidate, but cannot substitute nearby
+	// coordinates that cross the minimum-change gate when the measured pixels do
+	// not. Check current authoritative pixels before its canonical history entry.
+	auto retention = HasCropAuthority(observation)
+		? StableRetentionAdmission(observation.bounds, observation.classification, &observation.axisEvidence)
+		: ActivePicturePublicationAdmission::ACCEPTED;
+	if (retention == ActivePicturePublicationAdmission::ACCEPTED && matchesRecentTrusted)
+		retention = StableRetentionAdmission(recentTrustedBounds, recentTrustedClassification,
+			HasCropAuthority(observation) ? &observation.axisEvidence : nullptr);
 	if (retention != ActivePicturePublicationAdmission::ACCEPTED)
 	{
 		const bool geometryMoved = !SameBounds(m_stable,
@@ -1305,7 +1327,7 @@ ActivePictureTransitionDecision ActivePictureTransitionModel::Observe(
 			decision.reason = retention == ActivePicturePublicationAdmission::CONTAINED_COMPOSITION_RETAINED
 				? "all-sided inset retained as inner composition"
 				: retention == ActivePicturePublicationAdmission::STABLE_ASPECT_RETAINED
-					? "contained picture retained within established aspect deadband"
+					? "picture retained within established aspect deadband"
 					: "minor trusted geometry change retained within deadband";
 		return decision;
 	}

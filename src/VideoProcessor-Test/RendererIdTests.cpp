@@ -12,8 +12,10 @@ namespace VideoProcessorTest
 	public:
         TEST_METHOD(ExistingVpSelectionsUseCurrentRenderer)
         {
-            const auto promoted = RendererId::Libplacebo(true);
-            Assert::IsTrue(promoted.libplaceboBeta);
+            const auto promoted = RendererId::Libplacebo();
+            Assert::AreEqual(TEXT("VP Renderer"), promoted.name.GetString());
+            Assert::AreEqual(static_cast<int>(RendererBackend::LIBPLACEBO),
+                static_cast<int>(promoted.backend));
             for (const auto* name : { TEXT("VP Renderer"), TEXT("VP Renderer (Beta)"),
                 TEXT("vp renderer (beta)"), TEXT("VP Renderer (Legacy)"), TEXT("vp renderer (legacy)"), TEXT("libplacebo"), TEXT("VideoProcessor Renderer (Alpha)") })
             {
@@ -25,14 +27,14 @@ namespace VideoProcessorTest
         {
             const RendererId madvr{ TEXT("DirectShow - madVR"), RendererBackend::DIRECTSHOW };
             Assert::IsTrue(madvr.MatchesConfiguredName(TEXT("DirectShow - madVR")));
-            Assert::IsFalse(RendererId::Libplacebo(true).MatchesConfiguredName(madvr.name));
+            Assert::IsFalse(RendererId::Libplacebo().MatchesConfiguredName(madvr.name));
         }
 
 		TEST_METHOD(DisplayOrderPutsAlphaFirstAndReversesEligibleExternalRenderers)
 		{
 			const std::vector<RendererId> ordered = RendererId::OrderForDisplay({
 				{ TEXT("Beta Renderer"), RendererBackend::DIRECTSHOW },
-				RendererId::Libplacebo(true),
+				RendererId::Libplacebo(),
 				{ TEXT("DeckLink Video Renderer"), RendererBackend::DIRECTSHOW },
 				{ TEXT("alpha external renderer"), RendererBackend::DIRECTSHOW },
 				{ TEXT("Gamma Renderer"), RendererBackend::DIRECTSHOW }
@@ -47,7 +49,7 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(LegacyAlphaNameStillSelectsVpRenderer)
 		{
-			const RendererId renderer = RendererId::Libplacebo(true);
+			const RendererId renderer = RendererId::Libplacebo();
 			Assert::IsTrue(renderer.MatchesConfiguredName(
 				TEXT("VideoProcessor Renderer (Alpha)")));
 		}
@@ -69,7 +71,7 @@ namespace VideoProcessorTest
 		{
 			const std::vector<RendererId> ordered = RendererId::OrderForDisplay({
 				{ TEXT("External A"), RendererBackend::DIRECTSHOW },
-				RendererId::Libplacebo(true),
+				RendererId::Libplacebo(),
 				{ TEXT("External B"), RendererBackend::DIRECTSHOW }
 			});
 

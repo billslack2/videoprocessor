@@ -15,6 +15,7 @@
 #include <DebugLog.h>
 #include <AnalysisDiagnosticTrace.h>
 #include <CpuFeatures.h>
+#include <vprenderer/LibplaceboPluginVideoRenderer.h>
 #include <ConfigFile.h>
 #include <QueueConfiguration.h>
 #include <DisplayRuleExpression.h>
@@ -518,10 +519,9 @@ bool IsDebugLogRetentionDuplicateWarning(const std::string& warning)
 		warning.find("duplicate section [logging]") != std::string::npos;
 }
 
-DebugLogRetention::Setting LoadDebugLogRetentionSetting()
+DebugLogRetention::Setting LogRetentionSetting(const ConfigFile& config)
 {
-	ConfigFile config;
-	const bool loaded = config.Load();
+	const bool loaded = config.IsLoaded();
 	const bool duplicate = std::any_of(
 		config.GetWarnings().begin(), config.GetWarnings().end(),
 		IsDebugLogRetentionDuplicateWarning);
@@ -859,26 +859,6 @@ std::vector<std::wstring> LoadConfiguredCommandLineArguments(
 	// intentionally retain precedence over every profile.
 
 	return arguments;
-}
-
-bool LoadDebugLoggingEnabled()
-{
-	ConfigFile config;
-	if (!config.Load()) return true;
-	bool enabled = true;
-	if (!config.TryGetBool("logging", "enabled", enabled))
-		return true;
-	return enabled;
-}
-
-bool LoadEnhancedLoggingEnabled()
-{
-	ConfigFile config;
-	if (!config.Load()) return false;
-	bool enabled = false;
-	if (!config.TryGetBool("logging", "debug", enabled))
-		return false;
-	return enabled;
 }
 
 std::wstring LoadConfiguredFullscreenMonitorName()
@@ -1331,6 +1311,45 @@ void PrintCommandLineHelp()
 }
 
 
+void CVideoProcessorApp::ApplyLoggingConfiguration(const ConfigFile& config, bool forceDiagnosticLog)
+{
+    bool enabled = true, enhanced = false, counter = false;
+    config.TryGetBool("logging", "enabled", enabled);
+    config.TryGetBool("logging", "debug", enhanced);
+    config.TryGetBool("logging", "always_show_frame_counter", counter);
+    enabled = enabled || forceDiagnosticLog;
+    if (enabled) {
+        const auto retention = LogRetentionSetting(config);
+        DebugLog::Initialize(retention.count, retention.diagnostic, enhanced);
+    }
+    DebugLog::SetLoggingRequested(enabled);
+    DebugLog::SetEnhancedLoggingEnabled(enhanced);
+    DebugLog::SetAlwaysShowCounter(counter);
+    LibplaceboPluginVideoRenderer::RefreshLoggingOptions();
+    if (!forceDiagnosticLog) {
+        bool rasterCapture = false;
+        config.TryGetBool("logging", "auto_raster_diagnostics", rasterCapture);
+        AnalysisDiagnosticTrace::Instance().SetAutoRasterCapture(rasterCapture);
+        DebugLog::Log("Automatic raster diagnostic: enabled=%d metadata_only=1 cooldown_s=60 max_captures=3", rasterCapture ? 1 : 0);
+
+        // Enhanced logging or a test launcher enables incident capture. Native
+        // frames are bounded and can be explicitly disabled in config or launcher.
+        wchar_t value[2] = {};
+        const bool testCapture = GetEnvironmentVariableW(L"VP_AUTO_FRAMING_CAPTURE", value, _countof(value)) == 1 && value[0] == L'1';
+        bool captureFrames = true;
+        config.TryGetBool("logging", "auto_framing_capture_frames", captureFrames);
+        value[0] = L'\0'; value[1] = L'\0';
+        if (GetEnvironmentVariableW(L"VP_AUTO_FRAMING_FRAMES", value, _countof(value)) == 1 &&
+            (value[0] == L'0' || value[0] == L'1'))
+            captureFrames = value[0] == L'1';
+        const bool framingCapture = DebugLog::IsEnhancedLoggingEnabled() || testCapture;
+        AnalysisDiagnosticTrace::Instance().SetAutoFramingCapture(framingCapture, captureFrames);
+        DebugLog::Log("Automatic framing diagnostic: enabled=%d frames_requested=%d source=enhanced-or-test exact_trigger_frame=not_guaranteed",
+            framingCapture ? 1 : 0, captureFrames ? 1 : 0);
+    }
+
+}
+
 BOOL CVideoProcessorApp::InitInstance()
 {
     if (UpdateLauncher::InstallationPending())
@@ -1372,15 +1391,11 @@ BOOL CVideoProcessorApp::InitInstance()
 		return FALSE;
 	}
 
-	// Resolve startup-only logging configuration before rotation and before
-	// any producer thread can enqueue a diagnostic.
-	if (cpuCheckRequested || avx2ProbeRequested || LoadDebugLoggingEnabled())
+	ConfigFile loggingConfig;
+	loggingConfig.Load();
+	ApplyLoggingConfiguration(loggingConfig, cpuCheckRequested || avx2ProbeRequested);
+	if (DebugLog::IsLoggingRequested())
 	{
-		const auto debugLogRetention = LoadDebugLogRetentionSetting();
-		DEBUGLOG_INIT(
-			debugLogRetention.count,
-			debugLogRetention.diagnostic,
-			LoadEnhancedLoggingEnabled());
 		DebugLog::Log("Configuration read counters: module=host startup_content_reads=%llu",
 			static_cast<unsigned long long>(ConfigFile::GetLoadCount()));
 		DebugLog::Log("VP build identity: module=host commit=%ls branch=%ls dirty=%d build=%ls",
@@ -1389,13 +1404,6 @@ BOOL CVideoProcessorApp::InitInstance()
         if (!cpuCheckRequested && !avx2ProbeRequested)
             LogStartupPlatformInventory();
 	}
-
-    if (!cpuCheckRequested && !avx2ProbeRequested) {
-        ConfigFile config; bool enabled = false;
-        if (config.Load()) config.TryGetBool("logging", "auto_raster_diagnostics", enabled);
-        AnalysisDiagnosticTrace::Instance().SetAutoRasterCapture(enabled);
-        DebugLog::Log("Automatic raster diagnostic: enabled=%d metadata_only=1 cooldown_s=60 max_captures=3", enabled ? 1 : 0);
-    }
 
     if (cpuCheckRequested || avx2ProbeRequested)
     {

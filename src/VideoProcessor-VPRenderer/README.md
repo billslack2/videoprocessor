@@ -1,15 +1,12 @@
-# Optional libplacebo renderer plugin
+# VP Renderer (API 388 only)
 
-This project builds `VideoProcessorVPRenderer.dll` and stages it with its
-private runtime dependencies under `x64\<configuration>\vprenderer`.
+VideoProcessor-VPRendererBeta.vcxproj builds the single supported VP Renderer.
+The historical vprenderer-beta/VideoProcessorVPRendererBeta.dll path is retained
+for configuration and installer compatibility. It links libplacebo-388.dll and
+keeps its nine private runtime dependencies beside the plugin. API360 and the
+former vprenderer/VideoProcessorVPRenderer.dll backend are retired and cannot be
+built, packaged or selected. Old configured names migrate to VP Renderer.
 
-The normal VideoProcessor executable has no import from this plugin or from
-`libplacebo-360.dll`. At startup it checks for:
-
-```text
-vprenderer\VideoProcessorVPRenderer.dll
-```
-
-The renderer is listed only when the plugin loads successfully and reports the
-expected API version. The plugin must be rebuilt with VideoProcessor whenever
-the shared C++ renderer interfaces change.
+Use tools/build_release.ps1 with the pinned v143/MSVC14.44.35207 x64 Release
+build, and package via the current release manifest. Preserve prior user installs
+and explicit rollback artifacts; do not mix dependency or shader-cache families.

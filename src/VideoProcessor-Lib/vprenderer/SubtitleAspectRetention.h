@@ -457,6 +457,9 @@ inline QualifiedSubtitlePresentationEvidence EvaluateSubtitlePresentationEvidenc
         ink->ownedInk.size()!=(size_t(ink->width)*ink->height+63)/64 ||
         !std::is_sorted(ink->sourceRows.begin(),ink->sourceRows.end()))
         return reject("current-owned-ink-unavailable");
+    const auto owned=[&](int x,int y) {
+        return continuation ? continuation->OwnsCurrentSample(x,y) : ink->Get(x,y,true);
+    };
     const int bw=box.right-box.left;
     const size_t outsideRows=size_t((std::max)(0,(std::min)(box.bottom,base.top)-box.top))+
         size_t((std::max)(0,box.bottom-(std::max)(box.top,base.bottom)));
@@ -528,9 +531,9 @@ inline QualifiedSubtitlePresentationEvidence EvaluateSubtitlePresentationEvidenc
                 for(auto r=firstRow;r!=ink->sourceRows.end() && *r<=y+ink->step && !nearOwned;++r)
                     for(int sx=(std::max)(0,(x-ink->step+ink->step-1)/ink->step);
                         sx<ink->width && sx*ink->step<=x+ink->step;++sx)
-                        nearOwned|=ink->Get(sx,int(r-ink->sourceRows.begin()),true);
+                        nearOwned|=owned(sx,int(r-ink->sourceRows.begin()));
                 if(!nearOwned)return "unowned-native-glyph-excursion";
-                const bool seed=sy>=0 && x%ink->step==0 && ink->Get(x/ink->step,sy,true);
+                const bool seed=sy>=0 && x%ink->step==0 && owned(x/ink->step,sy);
                 mask[size_t(y-top)*bw+x-box.left]=seed?2:1;
             }
         }

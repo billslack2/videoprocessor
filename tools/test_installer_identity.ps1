@@ -8,6 +8,13 @@ $script:checks=0
 function Assert([bool]$Condition,[string]$Message){
  if(-not $Condition){throw $Message};$script:checks++;Write-Host "PASS $Message"
 }
+$manifest = Get-Content -LiteralPath (Join-Path $root 'packaging/release-manifest.json') -Raw | ConvertFrom-Json
+$expectedPaths = @(Get-VpInstallerBuildPaths $manifest)
+$records = @($expectedPaths | ForEach-Object { [pscustomobject]@{path=$_} })
+Assert ($expectedPaths -contains 'VideoProcessorOutputProbe.exe' -and (Test-VpInstallerReceiptPaths $expectedPaths $records)) 'complete build receipt includes the root output probe'
+$withoutProbe = @($records | Where-Object { $_.path -ne 'VideoProcessorOutputProbe.exe' })
+Assert (-not (Test-VpInstallerReceiptPaths $expectedPaths $withoutProbe)) 'missing output probe invalidates the receipt'
+Assert (-not (Test-VpInstallerReceiptPaths $expectedPaths ($withoutProbe + $withoutProbe[0]))) 'duplicate output cannot substitute for the probe'
 function Invoke-FixtureGit([string[]]$Arguments){
  & git -C $fixture @Arguments | Out-Null
  if($LASTEXITCODE -ne 0){throw 'Fixture git command failed'}

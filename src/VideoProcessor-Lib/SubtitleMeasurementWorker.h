@@ -1,8 +1,14 @@
 #pragma once
 #include <SubtitleBoxLookahead.h>
+#include <SubtitleBackedCueShadow.h>
+#include <SubtitleBackingPaddingEstimate.h>
 #include <SubtitleContinuitySampling.h>
+#include <SubtitleWorkerCueRecovery.h>
 #include <AnalysisDiagnosticHooks.h>
 #include <DebugLog.h>
+#include <SubtitleStrokeTrial.h>
+#include <SubtitleDisplayedRecovery.h>
+#include <SubtitleBarMissTrace.h>
 #include <algorithm>
 #include <atomic>
 #include <array>
@@ -53,31 +59,135 @@ inline std::atomic_bool& SubtitleDiagnosticCaptureClaimed()
     return claimed;
 }
 
+// Epoch zero is a valid initial viewport generation; zero is reserved by the
+// detector context as unavailable, so encode valid epochs without collision.
+inline uint64_t EncodeSubtitleTopologyViewport(uint64_t viewport) noexcept {
+    return viewport==UINT64_MAX ? 0 : viewport+1;
+}
+
 // Every source frame gets independent geometry and raw ink. Rechecking only
 // old glyph rectangles cannot discover a new word/companion outside them, and
 // copied ink must never count as fresh lookahead confirmation. Safe same-frame
 // sampled-pixel/buffer reuse remains controlled by the detector's existing mode.
 class SubtitleMeasurementSampler {
 public:
+    struct RegroupDiagnostics {
+        uint64_t physicalAttempts=0,physicalCompleted=0,guardAttempts=0,guardCompleted=0;
+        double physicalElapsedMs=0,physicalPeakMs=0,guardElapsedMs=0,guardPeakMs=0;
+    };
+    void SetDetailedDiagnostics(bool enabled) {
+        m_detailedDiagnostics=enabled;
+        m_scanner.SetDetailedDiagnostics(enabled);
+    }
     SubtitleBoxDetector::Diagnostics TakeDetectorDiagnostics() {return m_scanner.TakeDiagnostics();}
+    struct ShadowDiagnostics {
+        uint64_t checks=0,matches=0,changed=0,unknown=0,samples=0,seedBuilds=0,seedFailures=0,maxSeedGap=0;
+        uint64_t fullAgree=0,fullMissing=0,fullDifferent=0,fullPanelDifferent=0,apertureUnknown=0,contextChanges=0,discontinuities=0,firstSource=0,lastSource=0;
+        double checkMs=0,checkPeakMs=0,seedMs=0,seedPeakMs=0;
+    };
+    ShadowDiagnostics TakeShadowDiagnostics(){auto out=m_shadowDiagnostics;m_shadowDiagnostics={};return out;}
+    void ApplyShadowMailbox(SubtitleBackedCueShadow::Seed seed,uint64_t epoch) {
+        const auto start=std::chrono::steady_clock::now();
+        ++m_shadowDiagnostics.seedBuilds;
+        if(m_displayedEnabled && !seed.recovered)m_displayed.Learn(seed);
+        if(m_strokeEnabled){m_stroke.Learn(seed);m_shadowEpoch=epoch;return;}
+        try {if(!m_shadow.SetSeed(std::move(seed)))++m_shadowDiagnostics.seedFailures;}
+        catch(...) {m_shadow.Reset();++m_shadowDiagnostics.seedFailures;}
+        const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+        m_shadowDiagnostics.seedMs+=ms;m_shadowDiagnostics.seedPeakMs=(std::max)(m_shadowDiagnostics.seedPeakMs,ms);
+        m_shadowEpoch=epoch;
+    }
+    void InvalidateShadow(uint64_t epoch) {if(m_shadowEpoch!=epoch){m_stroke.Reset();m_shadow.Reset();m_shadowEpoch=epoch;}}
+    void EnableDisplayedRecovery(bool enable){m_displayedEnabled=enable;}
+    void EnableStrokeTrial(bool enabled){m_strokeEnabled=enabled;}
+    void EnableShadow(bool enabled){m_shadowEnabled=enabled;}
+    RegroupDiagnostics TakeRegroupDiagnostics() {auto out=m_regroupDiagnostics;m_regroupDiagnostics={};return out;}
     SubtitleBoxObservation Measure(const AnalysisLumaSource& source,const SubtitleBoxObservation& key,
-        const SubtitleBarTrackingReference& prior,double /*fps*/,
+        const SubtitleBarTrackingReference& prior,double fps,
         const ActivePictureEvidence& nativeEvidence = {}, bool preparePublishedCaption = false) {
         const auto started=std::chrono::steady_clock::now();
+        SubtitleBackedCueShadow::Result sample;
+        if(m_shadowEnabled) {
+            try {sample=m_shadow.Observe(source,key);} catch(...) {m_shadow.Reset();}
+            ++m_shadowDiagnostics.checks;
+            if(!m_shadowDiagnostics.firstSource)m_shadowDiagnostics.firstSource=key.identity.acceptedSequence;
+            m_shadowDiagnostics.lastSource=key.identity.acceptedSequence;
+            if(key.discontinuity)++m_shadowDiagnostics.discontinuities;
+            const auto& a=m_shadowLastKey.identity;const auto& b=key.identity;
+            if(m_shadowLastKey.width && (a.transportGeneration!=b.transportGeneration ||
+                a.sourceFormatGeneration!=b.sourceFormatGeneration || a.viewportGeneration!=b.viewportGeneration ||
+                a.rendererGeneration!=b.rendererGeneration || a.analysisDomainKey!=b.analysisDomainKey ||
+                m_shadowLastKey.policyGeneration!=key.policyGeneration || m_shadowLastKey.continuityGeneration!=key.continuityGeneration ||
+                m_shadowLastKey.width!=key.width || m_shadowLastKey.height!=key.height ||
+                m_shadowLastKey.nearBarDistance!=key.nearBarDistance || m_shadowLastKey.scriptHint!=key.scriptHint))
+                ++m_shadowDiagnostics.contextChanges;
+            m_shadowLastKey=key;
+            if(sample.decision==SubtitleBackedCueShadow::Result::Match)++m_shadowDiagnostics.matches;
+            else if(sample.decision==SubtitleBackedCueShadow::Result::Changed)++m_shadowDiagnostics.changed;
+            else ++m_shadowDiagnostics.unknown;
+            m_shadowDiagnostics.samples+=sample.samples;
+            m_shadowDiagnostics.maxSeedGap=(std::max)(m_shadowDiagnostics.maxSeedGap,sample.seedGap);
+            m_shadowDiagnostics.checkMs+=sample.elapsedMs;
+            m_shadowDiagnostics.checkPeakMs=(std::max)(m_shadowDiagnostics.checkPeakMs,sample.elapsedMs);
+        }
         if(m_analysisDomainKey!=key.identity.analysisDomainKey) {
             m_scanner.Reset();m_analysisDomainKey=key.identity.analysisDomainKey;
         }
         m_scanner.SetOptimizationMode(key.optimizationMode);
         m_scanner.SetScriptHint(key.scriptHint);
         m_scanner.SetNearBarDistance(key.nearBarDistance);
+        m_scanner.SetTopologyReuseContext(key.identity.transportGeneration,key.identity.sourceFormatGeneration,
+            key.identity.analysisDomainKey,key.identity.rendererGeneration,EncodeSubtitleTopologyViewport(key.identity.viewportGeneration),
+            key.policyGeneration,key.continuityGeneration,key.identity.acceptedSequence,key.identity.sourceFrameNumber,
+            key.identity.captureTimestamp,key.analysisStride,key.discontinuity);
         const auto& candidate=key.sharedPicture.inspectionCandidate;
         if(candidate.discardedBottomOnly &&
             (!candidate.Matches(m_lastHeldCropCandidate) || key.discontinuity))
             m_scanner.Reset();
         m_lastHeldCropCandidate=candidate.discardedBottomOnly ? candidate : SubtitleInspectionCandidate{};
+        const auto& previous=m_barCueReference;
+        const auto& bounds=key.sharedPicture.bounds;
+        const auto& priorBounds=previous.sharedPicture.bounds;
+        const auto& id=key.identity;const auto& old=previous.identity;
+        const bool useBarCue=previous.ink && !key.discontinuity &&
+            key.sharedPicture.AvailableFor(id,key.width,key.height) &&
+            previous.sharedPicture.AvailableFor(old,key.width,key.height) &&
+            id.transportGeneration==old.transportGeneration && id.sourceFormatGeneration==old.sourceFormatGeneration &&
+            id.rendererGeneration==old.rendererGeneration && id.viewportGeneration==old.viewportGeneration &&
+            id.analysisDomainKey==old.analysisDomainKey && key.policyGeneration==previous.policyGeneration &&
+            key.continuityGeneration==previous.continuityGeneration && key.scriptHint==previous.scriptHint &&
+            key.optimizationMode==previous.optimizationMode && key.nearBarDistance==previous.nearBarDistance &&
+            key.analysisStride==previous.analysisStride && id.acceptedSequence>old.acceptedSequence &&
+            id.acceptedSequence-old.acceptedSequence==key.analysisStride && id.sourceFrameNumber>old.sourceFrameNumber &&
+            id.sourceFrameNumber-old.sourceFrameNumber==key.analysisStride && id.captureTimestamp>old.captureTimestamp &&
+            bounds.left==priorBounds.left && bounds.right==priorBounds.right &&
+            bounds.top==priorBounds.top && bounds.bottom==priorBounds.bottom;
+        m_scanner.SetBarCueReference(previous.text.bounds,useBarCue ? previous.ink : nullptr);
         auto result=SubtitleBoxLookahead::Measure(m_scanner,source,{},key.identity,key.discontinuity,
             prior,key.policyGeneration,key.continuityGeneration,key.sharedPicture);
+        m_scanner.SetBarCueReference({},{});
         result.analysisStride=key.analysisStride;
+        m_barCueReference.ink.reset();
+        if(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(result) && !result.discontinuity &&
+            !result.inspectionCandidateUsed && result.text.bounds.Valid() &&
+            (result.text.bounds.bottom<=bounds.top || result.text.bounds.top>=bounds.bottom)) {
+            m_barCueReference.identity=id;m_barCueReference.sharedPicture=key.sharedPicture;
+            m_barCueReference.policyGeneration=key.policyGeneration;
+            m_barCueReference.continuityGeneration=key.continuityGeneration;
+            m_barCueReference.scriptHint=key.scriptHint;m_barCueReference.nearBarDistance=key.nearBarDistance;
+            m_barCueReference.optimizationMode=key.optimizationMode;m_barCueReference.analysisStride=key.analysisStride;
+            m_barCueReference.text.bounds=result.text.bounds;m_barCueReference.ink=result.ink;
+        }
+        if(m_shadowEnabled && sample.decision==SubtitleBackedCueShadow::Result::Match) {
+            // The ordinary current-source scan remains the independent reference.
+            const int relation=m_shadow.CompareFullResult(result);
+            if(relation==0) {--m_shadowDiagnostics.matches;++m_shadowDiagnostics.unknown;
+                ++m_shadowDiagnostics.apertureUnknown;m_shadow.Reset();}
+            else if(relation==1)++m_shadowDiagnostics.fullMissing;
+            else if(relation==2)++m_shadowDiagnostics.fullDifferent;
+            else if(relation==4)++m_shadowDiagnostics.fullPanelDifferent;
+            else ++m_shadowDiagnostics.fullAgree;
+        }
         // Presentation consumes the AR owner's planes. Keep the existing
         // independent subtitle-assisted AR measurement separate: it may report
         // a real source aperture change but never replaces subtitle geometry.
@@ -101,8 +211,16 @@ public:
                 // Only changed native geometry needs another grouping pass.
                 // Stable cues reuse this exact source's already measured ink.
                 m_scanner.Reset();
+                const double before=m_detailedDiagnostics?m_scanner.DiagnosticsSnapshot().analyzeElapsedMs:0.0;
+                if(m_detailedDiagnostics)++m_regroupDiagnostics.physicalAttempts;
                 physical.text=m_scanner.Analyze(source,bars.top,bars.bottom,
                     key.identity.acceptedSequence,key.identity.viewportGeneration);
+                if(m_detailedDiagnostics) {
+                    const double elapsed=m_scanner.DiagnosticsSnapshot().analyzeElapsedMs-before;
+                    ++m_regroupDiagnostics.physicalCompleted;
+                    m_regroupDiagnostics.physicalElapsedMs+=elapsed;
+                    m_regroupDiagnostics.physicalPeakMs=(std::max)(m_regroupDiagnostics.physicalPeakMs,elapsed);
+                }
                 physical.ink=m_scanner.InkSnapshot();
                 regroupedOnPhysicalPlanes = true;
             }
@@ -160,8 +278,16 @@ public:
                         m_scanner.Reset();
                         guarded->pictureTop=guard.top;
                         guarded->pictureBottom=guard.bottom;
+                        const double before=m_detailedDiagnostics?m_scanner.DiagnosticsSnapshot().analyzeElapsedMs:0.0;
+                        if(m_detailedDiagnostics)++m_regroupDiagnostics.guardAttempts;
                         guarded->text=m_scanner.Analyze(source,guard.top,guard.bottom,
                             key.identity.acceptedSequence,key.identity.viewportGeneration);
+                        if(m_detailedDiagnostics) {
+                            const double elapsed=m_scanner.DiagnosticsSnapshot().analyzeElapsedMs-before;
+                            ++m_regroupDiagnostics.guardCompleted;
+                            m_regroupDiagnostics.guardElapsedMs+=elapsed;
+                            m_regroupDiagnostics.guardPeakMs=(std::max)(m_regroupDiagnostics.guardPeakMs,elapsed);
+                        }
                         guarded->ink=m_scanner.InkSnapshot();
                         guarded->continuityEvidence.reset();
                         if(SubtitleBoxLookahead::CompletePublishedCaption(*guarded)) {
@@ -299,12 +425,86 @@ public:
                     static_cast<unsigned long long>(key.identity.analysisDomainKey));
             }
         }
+        // Cleanup estimates are attached only after independent AR evidence is
+        // complete. Alternate display groupings keep separate padding histories.
+        m_backingPadding.Apply(source,result);
+        if(result.publishedPictureCaption) {
+            auto caption=std::make_shared<SubtitleBoxObservation>(*result.publishedPictureCaption);
+            m_pictureBackingPadding.Apply(source,*caption);result.publishedPictureCaption=std::move(caption);
+        }
+        if(result.publishedGuardCaption) {
+            auto caption=std::make_shared<SubtitleBoxObservation>(*result.publishedGuardCaption);
+            m_guardBackingPadding.Apply(source,*caption);result.publishedGuardCaption=std::move(caption);
+        }
+        // Keep punctuation ownership local to reconstruction. The independent
+        // native/AR results and cleanup estimates above have already completed.
+        if(result.sharedNativeGeometry && !result.inspectionCandidateUsed && result.sharedProbeDetected &&
+            result.scriptHint==SubtitleScriptHint::Latin && result.text.topSearchComplete && result.text.bottomSearchComplete &&
+            !result.text.detected && !result.text.workLimit && !result.text.held && result.ink &&
+            result.sharedPicture.AvailableFor(result.identity,result.width,result.height) &&
+            std::strcmp(result.glyphLocalProofReason,"unowned-local-pixel-not-dark")==0) {
+            size_t samples=0;
+            const int x=result.glyphLocalMismatchX,y=result.glyphLocalMismatchY;
+            const bool soft=result.glyphLocalMismatchLuma<result.ink->inkFloor;
+            SubtitleLocalGlyphRepairs repairs;
+            const bool softCandidate=soft && (IsolatedCurrentBackingNoise(source,result.text,*result.ink,x,y,samples,1114) ||
+                ConnectedCurrentGlyphFringe(source,result.text,*result.ink,x,y,samples,1114));
+            if(!softCandidate)repairs.dashInk=CurrentInfixDashInk(source,result.text,*result.ink,x,y,samples,3162);
+            if(repairs.dashInk || softCandidate) {
+                auto current=result.text;current.detected=true;
+                const auto proof=ProveCurrentSubtitleGlyphBacking(source,current,
+                    repairs.dashInk?repairs.dashInk.get():result.ink.get(),64000-samples,false,false,&repairs);
+                if(proof.accepted) {
+                    const bool dash=bool(repairs.dashInk);
+                    if(dash)result.ink=std::move(repairs.dashInk);
+                    result.text.detected=true;
+                    if(repairs.connectedFringe) {
+                        result.text.diagnosticReason="current-stroke-fringe";
+                        result.glyphLocalProofReason="current-stroke-fringe-backing";
+                    } else if(repairs.isolatedBacking && !dash) {
+                        result.text.diagnosticReason="current-card-noise";
+                        result.glyphLocalProofReason="current-card-noise-backing";
+                    } else {
+                        result.text.diagnosticReason="current-infix-dash";
+                        result.glyphLocalProofReason="current-infix-dash-backing";
+                    }
+                    result.glyphLocalVerifiedBounds=proof.verifiedBounds;result.glyphLocalBlackFloor=proof.blackFloor;
+                    result.glyphSupportIdentity=result.identity;result.glyphSupportPolicy=result.policyGeneration;
+                    result.glyphSupportContinuity=result.continuityGeneration;
+                    result.glyphSupportTop=result.pictureTop;result.glyphSupportBottom=result.pictureBottom;
+                    result.glyphLocalTop=current.anchor.top+current.anchor.bottom<result.pictureTop+result.pictureBottom;
+                    result.glyphLocalBottom=!result.glyphLocalTop;
+                    result.glyphLocalMismatchX=result.glyphLocalMismatchY=result.glyphLocalMismatchLuma=-1;
+                }
+            }
+        }
+        if(m_strokeEnabled)m_stroke.Compare(source,result);
+        m_cueRecovery.Apply(source,result,fps);
+        if(m_displayedEnabled && m_displayed.Apply(source,result,fps)) {
+            DEBUGLOG_ENHANCED("VP displayed subtitle recovery: generation=%llu source=%llu current_rows=%d",result.identity.transportGeneration,result.identity.acceptedSequence,result.text.lineCount);
+        }
+        m_barMissTrace.Observe(source,result);
         AttachCanonicalSubtitleContinuityInk(result,source);
         result.analysisMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
         return result;
     }
 private:
+    SubtitleBackingPaddingEstimate m_backingPadding,m_pictureBackingPadding,m_guardBackingPadding;
+    SubtitleDisplayedRecovery m_displayed;
+    SubtitleBarMissTrace m_barMissTrace;
+    SubtitleBoxObservation m_barCueReference;
+    bool m_displayedEnabled=false;
+    SubtitleStrokeTrial m_stroke;
+    bool m_strokeEnabled=false;
+    SubtitleBackedCueShadow m_shadow;
+    ShadowDiagnostics m_shadowDiagnostics{};
+    SubtitleBoxObservation m_shadowLastKey{};
+    uint64_t m_shadowEpoch=0;
+    bool m_shadowEnabled=false;
+    SubtitleWorkerCueRecovery m_cueRecovery;
     SubtitleBoxDetector m_scanner;
+    RegroupDiagnostics m_regroupDiagnostics;
+    bool m_detailedDiagnostics=false;
     SubtitleInspectionCandidate m_lastHeldCropCandidate;
     std::shared_ptr<const SubtitleGuardScanHint> m_lastGuardHint;
     uint64_t m_analysisDomainKey=0;
@@ -321,17 +521,81 @@ public:
         uint64_t completedJobs=0,successfulJobs=0,jobsWithoutAnalyze=0;
         uint64_t analyzeCalls=0,detectPasses=0,rejectedInputs=0,sameFrameReuses=0;
         double analyzeElapsedMs=0,analyzePeakMs=0,detectElapsedMs=0,detectPeakMs=0;
+        uint64_t overlapPasses=0,widenedPasses=0,finiteCardReuses=0;
+        double overlapElapsedMs=0,overlapPeakMs=0,widenedElapsedMs=0,widenedPeakMs=0;
+        uint64_t physicalRegroupAttempts=0,physicalRegroupCompleted=0;
+        double physicalRegroupElapsedMs=0,physicalRegroupPeakMs=0;
+        uint64_t guardRegroupAttempts=0,guardRegroupCompleted=0;
+        double guardRegroupElapsedMs=0,guardRegroupPeakMs=0;
         double jobElapsedMs=0,jobPeakMs=0,failedJobElapsedMs=0;
         // Legacy completion classifications retained for older callers only.
         uint64_t fullScans=0,refreshes=0,failed=0,dropped=0,requestMisses=0;
         uint64_t submitted=0,exactReads=0,deduplicated=0,expired=0;
         double fullMs=0,fullPeakMs=0,refreshMs=0,refreshPeakMs=0,queueWaitMs=0,queueWaitPeakMs=0;
+        uint64_t shadowChecks=0,shadowMatches=0,shadowChanged=0,shadowUnknown=0,shadowSamples=0;
+        uint64_t shadowSeedBuilds=0,shadowSeedFailures=0,shadowMaxSeedGap=0,shadowPublished=0,shadowMailboxDrops=0;
+        uint64_t shadowFullAgree=0,shadowFullMissing=0,shadowFullDifferent=0,shadowFullPanelDifferent=0,shadowApertureUnknown=0;
+        uint64_t shadowContextChanges=0,shadowDiscontinuities=0,shadowFirstSource=0,shadowLastSource=0;
+        uint64_t topologyReuseHits=0,topologyReuseMisses=0,topologyComparedCells=0,topologyBudgetSkips=0;
+        double shadowCheckMs=0,shadowCheckPeakMs=0,shadowSeedMs=0,shadowSeedPeakMs=0;
         size_t pending=0,ready=0;bool active=false;
     };
     Diagnostics TakeDiagnostics() {
         std::lock_guard<std::mutex> lock(m_mutex);
         auto out=m_diagnostics;out.pending=m_pending.size();out.ready=m_ready.size();out.active=m_active;
-        m_diagnostics={};return out;
+        m_diagnostics={};
+        out.shadowPublished=m_shadowPublished.exchange(0,std::memory_order_relaxed);
+        out.shadowMailboxDrops=m_shadowMailboxDrops.exchange(0,std::memory_order_relaxed);
+        return out;
+    }
+    static bool StrokeTrialEnabled() {
+        static const bool enabled=[] {char value[2]{};return GetEnvironmentVariableA("VP_SUBTITLE_STROKE_TRIAL",value,sizeof(value))==1 && value[0]=='1';}();
+        return enabled;
+    }
+    static bool BackedShadowEnabled() {
+        if(StrokeTrialEnabled())return true;
+        static const bool enabled=[] {char value[2]{};return GetEnvironmentVariableA("VP_SUBTITLE_BACKED_SHADOW",value,sizeof(value))==1 && value[0]=='1';}();
+        return enabled;
+    }
+    // Called only for the currently consumed cue. Never wait on the worker;
+    // the bounded mailbox is drained and its prior references destroyed there.
+    void PublishBackedShadowSeed(const SubtitleBoxPreview& preview,const SubtitleBoxResult& accepted) {
+        if(!BackedShadowEnabled())return;
+        SubtitleBackedCueShadow::Seed seed;
+        if(!SubtitleBackedCueShadow::ExtractAccepted(preview,accepted,seed)) {
+            m_shadowEpoch.fetch_add(1,std::memory_order_relaxed);m_shadowLastCue=0;return;
+        }
+        const auto& id=seed.identity;
+        // A recovered result can be published for stroke diagnostics without
+        // installing a displayed seed. One genuinely fresh, newer result may
+        // replace the exact nomination that this recovery consumed.
+        const auto retired=preview.current.displayedSeedReplacementFor;
+        const bool freshReplacement=!seed.recovered && retired && id.acceptedSequence>m_shadowLastSequence &&
+            (retired==m_shadowLastSequence || retired==m_shadowRecoveredFrom);
+        if(m_shadowLastCue==seed.cue.cue && m_shadowLastTransport==id.transportGeneration &&
+           m_shadowLastDomain==id.analysisDomainKey && m_shadowLastPolicy==seed.policy &&
+           m_shadowLastContinuity==seed.continuity && m_shadowLastViewport==id.viewportGeneration &&
+           m_shadowLastFormat==id.sourceFormatGeneration && m_shadowLastRenderer==id.rendererGeneration &&
+           m_shadowLastNear==seed.nearBar && m_shadowLastOptimization==seed.optimization &&
+           m_shadowLastScript==int(seed.script) && m_shadowLastStride==seed.stride &&
+           m_shadowLastWidth==seed.width && m_shadowLastHeight==seed.height &&
+           !freshReplacement &&
+           id.acceptedSequence>=m_shadowLastSequence && id.acceptedSequence-m_shadowLastSequence<16u*seed.stride)return;
+        std::unique_lock<std::mutex> lock(m_shadowMutex,std::try_to_lock);
+        if(!lock.owns_lock() || m_shadowPending) {
+            m_shadowMailboxDrops.fetch_add(1,std::memory_order_relaxed);
+            m_shadowEpoch.fetch_add(1,std::memory_order_relaxed);m_shadowLastCue=0;return;
+        }
+        m_shadowRecoveredFrom=seed.recovered?retired:0;
+        m_shadowMailbox=std::move(seed);m_shadowMailboxEpoch=m_shadowEpoch.load(std::memory_order_relaxed);m_shadowPending=true;
+        m_shadowLastCue=accepted.cue;m_shadowLastTransport=id.transportGeneration;m_shadowLastDomain=id.analysisDomainKey;
+        m_shadowLastPolicy=preview.policyGeneration;m_shadowLastContinuity=preview.continuityGeneration;
+        m_shadowLastViewport=id.viewportGeneration;m_shadowLastFormat=id.sourceFormatGeneration;
+        m_shadowLastRenderer=id.rendererGeneration;m_shadowLastSequence=id.acceptedSequence;
+        m_shadowLastNear=m_shadowMailbox.nearBar;m_shadowLastOptimization=m_shadowMailbox.optimization;
+        m_shadowLastScript=int(m_shadowMailbox.script);m_shadowLastStride=m_shadowMailbox.stride;
+        m_shadowLastWidth=m_shadowMailbox.width;m_shadowLastHeight=m_shadowMailbox.height;
+        m_shadowPublished.fetch_add(1,std::memory_order_relaxed);
     }
     // Join worker and renderer records across threads on one monotonic clock.
     static int64_t TraceMonotonicUs() noexcept {
@@ -412,8 +676,8 @@ public:
     // Rebinding modifies only this copy; the cached observation is immutable.
     bool TryRead(const SubtitleBoxObservation& key,SubtitleBoxObservation& out,
         bool backlogRetirementOnly=false, const AnalysisLumaSource* publishedSource=nullptr,
-        const char** alternateOutcome=nullptr) {
-        return ReadReady(key,out,false,backlogRetirementOnly,publishedSource,alternateOutcome);
+        const char** alternateOutcome=nullptr,uint64_t reconstructionRevision=0) {
+        return ReadReady(key,out,false,backlogRetirementOnly,publishedSource,alternateOutcome,reconstructionRevision);
     }
     bool TryTake(const SubtitleBoxObservation& key,SubtitleBoxObservation& out) {
         return ReadReady(key,out,true,false,nullptr,nullptr);
@@ -443,9 +707,18 @@ public:
             Trace(requestKey,"worker-dedup",reason);
             ++m_diagnostics.deduplicated;
         };
-        if(m_active && SameKey(m_activeKey,requestKey))return duplicate("active");
-        for(const auto& job:m_pending)if(SameKey(job.key,requestKey))return duplicate("queued");
-        for(const auto& ready:m_ready)if(SameKey(ready,requestKey))return duplicate("ready");
+        // An unfinished scan cannot promise a usable result after retirement.
+        // A finished scan can suppress new work only if the reader can use it.
+        auto sameRequest=[&](const SubtitleBoxObservation& queued) {
+            return queued.continuityGeneration==requestKey.continuityGeneration &&
+                SameKey(queued,requestKey);
+        };
+        if(m_active && sameRequest(m_activeKey))return duplicate("active");
+        for(const auto& job:m_pending)if(sameRequest(job.key))return duplicate("queued");
+        for(const auto& ready:m_ready)
+            if(SameKey(ready,requestKey) &&
+                SubtitleBoxLookahead::CanRebindIndependentMeasurement(ready,requestKey.continuityGeneration))
+                return duplicate("ready");
         if(m_pending.size()>=PendingCapacity) {
             // Keep the nearest accepted source. A new current-frame request may
             // replace the farthest future; a later future cannot evict the head.
@@ -577,14 +850,20 @@ private:
     };
 
     bool ReadReady(const SubtitleBoxObservation& key,SubtitleBoxObservation& out,bool consume,
-        bool backlogRetirementOnly,const AnalysisLumaSource* publishedSource,const char** alternateOutcome) {
+        bool backlogRetirementOnly,const AnalysisLumaSource* publishedSource,const char** alternateOutcome,
+        uint64_t reconstructionRevision=0) {
         std::lock_guard<std::mutex> lock(m_mutex);
         if(alternateOutcome)*alternateOutcome=nullptr;
         uint64_t mismatches=0;
         bool foundPublishedCaption=false;
+        auto inspected=m_ready.end();
         for(auto i=m_ready.begin();i!=m_ready.end();++i) {
             auto candidate=*i;
             if (!SubtitleBoxLookahead::RebindIndependentPicture(candidate,key.sharedPicture)) {
+                if(reconstructionRevision && SubtitleBoxLookahead::CanDrawInspectedCaption(candidate,key,reconstructionRevision))
+                    inspected=i;
+                else if(reconstructionRevision && SubtitleBoxLookahead::CanInspectPreviouslyMeasuredCaption(candidate,key,reconstructionRevision))
+                    inspected=i;
                 // The post-publication read can select a completed alternate
                 // even when the caller never received the old shared preview.
                 // Prefer a ready scan requested on the published planes.
@@ -647,12 +926,40 @@ private:
             ++m_diagnostics.exactReads;
             return true;
         }
+        if(inspected!=m_ready.end()) {
+            out=*inspected;
+            if(!out.inspectionCandidateUsed) {
+                out.sharedPicture=key.sharedPicture;
+                out.inspectionCandidateUsed=true;
+                out.pictureAuthorityUnavailableForMeasurement=true;
+                out.barAuthority=false;
+                out.independentBarAnalysis=false;
+                out.barEvidence={};
+            }
+            out.subtitleArProof={};out.subtitleArDarkness={};out.barStripClearance={};
+            out.publishedPictureCaption.reset();out.publishedGuardCaption.reset();out.guardScanHint.reset();
+            Trace(out,"worker-read","exact-inspected-caption");
+            ++m_diagnostics.exactReads;
+            return true;
+        }
         Trace(key,"worker-miss",m_ready.empty()?"no-ready-results":"no-compatible-result",mismatches);
         ++m_diagnostics.requestMisses;return false;
     }
     struct Job {SubtitleBoxObservation key;Work work;std::chrono::steady_clock::time_point queued=std::chrono::steady_clock::now();};
     void Run() {
         SubtitleMeasurementSampler scanner;
+        static const bool detailed=[] {
+            char value[2]{};
+            return GetEnvironmentVariableA("VP_OUTPUT_STALL_TRACE",value,sizeof(value))==1 && value[0]=='1';
+        }();
+        scanner.SetDetailedDiagnostics(detailed);
+        char recoveryFlag[2]{};
+        const bool displayed=StrokeTrialEnabled() && GetEnvironmentVariableA("VP_SUBTITLE_DISPLAYED_RECOVERY",recoveryFlag,2)==1 && recoveryFlag[0]=='1';
+        scanner.EnableDisplayedRecovery(displayed);
+        if(displayed)DebugLog::Log("VP displayed subtitle recovery: enabled=1");
+        scanner.EnableStrokeTrial(StrokeTrialEnabled());
+        scanner.EnableShadow(BackedShadowEnabled() && !StrokeTrialEnabled());
+        if(StrokeTrialEnabled())DebugLog::Log("VP subtitle stroke trial: enabled=1 authority=none full_detector=1");
         SubtitleBarTrackingReference previous;
         for(;;) {
             Job job;
@@ -667,15 +974,49 @@ private:
             }
             Trace(job.key,"worker-start");
             const auto workStart=std::chrono::steady_clock::now();
+            const auto shadowRunEpoch=m_shadowEpoch.load(std::memory_order_relaxed);
+            if(BackedShadowEnabled()) {
+                SubtitleBackedCueShadow::Seed seed;bool haveSeed=false;uint64_t seedEpoch=0;
+                {
+                    std::unique_lock<std::mutex> lock(m_shadowMutex,std::try_to_lock);
+                    if(lock.owns_lock() && m_shadowPending) {
+                        seed=std::move(m_shadowMailbox);seedEpoch=m_shadowMailboxEpoch;m_shadowPending=false;haveSeed=true;
+                    }
+                }
+                scanner.InvalidateShadow(shadowRunEpoch);
+                if(haveSeed && seedEpoch==shadowRunEpoch)scanner.ApplyShadowMailbox(std::move(seed),shadowRunEpoch);
+            }
             const double waited=std::chrono::duration<double,std::milli>(workStart-job.queued).count();
             SubtitleBoxObservation result=job.key;
             try {result=job.work(scanner,previous);previous=SubtitleBoxLookahead::AdvanceBarTrackingReference(result);} catch(...) {result.analyzed=false;}
             const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-workStart).count();
             const auto detector=scanner.TakeDetectorDiagnostics();
+            const auto regroup=scanner.TakeRegroupDiagnostics();
+            auto shadow=scanner.TakeShadowDiagnostics();
+            if(BackedShadowEnabled() && m_shadowEpoch.load(std::memory_order_relaxed)!=shadowRunEpoch) {
+                shadow.unknown+=shadow.matches;shadow.matches=0;
+                shadow.fullAgree=shadow.fullMissing=shadow.fullDifferent=shadow.fullPanelDifferent=0;
+                ++shadow.contextChanges;
+            }
             Trace(result,"worker-complete",result.analyzed?result.text.diagnosticReason:"analysis-failed");
             {
                 LifecycleEvents<2> events;
                 std::lock_guard<std::mutex> lock(m_mutex);
+                m_diagnostics.shadowChecks+=shadow.checks;m_diagnostics.shadowMatches+=shadow.matches;
+                m_diagnostics.shadowChanged+=shadow.changed;m_diagnostics.shadowUnknown+=shadow.unknown;
+                m_diagnostics.shadowSamples+=shadow.samples;m_diagnostics.shadowSeedBuilds+=shadow.seedBuilds;
+                m_diagnostics.shadowFullAgree+=shadow.fullAgree;m_diagnostics.shadowFullMissing+=shadow.fullMissing;
+                m_diagnostics.shadowFullDifferent+=shadow.fullDifferent;m_diagnostics.shadowFullPanelDifferent+=shadow.fullPanelDifferent;
+                m_diagnostics.shadowApertureUnknown+=shadow.apertureUnknown;
+                m_diagnostics.shadowContextChanges+=shadow.contextChanges;m_diagnostics.shadowDiscontinuities+=shadow.discontinuities;
+                if(!m_diagnostics.shadowFirstSource)m_diagnostics.shadowFirstSource=shadow.firstSource;
+                if(shadow.lastSource)m_diagnostics.shadowLastSource=shadow.lastSource;
+                m_diagnostics.shadowSeedFailures+=shadow.seedFailures;
+                m_diagnostics.shadowMaxSeedGap=(std::max)(m_diagnostics.shadowMaxSeedGap,shadow.maxSeedGap);
+                m_diagnostics.shadowCheckMs+=shadow.checkMs;
+                m_diagnostics.shadowCheckPeakMs=(std::max)(m_diagnostics.shadowCheckPeakMs,shadow.checkPeakMs);
+                m_diagnostics.shadowSeedMs+=shadow.seedMs;
+                m_diagnostics.shadowSeedPeakMs=(std::max)(m_diagnostics.shadowSeedPeakMs,shadow.seedPeakMs);
                 ++m_diagnostics.completedJobs;
                 if(result.analyzed)++m_diagnostics.successfulJobs;
                 else m_diagnostics.failedJobElapsedMs+=ms;
@@ -688,6 +1029,25 @@ private:
                 m_diagnostics.analyzePeakMs=(std::max)(m_diagnostics.analyzePeakMs,detector.analyzePeakMs);
                 m_diagnostics.detectElapsedMs+=detector.detectElapsedMs;
                 m_diagnostics.detectPeakMs=(std::max)(m_diagnostics.detectPeakMs,detector.detectPeakMs);
+                m_diagnostics.overlapPasses+=detector.overlapPasses;
+                m_diagnostics.widenedPasses+=detector.widenedPasses;
+                m_diagnostics.finiteCardReuses+=detector.finiteCardReuses;
+                m_diagnostics.topologyReuseHits+=detector.topologyReuseHits;
+                m_diagnostics.topologyReuseMisses+=detector.topologyReuseMisses;
+                m_diagnostics.topologyComparedCells+=detector.topologyComparedCells;
+                m_diagnostics.topologyBudgetSkips+=detector.topologyBudgetSkips;
+                m_diagnostics.overlapElapsedMs+=detector.overlapElapsedMs;
+                m_diagnostics.overlapPeakMs=(std::max)(m_diagnostics.overlapPeakMs,detector.overlapPeakMs);
+                m_diagnostics.widenedElapsedMs+=detector.widenedElapsedMs;
+                m_diagnostics.widenedPeakMs=(std::max)(m_diagnostics.widenedPeakMs,detector.widenedPeakMs);
+                m_diagnostics.physicalRegroupAttempts+=regroup.physicalAttempts;
+                m_diagnostics.physicalRegroupCompleted+=regroup.physicalCompleted;
+                m_diagnostics.physicalRegroupElapsedMs+=regroup.physicalElapsedMs;
+                m_diagnostics.physicalRegroupPeakMs=(std::max)(m_diagnostics.physicalRegroupPeakMs,regroup.physicalPeakMs);
+                m_diagnostics.guardRegroupAttempts+=regroup.guardAttempts;
+                m_diagnostics.guardRegroupCompleted+=regroup.guardCompleted;
+                m_diagnostics.guardRegroupElapsedMs+=regroup.guardElapsedMs;
+                m_diagnostics.guardRegroupPeakMs=(std::max)(m_diagnostics.guardRegroupPeakMs,regroup.guardPeakMs);
                 m_diagnostics.jobElapsedMs+=ms;
                 m_diagnostics.jobPeakMs=(std::max)(m_diagnostics.jobPeakMs,ms);
                 m_diagnostics.queueWaitMs+=waited;m_diagnostics.queueWaitPeakMs=(std::max)(m_diagnostics.queueWaitPeakMs,waited);
@@ -712,6 +1072,16 @@ private:
         }
     }
     Diagnostics m_diagnostics;
+    std::mutex m_shadowMutex;
+    SubtitleBackedCueShadow::Seed m_shadowMailbox{};
+    bool m_shadowPending=false;uint64_t m_shadowMailboxEpoch=0;
+    std::atomic<uint64_t> m_shadowEpoch{1},m_shadowPublished{0},m_shadowMailboxDrops{0};
+    // Only the renderer publishes; the worker never reads these tags.
+    uint64_t m_shadowRecoveredFrom=0;
+    uint64_t m_shadowLastCue=0,m_shadowLastTransport=0,m_shadowLastDomain=0,m_shadowLastPolicy=0;
+    uint64_t m_shadowLastContinuity=0,m_shadowLastViewport=0,m_shadowLastFormat=0,m_shadowLastRenderer=0,m_shadowLastSequence=0;
+    int m_shadowLastNear=0,m_shadowLastOptimization=0,m_shadowLastScript=0,m_shadowLastWidth=0,m_shadowLastHeight=0;
+    unsigned m_shadowLastStride=0;
     std::mutex m_mutex;
     std::condition_variable m_changed;
     std::thread m_thread;

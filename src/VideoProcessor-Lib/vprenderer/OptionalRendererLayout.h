@@ -8,31 +8,20 @@
 
 namespace OptionalRendererLayout
 {
-	inline const wchar_t* DirectoryName(bool beta = false) { return beta ? L"vprenderer-beta" : L"vprenderer"; }
-	inline const wchar_t* PluginFileName(bool beta = false)
+	inline const wchar_t* DirectoryName() { return L"vprenderer-beta"; }
+	inline const wchar_t* PluginFileName()
 	{
-		return beta ? L"VideoProcessorVPRendererBeta.dll" : L"VideoProcessorVPRenderer.dll";
+		return L"VideoProcessorVPRendererBeta.dll";
 	}
-	inline const std::array<const wchar_t*, 9>& PrivateDependencies(bool beta = false)
+	inline const std::array<const wchar_t*, 9>& PrivateDependencies()
 	{
 		static const std::array<const wchar_t*, 9> dependencies = {
-			L"libdovi.dll",
-			L"libgcc_s_seh-1.dll",
-			L"liblcms2-2.dll",
-			L"libplacebo-360.dll",
-			L"libshaderc_shared.dll",
-			L"libspirv-cross-c-shared.dll",
-			L"libstdc++-6.dll",
-			L"libwinpthread-1.dll",
-			L"vulkan-1.dll"
-		};
-		static const std::array<const wchar_t*, 9> betaDependencies = {
 			L"libdovi.dll", L"libgcc_s_seh-1.dll", L"liblcms2-2.dll",
 			L"libplacebo-388.dll", L"libshaderc_shared.dll",
 			L"libspirv-cross-c-shared.dll", L"libstdc++-6.dll",
 			L"libwinpthread-1.dll", L"vulkan-1.dll"
 		};
-		return beta ? betaDependencies : dependencies;
+		return dependencies;
 	}
 
 	inline std::wstring Join(
@@ -41,14 +30,14 @@ namespace OptionalRendererLayout
 		return directory + L"\\" + name;
 	}
 
-	inline std::wstring Directory(const std::wstring& executableDirectory, bool beta = false)
+	inline std::wstring Directory(const std::wstring& executableDirectory)
 	{
-		return Join(executableDirectory, DirectoryName(beta));
+		return Join(executableDirectory, DirectoryName());
 	}
 
-	inline std::wstring PluginPath(const std::wstring& executableDirectory, bool beta = false)
+	inline std::wstring PluginPath(const std::wstring& executableDirectory)
 	{
-		return Join(Directory(executableDirectory, beta), PluginFileName(beta));
+		return Join(Directory(executableDirectory), PluginFileName());
 	}
 
 	inline bool IsFile(const std::wstring& path)
@@ -59,15 +48,14 @@ namespace OptionalRendererLayout
 	}
 
 	inline bool FindMissingRuntimeFile(
-		const std::wstring& executableDirectory,
-		std::wstring& missingPath, bool beta = false)
+		const std::wstring& executableDirectory, std::wstring& missingPath)
 	{
-		missingPath = PluginPath(executableDirectory, beta);
+		missingPath = PluginPath(executableDirectory);
 		if (!IsFile(missingPath))
 			return true;
-		for (const wchar_t* dependency : PrivateDependencies(beta))
+		for (const wchar_t* dependency : PrivateDependencies())
 		{
-			missingPath = Join(Directory(executableDirectory, beta), dependency);
+			missingPath = Join(Directory(executableDirectory), dependency);
 			if (!IsFile(missingPath))
 				return true;
 		}

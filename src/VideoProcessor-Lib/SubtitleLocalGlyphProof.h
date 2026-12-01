@@ -1,6 +1,7 @@
 #pragma once
 #include <SubtitleBoxDetector.h>
 #include <algorithm>
+#include <bitset>
 #include <cstdlib>
 
 // Current-pixel caption support for a subtitle placement plane only. This
@@ -146,6 +147,215 @@ inline SubtitleLocalGlyphProof ProveLocalSubtitleGlyphBacking(
 }
 
 
+// On a black-backed line a dense internal hyphen may be excluded by the
+// terminal-dash grouping rule. Name only the complete raw component from this
+// source. A failed enclosure, missing neighbor or a second mark stays unknown.
+inline std::shared_ptr<const SubtitleInkSnapshot> CurrentInfixDashInk(
+    const AnalysisLumaSource& source,const SubtitleBoxResult& text,const SubtitleInkSnapshot& ink,int px,int py,size_t& samplesUsed,size_t sampleBudget)
+{
+    const int step=ink.step;
+    if(step<1 || step>8 || ink.sourceRows.size()!=size_t(ink.height) ||
+        !text.topSearchComplete || !text.bottomSearchComplete || !text.nearBarEligible ||
+        !text.capturePanelMeasured || text.lineCount<1 || text.lineCount>3 || px<0 || py<0)return {};
+    const auto row=std::lower_bound(ink.sourceRows.begin(),ink.sourceRows.end(),py);
+    if(row==ink.sourceRows.end() || *row!=py)return {};
+    const int ix=px/step,iy=int(row-ink.sourceRows.begin());
+    int x=-1,y=-1;
+    for(int dy=-1;dy<=1 && x<0;++dy)for(int dx=-1;dx<=1;++dx)
+        if(ink.Get(ix+dx,iy+dy) && !ink.Get(ix+dx,iy+dy,true)){x=ix+dx;y=iy+dy;break;}
+    if(x<0)return {};
+    int l=x,r=x,t=y,b=y;
+    while(x-l<12 && ink.Get(l-1,y))--l;
+    while(r-x<12 && ink.Get(r+1,y))++r;
+    while(y-t<5 && ink.Get(x,t-1))--t;
+    while(b-y<5 && ink.Get(x,b+1))++b;
+    const int w=r-l+1,h=b-t+1;
+    if(h<2 || h>4 || w<2*h || w>12 || l<2 || r+2>=ink.width || t<2 || b+2>=ink.height)return {};
+    for(int yy=t-1;yy<=b+1;++yy)for(int xx=l-1;xx<=r+1;++xx) {
+        const bool inside=xx>=l && xx<=r && yy>=t && yy<=b;
+        if(ink.Get(xx,yy)!=inside || ink.Get(xx,yy,true))return {};
+    }
+    const SubtitleBoxRect ring{(l-2)*step,ink.sourceRows[t-2],(r+2)*step+1,ink.sourceRows[b+2]+1};
+    int line=-1;
+    const auto contains=[](const SubtitleBoxRect& a,const SubtitleBoxRect& z) {
+        return a.Valid() && z.left>=a.left && z.right<=a.right && z.top>=a.top && z.bottom<=a.bottom;
+    };
+    for(int i=0;i<text.lineCount;++i)if(contains(text.lineBounds[i],ring)) {
+        if(line>=0)return {};
+        line=i;
+    }
+    if(line<0 || !contains(text.capturePanel,ring))return {};
+    const auto& box=text.lineBounds[line];
+    const int height=box.bottom-box.top;
+    if(w*step>height/2 || h*step>height/5 ||
+        std::abs(ink.sourceRows[b]+ink.sourceRows[t]-box.top-box.bottom)>height/2)return {};
+    // Substantial neighboring strokes must flank the mark on both sides in
+    // this same line, above and below its center. A leading/trailing dash or
+    // isolated scene dash cannot acquire the old row.
+    for(int dir:{-1,1}) {
+        int above=0,below=0;
+        for(int yy=(std::max)(0,t-4);yy<=(std::min)(ink.height-1,b+4);++yy) {
+            const int sy=ink.sourceRows[yy];if(sy<box.top || sy>=box.bottom)continue;
+            for(int d=1;d<=height/(2*step);++d) {
+                const int xx=(dir<0?l:r)+dir*d;
+                if(xx*step>=box.left && xx*step<box.right && ink.Get(xx,yy,true)) {
+                    above+=yy<t;below+=yy>b;break;
+                }
+            }
+        }
+        if(above<2 || below<2)return {};
+    }
+    // Verify a closed dark collar in native pixels, including positions
+    // skipped by the detector grid. Keep the candidate and its drawing inside
+    // the source's already established card.
+    const int dark=(std::min)(96,(std::max)(32,ink.blackLimit+12));
+    const int rw=ring.right-ring.left,rh=ring.bottom-ring.top;
+    if(rw<=0 || rh<=0 || rw>128 || rh>64 || rw*rh>2048 ||
+        samplesUsed>sampleBudget || size_t(rw*rh)>sampleBudget-samplesUsed)return {};
+    samplesUsed+=size_t(rw*rh);
+    int firstCore=ring.bottom,lastCore=ring.top,leftCore=ring.right,rightCore=ring.left,corePixels=0;
+    std::array<AnalysisLumaSample,128> samples;
+    for(int yy=ring.top;yy<ring.bottom;++yy) {
+        if(!source.SampleRow(yy,ring.left,1,samples.data(),rw))return {};
+        int rowFirst=ring.right,rowLast=ring.left,rowCore=0;
+        for(int xx=ring.left;xx<ring.right;++xx) {
+            const auto& v=samples[xx-ring.left];
+            const bool collar=xx<ring.left+2 || xx>=ring.right-2 || yy<ring.top+2 || yy>=ring.bottom-2;
+            if(collar && (v.luma>dark || std::abs(int(v.chromaU)-512)>48 || std::abs(int(v.chromaV)-512)>48))return {};
+            if(v.luma>dark && (std::abs(int(v.chromaU)-ink.inkU)>32 || std::abs(int(v.chromaV)-ink.inkV)>32))return {};
+            if(v.luma>=ink.inkFloor) {
+                rowFirst=(std::min)(rowFirst,xx);rowLast=xx;++rowCore;
+            }
+        }
+        if(rowCore) {
+            // A dash has a single continuous bright run on each occupied row.
+            if(rowCore!=rowLast-rowFirst+1 || (corePixels && yy!=lastCore+1))return {};
+            firstCore=(std::min)(firstCore,yy);lastCore=yy;
+            leftCore=(std::min)(leftCore,rowFirst);rightCore=(std::max)(rightCore,rowLast);
+            corePixels+=rowCore;
+        }
+    }
+    const int coreWidth=rightCore-leftCore+1,coreHeight=lastCore-firstCore+1;
+    if(coreHeight<2 || coreWidth<2*coreHeight || coreWidth>height/2 ||
+        corePixels*4<3*coreWidth*coreHeight)return {};
+    auto corrected=std::make_shared<SubtitleInkSnapshot>(ink);
+    for(int yy=t;yy<=b;++yy)for(int xx=l;xx<=r;++xx) {
+        const size_t bit=size_t(yy)*ink.width+xx;
+        corrected->ownedInk[bit/64]|=uint64_t{1}<<(bit%64);
+    }
+    return corrected;
+}
+
+// Prove a dim grid sample at the tip of a slanted glyph using actual native
+// pixels. A short fringe must meet a bright core, which in turn must connect
+// to a current owned core sample in the same measured line.
+inline bool ConnectedCurrentGlyphFringe(const AnalysisLumaSource& source,const SubtitleBoxResult& text,
+    const SubtitleInkSnapshot& ink,int px,int py,size_t& samples,size_t budget)
+{
+    if(ink.step<2 || ink.step>8 || px<0 || py<0 || ink.sourceRows.size()!=size_t(ink.height))return false;
+    SubtitleBoxRect line;
+    for(int i=0;i<text.lineCount && i<3;++i) {
+        const auto& r=text.lineBounds[i];
+        if(px>=r.left && px<r.right && py>=r.top && py<r.bottom) {
+            if(line.Valid())return false;
+            line=r;
+        }
+    }
+    if(!line.Valid())return false;
+    const int radius=2*ink.step;
+    const int l=(std::max)(line.left,px-radius),r=(std::min)(line.right,px+radius+1);
+    const int t=(std::max)(line.top,py-radius),b=(std::min)(line.bottom,py+radius+1);
+    const int w=r-l,h=b-t;
+    if(w<=0 || h<=0 || samples>budget || size_t(w*h)>budget-samples)return false;
+    samples+=w*h;
+    // 0 blocked, 1 fringe, 2 core, 3 owned current core. Clear a cell as
+    // soon as it enters either queue. The two walks share this fixed buffer.
+    std::array<uint8_t,33*33> cells{};
+    std::array<uint16_t,33*33> queue;
+    std::array<AnalysisLumaSample,33> row;
+    const int dark=(std::min)(96,(std::max)(32,ink.blackLimit+12));
+    auto gy=std::lower_bound(ink.sourceRows.begin(),ink.sourceRows.end(),t);
+    for(int y=t;y<b;++y) {
+        if(!source.SampleRow(y,l,1,row.data(),w))return false;
+        const bool gridY=gy!=ink.sourceRows.end() && *gy==y;
+        for(int x=l;x<r;++x) {
+            const auto& p=row[x-l];
+            if(p.luma<=dark || std::abs(int(p.chromaU)-ink.inkU)>32 ||
+                std::abs(int(p.chromaV)-ink.inkV)>32)continue;
+            const bool owns=gridY && x%ink.step==0 &&
+                ink.Get(x/ink.step,int(gy-ink.sourceRows.begin()),true);
+            cells[(y-t)*w+x-l]=p.luma<ink.inkFloor?1:owns?3:2;
+        }
+        if(gridY)++gy;
+    }
+    const int origin=(py-t)*w+px-l;
+    if(cells[origin]!=1)return false;
+    int begin=0,end=1,cores=w*h;
+    queue[0]=static_cast<uint16_t>(origin);cells[origin]=0;
+    // Grow through at most one sampling step of connected antialias fringe.
+    // Save reached bright cells at the opposite end for a core-only walk.
+    for(int depth=0;depth<ink.step && begin<end;++depth) {
+        const int stop=end;
+        while(begin<stop) {
+            const int cell=queue[begin++],x=cell%w,y=cell/w;
+            for(int yy=(std::max)(0,y-1);yy<=(std::min)(h-1,y+1);++yy)
+                for(int xx=(std::max)(0,x-1);xx<=(std::min)(w-1,x+1);++xx) {
+                    const int n=yy*w+xx;
+                    if(cells[n]==3)return true;
+                    if(cells[n]==2)queue[--cores]=static_cast<uint16_t>(n);
+                    else if(cells[n]==1)queue[end++]=static_cast<uint16_t>(n);
+                    cells[n]=0;
+                }
+        }
+    }
+    for(int i=w*h-1;i>=cores;--i) {
+        const int cell=queue[i],x=cell%w,y=cell/w;
+        for(int yy=(std::max)(0,y-1);yy<=(std::min)(h-1,y+1);++yy)
+            for(int xx=(std::max)(0,x-1);xx<=(std::min)(w-1,x+1);++xx) {
+                const int n=yy*w+xx;
+                if(cells[n]==3)return true;
+                if(cells[n]==2){queue[--cores]=static_cast<uint16_t>(n);cells[n]=0;}
+            }
+    }
+    return false;
+}
+// One very low-energy neutral impulse inside a measured opaque caption card
+// can be slightly above the sampled dark cutoff. Inspect the native collar;
+// never publish ownership, or use the impulse to satisfy dark backing counts.
+inline bool IsolatedCurrentBackingNoise(const AnalysisLumaSource& source,const SubtitleBoxResult& text,
+    const SubtitleInkSnapshot& ink,int px,int py,size_t& samples,size_t budget)
+{
+    constexpr int radius=2;
+    const auto inside=[&](const SubtitleBoxRect& r) {
+        return px-radius>=r.left && px+radius<r.right && py-radius>=r.top && py+radius<r.bottom;
+    };
+    if(!text.capturePanelMeasured || !inside(text.capturePanel) || samples>budget || 25>budget-samples)return false;
+    bool withinLine=false;
+    for(int i=0;i<text.lineCount && i<3;++i)withinLine|=inside(text.lineBounds[i]);
+    if(!withinLine)return false;
+    const int dark=(std::min)(96,(std::max)(32,ink.blackLimit+12));
+    const int peak=(std::min)({64,dark+16,ink.inkFloor/4});
+    int count=0,excess=0;samples+=25;
+    for(int y=-radius;y<=radius;++y) {
+        std::array<AnalysisLumaSample,5> row;
+        if(!source.SampleRow(py+y,px-radius,1,row.data(),5))return false;
+        for(int x=-radius;x<=radius;++x) {
+            const auto& v=row[x+radius];
+            if(std::abs(int(v.chromaU)-512)>8 || std::abs(int(v.chromaV)-512)>8 || v.luma>peak)return false;
+            if(x==0 && y==0 && v.luma<=dark)return false;
+            if(v.luma<=dark)continue;
+            if(std::abs(x)==radius || std::abs(y)==radius || ++count>2)return false;
+            excess+=v.luma-dark;
+        }
+    }
+    return count>0 && excess<=24;
+}
+
+struct SubtitleLocalGlyphRepairs {
+    std::shared_ptr<const SubtitleInkSnapshot> dashInk;
+    bool connectedFringe=false,isolatedBacking=false;
+};
+
 // Geometry-neutral worker proof for a caption found using established native
 // geometry. Only CURRENT detector-owned glyphs and the surrounding sampled
 // backing are checked; no physical edge, absence outside this rectangle, or
@@ -154,7 +364,8 @@ inline SubtitleLocalGlyphProof ProveLocalSubtitleGlyphBacking(
 // exhaustive native-pixel ownership mask for arbitrary shader extraction.
 inline SubtitleLocalGlyphProof ProveCurrentSubtitleGlyphBacking(
     const AnalysisLumaSource& source, const SubtitleBoxResult& text,
-    const SubtitleInkSnapshot* ink, size_t maxSamples=64000, bool allowNativeFringe=false)
+    const SubtitleInkSnapshot* ink, size_t maxSamples=64000, bool allowNativeFringe=false,
+    bool insideAcceptedBar=false,SubtitleLocalGlyphRepairs* repairs=nullptr)
 {
     SubtitleLocalGlyphProof result;
     if(!source.IsValid() || !text.detected || text.held || text.confirmationPending ||
@@ -239,6 +450,17 @@ inline SubtitleLocalGlyphProof ProveCurrentSubtitleGlyphBacking(
             if(inLine(ix*step,ink->sourceRows[size_t(iy)],line))return true;
         return false;
     };
+    // In a known bar a few detached current ink samples can belong to a line
+    // without forming separate recognized glyphs. Accumulate horizontal support
+    // in the existing backing traversal; each bin is half a line height wide.
+    struct LineInkSupport {
+        std::bitset<960> letters, marks;
+        unsigned markSamples=0;
+        int binWidth=1;
+    };
+    std::array<LineInkSupport,3> support{};
+    if(insideAcceptedBar)for(int i=0;i<text.lineCount;++i)
+        support[i].binWidth=(std::max)(1,(text.lineBounds[i].bottom-text.lineBounds[i].top)/(2*step));
     unsigned lineOwned[3]{},lineBacking[3]{},lineRows[3]{};
     unsigned tiles[3]{},tested=0,backing=0,nonblack=0;
     size_t samples=0;
@@ -258,13 +480,37 @@ inline SubtitleLocalGlyphProof ProveCurrentSubtitleGlyphBacking(
                 std::abs(int(pixel.chromaV)-ink->inkV)<=80;
             const bool owned=ownedAt(ix,iy);
             if(owned) {
-                // A stale mask may not explain even a small missing component.
-                if(!palette || pixel.luma<ink->inkFloor) {
-                    result.reason="current-owned-glyph-unproved";return result;
+                // Native component recovery can own an antialiased edge below
+                // the grouping threshold. Require a current bright core within
+                // one sampling step, in the SAME line; a black/erased sample or
+                // a neighboring line/picture cannot supply that proof.
+                bool currentCore=palette && pixel.luma>=ink->inkFloor;
+                if(!currentCore && palette && pixel.luma>blackLimit) {
+                    for(int radius=1;radius<=(std::max)(1,step-1) && !currentCore;++radius)
+                        for(int dy=-1;dy<=1 && !currentCore;++dy)
+                            for(int dx=-1;dx<=1 && !currentCore;++dx) {
+                                if(!dx && !dy)continue;
+                                const int x=ix*step+dx*radius,yy=y+dy*radius;
+                                bool sameLine=false;
+                                for(int line=0;line<text.lineCount;++line)
+                                    sameLine|=inLine(ix*step,y,line) && inLine(x,yy,line);
+                                if(!sameLine)continue;
+                                if(samples>=budget) {result.reason="local-work-limit";return result;}
+                                ++samples;AnalysisLumaSample core;
+                                currentCore=source.Sample(x,yy,core) && core.luma>=ink->inkFloor &&
+                                    std::abs(int(core.chromaU)-ink->inkU)<=32 &&
+                                    std::abs(int(core.chromaV)-ink->inkV)<=32;
+                            }
+                }
+                if(!currentCore) {
+                    result.reason="current-owned-glyph-unproved";
+                    result.mismatchX=ix*step;result.mismatchY=y;result.mismatchLuma=pixel.luma;
+                    return result;
                 }
                 ++nonblack;
                 for(int line=0;line<text.lineCount;++line)if(inLine(ix*step,y,line)) {
                     ++lineOwned[line];lineHasOwned[line]=true;
+                    if(insideAcceptedBar)support[line].letters.set(ix/support[line].binWidth);
                 }
                 continue;
             }
@@ -300,6 +546,33 @@ inline SubtitleLocalGlyphProof ProveCurrentSubtitleGlyphBacking(
                             std::abs(int(core.chromaV)-ink->inkV)<=32;
                     }
             }
+            if(repairs && palette && !adjacent) {
+                if(pixel.luma<ink->inkFloor) {
+                    if(!repairs->isolatedBacking &&
+                        IsolatedCurrentBackingNoise(source,text,*ink,ix*step,y,samples,budget))
+                        repairs->isolatedBacking=adjacent=true;
+                    else if(ConnectedCurrentGlyphFringe(source,text,*ink,ix*step,y,samples,budget))
+                        repairs->connectedFringe=adjacent=true;
+                }
+                if(!adjacent && !repairs->dashInk) {
+                    auto mark=CurrentInfixDashInk(source,text,*ink,ix*step,y,samples,budget);
+                    if(mark) {
+                        repairs->dashInk=std::move(mark);ink=repairs->dashInk.get();
+                        // The nomination starts within one grid step of this
+                        // sample. It validated each newly owned native core.
+                        adjacent=true;
+                    }
+                }
+            }
+            if(insideAcceptedBar && palette && !adjacent) {
+                for(int line=0;line<text.lineCount;++line)if(inLine(ix*step,y,line)) {
+                    auto& row=support[line];
+                    row.marks.set(ix/row.binWidth);
+                    ++row.markSamples;
+                    adjacent=true;
+                    break;
+                }
+            }
             if(!palette || !adjacent) {
                 result.reason="unowned-local-pixel-not-dark";
                 result.mismatchX=ix*step;result.mismatchY=y;result.mismatchLuma=pixel.luma;return result;
@@ -312,6 +585,16 @@ inline SubtitleLocalGlyphProof ProveCurrentSubtitleGlyphBacking(
         if(lineOwned[line]<6 || lineRows[line]<2 || lineBacking[line]<24) {
             result.reason="current-line-support-incomplete";return result;
         }
+    if(insideAcceptedBar)for(int line=0;line<text.lineCount;++line) {
+        const auto& row=support[line];
+        if(!row.markSamples)continue;
+        const auto neighbors=row.letters | (row.letters<<1) | (row.letters>>1);
+        const auto nearLetters=neighbors | (neighbors<<2) | (neighbors>>2);
+        if((row.marks & ~nearLetters).any() || row.markSamples*8>lineOwned[line]) {
+            result.reason="unsupported-detached-line-ink";
+            return result;
+        }
+    }
     int supportedTiles=0;
     for(int tile=0;tile<3;++tile)supportedTiles+=tiles[tile]>=8;
     if(backing<48 || supportedTiles<2 || nonblack*2>tested) {

@@ -15,6 +15,18 @@
 namespace
 {
     std::atomic<unsigned> activeDiagnosticProducers{0};
+	std::mutex loggingOptionsMutex;
+	VideoProcessorLibplaceboSetLogOptionsFn setLogOptions = nullptr;
+	VideoProcessorLibplaceboSetEnhancedLoggingFn setLegacyEnhanced = nullptr;
+
+	void PublishLoggingOptionsLocked()
+	{
+		if (setLogOptions)
+			setLogOptions(DebugLog::IsLoggingRequested(), DebugLog::IsEnhancedLoggingEnabled(), DebugLog::AlwaysShowCounter());
+		else if (setLegacyEnhanced)
+			setLegacyEnhanced(DebugLog::IsEnhancedLoggingEnabled());
+	}
+
 	struct PluginExports
 	{
 		HMODULE module = nullptr;
@@ -64,7 +76,7 @@ namespace
 		return directory;
 	}
 
-	PluginExports LoadPlugin(bool beta)
+	PluginExports LoadPlugin()
 	{
 		PluginExports result;
 		const std::wstring executableDirectory = ExecutableDirectory();
@@ -72,13 +84,13 @@ namespace
 			return result;
 
 		const std::wstring pluginPath =
-			OptionalRendererLayout::PluginPath(executableDirectory, beta);
+			OptionalRendererLayout::PluginPath(executableDirectory);
 		DebugLog::Log(
 			"VP Renderer plugin probe: path=%ls",
 			pluginPath.c_str());
 		std::wstring missingPath;
 		if (OptionalRendererLayout::FindMissingRuntimeFile(
-			executableDirectory, missingPath, beta))
+			executableDirectory, missingPath))
 		{
 			DebugLog::Log(
 				"VP Renderer plugin unavailable: missing required file path=%ls",
@@ -114,7 +126,7 @@ namespace
 
 		const auto isBeta = reinterpret_cast<bool (__cdecl*)()>(
             GetProcAddress(result.module, VP_LIBPLACEBO_FLAVOR_EXPORT));
-        if (!isBeta || isBeta() != beta) {
+        if (!isBeta || !isBeta()) {
             DebugLog::Log("VP Renderer plugin flavor mismatch: path=%ls", pluginPath.c_str());
             FreeLibrary(result.module);
             return PluginExports{};
@@ -141,9 +153,14 @@ namespace
             FreeLibrary(result.module);return PluginExports{};
         }
         // The renderer DLL has its own logger and forwards messages to the host.
-        const auto setEnhanced = reinterpret_cast<VideoProcessorLibplaceboSetEnhancedLoggingFn>(
-            GetProcAddress(result.module, VP_LIBPLACEBO_ENHANCED_LOG_EXPORT));
-        if (setEnhanced) setEnhanced(DebugLog::IsEnhancedLoggingEnabled());
+        {
+            std::lock_guard<std::mutex> lock(loggingOptionsMutex);
+            setLogOptions = reinterpret_cast<VideoProcessorLibplaceboSetLogOptionsFn>(
+                GetProcAddress(result.module, VP_LIBPLACEBO_LOG_OPTIONS_EXPORT));
+            setLegacyEnhanced = reinterpret_cast<VideoProcessorLibplaceboSetEnhancedLoggingFn>(
+                GetProcAddress(result.module, VP_LIBPLACEBO_ENHANCED_LOG_EXPORT));
+            PublishLoggingOptionsLocked();
+        }
         auto& recorder=AnalysisDiagnosticTrace::Instance();
         const auto configureDolby = reinterpret_cast<ConfigureDolbyBodySinkFn>(
             GetProcAddress(result.module, VP_DOLBY_BODY_EXPORT));
@@ -160,23 +177,25 @@ namespace
 		return result;
 	}
 
-	const PluginExports& GetPlugin(bool beta)
+	const PluginExports& GetPlugin()
 	{
-		// Keep a validated plugin loaded for the process lifetime. Renderer objects
-		// and callbacks may remain active until late in application shutdown.
-		if (beta) {
-			static const PluginExports plugin = LoadPlugin(true);
-			return plugin;
-		}
-		static const PluginExports plugin = LoadPlugin(false);
+		// Keep the validated current plugin loaded for the process lifetime.
+		// Renderer objects and callbacks may remain active until shutdown.
+		static const PluginExports plugin = LoadPlugin();
 		return plugin;
 	}
 }
 
 
-bool LibplaceboPluginVideoRenderer::IsAvailable(bool beta)
+void LibplaceboPluginVideoRenderer::RefreshLoggingOptions()
 {
-	return GetPlugin(beta).module != nullptr;
+	std::lock_guard<std::mutex> lock(loggingOptionsMutex);
+	PublishLoggingOptionsLocked();
+}
+
+bool LibplaceboPluginVideoRenderer::IsAvailable()
+{
+	return GetPlugin().module != nullptr;
 }
 
 
@@ -187,9 +206,9 @@ LibplaceboPluginVideoRenderer::LibplaceboPluginVideoRenderer(
 	ITimingClock* timingClock,
 	bool useFrameQueue,
 	size_t frameQueueMaxSize,
-	VideoConversionOverride videoConversionOverride, bool beta)
+	VideoConversionOverride videoConversionOverride)
 {
-	const PluginExports& plugin = GetPlugin(beta);
+	const PluginExports& plugin = GetPlugin();
 	if (!plugin.module)
 		throw std::runtime_error("optional libplacebo renderer plugin is unavailable");
 

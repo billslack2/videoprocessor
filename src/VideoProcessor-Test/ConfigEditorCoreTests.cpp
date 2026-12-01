@@ -884,6 +884,16 @@ namespace VideoProcessorTest
 						{ "shortcuts", "renderer_restart" } }, true)));
 		}
 
+		TEST_METHOD(LoggingSwitchesApplyLiveWithoutRendererActions)
+		{
+			using namespace ConfigurationApplyPolicy;
+			for (const char* key : { "enabled", "debug", "always_show_frame_counter",
+				"auto_framing_capture_frames", "auto_raster_diagnostics" })
+				Assert::IsTrue(ClassifyChange({ "Logging", key }) == Action::ApplyLogging);
+			Assert::IsTrue(ClassifyChange({ "logging", "debug_log_retention" }) == Action::SaveOnly);
+			Assert::IsTrue(ClassifyChanges({ {"logging","debug"}, {"shortcuts","renderer_restart"} }) == Action::ReloadShortcuts);
+		}
+
 		TEST_METHOD(ConfigurationApplyPolicyChoosesTheStrongestMixedActionOnce)
 		{
 			using ConfigurationApplyPolicy::Action;

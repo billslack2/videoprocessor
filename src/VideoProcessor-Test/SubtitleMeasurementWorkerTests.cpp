@@ -1,11 +1,21 @@
 #include "pch.h"
 #include "CppUnitTest.h"
 #include <SubtitleMeasurementWorker.h>
+#include <SubtitleEstimatedCleanup.h>
+#include <SubtitleBackingPresentation.h>
+#include <SubtitleCueContinuation.h>
+#include "SubtitleTerminalCrossingFixture.h"
+#include "SubtitleCurrentExtractionFixture.h"
 #include <atomic>
 #include <chrono>
 #include <mutex>
 #include <thread>
 #include <vector>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
+#include <string>
+#include <cstdlib>
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
 namespace Tests {
@@ -53,6 +63,2019 @@ TEST_CLASS(SubtitleMeasurementWorkerTests) {
             o.ink=ink;AttachCanonicalSubtitleContinuityInk(o,Source());return o;
         }
     };
+    struct PaddingFrame {
+        std::vector<uint16_t> pixels;
+        PaddingFrame():pixels(size_t(320)*180*3/2,uint16_t(512<<6)) {
+            std::fill(pixels.begin(),pixels.begin()+320*180,uint16_t(300<<6));
+            for(int y=115;y<160;++y)for(int x=85;x<235;++x)
+                pixels[size_t(y)*320+x]=uint16_t(64<<6);
+        }
+        AnalysisLumaSource Source() {
+            AnalysisLumaSource s;s.data=reinterpret_cast<const uint8_t*>(pixels.data());
+            s.dataBytes=pixels.size()*2;s.width=320;s.height=180;s.rowBytes=s.chromaRowBytes=640;
+            s.format=AnalysisLumaFormat::P010;s.generation=2;return s;
+        }
+        SubtitleBoxObservation Cue(uint64_t sequence,bool proven=false) {
+            SubtitleBoxObservation o;o.identity=Identity(sequence);o.width=320;o.height=180;
+            o.pictureTop=20;o.pictureBottom=160;o.analyzed=true;o.policyGeneration=1;o.continuityGeneration=1;
+            auto& t=o.text;t.detected=true;t.lineCount=1;t.bounds=t.lineBounds[0]={130,130,190,142};
+            t.sourcePanel={128,128,192,150};
+            if(proven)t.sourcePanel=t.provenSourcePanel={118,124,202,150};
+            auto ink=std::make_shared<SubtitleInkSnapshot>();ink->paletteValid=true;
+            ink->blackLimit=96;ink->inkFloor=500;o.ink=ink;return o;
+        }
+    };
+    TEST_METHOD(BackingPaddingMeasuredHistoryAndDefaultsHaveSimplePriority) {
+        PaddingFrame f;SubtitleBackingPaddingEstimate history;
+        auto measured=f.Cue(1,true);history.Apply(f.Source(),measured);
+        Assert::IsTrue(measured.text.cleanupEstimate.Valid());
+        Assert::AreEqual(118,measured.text.cleanupEstimate.left);
+        Assert::AreEqual(123,measured.text.cleanupEstimate.top);
+        Assert::AreEqual(151,measured.text.cleanupEstimate.bottom);
+        auto retained=f.Cue(2);history.Apply(f.Source(),retained);
+        Assert::AreEqual(118,retained.text.cleanupEstimate.left);
+        Assert::AreEqual(123,retained.text.cleanupEstimate.top);
+        Assert::AreEqual(151,retained.text.cleanupEstimate.bottom);
+        // Fresh smaller measured margins supersede a larger old maximum.
+        auto smaller=f.Cue(3,true);smaller.text.provenSourcePanel={126,128,194,146};
+        history.Apply(f.Source(),smaller);
+        Assert::AreEqual(125,smaller.text.cleanupEstimate.left);
+        Assert::AreEqual(127,smaller.text.cleanupEstimate.top);
+        Assert::AreEqual(147,smaller.text.cleanupEstimate.bottom);
+        Assert::AreEqual(126,smaller.text.provenSourcePanel.left);
+        Assert::AreEqual(118,smaller.text.sourcePanel.left);
+    }
+    TEST_METHOD(BackingPaddingDefaultsCoverAllFourEdgesWithoutFullGlyphInflation) {
+        PaddingFrame f;SubtitleBackingPaddingEstimate history;auto cue=f.Cue(1);
+        cue.text.capturePanelMeasured=true;cue.text.capturePanel={128,128,192,150};
+        history.Apply(f.Source(),cue);
+        Assert::IsTrue(cue.text.cleanupEstimate.Valid());
+        Assert::AreEqual(120,cue.text.cleanupEstimate.left);Assert::AreEqual(200,cue.text.cleanupEstimate.right);
+        Assert::AreEqual(124,cue.text.cleanupEstimate.top);Assert::AreEqual(146,cue.text.cleanupEstimate.bottom);
+        Assert::IsTrue(std::string(cue.text.cleanupEstimateReason)=="glyph-relative-default");
+        Assert::IsTrue(cue.text.cleanupEstimateSamples<=284);
+        // An independent finite measurement at the maximum includes the five
+        // percent allowance in the same one-glyph cap on every margin.
+        auto maximum=f.Cue(2,true);maximum.text.provenSourcePanel={118,118,202,154};
+        history.Apply(f.Source(),maximum);
+        Assert::AreEqual(118,maximum.text.cleanupEstimate.left);Assert::AreEqual(118,maximum.text.cleanupEstimate.top);
+        Assert::AreEqual(202,maximum.text.cleanupEstimate.right);Assert::AreEqual(154,maximum.text.cleanupEstimate.bottom);
+    }
+    TEST_METHOD(BackingPaddingUnknownEdgesCoverCapturedNinetyEightPixelGlyphHeadroom) {
+        // Native source933 has98px glyphs at1678 and backing beginning1638.
+        // Dark scenery can hide both probe boundaries; defaults must cover it.
+        std::vector<uint16_t> pixels(size_t(3840)*2160*3/2,uint16_t(64<<6));
+        AnalysisLumaSource source;source.data=reinterpret_cast<const uint8_t*>(pixels.data());
+        source.dataBytes=pixels.size()*2;source.width=3840;source.height=2160;
+        source.rowBytes=source.chromaRowBytes=7680;source.format=AnalysisLumaFormat::P010;source.generation=2;
+        SubtitleBoxObservation o;o.identity=Identity(1);o.width=3840;o.height=2160;
+        o.pictureTop=276;o.pictureBottom=1884;o.analyzed=true;o.nearBarDistance=20;
+        o.text.detected=true;o.text.lineCount=1;o.text.bounds=o.text.lineBounds[0]={1115,1678,2716,1776};
+        auto ink=std::make_shared<SubtitleInkSnapshot>();ink->paletteValid=true;ink->blackLimit=96;ink->inkFloor=500;o.ink=ink;
+        SubtitleBackingPaddingEstimate history;history.Apply(source,o);
+        Assert::IsTrue(o.text.cleanupEstimate.Valid());
+        Assert::IsTrue(o.text.cleanupEstimate.top<=1638,L"Unknown edges must not leave the captured top border uncovered");
+        Assert::IsTrue(o.text.cleanupEstimate.top>=1678-98);
+        Assert::IsTrue(o.text.cleanupEstimateSamples<=284);
+    }
+    TEST_METHOD(BackingPaddingSameVerifiedCueRetainsEnvelopeWhenMeasuredHistoryExpires) {
+        PaddingFrame f;SubtitleBackingPaddingEstimate history;auto first=f.Cue(1,true);
+        history.Apply(f.Source(),first);
+        auto beforeExpiry=f.Cue(601);history.Apply(f.Source(),beforeExpiry);
+        auto lostEdges=f.Cue(602);history.Apply(f.Source(),lostEdges);
+        Assert::AreEqual(118,lostEdges.text.cleanupEstimate.left);
+        Assert::AreEqual(123,lostEdges.text.cleanupEstimate.top);
+        Assert::AreEqual(151,lostEdges.text.cleanupEstimate.bottom);
+        auto newCue=f.Cue(603);newCue.text.signature.fill(9);history.Apply(f.Source(),newCue);
+        Assert::AreEqual(120,newCue.text.cleanupEstimate.left);Assert::AreEqual(124,newCue.text.cleanupEstimate.top);
+        Assert::AreEqual(146,newCue.text.cleanupEstimate.bottom);
+        // Defaults and retained coordinates do not renew measured history.
+        Assert::IsTrue(std::string(newCue.text.cleanupEstimateReason)=="glyph-relative-default");
+    }
+    TEST_METHOD(BackingPaddingBroadBrightContradictionIsPerEdgeAndMissingSourceRejects) {
+        PaddingFrame f;SubtitleBackingPaddingEstimate history;
+        for(int y=115;y<160;++y)for(int x=120;x<130;++x)f.pixels[size_t(y)*320+x]=uint16_t(300<<6);
+        auto partial=f.Cue(1);history.Apply(f.Source(),partial);
+        Assert::IsTrue(partial.text.cleanupEstimate.Valid());
+        Assert::AreEqual(130,partial.text.cleanupEstimate.left);Assert::AreEqual(200,partial.text.cleanupEstimate.right);
+        Assert::AreEqual(124,partial.text.cleanupEstimate.top);Assert::AreEqual(146,partial.text.cleanupEstimate.bottom);
+        std::fill(f.pixels.begin(),f.pixels.begin()+320*180,uint16_t(300<<6));
+        auto bright=f.Cue(2);history.Apply(f.Source(),bright);
+        Assert::IsFalse(bright.text.cleanupEstimate.Valid());
+        Assert::IsTrue(std::string(bright.text.cleanupEstimateReason)=="padding-bright-contradiction");
+        auto unavailable=f.Source();unavailable.dataBytes=1;auto missing=f.Cue(3);
+        history.Apply(unavailable,missing);Assert::IsFalse(missing.text.cleanupEstimate.Valid());
+        Assert::IsTrue(missing.text.cleanupEstimateContext==std::array<uint64_t,10>{});
+    }
+    TEST_METHOD(BackingPaddingContextAndStyleResetRetainedCoordinates) {
+        PaddingFrame f;
+        for(int variant=0;variant<8;++variant) {
+            SubtitleBackingPaddingEstimate history;auto old=f.Cue(1,true);history.Apply(f.Source(),old);
+            auto current=f.Cue(2);auto source=f.Source();
+            switch(variant) {
+            case 0:++current.identity.transportGeneration;break;
+            case 1:++current.identity.sourceFormatGeneration;source.generation=current.identity.sourceFormatGeneration;break;
+            case 2:++current.identity.viewportGeneration;break;
+            case 3:++current.identity.rendererGeneration;break;
+            case 4:++current.identity.analysisDomainKey;break;
+            case 5:++current.policyGeneration;break;
+            case 6:++current.continuityGeneration;break;
+            case 7:{auto ink=std::make_shared<SubtitleInkSnapshot>(*current.ink);ink->inkU+=80;current.ink=ink;break;}
+            }
+            history.Apply(source,current);Assert::IsTrue(current.text.cleanupEstimate.Valid());
+            Assert::AreEqual(120,current.text.cleanupEstimate.left);Assert::AreEqual(124,current.text.cleanupEstimate.top);
+            Assert::AreEqual(146,current.text.cleanupEstimate.bottom);
+        }
+    }
+    TEST_METHOD(BackingPaddingTopCaptionMirrorsDefaultsWithoutBorrowingBottomHistory) {
+        PaddingFrame f;SubtitleBackingPaddingEstimate history;
+        auto bottom=f.Cue(1,true);history.Apply(f.Source(),bottom);
+        for(int y=20;y<100;++y)for(int x=85;x<235;++x)f.pixels[size_t(y)*320+x]=uint16_t(64<<6);
+        auto top=f.Cue(2);top.text.bounds=top.text.lineBounds[0]={130,40,190,52};
+        top.text.sourcePanel={128,38,192,54};
+        history.Apply(f.Source(),top);Assert::IsTrue(top.text.cleanupEstimate.Valid());
+        Assert::AreEqual(120,top.text.cleanupEstimate.left);Assert::AreEqual(36,top.text.cleanupEstimate.top);
+        Assert::AreEqual(200,top.text.cleanupEstimate.right);Assert::AreEqual(58,top.text.cleanupEstimate.bottom);
+    }
+    TEST_METHOD(BackingPaddingDefaultsRemainBoundToExactQueuedSourceContext) {
+        PaddingFrame f;SubtitleBackingPaddingEstimate history;auto current=f.Cue(10);
+        history.Apply(f.Source(),current);Assert::IsTrue(current.text.cleanupEstimate.Valid());
+        const auto& id=current.identity;
+        const std::array<uint64_t,10> expected{id.transportGeneration,id.acceptedSequence,id.sourceFrameNumber,
+            id.captureTimestamp,id.sourceFormatGeneration,id.viewportGeneration,id.rendererGeneration,
+            id.analysisDomainKey,current.policyGeneration,current.continuityGeneration};
+        Assert::IsTrue(current.text.cleanupEstimateContext==expected);
+        auto wrong=f.Source();wrong.generation=3;auto rejected=f.Cue(11);
+        history.Apply(wrong,rejected);Assert::IsFalse(rejected.text.cleanupEstimate.Valid());
+        Assert::IsTrue(std::string(rejected.text.cleanupEstimateReason)=="queued-format-generation-mismatch");
+        Assert::IsTrue(rejected.text.cleanupEstimateContext==std::array<uint64_t,10>{});
+    }
+    TEST_METHOD(BackingPaddingEstimateProductionSamplerUsesQueuedFormatGeneration) {
+        constexpr uint64_t format=16737396327766010546ull;
+        CrossingCue frame;
+        // Dedicated positive fixture: symmetric sixty-four-pixel physical
+        // backing margins keep fixed cleanup fringe below the eighty-percent
+        // current-black threshold. Preserve the original glyph strokes.
+        for(int y=1798;y<1898;++y)for(int x=1376;x<2468;++x)
+            if(y<1862 || x<1440 || x>=2404)
+                frame.pixels[size_t(y)*3840+x]=uint16_t(64<<6);
+        auto source=frame.Source();source.generation=format;
+        auto key=frame.Observation(10,1898);
+        key.identity.sourceFormatGeneration=format;key.identity.analysisDomainKey=19;
+        key.sharedPicture.identity=key.identity;
+        SubtitleMeasurementSampler sampler;
+        const auto measured=sampler.Measure(source,key,{},24.0);
+        Assert::IsTrue(measured.analyzed && measured.text.detected);
+        const std::string cleanupReason=measured.text.cleanupEstimateReason;
+        const std::wstring cleanupDiagnostic(cleanupReason.begin(),cleanupReason.end());
+        Assert::IsTrue(measured.text.cleanupEstimate.Valid(),cleanupDiagnostic.c_str());
+        Assert::AreEqual(key.identity.acceptedSequence,measured.text.cleanupEstimateSource);
+        Assert::AreEqual(uint64_t(1),measured.text.cleanupEstimateGeneration);
+        const auto& id=measured.identity;
+        const std::array<uint64_t,10> expected{id.transportGeneration,id.acceptedSequence,id.sourceFrameNumber,
+            id.captureTimestamp,id.sourceFormatGeneration,id.viewportGeneration,id.rendererGeneration,
+            id.analysisDomainKey,measured.policyGeneration,measured.continuityGeneration};
+        Assert::IsTrue(measured.text.cleanupEstimateContext==expected);
+        // Same native pixels with the live-renderer namespace are not a queued
+        // source-format certificate, despite transport generation matching.
+        source.generation=key.identity.transportGeneration;
+        SubtitleMeasurementSampler wrongNamespaceSampler;
+        const auto rejected=wrongNamespaceSampler.Measure(source,key,{},24.0);
+        Assert::IsTrue(rejected.analyzed && rejected.text.detected);
+        Assert::IsFalse(rejected.text.cleanupEstimate.Valid());
+        Assert::IsTrue(std::string(rejected.text.cleanupEstimateReason)=="queued-format-generation-mismatch");
+        Assert::IsTrue(rejected.text.cleanupEstimateContext==std::array<uint64_t,10>{});
+    }
+    TEST_METHOD(BackingPaddingEstimateFindsColdTopAndMirrorsOnlySideNomination) {
+        constexpr int width=600,height=240;
+        std::vector<uint16_t> pixels(size_t(width)*height*3/2,uint16_t(512<<6));
+        std::fill(pixels.begin(),pixels.begin()+width*height,uint16_t(300<<6));
+        // Physical card top64, left100, right500: top36 and sides56/64
+        // relative to glyphs centred four pixels left of the native raster.
+        // The right backing edge merges into a current dark object.
+        for(int y=64;y<220;++y)for(int x=100;x<595;++x)pixels[size_t(y)*width+x]=uint16_t(64<<6);
+        // One top probe column also joins darkness to the picture edge; the
+        // other independently finite top boundary must remain usable.
+        for(int y=20;y<64;++y)for(int x=300;x<400;++x)pixels[size_t(y)*width+x]=uint16_t(64<<6);
+        AnalysisLumaSource source;source.data=reinterpret_cast<const uint8_t*>(pixels.data());
+        source.dataBytes=pixels.size()*2;source.width=width;source.height=height;
+        source.rowBytes=source.chromaRowBytes=width*2;source.format=AnalysisLumaFormat::P010;source.generation=2;
+        SubtitleBoxObservation cue;cue.identity=Identity(10);cue.identity.viewportGeneration=2;
+        cue.width=width;cue.height=height;cue.pictureTop=20;cue.pictureBottom=220;
+        cue.policyGeneration=2;cue.continuityGeneration=6;cue.nearBarDistance=20;cue.analyzed=true;
+        cue.text.detected=true;cue.text.lineCount=1;cue.text.bounds=cue.text.lineBounds[0]={156,100,436,200};
+        cue.text.sourcePanel={94,58,599,220};cue.text.capturePanelMeasured=true;
+        cue.text.capturePanel={100,64,500,220};
+        auto ink=std::make_shared<SubtitleInkSnapshot>();ink->paletteValid=true;ink->blackLimit=96;ink->inkFloor=500;cue.ink=ink;
+        SubtitleBackingPaddingEstimate history;
+        PaddingFrame oldFrame;auto old=oldFrame.Cue(1,true);history.Apply(oldFrame.Source(),old);
+        // Different raster/viewport/continuity discards all old learned padding.
+        history.Apply(source,cue);
+        Assert::IsTrue(cue.text.cleanupEstimate.Valid());
+        Assert::AreEqual(88,cue.text.cleanupEstimate.left);
+        Assert::AreEqual(504,cue.text.cleanupEstimate.right);
+        Assert::AreEqual(62,cue.text.cleanupEstimate.top);
+        Assert::IsTrue(cue.text.cleanupEstimateSamples<=284);
+        Assert::IsFalse(cue.text.provenSourcePanel.Valid());
+        Assert::AreEqual(94,cue.text.sourcePanel.left);
+        // Only the independently observed56px side may train history. Make
+        // both current sides unresolved and disable the opaque-card cap.
+        for(int y=64;y<220;++y)for(int x=0;x<width;++x)pixels[size_t(y)*width+x]=uint16_t(64<<6);
+        auto next=cue;next.identity=Identity(11);next.identity.viewportGeneration=2;
+        next.text.bounds=next.text.lineBounds[0]={160,100,440,200};next.text.capturePanelMeasured=false;
+        history.Apply(source,next);
+        Assert::IsTrue(next.text.cleanupEstimate.Valid());
+        Assert::AreEqual(101,next.text.cleanupEstimate.left);
+        Assert::AreEqual(499,next.text.cleanupEstimate.right);
+    }
+    TEST_METHOD(BackedCueShadowChecksCurrentSourceAndNeverCreatesAuthority) {
+        CrossingCue f;auto observation=f.Observation(10,1898);
+        observation.identity.analysisDomainKey=19;observation.identity.viewportGeneration=0;observation.text.cue=77;
+        observation.text.lineCapturePanels[0]=observation.text.capturePanel;
+        SubtitleBoxPreview preview;preview.available=true;preview.current=observation;
+        preview.policyGeneration=observation.policyGeneration;preview.continuityGeneration=observation.continuityGeneration;
+        SubtitleBackedCueShadow::Seed seed;
+        Assert::IsTrue(SubtitleBackedCueShadow::ExtractAccepted(preview,observation.text,seed));
+        SubtitleBackedCueShadow shadow;Assert::IsTrue(shadow.SetSeed(seed));
+        auto next=observation;next.identity=Identity(11);next.identity.analysisDomainKey=19;next.identity.viewportGeneration=0;
+        next.text.topSearchComplete=next.text.bottomSearchComplete=true;
+        auto r=shadow.Observe(f.Source(),next);
+        Assert::AreEqual(int(SubtitleBackedCueShadow::Result::Match),int(r.decision));
+        Assert::IsTrue(r.samples>0);Assert::AreEqual(uint64_t(1),r.seedGap);
+        Assert::AreEqual(3,shadow.CompareFullResult(next));
+        auto wrongBar=next;++wrongBar.barEvidence.bottom;
+        Assert::AreEqual(0,shadow.CompareFullResult(wrongBar));
+        auto incomplete=next;incomplete.text.workLimit=true;
+        Assert::AreEqual(0,shadow.CompareFullResult(incomplete));
+        auto changedPanel=next;++changedPanel.text.lineCapturePanels[0].left;
+        Assert::AreEqual(4,shadow.CompareFullResult(changedPanel));
+        // Changing an acquired glyph is a mismatch even when geometry remains.
+        f.pixels[size_t(1864)*3840+1440]=uint16_t(64<<6);
+        next.identity=Identity(12);next.identity.analysisDomainKey=19;next.identity.viewportGeneration=0;
+        r=shadow.Observe(f.Source(),next);
+        Assert::AreEqual(int(SubtitleBackedCueShadow::Result::Changed),int(r.decision));
+        Assert::IsFalse(next.analysisRefresh);Assert::IsFalse(next.pendingRefresh);
+        // An invalidated comparison cannot be reused as crop, absence, cleanup or current-source evidence.
+        next.identity=Identity(13);next.identity.analysisDomainKey=19;
+        Assert::AreEqual(int(SubtitleBackedCueShadow::Result::Unknown),int(shadow.Observe(f.Source(),next).decision));
+    }
+    TEST_METHOD(TopologyViewportEpochZeroIsValidAndDistinct) {
+        Assert::AreEqual(uint64_t(1),EncodeSubtitleTopologyViewport(0));
+        Assert::AreEqual(uint64_t(2),EncodeSubtitleTopologyViewport(1));
+        Assert::AreEqual(uint64_t(0),EncodeSubtitleTopologyViewport(UINT64_MAX));
+    }
+    TEST_METHOD(BackedCueShadowHandlesInputCadenceAndInvalidation) {
+        CrossingCue f;auto o=f.Observation(10,1898);o.identity.analysisDomainKey=19;
+        o.text.cue=77;o.text.lineCapturePanels[0]=o.text.capturePanel;o.analysisStride=2;
+        SubtitleBoxPreview p;p.available=true;p.current=o;p.policyGeneration=o.policyGeneration;p.continuityGeneration=o.continuityGeneration;
+        SubtitleBackedCueShadow::Seed seed;Assert::IsTrue(SubtitleBackedCueShadow::ExtractAccepted(p,o.text,seed));
+        SubtitleBackedCueShadow shadow;Assert::IsTrue(shadow.SetSeed(seed));
+        auto next=o;next.identity=Identity(12);next.identity.analysisDomainKey=19;
+        Assert::AreEqual(int(SubtitleBackedCueShadow::Result::Match),int(shadow.Observe(f.Source(),next).decision));
+        next.identity=Identity(14);next.identity.analysisDomainKey=19;
+        Assert::AreEqual(int(SubtitleBackedCueShadow::Result::Match),int(shadow.Observe(f.Source(),next).decision));
+        next.identity=Identity(18);next.identity.analysisDomainKey=19;
+        Assert::AreEqual(int(SubtitleBackedCueShadow::Result::Unknown),int(shadow.Observe(f.Source(),next).decision));
+        Assert::IsTrue(shadow.SetSeed(seed));next.identity=Identity(12);next.identity.analysisDomainKey=20;
+        Assert::AreEqual(int(SubtitleBackedCueShadow::Result::Unknown),int(shadow.Observe(f.Source(),next).decision));
+        Assert::IsTrue(shadow.SetSeed(seed));next.identity=Identity(12);next.identity.analysisDomainKey=19;
+        ++next.identity.viewportGeneration;
+        Assert::AreEqual(int(SubtitleBackedCueShadow::Result::Unknown),int(shadow.Observe(f.Source(),next).decision));
+        p.current.pendingRefresh=true;
+        Assert::IsFalse(SubtitleBackedCueShadow::ExtractAccepted(p,o.text,seed));
+    }
+    TEST_METHOD(SyntheticCrossingCaptionsKeepCurrentSupportAcrossSamplingPhases) {
+        for(int py=0;py<4;++py)for(int px=0;px<4;++px) {
+            TerminalCrossingFixture fixture(px,py);
+            const auto result=MeasureTerminalCrossing(fixture);
+            Assert::IsTrue(result.analyzed && result.text.detected);
+            Assert::AreEqual(2,result.text.lineCount);
+            Assert::IsTrue(result.glyphLocalBottom && SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(result));
+            Assert::IsTrue(ProveCurrentSubtitleGlyphBacking(fixture.Source(),result.text,result.ink.get()).accepted);
+            Assert::AreEqual(276,result.pictureTop);Assert::AreEqual(1884,result.pictureBottom);
+            Assert::AreEqual(276,result.sharedPicture.bounds.top);Assert::AreEqual(1884,result.sharedPicture.bounds.bottom);
+        }
+    }
+    TEST_METHOD(SyntheticCrossingCaptionsRejectNonblackBackingAndIncompatiblePalette) {
+        for(int variant=0;variant<2;++variant) {
+            TerminalCrossingFixture fixture;
+            for(int y=1820;y<1884;++y)for(int x=2824;x<2866;++x) {
+                if(variant==0) {
+                    if((fixture.words[size_t(y)*TerminalCrossingFixture::Width+x]>>6)<397)
+                        fixture.SetY(x,y,72);
+                } else if((fixture.words[size_t(y)*TerminalCrossingFixture::Width+x]>>6)>=397)
+                    fixture.SetUV(x,y,640,512);
+            }
+            const auto result=MeasureTerminalCrossing(fixture);
+            Assert::IsTrue(result.sharedProbeDetected);Assert::AreEqual(2,result.text.lineCount);
+            Assert::IsFalse(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(result));
+            Assert::AreEqual(276,result.pictureTop);Assert::AreEqual(1884,result.pictureBottom);
+        }
+    }
+TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
+    char* value=nullptr;
+    size_t length=0;
+    _dupenv_s(&value,&length,"VP_NATIVE_LEADING_REPLAY");
+    const std::string root=value?value:"";
+    std::free(value);
+    if(root.empty()) {
+        Logger::WriteMessage("NATIVE LEADING REPLAY NOT RUN: set VP_NATIVE_LEADING_REPLAY. No movie pixels are stored in Git.");
+        return;
+    }
+
+    constexpr int dashX=1328,dashY=1724;
+    std::vector<SubtitleBoxObservation> frames;
+    frames.reserve(22);
+    SubtitleMeasurementSampler sampler;
+    uint64_t priorAcceptedSequence=0,priorSourceFrame=0,priorTimestamp=0;
+
+    for(int frameNumber=3;frameNumber<=24;++frameNumber) {
+        std::ostringstream name;
+        name << "frame-" << std::setw(6) << std::setfill('0') << frameNumber;
+        const std::string stem=root+"/"+name.str();
+
+        std::ifstream meta(stem+".txt");
+        Assert::IsTrue(bool(meta),L"native leading-glyph frame metadata must exist");
+        int width=0,height=0,rowBytes=0,chromaRowBytes=0,format=0,encoding=0;
+        int colorspace=0,top=0,bottom=0,script=0,range=0;
+        meta>>width>>height>>rowBytes>>chromaRowBytes>>format>>encoding>>colorspace
+            >>top>>bottom>>script>>range;
+        std::string version;
+        meta>>version;
+        SubtitleBoxObservation key;
+        auto& id=key.identity;
+        meta>>id.transportGeneration>>id.acceptedSequence>>id.sourceFrameNumber>>id.captureTimestamp
+            >>id.sourceFormatGeneration>>id.viewportGeneration>>id.rendererGeneration>>id.analysisDomainKey
+            >>key.policyGeneration>>key.continuityGeneration>>key.nearBarDistance>>key.optimizationMode;
+        Assert::IsTrue(bool(meta) && version=="identity_v1");
+        Assert::AreEqual(3840,width);Assert::AreEqual(2160,height);
+        Assert::AreEqual(uint64_t(4318+frameNumber-3),id.acceptedSequence);
+        Assert::AreEqual(274,top);Assert::AreEqual(1884,bottom);
+        if(frameNumber>3) {
+            Assert::AreEqual(priorAcceptedSequence+1,id.acceptedSequence);
+            Assert::AreEqual(priorSourceFrame+1,id.sourceFrameNumber);
+            Assert::IsTrue(id.captureTimestamp>priorTimestamp);
+        }
+        priorAcceptedSequence=id.acceptedSequence;
+        priorSourceFrame=id.sourceFrameNumber;
+        priorTimestamp=id.captureTimestamp;
+
+        std::ifstream file(stem+".bin",std::ios::binary|std::ios::ate);
+        Assert::IsTrue(bool(file));
+        const auto size=file.tellg();
+        Assert::IsTrue(size>0);
+        std::vector<uint8_t> bytes(static_cast<size_t>(size));
+        file.seekg(0);
+        file.read(reinterpret_cast<char*>(bytes.data()),bytes.size());
+        Assert::IsTrue(bool(file));
+
+        AnalysisLumaSource source;
+        source.data=bytes.data();source.dataBytes=bytes.size();
+        source.width=width;source.height=height;source.rowBytes=rowBytes;
+        source.chromaRowBytes=chromaRowBytes;
+        source.format=static_cast<AnalysisLumaFormat>(format);
+        source.encoding=static_cast<VideoFrameEncoding>(encoding);
+        source.colorspace=static_cast<ColorSpace>(colorspace);
+        source.range=static_cast<AnalysisLumaRange>(range);
+        source.generation=id.sourceFormatGeneration;
+        Assert::IsTrue(source.format==AnalysisLumaFormat::DecodedDolbyVision422);
+        key.width=width;key.height=height;
+        key.scriptHint=static_cast<SubtitleScriptHint>(script);
+        key.sharedPicture.required=true;
+        key.sharedPicture.identity=id;
+        key.sharedPicture.bounds={0,top,width,bottom,width,height};
+
+        auto current=sampler.Measure(source,key,{},24.0);
+        Assert::IsTrue(current.text.detected && current.text.lineCount==2);
+        Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(current),
+            L"every preserved source identity must provide exact current shared-picture glyph support");
+        Assert::IsTrue(bool(current.ink) && current.ink->rawEvidenceComplete && current.ink->paletteValid);
+
+        Assert::AreEqual(0,dashX%current.ink->step);
+        const auto dashRow=std::lower_bound(
+            current.ink->sourceRows.begin(),current.ink->sourceRows.end(),dashY);
+        Assert::IsTrue(dashRow!=current.ink->sourceRows.end() && *dashRow==dashY);
+        Assert::IsTrue(current.ink->Get(
+            dashX/current.ink->step,static_cast<int>(dashRow-current.ink->sourceRows.begin()),true),
+            L"the leading dash sample must be currently owned at its original source coordinate");
+        const auto strict=ProveCurrentSubtitleGlyphBacking(source,current.text,current.ink.get());
+        Assert::IsTrue(strict.accepted,
+            L"strict current backing proof must accept the captured leading glyph");
+        const auto lines=SubtitleGlyphCaptureLines(current.text,current.width,current.height);
+        bool dashInLineCapture=false;
+        for(int row=0;row<current.text.lineCount;++row)
+            dashInLineCapture |= lines[row].Valid() && dashX>=lines[row].left && dashX<lines[row].right &&
+                dashY>=lines[row].top && dashY<lines[row].bottom;
+        Assert::IsTrue(dashInLineCapture,
+            L"detector-owned leading ink must reach current subtitle extraction");
+
+        if(frameNumber==8) {
+            const auto original=bytes;
+            for(int negative=0;negative<2;++negative) {
+                bytes=original;source.data=bytes.data();
+                auto* samples=reinterpret_cast<uint16_t*>(bytes.data());
+                for(int y=1718;y<1731;++y)for(int x=1316;x<1341;++x) {
+                    if(negative==0) {
+                        if(x<1318 || x>=1339 || y<1720 || y>=1729)
+                            samples[size_t(y)*(rowBytes/2)+x]=uint16_t(128<<6);
+                    } else {
+                        const int chromaY=source.format==AnalysisLumaFormat::P010 ? y/2 : y;
+                        const size_t uv=size_t(rowBytes/2)*height+size_t(chromaY)*(chromaRowBytes/2)+(x&~1);
+                        Assert::IsTrue(uv+1<bytes.size()/sizeof(uint16_t));
+                        samples[uv]=uint16_t(700<<6);
+                    }
+                }
+                SubtitleMeasurementSampler independent;
+                const auto rejected=independent.Measure(source,key,{},24.0);
+                Assert::IsTrue(rejected.analyzed && rejected.text.detected && rejected.text.lineCount==2 &&
+                    rejected.ink && rejected.ink->rawEvidenceComplete,L"negative must retain the current caption body");
+                bool wronglyOwned=false;
+                if(rejected.ink) {
+                    const auto row=std::lower_bound(rejected.ink->sourceRows.begin(),rejected.ink->sourceRows.end(),dashY);
+                    wronglyOwned=row!=rejected.ink->sourceRows.end() && *row==dashY &&
+                        rejected.ink->Get(dashX/rejected.ink->step,int(row-rejected.ink->sourceRows.begin()),true);
+                }
+                Assert::IsFalse(wronglyOwned,L"broken backing or foreign palette cannot gain leading-component ownership");
+                Assert::AreEqual(top,rejected.sharedPicture.bounds.top);Assert::AreEqual(bottom,rejected.sharedPicture.bounds.bottom);
+            }
+        }
+        frames.push_back(std::move(current));
+    }
+
+    SubtitleBoxPresentation tracker;
+    SubtitleCutPastePresentation cutter;
+    SubtitleLayoutAnchor anchor;
+    SubtitleCutPasteGeometry initial;
+    uint64_t cue=0;
+    unsigned checked=0;
+    const SubtitleBoxPadding padding{75,35,25};
+
+    for(size_t index=0;index<frames.size();++index) {
+        const auto& current=frames[index];
+        const size_t count=(std::min)(size_t(3),frames.size()-index);
+        auto preview=SubtitleBoxLookahead::Resolve(
+            frames.data()+index,count,current.policyGeneration,current.continuityGeneration);
+        Assert::IsTrue(SameAnalysisFrameIdentity(preview.current.identity,current.identity));
+        Assert::AreEqual(current.sharedPicture.bounds.top,preview.current.sharedPicture.bounds.top);
+        Assert::AreEqual(current.sharedPicture.bounds.bottom,preview.current.sharedPicture.bounds.bottom);
+
+        const auto accepted=tracker.Consume(preview,250,1000.0/24);
+        Assert::IsTrue(accepted.detected,L"the current cue must remain available on every native source frame");
+        Assert::AreEqual(current.text.lineCount,accepted.lineCount);
+        if(index==0)cue=accepted.cue;
+        Assert::AreEqual(cue,accepted.cue);
+        Assert::AreEqual(current.identity.acceptedSequence,tracker.HistoryForTrace().source);
+        if(index>0)Assert::IsTrue(tracker.CurrentExtractionRefreshed(),
+            L"each new source uses its current owned line extraction");
+
+        auto geometry=cutter.Consume(accepted,preview,padding,10);
+        const auto& native=current.sharedPicture.bounds;
+        const SubtitleBoxRect visible{native.left,native.top,native.right,native.bottom};
+        geometry=FitSubtitleToVisiblePicture(geometry,visible,10);
+        geometry=ApplySubtitleTextReduction(geometry,30,padding,true,false);
+        geometry=anchor.Consume(geometry,accepted,preview,padding,10,false);
+        Assert::IsTrue(geometry.valid,L"each original source frame remains composable with the same cue plan");
+        Assert::IsTrue(CurrentExtractionFixture::SameRect(
+            SubtitleGlyphCaptureBounds(current.text,current.width,current.height),geometry.content));
+        const auto glyphLines=SubtitleGlyphCaptureLines(current.text,current.width,current.height);
+        Assert::IsTrue(CurrentExtractionFixture::SameRect(glyphLines[0],geometry.glyphLines[0]));
+        Assert::IsTrue(CurrentExtractionFixture::SameRect(glyphLines[1],geometry.glyphLines[1]));
+        bool outputContainsDash=false;
+        for(int row=0;row<geometry.glyphLines.size();++row)
+            outputContainsDash |= geometry.glyphLines[row].Valid() &&
+                dashX>=geometry.glyphLines[row].left && dashX<geometry.glyphLines[row].right &&
+                dashY>=geometry.glyphLines[row].top && dashY<geometry.glyphLines[row].bottom;
+        Assert::IsTrue(outputContainsDash,L"the current leading dash must survive final cut-paste extraction");
+
+        if(index==0)initial=geometry;
+        else {
+            Assert::IsTrue(CurrentExtractionFixture::SameRect(initial.destination,geometry.destination));
+            Assert::AreEqual(initial.glyphScale,geometry.glyphScale);
+            Assert::AreEqual(initial.glyphTranslateX,geometry.glyphTranslateX);
+            Assert::AreEqual(initial.glyphTranslateY,geometry.glyphTranslateY);
+            Assert::AreEqual(initial.roundedCorners,geometry.roundedCorners);
+        }
+        Assert::AreEqual(274,current.sharedPicture.bounds.top);
+        Assert::AreEqual(1884,current.sharedPicture.bounds.bottom);
+
+        const auto repeated=tracker.Consume(preview,250,1000.0/60);
+        Assert::IsTrue(repeated.detected);
+        Assert::AreEqual(cue,repeated.cue);
+        Assert::IsFalse(tracker.CurrentExtractionRefreshed(),
+            L"repeated output does not refresh or advance extraction for this source identity");
+        ++checked;
+    }
+    Assert::AreEqual(22u,checked);
+    Logger::WriteMessage("native-leading-replay=22-original-contiguous-frames; current-dash-owned=1; strict-proof=1; stable-plan=1");
+}
+
+    TEST_METHOD(NativeBackingEstimateUsesOneAnchoredFootprint) {
+        char* value=nullptr;size_t length=0;
+        _dupenv_s(&value,&length,"VP_NATIVE_BACKING_REPLAY");
+        const std::string root=value?value:"";std::free(value);
+        if(root.empty()) {Logger::WriteMessage("NATIVE BACKING REPLAY NOT RUN: set VP_NATIVE_BACKING_REPLAY; private movie pixels are not in Git.");return;}
+        SubtitleMeasurementSampler sampler;SubtitleCutPastePresentation cutter;
+        SubtitleLayoutAnchor anchor;SubtitlePaddingGuard paddingGuard;
+        SubtitleBoxRect acquired;float tx=0,ty=0;
+        const auto contains=[](const SubtitleBoxRect& a,const SubtitleBoxRect& b) {
+            return a.Valid() && b.Valid() && a.left<=b.left && a.top<=b.top && a.right>=b.right && a.bottom>=b.bottom;
+        };
+        for(int frame=1;frame<=2;++frame) {
+            std::ostringstream name;name<<"/frame-"<<std::setw(6)<<std::setfill('0')<<frame;
+            const auto stem=root+name.str();std::ifstream meta(stem+".txt");
+            int w=0,h=0,rb=0,cb=0,fmt=0,enc=0,cs=0,top=0,bottom=0,script=0,range=0;
+            meta>>w>>h>>rb>>cb>>fmt>>enc>>cs>>top>>bottom>>script>>range;
+            std::string version;meta>>version;SubtitleBoxObservation key;auto& id=key.identity;
+            meta>>id.transportGeneration>>id.acceptedSequence>>id.sourceFrameNumber>>id.captureTimestamp
+                >>id.sourceFormatGeneration>>id.viewportGeneration>>id.rendererGeneration>>id.analysisDomainKey
+                >>key.policyGeneration>>key.continuityGeneration>>key.nearBarDistance>>key.optimizationMode;
+            Assert::IsTrue(bool(meta) && version=="identity_v1");
+            Assert::AreEqual(3840,w);Assert::AreEqual(2160,h);
+            Assert::AreEqual(uint64_t(7159+frame),id.acceptedSequence);
+            Assert::AreEqual(274,top);Assert::AreEqual(1884,bottom);
+            std::ifstream input(stem+".bin",std::ios::binary|std::ios::ate);
+            Assert::IsTrue(bool(input));const auto size=input.tellg();Assert::IsTrue(size>0);
+            std::vector<uint8_t> bytes(static_cast<size_t>(size));input.seekg(0);
+            input.read(reinterpret_cast<char*>(bytes.data()),bytes.size());Assert::IsTrue(bool(input));
+            AnalysisLumaSource source;source.data=bytes.data();source.dataBytes=bytes.size();
+            source.width=w;source.height=h;source.rowBytes=rb;source.chromaRowBytes=cb;
+            source.format=static_cast<AnalysisLumaFormat>(fmt);source.encoding=static_cast<VideoFrameEncoding>(enc);
+            source.colorspace=static_cast<ColorSpace>(cs);source.range=static_cast<AnalysisLumaRange>(range);
+            source.generation=id.sourceFormatGeneration;
+            Assert::IsTrue(source.format==AnalysisLumaFormat::DecodedDolbyVision422);
+            AnalysisLumaSample above,backing;
+            Assert::IsTrue(source.Sample(1200,1636,above) && source.Sample(1200,1638,backing));
+            Assert::IsTrue(above.luma>100 && backing.luma<=2,L"native frame must retain the measured picture/backing edge");
+            key.width=w;key.height=h;key.scriptHint=static_cast<SubtitleScriptHint>(script);
+            key.sharedPicture.required=true;key.sharedPicture.identity=id;
+            key.sharedPicture.bounds={0,top,w,bottom,w,h};
+            auto current=sampler.Measure(source,key,{},23.976);
+            Assert::IsTrue(current.text.detected && current.text.lineCount==2);
+            Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(current));
+            // The exact native source owns the glyphs. Inject only the recorded
+            // heuristic candidate to isolate planning from unavailable earlier
+            // padding-history acquisition; it is not a measured source edge.
+            auto& t=current.text;t.cleanupEstimate=frame==1?SubtitleBoxRect{1033,1599,2800,1884}:
+                SubtitleBoxRect{1000,1500,2850,1884};
+            t.cleanupEstimateSamples=187;t.cleanupEstimateSource=id.acceptedSequence;
+            t.cleanupEstimateGeneration=id.transportGeneration;
+            t.cleanupEstimateContext={{id.transportGeneration,id.acceptedSequence,id.sourceFrameNumber,id.captureTimestamp,
+                id.sourceFormatGeneration,id.viewportGeneration,id.rendererGeneration,id.analysisDomainKey,
+                current.policyGeneration,current.continuityGeneration}};
+            SubtitleBoxPreview preview;preview.available=true;preview.current=current;preview.text=current.text;
+            preview.policyGeneration=current.policyGeneration;preview.continuityGeneration=current.continuityGeneration;
+            auto accepted=current.text;accepted.cue=49;
+            SubtitlePaddingPolicy policy;policy.glyphRelative=true;policy.minimumHeadroomPixels=30;
+            const auto padding=paddingGuard.Consume(accepted,preview,{},policy);
+            const auto display=paddingGuard.DisplayBounds();
+            auto move=cutter.Consume(accepted,preview,padding,10,&display);
+            move=ApplySubtitleTextReduction(FitSubtitleToVisiblePicture(move,{0,top,w,bottom},10),30,padding,true,false);
+            move=PreserveExtendedSubtitleBackingWidth(move,padding,true);
+            Assert::IsTrue(ApplyCurrentSubtitleEstimatedCleanup(move,current,id));
+            const auto sourceCapture=move.pictureCapture;
+            move=anchor.Consume(move,accepted,preview,padding,10,false);
+            Assert::IsTrue(move.valid);
+            if(frame==1) {
+                Assert::IsTrue(move.destination.top<=1599,L"recorded cleanup coverage must enter the acquired backing plan");
+                Assert::IsTrue(contains(SubtitleGeneratedBackingBounds(move),{1044,1638,2798,1884}),
+                    L"new backing must cover the original native backing position");
+                acquired=move.destination;tx=move.glyphTranslateX;ty=move.glyphTranslateY;
+            } else {
+                Assert::IsTrue(contains(acquired,move.destination) && contains(move.destination,acquired),
+                    L"late wider estimate cannot change the same cue backing");
+                Assert::AreEqual(tx,move.glyphTranslateX);Assert::AreEqual(ty,move.glyphTranslateY);
+                Assert::IsTrue(ConstrainSubtitleCleanupToBacking(move));
+            }
+            ConstrainSubtitleCleanupToBacking(move);
+            Assert::IsTrue(contains(SubtitleGeneratedBackingBounds(move),move.generatedCleanup));
+            Assert::IsTrue(contains(sourceCapture,move.pictureCapture) && contains(move.pictureCapture,sourceCapture));
+            Assert::AreEqual(top,move.acceptedMovie.top);Assert::AreEqual(bottom,move.acceptedMovie.bottom);
+            Assert::AreEqual(0,move.acceptedMovie.left);Assert::AreEqual(w,move.acceptedMovie.right);
+            Assert::AreEqual(id.acceptedSequence,current.identity.acceptedSequence);
+        }
+        Logger::WriteMessage("native-backing-inputs=2; original-source=7160-7161; recorded-estimate=1599; original-edge=1638; acquired-cover=1; late-estimate-clipped=1; cue-plan-fixed=1");
+    }
+
+    TEST_METHOD(NativeMovingCueExtractionRetainsPlanAcrossVerifiedEnvelopeChanges) {
+        char* value=nullptr;size_t length=0;_dupenv_s(&value,&length,"VP_NATIVE_MOTION_REPLAY");
+        const std::string root=value?value:"";std::free(value);
+        if(root.empty()){Logger::WriteMessage("NATIVE MOTION REPLAY NOT RUN: set VP_NATIVE_MOTION_REPLAY. No movie pixels in Git.");return;}
+        unsigned inputs=0,checked=0;
+        for(const char* name:{"frame-000001","frame-000002"}) {
+            const std::string stem=root+"/"+name;std::ifstream meta(stem+".txt");
+            int w,h,rb,cb,fmt,enc,cs,top,bottom,script,range;
+            meta>>w>>h>>rb>>cb>>fmt>>enc>>cs>>top>>bottom>>script>>range;
+            std::string version;meta>>version;SubtitleBoxObservation key;auto& id=key.identity;
+            meta>>id.transportGeneration>>id.acceptedSequence>>id.sourceFrameNumber>>id.captureTimestamp
+                >>id.sourceFormatGeneration>>id.viewportGeneration>>id.rendererGeneration>>id.analysisDomainKey
+                >>key.policyGeneration>>key.continuityGeneration>>key.nearBarDistance>>key.optimizationMode;
+            Assert::IsTrue(bool(meta) && version=="identity_v1");
+            std::ifstream file(stem+".bin",std::ios::binary|std::ios::ate);Assert::IsTrue(bool(file));
+            const auto size=file.tellg();Assert::IsTrue(size>0);std::vector<uint8_t> bytes(static_cast<size_t>(size));
+            file.seekg(0);file.read(reinterpret_cast<char*>(bytes.data()),bytes.size());Assert::IsTrue(bool(file));
+            AnalysisLumaSource source;source.data=bytes.data();source.dataBytes=bytes.size();
+            source.width=w;source.height=h;source.rowBytes=rb;source.chromaRowBytes=cb;
+            source.format=static_cast<AnalysisLumaFormat>(fmt);source.encoding=static_cast<VideoFrameEncoding>(enc);
+            source.colorspace=static_cast<ColorSpace>(cs);source.range=static_cast<AnalysisLumaRange>(range);source.generation=id.sourceFormatGeneration;
+            key.width=w;key.height=h;key.scriptHint=static_cast<SubtitleScriptHint>(script);
+            key.sharedPicture.required=true;key.sharedPicture.bounds={0,top,w,bottom,w,h};
+            SubtitleBoxPresentation tracker;SubtitleCutPastePresentation cutter;SubtitleLayoutAnchor anchor;
+            SubtitleMeasurementSampler sampler;SubtitleCutPasteGeometry initial;unsigned i=0;
+            const auto original=id;
+            for(int margin:{3,0,3,0,0,3,0,3,0}) {
+                id=original;id.acceptedSequence+=i;id.sourceFrameNumber+=i;id.captureTimestamp+=uint64_t(i)*417083;
+                key.sharedPicture.identity=id;
+                // Move picture pixels outside the subtitle while keeping the
+                // real captured glyph/AA/backing pixels unmodified.
+                auto* y=reinterpret_cast<uint16_t*>(bytes.data());
+                for(int row=900;row<980;++row)for(int x=64;x<160;++x)
+                    y[size_t(row)*(rb/2)+x]=uint16_t((200+i*10)<<6);
+                auto current=sampler.Measure(source,key,{},24.0);
+                Assert::IsTrue(current.text.detected && current.text.lineCount==2);
+                int selected=0;for(int row=1;row<current.text.lineCount;++row)
+                    if(current.text.lineBounds[row].right>current.text.lineBounds[selected].right)selected=row;
+                current.text.lineBounds[selected].right+=margin;
+                const auto proof=ProveCurrentSubtitleGlyphBacking(source,current.text,current.ink.get());
+                Assert::IsTrue(proof.accepted);current.glyphLocalVerifiedBounds=proof.verifiedBounds;
+                Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(current));
+                const auto p=CurrentExtractionFixture::Preview(current);
+                const auto text=tracker.Consume(p,250,1000.0/24);
+                if(i>0)Assert::IsTrue(tracker.CurrentExtractionRefreshed());
+                auto g=CurrentExtractionFixture::Compose(cutter,anchor,text,p);
+                Assert::IsTrue(g.valid,L"Captured moving-cue failure must stay composed through old/current envelope changes");
+                Assert::IsTrue(CurrentExtractionFixture::SameRect(SubtitleGlyphCaptureBounds(current.text,w,h),g.content));
+                Assert::IsTrue(CurrentExtractionFixture::Contains(proof.verifiedBounds,g.pictureCapture));
+                if(i==0)initial=g;
+                Assert::IsTrue(CurrentExtractionFixture::SameRect(initial.destination,g.destination));
+                Assert::AreEqual(initial.glyphScale,g.glyphScale);Assert::AreEqual(initial.glyphTranslateX,g.glyphTranslateX);
+                Assert::AreEqual(initial.glyphTranslateY,g.glyphTranslateY);Assert::AreEqual(initial.roundedCorners,g.roundedCorners);
+                Assert::AreEqual(top,current.sharedPicture.bounds.top);Assert::AreEqual(bottom,current.sharedPicture.bounds.bottom);
+                ++i;++checked;
+            }
+            ++inputs;
+        }
+        Assert::AreEqual(2u,inputs);Assert::AreEqual(18u,checked);
+        Logger::WriteMessage("native-current-extraction-inputs=2; sequence-frames=18; strict-proof=1; frozen-plan=1; moving-background=1");
+    }
+
+    TEST_METHOD(NativeCrossingQuestionMarkKeepsOwnedInkAndCurrentWorkerSupport) {
+        char* path=nullptr;size_t length=0;
+        _dupenv_s(&path,&length,"VP_NATIVE_TERMINAL_REPLAY");
+        const std::string root=path?path:"";std::free(path);
+        if(root.empty()) {
+            Logger::WriteMessage("NATIVE REPLAY NOT RUN: set VP_NATIVE_TERMINAL_REPLAY to the private capture. No movie pixels are stored in the repository.");return;
+        }
+        unsigned replayed=0;
+        for(const char* frame:{"frame-000001","frame-000032","frame-000064"}) {
+            const std::string stem=root+"/"+frame;
+            std::ifstream metadata(stem+".txt");
+            int width,height,rowBytes,chromaRowBytes,format,encoding,colorspace,top,bottom,script,range;
+            metadata>>width>>height>>rowBytes>>chromaRowBytes>>format>>encoding>>colorspace>>top>>bottom>>script>>range;
+            std::string version;metadata>>version;
+            SubtitleBoxObservation key;auto& id=key.identity;
+            metadata>>id.transportGeneration>>id.acceptedSequence>>id.sourceFrameNumber>>id.captureTimestamp
+                >>id.sourceFormatGeneration>>id.viewportGeneration>>id.rendererGeneration>>id.analysisDomainKey
+                >>key.policyGeneration>>key.continuityGeneration>>key.nearBarDistance>>key.optimizationMode;
+            Assert::IsTrue(bool(metadata) && version=="identity_v1");
+            Assert::AreEqual(3840,width);Assert::AreEqual(2160,height);
+            Assert::AreEqual(276,top);Assert::AreEqual(1884,bottom);
+            std::ifstream file(stem+".bin",std::ios::binary|std::ios::ate);
+            Assert::IsTrue(bool(file));const auto bytes=file.tellg();Assert::IsTrue(bytes>0);
+            std::vector<uint8_t> pixels(static_cast<size_t>(bytes));file.seekg(0);
+            file.read(reinterpret_cast<char*>(pixels.data()),pixels.size());Assert::IsTrue(bool(file));
+            AnalysisLumaSource source;source.data=pixels.data();source.dataBytes=pixels.size();
+            source.width=width;source.height=height;source.rowBytes=rowBytes;source.chromaRowBytes=chromaRowBytes;
+            source.format=static_cast<AnalysisLumaFormat>(format);source.encoding=static_cast<VideoFrameEncoding>(encoding);
+            source.colorspace=static_cast<ColorSpace>(colorspace);source.range=static_cast<AnalysisLumaRange>(range);
+            source.generation=id.sourceFormatGeneration;key.width=width;key.height=height;
+            key.scriptHint=static_cast<SubtitleScriptHint>(script);key.sharedPicture.required=true;
+            key.sharedPicture.identity=id;key.sharedPicture.bounds={0,top,width,bottom,width,height};
+            SubtitleMeasurementSampler sampler;const auto result=sampler.Measure(source,key,{},24);
+            Assert::IsTrue(result.analyzed && result.text.detected);
+            Assert::AreEqual(2,result.text.lineCount);
+            Assert::IsTrue(result.sharedNativeGeometry && result.glyphLocalBottom &&
+                SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(result));
+            Assert::AreEqual(top,result.pictureTop);Assert::AreEqual(bottom,result.pictureBottom);
+            Assert::AreEqual(0,result.sharedPicture.bounds.left);Assert::AreEqual(width,result.sharedPicture.bounds.right);
+            Assert::AreEqual(top,result.sharedPicture.bounds.top);Assert::AreEqual(bottom,result.sharedPicture.bounds.bottom);
+            Assert::IsTrue(bool(result.ink));const auto& ink=*result.ink;
+            const auto row=std::lower_bound(ink.sourceRows.begin(),ink.sourceRows.end(),1828);
+            Assert::IsTrue(row!=ink.sourceRows.end() && *row==1828);
+            Assert::IsTrue(ink.Get(2832/ink.step,int(row-ink.sourceRows.begin()),true),
+                L"The bright question-mark head must be detector-owned, not merely included in line bounds.");
+            Assert::IsTrue(ProveCurrentSubtitleGlyphBacking(source,result.text,result.ink.get()).accepted,
+                L"The original strict current-pixel proof must pass without permitting unowned bright pixels.");
+            if(std::string(frame)=="frame-000001") {
+                const auto original=pixels;
+                for(int variant=0;variant<2;++variant) {
+                    pixels=original;source.data=pixels.data();
+                    auto* values=reinterpret_cast<uint16_t*>(pixels.data());
+                    for(int y=1823;y<1881;++y)for(int x=2826;x<2863;++x) {
+                        if(variant==0) {
+                            // Corrupt only the two-pixel halo; keep the exact
+                            // question-mark core rather than erasing the glyph.
+                            if(x<2828 || x>=2861 || y<1825 || y>=1879)
+                                values[size_t(y)*(rowBytes/2)+x]=uint16_t(72<<6);
+                        } else if((values[size_t(y)*(rowBytes/2)+x]>>6)>=397) {
+                            const size_t uv=size_t(rowBytes/2)*height+size_t(y)*(chromaRowBytes/2)+(x&~1);
+                            values[uv]=uint16_t(700<<6);
+                        }
+                    }
+                    AnalysisLumaSample core;Assert::IsTrue(source.Sample(2832,1828,core));
+                    Assert::AreEqual(568,int(core.luma),L"Negative controls must preserve the bright question-mark core.");
+                    auto negativeKey=key;negativeKey.identity.acceptedSequence+=100+variant;
+                    negativeKey.sharedPicture.identity=negativeKey.identity;
+                    SubtitleMeasurementSampler negativeSampler;
+                    const auto rejected=negativeSampler.Measure(source,negativeKey,{},24);
+                    Assert::IsTrue(rejected.sharedProbeDetected);Assert::AreEqual(2,rejected.text.lineCount);
+                    Assert::IsFalse(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(rejected),
+                        L"Nonblack backing or incompatible palette cannot gain glyph support from proximity.");
+                    Assert::AreEqual(top,rejected.pictureTop);Assert::AreEqual(bottom,rejected.pictureBottom);
+                }
+            }
+            ++replayed;
+        }
+        Assert::AreEqual(3u,replayed);
+        Logger::WriteMessage("native-terminal-frames=3; owned-question-mark=1; strict-proof=1; negative-controls=2; unchanged-picture=276,1884");
+    }
+
+    TEST_METHOD(CurrentOwnedAntialiasEdgesRequireNearbyCurrentCoreAtEverySamplingStep) {
+        unsigned cases=0;
+        for(int step:{1,2,3,4})for(bool top:{false,true}) {
+            const int width=960*step,height=540*step;
+            std::vector<uint16_t> pixels(size_t(width)*height*3/2,uint16_t(512<<6));
+            std::fill(pixels.begin(),pixels.begin()+size_t(width)*height,uint16_t(64<<6));
+            const int edge=top?64*step:height-64*step;
+            const SubtitleBoxRect line{100*step,edge-4*step,140*step+1,edge+4*step+1};
+            // Separated strokes leave real black backing inside the line;
+            // a solid white tile is not valid subtitle backing evidence.
+            const auto fill=[&](int luma) {for(int y=line.top;y<line.bottom;++y)
+                for(int x=line.left;x<line.right;++x)
+                    pixels[size_t(y)*width+x]=uint16_t((((x-line.left)%(8*step)<4*step)?luma:64)<<6);};
+            fill(700);
+            AnalysisLumaSource source;source.data=reinterpret_cast<uint8_t*>(pixels.data());
+            source.dataBytes=pixels.size()*2;source.width=width;source.height=height;
+            source.rowBytes=source.chromaRowBytes=width*2;source.format=AnalysisLumaFormat::P010;
+            Assert::AreEqual(step,SubtitleBoxDetector::SamplingStep(width,height));
+            SubtitleBoxResult text;text.detected=true;text.lineCount=1;
+            text.bounds={line.left-2*step,line.top-2*step,line.right+2*step,line.bottom+2*step};
+            text.anchor=text.lineBounds[0]=line;
+            text.nearBarEligibilityMeasured=text.nearBarEligible=true;
+            SubtitleInkSnapshot ink;ink.width=960;ink.height=540;ink.step=step;
+            ink.sourceRows.resize(540);ink.rawInk.resize(8100);ink.ownedInk.resize(8100);
+            ink.blackBacking.resize(8100);ink.paletteValid=ink.rawEvidenceComplete=true;
+            ink.inkFloor=500;ink.blackLimit=96;
+            for(int iy=0;iy<540;++iy) {
+                const int y=iy*step;ink.sourceRows[iy]=y;
+                for(int ix=0;ix<960;++ix) {
+                    const size_t cell=size_t(iy)*960+ix;const auto bit=uint64_t{1}<<(cell%64);
+                    if(pixels[size_t(y)*width+ix*step]>>6>=500)
+                        ink.rawInk[cell/64]|=bit,ink.ownedInk[cell/64]|=bit;
+                    else ink.blackBacking[cell/64]|=bit;
+                }
+            }
+            for(int corner=0;corner<4;++corner) {
+                fill(700);
+                const int x=corner&1?line.right-1:line.left;
+                const int y=corner&2?line.bottom-1:line.top;
+                const size_t at=size_t(y)*width+x;
+                pixels[at]=uint16_t(363<<6);
+                Assert::IsTrue(ProveCurrentSubtitleGlyphBacking(source,text,&ink).accepted,
+                    L"a current antialias edge with a same-line native core must remain supported");
+                pixels[at]=uint16_t(64<<6);
+                auto erased=ProveCurrentSubtitleGlyphBacking(source,text,&ink);
+                Assert::IsFalse(erased.accepted,L"black/erased ownership cannot borrow an adjacent stroke");
+                Assert::AreEqual(x,erased.mismatchX);Assert::AreEqual(y,erased.mismatchY);
+                pixels[at]=uint16_t(363<<6);
+                const size_t uv=size_t(width)*height+size_t(y/2)*width+(x&~1);
+                pixels[uv]=uint16_t(700<<6);
+                Assert::IsFalse(ProveCurrentSubtitleGlyphBacking(source,text,&ink).accepted,
+                    L"an incompatible current palette must fail even beside a white core");
+                pixels[uv]=uint16_t(512<<6);
+                fill(363);pixels[size_t(y)*width+line.left-1]=uint16_t(700<<6);
+                Assert::IsFalse(ProveCurrentSubtitleGlyphBacking(source,text,&ink).accepted,
+                    L"brightness outside the current line cannot prove a missing core");
+                pixels[size_t(y)*width+line.left-1]=uint16_t(64<<6);
+                Assert::IsFalse(ProveCurrentSubtitleGlyphBacking(source,text,&ink,1).accepted);
+                ++cases;
+            }
+        }
+        Assert::AreEqual(32u,cases);
+        Logger::WriteMessage("owned-native-edge-cases=32; sampling-steps=1-4; bars=2; corners=4; negative-controls=96");
+    }
+    static void LoadCapturedSource(const std::string& root,int frame,std::vector<uint8_t>& bytes,
+        AnalysisLumaSource& source,SubtitleBoxObservation& key) {
+        std::ostringstream name;name<<"/frame-"<<std::setw(6)<<std::setfill('0')<<frame;
+        const auto stem=root+name.str();std::ifstream meta(stem+".txt");
+        int w,h,rb,cb,fmt,enc,cs,top,bottom,script,range;
+        meta>>w>>h>>rb>>cb>>fmt>>enc>>cs>>top>>bottom>>script>>range;
+        std::string version;meta>>version;auto& id=key.identity;
+        meta>>id.transportGeneration>>id.acceptedSequence>>id.sourceFrameNumber>>id.captureTimestamp
+            >>id.sourceFormatGeneration>>id.viewportGeneration>>id.rendererGeneration>>id.analysisDomainKey
+            >>key.policyGeneration>>key.continuityGeneration>>key.nearBarDistance>>key.optimizationMode;
+        Assert::IsTrue(bool(meta) && version=="identity_v1");
+        std::ifstream input(stem+".bin",std::ios::binary|std::ios::ate);Assert::IsTrue(bool(input));
+        const auto size=input.tellg();Assert::IsTrue(size>0);
+        bytes.resize(static_cast<size_t>(size));input.seekg(0);
+        input.read(reinterpret_cast<char*>(bytes.data()),bytes.size());Assert::IsTrue(bool(input));
+        source.data=bytes.data();source.dataBytes=bytes.size();
+        source.width=w;source.height=h;source.rowBytes=rb;source.chromaRowBytes=cb;
+        source.format=static_cast<AnalysisLumaFormat>(fmt);source.encoding=static_cast<VideoFrameEncoding>(enc);
+        source.colorspace=static_cast<ColorSpace>(cs);source.range=static_cast<AnalysisLumaRange>(range);
+        source.generation=id.sourceFormatGeneration;key.width=w;key.height=h;
+        key.scriptHint=static_cast<SubtitleScriptHint>(script);key.sharedPicture.required=true;
+        key.sharedPicture.identity=id;key.sharedPicture.bounds={0,top,w,bottom,w,h};
+    }
+    TEST_METHOD(BacklogRetirementRejectsPriorContinuityIncludingExactPositiveHandoff) {
+        // Way-of-Life S132670 kept the frame identity and accepted planes
+        // while its worker and consumer saw continuity 2 and 4 respectively.
+        auto f=std::make_unique<TerminalCrossingFixture>();
+        auto original=f->Key(132670);
+        original.identity.sourceFrameNumber=136681;original.identity.captureTimestamp=505495123880;
+        original.continuityGeneration=2;
+        original.policyGeneration=2;
+        original.sharedPicture.identity=original.identity;
+        auto current=original;current.continuityGeneration=4;
+        SubtitleMeasurementSampler sampler;
+        const auto direct=sampler.Measure(f->Source(),original,{},24);
+        Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(direct));
+        SubtitleMeasurementWorker worker;
+        auto waitFor=[&](const SubtitleBoxObservation& key,const SubtitleBoxObservation& measured) {
+            worker.Submit(key,[measured](SubtitleMeasurementSampler&,const SubtitleBarTrackingReference&){return measured;});
+            SubtitleBoxObservation ready;
+            const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+            while(!worker.TryRead(key,ready) && std::chrono::steady_clock::now()<until)std::this_thread::yield();
+            Assert::IsTrue(ready.analyzed);
+            Assert::AreEqual(key.continuityGeneration,ready.continuityGeneration);
+        };
+        waitFor(original,direct);
+        SubtitleBoxObservation result;
+        Assert::IsFalse(worker.TryRead(current,result,true,nullptr,nullptr,1));
+        auto inspected=original;
+        auto& hint=inspected.sharedPicture.inspectionCandidate;
+        hint.valid=true;hint.originIdentity=original.identity;hint.originIdentity.acceptedSequence-=4;
+        hint.bounds=original.sharedPicture.bounds;hint.bounds.trustedBarAxes=ActivePictureBounds::BarAxes::NONE;
+        hint.policyGeneration=2;hint.continuityGeneration=2;hint.nativeGeometryRevision=1;
+        inspected.sharedPicture.bounds={};
+        const auto nominated=sampler.Measure(f->Source(),inspected,{},24);
+        Assert::IsTrue(SubtitleBoxLookahead::CanDrawInspectedCaption(nominated,original,1));
+        Assert::IsFalse(SubtitleBoxLookahead::CanDrawInspectedCaption(nominated,current,1));
+        waitFor(inspected,nominated);
+        Assert::IsFalse(worker.TryRead(current,result,true,nullptr,nullptr,1));
+        const auto fresh=sampler.Measure(f->Source(),current,{},24);
+        waitFor(current,fresh);
+        Assert::IsTrue(worker.TryRead(current,result,true,nullptr,nullptr,1));
+        Assert::AreEqual(uint64_t(4),result.continuityGeneration);
+        Assert::IsFalse(result.inspectionCandidateUsed);
+        worker.Submit(current,[fresh](SubtitleMeasurementSampler&,const SubtitleBarTrackingReference&){return fresh;});
+        const auto counts=worker.TakeDiagnostics();
+        Assert::AreEqual(uint64_t(3),counts.submitted);
+        Assert::AreEqual(uint64_t(3),counts.completedJobs);
+        Assert::AreEqual(uint64_t(1),counts.deduplicated);
+    }
+    TEST_METHOD(DisplayedCueRechecksWholeSearchOnRejectedCardAndExtraRow) {
+        // Run the production detector on each moving native source. Inject only
+        // the two logged grouping failures; their exact HDMI rasters are absent.
+        // The current raw/owned masks and all recovery samples stay native.
+        for(int variant=0;variant<15;++variant) {
+            auto f=std::make_unique<TerminalCrossingFixture>();
+            if(variant!=1 && variant!=8) f->Fill(1200,1630,2700,1800,12); // single-line source
+            f->Fill(0,276,3840,1650,130);
+            f->Fill(0,1650,940,1884,130);f->Fill(2890,1650,3840,1884,130);
+            // A stable disconnected highlight in the picture-side search band.
+            f->Fill(1800,1580,1812,1592,568);
+            SubtitleMeasurementSampler sampler;
+            std::array<SubtitleBoxObservation,3> acquisition;
+            for(int i=0;i<3;++i)acquisition[i]=sampler.Measure(f->Source(),f->Key(98+i),{},24);
+            auto preview=SubtitleBoxLookahead::Resolve(acquisition.data(),acquisition.size(),11,21);
+            SubtitleBoxPresentation tracker;
+            SubtitleCutPastePresentation cutter;
+            SubtitleLayoutAnchor anchor;
+            const SubtitleBoxPadding padding{75,35,25};
+            auto draw=[&](const SubtitleBoxPreview& p,const SubtitleBoxResult& text) {
+                auto move=cutter.Consume(text,p,padding,10);
+                move=ApplySubtitleTextReduction(FitSubtitleToVisiblePicture(move,{0,276,3840,1884},10),30,padding,true,false);
+                move=anchor.Consume(move,text,p,padding,10,false);
+                ConstrainSubtitleCleanupToBacking(move);return move;
+            };
+            auto accepted=tracker.Consume(preview,250,1000.0/24);
+            Assert::IsTrue(accepted.detected && accepted.sourcePanel.Valid());
+            const auto originalMove=draw(preview,accepted);
+            Assert::IsTrue(originalMove.valid);
+            for(int i=1;i<3;++i) {
+                auto p=SubtitleBoxLookahead::Resolve(&acquisition[i],3-i,11,21);
+                auto text=tracker.Consume(p,250,1000.0/24);
+                Assert::IsTrue(draw(p,text).valid);
+            }
+            SubtitleBackedCueShadow::Seed seed;
+            Assert::IsTrue(SubtitleBackedCueShadow::ExtractAccepted(preview,accepted,seed));
+            SubtitleDisplayedRecovery recovery;recovery.Learn(seed);
+            f->Fill(190,800,490,950,155); // moving picture under the ink threshold
+            if(variant==2 || variant==10)f->Fill(976,1824,1020,1924,12); // erase glyph
+            if(variant==3)f->Fill(1850,234,1874,260,568); // opposite-bar addition
+            if(variant==4)f->Fill(1300,1810,1490,1822,180); // disturbed backing
+            if(variant==5)f->Fill(1040,1850,1048,1870,568); // changed existing character
+            if(variant==6)f->Fill(900,1812,912,1894,568); // appended mark outside card
+            if(variant==8)f->Fill(1780,1570,1830,1610,12); // changed backing at extra row
+            // This detached picture highlight is far from every caption and
+            // is entirely surrounded by midtone source pixels, including its
+            // exterior. A new bright mark in a black bar must still fail.
+            if(variant==11)f->Fill(1850,1580,1862,1592,568);
+            if(variant==12)f->Fill(1020,1860,1024,1864,568); // punctuation in a row's inter-letter gap
+            if(variant==13)for(int y=1822;y<1926;++y)for(int x=976;x<1020;++x)
+                if((f->words[size_t(y)*f->Width+x]>>6)>450)f->SetY(x,y,180); // replace a complete glyph's cores by gray
+            if(variant==14) {
+                // A real added character changes a strong current cue. Even
+                // if a later incomplete input again resembles the old prefix,
+                // that previous displayed cue can no longer authorize reuse.
+                f->Fill(2868,1824,2880,1924,568);
+                auto addition=sampler.Measure(f->Source(),f->Key(101),{},24);
+                Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(addition));
+                Assert::IsTrue(addition.text.signature!=seed.cue.signature);
+                Assert::IsFalse(recovery.Apply(f->Source(),addition,24));
+                f->Fill(2868,1824,2880,1924,12);
+            }
+            auto key=f->Key(variant==14?102:101);
+            auto current=sampler.Measure(f->Source(),key,{},24);
+            current.text.detected=variant==9 || variant==10 || variant==12;
+            if(variant==1 || variant==8) {
+                Assert::AreEqual(2,current.text.lineCount);
+                current.text.lineBounds[2]={1776,1564,1836,1620};
+                current.text.lineCount=3;current.text.diagnosticReason="unbounded-current-cue";
+            } else if(variant==9 || variant==10 || variant==12) {
+                current.text.lineBounds[0].left+=4;current.text.bounds.left+=4;
+            } else {
+                current.text={};current.text.topSearchComplete=current.text.bottomSearchComplete=true;
+                current.text.diagnosticReason="card-background-not-dark";
+            }
+            if(!current.text.detected) {
+                current.sharedProbeDetected=current.text.lineCount>0;
+                current.sharedNativePhysicalSupport=current.glyphLocalTop=current.glyphLocalBottom=false;
+                current.glyphLocalVerifiedBounds={};current.glyphSupportIdentity={};
+                current.glyphSupportPolicy=current.glyphSupportContinuity=0;
+                current.glyphSupportTop=current.glyphSupportBottom=0;
+            }
+            if(variant==14)current.text.diagnosticReason="partial-current-cue";
+            if(variant==7)++current.continuityGeneration;
+            const bool recovered=recovery.Apply(f->Source(),current,24);
+            if(variant<2 || variant==9 || variant==11) {
+                Assert::IsTrue(recovered);
+                Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(current));
+                Assert::IsTrue(SameAnalysisFrameIdentity(current.identity,current.glyphSupportIdentity));
+                Assert::IsTrue(SubtitleBoxLookahead::SameLine(accepted.bounds,current.text.bounds,0));
+                Assert::IsFalse(current.text.provenSourcePanel.Valid());
+                Assert::IsFalse(current.text.cleanupEstimate.Valid());
+                Assert::IsTrue(current.ink.get()!=seed.ink.get());
+                AttachCanonicalSubtitleContinuityInk(current,f->Source());
+                auto p=SubtitleBoxLookahead::Resolve(&current,1,11,21);
+                for(int repeat=0;repeat<3;++repeat) {
+                    auto presented=tracker.Consume(p,250,repeat?1000.0/60:1000.0/24);
+                    Assert::AreEqual(accepted.cue,presented.cue);
+                    const auto move=draw(p,presented);
+                    Assert::IsTrue(move.valid);
+                    Assert::IsTrue(SubtitleBoxLookahead::SameLine(originalMove.destination,move.destination,0));
+                    Assert::AreEqual(originalMove.glyphTranslateX,move.glyphTranslateX);
+                    Assert::AreEqual(originalMove.glyphTranslateY,move.glyphTranslateY);
+                }
+            } else {
+                Assert::IsFalse(recovered);
+                Assert::IsTrue(current.text.detected==(variant==10 || variant==12));
+            }
+        }
+    }
+    TEST_METHOD(WidenedOneLineThenRejectedCardRequiresCurrentGlyphsAndBacking) {
+        // The original HDMI pixels are unavailable. The small P210 scene has a real
+        // measured card and a moving, lit, unbacked object. Assign only its sampled
+        // native ink to the reported widened row, then inject the zero-row decision.
+        enum class Change { None, Erased, ExtraCharacter, ChangedBacking, ChangedContext,
+            WorkLimit, Expired, ExtraCharacterDuringWidening, SignatureCollision, DenseScenery, BackedPoint, NarrowMarginPoint,
+            NarrowMarginDuringWidening, MarkAtCardDuringMiss, AttachedPointDuringWidening, TinyPointDuringWidening,
+            RemoteMovieEdge, RemoteBackedPointDuringWidening, RemoteBackedPointDuringMiss,
+            RemoteMovieEdgeDuringMiss, RemoteThinRingDuringWidening,
+            NewPointOnMovingScene, ShiftedPointOnMovingScene, NewLetterOnMovingScene, TranslatedOpenScene, RasterEdgeBackedPoint, BottomRowBackedPoint,
+            OpenSecondWidening, BackedSecondWidening, OpenSecondMarkOnMiss, NovelSecondMark, BackedSecondMarkOnMiss, NovelBackedSecondMark, RemoteScenery, SceneryWithNewPunctuation,
+            SceneryWithTransientPunctuation, SceneryWithSecondRow, SceneryWithRemoteCard, SceneryWithBlank,
+            SceneryWithChangedStroke, SceneryWithSlitInBacking, SceneryWithNewSubgridBacking };
+        for(const auto change:{Change::None,Change::Erased,Change::ExtraCharacter,Change::ChangedBacking,
+                Change::ChangedContext,Change::WorkLimit,Change::Expired,Change::ExtraCharacterDuringWidening,
+                Change::SignatureCollision,Change::DenseScenery,Change::BackedPoint,Change::NarrowMarginPoint,
+                Change::NarrowMarginDuringWidening,Change::MarkAtCardDuringMiss,Change::AttachedPointDuringWidening,
+                Change::TinyPointDuringWidening,Change::RemoteMovieEdge,Change::RemoteBackedPointDuringWidening,
+                Change::RemoteBackedPointDuringMiss,Change::RemoteMovieEdgeDuringMiss,Change::RemoteThinRingDuringWidening,
+                Change::NewPointOnMovingScene,Change::ShiftedPointOnMovingScene,Change::NewLetterOnMovingScene,Change::RasterEdgeBackedPoint,Change::BottomRowBackedPoint,
+                Change::TranslatedOpenScene,Change::OpenSecondWidening,Change::BackedSecondWidening,
+                Change::OpenSecondMarkOnMiss,Change::NovelSecondMark,Change::BackedSecondMarkOnMiss,
+                Change::NovelBackedSecondMark,Change::RemoteScenery,Change::SceneryWithNewPunctuation,
+                Change::SceneryWithTransientPunctuation,Change::SceneryWithSecondRow,Change::SceneryWithRemoteCard,
+                Change::SceneryWithBlank,Change::SceneryWithChangedStroke,Change::SceneryWithSlitInBacking,Change::SceneryWithNewSubgridBacking}) {
+            auto f=std::make_unique<TerminalCrossingFixture>();
+            f->Fill(0,0,f->Width,f->Height,12);
+            f->Fill(0,276,3840,1884,180);
+            f->Fill(1650,1784,2184,1884,12);
+            const auto letter=[&](int x) {
+                f->Fill(x,1824,x+32,1920,568);
+                f->Fill(x+8,1832,x+24,1912,12);
+            };
+            for(int i=0;i<8;++i)letter(1708+52*i+(i==7?20:0));
+            // At S1159 and S1413 the native verifier found a raw run at x2472,y1840
+            // beyond both the displayed and newly measured rows. An open movie edge
+            // and a period on a separate black card both have two dark lateral flanks.
+            const auto remoteMark=[&](int x,bool backed,bool thinRing=false) {
+                if(backed) {
+                    if(thinRing)f->Fill(x-1,1836,x+10,1847,12);
+                    else f->Fill(x-24,1812,x+32,1872,12);
+                    f->Fill(x,1837,x+9,1846,568);
+                } else {
+                    f->Fill(x-12,1840,x+16,1848,12);
+                    f->Fill(x,1832,x+4,1856,568);
+                }
+            };
+            // Preserve adjacent scene features while moving them eight native pixels.
+            // An authored black-backed mark can move with this scene or first appear
+            // on the uncertain source, despite a strong local translation match.
+            const bool movingScene=change==Change::NewPointOnMovingScene || change==Change::ShiftedPointOnMovingScene ||
+                change==Change::NewLetterOnMovingScene || change==Change::TranslatedOpenScene;
+            const auto paintMovingScene=[&](bool shifted) {
+                if(!movingScene)return;
+                const int dx=shifted?8:0;
+                f->Fill(1316,1736,1584,1884,180);
+                for(int row=0;row<12;++row)for(int col=0;col<21;++col) {
+                    const int x=1320+12*col+dx,y=1736+12*row;
+                    if((col*7+row*13+row*col)%7<3)f->Fill(x,y,x+8,y+8,12);
+                }
+                for(int i=0;i<9;++i) {
+                    const int x=1360+20*i+dx,y=1780+4*((i*7)%11);
+                    f->Fill(x-4,y-8,x+8,y+16,12);
+                    f->Fill(x,y-12,x+4,y+20,568);
+                }
+                remoteMark(1480+dx,false);
+                if(change==Change::ShiftedPointOnMovingScene || (shifted && change==Change::NewPointOnMovingScene))
+                    remoteMark(1480+dx,true,true);
+                if(shifted && change==Change::NewLetterOnMovingScene) {
+                    f->Fill(1473+dx,1818,1503+dx,1870,12);
+                    f->Fill(1480+dx,1828,1486+dx,1860,568);
+                    f->Fill(1480+dx,1854,1496+dx,1860,568);
+                }
+            };
+            paintMovingScene(false);
+            // S273 and S559 had the same second-width rejection. The mark
+            // continues vertically into the moving, already grouped object and has
+            // dim native pixels on the left and black on the right at y1876.
+            const auto secondFlank=[&](bool closed,bool previous) {
+                const int dx=previous?-12:0,dy=previous?4:0;
+                const auto rect=[&](int l,int t,int r,int b,int value) {
+                    f->Fill(l+dx,t+dy,r+dx,(std::min)(b+dy,1884),value);
+                };
+                // Independent native shadows travel with the small bright end of the object.
+                for(int k=0;k<4;++k) {
+                    rect(2225+8*k,1851+(k%2)*6,2231+8*k,1859+(k%2)*6,12);
+                }
+                rect(2248,1848,2260,1876,568);
+                rect(2236,1873,2248,1879,50);
+                rect(2236,1880,2248,1882,50);
+                rect(2256,1873,2272,1882,12);
+                if(closed)rect(2247,1874,2257,1881,12);
+                rect(2248,1876,2256,1880,568);
+            };
+            // Reproduce the fourth strong source in all three 11:52 visits. Three native
+            // grid cells are bright on the movie side, well outside the caption. Its
+            // dark and dim flanks share a corner with an exposed lighter movie region.
+            // Two unrelated moving features also change size and position on this sequence.
+            const auto paintExterior=[&](int phase) {
+                if(change<Change::RemoteScenery)return;
+                f->Fill(2752,1768,3128,1856,180);
+                f->Fill(664,1792,828,1868,180);
+                const int tip=2928+16*phase;
+                if(phase>=3) {
+                    f->Fill(tip-12,1792,tip,1801,50);
+                    f->Fill(tip+12,1792,tip+28,1801,12);
+                }
+                f->Fill(tip,1796,tip+12,1804,568);
+                f->Fill(tip+4,1804,tip+14,1813,568);
+                f->Fill(2772+8*phase,1813,2780+10*phase,1836,568);
+                f->Fill(718-7*phase,1820,740-6*phase,1829,568);
+                if(change==Change::SceneryWithNewSubgridBacking) {
+                    if(phase==4)f->Fill(3073,1861,3083,1871,12);
+                    f->Fill(3074,1862,3082,1870,568);
+                }
+            };
+            const auto backedPeriod=[&](int x) {
+                // A one-native-pixel opaque rim falls between sampled columns and rows.
+                f->Fill(x-1,1859,x+9,1869,12);
+                f->Fill(x,1860,x+8,1868,568);
+            };
+            paintExterior(-1);
+            const auto remoteRawOnly=[&](const SubtitleInkSnapshot& ink,int x) {
+                const auto row=std::lower_bound(ink.sourceRows.begin(),ink.sourceRows.end(),1840);
+                if(row==ink.sourceRows.end() || *row!=1840)return false;
+                const int index=int(row-ink.sourceRows.begin());
+                return ink.Get(x/ink.step,index) && !ink.Get(x/ink.step,index,true);
+            };
+            const auto appendCharacter=[&] {
+                // Detached black-backed character beside the original card on the same line.
+                f->Fill(2208,1784,2280,1884,12);
+                letter(2224);
+            };
+            SubtitleMeasurementSampler sampler;
+            SubtitleBoxPresentation tracker;
+            SubtitleCutPastePresentation cutter;
+            SubtitleLayoutAnchor anchor;
+            const SubtitleBoxPadding padding{75,35,25};
+            const auto draw=[&](const SubtitleBoxPreview& p,const SubtitleBoxResult& cue) {
+                auto move=cutter.Consume(cue,p,padding,10);
+                move=ApplySubtitleTextReduction(FitSubtitleToVisiblePicture(move,{0,276,3840,1884},10),30,padding,true,false);
+                move=anchor.Consume(move,cue,p,padding,10,false);
+                ConstrainSubtitleCleanupToBacking(move);
+                return move;
+            };
+            const auto first=sampler.Measure(f->Source(),f->Key(3235),{},24);
+            auto preview=SubtitleBoxLookahead::Resolve(&first,1,11,21);
+            const auto original=tracker.Consume(preview,250,1000./24);
+            const auto originalMove=draw(preview,original);
+            Assert::IsTrue(originalMove.valid);
+            Assert::AreEqual(1698,original.bounds.left);
+            Assert::AreEqual(2134,original.bounds.right);
+            SubtitleBackedCueShadow::Seed seed;
+            Assert::IsTrue(SubtitleBackedCueShadow::ExtractAccepted(preview,original,seed));
+            SubtitleDisplayedRecovery recovery;
+            recovery.Learn(seed);
+            for(int i=3236;i<=3241;++i) {
+                auto clean=sampler.Measure(f->Source(),f->Key(i),{},24);
+                Assert::IsFalse(recovery.Apply(f->Source(),clean,24));
+                preview=SubtitleBoxLookahead::Resolve(&clean,1,11,21);
+                Assert::AreEqual(original.cue,tracker.Consume(preview,250,1000./24).cue);
+            }
+            const int rights[]={2258,2270,2282,2290};
+            int sequence=3242;
+            const int count=change==Change::Expired?10:4;
+            for(int i=0;i<count;++i,++sequence) {
+                const int right=rights[(std::min)(i,3)], x=right-22;
+                f->Fill(2184,1780,2310,1884,180);
+                f->Fill(x,1824,x+12,1876,568);
+                if(change==Change::ExtraCharacterDuringWidening && i==2) {
+                    appendCharacter();
+                    f->Fill(x,1824,x+12,1876,568);
+                }
+                if(change==Change::NarrowMarginDuringWidening && i==2) {
+                    f->Fill(2208,1856,2244,1882,12);
+                    f->Fill(2233,1868,2242,1877,568);
+                }
+                if(i==2 && (change==Change::AttachedPointDuringWidening || change==Change::TinyPointDuringWidening)) {
+                    f->Fill(2184,1856,2202,1882,12);
+                    const int size=change==Change::TinyPointDuringWidening?3:9;
+                    f->Fill(2184,1868,2184+size,1868+size,568);
+                }
+                f->Fill(2416,1800,2560,1876,180);
+                const int remoteX=2472+4*i;
+                const bool thinRing=change==Change::RemoteThinRingDuringWidening;
+                const bool remotePeriod=(change==Change::RemoteBackedPointDuringWidening || thinRing) && i==2;
+                const bool remoteEdge=change==Change::RemoteMovieEdge || change==Change::RemoteMovieEdgeDuringMiss;
+                if(remotePeriod || remoteEdge)remoteMark(remoteX,remotePeriod,thinRing);
+                const bool secondEdge=i==1 && (change==Change::OpenSecondWidening ||
+                    change==Change::BackedSecondWidening || change==Change::OpenSecondMarkOnMiss ||
+                    change==Change::NovelSecondMark || change==Change::BackedSecondMarkOnMiss || change==Change::NovelBackedSecondMark);
+                const bool priorEdge=i==0 && (change==Change::OpenSecondWidening ||
+                    change==Change::BackedSecondWidening || change==Change::OpenSecondMarkOnMiss || change==Change::BackedSecondMarkOnMiss);
+                if(i==0 && (change==Change::NovelSecondMark || change==Change::NovelBackedSecondMark))f->Fill(2220,1856,2276,1884,180);
+                if(priorEdge || secondEdge)secondFlank(secondEdge && (change==Change::BackedSecondWidening || change==Change::NovelBackedSecondMark),priorEdge);
+                paintExterior(i);
+                if(i==3 && change==Change::SceneryWithTransientPunctuation)backedPeriod(2228);
+                auto widened=sampler.Measure(f->Source(),f->Key(sequence),{},24);
+                Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(widened));
+                auto currentInk=std::make_shared<SubtitleInkSnapshot>(*widened.ink);
+                unsigned owned=0;
+                for(int row=0;row<currentInk->height;++row) {
+                    const int y=currentInk->sourceRows[row];
+                    if(y<1824 || (y>=1876 && !(secondEdge && y==1876) && !(priorEdge && y<=1880)))continue;
+                    for(int col=(x+currentInk->step-1)/currentInk->step;col*currentInk->step<x+12;++col) {
+                        if(!currentInk->Get(col,row))continue;
+                        const size_t bit=size_t(row)*currentInk->width+col;
+                        currentInk->ownedInk[bit/64]|=uint64_t{1}<<(bit%64);
+                        ++owned;
+                    }
+                }
+                Assert::IsTrue(owned>0);
+                widened.ink=currentInk;
+                if(secondEdge) {
+                    const auto it=std::lower_bound(currentInk->sourceRows.begin(),currentInk->sourceRows.end(),1876);
+                    Assert::IsTrue(it!=currentInk->sourceRows.end() && *it==1876);
+                    for(int cx:{2248,2252})Assert::IsTrue(currentInk->Get(cx/currentInk->step,int(it-currentInk->sourceRows.begin()),true));
+                }
+                if(remotePeriod || remoteEdge) {
+                    Assert::IsTrue(remoteX>right);
+                    Assert::IsTrue(remoteRawOnly(*widened.ink,remoteX));
+                }
+                // The recorded changed-ownership rejection proves a different grouping signature.
+                if(change!=Change::SignatureCollision)widened.text.signature[0]^=1;
+                widened.text.bounds.right=widened.text.lineBounds[0].right=widened.text.anchor.right=right;
+                Assert::IsFalse(recovery.Apply(f->Source(),widened,24));
+                Assert::AreEqual(right,widened.text.bounds.right);
+                AttachCanonicalSubtitleContinuityInk(widened,f->Source());
+                preview=SubtitleBoxLookahead::Resolve(&widened,1,11,21);
+                const auto held=tracker.Consume(preview,250,1000./24);
+                if(change==Change::None) {
+                    Assert::IsTrue(held.detected && held.held);
+                    Assert::AreEqual(original.cue,held.cue);
+                    Assert::AreEqual(original.bounds.right,held.bounds.right);
+                    SubtitleBackedCueShadow::Seed rejected;
+                    Assert::IsFalse(SubtitleBackedCueShadow::ExtractAccepted(preview,held,rejected));
+                }
+            }
+            f->Fill(2184,1780,2310,1934,12);
+            f->Fill(2184,1780,2310,1884,180);
+            f->Fill(2416,1800,2560,1876,180);
+            if(change==Change::RemoteBackedPointDuringMiss || change==Change::RemoteMovieEdgeDuringMiss)
+                remoteMark(2488,change==Change::RemoteBackedPointDuringMiss);
+            paintMovingScene(true);
+            paintExterior(4);
+            if(change==Change::SceneryWithTransientPunctuation)f->Fill(2227,1859,2237,1869,180);
+            if(change==Change::SceneryWithNewPunctuation)backedPeriod(2228);
+            if(change==Change::SceneryWithRemoteCard)backedPeriod(3076);
+            if(change==Change::SceneryWithSlitInBacking) {
+                f->Fill(2208,1848,2256,1880,12);
+                f->Fill(2228,1860,2236,1868,568);
+                // A single lit native scanline crosses an otherwise opaque plate.
+                f->Fill(2236,1864,2256,1865,180);
+            }
+            if(change==Change::SceneryWithSecondRow) {
+                f->Fill(1800,1588,2032,1740,12);
+                for(int x=1824;x<1996;x+=48) {
+                    f->Fill(x,1612,x+20,1716,568);
+                    f->Fill(x+4,1620,x+16,1708,12);
+                }
+            }
+            if(change==Change::SceneryWithBlank)f->Fill(1650,1784,2184,1934,12);
+            if(change==Change::SceneryWithChangedStroke)f->Fill(1708,1824,1740,1920,12);
+            if(change==Change::OpenSecondMarkOnMiss || change==Change::BackedSecondMarkOnMiss) {
+                f->Fill(2248,1824,2260,1876,568);
+                secondFlank(change==Change::BackedSecondMarkOnMiss,false);
+            }
+            if(change==Change::RasterEdgeBackedPoint) {
+                // The omitted flank extends beyond x0. A dark sampled border
+                // still separates this new punctuation from the visible movie.
+                f->Fill(0,1856,20,1884,12);
+                f->Fill(4,1868,12,1877,568);
+            }
+            if(change==Change::BottomRowBackedPoint) {
+                // A short backed mark terminating with the movie. The black
+                // native lip can be much thinner than the 4-pixel ink grid.
+                f->Fill(2226,1877,2248,1884,12);
+                f->Fill(2228,1879,2244,1883,568);
+            }
+            if(change==Change::Erased)f->Fill(1650,1784,2184,1934,12);
+            if(change==Change::ChangedBacking)f->Fill(1650,1784,2184,1824,180);
+            if(change==Change::ExtraCharacter)appendCharacter();
+            if(change==Change::MarkAtCardDuringMiss) {
+                // One-sided dark flank immediately beside the already measured card.
+                // Unresolved ink on the missing source cannot authorize the old row.
+                f->Fill(2184,1856,2202,1882,12);
+                f->Fill(2184,1868,2194,1877,568);
+            }
+            if(change==Change::BackedPoint || change==Change::NarrowMarginPoint) {
+                // The narrower card has two actual black pixels beyond the last white
+                // pixel, which a four-pixel horizontal detector grid can entirely miss.
+                const int cardRight=change==Change::NarrowMarginPoint?2244:2256;
+                f->Fill(2208,1856,cardRight,1882,12);
+                f->Fill(2233,1868,2242,1877,568);
+            }
+            if(change==Change::DenseScenery) {
+                // These complete independent bright runs exceed the finite lateral sampling budget.
+                for(int x=320;x<1536;x+=8)f->Fill(x,1784,x+4,1884,568);
+            }
+            for(int miss=0;miss<2;++miss,++sequence) {
+                auto current=sampler.Measure(f->Source(),f->Key(sequence),{},24);
+                if(current.ink) {
+                    auto raw=std::make_shared<SubtitleInkSnapshot>(*current.ink);
+                    std::fill(raw->ownedInk.begin(),raw->ownedInk.end(),uint64_t{});
+                    current.ink=raw;
+                }
+                if(change==Change::RemoteBackedPointDuringMiss || change==Change::RemoteMovieEdgeDuringMiss)
+                    Assert::IsTrue(current.ink && remoteRawOnly(*current.ink,2488));
+                if(movingScene)Assert::IsTrue(current.ink && remoteRawOnly(*current.ink,1488));
+                if(change==Change::SceneryWithNewSubgridBacking) {
+                    // Every grid point around the static core is identical, even though a
+                    // new one-native-pixel opaque border now encloses it on all four sides.
+                    for(int y=1856;y<=1876;y+=4) {
+                        auto it=std::lower_bound(current.ink->sourceRows.begin(),current.ink->sourceRows.end(),y);
+                        Assert::IsTrue(it!=current.ink->sourceRows.end() && *it==y);
+                        const int row=int(it-current.ink->sourceRows.begin());
+                        for(int x=3068;x<=3088;x+=4) {
+                            const int col=x/current.ink->step;
+                            Assert::IsTrue(current.ink->Get(col,row)==first.ink->Get(col,row));
+                            Assert::IsTrue(current.ink->Black(col,row)==first.ink->Black(col,row));
+                        }
+                    }
+                }
+                current.text={}; current.text.topSearchComplete=current.text.bottomSearchComplete=true;
+                current.text.diagnosticReason="card-background-not-dark";
+                current.sharedProbeDetected=current.sharedNativePhysicalSupport=current.glyphLocalTop=current.glyphLocalBottom=false;
+                current.glyphLocalVerifiedBounds={};current.glyphSupportIdentity={};
+                if(change==Change::ChangedContext)++current.continuityGeneration;
+                if(change==Change::WorkLimit)current.text.workLimit=true;
+                const bool recovered=recovery.Apply(f->Source(),current,24);
+                // These movie objects are drawn with exposed native margins. Their backed
+                // twins use the same movements or appear at the same positions. Only the
+                // current pixels in each source distinguish the two kinds of input.
+                const bool sameCue=change==Change::None || change==Change::SignatureCollision ||
+                    change==Change::RemoteMovieEdgeDuringMiss || change==Change::TranslatedOpenScene ||
+                    change==Change::OpenSecondMarkOnMiss || change==Change::NovelSecondMark ||
+                    change==Change::RemoteMovieEdge || change==Change::OpenSecondWidening || change==Change::RemoteScenery;
+                Assert::IsTrue(recovered==(sameCue && miss==0));
+                if(!recovered)continue;
+                Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(current));
+                Assert::IsTrue(SameAnalysisFrameIdentity(current.identity,current.glyphSupportIdentity));
+                Assert::IsTrue(SubtitleBoxLookahead::SameLine(original.bounds,current.text.bounds,0));
+                Assert::IsFalse(current.text.provenSourcePanel.Valid() || current.text.cleanupEstimate.Valid());
+                AttachCanonicalSubtitleContinuityInk(current,f->Source());
+                preview=SubtitleBoxLookahead::Resolve(&current,1,11,21);
+                for(int repeat=0;repeat<3;++repeat) {
+                    const auto presented=tracker.Consume(preview,250,repeat?1000./60:1000./24);
+                    Assert::AreEqual(original.cue,presented.cue);
+                    const auto move=draw(preview,presented);
+                    Assert::IsTrue(move.valid && SubtitleBoxLookahead::SameLine(originalMove.destination,move.destination,0));
+                    Assert::AreEqual(originalMove.glyphTranslateX,move.glyphTranslateX);
+                    Assert::AreEqual(originalMove.glyphTranslateY,move.glyphTranslateY);
+                }
+            }
+        }
+        Logger::WriteMessage("native-widened-card=2258,2270,2282,2290; current-only rescue; single use; changed and competing cue controls verified");
+    }
+    TEST_METHOD(OhDearCapturedSourcesIndependentlyReproduceWideningAndRecovery) {
+        char* value=nullptr;size_t length=0;
+        _dupenv_s(&value,&length,"VP_NATIVE_OH_DEAR_REPLAY");
+        const std::string root=value?value:"";std::free(value);
+        if(root.empty()) {
+            Logger::WriteMessage("Private Oh dear native frames unavailable");
+            return;
+        }
+        // These are two distinct captured sources and one bit-identical cadence
+        // repeat. Start cold for each; neither missing source was captured.
+        for(int frame:{1,2,3}) {
+            std::vector<uint8_t> bytes;
+            AnalysisLumaSource src;
+            SubtitleBoxObservation key;
+            LoadCapturedSource(root,frame,bytes,src,key);
+            src.generation=key.identity.transportGeneration;
+            const bool wide=frame!=3;
+            Assert::AreEqual(uint64_t(wide?1415:1445),key.identity.acceptedSequence);
+            Assert::AreEqual(uint64_t(wide?7154:7184),key.identity.sourceFrameNumber);
+            SubtitleMeasurementSampler sampler;
+            const auto current=sampler.Measure(src,key,{},24000./1001.);
+            Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(current));
+            Assert::AreEqual(1,current.text.lineCount);
+            const SubtitleBoxRect expected{1698,1814,wide?2282:2134,1930};
+            Assert::IsTrue(SubtitleBoxLookahead::SameLine(expected,current.text.bounds,0));
+            Assert::IsTrue(current.text.provenSourcePanel.Valid()==!wide);
+            Assert::IsTrue(bool(current.ink));
+            const auto& ink=*current.ink;
+            const auto it=std::lower_bound(ink.sourceRows.begin(),ink.sourceRows.end(),1840);
+            Assert::IsTrue(it!=ink.sourceRows.end() && *it==1840);
+            const int row=int(it-ink.sourceRows.begin());
+            Assert::IsTrue(ink.Get(2492/ink.step,row)==wide);
+            Assert::IsFalse(ink.Get(2492/ink.step,row,true));
+        }
+    }
+    TEST_METHOD(OhDearCapturedWideningsAndRestoredSourcesMeasureIndependently) {
+        char* value=nullptr;size_t length=0;
+        _dupenv_s(&value,&length,"VP_NATIVE_OH_DEAR_CAPTURE_ROOT");
+        const std::string root=value?value:"";std::free(value);
+        if(root.empty()) {
+            Logger::WriteMessage("Captured Oh dear source timeline unavailable");
+            return;
+        }
+        // These are independently identified HDMI sources from different visits.
+        // The second/fourth widened sources and the missed source were not saved.
+        struct Capture { const char* folder;int file;uint64_t source,frame;int right; };
+        const Capture captures[]={
+            {"live-evidence-1055",1,10967,10971,2258},
+            {"live-recurrence-1125/analysis-20261201-112521-39080-2",1,560,565,2282},
+            {"live-recurrence-1024",1,28562,34301,2134},
+            {"live-recurrence-1152/analysis-20261201-115307-37540-2",1,126,948,2134},
+            {"live-recurrence-1152/analysis-20261201-115307-37540-2",2,127,949,2134},
+            {"live-recurrence-1152/analysis-20261201-115307-37540-2",5,147,969,2134}
+        };
+        for(const auto& c:captures) {
+            std::vector<uint8_t> data;AnalysisLumaSource source;SubtitleBoxObservation key;
+            LoadCapturedSource(root+"/"+c.folder,c.file,data,source,key);
+            Assert::AreEqual(c.source,key.identity.acceptedSequence);
+            Assert::AreEqual(c.frame,key.identity.sourceFrameNumber);
+            source.generation=key.identity.transportGeneration;
+            SubtitleMeasurementSampler sampler;
+            const auto current=sampler.Measure(source,key,{},24000./1001.);
+            Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(current));
+            Assert::IsTrue(SameAnalysisFrameIdentity(current.identity,key.identity));
+            Assert::AreEqual(1,current.text.lineCount);
+            Assert::IsTrue(SubtitleBoxLookahead::SameLine(current.text.bounds,{1698,1814,c.right,1930},0));
+        }
+    }
+    TEST_METHOD(FiniteCrossingCardRecapturesCurrentGlyphsAndRejectsChangedText) {
+        for(int variant=0;variant<11;++variant) {
+            auto f=std::make_unique<TerminalCrossingFixture>();
+            f->Fill(0,0,f->Width,f->Height,12);
+            f->Fill(0,276,3840,1884,180);
+            f->Fill(1650,1784,2184,1884,12);
+            const auto letter=[&](int x,int y) {
+                f->Fill(x,y,x+32,y+96,568);f->Fill(x+8,y+8,x+24,y+88,12);
+            };
+            for(int j=0;j<8;++j)letter(1708+52*j,1824);
+            SubtitleMeasurementSampler sampler;
+            std::array<SubtitleBoxObservation,3> acquired;
+            for(int i=0;i<3;++i)acquired[i]=sampler.Measure(f->Source(),f->Key(100+i),{},24);
+            auto p=SubtitleBoxLookahead::Resolve(acquired.data(),3,11,21);
+            SubtitleBoxPresentation tracker;const auto text=tracker.Consume(p,250,1000./24);
+            SubtitleCutPastePresentation cutter;
+            SubtitleLayoutAnchor anchor;
+            const SubtitleBoxPadding padding{75,35,25};
+            auto draw=[&](const SubtitleBoxPreview& preview,const SubtitleBoxResult& cue) {
+                auto move=cutter.Consume(cue,preview,padding,10);
+                move=ApplySubtitleTextReduction(FitSubtitleToVisiblePicture(move,{0,276,3840,1884},10),30,padding,true,false);
+                move=anchor.Consume(move,cue,preview,padding,10,false);
+                ConstrainSubtitleCleanupToBacking(move);return move;
+            };
+            const auto originalMove=draw(p,text);
+            Assert::IsTrue(originalMove.valid);
+            for(int j=1;j<3;++j) {
+                const auto q=SubtitleBoxLookahead::Resolve(&acquired[j],3-j,11,21);
+                Assert::IsTrue(draw(q,tracker.Consume(q,250,1000./24)).valid);
+            }
+            SubtitleBackedCueShadow::Seed seed;
+            Assert::IsTrue(SubtitleBackedCueShadow::ExtractAccepted(p,text,seed));
+            SubtitleDisplayedRecovery recovery;recovery.Learn(seed);
+            // Change the picture while retaining the separately measured dark card.
+            f->Fill(850,1600,920,1640,568);
+            if(variant==1)f->Fill(1708,1824,1740,1920,12); // erase an acquired letter
+            if(variant==2)f->Fill(2104,1888,2116,1900,568); // appended punctuation on the card
+            if(variant==3){ // separate valid companion; the original line remains intact
+                f->Fill(1720,1596,2116,1736,12);
+                for(int j=0;j<6;++j)letter(1770+48*j,1620);
+            }
+            if(variant==4){ // just one tall centered character on a separate card
+                f->Fill(1832,1540,2000,1688,12);letter(1900,1570);
+            }
+            if(variant==7){ // a reachable singleton above the ordinary near-bar search
+                f->Fill(1832,1460,2000,1580,12);letter(1900,1476);
+            }
+            if(variant==5)f->Fill(1850,224,1874,248,568); // opposite actual bar addition
+            if(variant==6)f->Fill(1650,1760,2184,1814,180); // the upper edge loses its opaque margin
+            if(variant==8)f->Fill(1740,1860,1744,1864,568); // attached current punctuation
+            if(variant==9)f->Fill(1600,1136,2100,1232,568); // distant moving picture detail
+            if(variant==10) {
+                // A busy movie exterior on an ordinary weak grouping has never widened
+                // the measured row. The adjacent-card conflict search belongs only to a
+                // widened hypothesis; the existing finite card and glyph checks suffice.
+                for(int x=320;x<1536;x+=8)f->Fill(x,1784,x+4,1884,568);
+            }
+            auto current=sampler.Measure(f->Source(),f->Key(103),{},24);
+            const auto currentLine=current.text.lineBounds[0];
+            current.text={};current.text.topSearchComplete=current.text.bottomSearchComplete=true;
+            current.text.diagnosticReason="card-background-not-dark";
+            current.sharedProbeDetected=current.sharedNativePhysicalSupport=current.glyphLocalTop=current.glyphLocalBottom=false;
+            current.glyphLocalVerifiedBounds={};current.glyphSupportIdentity={};
+            if(variant==9) {
+                current.text.lineBounds[0]={1600,1136,2100,1232};
+                current.text.lineBounds[1]=currentLine;current.text.lineCount=2;
+                current.text.diagnosticReason="local-work-limit";
+            }
+            const bool recovered=recovery.Apply(f->Source(),current,24);
+            if(variant==8 && recovered) {
+                const auto row=std::lower_bound(current.ink->sourceRows.begin(),current.ink->sourceRows.end(),1860);
+                Assert::IsTrue(row!=current.ink->sourceRows.end() && *row==1860);
+                Assert::IsTrue(current.ink->Get(1740/current.ink->step,int(row-current.ink->sourceRows.begin()),true));
+            } else if(variant!=8) Assert::IsTrue(recovered==(variant==0 || variant==9 || variant==10));
+            if(recovered) {
+                Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(current));
+                Assert::IsTrue(SameAnalysisFrameIdentity(current.identity,current.glyphSupportIdentity));
+                Assert::IsTrue(SubtitleBoxLookahead::SameLine(current.text.lineBounds[0],text.lineBounds[0],0));
+                AttachCanonicalSubtitleContinuityInk(current,f->Source());
+                const auto preview=SubtitleBoxLookahead::Resolve(&current,1,11,21);
+                for(int repeat=0;repeat<3;++repeat) {
+                    const auto result=tracker.Consume(preview,250,repeat?1000./60:1000./24);
+                    Assert::AreEqual(text.cue,result.cue);
+                    const auto move=draw(preview,result);
+                    Assert::IsTrue(move.valid);
+                    Assert::IsTrue(SubtitleBoxLookahead::SameLine(originalMove.destination,move.destination,0));
+                    Assert::AreEqual(originalMove.glyphTranslateX,move.glyphTranslateX);
+                    Assert::AreEqual(originalMove.glyphTranslateY,move.glyphTranslateY);
+                }
+            }
+        }
+    }
+    TEST_METHOD(FreshRetiredSeedPublishesOnceInsideNormalDedupWindow) {
+        if(!SubtitleMeasurementWorker::BackedShadowEnabled()) {
+            Logger::WriteMessage("Mailbox integration requires the isolated backed-shadow or stroke trial.");return;
+        }
+        auto f=std::make_unique<TerminalCrossingFixture>();
+        SubtitleMeasurementSampler sampler;SubtitleMeasurementWorker worker;
+        std::array<SubtitleBoxObservation,3> input;
+        for(int i=0;i<3;++i)input[i]=sampler.Measure(f->Source(),f->Key(100+i),{},24);
+        SubtitleBoxPresentation tracker;
+        auto first=SubtitleBoxLookahead::Resolve(input.data(),3,11,21);
+        auto accepted=tracker.Consume(first,250,1000./24);
+        worker.PublishBackedShadowSeed(first,accepted);
+        Assert::AreEqual(uint64_t(1),worker.TakeDiagnostics().shadowPublished);
+        worker.Submit(input[0],[&](SubtitleMeasurementSampler&,const SubtitleBarTrackingReference&){return input[0];});
+        SubtitleBoxObservation ready;
+        const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+        while(!worker.TryRead(input[0],ready) && std::chrono::steady_clock::now()<until)std::this_thread::yield();
+        Assert::IsTrue(ready.analyzed);
+        auto next=SubtitleBoxLookahead::Resolve(&input[1],2,11,21);
+        accepted=tracker.Consume(next,250,1000./24);
+        next.current.displayedSeedReplacementFor=99;
+        worker.PublishBackedShadowSeed(next,accepted);
+        Assert::AreEqual(uint64_t(0),worker.TakeDiagnostics().shadowPublished);
+        next.current.displayedSeedReplacementFor=100;
+        const auto reason=next.current.text.diagnosticReason;
+        next.current.text.diagnosticReason="displayed-cue-current-pixels";
+        worker.PublishBackedShadowSeed(next,accepted);
+        Assert::AreEqual(uint64_t(0),worker.TakeDiagnostics().shadowPublished);
+        next.current.text.diagnosticReason=reason;
+        worker.PublishBackedShadowSeed(next,accepted);
+        Assert::AreEqual(uint64_t(1),worker.TakeDiagnostics().shadowPublished);
+        worker.PublishBackedShadowSeed(next,accepted);
+        auto third=SubtitleBoxLookahead::Resolve(&input[2],1,11,21);
+        third.current.displayedSeedReplacementFor=100;
+        worker.PublishBackedShadowSeed(third,tracker.Consume(third,250,1000./24));
+        const auto counts=worker.TakeDiagnostics();
+        Assert::AreEqual(uint64_t(0),counts.shadowPublished);
+        Assert::AreEqual(uint64_t(0),counts.shadowMailboxDrops);
+    }
+    TEST_METHOD(RecoveredStrokePublicationCannotConsumeFreshDisplayedReplacement) {
+        if(!SubtitleMeasurementWorker::StrokeTrialEnabled()) {
+            Logger::WriteMessage("Mailbox integration requires the isolated stroke trial.");
+            return;
+        }
+        auto f=std::make_unique<TerminalCrossingFixture>();
+        SubtitleMeasurementSampler sampler;
+        SubtitleMeasurementWorker worker;
+        SubtitleBoxPresentation tracker;
+        const auto publish=[&](int source,bool held,bool recovered,uint64_t replacement) {
+            auto measured=sampler.Measure(f->Source(),f->Key(source),{},24);
+            measured.displayedSeedReplacementFor=replacement;
+            if(recovered)measured.text.diagnosticReason="displayed-cue-current-pixels";
+            auto preview=SubtitleBoxLookahead::Resolve(&measured,1,11,21);
+            auto accepted=tracker.Consume(preview,250,1000./24);
+            Assert::IsTrue(accepted.detected);
+            accepted.held=held;
+            worker.PublishBackedShadowSeed(preview,accepted);
+            const auto count=worker.TakeDiagnostics().shadowPublished;
+            // Ensure this bounded mailbox has drained before its next submission.
+            worker.Submit(measured,[measured](SubtitleMeasurementSampler&,const SubtitleBarTrackingReference&){return measured;});
+            SubtitleBoxObservation ready;
+            const auto limit=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+            while(!worker.TryRead(measured,ready) && std::chrono::steady_clock::now()<limit)std::this_thread::yield();
+            Assert::IsTrue(ready.analyzed);
+            return count;
+        };
+        Assert::AreEqual(uint64_t(1),publish(100,false,false,0));
+        for(int source=101;source<=103;++source)
+            Assert::AreEqual(uint64_t(0),publish(source,true,false,0));
+        Assert::AreEqual(uint64_t(1),publish(104,false,true,100));  // Stroke diagnostics only.
+        Assert::AreEqual(uint64_t(1),publish(105,false,false,100)); // Genuinely fresh replacement.
+        Assert::AreEqual(uint64_t(0),publish(106,false,false,100)); // Spent token.
+    }
+    TEST_METHOD(VerifiedWidthContractionKeepsEstablishedCapture) {
+        char* value=nullptr; size_t length=0;
+        _dupenv_s(&value,&length,"VP_NATIVE_ORBIT_REPLAY");
+        const std::string root=value?value:""; std::free(value);
+        if(root.empty()){Logger::WriteMessage("Native width contraction input unavailable");return;}
+        std::vector<uint8_t> bytes; AnalysisLumaSource source; SubtitleBoxObservation key;
+        LoadCapturedSource(root,1,bytes,source,key);
+        SubtitleMeasurementSampler sampler;
+        auto measured=sampler.Measure(source,key,{},23.976);
+        Assert::IsTrue(measured.text.detected);
+        SubtitleWorkerCueRecovery recovery;
+        recovery.Apply(source,measured,23.976);
+        const auto acquired=measured.text;
+        ++key.identity.acceptedSequence; ++key.identity.sourceFrameNumber;
+        key.identity.captureTimestamp+=417083;
+        key.sharedPicture.identity=key.identity;
+        auto narrower=sampler.Measure(source,key,{},23.976);
+        const int step=narrower.ink->step;
+        narrower.text.bounds.left+=step; narrower.text.bounds.right-=step;
+        for(int i=0;i<narrower.text.lineCount;++i) {
+            narrower.text.lineBounds[i].left+=step;
+            narrower.text.lineBounds[i].right-=step;
+        }
+        recovery.Apply(source,narrower,23.976);
+        Assert::IsTrue(SubtitleBoxLookahead::SameLine(acquired.bounds,narrower.text.bounds,0));
+        Assert::IsTrue(SubtitleBoxLookahead::SameLine(acquired.capturePanel,narrower.text.capturePanel,0));
+        Logger::WriteMessage("native-width-contraction=verified");
+    }
+
+    TEST_METHOD(NativeThreeLineCueRecoversTopRowThroughShadowJoinedToCard) {
+        char* value=nullptr; size_t length=0; _dupenv_s(&value,&length,"VP_NATIVE_ORBIT_REPLAY");
+        const std::string root=value?value:""; std::free(value);
+        if(root.empty()){Logger::WriteMessage("NATIVE ORBIT REPLAY NOT RUN: set VP_NATIVE_ORBIT_REPLAY.");return;}
+        for(bool moving : {false,true}) {
+            SubtitleMeasurementSampler sampler;
+            std::array<SubtitleBoxObservation,4> observations;
+            for(size_t i=0;i<observations.size();++i) {
+                std::vector<uint8_t> bytes; AnalysisLumaSource source; SubtitleBoxObservation key;
+                LoadCapturedSource(root,static_cast<int>(i)+3,bytes,source,key);
+                if(moving) {
+                    // Change the lower-picture shadow outside the real backing on each input.
+                    for(int y=1530;y<1790;++y) {
+                        auto* row=reinterpret_cast<uint16_t*>(bytes.data()+size_t(y)*source.rowBytes);
+                        const int x=1000+static_cast<int>(i)*36;
+                        std::fill(row+x,row+x+40,uint16_t(160<<6));
+                    }
+                }
+                observations[i]=sampler.Measure(source,key,{},23.976);
+                Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(observations[i]));
+                Assert::AreEqual(3,observations[i].text.lineCount);
+                if(!moving && i==0) {
+                    // Keep all three glyph rows, both lower lines' backing, and the adjacent
+                    // scene shadow. Removing the first row's backing breaks its ownership.
+                    for(int y=1496;y<1632;++y) {
+                        auto* row=reinterpret_cast<uint16_t*>(bytes.data()+size_t(y)*source.rowBytes);
+                        for(int x=1307;x<2533;++x)
+                            if((row[x]>>6)<397)row[x]=uint16_t(256<<6);
+                    }
+                    SubtitleMeasurementSampler independent;
+                    const auto separated=independent.Measure(source,key,{},23.976);
+                    Assert::AreEqual(2,separated.text.lineCount);
+                    Assert::IsTrue(separated.text.bounds.top>1632);
+                }
+            }
+            SubtitleBoxPresentation tracker;
+            SubtitleCutPastePresentation cutter;
+            SubtitleCutPasteGeometry first;
+            uint64_t cue=0;
+            for(size_t i=0;i+1<observations.size();++i) {
+                const auto& current=observations[i];
+                auto preview=SubtitleBoxLookahead::Resolve(&current,2,current.policyGeneration,current.continuityGeneration);
+                auto text=tracker.Consume(preview,250,1000.0/23.976);
+                Assert::AreEqual(3,text.lineCount);
+                const auto drawn=cutter.Consume(text,preview,{75,35,25},10);
+                Assert::IsTrue(drawn.valid);
+                if(!i){cue=text.cue;first=drawn;}
+                Assert::AreEqual(cue,text.cue);
+                Assert::IsTrue(SubtitleBoxLookahead::SameLine(first.destination,drawn.destination,0));
+                for(int y : {1570,1720,1870}) {
+                    bool included=false;
+                    for(int line=0;line<text.lineCount;++line) {
+                        const auto& row=text.lineBounds[line];
+                        included|=row.top<=y && row.bottom>y && row.left<1910 && row.right>1910;
+                    }
+                    Assert::IsTrue(included,L"Each centered row must survive acquisition and presentation.");
+                }
+            }
+        }
+        Logger::WriteMessage("native-orbit-inputs=4; three-rows=3; composed=3; simulated-motion-outputs=3; disconnected-row-excluded=1");
+    }
+
+    TEST_METHOD(NativeOrbitPartialGroupingKeepsVerifiedRowsAndReleasesChangedText) {
+        char* env=nullptr; size_t length=0; _dupenv_s(&env,&length,"VP_NATIVE_PARTIAL_ORBIT_REPLAY");
+        const std::string root=env?env:""; std::free(env);
+        if(root.empty()){Logger::WriteMessage("NATIVE PARTIAL ORBIT REPLAY NOT RUN.");return;}
+        std::vector<uint8_t> native;
+        AnalysisLumaSource source;
+        SubtitleBoxObservation key;
+        LoadCapturedSource(root,9,native,source,key);
+        Assert::AreEqual(uint64_t(10371),key.identity.acceptedSequence);
+        source.generation=key.identity.transportGeneration;
+        enum class Change { Shadow, EraseTop, ReplaceTop };
+        auto replay=[&](int length,Change change) {
+            SubtitleMeasurementSampler sampler;
+            SubtitleBoxPresentation tracker;
+            SubtitleCutPastePresentation cutter;
+            SubtitleLayoutAnchor anchor;
+            SubtitleCueContinuationGuard guard;
+            std::vector<SubtitleBoxObservation> measured;
+            std::vector<uint8_t> bytes;
+            const int begin=3,end=begin+length;
+            auto setSource=[&](int index) {
+                bytes=native;
+                source.data=bytes.data();
+                if(index<begin || index>=end)return;
+                // The backing starts at x=1307. Only join the neighboring scene
+                // shadow to it, varying its outer edge as the picture moves.
+                for(int y=1500;y<1884;++y) {
+                    const int left=1307-120-std::abs(y-1560)-index*2;
+                    auto* row=reinterpret_cast<uint16_t*>(bytes.data()+size_t(y)*source.rowBytes);
+                    std::fill(row+left,row+1306,uint16_t(0));
+                    auto* uv=reinterpret_cast<uint16_t*>(bytes.data()+
+                        size_t(source.height)*source.rowBytes+size_t(y)*source.chromaRowBytes);
+                    std::fill(uv+(left&~1),uv+1306,uint16_t(512<<6));
+                }
+                if(change==Change::Shadow)return;
+                for(int y=1526;y<1622;++y) {
+                    auto* row=reinterpret_cast<uint16_t*>(bytes.data()+size_t(y)*source.rowBytes);
+                    if(change==Change::EraseTop)std::fill(row+1310,row+2530,uint16_t(0));
+                    else std::copy(row+1510,row+1660,row+1360);
+                }
+            };
+            for(int index=0;index<end+3;++index) {
+                setSource(index);
+                auto k=key;
+                k.identity.acceptedSequence+=index;k.identity.sourceFrameNumber+=index;
+                k.identity.captureTimestamp+=int64_t(index)*417083;k.sharedPicture.identity=k.identity;
+                measured.push_back(sampler.Measure(source,k,{},23.976));
+                const auto& o=measured.back();
+                if(change==Change::Shadow) {
+                    Assert::AreEqual(3,o.text.lineCount);
+                    if(index>=begin && index<end) {
+                        Assert::IsTrue(std::strcmp(o.glyphLocalProofReason,"current-worker-recovered-rows")==0);
+                        if(index==begin) {
+                            SubtitleMeasurementSampler cold;
+                            const auto partial=cold.Measure(source,k,{},23.976);
+                            Assert::AreEqual(2,partial.text.lineCount,L"The same current pixels must reproduce the real cold grouping loss.");
+                        }
+                    }
+                }
+            }
+            uint64_t cue=0;
+            SubtitleCutPasteGeometry first;
+            for(int i=0;i<end+1;++i) {
+                setSource(i);
+                const auto& o=measured[i];
+                auto p=SubtitleBoxLookahead::Resolve(&o,2,o.policyGeneration,o.continuityGeneration);
+                const auto& base=o.sharedPicture.bounds;
+                SubtitleCueContinuation proof;
+                if(guard.NeedsCurrentProof(p))proof=guard.Prepare(p,source,base,250,1000.0/23.976);
+                const auto* verified=proof.valid?&proof:nullptr;
+                auto text=tracker.Consume(p,250,1000.0/23.976,nullptr,false,false,verified);
+                const SubtitleBoxPadding padding{75,35,25};
+                auto move=cutter.Consume(text,p,padding,10,nullptr,verified);
+                move=ApplySubtitleTextReduction(FitSubtitleToVisiblePicture(move,
+                    {0,base.top,source.width,base.bottom},10),30,padding,true,false);
+                move=anchor.Consume(move,text,p,padding,10,false);
+                ConstrainSubtitleCleanupToBacking(move);
+                if(text.confirmationPending || !text.detected)guard.Reset();
+                else if(!proof.valid && !guard.Remember(p,text,base,source))
+                    guard.AdvanceVerified(p,text,source,base,250,1000.0/23.976);
+                if(i==0){cue=text.cue;first=move;}
+                if(change!=Change::Shadow && i>=begin) {
+                    Assert::IsFalse(proof.valid);
+                    Assert::IsFalse(text.held && text.cue==cue);
+                    Assert::AreEqual(2,o.text.lineCount);
+                    Assert::AreEqual(2,text.lineCount);
+                    return;
+                }
+                Assert::AreEqual(3,text.lineCount);
+                Assert::AreEqual(cue,text.cue);
+                Assert::IsTrue(move.valid && SubtitleBoxLookahead::SameLine(first.destination,move.destination,0));
+                if(i>=begin && i<end) {
+                    Assert::IsFalse(proof.valid);
+                    Assert::AreEqual(0u,proof.samples);
+                    Assert::IsTrue(o.ink!=nullptr);
+                    const auto sameRect=[](const SubtitleBoxRect& a,const SubtitleBoxRect& b) {
+                        return a.left==b.left && a.top==b.top && a.right==b.right && a.bottom==b.bottom;
+                    };
+                    Assert::IsTrue(sameRect(o.text.capturePanel,measured.front().text.capturePanel));
+                    Assert::IsTrue(sameRect(o.text.sourcePanel,measured.front().text.sourcePanel));
+                    Assert::IsTrue(sameRect(move.source,first.source));
+                    Assert::IsTrue(sameRect(move.pictureCapture,first.pictureCapture));
+                    Assert::IsTrue(sameRect(move.content,first.content));
+                    Assert::IsTrue(sameRect(move.generatedCleanup,first.generatedCleanup));
+                    Assert::AreEqual(first.glyphTranslateX,move.glyphTranslateX);
+                    Assert::AreEqual(first.glyphTranslateY,move.glyphTranslateY);
+                    const auto& original=*measured.front().ink;
+                    for(int band=0;band<3;++band) {
+                        const auto row=measured.front().text.lineBounds[band];
+                        unsigned expected=0,copied=0;
+                        for(int y=0;y<original.height;++y) {
+                            const int sy=original.sourceRows[y];
+                            if(sy<row.top || sy>=row.bottom)continue;
+                            for(int x=(row.left+original.step-1)/original.step;x*original.step<row.right;++x) {
+                                if(!original.Get(x,y,true))continue;
+                                AnalysisLumaSample pixel;
+                                Assert::IsTrue(source.Sample(x*original.step,sy,pixel));
+                                if(pixel.luma<original.inkFloor)continue;
+                                ++expected;
+                                copied+=o.ink->Get(x,y,true);
+                            }
+                        }
+                        Assert::IsTrue(expected>250 && copied==expected,
+                            L"Every acquired bright native glyph sample must remain available for current extraction.");
+                    }
+                }
+            }
+        };
+        replay(1,Change::Shadow);
+        replay(5,Change::Shadow);
+        replay(1,Change::EraseTop);
+        replay(1,Change::ReplaceTop);
+        Logger::WriteMessage("native-partial-orbit=10371; real-worker-subset=2; held-gaps=1,5; lookahead=2; erased-and-changed-release=2");
+    }
+
+    TEST_METHOD(NativeUnchangedCueSurvivesLocalBarConfidenceDipWithoutReacquisition) {
+        char* value=nullptr;size_t length=0;_dupenv_s(&value,&length,"VP_NATIVE_BOOSTER_REPLAY");
+        const std::string root=value?value:"";std::free(value);
+        if(root.empty()){Logger::WriteMessage("NATIVE BOOSTER REPLAY NOT RUN: set VP_NATIVE_BOOSTER_REPLAY.");return;}
+        SubtitleMeasurementSampler sampler;SubtitleBoxPresentation tracker;
+        SubtitleCutPastePresentation cutter;SubtitleLayoutAnchor anchor;
+        SubtitleCutPasteGeometry first;uint64_t cue=0;unsigned checked=0,repeats=0;
+        for(int frame=17;frame<=19;++frame) {
+            std::vector<uint8_t> bytes; AnalysisLumaSource source; SubtitleBoxObservation key;
+            LoadCapturedSource(root,frame,bytes,source,key);
+            const auto& id=key.identity;
+            Assert::AreEqual(uint64_t(1195+frame),id.acceptedSequence);
+            const auto& bounds=key.sharedPicture.bounds;
+            const int w=source.width,h=source.height,top=bounds.top,bottom=bounds.bottom;
+            auto current=sampler.Measure(source,key,{},23.976);
+            Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(current));
+            const auto proof=ProveCurrentSubtitleGlyphBacking(source,current.text,current.ink.get());
+            Assert::IsTrue(proof.accepted);
+            if(frame==18) {
+                Assert::IsFalse(current.sharedNativePhysicalSupport,
+                    L"the original frame must retain its local bottom-edge uncertainty");
+                Assert::AreEqual(h,current.barEvidence.bottom);
+                AnalysisLumaSample edge,core;
+                Assert::IsTrue(source.Sample(1072,1884,edge)&&source.Sample(1073,1884,core));
+                Assert::AreEqual(363,int(edge.luma));Assert::AreEqual(568,int(core.luma));
+            }
+            Assert::AreEqual(276,current.pictureTop);Assert::AreEqual(1884,current.pictureBottom);
+            auto preview=SubtitleBoxLookahead::Resolve(&current,1,current.policyGeneration,current.continuityGeneration);
+            for(int output=0;output<3;++output) {
+                auto text=tracker.Consume(preview,250,output?1000.0/60:1000.0/23.976);
+                Assert::IsTrue(text.detected);
+                const SubtitleBoxPadding padding{75,35,25};
+                auto move=cutter.Consume(text,preview,padding,10);
+                move=ApplySubtitleTextReduction(FitSubtitleToVisiblePicture(move,{0,top,w,bottom},10),30,padding,true,false);
+                move=anchor.Consume(move,text,preview,padding,10,false);
+                ConstrainSubtitleCleanupToBacking(move);
+                Assert::IsTrue(move.valid,L"every original source and repeated output must compose");
+                if(frame==17 && output==0){first=move;cue=text.cue;}
+                Assert::AreEqual(cue,text.cue);
+                Assert::IsTrue(SubtitleBoxLookahead::SameLine(first.destination,move.destination,0));
+                Assert::AreEqual(first.glyphTranslateX,move.glyphTranslateX);
+                Assert::AreEqual(first.glyphTranslateY,move.glyphTranslateY);
+                Assert::AreEqual(first.roundedCorners,move.roundedCorners);
+                Assert::AreEqual(id.acceptedSequence,current.identity.acceptedSequence);
+                if(output)++repeats;
+            }
+            ++checked;
+        }
+        Assert::AreEqual(3u,checked);Assert::AreEqual(6u,repeats);
+        Logger::WriteMessage("native-booster-inputs=3; exact-current=3; no-composition-loss=1; same-cue=1; stable-plan=1; repeated-outputs=6");
+    }
+
+    TEST_METHOD(NativeTwoRowCueKeepsUnchangedGlyphsAcrossIsolatedBackingSpecks) {
+        char* env=nullptr; size_t length=0;
+        _dupenv_s(&env,&length,"VP_NATIVE_TERMINAL_REPLAY");
+        const std::string root=env?env:""; std::free(env);
+        if(root.empty()){Logger::WriteMessage("NATIVE TWO-ROW BACKING SPECK REPLAY NOT RUN.");return;}
+        std::vector<uint8_t> original;
+        AnalysisLumaSource source;
+        SubtitleBoxObservation key;
+        LoadCapturedSource(root,1,original,source,key);
+        Assert::AreEqual(uint64_t(33094),key.identity.acceptedSequence);
+        source.generation=key.identity.transportGeneration;
+
+        // The input is a real black-backed two-row cue. The spot and controls
+        // below are simulated. The reported incident had no retained pixels.
+        enum class Change { IsolatedSpeck, ErasedGlyph, AddedPunctuation };
+        for(const auto change:{Change::IsolatedSpeck,Change::ErasedGlyph,Change::AddedPunctuation}) {
+            SubtitleMeasurementSampler sampler;
+            SubtitleBoxPresentation tracker;
+            SubtitleCutPastePresentation cutter;
+            SubtitleLayoutAnchor anchor;
+            SubtitleCueContinuationGuard guard;
+            SubtitleCutPasteGeometry originalMove;
+            SubtitleBoxResult acquired;
+            for(int index=0;index<7;++index) {
+                std::vector<uint8_t> bytes=original;
+                source.data=bytes.data();
+                const bool disturbed=index==3 || index==5;
+                const int spotX=index==5?1204:1200,spotY=1720;
+                if(disturbed) {
+                    auto fill=[&](int left,int top,int right,int bottom,int luma) {
+                        for(int y=top;y<bottom;++y) {
+                            auto* row=reinterpret_cast<uint16_t*>(bytes.data()+size_t(y)*source.rowBytes);
+                            std::fill(row+left,row+right,uint16_t(luma<<6));
+                        }
+                    };
+                    // A 3x3 source feature hits just one cell of the 4K grid.
+                    // It is inside the sampled backing and clear of the glyphs.
+                    fill(spotX-1,spotY-1,spotX+2,spotY+2,430);
+                    if(change==Change::ErasedGlyph)fill(1256,1680,1332,1776,0);
+                    if(change==Change::AddedPunctuation) {
+                        // A detached exclamation mark has a connected stroke
+                        // and a separate dot. Retaining the old text would omit it.
+                        fill(1197,1700,1204,1749,565);
+                        fill(1197,1756,1204,1761,565);
+                    }
+                }
+                auto k=key;
+                k.identity.acceptedSequence+=index;
+                k.identity.sourceFrameNumber+=index;
+                k.identity.captureTimestamp+=int64_t(index)*417083;
+                k.sharedPicture.identity=k.identity;
+                auto o=sampler.Measure(source,k,{},23.976);
+                auto p=SubtitleBoxLookahead::Resolve(&o,1,k.policyGeneration,k.continuityGeneration);
+                const auto& base=k.sharedPicture.bounds;
+                SubtitleCueContinuation proof;
+                if(guard.NeedsCurrentProof(p))proof=guard.Prepare(p,source,base,250,1000.0/23.976);
+                const auto* verified=proof.valid?&proof:nullptr;
+                const auto text=tracker.Consume(p,250,1000.0/23.976,nullptr,false,false,verified);
+                if(disturbed && change!=Change::IsolatedSpeck) {
+                    Assert::IsFalse(proof.valid);
+                    Assert::IsFalse(std::string(o.glyphLocalProofReason)=="current-worker-recovered-cue");
+                    Assert::IsFalse(text.detected && text.cue==acquired.cue,
+                        L"An erased glyph or added punctuation must release or replace the old cue.");
+                    break;
+                }
+                const SubtitleBoxPadding padding{75,35,25};
+                auto move=cutter.Consume(text,p,padding,10,nullptr,verified);
+                move=ApplySubtitleTextReduction(FitSubtitleToVisiblePicture(move,
+                    {0,base.top,source.width,base.bottom},10),30,padding,true,false);
+                move=anchor.Consume(move,text,p,padding,10,false);
+                ConstrainSubtitleCleanupToBacking(move);
+                if(index==0){acquired=text;originalMove=move;}
+                Assert::IsTrue(text.detected && move.valid);
+                Assert::AreEqual(2,text.lineCount);
+                Assert::AreEqual(acquired.cue,text.cue);
+                for(int row=0;row<2;++row)
+                    Assert::IsTrue(SubtitleBoxLookahead::SameLine(acquired.lineBounds[row],text.lineBounds[row],0));
+                Assert::IsTrue(SubtitleBoxLookahead::SameLine(originalMove.destination,move.destination,0));
+                Assert::AreEqual(originalMove.glyphTranslateX,move.glyphTranslateX);
+                Assert::AreEqual(originalMove.glyphTranslateY,move.glyphTranslateY);
+                if(disturbed) {
+                    Assert::AreEqual("current-worker-recovered-cue",o.glyphLocalProofReason);
+                    Assert::IsTrue(SubtitleBoxLookahead::SameLine(originalMove.source,move.source,0));
+                    Assert::IsTrue(SubtitleBoxLookahead::SameLine(originalMove.content,move.content,0));
+                    Assert::IsTrue(SubtitleBoxLookahead::SameLine(originalMove.generatedCleanup,move.generatedCleanup,0));
+                    Assert::IsTrue(o.sharedProbeDetected && o.ink && o.ink->step==4);
+                    Assert::AreEqual(spotX,o.glyphLocalMismatchX);
+                    Assert::AreEqual(spotY,o.glyphLocalMismatchY);
+                    Assert::AreEqual(430,o.glyphLocalMismatchLuma);
+                    const auto& ink=*o.ink;
+                    const auto row=std::find(ink.sourceRows.begin(),ink.sourceRows.end(),spotY);
+                    Assert::IsTrue(row!=ink.sourceRows.end());
+                    const int iy=int(row-ink.sourceRows.begin());
+                    Assert::IsTrue(ink.Get(spotX/ink.step,iy));
+                    Assert::IsFalse(ink.Get(spotX/ink.step,iy,true));
+                    if(verified)Assert::IsFalse(verified->OwnsCurrentSample(spotX/ink.step,iy));
+                }
+                if(!proof.valid && !guard.Remember(p,text,base,source))
+                    guard.AdvanceVerified(p,text,source,base,250,1000.0/23.976);
+            }
+        }
+        Logger::WriteMessage("native-two-row-speck-inputs=1; simulated-speck-frames=2; changed-glyph-controls=2");
+    }
+
+    TEST_METHOD(NativeMovingBoosterRetainsGlyphOwnershipAndAnchoredDrawingAcrossGroupingMiss) {
+        char* value=nullptr;size_t length=0;_dupenv_s(&value,&length,"VP_NATIVE_BOOSTER_REPLAY");
+        const std::string root=value?value:"";std::free(value);
+        if(root.empty()){Logger::WriteMessage("NATIVE BOOSTER GROUPING MISS NOT RUN.");return;}
+        SubtitleMeasurementSampler sampler;SubtitleBoxPresentation tracker;
+        SubtitleCutPastePresentation cutter;SubtitleLayoutAnchor anchor;SubtitleCueContinuationGuard guard;
+        SubtitleCutPasteGeometry original;uint64_t cue=0;
+        for(int frame=17;frame<=19;++frame) {
+            std::vector<uint8_t> bytes;AnalysisLumaSource source;SubtitleBoxObservation key;
+            LoadCapturedSource(root,frame,bytes,source,key);
+            source.generation=key.identity.transportGeneration;
+            auto current=sampler.Measure(source,key,{},23.976);
+            Assert::IsTrue(current.text.detected);
+            Assert::AreEqual(uint64_t(1195+frame),current.identity.acceptedSequence);
+            if(frame==18) {
+                // Preserve the native moving source, independent bar dip and
+                // current raw classifications. Only grouping/ownership is lost.
+                Assert::AreEqual(current.height,current.barEvidence.bottom);
+                auto raw=std::make_shared<SubtitleInkSnapshot>(*current.ink);
+                std::fill(raw->ownedInk.begin(),raw->ownedInk.end(),0);
+                current.ink=raw;current.text.detected=false;
+                current.glyphLocalVerifiedBounds={};
+                current.glyphLocalBottom=current.glyphLocalTop=current.sharedNativePhysicalSupport=false;
+            }
+            auto preview=SubtitleBoxLookahead::Resolve(&current,1,current.policyGeneration,current.continuityGeneration);
+            for(int output=0;output<3;++output) {
+                SubtitleCueContinuation proof;
+                if(guard.NeedsCurrentProof(preview))
+                    proof=guard.Prepare(preview,source,key.sharedPicture.bounds,250,1000.0/23.976);
+                const auto* verified=proof.valid?&proof:nullptr;
+                auto text=tracker.Consume(preview,250,1000.0/23.976,nullptr,false,false,verified);
+                Assert::IsTrue(text.detected);
+                if(frame==18) {
+                    Assert::IsTrue(proof.valid && text.held && proof.samples>0 && proof.samples<=65536);
+                    unsigned strokeSamples=0;
+                    const auto& ink=*proof.ink;
+                    for(int y=0;y<ink.height;++y) {
+                        if(ink.sourceRows[y]<text.lineBounds[0].top || ink.sourceRows[y]>=text.lineBounds[0].bottom)continue;
+                        for(int x=text.lineBounds[0].left/ink.step;x*ink.step<text.lineBounds[0].right;++x)
+                            strokeSamples+=proof.OwnsCurrentSample(x,y);
+                    }
+                    Assert::IsTrue(strokeSamples>100);
+                } else if(output==0)
+                    Assert::IsTrue(guard.Remember(preview,text,key.sharedPicture.bounds,source));
+                const SubtitleBoxPadding padding{75,35,25};
+                auto move=cutter.Consume(text,preview,padding,10,nullptr,verified);
+                move=ApplySubtitleTextReduction(FitSubtitleToVisiblePicture(move,{0,current.pictureTop,
+                    current.width,current.pictureBottom},10),30,padding,true,false);
+                move=anchor.Consume(move,text,preview,padding,10,false);
+                ConstrainSubtitleCleanupToBacking(move);
+                Assert::IsTrue(move.valid);
+                if(frame==17 && output==0){original=move;cue=text.cue;}
+                Assert::AreEqual(cue,text.cue);
+                Assert::IsTrue(SubtitleBoxLookahead::SameLine(original.destination,move.destination,0));
+                Assert::AreEqual(original.glyphTranslateX,move.glyphTranslateX);
+                Assert::AreEqual(original.glyphTranslateY,move.glyphTranslateY);
+            }
+        }
+        Logger::WriteMessage("native-booster-grouping-miss-inputs=3; held-source=1213; current-ownership=1; anchored-outputs=9");
+    }
+
     TEST_METHOD(CurrentSharedGlyphSupportDoesNotRequireACrossingPlane) {
         CrossingCue f;auto o=f.Observation(1,1898);o.text.anchor=o.text.lineBounds[0];
         const auto source=f.Source();
@@ -382,6 +2405,32 @@ public:
         Assert::AreEqual<uint64_t>(1,rejected.rejectedInputs);
         Assert::AreEqual<uint64_t>(0,detector.TakeDiagnostics().analyzeCalls);
     }
+    TEST_METHOD(DetailedDetectorTelemetrySeparatesPassesWithoutChangingResults) {
+        auto pixels=Pixels();
+        std::fill(pixels.begin(),pixels.begin()+160*90,uint16_t(64<<6));
+        const auto source=Source(pixels);
+        SubtitleBoxDetector control,measured;
+        control.SetNearBarDistance(20);measured.SetNearBarDistance(20);
+        measured.SetDetailedDiagnostics(true);
+        const auto baseline=control.Analyze(source,12,78,17,1);
+        const auto observed=measured.Analyze(source,12,78,17,1);
+        Assert::AreEqual(baseline.detected,observed.detected);
+        Assert::AreEqual(baseline.lineCount,observed.lineCount);
+        Assert::IsTrue(baseline.signature==observed.signature);
+        const auto silent=control.TakeDiagnostics();
+        const auto details=measured.TakeDiagnostics();
+        Assert::AreEqual<uint64_t>(0,silent.overlapPasses);
+        Assert::AreEqual<uint64_t>(0,silent.widenedPasses);
+        Assert::AreEqual<uint64_t>(1,details.overlapPasses);
+        Assert::AreEqual<uint64_t>(1,details.widenedPasses);
+        Assert::AreEqual<uint64_t>(2,details.detectPasses);
+        Assert::IsTrue(details.overlapElapsedMs>=0.0 && details.widenedElapsedMs>=0.0);
+        Assert::IsTrue(details.detectElapsedMs+0.000001>=details.overlapElapsedMs+details.widenedElapsedMs);
+        Assert::AreEqual<uint64_t>(0,measured.TakeDiagnostics().overlapPasses);
+        measured.SetDetailedDiagnostics(false);
+        measured.Analyze(source,12,78,18,1);
+        Assert::AreEqual<uint64_t>(0,measured.TakeDiagnostics().overlapPasses);
+    }
     TEST_METHOD(WorkerTelemetryDistinguishesCompletedJobsFromDetectorWorkAndFailures) {
         SubtitleMeasurementWorker worker;
         const auto key=WorkerKey(17,0xA11CE);
@@ -409,6 +2458,27 @@ public:
         Assert::AreEqual(failed.jobElapsedMs,failed.failedJobElapsedMs);
         Assert::AreEqual(failed.jobElapsedMs,failed.jobPeakMs);
         Assert::AreEqual<uint64_t>(0,worker.TakeDiagnostics().completedJobs);
+    }
+    TEST_METHOD(DetailedWorkerTelemetryAggregatesDetectorPassesPerJob) {
+        SubtitleMeasurementWorker worker;
+        auto pixels=PixelsWithCurrentBars();
+        const auto source=Source(pixels);
+        auto key=Ready(17).current;
+        key.nearBarDistance=20;
+        worker.Submit(key,[key,source](SubtitleMeasurementSampler& sampler,const SubtitleBarTrackingReference& prior) {
+            sampler.SetDetailedDiagnostics(true);
+            return sampler.Measure(source,key,prior,24);
+        });
+        SubtitleBoxObservation ready;
+        Assert::IsTrue(WaitForTake(worker,key,ready));
+        const auto details=worker.TakeDiagnostics();
+        Assert::AreEqual<uint64_t>(1,details.completedJobs);
+        Assert::IsTrue(details.overlapPasses>0);
+        Assert::AreEqual(details.detectPasses,details.overlapPasses+details.widenedPasses);
+        Assert::IsTrue(details.detectElapsedMs+0.000001>=details.overlapElapsedMs+details.widenedElapsedMs);
+        Assert::IsTrue(details.physicalRegroupAttempts>=details.physicalRegroupCompleted);
+        Assert::IsTrue(details.guardRegroupAttempts>=details.guardRegroupCompleted);
+        Assert::AreEqual<uint64_t>(0,worker.TakeDiagnostics().overlapPasses);
     }
     TEST_METHOD(WorkerTelemetryAggregatesMultipleMeasurementsPerJob) {
         SubtitleMeasurementWorker worker;

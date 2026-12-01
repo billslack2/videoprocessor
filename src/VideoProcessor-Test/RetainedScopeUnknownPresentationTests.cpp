@@ -1,6 +1,9 @@
 #include "pch.h"
 #include "CppUnitTest.h"
 #include <vprenderer/AlphaSourceCropPolicy.h>
+#include <ActivePictureTransitionModel.h>
+#include <SubtitlePreviewMode.h>
+#include <NlsGeometryPolicy.h>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 using namespace AlphaSourceCrop;
@@ -167,6 +170,99 @@ namespace Tests
 
     TEST_CLASS(RetainedScopeUnknownPresentationTests)
     {
+        TEST_METHOD(SubtitleMetadataCannotRetirePublishedMovieEligibilityOrAlterNlsAndFixedInputs)
+        {
+            for(auto origin:{ActivePictureAuthorityOrigin::NATIVE,
+                ActivePictureAuthorityOrigin::SPARSE_TRANSITION_EXPERIMENT,
+                ActivePictureAuthorityOrigin::REMEMBERED_EDGE_RETURN})
+            for(bool automatic:{false,true}) for(unsigned flags=0;flags<64;++flags) {
+                auto input=UnknownIncident();
+                auto& crop=input.crop;
+                crop.authorityOrigin=origin;crop.automaticCropEnabled=automatic;
+                crop.presentationFailOpen=(flags&1)!=0;
+                crop.nearBlackEpisodeFullRaster=(flags&2)!=0;
+                crop.nearBlackEpisodeRetainCrop=(flags&4)!=0;
+                crop.verticalFitConfirmationPending=(flags&8)!=0;
+                crop.verticalTranslationConfirmationPending=(flags&16)!=0;
+                crop.verticalInspectionPending=(flags&32)!=0;
+                crop.outwardPresentationActive=crop.outwardExpansionAvailable=true;
+                crop.outwardExpansion=VisibleBounds(0,2160);
+                crop.outwardExpansionSourceGeneration=crop.frameSourceGeneration;
+                Assert::IsTrue(HasCurrentPublishedMovieGeometry(crop,input.presentationEpoch),
+                    L"Subtitle/recovery flags cannot withdraw core movie geometry from NLS.");
+                const auto movie=ResolveMoviePresentation(input,input.candidate);
+                const auto expected=automatic?IncidentScope():VisibleBounds(0,2160);
+                AssertBounds(expected,movie.sourceBounds);
+                const auto nls=ResolveNlsSourceGeometry(movie.applyCrop,
+                    movie.sourceBounds.left,movie.sourceBounds.top,
+                    movie.sourceBounds.right,movie.sourceBounds.bottom,3840,2160);
+                Assert::IsTrue(nls.valid);
+                Assert::AreEqual(double(expected.right-expected.left)/(expected.bottom-expected.top),nls.aspect,0.000001);
+                UncertainPicturePresentationDecision selected;selected.presentation=movie;
+                auto fill=ScreenFill(input,selected);
+                fill.fixedCropAspectConfigured=true;fill.fixedCropAspect=2.20;
+                fill.protectedCaptionFit=fill.currentConfirmedPresentationConflict=true;
+                FixedAspectCropInput fixed;fixed.fixedAspect=2.20;fixed.sourceBounds=expected;
+                const auto expectedFixed=EvaluateFixedAspectCrop(fixed);
+                const auto actualFixed=EvaluateFinalAspectLimitFill(fill);
+                Assert::AreEqual(expectedFixed.applied,actualFixed.applied);
+                AssertBounds(expectedFixed.sourceBounds,actualFixed.sourceBounds);
+            }
+        }
+
+        TEST_METHOD(PublishedMovieEligibilityRejectsStaleOrUnpublishedContext)
+        {
+            for(unsigned fault=0;fault<8;++fault) {
+                auto input=UnknownIncident();auto& crop=input.crop;
+                if(fault==0)++input.presentationEpoch;
+                if(fault==1)++crop.geometrySourceGeneration;
+                if(fault==2)crop.frameSourceSequence=0;
+                if(fault==3)crop.authorityOrigin=ActivePictureAuthorityOrigin::SPARSE_EXPERIMENT;
+                if(fault==4)crop.classification=ActivePictureClassification::PROVISIONAL;
+                if(fault==5)crop.geometry.trustedBarAxes=ActivePictureBounds::BarAxes::NONE;
+                if(fault==6)--crop.geometry.rasterWidth;
+                if(fault==7)crop.sharedGeometryAvailable=false;
+                Assert::IsFalse(HasCurrentPublishedMovieGeometry(crop,input.presentationEpoch));
+            }
+        }
+
+        TEST_METHOD(CaptionAndUiProofsCannotAcquireMovieFramingEvenWhenExactAndCurrent)
+        {
+            for(auto origin:{ConfirmedFitOwnershipOrigin::CURRENT_CAPTION,
+                ConfirmedFitOwnershipOrigin::CURRENT_UI_OVERLAY,
+                ConfirmedFitOwnershipOrigin::CURRENT_BAR_CONTENT})
+            for(bool upper:{false,true})
+            for(bool pending:{false,true}) {
+                auto input=UnknownIncident();
+                const auto approved=upper?VisibleBounds(120,1880):VisibleBounds(278,2048);
+                auto owner=CaptionOwner(input,approved,approved);
+                owner.origin=origin;owner.upperContent=upper;owner.lowerContent=!upper;
+                owner.upperOverlayLike=owner.lowerOverlayLike=true;
+                Assert::IsFalse(QualifyConfirmedFitOwnership(owner).available);
+                Assert::IsFalse(QualifyCaptionFitWithinPadding(owner,32,32).available);
+                // A legacy or forged exact-current capsule cannot revive the
+                // removed permission, regardless of confirmation state.
+                input.confirmedFitOwnership.available=true;
+                input.confirmedFitOwnership.origin=origin;
+                input.confirmedFitOwnership.nativeBase=input.crop.geometry;
+                input.confirmedFitOwnership.approvedBounds=approved;
+                input.confirmedFitOwnership.sourceGeneration=input.crop.frameSourceGeneration;
+                input.confirmedFitOwnership.sourceSequence=input.crop.frameSourceSequence;
+                input.confirmedFitOwnership.presentationEpoch=input.presentationEpoch;
+                input.crop.verticalFitConfirmationPending=pending;
+                input.candidate.sourceBounds=approved;input.candidate.applyCrop=true;
+                input.candidate.owner=DecisionOwner::OUTWARD_FIT;
+                input.candidate.confirmedFitOwnership=input.confirmedFitOwnership;
+                input.confirmedPresentationResolved=true;
+                const auto resolved=ResolveUncertainPicturePresentation(input,input.candidate);
+                AssertBounds(IncidentScope(),resolved.presentation.sourceBounds);
+                const auto fill=EvaluateFinalAspectLimitFill(ScreenFill(input,resolved));
+                Assert::IsTrue(fill.applied);
+                Assert::AreEqual(278,fill.sourceBounds.top);
+                Assert::AreEqual(1880,fill.sourceBounds.bottom);
+                Assert::IsTrue(fill.sourceBounds.left>0 && fill.sourceBounds.right<3840);
+            }
+        }
     public:
         TEST_METHOD(LoggedPartialAndFullExtentsCannotOriginateAnUnknownFallbackEnvelope)
         {
@@ -208,7 +304,7 @@ namespace Tests
             }
         }
 
-        TEST_METHOD(UnknownFrameCanRetainAnOwnedSubmittedEnvelopeWithoutGrowingIt)
+        TEST_METHOD(UnknownFrameCannotReuseAnOldEnvelopeAsCurrentAspectAuthority)
         {
             for(bool nearBlack:{false,true})
             {
@@ -222,11 +318,12 @@ namespace Tests
                 input.previousAdmission.outwardPresentationAvailable=true;
                 input.previousAdmission.outwardPresentation=owned;
                 input.previousAdmission.presentationSourceSequence=9454;
-                // A new raw full extent must not grow the existing owned envelope.
+                // Prior successful presentation is not current caption/UI proof.
                 const auto output=ResolveUncertainPicturePresentation(input,input.candidate);
-                Assert::IsTrue(output.retained && output.expanded && output.presentation.applyCrop);
-                AssertBounds(owned,output.presentation.sourceBounds);
-                AssertBounds(owned,ResolveIncident(input).sourceBounds);
+                Assert::IsTrue(output.retained && output.presentation.applyCrop);
+                Assert::IsFalse(output.expanded);
+                AssertBounds(IncidentScope(),output.presentation.sourceBounds);
+                AssertBounds(IncidentScope(),ResolveIncident(input).sourceBounds);
                 AssertBounds(IncidentScope(),output.nativeCrop);
                 Assert::IsFalse(output.currentPixelExtent,
                     L"Retention of an already submitted envelope is not a new current-pixel expansion certificate.");
@@ -274,7 +371,7 @@ namespace Tests
             }
         }
 
-        TEST_METHOD(CurrentPixelBoundedSideFitKeepsItsIndependentHorizontalOwner)
+        TEST_METHOD(RawSidePixelCertificateCannotReplacePublishedNativeGeometry)
         {
             auto input=UnknownIncident();
             const ActivePictureBounds window{100,278,3740,1880,3840,2160,3640.0/1602.0,
@@ -294,42 +391,12 @@ namespace Tests
             Assert::IsTrue(input.candidate.owner==DecisionOwner::OUTWARD_FIT);
             Assert::IsFalse(input.confirmedPresentationResolved);
             const auto output=ResolveUncertainPicturePresentation(input,input.candidate);
-            Assert::IsFalse(output.retained);
-            Assert::IsTrue(output.presentation.owner==DecisionOwner::OUTWARD_FIT);
-            AssertBounds(crop.currentVisibleBounds,output.presentation.sourceBounds);
+            Assert::IsTrue(output.retained);
+            Assert::IsFalse(output.expanded);
+            Assert::IsTrue(output.presentation.owner==DecisionOwner::SUBMITTED_SCOPE_RETENTION);
+            AssertBounds(window,output.presentation.sourceBounds);
         }
-        TEST_METHOD(CurrentConfirmedCaptionFitKeepsItsActualPartialOrFullPresentation)
-        {
-            for(bool nearBlack:{false,true})
-            for(bool full:{false,true})
-            {
-                auto input=UnknownIncident(9455,nearBlack);
-                input.crop.outwardPresentationActive=input.crop.outwardExpansionAvailable=true;
-                input.crop.outwardExpansion=full?VisibleBounds(0,2160):VisibleBounds(200,1996);
-                input.crop.outwardExpansionSourceGeneration=input.crop.frameSourceGeneration;
-                // The confirmed dense caption owner is an independent accepted
-                // presentation. It is not inferred from currentVisibleBounds.
-                auto evaluated=input.crop;
-                evaluated.nearBlackEpisodeRetainCrop=false;
-                input.candidate=Evaluate(evaluated);
-                Assert::IsTrue(input.candidate.applyCrop);
-                Assert::IsTrue(input.candidate.owner==DecisionOwner::OUTWARD_FIT);
-                AssertBounds(input.crop.outwardExpansion,input.candidate.sourceBounds);
-                input.confirmedPresentationResolved=true;
-                // The fixture explicitly originates from accepted current caption
-                // backing, independently of the provisional visible scan.
-                const auto owner=CaptionOwner(input,input.crop.outwardExpansion,
-                    input.crop.outwardExpansion);
-                input.confirmedFitOwnership=QualifyConfirmedFitOwnership(owner);
-                Assert::IsTrue(input.confirmedFitOwnership.available);
-                const auto output=ResolveIncident(input);
-                AssertBounds(input.candidate.sourceBounds,output.sourceBounds);
-                Assert::IsTrue(output.owner==DecisionOwner::OUTWARD_FIT);
-                const auto admitted=AdmitCropPresentation(input.previousAdmission,input.crop,output,input.presentationEpoch);
-                Assert::IsFalse(admitted.blocked);
-                AssertBounds(input.candidate.sourceBounds,admitted.presentation.sourceBounds);
-            }
-        }
+
 
         TEST_METHOD(DenseFitResolutionWithoutAcceptedCaptionOrUiOwnershipCannotFlashFullRaster)
         {
@@ -342,240 +409,14 @@ namespace Tests
                 AssertBounds(IncidentScope(),ResolveIncident(input).sourceBounds);
             }
         }
-        TEST_METHOD(ConfirmedFitCapsuleRequiresIndependentCurrentBoundedEvidence)
-        {
-            auto input=UnknownIncident(205);
-            const auto approved=VisibleBounds(278,2032);
-            const ActivePictureBounds caption{1200,1900,2640,2024,3840,2160};
-            const auto valid=CaptionOwner(input,approved,caption);
-            Assert::IsTrue(QualifyConfirmedFitOwnership(valid).available);
-            for(int fault=0;fault<13;++fault)
-            {
-                auto owner=valid;
-                if(fault==0)owner.current=false;
-                if(fault==1)owner.confirmed=false;
-                if(fault==2)owner.origin=ConfirmedFitOwnershipOrigin::NONE;
-                if(fault==3)owner.sourceGeneration=0;
-                if(fault==4)owner.sourceSequence=0;
-                if(fault==5)owner.nativeBase.trustedBarAxes=ActivePictureBounds::BarAxes::NONE;
-                if(fault==6)owner.approvedBounds=owner.nativeBase;
-                if(fault==7)owner.approvedBounds.top=280;
-                if(fault==8)owner.approvedBounds.bottom=2031;
-                if(fault==9)owner.evidenceBounds.bottom=2034;
-                if(fault==10)owner.evidenceBounds.left=-2;
-                if(fault==11)owner.approvedBounds.right=3838;
-                if(fault==12)owner.evidenceBounds={1200,1800,2640,1870,3840,2160};
-                Assert::IsFalse(QualifyConfirmedFitOwnership(owner).available,
-                    L"Unknown, unconfirmed, unbounded or unpaired input cannot originate FIT ownership.");
-            }
-        }
-        TEST_METHOD(StaleOrOversizedFitCannotBorrowAQualifiedCurrentCaptionCapsule)
-        {
-            for(bool nearBlack:{false,true})for(int fault=0;fault<12;++fault)
-            {
-                auto input=UnknownIncident(205,nearBlack);
-                // The unavailable/stale native-contract cases isolate the
-                // full-envelope exemption; partial non-full fast paths retain
-                // their separate existing geometry contract.
-                const auto approved=fault>=10?VisibleBounds(0,2160):VisibleBounds(278,2032);
-                const ActivePictureBounds caption{1200,1900,2640,2024,3840,2160};
-                SetFitCandidate(input,approved);
-                input.confirmedPresentationResolved=true;
-                input.confirmedFitOwnership=QualifyConfirmedFitOwnership(CaptionOwner(input,approved,caption));
-                Assert::IsTrue(input.confirmedFitOwnership.available);
-                if(fault==0)--input.confirmedFitOwnership.sourceSequence;
-                if(fault==1)++input.confirmedFitOwnership.sourceGeneration;
-                if(fault==2)++input.confirmedFitOwnership.presentationEpoch;
-                if(fault==3)input.confirmedFitOwnership.nativeBase.top-=2;
-                if(fault==4)input.confirmedFitOwnership.nativeBase.trustedBarAxes=ActivePictureBounds::BarAxes::NONE;
-                if(fault==5)input.confirmedFitOwnership.approvedBounds.bottom+=2;
-                if(fault==6)input.candidate.sourceBounds=VisibleBounds(0,2160);
-                if(fault==7)input.confirmedFitOwnership.origin=ConfirmedFitOwnershipOrigin::NONE;
-                if(fault==8)++input.crop.framePresentationEpoch;
-                if(fault==9)input.confirmedFitOwnership.available=false;
-                if(fault==10)input.crop.sharedGeometryAvailable=false;
-                if(fault==11)--input.crop.geometrySourceGeneration;
-                AssertBounds(IncidentScope(),ResolveIncident(input).sourceBounds);
-            }
-            auto input=UnknownIncident(205);
-            const auto approved=VisibleBounds(278,2032);
-            SetFitCandidate(input,approved);
-            input.confirmedFitOwnership=QualifyConfirmedFitOwnership(CaptionOwner(input,approved,approved));
-            auto different=input.candidate;different.sourceBounds=VisibleBounds(0,2160);
-            AssertBounds(IncidentScope(),ResolveUncertainPicturePresentation(input,different).presentation.sourceBounds);
-        }
-        TEST_METHOD(MixedUiAndPictureEdgesCannotMasqueradeAsConfirmedOverlayOwnership)
-        {
-            auto input=UnknownIncident(205);
-            const auto approved=VisibleBounds(180,2032);
-            auto owner=CaptionOwner(input,approved,VisibleBounds(184,2026));
-            owner.origin=ConfirmedFitOwnershipOrigin::CURRENT_UI_OVERLAY;
-            owner.upperContent=owner.lowerContent=true;
-            owner.upperOverlayLike=true;owner.lowerOverlayLike=false; // Logged 205.
-            Assert::IsFalse(QualifyConfirmedFitOwnership(owner).available);
-            owner.lowerOverlayLike=true;
-            Assert::IsTrue(QualifyConfirmedFitOwnership(owner).available,
-                L"Current UI/icon evidence is valid without requiring subtitle glyphs.");
-            for(int fault=0;fault<5;++fault)
-            {
-                auto invalid=owner;
-                if(fault==0)invalid.upperContent=false;
-                if(fault==1)invalid.lowerContent=false;
-                if(fault==2)invalid.upperOverlayLike=false;
-                if(fault==3)invalid.evidenceBounds.top=278;
-                if(fault==4)invalid.evidenceBounds.bottom=1880;
-                Assert::IsFalse(QualifyConfirmedFitOwnership(invalid).available);
-            }
-        }
-        TEST_METHOD(ExactCurrentAcceptedCaptionDoesNotWaitForTheCoarseArMeasurementStride)
-        {
-            for(bool nearBlack:{false,true})for(bool skipped:{false,true})
-            {
-                auto input=UnknownIncident(205,nearBlack);
-                const auto approved=VisibleBounds(278,2032);
-                const ActivePictureBounds multilineCaption{1100,1870,2740,2024,3840,2160};
-                SetFitCandidate(input,approved);
-                input.confirmedPresentationResolved=true;
-                input.confirmedFitOwnership=QualifyConfirmedFitOwnership(
-                    CaptionOwner(input,approved,multilineCaption));
-                Assert::IsTrue(input.confirmedFitOwnership.available);
-                if(skipped)
-                {
-                    input.measurementCurrent=input.retentionEvaluated=input.observationAvailable=false;
-                    input.retentionSourceSequence=0;
-                    input.crop.latestObservationIsUnavailable=true;
-                    input.crop.latestObservationClassification=ActivePictureClassification::UNAVAILABLE;
-                }
-                const auto result=ResolveIncident(input);
-                AssertBounds(approved,result.sourceBounds);
-                Assert::IsTrue(result.owner==DecisionOwner::OUTWARD_FIT,
-                    L"An independently current accepted caption must not be delayed by the AR analysis cadence.");
-            }
-        }
-        TEST_METHOD(CaptionOwnedPaddingPermitsSmallerLegacyFitWithoutDelayingAcceptedCue)
-        {
-            for(int bottom:{2024,2032,2056})
-            {
-                auto input=UnknownIncident(205);
-                const ActivePictureBounds caption{1200,1900,2640,2024,3840,2160};
-                const auto approved=VisibleBounds(278,bottom);
-                SetFitCandidate(input,approved);
-                input.confirmedFitOwnership=QualifyCaptionFitWithinPadding(
-                    CaptionOwner(input,approved,caption),32,32);
-                Assert::IsTrue(input.confirmedFitOwnership.available,
-                    L"A current accepted cue may keep the existing smaller dense clearance inside its independently bounded padding.");
-                input.measurementCurrent=input.retentionEvaluated=input.observationAvailable=false;
-                const auto resolved=ResolveUncertainPicturePresentation(input,input.candidate);
-                Assert::IsFalse(resolved.retained);
-                AssertBounds(approved,resolved.presentation.sourceBounds);
-                Assert::IsTrue(resolved.presentation.owner==DecisionOwner::OUTWARD_FIT);
-            }
-        }
-        TEST_METHOD(CaptionOwnedPaddingCannotCertifyUnrelatedDenseOrDetectorExtent)
-        {
-            for(int fault=0;fault<8;++fault)
-            {
-                auto input=UnknownIncident(205);
-                const ActivePictureBounds caption{1200,1900,2640,2024,3840,2160};
-                auto approved=VisibleBounds(278,2032);
-                if(fault==0)approved=VisibleBounds(180,2032); // Unrelated opposite bar.
-                if(fault==1)approved=VisibleBounds(278,2058); // Beyond cue-owned padding.
-                if(fault==2)approved=VisibleBounds(0,2160); // Detector/dense full raster.
-                SetFitCandidate(input,approved);
-                auto owner=CaptionOwner(input,approved,caption);
-                if(fault==3)owner.evidenceBounds={1200,1800,2640,1870,3840,2160};
-                if(fault==4)owner.current=false;
-                if(fault==5)owner.confirmed=false;
-                if(fault==6)owner.origin=ConfirmedFitOwnershipOrigin::CURRENT_UI_OVERLAY;
-                input.confirmedFitOwnership=QualifyCaptionFitWithinPadding(owner,32,fault==7?-1:32);
-                Assert::IsFalse(input.confirmedFitOwnership.available,
-                    L"The presence of a caption cannot authorize independent raw/dense geometry outside that caption's own padded area.");
-                input.confirmedPresentationResolved=true;
-                AssertBounds(IncidentScope(),ResolveIncident(input).sourceBounds);
-            }
-        }
-        TEST_METHOD(OffMeasuredBarContentReachesSubmittedScopeFitWithoutGlyphOrUiShape)
-        {
-            for(bool nearBlack:{false,true})for(bool top:{false,true})
-            {
-                auto input=UnknownIncident(200,nearBlack);
-                auto native=IncidentScope();native.top=384;native.bottom=1776;
-                native.aspectRatio=3840.0/1392.0;
-                input.crop.geometry=input.crop.verticalTranslationBase=native;
-                input.crop.currentVisibleBase=input.retentionBounds=native;
-                input.previousAdmission.trustedCrop=input.submittedScopeAnchor.crop=native;
-                const auto occupied=VisibleBounds(top?92:384,top?1776:2068);
-                PresentationEnvelopeGeometryInput envelope;envelope.trustedPicture=native;
-                envelope.observedContent=occupied;envelope.observedContentAvailable=true;
-                envelope.expandTop=top;envelope.expandBottom=!top;envelope.verticalPadding=24;
-                const auto approved=BuildPresentationEnvelope(envelope);
-                Assert::IsTrue(approved.valid && approved.expanded);
-                Assert::IsTrue(approved.bounds.top>0 && approved.bounds.bottom<2160);
-                SetFitCandidate(input,approved.bounds);
-                input.crop.currentVisibleBounds=approved.bounds;
-                auto proof=CaptionOwner(input,approved.bounds,occupied);
-                proof.origin=ConfirmedFitOwnershipOrigin::CURRENT_BAR_CONTENT;
-                proof.upperContent=top;proof.lowerContent=!top;proof.verticalPadding=24;
-                // Both shape flags remain false, exactly as the failed 190-row trace.
-                input.confirmedFitOwnership=QualifyConfirmedFitOwnership(proof);
-                Assert::IsTrue(input.confirmedFitOwnership.available);
-                const auto resolved=ResolveUncertainPicturePresentation(input,input.candidate);
-                AssertBounds(approved.bounds,resolved.presentation.sourceBounds);
-                const auto fill=EvaluateFinalAspectLimitFill(ScreenFill(input,resolved));
-                Assert::IsFalse(fill.applied,L"Aspect-limit fill must not crop measured bar content");
-                auto admission=input.previousAdmission;
-                const auto anchor=Submit(input,resolved.presentation,admission);
-                Assert::IsTrue(anchor.submittedEnvelopeAvailable);
-                AssertBounds(approved.bounds,anchor.submittedEnvelope);
-                for(int fault=0;fault<7;++fault)
-                {
-                    auto invalid=proof;
-                    if(fault==0)invalid.current=false;
-                    if(fault==1)invalid.confirmed=false;
-                    if(fault==2)invalid.sourceSequence=0;
-                    if(fault==3)invalid.nativeBase.trustedBarAxes=ActivePictureBounds::BarAxes::NONE;
-                    if(fault==4)invalid.upperContent=invalid.lowerContent=false;
-                    if(fault==5)invalid.approvedBounds=VisibleBounds(0,2160);
-                    if(fault==6)invalid.evidenceBounds=VisibleBounds(384,1776);
-                    Assert::IsFalse(QualifyConfirmedFitOwnership(invalid).available);
-                }
-            }
-        }
-        TEST_METHOD(SelectedUiFitSurvivesHeldSkippedAndRepeatedAnalysisWithoutGrowing)
-        {
-            auto input=UnknownIncident(200);
-            const auto approved=VisibleBounds(180,2032);
-            SetFitCandidate(input,approved);
-            input.crop.currentVisibleBounds=approved;
-            auto owner=CaptionOwner(input,approved,VisibleBounds(184,2026));
-            owner.origin=ConfirmedFitOwnershipOrigin::CURRENT_UI_OVERLAY;
-            owner.upperContent=owner.lowerContent=owner.upperOverlayLike=owner.lowerOverlayLike=true;
-            input.confirmedFitOwnership=QualifyConfirmedFitOwnership(owner);
-            Assert::IsTrue(input.confirmedFitOwnership.available);
-            auto admission=input.previousAdmission;
-            auto anchor=Submit(input,ResolveIncident(input),admission);
-            Assert::IsTrue(anchor.submittedEnvelopeAvailable);
-            AssertBounds(approved,anchor.submittedEnvelope);
-            Assert::AreEqual(uint64_t(199),anchor.lastSubmittedSourceSequence);
-            for(uint64_t sequence:{201,202,202,203,204})
-            {
-                auto held=UnknownIncident(sequence,sequence%2==0);
-                held.previousAdmission=admission;held.submittedScopeAnchor=anchor;
-                held.confirmedPresentationResolved=true; // Held cold/UI result, not fresh pixels.
-                held.measurementCurrent=held.retentionEvaluated=held.observationAvailable=false;
-                held.crop.latestObservationIsUnavailable=true;
-                held.crop.latestObservationClassification=ActivePictureClassification::UNAVAILABLE;
-                SetFitCandidate(held,VisibleBounds(0,2160)); // New raw occupancy must not grow it.
-                Assert::IsFalse(held.confirmedFitOwnership.available);
-                const auto result=ResolveIncident(held);
-                AssertBounds(approved,result.sourceBounds);
-                anchor=Submit(held,result,admission);
-                AssertBounds(approved,anchor.submittedEnvelope);
-                Assert::AreEqual(uint64_t(199),anchor.lastSubmittedSourceSequence,
-                    L"Held/repeated UI presentation may not renew native AR authority.");
-                Assert::AreEqual(sequence,anchor.lastSubmittedPresentationSourceSequence);
-            }
-        }
+
+
+
+
+
+
+
+
         TEST_METHOD(Startup205Through210CannotAlternateDenseFullFitAndSubmittedNativeFill)
         {
             auto seed=UnknownIncident(204);
@@ -756,19 +597,20 @@ namespace Tests
             }
         }
 
-        TEST_METHOD(IndependentOneScanStepSamplingGuardStillPreservesMeasuredBoundaryRows)
+        TEST_METHOD(RawOneScanStepSamplingCannotOverrideEstablishedNativeGeometry)
         {
             auto input=UnknownIncident();
             input.crop.currentVisibleBoundsAvailable=false;
             input.excludedBandsPixelSafe=true;
             input.observation=VisibleBounds(274,1884);
             const auto output=ResolveUncertainPicturePresentation(input,input.candidate);
-            Assert::IsTrue(output.retained && output.currentPixelExtent && output.expanded);
-            AssertBounds(VisibleBounds(274,1884),output.presentation.sourceBounds);
+            Assert::IsTrue(output.retained);
+            Assert::IsFalse(output.currentPixelExtent || output.expanded);
+            AssertBounds(IncidentScope(),output.presentation.sourceBounds);
             AssertBounds(IncidentScope(),output.nativeCrop);
         }
 
-        TEST_METHOD(NearBlackPipelinePreservesOnlyExactCurrentIndependentTinySamplingGuard)
+        TEST_METHOD(NearBlackPipelineKeepsEstablishedGeometryAcrossTinyRawSamplingChanges)
         {
             for(int fault:{0,1,2,3,4,5,6})
             {
@@ -776,8 +618,8 @@ namespace Tests
                 input.crop.currentVisibleBoundsAvailable=false;
                 input.excludedBandsPixelSafe=true;
                 input.observation=VisibleBounds(274,1884);
-                // This exception is independent exact-source strip proof, not
-                // a generic visible extent or a confirmed caption/FIT owner.
+                // Raw measurement is diagnostic evidence, not a second
+                // authority for changing an established picture aspect.
                 Assert::IsFalse(input.confirmedPresentationResolved);
                 if(fault==1)input.measurementCurrent=false;
                 if(fault==2)--input.retentionSourceSequence;
@@ -787,31 +629,193 @@ namespace Tests
                 if(fault==6)input.observation.top=270;
                 const auto output=ResolveIncident(input);
                 Assert::IsTrue(output.applyCrop);
-                AssertBounds(fault==0?VisibleBounds(274,1884):IncidentScope(),output.sourceBounds);
-                if(fault!=0)Assert::IsFalse(output.outwardExpanded,
-                    L"A stale, mismatched, unsafe or larger proposal cannot borrow the independent one-step sampling exception.");
+                AssertBounds(IncidentScope(),output.sourceBounds);
+                Assert::IsFalse(output.outwardExpanded,
+                    L"Neither exact nor stale raw edge measurements can override published native geometry.");
             }
         }
-        TEST_METHOD(NewCropAcquisitionStillRejectsUnownedCurrentVisiblePixels)
+        TEST_METHOD(PublishedNativeGeometryDoesNotRequireASubmittedAnchor)
         {
-            for(bool confirmedNative:{false,true})
-            {
+            for(bool nearBlack:{false,true})for(bool missing:{false,true}) {
+                auto input=UnknownIncident(9426,nearBlack);
+                input.previousAdmission={};input.submittedScopeAnchor={};
+                if(missing) {
+                    input.measurementCurrent=input.retentionEvaluated=input.observationAvailable=false;
+                    input.crop.latestObservationIsUnavailable=true;
+                    input.crop.latestObservationClassification=ActivePictureClassification::UNAVAILABLE;
+                }
+                // Shared geometry is an already published, generation-current
+                // native decision. Raw source occupancy cannot replace it.
+                const auto resolved=ResolveUncertainPicturePresentation(input,input.candidate);
+                Assert::IsTrue(resolved.retained && resolved.presentation.applyCrop);
+                Assert::IsFalse(resolved.expanded || resolved.currentPixelExtent);
+                AssertBounds(IncidentScope(),resolved.presentation.sourceBounds);
+                const auto fill=EvaluateFinalAspectLimitFill(ScreenFill(input,resolved));
+                Assert::IsTrue(fill.applied);
+                Assert::AreEqual(38,fill.sourceBounds.left);
+                Assert::AreEqual(3802,fill.sourceBounds.right);
+                Assert::AreEqual(278,fill.sourceBounds.top);
+                Assert::AreEqual(1880,fill.sourceBounds.bottom);
+            }
+        }
+
+        TEST_METHOD(NoAnchorCannotPromoteStaleMissingOrInferredNativeAuthority)
+        {
+            for(int fault=0;fault<8;++fault) {
                 auto input=UnknownIncident();
                 input.previousAdmission={};input.submittedScopeAnchor={};
-                input.crop.latestObservationSupportsCrop=confirmedNative;
-                input.candidate={};input.candidate.applyCrop=true;
-                input.candidate.sourceBounds=IncidentScope();
-                input.candidate.owner=confirmedNative?DecisionOwner::TRUSTED_CROP:
-                    DecisionOwner::NEAR_BLACK_EPISODE;
-                const auto retained=ResolveUncertainPicturePresentation(input,input.candidate);
-                Assert::IsFalse(retained.retained);
-                const auto admitted=AdmitCropPresentation({},input.crop,
-                    retained.presentation,input.presentationEpoch);
-                Assert::IsTrue(admitted.blocked,
-                    L"The continuity fix applies only to an actually submitted native crop; visible pixels still veto new acquisition.");
-                Assert::IsFalse(admitted.presentation.applyCrop);
-                AssertBounds(VisibleBounds(0,2160),admitted.presentation.sourceBounds);
+                if(fault==0)input.crop.sharedGeometryAvailable=false;
+                if(fault==1)input.crop.authorityOrigin=ActivePictureAuthorityOrigin::SPARSE_EXPERIMENT;
+                if(fault==2)++input.crop.geometrySourceGeneration;
+                if(fault==3)input.crop.classification=ActivePictureClassification::PROVISIONAL;
+                if(fault==4)input.crop.frameSourceGeneration=input.crop.geometrySourceGeneration=0;
+                if(fault==5)input.crop.frameSourceSequence=0;
+                if(fault==6)++input.presentationEpoch;
+                if(fault==7)input.crop.geometry.bottom=input.crop.geometry.top;
+                const auto resolved=ResolveUncertainPicturePresentation(input,input.candidate);
+                Assert::IsFalse(resolved.retained);
+                AssertBounds(input.candidate.sourceBounds,resolved.presentation.sourceBounds);
             }
+        }
+
+        TEST_METHOD(ConfirmedClassicTranslationNeedsNoNativeSubmissionAnchor)
+        {
+            auto input=UnknownIncident();
+            input.submittedScopeAnchor={};input.previousAdmission={};
+            input.crop.verticalTranslationActive=true;
+            input.crop.verticalTranslationPixels=112;
+            input.candidate=Evaluate(input.crop);
+            Assert::IsTrue(input.candidate.applyCrop && input.candidate.verticallyTranslated);
+            input.confirmedPresentationResolved=true;
+            const auto resolved=ResolveUncertainPicturePresentation(input,input.candidate);
+            Assert::IsFalse(resolved.retained);
+            AssertBounds(input.candidate.sourceBounds,resolved.presentation.sourceBounds);
+            Assert::AreEqual(IncidentScope().right-IncidentScope().left,
+                resolved.presentation.sourceBounds.right-resolved.presentation.sourceBounds.left);
+            Assert::AreEqual(IncidentScope().bottom-IncidentScope().top,
+                resolved.presentation.sourceBounds.bottom-resolved.presentation.sourceBounds.top);
+            Assert::AreEqual(112,resolved.presentation.verticalTranslationPixels);
+        }
+
+        TEST_METHOD(NewPublishedNativeOverridesAnOldSubmissionAnchorImmediately)
+        {
+            auto input=UnknownIncident();
+            const ActivePictureBounds published{0,96,3840,2064,3840,2160,
+                3840.0/1968.0,ActivePictureBounds::BarAxes::TOP_BOTTOM};
+            MakeNativeCurrent(input,published);
+            // Even if an earlier optional proposal still names the old crop,
+            // current published geometry is authoritative for this source.
+            input.candidate.sourceBounds=IncidentScope();
+            input.candidate.applyCrop=true;
+            input.candidate.owner=DecisionOwner::NEAR_BLACK_EPISODE;
+            const auto resolved=ResolveUncertainPicturePresentation(input,input.candidate);
+            AssertBounds(published,resolved.presentation.sourceBounds);
+            Assert::IsTrue(resolved.presentation.applyCrop);
+        }
+
+        TEST_METHOD(SubthresholdRawFullRasterCannotArmPublishedFullAuthority)
+        {
+            const ActivePictureBounds nearFull{0,42,3840,2118,3840,2160,
+                3840.0/2076.0,ActivePictureBounds::BarAxes::TOP_BOTTOM};
+            const auto full=VisibleBounds(0,2160);
+            ActivePictureTransitionModel model;
+            ActivePictureTransitionDecision accepted;
+            uint64_t sequence=1;
+            for(;sequence<=ActivePictureTransitionModel::INITIAL_CONFIRMATIONS;++sequence)
+                accepted=model.Observe({nearFull,sequence,true,
+                    ActivePictureClassification::BAR_CROP_TRUSTED,23.976});
+            Assert::IsTrue(accepted.stable);
+            for(int sample=0;sample<120;++sample,++sequence) {
+                accepted=model.Observe({full,sequence,true,
+                    ActivePictureClassification::FULL_RASTER_TRUSTED,23.976});
+                Assert::IsFalse(accepted.publish);
+                AssertBounds(nearFull,accepted.stableBounds);
+                Assert::IsFalse(HasPublishedFullRasterPresentationAuthority(
+                    accepted.stable,accepted.stableBounds,accepted.authoritativeClassification,
+                    accepted.stableAuthorityOrigin,2,2,3840,2160),
+                    L"A raw FULL classification cannot bypass the established 5% decision.");
+            }
+        }
+
+        TEST_METHOD(MaterialNativeFullPublicationArmsPresentationOnThatSameDecision)
+        {
+            ActivePictureTransitionModel model;
+            ActivePictureTransitionDecision accepted;
+            uint64_t sequence=1;
+            for(;sequence<=ActivePictureTransitionModel::INITIAL_CONFIRMATIONS;++sequence)
+                accepted=model.Observe({IncidentScope(),sequence,true,
+                    ActivePictureClassification::BAR_CROP_TRUSTED,23.976});
+            const auto full=VisibleBounds(0,2160);
+            accepted=model.Observe({full,sequence++,true,
+                ActivePictureClassification::FULL_RASTER_TRUSTED,23.976});
+            Assert::IsFalse(accepted.publish);
+            Assert::IsFalse(HasPublishedFullRasterPresentationAuthority(
+                accepted.stable,accepted.stableBounds,accepted.authoritativeClassification,
+                accepted.stableAuthorityOrigin,2,2,3840,2160));
+            accepted=model.Observe({full,sequence,true,
+                ActivePictureClassification::FULL_RASTER_TRUSTED,23.976});
+            Assert::IsTrue(accepted.publish);
+            // A publication carries the new bounds; stableBounds remains the
+            // prior reference on that decision, exactly as in the renderer.
+            const auto& published=accepted.publish?accepted.bounds:accepted.stableBounds;
+            const auto origin=accepted.publish?accepted.authorityOrigin:accepted.stableAuthorityOrigin;
+            AssertBounds(full,published);
+            Assert::IsTrue(HasPublishedFullRasterPresentationAuthority(
+                accepted.publish || accepted.stable,published,accepted.authoritativeClassification,
+                origin,2,2,3840,2160),
+                L"Presentation receives genuine full authority on the model's actual publication frame.");
+        }
+
+        TEST_METHOD(FirstFullAcquisitionNeedsNativeModelPublication)
+        {
+            ActivePictureTransitionModel model;
+            bool seenPublication=false;
+            for(uint64_t sequence=1;sequence<=2*ActivePictureTransitionModel::INITIAL_CONFIRMATIONS+2;++sequence) {
+                const auto accepted=model.Observe({VisibleBounds(0,2160),sequence,true,
+                    ActivePictureClassification::FULL_RASTER_TRUSTED,23.976});
+                const auto& selected=accepted.publish?accepted.bounds:accepted.stableBounds;
+                const auto origin=accepted.publish?accepted.authorityOrigin:accepted.stableAuthorityOrigin;
+                const bool authorized=HasPublishedFullRasterPresentationAuthority(
+                    accepted.publish || accepted.stable,selected,accepted.authoritativeClassification,
+                    origin,2,2,3840,2160);
+                if(accepted.publish) {
+                    AssertBounds(VisibleBounds(0,2160),selected);
+                    Assert::IsTrue(authorized,L"The actual initial publication arms authority on the same frame.");
+                    seenPublication=true;
+                }
+                Assert::AreEqual(seenPublication,authorized,
+                    L"Raw classification alone cannot arm full authority before publication; accepted authority persists afterward.");
+            }
+            Assert::IsTrue(seenPublication,L"The bounded observation sequence must actually exercise initial publication.");
+        }
+
+        TEST_METHOD(PublishedFullAuthorityRejectsStaleFormatGenerationAndInferredOrigins)
+        {
+            for(int fault=0;fault<12;++fault) {
+                auto geometry=VisibleBounds(0,2160);
+                bool available=true;
+                auto classification=ActivePictureClassification::FULL_RASTER_TRUSTED;
+                auto origin=ActivePictureAuthorityOrigin::NATIVE;
+                uint64_t geometryGeneration=2,frameGeneration=2;
+                int width=3840,height=2160;
+                if(fault==0)available=false;
+                if(fault==1)geometryGeneration=0;
+                if(fault==2)frameGeneration=0;
+                if(fault==3)++geometryGeneration;
+                if(fault==4)classification=ActivePictureClassification::BAR_CROP_TRUSTED;
+                if(fault==5)origin=ActivePictureAuthorityOrigin::SPARSE_EXPERIMENT;
+                if(fault==6)origin=ActivePictureAuthorityOrigin::REMEMBERED_EDGE_RETURN;
+                if(fault==7)geometry.right-=2;
+                if(fault==8)width=1920;
+                if(fault==9)height=1080;
+                if(fault==10)geometry.trustedBarAxes=ActivePictureBounds::BarAxes::TOP_BOTTOM;
+                if(fault==11)origin=ActivePictureAuthorityOrigin::SPARSE_TRANSITION_EXPERIMENT;
+                Assert::IsFalse(HasPublishedFullRasterPresentationAuthority(
+                    available,geometry,classification,origin,geometryGeneration,frameGeneration,width,height));
+            }
+            Assert::IsTrue(HasPublishedFullRasterPresentationAuthority(true,VisibleBounds(0,2160),
+                ActivePictureClassification::FULL_RASTER_TRUSTED,ActivePictureAuthorityOrigin::NATIVE,
+                2,2,3840,2160));
         }
 
         TEST_METHOD(SourceViewportAndOrderingChangesCannotBorrowASubmittedScopeOrEnvelope)
@@ -827,8 +831,13 @@ namespace Tests
                 if(changed==2)input.submittedScopeAnchor.lastSubmittedPresentationSourceSequence=
                     input.crop.frameSourceSequence+1;
                 const auto output=ResolveUncertainPicturePresentation(input,input.candidate);
-                Assert::IsFalse(output.retained);
-                AssertBounds(input.candidate.sourceBounds,output.presentation.sourceBounds);
+                if(changed==2) {
+                    Assert::IsTrue(output.retained);
+                    AssertBounds(IncidentScope(),output.presentation.sourceBounds);
+                } else {
+                    Assert::IsFalse(output.retained);
+                    AssertBounds(input.candidate.sourceBounds,output.presentation.sourceBounds);
+                }
             }
         }
     };

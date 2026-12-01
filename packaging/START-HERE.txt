@@ -10,7 +10,7 @@ VideoProcessor - before first use or after updating
 
 For an existing installation, preserve VideoProcessor.cfg and VideoProcessor.state.
 The supplied VideoProcessor.cfg.example is a reference, not a replacement for your
-settings. Keep VideoProcessor.exe and vprenderer\VideoProcessorVPRenderer.dll
+settings. Keep VideoProcessor.exe and vprenderer-beta\VideoProcessorVPRendererBeta.dll
 from the same release together.
 
 If Config crashes when you click Apply or OK, run SETUP-RUNTIME.cmd. The presence

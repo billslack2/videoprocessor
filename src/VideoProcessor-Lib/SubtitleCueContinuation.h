@@ -14,14 +14,16 @@ public:
     bool NeedsCurrentProof(const SubtitleBoxPreview& preview) const {
         if(!m_valid || !preview.available)return false;
         const auto& c=preview.current;
-        return EdgeLossKind(c)!=0 || LocalCurrentBarEvidence(c,preview.policyGeneration,
-            preview.continuityGeneration,m_base);
+        return GroupingMissOnKnownPicture(c) || (!m_workerSeed && (EdgeLossKind(c)!=0 ||
+            LocalCurrentBarEvidence(c,preview.policyGeneration,preview.continuityGeneration,m_base)));
     }
     bool Remember(const SubtitleBoxPreview& preview,const SubtitleBoxResult& accepted,
         const ActivePictureBounds& base,const AnalysisLumaSource& source) {
         const auto& c=preview.current;
         const auto reject=[&](const char* reason) {m_lastSeedReason=reason;return false;};
-        if(!preview.available || !c.analyzed || c.glyphLocalTop || c.glyphLocalBottom || c.discontinuity || c.pendingRefresh || c.analysisRefresh)
+        const bool verifiedShared=c.sharedPicture.AvailableFor(c.identity,c.width,c.height) &&
+            SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(c);
+        if(!preview.available || !c.analyzed || ((c.glyphLocalTop || c.glyphLocalBottom) && !verifiedShared) || c.discontinuity || c.pendingRefresh || c.analysisRefresh)
             return reject("observation-not-current");
         if(!c.text.detected || c.text.held || c.text.confirmationPending || c.text.workLimit || !accepted.detected || accepted.held || accepted.confirmationPending ||
             accepted.workLimit || accepted.lineCount<1 || accepted.lineCount>3)
@@ -72,19 +74,42 @@ public:
             if(!InRaster(accepted.sourcePanel,c.width,c.height))return reject("invalid-source-panel");
             merge(accepted.sourcePanel);
         }
-        unsigned samples=0;const char* reason="not-eligible";
-        auto sampled=Sample(*c.ink,roi,source,65536,samples,reason);
-        if(!sampled)return reject(reason);
-        // Acquisition grouping supplies ownership; pixels are freshly sampled.
-        const size_t words=sampled->rawInk.size();
-        if(c.ink->ownedInk.size()!=words)return reject("owned-grid-mismatch");
-        for(size_t i=0;i<words;++i)sampled->ownedInk[i]=c.ink->ownedInk[i]&sampled->rawInk[i];
-        m_reference=acceptedObservation;m_reference.ink=sampled;
-        m_baseline=sampled;m_base=base;m_roi=roi;m_last=c.identity;m_elapsed=0;m_missingStarted=false;m_valid=true;m_cached={};
+        // The previous native verifier uses a broad discovery margin. If that
+        // exceeds its budget, seed only the already measured worker footprint.
+        // A worker seed can serve only a new worker-mask comparison.
+        bool workerSeed=false;
+        if(verifiedShared && c.ink->step>0) {
+            const auto cells=[&](const SubtitleBoxRect& box) {
+                const auto& rows=c.ink->sourceRows;const int step=c.ink->step;
+                const auto a=std::lower_bound(rows.begin(),rows.end(),box.top);
+                const auto b=std::lower_bound(a,rows.end(),box.bottom);
+                return uint64_t(b-a)*((box.right+step-1)/step-(box.left+step-1)/step);
+            };
+            workerSeed=c.glyphLocalTop || c.glyphLocalBottom || cells(roi)>65536;
+            if(workerSeed) {
+                roi=c.glyphLocalVerifiedBounds;
+                if(!InRaster(roi,c.width,c.height))return reject("invalid-worker-seed");
+                if(accepted.sourcePanel.Valid())merge(accepted.sourcePanel);
+                if(cells(roi)>65536)return reject("sample-budget");
+            }
+        }
+        std::shared_ptr<const SubtitleInkSnapshot> baseline=c.ink;
+        if(!workerSeed) {
+            unsigned samples=0;const char* reason="not-eligible";
+            auto sampled=Sample(*c.ink,roi,source,65536,samples,reason);
+            if(!sampled)return reject(reason);
+            const size_t words=sampled->rawInk.size();
+            if(c.ink->ownedInk.size()!=words)return reject("owned-grid-mismatch");
+            for(size_t i=0;i<words;++i)sampled->ownedInk[i]=c.ink->ownedInk[i]&sampled->rawInk[i];
+            baseline=sampled;
+        }
+        m_workerSeed=workerSeed;
+        m_reference=acceptedObservation;m_reference.ink=baseline;
+        m_baseline=baseline;m_base=base;m_roi=roi;m_last=c.identity;m_elapsed=0;m_missingStarted=false;m_valid=true;m_cached={};
         m_localGlyphsOnly=localSeed || !physicalEdgesAligned;
         m_format=source.format;m_encoding=source.encoding;m_range=source.range;m_colorspace=source.colorspace;
         m_sourceGeneration=source.generation;
-        m_lastSeedReason=localSeed?"seeded-local-unshared-bar-glyphs":
+        m_lastSeedReason=workerSeed?"seeded-worker-footprint":localSeed?"seeded-local-unshared-bar-glyphs":
             m_localGlyphsOnly?"seeded-local-bar-glyphs":"seeded";
         return true;
     }
@@ -112,8 +137,10 @@ public:
             source.format!=m_format || source.encoding!=m_encoding || source.range!=m_range ||
             source.colorspace!=m_colorspace || source.generation!=m_sourceGeneration)
             return fail("context-changed");
+        const bool workerMiss=GroupingMissOnKnownPicture(c);
+        if(m_workerSeed && !workerMiss)return fail("worker-mask-unavailable");
         const int edgeLoss=EdgeLossKind(c);
-        if((!edgeLoss && !localCurrent) || !SubtitleBoxLookahead::HasBarEvidence(c))
+        if(!workerMiss && ((!edgeLoss && !localCurrent) || !SubtitleBoxLookahead::HasBarEvidence(c)))
             return fail("not-missing-cue-edge");
         if(edgeLoss==2 && (c.cadenceSkipped || c.text.held || c.text.confirmationPending || c.text.revised ||
             !c.ink || !c.ink->rawEvidenceComplete || !c.ink->paletteValid))
@@ -129,7 +156,7 @@ public:
         }
         if(SameAnalysisFrameIdentity(c.identity,m_last))return m_cached;
         if(c.identity.acceptedSequence!=m_last.acceptedSequence+1)return fail("sequence-gap");
-        if(edgeLoss==2 && ((c.identity.sourceFrameNumber && m_last.sourceFrameNumber &&
+        if((workerMiss || edgeLoss==2) && ((c.identity.sourceFrameNumber && m_last.sourceFrameNumber &&
             c.identity.sourceFrameNumber<=m_last.sourceFrameNumber) ||
             (c.identity.captureTimestamp && m_last.captureTimestamp && c.identity.captureTimestamp<=m_last.captureTimestamp)))
             return fail("source-not-fresh");
@@ -141,17 +168,19 @@ public:
         // Only an actual detector miss spends the finite grace. A positive
         // local cue is re-proved from this frame's glyph and cue-side pixels;
         // that proof does not renew or acquire any picture/backing authority.
-        if(edgeLoss==1 && m_elapsed>(std::max)(0,(std::min)(250,holdMs)))
+        if(workerMiss && m_elapsed>3*frameMs+0.000001)return fail("lease-expired");
+        if((workerMiss || edgeLoss==1) && m_elapsed>(std::max)(0,(std::min)(250,holdMs)))
             return fail("lease-expired");
         auto fresh=Verify(c,source,maxSamples,out.samples,out.reason,
-            edgeLoss==2 || localCurrent,&out);
+            edgeLoss==2 || localCurrent,&out,workerMiss);
         if(!fresh)return fail(out.reason);
         out.valid=true;out.localGlyphsOnly=m_localGlyphsOnly || localCurrent || edgeLoss==2;
-        out.reason=localCurrent?"current-local-cue-pixels":
+        out.reason=workerMiss?"current-worker-cue-pixels":localCurrent?"current-local-cue-pixels":
             edgeLoss==2?"current-cue-opposite-edge-pixels":"current-cue-pixels";
         out.physicalBase=m_base;out.sampledBounds=m_roi;
         out.backingVerifiedBounds=out.localGlyphsOnly?SubtitleBoxRect{}:m_reference.text.sourcePanel;
         out.pictureTop=m_reference.pictureTop;out.pictureBottom=m_reference.pictureBottom;
+        if(workerMiss)out.acquisitionInk=m_baseline;
         out.accepted=m_reference.text;out.accepted.held=true;out.ink=fresh;m_cached=out;return out;
     }
     // Advances only the source cursor after fresh verification. It neither
@@ -160,7 +189,7 @@ public:
         const ActivePictureBounds& base,int holdMs,double frameMs,size_t maxSamples=65536) {
         const auto& c=preview.current;
         if(accepted.confirmationPending){Reset();return false;}
-        if(!m_valid)return false;
+        if(!m_valid || m_workerSeed)return false;
         SubtitleCueContinuation ownership;ownership.valid=true;ownership.accepted=m_reference.text;
         if(!ownership.MatchesCue(accepted)) {Reset();return false;}
         const bool sharedCurrent=c.sharedPicture.AvailableFor(c.identity,c.width,c.height);
@@ -291,6 +320,12 @@ private:
         }
         return top!=bottom;
     }
+    static bool GroupingMissOnKnownPicture(const SubtitleBoxObservation& c) {
+        return !c.text.detected && c.analyzed && !c.cadenceSkipped && !c.text.workLimit &&
+            c.ink && c.ink->rawEvidenceComplete && c.ink->paletteValid &&
+            SubtitleBoxLookahead::HasSharedNativeGeometry(c) &&
+            c.sharedPicture.AvailableFor(c.identity,c.width,c.height);
+    }
     int EdgeLossKind(const SubtitleBoxObservation& c) const {
         bool topCue=false,bottomCue=false;
         for(int i=0;i<m_reference.text.lineCount;++i) {
@@ -306,10 +341,29 @@ private:
              (topCue && !bottomCue && c.pictureBottom==c.height && c.pictureTop==m_reference.pictureTop)))return 2;
         return 0;
     }
-    std::shared_ptr<SubtitleInkSnapshot> Verify(const SubtitleBoxObservation& c,const AnalysisLumaSource& source,
+    std::shared_ptr<const SubtitleInkSnapshot> Verify(const SubtitleBoxObservation& c,const AnalysisLumaSource& source,
         size_t maxSamples,unsigned& samples,const char*& reason,bool currentPositiveBarOnly=false,
-        SubtitleCueContinuation* diagnostic=nullptr) const {
-        auto fresh=Sample(*m_baseline,m_roi,source,maxSamples,samples,reason);
+        SubtitleCueContinuation* diagnostic=nullptr,bool workerMiss=false) const {
+        std::shared_ptr<const SubtitleInkSnapshot> fresh;
+        std::shared_ptr<SubtitleInkSnapshot> sampled;
+        if(workerMiss) {
+            // A failed grouping can still publish complete current classifier
+            // planes. Compare that worker evidence without a render-thread rescan.
+            const auto& w=*c.ink;
+            if(w.width!=m_baseline->width || w.height!=m_baseline->height ||
+                w.step!=m_baseline->step || w.sourceRows!=m_baseline->sourceRows ||
+                w.rawInk.size()!=m_baseline->rawInk.size() ||
+                w.ownedInk.size()!=w.rawInk.size() || w.blackBacking.size()!=w.rawInk.size() ||
+                std::abs(w.inkU-m_baseline->inkU)>32 || std::abs(w.inkV-m_baseline->inkV)>32 ||
+                w.blackLimit>m_baseline->blackLimit+12 ||
+                std::abs(w.inkFloor-m_baseline->inkFloor)>48) {
+                reason="worker-mask-incompatible";return {};
+            }
+            fresh=c.ink; // Keep the worker's own current ownership, including an empty mask.
+        } else {
+            sampled=Sample(*m_baseline,m_roi,source,maxSamples,samples,reason);
+            fresh=sampled;
+        }
         if(!fresh)return {};
         // The wide sampling ROI can enter a moving picture. Only the healthy
         // current-positive bar-only route can exclude that picture interior
@@ -329,33 +383,52 @@ private:
             diagnostic->mismatchPixelMask=(m_baseline->Get(x,y)?1u:0u)|(fresh->Get(x,y)?2u:0u)|
                 (m_baseline->Black(x,y)?4u:0u)|(fresh->Black(x,y)?8u:0u);
         };
+        unsigned expectedBlack[4]{},currentBlack[4]{};
         for(int y=0;y<fresh->height;++y) {
             const int sy=fresh->sourceRows[size_t(y)];if(sy<m_roi.top || sy>=m_roi.bottom)continue;
             for(int x=(m_roi.left+fresh->step-1)/fresh->step;x<fresh->width && x*fresh->step<m_roi.right;++x) {
+                if(workerMiss && ++samples>maxSamples){reason="sample-budget";return {};}
                 const int sx=x*fresh->step;bool line=false;
                 for(int i=0;i<m_reference.text.lineCount;++i) {
                     const auto& b=m_reference.text.lineBounds[i];
                     line|=sx>=b.left && sx<b.right && sy>=b.top && sy<b.bottom;
                 }
                 const bool acquiredPicture=sy>=m_reference.pictureTop && sy<m_reference.pictureBottom;
-                if(!line && fresh->Get(x,y) && !m_baseline->Get(x,y) &&
+                const auto& panel=m_reference.text.sourcePanel;
+                const bool inPanel=panel.Valid() && sx>=panel.left && sx<panel.right && sy>=panel.top && sy<panel.bottom;
+                if(!line && !(workerMiss && acquiredPicture && !inPanel) && fresh->Get(x,y) && !m_baseline->Get(x,y) &&
                     !(pictureIsNotCaption && acquiredPicture)) {
                     mismatch(x,y,sx,sy);reason="new-ink-outside-cue";return {};
                 }
-                const auto& panel=m_reference.text.sourcePanel;
-                if(panel.Valid() && sx>=panel.left && sx<panel.right && sy>=panel.top && sy<panel.bottom &&
-                    m_baseline->Black(x,y) && !fresh->Black(x,y)){mismatch(x,y,sx,sy);reason="backing-changed";return {};}
+                if(inPanel && m_baseline->Black(x,y)) {
+                    if(workerMiss) {
+                        // Like StableBlackBacking, tolerate isolated fluctuations
+                        // in the measured black card. Check each side independently.
+                        const int bin=(std::min)(3,4*(sx-panel.left)/(panel.right-panel.left));
+                        ++expectedBlack[bin];currentBlack[bin]+=fresh->Black(x,y);
+                    } else if(!fresh->Black(x,y)) {
+                        mismatch(x,y,sx,sy);reason="backing-changed";return {};
+                    }
+                }
+            }
+        }
+        if(workerMiss && m_reference.text.sourcePanel.Valid()) {
+            for(int bin=0;bin<4;++bin) {
+                if(expectedBlack[bin]<4 || currentBlack[bin]*100<expectedBlack[bin]*90) {
+                    reason="backing-changed";return {};
+                }
             }
         }
         // Geometry is local to comparison: raw measurement and AR stay untouched.
         auto comparison=c;comparison.pictureTop=m_reference.pictureTop;comparison.pictureBottom=m_reference.pictureBottom;
         comparison.ink=fresh;
-        if((m_localGlyphsOnly || c.text.detected) &&
+        if((workerMiss || m_localGlyphsOnly || c.text.detected) &&
             !SubtitleBoxLookahead::StableBlackBacking(m_reference,comparison)) {
             reason="bar-backing-changed";return {};
         }
         if(!SubtitleBoxLookahead::ConfidentSameInk(m_reference,comparison)){reason="glyph-proof-failed";return {};}
-        for(size_t i=0;i<fresh->rawInk.size();++i)fresh->ownedInk[i]=m_baseline->ownedInk[i]&fresh->rawInk[i];
+        if(sampled)for(size_t i=0;i<sampled->rawInk.size();++i)
+            sampled->ownedInk[i]=m_baseline->ownedInk[i]&sampled->rawInk[i];
         return fresh;
     }
     static bool SameBase(const ActivePictureBounds& a,const ActivePictureBounds& b) {
@@ -417,7 +490,8 @@ private:
     }
     bool m_valid=false,m_missingStarted=false,m_localGlyphsOnly=false;const char* m_lastSeedReason="not-attempted";
     SubtitleBoxObservation m_reference;ActivePictureBounds m_base;
-    std::shared_ptr<SubtitleInkSnapshot> m_baseline;SubtitleBoxRect m_roi;
+    bool m_workerSeed=false;
+    std::shared_ptr<const SubtitleInkSnapshot> m_baseline;SubtitleBoxRect m_roi;
     ActivePictureFrameIdentity m_last;double m_elapsed=0;SubtitleCueContinuation m_cached;
     AnalysisLumaFormat m_format=AnalysisLumaFormat::P010;VideoFrameEncoding m_encoding=VideoFrameEncoding::UNKNOWN;
     AnalysisLumaRange m_range=AnalysisLumaRange::Unknown;ColorSpace m_colorspace=ColorSpace::UNKNOWN;uint64_t m_sourceGeneration=0;

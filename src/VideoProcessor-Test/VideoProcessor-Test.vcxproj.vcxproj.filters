@@ -203,4 +203,6 @@
   </ItemGroup>
   <ItemGroup><ClCompile Include="ReconstructionMotionTests.cpp"><Filter>Source Files</Filter></ClCompile></ItemGroup>
   <ItemGroup><ClCompile Include="ProcessingPerformanceWindowTests.cpp"><Filter>Source Files</Filter></ClCompile></ItemGroup>
+  <ItemGroup><ClCompile Include="OutputCorrelationTraceTests.cpp"><Filter>Source Files</Filter></ClCompile></ItemGroup>
+  <ItemGroup><ClCompile Include="OutputIncidentTraceTests.cpp"><Filter>Source Files</Filter></ClCompile></ItemGroup>
 </Project>

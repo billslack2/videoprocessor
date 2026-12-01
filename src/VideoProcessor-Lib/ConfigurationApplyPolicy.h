@@ -13,6 +13,7 @@ namespace ConfigurationApplyPolicy
 	enum class Action
 	{
 		SaveOnly,
+		ApplyLogging,
 		ApplyInterface,
 		ReloadShortcuts,
 		ResetQueues,
@@ -227,6 +228,13 @@ namespace ConfigurationApplyPolicy
 		// These values seed the process presentation state. Applying them to a
 		// running session would unexpectedly override the user's current UI and
 		// fullscreen choices, so they are deliberately next-start only.
+		if (NormalizeSection(change.section) == "logging")
+		{
+			const auto key = NormalizeSection(change.key);
+			if (key == "enabled" || key == "debug" || key == "always_show_frame_counter" ||
+				key == "auto_raster_diagnostics" || key == "auto_framing_capture_frames")
+				return Action::ApplyLogging;
+		}
 		if (IsStartupPresentationDefaultChange(change)) return Action::SaveOnly;
 		// This setting only controls which already-discovered renderers the
 		// configuration editor exposes. The editor refreshes those controls
@@ -287,6 +295,7 @@ namespace ConfigurationApplyPolicy
 		case Action::ResetQueues: return "Reset queues";
 		case Action::ApplyProfiles: return "Apply rendering live";
 		case Action::ReloadShortcuts: return "Apply shortcuts live";
+		case Action::ApplyLogging: return "Apply logging live";
 		case Action::ApplyInterface: return "Apply display live";
 		default: return "Takes effect next start";
 		}

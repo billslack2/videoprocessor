@@ -84,6 +84,91 @@ namespace VideoProcessorTest
 	TEST_CLASS(ActivePictureTransitionModelTests)
 	{
 	public:
+		TEST_METHOD(EstablishedAspectRejectsScopeFamilyDriftInBothDirections)
+		{
+			const ActivePictureBounds wide = {0,280,3840,1880,3840,2160,
+				2.4,ActivePictureBounds::BarAxes::TOP_BOTTOM};
+			const ActivePictureBounds narrow = {0,264,3840,1896,3840,2160,
+				3840.0/1632.0,ActivePictureBounds::BarAxes::TOP_BOTTOM};
+			for (double rate : {23.976, 60.0}) for (bool outward : {false,true})
+			{
+				ActivePictureTransitionModel model;
+				const auto base = outward ? wide : narrow;
+				const auto target = outward ? narrow : wide;
+				auto frame = Establish(model,base);
+				for (int i=0;i<300;++i)
+				{
+					const auto d=Observe(model,target,frame++,ActivePictureClassification::BAR_CROP_TRUSTED,rate);
+					Assert::IsFalse(d.publish);
+					Assert::IsTrue(d.stableBounds.SameRectangleAndAxes(base));
+				}
+				ActivePictureTransitionDecision queued;
+				queued.publish=queued.stable=true;queued.bounds=target;queued.stableBounds=base;
+				Assert::IsFalse(model.AdoptPublishedDecision(queued,ActivePictureClassification::BAR_CROP_TRUSTED));
+			}
+		}
+
+		TEST_METHOD(FivePercentBoundaryUsesEstablishedPixelsAndCannotCreep)
+		{
+			const ActivePictureBounds base={200,0,1800,2000,2000,2000,.8,ActivePictureBounds::BarAxes::LEFT_RIGHT};
+			ActivePictureTransitionModel model;
+			auto frame=Establish(model,base);
+			for (int expansion : {20,30,39,40})
+			{
+				auto target=base;target.left-=expansion;target.right+=expansion;
+				for(int i=0;i<60;++i) {
+					const auto d=Observe(model,target,frame++);
+					Assert::IsFalse(d.publish);
+					Assert::IsTrue(d.stableBounds.SameRectangleAndAxes(base));
+				}
+			}
+			auto material=base;material.left-=41;material.right+=41;
+			Assert::IsFalse(Observe(model,material,frame++).publish);
+			Assert::IsTrue(Observe(model,material,frame++).publish);
+		}
+
+		TEST_METHOD(FullRasterEvidenceCannotBypassSmallEstablishedAspectChange)
+		{
+			const ActivePictureBounds bars={0,30,3840,2130,3840,2160,
+				3840.0/2100.0,ActivePictureBounds::BarAxes::TOP_BOTTOM};
+			const ActivePictureBounds full={0,0,3840,2160,3840,2160,
+				16.0/9.0,ActivePictureBounds::BarAxes::NONE};
+			ActivePictureTransitionModel model;
+			auto frame=Establish(model,bars);
+			for(int i=0;i<120;++i) {
+				const auto d=Observe(model,full,frame++,ActivePictureClassification::FULL_RASTER_TRUSTED);
+				Assert::IsFalse(d.publish);
+				Assert::IsTrue(d.stableBounds.SameRectangleAndAxes(bars));
+			}
+			ActivePictureTransitionDecision queued;
+			queued.publish=queued.stable=true;queued.bounds=full;queued.stableBounds=bars;
+			Assert::IsFalse(model.AdoptPublishedDecision(queued,ActivePictureClassification::FULL_RASTER_TRUSTED));
+			model.Reset();
+			Assert::IsTrue(Observe(model,full,1,ActivePictureClassification::FULL_RASTER_TRUSTED).publish);
+		}
+
+		TEST_METHOD(CurrentSpatialExpansionStillUsesEstablishedFivePercentGate)
+		{
+			ActivePictureTransitionModel model;
+			const auto base=LoggedScopeBounds();
+			auto frame=Establish(model,base);
+			auto target=base;target.top-=40;target.bottom+=40;
+			ActivePictureObservation expansion{target,frame,true,ActivePictureClassification::BAR_CROP_TRUSTED,24.0};
+			expansion.axisEvidence.vertical.scanComplete=true;
+			expansion.axisEvidence.vertical.state=ActivePictureAxisState::TRUSTED_BARS;
+			expansion.currentSpatialExpansion.available=true;
+			expansion.currentSpatialExpansion.base=base;
+			expansion.currentSpatialExpansion.candidate=target;
+			expansion.currentSpatialExpansion.sourceGeneration=1;
+			for(int i=0;i<120;++i) {
+				expansion.frameNumber=frame++;
+				expansion.currentSpatialExpansion.sourceSequence=expansion.frameNumber;
+				const auto d=model.Observe(expansion);
+				Assert::IsFalse(d.publish);
+				Assert::IsTrue(d.stableBounds.SameRectangleAndAxes(base));
+			}
+		}
+
         TEST_METHOD(OscillationKeepsFirstCutAndOutwardReturnFastAtBothRates)
         {
             for (const double rate : {24000.0/1001.0, 60000.0/1001.0}) {
@@ -601,13 +686,13 @@ namespace VideoProcessorTest
 			Assert::IsTrue(Observe(model,base,frame++).publish);
 			auto raw=base;raw.top+=38;raw.bottom-=38;
 			raw.aspectRatio=3840.0/(raw.bottom-raw.top);
-			// Existing remembered-contract reacquisition remains canonical when
-			// replacing it with raw coordinates would cross the live 5% deadband.
-			Assert::IsFalse(Observe(model,raw,frame++).publish);
-			const auto committed=Observe(model,raw,frame);
-			Assert::IsTrue(committed.publish);
-			Assert::AreEqual(remembered.top,committed.bounds.top);
-			Assert::AreEqual(remembered.bottom,committed.bounds.bottom);
+			// A history representative outside 5% cannot convert current measured
+			// pixels inside 5% into a new published format.
+			for(int i=0;i<120;++i) {
+				const auto held=Observe(model,raw,frame++);
+				Assert::IsFalse(held.publish);
+				Assert::IsTrue(held.stableBounds.SameRectangleAndAxes(base));
+			}
 		}
 
 		TEST_METHOD(InitialGeometryRequiresFourConsistentObservations)
@@ -997,6 +1082,10 @@ namespace VideoProcessorTest
 		{
 			ActivePictureTransitionModel model;
 			uint64_t frame = Establish(model, ScopeBounds());
+			// Use a material IMAX/full-raster pair. The shared 1.86 helper is
+			// within 5% of 16:9 and cannot establish a separate mode here.
+			const ActivePictureBounds imax = {0,69,3840,2091,3840,2160,
+				3840.0/2022.0,ActivePictureBounds::BarAxes::TOP_BOTTOM};
 			const ActivePictureBounds full = {
 				0, 0, 3840, 2160, 3840, 2160, 16.0 / 9.0, ActivePictureBounds::BarAxes::NONE };
 			auto switchTo = [&](const ActivePictureBounds& bounds,
@@ -1007,10 +1096,10 @@ namespace VideoProcessorTest
 				Assert::IsTrue(Observe(model, bounds, frame++, classification).publish);
 			};
 
-			switchTo(ImaxBounds());
+			switchTo(imax);
 			switchTo(FourByThreeBounds());
 			switchTo(full, ActivePictureClassification::FULL_RASTER_TRUSTED);
-			switchTo(ImaxBounds());
+			switchTo(imax);
 
 			// Scope is now more than three real modes old. A provisional sample
 			// must stay an ordinary untrusted candidate rather than reviving a
@@ -1533,6 +1622,10 @@ namespace VideoProcessorTest
 			auto earlier = anchor; earlier.top += 22; earlier.bottom -= 22;
 			earlier.aspectRatio = 3840.0 / (earlier.bottom - earlier.top);
 			uint64_t frame = Establish(model, earlier);
+			// A material intervening format makes both rectangles valid history;
+			// a direct subthreshold outward return is no longer publishable.
+			Observe(model, ImaxBounds(), frame++);
+			Assert::IsTrue(Observe(model, ImaxBounds(), frame++).publish);
 			Observe(model, anchor, frame++);
 			Assert::IsTrue(Observe(model, anchor, frame++).publish);
 			for (int i = 0; i < 120; ++i)
@@ -1726,17 +1819,35 @@ namespace VideoProcessorTest
 				ActivePictureClassification::BAR_CROP_TRUSTED, 24.0).publish);
 			const auto published = Observe(model, recovered, 2272,
 				ActivePictureClassification::BAR_CROP_TRUSTED, 24.0);
-			Assert::IsTrue(published.publish);
-			Assert::AreEqual(recovered.top, published.bounds.top);
-			Assert::AreEqual(recovered.bottom, published.bounds.bottom);
+			// This measured return differs by only 2.99% from the established
+			// aspect. A failed inset must not make that small change publishable.
+			Assert::IsFalse(published.publish);
+			Assert::IsTrue(published.stableBounds.SameRectangleAndAxes(anchor));
+			for (uint64_t frame=2273;frame<2333;++frame) {
+				const auto held=Observe(model,recovered,frame,
+					ActivePictureClassification::BAR_CROP_TRUSTED,24.0);
+				Assert::IsFalse(held.publish);
+				Assert::IsTrue(held.stableBounds.SameRectangleAndAxes(anchor));
+			}
+			// A subsequent independent, materially different format still uses
+			// normal confirmation and adopts its measured rectangle exactly.
+			const auto material=ImaxBounds();
+			Assert::IsFalse(Observe(model,material,2333,
+				ActivePictureClassification::BAR_CROP_TRUSTED,24.0).publish);
+			const auto accepted=Observe(model,material,2334,
+				ActivePictureClassification::BAR_CROP_TRUSTED,24.0);
+			Assert::IsTrue(accepted.publish);
+			Assert::IsTrue(accepted.bounds.SameRectangleAndAxes(material));
 		}
 
 		TEST_METHOD(AspectDeadbandPreservesMaterialImaxAndFullRasterTransitions)
 		{
 			ActivePictureTransitionModel model;
 			uint64_t frame = Establish(model, ScopeBounds());
-			Observe(model, ImaxBounds(), frame++);
-			Assert::IsTrue(Observe(model, ImaxBounds(), frame++).publish);
+			const ActivePictureBounds imax = {0,69,3840,2091,3840,2160,
+				3840.0/2022.0,ActivePictureBounds::BarAxes::TOP_BOTTOM};
+			Observe(model, imax, frame++);
+			Assert::IsTrue(Observe(model, imax, frame++).publish);
 			const ActivePictureBounds full = {0,0,3840,2160,3840,2160,16.0/9.0,ActivePictureBounds::BarAxes::NONE};
 			Observe(model, full, frame++, ActivePictureClassification::FULL_RASTER_TRUSTED);
 			Assert::IsTrue(Observe(model, full, frame++, ActivePictureClassification::FULL_RASTER_TRUSTED).publish);

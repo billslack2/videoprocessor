@@ -17,11 +17,7 @@ namespace
 	template<typename T>
 	const T* ReadLibplaceboData(const char* exportName, std::string& error)
 	{
-#if defined(VP_LIBPLACEBO_BETA)
         HMODULE module = GetModuleHandleW(L"libplacebo-388.dll");
-#else
-        HMODULE module = GetModuleHandleW(L"libplacebo-360.dll");
-#endif
 		if (!module)
 		{
 			error = "libplacebo runtime was not preloaded";

@@ -142,7 +142,35 @@ inline bool RefineSubtitleOpaqueCardAttempt(const AnalysisLumaSource& source,
                 const bool isDark = p.luma <= darkLimit;
                 const bool isInk = ink(p);
                 const bool coverage = isDark || (std::abs(int(p.chromaU) - inkU) <= 80 && std::abs(int(p.chromaV) - inkV) <= 80);
-                if (x == innerLeft || x + stride >= innerRight) sideDark = sideDark && isDark;
+                // A narrow but genuinely black native margin can be smaller
+                // than the sampling stride. The first interior grid sample
+                // then lands on the accepted glyph rather than the margin.
+                // Keep the finite outer-side witnesses: current native pixels
+                // must show a black margin followed by contiguous core ink
+                // inside the seed. Uncertain antialias pixels fall back.
+                const auto sideHasCurrentBlackMargin = [&](bool leftSide) {
+                    if (!isInk || x < seed.left || x >= seed.right ||
+                        y < seed.top || y >= seed.bottom) return false;
+                    const int first = leftSide ? left : right - 1;
+                    const int direction = leftSide ? 1 : -1;
+                    bool seenBlack = false, seenInk = false;
+                    for (int sx = first; leftSide ? sx <= x : sx >= x; sx += direction) {
+                        AnalysisLumaSample boundary;
+                        if (!sample(sx, y, boundary)) return false;
+                        if (!seenInk && boundary.luma <= darkLimit) {
+                            seenBlack = true;
+                            continue;
+                        }
+                        if (!seenBlack || sx < seed.left || sx >= seed.right || !ink(boundary))
+                            return false;
+                        seenInk = true;
+                    }
+                    return seenBlack && seenInk;
+                };
+                if (x == innerLeft)
+                    sideDark = sideDark && (isDark || sideHasCurrentBlackMargin(true));
+                if (x + stride >= innerRight)
+                    sideDark = sideDark && (isDark || sideHasCurrentBlackMargin(false));
                 ++tested; bad += !coverage; black += isDark;
                 if (x >= centerLeft && x < centerRight) {
                     ++centerTested; centerBad += !coverage; centerBlack += isDark;
@@ -235,28 +263,37 @@ inline bool RefineSubtitleOpaqueCardAttempt(const AnalysisLumaSource& source,
         result.measuredBounds = { outerLeft, cardTop, outerRight, cardBottom };
         return true;
     };
-    // A robe/shadow touching one side can produce a corroborated wider run
-    // over the lower half of a real card. Try nearby independently witnessed
-    // inner sides too; never infer a side or widen into the scene. All trials
-    // share the original sample budget and the same opaque/finite-card proof.
+    // A shadow can join one side of the backing for several glyph widths.
+    // Try the best corroborated inner sides that still span the measured seed.
+    // Each candidate must independently prove the entire opaque interior.
     std::vector<Run> trials{candidates[selected]};
     auto appendInnerTrials = [&]() {
-        for (const auto& c : candidates) {
-            const auto& outer = candidates[selected];
+        const auto& outer = candidates[selected];
+        std::vector<std::pair<int, size_t>> ranked;
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            const auto& c = candidates[i];
             const bool leftInset = std::abs(c.right - outer.right) <= stride &&
-                c.left > outer.left + stride && c.left - outer.left <= glyphHeight / 2;
+                c.left > outer.left + stride;
             const bool rightInset = std::abs(c.left - outer.left) <= stride &&
-                c.right < outer.right - stride && outer.right - c.right <= glyphHeight / 2;
+                c.right < outer.right - stride;
             if (!leftInset && !rightInset) continue;
-            bool duplicate = false, supported = false;
-            for (const auto& prior : trials)
-                duplicate |= std::abs(c.left - prior.left) <= stride &&
-                    std::abs(c.right - prior.right) <= stride;
+            int support = 0;
             for (const auto& witness : candidates)
-                supported |= std::abs(c.left - witness.left) <= stride &&
+                if (std::abs(c.left - witness.left) <= stride &&
                     std::abs(c.right - witness.right) <= stride &&
-                    std::abs(c.y - witness.y) >= stride;
-            if (!duplicate && supported && trials.size() < 4) trials.push_back(c);
+                    std::abs(c.y - witness.y) >= stride) ++support;
+            if (support) ranked.emplace_back(support, i);
+        }
+        std::stable_sort(ranked.begin(), ranked.end(),
+            [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (const auto& entry : ranked) {
+            if (trials.size() >= 4) break;
+            const auto& c = candidates[entry.second];
+            const bool duplicate = std::any_of(trials.begin(), trials.end(), [&](const Run& prior) {
+                return std::abs(c.left - prior.left) <= stride &&
+                    std::abs(c.right - prior.right) <= stride;
+            });
+            if (!duplicate) trials.push_back(c);
         }
     };
     appendInnerTrials();
