@@ -11199,6 +11199,20 @@ QWidget* ConfigEditorWindow::createPlayerPage()
             "this list in Config on the VP computer.") :
         QStringLiteral("This computer's playback devices. A device not connected now shows as not found "
             "and stays chosen.")));
+    // The two picture settings, both handed to mpv by the Player.
+    playbackLayout->addWidget(fieldWithHelp(QStringLiteral("NTSC DVDs"),
+        bindChoiceField(section, QStringLiteral("ntsc_dvd"),
+            { QStringLiteral("film"), QStringLiteral("video") },
+            { QStringLiteral("Film"), QStringLiteral("Video") }),
+        QStringLiteral("Film: inverse telecine. Removes the 3:2 pulldown from a DVD movie and sends its "
+            "23.976 film frames. Video: the picture stays interlaced.")));
+    playbackLayout->addWidget(fieldWithHelp(QStringLiteral("Dolby Vision"),
+        bindChoiceField(section, QStringLiteral("dolby_vision"),
+            { QStringLiteral("full"), QStringLiteral("hdr10") },
+            { QStringLiteral("On"), QStringLiteral("HDR10 only") }),
+        QStringLiteral("HDR10 only sends a Dolby Vision film's HDR10 picture and leaves out its Dolby Vision "
+            "data, so VP shows it as HDR10. Profile 5 files have no HDR10 picture and still play as "
+            "Dolby Vision.")));
     layout->addWidget(collapsibleCard(QStringLiteral("Playback"), QString(), playback, false));
 
     const auto rangeField = [this, section](const QString& key, int minimum, int maximum, int fallback,
