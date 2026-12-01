@@ -2,6 +2,7 @@
 #include "CppUnitTest.h"
 #include <ActivePictureEvidence.h>
 #include <algorithm>
+#include <cmath>
 #include <type_traits>
 #include <limits>
 #include <vector>
@@ -81,7 +82,7 @@ struct PackedOpposingPixels
     }
 };
 
-void BuildOpposingFixture(OpposingPixels& frame,int pattern=0)
+void BuildOpposingFixture(OpposingPixels& frame,int pattern=0,bool extendedGround=false)
 {
     const bool fullSize=frame.height==2160;
     const int top=fullSize?276:68;
@@ -89,14 +90,24 @@ void BuildOpposingFixture(OpposingPixels& frame,int pattern=0)
     const int mirroredBottom=frame.height-top;
     frame.Rectangle(0,0,frame.width,frame.height,64);
     frame.Rectangle(0,top,frame.width,brightBottom,300);
-    if (pattern==0) frame.Rectangle(0,brightBottom,frame.width,mirroredBottom,80);
-    if (pattern==1) frame.Rectangle(0,brightBottom,frame.width,mirroredBottom+(fullSize?24:6),80);
+    // A narrow dim contour leaves the independently measured outer matte coherent.
+    // The extended-ground control tests whether native extraction rejects a crop through that picture.
+    const int dimTop=extendedGround?brightBottom:mirroredBottom-frame.height/60;
+    if (pattern==0) frame.Rectangle(0,dimTop,frame.width,mirroredBottom,80);
+    if (pattern==1) frame.Rectangle(0,dimTop,frame.width,mirroredBottom+(fullSize?24:6),80);
     if (pattern==2)
     {
         Assert::IsTrue(fullSize);
-        frame.Rectangle(0,1612,frame.width,1848,84);
-        for (int y=1848;y<2048;++y)
-            frame.Rectangle(0,y,frame.width,y+1,84-(y-1848)*20/200);
+        if (extendedGround) {
+            frame.Rectangle(0,1612,frame.width,1848,84);
+            for (int y=1848;y<2048;++y)
+                frame.Rectangle(0,y,frame.width,y+1,84-(y-1848)*20/200);
+        } else {
+            const int endOfPlateau=mirroredBottom+frame.height/120;
+            frame.Rectangle(0,dimTop,frame.width,endOfPlateau,80);
+            for (int y=0;y<frame.height/100;++y)
+                frame.Rectangle(0,endOfPlateau+y,frame.width,endOfPlateau+y+1,80-y*16/(frame.height/100));
+        }
     }
 }
 void EqualOpposingBounds(const ActivePictureBounds& a,const ActivePictureBounds& b)
@@ -195,13 +206,33 @@ public:
         const auto result=MeasureActivePictureOpposingBoundaryDiagnostics(frame.Source(),raw);
         AssertOpposingMeasured(result);
         Assert::IsTrue(result.top.trusted && result.bottom.trusted);
-        Assert::IsTrue(result.bottom.innerBoundaryContrast>11.0 && result.bottom.innerBoundaryContrast<12.0);
-        Assert::AreEqual(81.0,result.bottomAdjacent.insideMean);
-        Assert::AreEqual(81.0,result.bottomAdjacent.outsideMean);
+        // Five outer depths are 64 and one is 77. The inner sample is 80.
+        Assert::IsTrue(std::abs(result.bottom.innerBoundaryContrast-(80.0-(5*64+77)/6.0))<1e-8);
+        Assert::AreEqual(80.0,result.bottomAdjacent.insideMean);
+        Assert::AreEqual(80.0,result.bottomAdjacent.outsideMean);
         Assert::AreEqual(0.0,result.bottomAdjacent.contrast);
         Assert::AreEqual(0,result.bottomAdjacent.supported);
         Assert::IsTrue(EvaluateActivePicturePresentationRetention(frame.Source(),result.candidate).CanRetainPresentation());
         Assert::IsTrue(raw.axisEvidence.vertical.FailedBar());
+    }
+
+    TEST_METHOD(ExtendedDimGroundCannotAuthorizeTheBrightOnlyCrop)
+    {
+        for (int pattern:{0,1,2}) {
+            OpposingPixels frame(3840,2160);
+            BuildOpposingFixture(frame,pattern,true);
+            const auto raw=ExtractActivePictureEvidence(frame.Source());
+            Assert::IsTrue(raw.available && raw.top.trusted);
+            if (raw.bottom.trusted) {
+                // A future extractor may identify the real dim edge. The ramp still
+                // has 80-code picture through at least y=1884.
+                const int pictureBottom=pattern==0?1884:pattern==1?1908:1885;
+                Assert::IsTrue(frame.height-raw.bottom.barPixels>=pictureBottom);
+            } else {
+                Assert::IsTrue(raw.classification==ActivePictureClassification::PROVISIONAL);
+                AssertOpposingUnmeasured(MeasureActivePictureOpposingBoundaryDiagnostics(frame.Source(),raw));
+            }
+        }
     }
 
     TEST_METHOD(OrdinaryAsymmetricBlackBarsDoNotInventOpposingBoundaryContrast)
@@ -236,10 +267,10 @@ public:
     {
         OpposingPixels frame;
         frame.Rectangle(0,0,960,540,64);
-        frame.Rectangle(0,10,960,490,300);
-        frame.Rectangle(0,490,960,530,80);
+        frame.Rectangle(0,10,960,480,300);
+        frame.Rectangle(0,527,960,530,80);
         const auto raw=ExtractActivePictureEvidence(frame.Source()); AssertOpposingRaw(raw);
-        Assert::AreEqual(10,raw.proposedBounds.top); Assert::AreEqual(490,raw.proposedBounds.bottom);
+        Assert::AreEqual(10,raw.proposedBounds.top); Assert::AreEqual(480,raw.proposedBounds.bottom);
         const auto result=MeasureActivePictureOpposingBoundaryDiagnostics(frame.Source(),raw);
         AssertOpposingMeasured(result,960,540,10);
         Assert::IsTrue(result.top.trusted); Assert::IsFalse(result.bottom.trusted);

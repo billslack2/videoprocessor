@@ -48,7 +48,7 @@ struct SidePixels
         Rectangle(0,68,40,472,80,640);
         Rectangle(width-80,68,width,472,80,640);
     }
-    void AliasedBrightEdges()
+    void AliasedBrightEdges(bool contaminateMatte=false)
     {
         BothRoughSideInsets();
         Rectangle(0,68,40,472,160);
@@ -59,6 +59,7 @@ struct SidePixels
         for (int i=0;i<48;++i)
         {
             const int y=((i*2+1)*height)/96;
+            if (!contaminateMatte && (y<68 || y>=472)) continue;
             Rectangle(0,y,40,y+1,80,640);
             Rectangle(width-80,y,width,y+1,80,640);
         }
@@ -203,7 +204,7 @@ public:
             "Side diagnostics must not implicitly grant transition observations.");
     }
 
-    TEST_METHOD(DistributedDiagnosticSupportCannotLaunderSkippedSideAuthority)
+    TEST_METHOD(DistributedDiagnosticSupportLeavesNativeSideMinimaUnchanged)
     {
         SidePixels frame; frame.AliasedBrightEdges();
         const auto evidence=ExtractActivePictureEvidence(frame.Source());
@@ -215,11 +216,24 @@ public:
         AssertSideMeasurement(result,evidence);
         Assert::AreEqual(12,result.leftMinimum);
         Assert::AreEqual(12,result.rightMinimum);
-        Assert::IsFalse(evidence.axisEvidence.SupportsVerticalCropDespiteSideAmbiguity(evidence.trustedBounds));
-        Assert::IsTrue(evidence.axisEvidence.HasBlockingFailedBar(evidence.trustedBounds));
+        Assert::IsTrue(evidence.axisEvidence.HasVerifiedVerticalCropProfile(evidence.trustedBounds));
+        Assert::AreEqual(0,evidence.trustedBounds.left);
+        Assert::AreEqual(frame.width,evidence.trustedBounds.right);
         const auto observation=MakeActivePictureObservation(evidence,5,24);
         Assert::AreEqual(-1,observation.axisEvidence.leftPictureMinimum);
         Assert::AreEqual(-1,observation.axisEvidence.rightPictureMinimum);
+    }
+
+    TEST_METHOD(ChromaStripesInTheMatteLeaveTheNativeSideDiagnosticUnmeasured)
+    {
+        SidePixels frame;
+        frame.AliasedBrightEdges(true);
+        const auto raw=ExtractActivePictureEvidence(frame.Source());
+        Assert::IsTrue(raw.classification==ActivePictureClassification::PROVISIONAL);
+        Assert::IsFalse(raw.top.trusted || raw.bottom.trusted);
+        const auto diagnostic=MeasureActivePictureSideDiagnostics(frame.Source(),raw);
+        Assert::IsFalse(diagnostic.evaluated);
+        Assert::AreEqual(size_t(0),diagnostic.lumaSamples);
     }
 
     TEST_METHOD(DiagnosticMatchesExistingProbeAtEitherDistributedPictureEdge)
@@ -427,6 +441,7 @@ public:
             baseline.Observe(observation); measured.Observe(observation);
         }
         const auto retention=EvaluateActivePicturePresentationRetention(frame.Source(),base.trustedBounds);
+        ActivePictureBounds finalStable;
         for (uint64_t seq=5;seq<=20;++seq)
         {
             AlphaSourceCrop::TransitionAdmissionInput input;
@@ -443,7 +458,7 @@ public:
             SameSideObservation(original.observation,after.observation);
             const auto a=baseline.Observe(original.observation);
             const auto b=measured.Observe(after.observation);
-            Assert::IsFalse(a.publish || b.publish,L"Diagnostic side values authorized a previously blocked crop.");
+            Assert::AreEqual(a.publish,b.publish,L"Side diagnostics must leave native publication unchanged.");
             Assert::AreEqual(int(a.state),int(b.state));
             Assert::AreEqual(a.matchingCandidates,b.matchingCandidates);
             Assert::AreEqual(a.clearTransition,b.clearTransition);
@@ -451,8 +466,9 @@ public:
             Assert::AreEqual(int(a.authorityOrigin),int(b.authorityOrigin));
             Assert::IsTrue(a.reason==b.reason);
             SameSideBounds(a.bounds,b.bounds); SameSideBounds(a.stableBounds,b.stableBounds);
-            SameSideBounds(base.trustedBounds,b.stableBounds);
+            finalStable=b.stableBounds;
         }
+        SameSideBounds(evidence.trustedBounds,finalStable);
     }
 };
 }
