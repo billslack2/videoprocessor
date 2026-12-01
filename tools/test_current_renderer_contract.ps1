@@ -60,8 +60,14 @@ Require ($package -notmatch 'libplacebo-360|sourceRoots\s*=\s*@\{[^}]*libplacebo
 $installer = Read-RepoText 'tools/build_installer.ps1'
 Require ($installer -notmatch 'vprenderer/VideoProcessorVPRenderer\.dll') `
     'The installer receipt still includes the retired plugin.'
-Require ($installer -match 'vprenderer-beta/VideoProcessorVPRendererBeta\.dll') `
+Require ($installer -match 'Get-VpInstallerBuildPaths') `
+    'The installer receipt must use the packaged source-built binaries.'
+. (Join-Path $RepositoryRoot 'tools/installer_build_identity.ps1')
+$receiptPaths = @(Get-VpInstallerBuildPaths $manifest)
+Require ($receiptPaths -contains 'vprenderer-beta/VideoProcessorVPRendererBeta.dll') `
     'The installer receipt omits the 388 plugin.'
+Require ($receiptPaths -contains 'VideoProcessorOutputProbe.exe' -and $destinations -contains 'VideoProcessorOutputProbe.exe') `
+    'The installer and portable payload must contain the matching root output probe.'
 foreach ($relative in @('tools/stage_vp0240_ar_trial.ps1',
         'tools/stage_vp0240_backed_trial.ps1')) {
     $stager = Read-RepoText $relative

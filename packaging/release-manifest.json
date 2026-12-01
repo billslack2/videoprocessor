@@ -16,6 +16,7 @@
     ],
     "buildArtifacts": [
       "VideoProcessor.exe",
+      "VideoProcessorOutputProbe.exe",
       "config/VideoProcessorConfig.exe",
       "config/VideoProcessorConfigDiscovery.dll",
       "vprenderer-beta/VideoProcessorVPRendererBeta.dll"
@@ -76,6 +77,7 @@
     {"sourceRoot": "repository", "source": "packaging/prerequisites/runtime-common.ps1", "destination": "prerequisites/runtime-common.ps1", "owner": "VideoProcessor prerequisites", "sourceVersion": "Current release; installer version recorded at staging", "consumer": "Operator setup", "loadMechanism": "SETUP-RUNTIME.cmd", "reason": "Check and install the required Microsoft x64 runtime before launching VP or Config."},
     {"sourceRoot": "vcRedist", "source": "vc_redist.x64.exe", "destination": "prerequisites/vc_redist.x64.exe", "owner": "Microsoft", "sourceVersion": "Current release; installer version recorded at staging", "consumer": "Operator setup", "loadMechanism": "SETUP-RUNTIME.cmd", "reason": "Check and install the required Microsoft x64 runtime before launching VP or Config."},
     {"sourceRoot": "build", "source": "VideoProcessor-GUI.exe", "destination": "VideoProcessor.exe", "owner": "VideoProcessor", "sourceVersion": "Current x64 Release commit", "consumer": "Operator", "loadMechanism": "Process image", "reason": "Main application executable."},
+    {"sourceRoot": "build", "source": "VideoProcessorOutputProbe.exe", "destination": "VideoProcessorOutputProbe.exe", "owner": "VideoProcessor", "sourceVersion": "Current x64 Release commit", "consumer": "Operator", "loadMechanism": "Explicitly launched output diagnostic", "reason": "Provide the matching active output probe."},
     {"sourceRoot": "build", "source": "VideoProcessorConfig.exe", "destination": "config/VideoProcessorConfig.exe", "owner": "VideoProcessor Config", "sourceVersion": "Qt 6.8.3 / current x64 Release commit", "consumer": "Operator and VideoProcessor.exe", "loadMechanism": "Process image launched by absolute installation-relative path", "reason": "Standalone and owner-associated configuration editor, isolated with its private Qt runtime."},
     {"sourceRoot": "build", "source": "VideoProcessorConfigDiscovery.dll", "destination": "config/VideoProcessorConfigDiscovery.dll", "owner": "VideoProcessor Config", "sourceVersion": "Current x64 Release commit", "consumer": "VideoProcessorConfig.exe", "loadMechanism": "QLibrary absolute application-directory path", "reason": "Discovers capture devices, connections, monitors, and renderers."},
     {"sourceRoot": "repository", "source": "docs/REQ-006-sdr-transfer-implementation.md", "destination": "docs/REQ-006-sdr-transfer-implementation.md", "owner": "VideoProcessor", "sourceVersion": "REQ-006", "consumer": "Operator", "loadMechanism": "Documentation", "reason": "SDR transfer controls, Limited transport diagnostics, and expanded HDR luminance limits."},
