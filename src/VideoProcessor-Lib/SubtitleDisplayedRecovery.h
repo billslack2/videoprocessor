@@ -12,9 +12,6 @@ class SubtitleDisplayedRecovery {
     // The original source remains the only seed. This marker shortens its
     // lease and restricts later use to one complete finite-card check.
     uint64_t firstWidenedSource=0;
-    // Grid classifications only, for corroborating an exterior feature on the
-    // next strong widening. Never consulted when recovering a missing row.
-    std::shared_ptr<const SubtitleInkSnapshot> lastWidenedInk;
     static bool OneLineWidening(const SubtitleBoxResult& prior,const SubtitleBoxResult& current,int step) {
         if(prior.lineCount!=1 || current.lineCount!=1 || step<1)return false;
         const auto& p=prior.lineBounds[0];const auto& r=current.lineBounds[0];
@@ -227,311 +224,144 @@ class SubtitleDisplayedRecovery {
         }
         return false;
     }
-    // A second card beside the original line can sit entirely in the movie.
-    // Check new candidate runs on BOTH sides at this height, including a
-    // singleton and changed black backing under previously bright scenery.
-    // True additions in either encoded bar are checked separately below.
-    enum class CardCheck { Ordinary, Complete, BeginNomination, KeepVerifiedNomination };
-    // A remote, unowned highlight can be a thin movie edge with dark flanks.
-    // Trace its connection to an exposed midtone field. A native black margin
-    // even one pixel thick closes the path. This test only retains a hint on
-    // a strong source; the source that would use the hint has no exemption.
-    bool OpensIntoMovie(const AnalysisLumaSource& src,const SubtitleBoxObservation& current,
-        const SubtitleBoxRect& card,int start,int end,int row,int limit,size_t& inspected) const {
-        const auto& ink=*current.ink;const auto& line=seed.cue.lineBounds[0];
-        const int step=ink.step,y=ink.sourceRows[row],height=line.bottom-line.top;
-        const int left=(std::min)({card.left,current.text.bounds.left,current.glyphLocalVerifiedBounds.left});
-        const int right=(std::max)({card.right,current.text.bounds.right,current.glyphLocalVerifiedBounds.right});
-        const auto& capture=current.text.capturePanel;
-        if(!current.glyphLocalVerifiedBounds.Valid() || end-start>2 ||
-            (end*step>left-height && start*step<right+height) ||
-            (capture.Valid() && end*step>capture.left-height && start*step<capture.right+height))return false;
-        const int reach=(std::min)(height/2,12*step);
-        const auto read=[&](int x,int yy,AnalysisLumaSample& q) {
-            if(x<0 || x>=src.width || yy<seed.top || yy>=seed.bottom || inspected>=32768)return false;
-            ++inspected;
-            return src.Sample(x,yy,q);
+    // Classify complete exterior components against the SAME source used for
+    // recovery. An exposed movie region must be reachable without crossing an
+    // opaque native pixel. A thin black rim can fall between detector samples.
+    // No exposed path grants ownership of a pixel outside the measured card.
+    bool HasCompetingCard(const AnalysisLumaSource& src,const SubtitleInkSnapshot& cur,
+        const SubtitleBoxRect& card) const {
+        const auto& old=*seed.ink;const int step=cur.step,w=cur.width;
+        const int dark=(std::min)(96,(std::max)(32,old.blackLimit+12));
+        size_t samples=0,work=0;
+        // The captured card can suppress only this lower line. Check every x
+        // across its picture-side envelope; independent row grouping below
+        // handles possible companion lines and both encoded bars.
+        const int low=(std::max)(seed.top,card.top-cur.step);
+        const int roots=int(std::lower_bound(cur.sourceRows.begin(),cur.sourceRows.end(),low)-cur.sourceRows.begin());
+        // A component touching the top of this envelope can open into movie above it.
+        // Extend only the witness search, bounded by the already sampled source band.
+        const int first=(std::max)(cur.rawBottomStart,roots-12);
+        const int last=int(std::lower_bound(cur.sourceRows.begin(),cur.sourceRows.end(),seed.bottom)-cur.sourceRows.begin());
+        if(cur.rawBottomStart<0 || roots<cur.rawBottomStart || roots>=last || last>cur.height)return true;
+        const int n=(last-first)*w,top=cur.sourceRows[first];
+        const size_t nativeArea=size_t(seed.bottom-top)*src.width;
+        if(n>131072 || nativeArea>2097152)return true;
+        std::vector<uint8_t> currentLuma(nativeArea);
+        const auto exposedPixel=[&](int x,int y) {
+            if(x<0 || x>=src.width || y<top || y>=seed.bottom || Inside(card,x,y))return false;
+            auto& v=currentLuma[size_t(y-top)*src.width+x];
+            if(!v){
+                if(samples>=32768)return false;
+                ++samples;AnalysisLumaSample sample;
+                v=src.Sample(x,y,sample) && sample.luma>dark+16?2:1;
+            }
+            return v==2;
         };
-        for(int cell=start;cell<end;++cell) {
-            if(ink.Get(cell,row,true) || seed.ink->Get(cell,row,true))return false;
-            const int x=cell*step;bool open=false;
-            for(int dy : {-1,1}) {
-                bool previousRow[2]{};
-                for(int offset=0;offset<=reach && !open;++offset) {
-                    const int yy=y+dy*offset;AnalysisLumaSample q;
-                    if(!read(x,yy,q) || q.luma<=limit+32)break;
-                    if(offset%step)continue;
-                    for(int side=0;side<2;++side) {
-                        const int dx=side?1:-1;int field=0;
-                        for(int i=1;i<=4*step;++i) {
-                            if(!read(x+dx*i,yy,q) || q.luma<=limit+32)break;
-                            // Continuous midtone pixels away from the bright
-                            // core must extend an entire three grid cells.
-                            field=q.luma+16<seed.ink->inkFloor?field+1:0;
-                            if(field>=3*step)break;
-                        }
-                        // Two adjoining sampled rows must expose the same flank.
-                        open=previousRow[side] && field>=3*step;
-                        previousRow[side]=field>=3*step;
-                        if(open)break;
-                    }
-                }
-                if(open)break;
-            }
-            if(!open)return false;
-        }
-        return true;
-    }
-    bool MovingExterior(const AnalysisLumaSource& src,const SubtitleInkSnapshot& cur,
-        const SubtitleBoxRect& card,int start,int end,int row,int limit,size_t& inspected) const {
-        if(!lastWidenedInk || !ComparableGrid(*lastWidenedInk,cur) || end-start>3)return false;
-        const auto& prior=*lastWidenedInk;const int step=cur.step,y=cur.sourceRows[row];
-        const int left=start*step,right=(end-1)*step;
-        if(y<seed.bottom-3*step || (left<card.right+2*step && right>=card.left-2*step))return false;
-        // The small current run must have existed one source earlier at a
-        // displaced site. Compare exterior texture independently of the core.
-        const auto value=[](const SubtitleInkSnapshot& m,int x,int yy){return m.Get(x,yy)?2:m.Black(x,yy)?0:1;};
-        bool moving=false;
-        const int center=(start+end-1)/2;
-        if(center<10 || center+10>=cur.width || row-8<cur.rawBottomStart || row+3>=cur.height)return false;
-        for(int dy=-2;dy<=2 && !moving;++dy)for(int dx=-4;dx<=4 && !moving;++dx) {
-            if(!dx && !dy)continue;
-            if(prior.sourceRows[row+dy]>=seed.bottom)continue;
-            bool matching=true;
-            for(int x=start;x<end;++x)matching&=prior.Get(x+dx,row+dy);
-            if(!matching)continue;
-            int count=0,fixed=0,errors=0,kinds[3]{};
-            for(int yy=-6;yy<=1;++yy)for(int xx=-6;xx<=6;++xx) {
-                if(std::abs(xx)<=2 && std::abs(yy)<=1)continue;
-                if(cur.sourceRows[row+yy]>=seed.bottom || prior.sourceRows[row+yy+dy]>=seed.bottom)continue;
-                const int v=value(cur,center+xx,row+yy);
-                ++count;++kinds[v];fixed+=v!=value(prior,center+xx,row+yy);
-                errors+=v!=value(prior,center+xx+dx,row+yy+dy);
-            }
-            const int diverse=(kinds[0]>=4)+(kinds[1]>=4)+(kinds[2]>=4);
-            moving=count>=36 && diverse>=2 && fixed>=8 && 5*errors<=count && 2*errors+3<=fixed;
-        }
-        if(!moving)return false;
-        // Four-connected native pixels cannot cross even a one-pixel opaque
-        // rim. Every bright anchor must connect to the same exposed field,
-        // including a whole step-square of non-core pixels outside the run.
-        const int radius=(std::min)(24,6*step);
-        const int x0=(std::max)(0,left-radius),x1=(std::min)(src.width,right+radius+1);
-        const int y0=(std::max)(seed.top,y-radius),y1=(std::min)(seed.bottom,y+radius+1);
-        const int w=x1-x0,h=y1-y0;
-        if(w<1 || h<1 || w*h>4096 || (x0<card.right && x1>card.left))return false;
-        std::array<uint8_t,4096> cells{};std::array<uint16_t,4096> pending;
-        int head=0,tail=0;
-        const auto visit=[&](int xx,int yy) {
-            const int pos=yy*w+xx;
-            if(cells[pos])return true;
-            AnalysisLumaSample q;
-            if(++inspected>32768 || !src.Sample(x0+xx,y0+yy,q))return false;
-            cells[pos]=1;
-            if(q.luma>limit+32) {
-                const bool field=q.luma+16<seed.ink->inkFloor ||
-                    std::abs(int(q.chromaU)-seed.ink->inkU)>48 || std::abs(int(q.chromaV)-seed.ink->inkV)>48;
-                cells[pos]=field?3:2;pending[tail++]=static_cast<uint16_t>(pos);
-            }
-            return true;
-        };
-        if(!visit(left-x0,y-y0))return false;
-        bool exterior=false;
-        while(head<tail) {
-            const int p=pending[head++],xx=p%w,yy=p/w;
-            exterior|=xx==0 || xx==w-1 || yy==0;
-            if((xx>0 && !visit(xx-1,yy)) || (xx+1<w && !visit(xx+1,yy)) ||
-                (yy>0 && !visit(xx,yy-1)) || (yy+1<h && !visit(xx,yy+1)))return false;
-        }
-        if(!exterior)return false;
-        for(int x=start;x<end;++x)if(cells[(y-y0)*w+x*step-x0]<2)return false;
-        std::array<int,80> squares{};
-        for(int yy=0;yy<h;++yy) {
-            int diagonal=0;
-            for(int xx=0;xx<w;++xx) {
-                const int above=squares[xx],sx=x0+xx,sy=y0+yy;
-                const bool outside=sx<=left-step || sx>=right+step || sy<=y-step || sy>=y+step;
-                squares[xx]=cells[yy*w+xx]==3 && outside ? 1+(std::min)({above,diagonal,xx?squares[xx-1]:0}):0;
-                if(squares[xx]>=step)return true;
-                diagonal=above;
-            }
-        }
-        return false;
-    }
-    bool AmbiguousBesideCard(const AnalysisLumaSource& src,const SubtitleInkSnapshot& cur,
-        const SubtitleBoxRect& card,const SubtitleBoxObservation& current,CardCheck check,bool& unresolved) const {
-        const auto& old=*seed.ink;const int step=cur.step;
-        const auto first=std::lower_bound(cur.sourceRows.begin(),cur.sourceRows.end(),card.top);
-        const auto end=std::lower_bound(first,cur.sourceRows.end(),seed.bottom);
-        if(size_t(end-first)*cur.width>65536 || first==end || cur.rawBottomStart<0 ||
-            first-cur.sourceRows.begin()<cur.rawBottomStart)return true;
-        size_t inspected=0;
-        const int limit=(std::min)(96,(std::max)(32,old.blackLimit+12));
-        for(auto row=first;row!=end;++row) {
-            const int y=int(row-cur.sourceRows.begin()),sy=*row;
-            for(int x=0;x<cur.width;) {
-                if((x*step>=card.left && x*step<card.right) || !cur.Get(x,y)){++x;continue;}
-                const bool left=x*step<card.left;
-                const int start=x;bool changed=false;
-                do {
-                    changed|=!old.Get(x,y) || cur.Get(x,y,true)!=old.Get(x,y,true);
-                    ++x;
-                } while(x<cur.width && (left?x*step<card.left:x*step>=card.right) && cur.Get(x,y));
-                // Black backing appearing around an old scenery highlight
-                // can turn the very same bright cells into possible text.
-                for(int edge : {start-1,x})for(int dx=-1;dx<=1;++dx) {
-                    const int sx=edge+dx;
-                    if(sx>=0 && sx<cur.width)changed|=cur.Black(sx,y) && !old.Black(sx,y);
-                }
-                if(!changed)continue;
-                // At the physical raster edge the far-side neighborhood does
-                // not exist. Only a strong source can retain the hypothesis:
-                // the entire remote, unowned run and its inboard margin must
-                // form one uninterrupted lit strip right to the visible edge.
-                const bool clippedLeft=start<3,clippedRight=x+2>=cur.width;
-                if((check==CardCheck::BeginNomination || check==CardCheck::KeepVerifiedNomination) &&
-                    (clippedLeft!=clippedRight)) {
-                    const auto& group=current.text.bounds;const int height=group.bottom-group.top;
-                    const int from=clippedLeft?0:(start-3)*step;
-                    const int to=clippedRight?src.width:(std::min)(src.width,(x+3)*step);
-                    bool exposed=group.Valid() && from>=0 && from<to &&
-                        (to+height<=group.left || from>=group.right+height);
-                    for(int cell=start;exposed && cell<x;++cell)
-                        exposed=!cur.Get(cell,y,true) && !old.Get(cell,y,true);
-                    const int lower=(std::min)(sy+step,seed.bottom-1);
-                    if(sy-step<seed.top || lower<=sy)exposed=false;
-                    for(int yy : {sy-step,sy,lower}) {
-                        if(!exposed)break;
-                        for(int xx=from;xx<to;++xx) {
-                            AnalysisLumaSample q;
-                            if(++inspected>32768 || !src.Sample(xx,yy,q))return true;
-                            if(q.luma<=limit+32){exposed=false;break;}
-                        }
-                    }
-                    if(exposed) {
-                        if(!unresolved)DEBUGLOG_ENHANCED("VP subtitle recovery: reason=widened-card-lit-raster-edge source=%llu seed=%llu run=%d-%d y=%d",
-                            last.acceptedSequence,seed.identity.acceptedSequence,start*step,x*step,sy);
-                        unresolved=true;continue;
-                    }
-                }
-                // One black sample at a movie edge is not an enclosing card.
-                // Two dark flanks are ambiguous. With only one, require a
-                // two-dimensional patch of independently lit source on the
-                // exposed flank. Never count the verified card or encoded bar
-                // as surrounding scene, or other bright glyph cores as movie.
-                bool dark[2]{},litField[2]{};
-                for(int side=0;side<2;++side) {
-                    const int edge=side?x:start-1,dx=side?1:-1;
-                    int patchRows=0,edgeRows=0,lo=1024,hi=0;
-                    for(int dy=-step;dy<=step;dy+=step) {
-                        // At the measured movie boundary use the last
-                        // distinct native picture row for the exterior probe.
-                        // A clipped patch still needs two observed rows.
-                        const int yy=(std::min)(sy+dy,seed.bottom-1);
-                        if(dy>0 && yy-sy<(step+1)/2)continue;
-                        bool lit=true;int midtones=0,columns=0;
-                        for(int i=0;i<3;++i) {
-                            const int xx=(edge+dx*i)*step;
-                            if(xx<0 || xx>=src.width || ++inspected>32768)return true;
-                            if(Inside(card,xx,yy))continue;
-                            AnalysisLumaSample q;if(!src.Sample(xx,yy,q))return true;
-                            const bool neutral=std::abs(int(q.chromaU)-512)<=48 && std::abs(int(q.chromaV)-512)<=48;
-                            lit &= q.luma>limit+32;
-                            midtones+=q.luma<old.inkFloor-16 || !neutral;
-                            lo=(std::min)(lo,int(q.luma));hi=(std::max)(hi,int(q.luma));++columns;
-                        }
-                        if(!lit || midtones<2)continue;
-                        if(columns==3){++patchRows;continue;}
-                        if(columns!=2)continue;
-                        // This flank meets the measured card. Verify the
-                        // current row's black margin inside its estimated
-                        // edge before crediting the shorter exterior patch.
-                        const int inner=dx<0?card.right-step:card.left;
-                        bool margin=true;
-                        for(int i=0;i<2;++i) {
-                            const int xx=inner+dx*i*step;AnalysisLumaSample q;
-                            if(Inside(seed.cue.lineBounds[0],xx,yy)){margin=false;break;}
-                            if(++inspected>32768 || !src.Sample(xx,yy,q))return true;
-                            if(q.luma>limit || std::abs(int(q.chromaU)-512)>48 ||
-                               std::abs(int(q.chromaV)-512)>48){margin=false;break;}
-                        }
-                        edgeRows+=margin;
-                    }
-                    // A thin card around punctuation can be narrower than
-                    // one grid step. Inspect every native column between the
-                    // bright run and the surrounding patch on this scanline.
-                    const int core=(side?x-1:start)*step;
-                    for(int i=1;i<=3*step;++i) {
-                        const int xx=core+dx*i;
-                        if(xx<0 || xx>=src.width || ++inspected>32768)return true;
-                        if(Inside(card,xx,sy))continue;
-                        AnalysisLumaSample q;if(!src.Sample(xx,sy,q))return true;
-                        if(q.luma<=limit && std::abs(int(q.chromaU)-512)<=48 && std::abs(int(q.chromaV)-512)<=48) {
-                            dark[side]=true;break;
-                        }
-                    }
-                    litField[side]=patchRows>=2 || (edgeRows==3 && hi-lo>=64);
-                }
-                if((dark[0] && dark[1]) || (dark[0] && !litField[1]) || (dark[1] && !litField[0])) {
-                    if((check==CardCheck::BeginNomination || check==CardCheck::KeepVerifiedNomination) &&
-                        OpensIntoMovie(src,current,card,start,x,y,limit,inspected)) {
-                        if(!unresolved)DEBUGLOG_ENHANCED("VP subtitle recovery: reason=widened-card-open-movie-edge source=%llu seed=%llu run=%d-%d y=%d",
-                            last.acceptedSequence,seed.identity.acceptedSequence,start*step,x*step,sy);
-                        unresolved=true;continue;
-                    }
-                    if(check==CardCheck::KeepVerifiedNomination && Inside(current.text.bounds,start*step,sy) &&
-                        Inside(current.text.bounds,(x-1)*step,sy) && MovingExterior(src,cur,card,start,x,y,limit,inspected)) {
-                        if(!unresolved)DEBUGLOG_ENHANCED("VP subtitle recovery: reason=widened-card-moving-exterior source=%llu seed=%llu run=%d-%d y=%d",
-                            last.acceptedSequence,seed.identity.acceptedSequence,start*step,x*step,sy);
-                        unresolved=true;continue;
-                    }
-                    // On a strong result, an unresolved one-sided flank can
-                    // touch the existing card: the grid cannot observe the
-                    // far side of this exterior patch through the opaque
-                    // card. This is no authority to draw. Only an ALREADY
-                    // proved nomination may await a fresh, complete check.
-                    const int gap=left?card.left-x*step:start*step-card.right;
-                    const bool unresolvedAtCard=gap>=0 && gap<=step &&
-                        (left ? dark[0] && !dark[1] : !dark[0] && dark[1]);
-                    if(check==CardCheck::KeepVerifiedNomination && unresolvedAtCard) {
-                        // New punctuation can cover the old card edge with
-                        // a narrow extension. A continuous opaque margin
-                        // spanning from the previous card beyond the current
-                        // bright run is positive evidence for that extension.
-                        // Look above and below the ink at native resolution.
-                        const int from=left?start*step-step:card.right-step;
-                        const int to=left?card.left+step:x*step+step;
-                        if(from<0 || to>src.width || to-from>8*step)return true;
-                        const int radius=(std::min)(8*step,(seed.cue.lineBounds[0].bottom-seed.cue.lineBounds[0].top)/4);
-                        for(int direction : {-1,1}) {
-                            int opaqueRows=0;
-                            for(int offset=1;offset<=radius;++offset) {
-                                const int yy=sy+direction*offset;if(yy<card.top || yy>=seed.bottom)break;
-                                bool opaque=true;
-                                for(int xx=from;xx<to;++xx) {
-                                    AnalysisLumaSample q;
-                                    if(++inspected>32768 || !src.Sample(xx,yy,q))return true;
-                                    if(q.luma>limit || std::abs(int(q.chromaU)-512)>48 ||
-                                       std::abs(int(q.chromaV)-512)>48){opaque=false;break;}
-                                }
-                                opaqueRows=opaque?opaqueRows+1:0;
-                                if(opaqueRows>=2)return true;
+        {
+            struct Cell {unsigned component=0,open=0,visit=0;uint8_t right=0,down=0;};
+            std::vector<Cell> cells(n);std::vector<int> component,reach;unsigned visit=0,group=0;
+            const auto allowed=[&](int x,int y){return x>=0 && x<w && y>=first && y<last &&
+                !Inside(card,x*step,cur.sourceRows[y]);};
+            const auto at=[&](int x,int y){return (y-first)*w+x;};
+            const auto pass=[&](int x,int y){return exposedPixel(x*step,cur.sourceRows[y]);};
+            const auto link=[&](int x,int y,int nx,int ny) {
+                if(!allowed(nx,ny) || !pass(x,y) || !pass(nx,ny))return false;
+                const int lx=(std::min)(x,nx),ly=(std::min)(y,ny);
+                auto& v=x!=nx?cells[at(lx,ly)].right:cells[at(lx,ly)].down;
+                if(!v){
+                    v=2;const int len=x!=nx?step:cur.sourceRows[ly+1]-cur.sourceRows[ly];
+                    if(len<1 || len>step)v=1;
+                    // One pinhole in an otherwise opaque rim is not an
+                    // exposed surface. Require a parallel native strip too.
+                    for(int i=1;v==2 && i<len;++i)
+                        if(!exposedPixel(lx*step+(x!=nx?i:0),cur.sourceRows[ly]+(y!=ny?i:0)))v=1;
+                    if(v==2) {
+                        bool wide=false;
+                        for(int offset:{-1,1}) {
+                            bool strip=true;
+                            for(int i=0;strip && i<=len;++i) {
+                                const int sx=lx*step+(x!=nx?i:offset),sy=cur.sourceRows[ly]+(y!=ny?i:offset);
+                                strip=exposedPixel(sx,sy);
                             }
+                            if(strip){wide=true;break;}
                         }
-                        if(!unresolved)DEBUGLOG_ENHANCED("VP subtitle recovery: reason=widened-card-unresolved-exterior source=%llu seed=%llu run=%d-%d y=%d",
-                            last.acceptedSequence,seed.identity.acceptedSequence,start*step,x*step,sy);
-                        unresolved=true;continue;
+                        if(!wide)v=1;
                     }
-                    DEBUGLOG_ENHANCED("VP subtitle recovery reject: source=%llu reason=adjacent-backing run=%d-%d y=%d dark=%d/%d lit=%d/%d",
-                        last.acceptedSequence,start*step,x*step,sy,dark[0],dark[1],litField[0],litField[1]);
-                    return true;
+                }
+                return v==2;
+            };
+            const auto field=[&](int x,int y,const SubtitleBoxRect& box) {
+                if(cur.Get(x,y) || cur.Black(x,y))return false;
+                // Inter-letter holes are inside the component's bounding box.
+                // Require an entirely exposed native square outside that box.
+                for(int dy:{-1,1})for(int dx:{-1,1}){
+                    const int nx=x+dx,ny=y+dy;
+                    if(!allowed(nx,ny) || !allowed(x,ny) || !allowed(nx,y) ||
+                        cur.Get(nx,ny) || cur.Get(x,ny) || cur.Get(nx,y) ||
+                        cur.Black(nx,ny) || cur.Black(x,ny) || cur.Black(nx,y))continue;
+                    const int l=(std::min)(nx,x)*step,r=(std::max)(nx,x)*step;
+                    const int t=cur.sourceRows[(std::min)(ny,y)],b=cur.sourceRows[(std::max)(ny,y)];
+                    if(b-t!=step || !(r<box.left || l>=box.right || b<box.top || t>=box.bottom))continue;
+                    bool exposed=true;
+                    for(int yy=t;exposed && yy<=b;++yy)for(int xx=l;xx<=r;++xx){
+                        if(!exposedPixel(xx,yy)){exposed=false;break;}
+                    }
+                    if(exposed)return true;
+                }
+                return false;
+            };
+            for(int y=roots;y<last;++y)for(int x=0;x<w;++x){
+                const int start=at(x,y);
+                if(!allowed(x,y) || cells[start].component || !cur.Get(x,y))continue;
+                ++group;component.assign(1,start);cells[start].component=group;
+                int l=x,r=x,t=y,b=y;
+                for(size_t i=0;i<component.size();++i){
+                    const int id=component[i],cx=id%w,cy=first+id/w;
+                    l=(std::min)(l,cx);r=(std::max)(r,cx);t=(std::min)(t,cy);b=(std::max)(b,cy);
+                    for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx){
+                        const int nx=cx+dx,ny=cy+dy;if(!allowed(nx,ny))continue;
+                        const int next=at(nx,ny);
+                        if(cur.Get(nx,ny) && !cells[next].component){cells[next].component=group;component.push_back(next);}
+                    }
+                }
+                const SubtitleBoxRect box{l*step,cur.sourceRows[t],r*step+1,cur.sourceRows[b]+1};
+                for(int root:component){
+                    if(cells[root].open==group)continue;
+                    // Most glyph-scale samples adjoin an already certified
+                    // native path. Test that single link before growing another search.
+                    const int rx=root%w,ry=first+root/w;
+                    bool joined=false;
+                    for(int k=0;k<4 && !joined;++k) {
+                        const int nx=rx+(k==0)-(k==1),ny=ry+(k==2)-(k==3);
+                        joined=allowed(nx,ny) && cells[at(nx,ny)].open==group && link(rx,ry,nx,ny);
+                    }
+                    if(joined){cells[root].open=group;continue;}
+                    ++visit;reach.assign(1,root);cells[root].visit=visit;bool open=false;
+                    for(size_t i=0;i<reach.size() && !open;++i){
+                        if(++work>98304 || samples>=32768)break;
+                        const int id=reach[i],cx=id%w,cy=first+id/w;
+                        if(cells[id].open==group || field(cx,cy,box)){open=true;break;}
+                        for(int k=0;k<4;++k){
+                            const int nx=cx+(k==0)-(k==1),ny=cy+(k==2)-(k==3);
+                            if(!allowed(nx,ny))continue;
+                            const int next=at(nx,ny);
+                            if(cells[next].visit==visit || !link(cx,cy,nx,ny))continue;
+                            cells[next].visit=visit;reach.push_back(next);
+                            if(cells[next].open==group || field(nx,ny,box)){open=true;break;}
+                        }
+                    }
+                    if(!open){
+                        DEBUGLOG_ENHANCED("VP subtitle recovery reject: source=%llu reason=current-competing-card xy=%d,%d box=%d,%d-%d,%d samples=%zu visited=%zu",
+                            this->last.acceptedSequence,(root%w)*step,cur.sourceRows[first+root/w],box.left,box.top,box.right,box.bottom,samples,work);
+                        return true;
+                    }
+                    for(int id:reach)cells[id].open=group;
                 }
             }
+            return false;
         }
-        return false;
     }
-    bool RecoverFiniteCurrentCard(const AnalysisLumaSource& src,SubtitleBoxObservation& c,bool& measured,
-        CardCheck check=CardCheck::Ordinary,bool* unresolvedEdge=nullptr) const {
+    bool RecoverFiniteCurrentCard(const AnalysisLumaSource& src,SubtitleBoxObservation& c,bool& measured) const {
         const auto& t=seed.cue;const auto& old=*seed.ink;const auto& cur=*c.ink;
         auto reject=[&](const char* why,int x=0,int y=0){
             DEBUGLOG_ENHANCED("VP subtitle recovery reject: source=%llu reason=finite-card-%s xy=%d,%d",c.identity.acceptedSequence,why,x,y);return false;
@@ -590,9 +420,7 @@ class SubtitleDisplayedRecovery {
                 ink->blackBacking[w]=(ink->blackBacking[w]&~mask)|(black?mask:0);
             }
         }
-        bool unresolved=false;
-        if(check!=CardCheck::Ordinary && AmbiguousBesideCard(src,cur,card,c,check,unresolved))return reject("possible-adjacent-card");
-        if(unresolvedEdge)*unresolvedEdge=unresolved;
+        if(HasCompetingCard(src,cur,card))return reject("competing-card-or-incomplete-search");
         if(NewBackedCompanion(src,cur,line,card))return reject("plausible-companion");
         unsigned boundaryChecks=0;
         const auto sceneBoundary=[&](int sx,int sy) {
@@ -747,7 +575,7 @@ class SubtitleDisplayedRecovery {
 public:
     void Learn(const Seed& s) {
         if(s.recovered)return;
-        seed=s;last={};replacementFor=0;firstWidenedSource=0;lastWidenedInk.reset();
+        seed=s;last={};replacementFor=0;firstWidenedSource=0;
     }
     bool Apply(const AnalysisLumaSource& src,SubtitleBoxObservation& c,double fps) {
         if(!seed.ink) {
@@ -772,13 +600,13 @@ public:
             b.sourceFrameNumber-a.sourceFrameNumber!=b.acceptedSequence-a.acceptedSequence || b.captureTimestamp<=a.captureTimestamp ||
             !(fps>0 && fps<=240) || b.acceptedSequence-a.acceptedSequence>(std::min)(96.0,3*fps) ||
             (last.acceptedSequence && (b.acceptedSequence!=last.acceptedSequence+seed.stride || b.captureTimestamp<=last.captureTimestamp))){
-            reject("context-order-or-lease");firstWidenedSource=0;lastWidenedInk.reset();seed={};return false;
+            reject("context-order-or-lease");firstWidenedSource=0;seed={};return false;
         }
         last=b;
         const auto retire=[&] {
             replacementFor=a.acceptedSequence;
             if(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(c))c.displayedSeedReplacementFor=replacementFor;
-            firstWidenedSource=0;lastWidenedInk.reset();seed={};
+            firstWidenedSource=0;seed={};
         };
         if(firstWidenedSource && b.acceptedSequence-firstWidenedSource>=8u*seed.stride) {
             reject("widened-card-lease");retire();return false;
@@ -796,14 +624,14 @@ public:
             std::strcmp(c.text.diagnosticReason,"card-background-not-dark")==0;
         if(firstWidenedSource && (!strong || !OneLineWidening(t,c.text,old.step))) {
             bool measured=false;
-            const bool recovered=missingCard && RecoverFiniteCurrentCard(src,c,measured,CardCheck::Complete);
+            const bool recovered=missingCard && RecoverFiniteCurrentCard(src,c,measured);
             if(!recovered)reject("widened-card-released");
             // Spend the nomination even after success. The retired token
             // permits the next fresh group to publish but cannot seed this recovery.
             if(recovered) {
                 DEBUGLOG_ENHANCED("VP subtitle recovery: reason=used-widened-card source=%llu seed=%llu first=%llu",
                     b.acceptedSequence,a.acceptedSequence,firstWidenedSource);
-                c.displayedSeedReplacementFor=replacementFor=a.acceptedSequence;firstWidenedSource=0;lastWidenedInk.reset();seed={};
+                c.displayedSeedReplacementFor=replacementFor=a.acceptedSequence;firstWidenedSource=0;seed={};
             }
             else retire();
             return recovered;
@@ -829,14 +657,12 @@ public:
                 // The positive measurement remains the renderer's decision.
                 // Only the original, independent finite-card hypothesis can
                 // survive this conflict, after proving it on this very source.
-                auto checked=c;bool measured=false,unresolved=false;
-                const auto check=firstWidenedSource?CardCheck::KeepVerifiedNomination:CardCheck::BeginNomination;
-                if(RecoverFiniteCurrentCard(src,checked,measured,check,&unresolved)) {
+                auto checked=c;bool measured=false;
+                if(RecoverFiniteCurrentCard(src,checked,measured)) {
                     if(!firstWidenedSource)firstWidenedSource=b.acceptedSequence;
-                    lastWidenedInk=c.ink;
                     c.displayedSeedReplacementFor=a.acceptedSequence;
-                    DEBUGLOG_ENHANCED("VP subtitle recovery: reason=%s source=%llu seed=%llu first=%llu",
-                        unresolved?"retained-widened-card-unresolved-exterior":"verified-widened-card",b.acceptedSequence,a.acceptedSequence,firstWidenedSource);
+                    DEBUGLOG_ENHANCED("VP subtitle recovery: reason=verified-current-card source=%llu seed=%llu first=%llu",
+                        b.acceptedSequence,a.acceptedSequence,firstWidenedSource);
                     return false;
                 }
                 reject("widened-card-unverified");retire();return false;
