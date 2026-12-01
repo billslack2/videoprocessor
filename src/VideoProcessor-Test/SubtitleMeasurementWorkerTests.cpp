@@ -1043,6 +1043,170 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
             }
         }
     }
+    TEST_METHOD(WidenedOneLineThenRejectedCardRequiresCurrentGlyphsAndBacking) {
+        // The original HDMI pixels are unavailable. The small P210 scene has a real
+        // measured card and a moving, lit, unbacked object. Assign only its sampled
+        // native ink to the reported widened row, then inject the zero-row decision.
+        enum class Change { None, Erased, ExtraCharacter, ChangedBacking, ChangedContext,
+            WorkLimit, Expired, ExtraCharacterDuringWidening, SignatureCollision, DenseScenery, BackedPoint, NarrowMarginPoint,
+            NarrowMarginDuringWidening, MarkAtCardDuringMiss, AttachedPointDuringWidening, TinyPointDuringWidening };
+        for(const auto change:{Change::None,Change::Erased,Change::ExtraCharacter,Change::ChangedBacking,
+                Change::ChangedContext,Change::WorkLimit,Change::Expired,Change::ExtraCharacterDuringWidening,
+                Change::SignatureCollision,Change::DenseScenery,Change::BackedPoint,Change::NarrowMarginPoint,
+                Change::NarrowMarginDuringWidening,Change::MarkAtCardDuringMiss,Change::AttachedPointDuringWidening,
+                Change::TinyPointDuringWidening}) {
+            auto f=std::make_unique<TerminalCrossingFixture>();
+            f->Fill(0,0,f->Width,f->Height,12);
+            f->Fill(0,276,3840,1884,180);
+            f->Fill(1650,1784,2184,1884,12);
+            const auto letter=[&](int x) {
+                f->Fill(x,1824,x+32,1920,568);
+                f->Fill(x+8,1832,x+24,1912,12);
+            };
+            for(int i=0;i<8;++i)letter(1708+52*i+(i==7?20:0));
+            const auto appendCharacter=[&] {
+                // Detached black-backed character beside the original card on the same line.
+                f->Fill(2208,1784,2280,1884,12);
+                letter(2224);
+            };
+            SubtitleMeasurementSampler sampler;
+            SubtitleBoxPresentation tracker;
+            SubtitleCutPastePresentation cutter;
+            SubtitleLayoutAnchor anchor;
+            const SubtitleBoxPadding padding{75,35,25};
+            const auto draw=[&](const SubtitleBoxPreview& p,const SubtitleBoxResult& cue) {
+                auto move=cutter.Consume(cue,p,padding,10);
+                move=ApplySubtitleTextReduction(FitSubtitleToVisiblePicture(move,{0,276,3840,1884},10),30,padding,true,false);
+                move=anchor.Consume(move,cue,p,padding,10,false);
+                ConstrainSubtitleCleanupToBacking(move);
+                return move;
+            };
+            const auto first=sampler.Measure(f->Source(),f->Key(3235),{},24);
+            auto preview=SubtitleBoxLookahead::Resolve(&first,1,11,21);
+            const auto original=tracker.Consume(preview,250,1000./24);
+            const auto originalMove=draw(preview,original);
+            Assert::IsTrue(originalMove.valid);
+            Assert::AreEqual(1698,original.bounds.left);
+            Assert::AreEqual(2134,original.bounds.right);
+            SubtitleBackedCueShadow::Seed seed;
+            Assert::IsTrue(SubtitleBackedCueShadow::ExtractAccepted(preview,original,seed));
+            SubtitleDisplayedRecovery recovery;
+            recovery.Learn(seed);
+            for(int i=3236;i<=3241;++i) {
+                auto clean=sampler.Measure(f->Source(),f->Key(i),{},24);
+                Assert::IsFalse(recovery.Apply(f->Source(),clean,24));
+                preview=SubtitleBoxLookahead::Resolve(&clean,1,11,21);
+                Assert::AreEqual(original.cue,tracker.Consume(preview,250,1000./24).cue);
+            }
+            const int rights[]={2258,2270,2282,2290};
+            int sequence=3242;
+            const int count=change==Change::Expired?10:4;
+            for(int i=0;i<count;++i,++sequence) {
+                const int right=rights[(std::min)(i,3)], x=right-22;
+                f->Fill(2184,1780,2310,1884,180);
+                f->Fill(x,1824,x+12,1876,568);
+                if(change==Change::ExtraCharacterDuringWidening && i==2) {
+                    appendCharacter();
+                    f->Fill(x,1824,x+12,1876,568);
+                }
+                if(change==Change::NarrowMarginDuringWidening && i==2) {
+                    f->Fill(2208,1856,2244,1882,12);
+                    f->Fill(2233,1868,2242,1877,568);
+                }
+                if(i==2 && (change==Change::AttachedPointDuringWidening || change==Change::TinyPointDuringWidening)) {
+                    f->Fill(2184,1856,2202,1882,12);
+                    const int size=change==Change::TinyPointDuringWidening?3:9;
+                    f->Fill(2184,1868,2184+size,1868+size,568);
+                }
+                auto widened=sampler.Measure(f->Source(),f->Key(sequence),{},24);
+                Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(widened));
+                auto currentInk=std::make_shared<SubtitleInkSnapshot>(*widened.ink);
+                unsigned owned=0;
+                for(int row=0;row<currentInk->height;++row) {
+                    const int y=currentInk->sourceRows[row];
+                    if(y<1824 || y>=1876)continue;
+                    for(int col=(x+currentInk->step-1)/currentInk->step;col*currentInk->step<x+12;++col) {
+                        if(!currentInk->Get(col,row))continue;
+                        const size_t bit=size_t(row)*currentInk->width+col;
+                        currentInk->ownedInk[bit/64]|=uint64_t{1}<<(bit%64);
+                        ++owned;
+                    }
+                }
+                Assert::IsTrue(owned>0);
+                widened.ink=currentInk;
+                // The recorded changed-ownership rejection proves a different grouping signature.
+                if(change!=Change::SignatureCollision)widened.text.signature[0]^=1;
+                widened.text.bounds.right=widened.text.lineBounds[0].right=widened.text.anchor.right=right;
+                Assert::IsFalse(recovery.Apply(f->Source(),widened,24));
+                Assert::AreEqual(right,widened.text.bounds.right);
+                AttachCanonicalSubtitleContinuityInk(widened,f->Source());
+                preview=SubtitleBoxLookahead::Resolve(&widened,1,11,21);
+                const auto held=tracker.Consume(preview,250,1000./24);
+                if(change==Change::None) {
+                    Assert::IsTrue(held.detected && held.held);
+                    Assert::AreEqual(original.cue,held.cue);
+                    Assert::AreEqual(original.bounds.right,held.bounds.right);
+                    SubtitleBackedCueShadow::Seed rejected;
+                    Assert::IsFalse(SubtitleBackedCueShadow::ExtractAccepted(preview,held,rejected));
+                }
+            }
+            f->Fill(2184,1780,2310,1934,12);
+            f->Fill(2184,1780,2310,1884,180);
+            if(change==Change::Erased)f->Fill(1650,1784,2184,1934,12);
+            if(change==Change::ChangedBacking)f->Fill(1650,1784,2184,1824,180);
+            if(change==Change::ExtraCharacter)appendCharacter();
+            if(change==Change::MarkAtCardDuringMiss) {
+                // One-sided dark flank immediately beside the already measured card.
+                // Unresolved ink on the missing source cannot authorize the old row.
+                f->Fill(2184,1856,2202,1882,12);
+                f->Fill(2184,1868,2194,1877,568);
+            }
+            if(change==Change::BackedPoint || change==Change::NarrowMarginPoint) {
+                // The narrower card has two actual black pixels beyond the last white
+                // pixel, which a four-pixel horizontal detector grid can entirely miss.
+                const int cardRight=change==Change::NarrowMarginPoint?2244:2256;
+                f->Fill(2208,1856,cardRight,1882,12);
+                f->Fill(2233,1868,2242,1877,568);
+            }
+            if(change==Change::DenseScenery) {
+                // These complete independent bright runs exceed the finite lateral sampling budget.
+                for(int x=320;x<1536;x+=8)f->Fill(x,1784,x+4,1884,568);
+            }
+            for(int miss=0;miss<2;++miss,++sequence) {
+                auto current=sampler.Measure(f->Source(),f->Key(sequence),{},24);
+                if(current.ink) {
+                    auto raw=std::make_shared<SubtitleInkSnapshot>(*current.ink);
+                    std::fill(raw->ownedInk.begin(),raw->ownedInk.end(),uint64_t{});
+                    current.ink=raw;
+                }
+                current.text={}; current.text.topSearchComplete=current.text.bottomSearchComplete=true;
+                current.text.diagnosticReason="card-background-not-dark";
+                current.sharedProbeDetected=current.sharedNativePhysicalSupport=current.glyphLocalTop=current.glyphLocalBottom=false;
+                current.glyphLocalVerifiedBounds={};current.glyphSupportIdentity={};
+                if(change==Change::ChangedContext)++current.continuityGeneration;
+                if(change==Change::WorkLimit)current.text.workLimit=true;
+                const bool recovered=recovery.Apply(f->Source(),current,24);
+                const bool sameCue=change==Change::None || change==Change::SignatureCollision;
+                Assert::IsTrue(recovered==(sameCue && miss==0));
+                if(!recovered)continue;
+                Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(current));
+                Assert::IsTrue(SameAnalysisFrameIdentity(current.identity,current.glyphSupportIdentity));
+                Assert::IsTrue(SubtitleBoxLookahead::SameLine(original.bounds,current.text.bounds,0));
+                Assert::IsFalse(current.text.provenSourcePanel.Valid() || current.text.cleanupEstimate.Valid());
+                AttachCanonicalSubtitleContinuityInk(current,f->Source());
+                preview=SubtitleBoxLookahead::Resolve(&current,1,11,21);
+                for(int repeat=0;repeat<3;++repeat) {
+                    const auto presented=tracker.Consume(preview,250,repeat?1000./60:1000./24);
+                    Assert::AreEqual(original.cue,presented.cue);
+                    const auto move=draw(preview,presented);
+                    Assert::IsTrue(move.valid && SubtitleBoxLookahead::SameLine(originalMove.destination,move.destination,0));
+                    Assert::AreEqual(originalMove.glyphTranslateX,move.glyphTranslateX);
+                    Assert::AreEqual(originalMove.glyphTranslateY,move.glyphTranslateY);
+                }
+            }
+        }
+        Logger::WriteMessage("native-widened-card=2258,2270,2282,2290; current-only rescue; single use; cases=16");
+    }
     TEST_METHOD(FiniteCrossingCardRecapturesCurrentGlyphsAndRejectsChangedText) {
         for(int variant=0;variant<10;++variant) {
             auto f=std::make_unique<TerminalCrossingFixture>();
@@ -1167,6 +1331,40 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
         const auto counts=worker.TakeDiagnostics();
         Assert::AreEqual(uint64_t(0),counts.shadowPublished);
         Assert::AreEqual(uint64_t(0),counts.shadowMailboxDrops);
+    }
+    TEST_METHOD(RecoveredStrokePublicationCannotConsumeFreshDisplayedReplacement) {
+        if(!SubtitleMeasurementWorker::StrokeTrialEnabled()) {
+            Logger::WriteMessage("Mailbox integration requires the isolated stroke trial.");
+            return;
+        }
+        auto f=std::make_unique<TerminalCrossingFixture>();
+        SubtitleMeasurementSampler sampler;
+        SubtitleMeasurementWorker worker;
+        SubtitleBoxPresentation tracker;
+        const auto publish=[&](int source,bool held,bool recovered,uint64_t replacement) {
+            auto measured=sampler.Measure(f->Source(),f->Key(source),{},24);
+            measured.displayedSeedReplacementFor=replacement;
+            if(recovered)measured.text.diagnosticReason="displayed-cue-current-pixels";
+            auto preview=SubtitleBoxLookahead::Resolve(&measured,1,11,21);
+            auto accepted=tracker.Consume(preview,250,1000./24);
+            Assert::IsTrue(accepted.detected);
+            accepted.held=held;
+            worker.PublishBackedShadowSeed(preview,accepted);
+            const auto count=worker.TakeDiagnostics().shadowPublished;
+            // Ensure this bounded mailbox has drained before its next submission.
+            worker.Submit(measured,[measured](SubtitleMeasurementSampler&,const SubtitleBarTrackingReference&){return measured;});
+            SubtitleBoxObservation ready;
+            const auto limit=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+            while(!worker.TryRead(measured,ready) && std::chrono::steady_clock::now()<limit)std::this_thread::yield();
+            Assert::IsTrue(ready.analyzed);
+            return count;
+        };
+        Assert::AreEqual(uint64_t(1),publish(100,false,false,0));
+        for(int source=101;source<=103;++source)
+            Assert::AreEqual(uint64_t(0),publish(source,true,false,0));
+        Assert::AreEqual(uint64_t(1),publish(104,false,true,100));  // Stroke diagnostics only.
+        Assert::AreEqual(uint64_t(1),publish(105,false,false,100)); // Genuinely fresh replacement.
+        Assert::AreEqual(uint64_t(0),publish(106,false,false,100)); // Spent token.
     }
     TEST_METHOD(VerifiedWidthContractionKeepsEstablishedCapture) {
         char* value=nullptr; size_t length=0;

@@ -566,6 +566,12 @@ public:
             m_shadowEpoch.fetch_add(1,std::memory_order_relaxed);m_shadowLastCue=0;return;
         }
         const auto& id=seed.identity;
+        // A recovered result can be published for stroke diagnostics without
+        // installing a displayed seed. One genuinely fresh, newer result may
+        // replace the exact nomination that this recovery consumed.
+        const auto retired=preview.current.displayedSeedReplacementFor;
+        const bool freshReplacement=!seed.recovered && retired && id.acceptedSequence>m_shadowLastSequence &&
+            (retired==m_shadowLastSequence || retired==m_shadowRecoveredFrom);
         if(m_shadowLastCue==seed.cue.cue && m_shadowLastTransport==id.transportGeneration &&
            m_shadowLastDomain==id.analysisDomainKey && m_shadowLastPolicy==seed.policy &&
            m_shadowLastContinuity==seed.continuity && m_shadowLastViewport==id.viewportGeneration &&
@@ -573,13 +579,14 @@ public:
            m_shadowLastNear==seed.nearBar && m_shadowLastOptimization==seed.optimization &&
            m_shadowLastScript==int(seed.script) && m_shadowLastStride==seed.stride &&
            m_shadowLastWidth==seed.width && m_shadowLastHeight==seed.height &&
-           !(preview.current.displayedSeedReplacementFor==m_shadowLastSequence && id.acceptedSequence>m_shadowLastSequence && !seed.recovered) &&
+           !freshReplacement &&
            id.acceptedSequence>=m_shadowLastSequence && id.acceptedSequence-m_shadowLastSequence<16u*seed.stride)return;
         std::unique_lock<std::mutex> lock(m_shadowMutex,std::try_to_lock);
         if(!lock.owns_lock() || m_shadowPending) {
             m_shadowMailboxDrops.fetch_add(1,std::memory_order_relaxed);
             m_shadowEpoch.fetch_add(1,std::memory_order_relaxed);m_shadowLastCue=0;return;
         }
+        m_shadowRecoveredFrom=seed.recovered?retired:0;
         m_shadowMailbox=std::move(seed);m_shadowMailboxEpoch=m_shadowEpoch.load(std::memory_order_relaxed);m_shadowPending=true;
         m_shadowLastCue=accepted.cue;m_shadowLastTransport=id.transportGeneration;m_shadowLastDomain=id.analysisDomainKey;
         m_shadowLastPolicy=preview.policyGeneration;m_shadowLastContinuity=preview.continuityGeneration;
@@ -1070,6 +1077,7 @@ private:
     bool m_shadowPending=false;uint64_t m_shadowMailboxEpoch=0;
     std::atomic<uint64_t> m_shadowEpoch{1},m_shadowPublished{0},m_shadowMailboxDrops{0};
     // Only the renderer publishes; the worker never reads these tags.
+    uint64_t m_shadowRecoveredFrom=0;
     uint64_t m_shadowLastCue=0,m_shadowLastTransport=0,m_shadowLastDomain=0,m_shadowLastPolicy=0;
     uint64_t m_shadowLastContinuity=0,m_shadowLastViewport=0,m_shadowLastFormat=0,m_shadowLastRenderer=0,m_shadowLastSequence=0;
     int m_shadowLastNear=0,m_shadowLastOptimization=0,m_shadowLastScript=0,m_shadowLastWidth=0,m_shadowLastHeight=0;
