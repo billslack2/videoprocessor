@@ -395,6 +395,35 @@ namespace SubtitleBoxLookahead
                 (observation.sharedNativePhysicalSupport && observation.barAuthority && observation.barEvidence.available &&
                  observation.barEvidence.top>0 && observation.barEvidence.bottom<observation.height));
     }
+    // A full nominated scan can already own this exact frame's glyphs. When
+    // the same native geometry becomes available, reconstruction may consume
+    // the original observation, with its inspection-only provenance intact.
+    inline bool CanDrawInspectedCaption(const SubtitleBoxObservation& measured,
+        const SubtitleBoxObservation& request, uint64_t nativeRevision)
+    {
+        const auto& hint=measured.sharedPicture.inspectionCandidate;
+        const auto& shared=request.sharedPicture;
+        const auto& id=request.identity;
+        const auto& text=measured.text;
+        if(!nativeRevision || !measured.inspectionCandidateUsed || !measured.pictureAuthorityUnavailableForMeasurement ||
+            hint.nativeGeometryRevision!=nativeRevision || hint.discardedBottomOnly ||
+            !hint.AvailableFor(id,request.width,request.height,request.policyGeneration,request.continuityGeneration) ||
+            shared.inspectionCandidate.valid || !shared.AvailableFor(id,request.width,request.height) ||
+            shared.identity.acceptedSequence<hint.originIdentity.acceptedSequence || shared.identity.acceptedSequence>id.acceptedSequence)
+            return false;
+        const auto& bounds=shared.bounds;
+        return hint.bounds.left==bounds.left && hint.bounds.right==bounds.right &&
+            hint.bounds.top==bounds.top && hint.bounds.bottom==bounds.bottom &&
+            SameAnalysisFrameIdentity(measured.identity,id) && measured.width==request.width && measured.height==request.height &&
+            measured.policyGeneration==request.policyGeneration && measured.continuityGeneration==request.continuityGeneration &&
+            measured.analysisStride==request.analysisStride && measured.scriptHint==request.scriptHint &&
+            measured.nearBarDistance==request.nearBarDistance && measured.optimizationMode==request.optimizationMode &&
+            !measured.discontinuity && !request.discontinuity && !measured.cadenceSkipped && !request.cadenceSkipped &&
+            !measured.barTrackingAuthority && !measured.hasBarTrackingReference && !measured.currentAnchorUsesTrackedEdge &&
+            measured.sharedProbeDetected && !measured.sharedProbeWorkLimit && !text.confirmationPending &&
+            text.nearBarEligibilityMeasured && text.nearBarEligible && text.topSearchComplete && text.bottomSearchComplete &&
+            text.lineCount>=1 && text.lineCount<=3 && text.bounds.Valid() && HasCurrentSharedGlyphSupport(measured);
+    }
     inline bool GuardHintMatchesCurrentPhysical(const SubtitleGuardScanHint& hint,
         const SubtitleBoxObservation& current,int top,int bottom)
     {
@@ -903,7 +932,7 @@ namespace SubtitleBoxLookahead
     // Queue retirement invalidates temporal proof, but not a complete scan of
     // this exact frame under the same explicit picture authority. Callers must
     // still check frame identity, policy, script and authority before reuse.
-    inline bool RebindIndependentMeasurement(SubtitleBoxObservation& observation,
+    inline bool CanRebindIndependentMeasurement(const SubtitleBoxObservation& observation,
         uint64_t continuityGeneration)
     {
         if(observation.continuityGeneration==continuityGeneration)return true;
@@ -919,6 +948,14 @@ namespace SubtitleBoxLookahead
             !observation.sharedPicture.AvailableFor(observation.identity,observation.width,observation.height) ||
             observation.pictureTop!=observation.sharedPicture.bounds.top ||
             observation.pictureBottom!=observation.sharedPicture.bounds.bottom)return false;
+        return true;
+    }
+
+    inline bool RebindIndependentMeasurement(SubtitleBoxObservation& observation,
+        uint64_t continuityGeneration)
+    {
+        if(observation.continuityGeneration==continuityGeneration)return true;
+        if(!CanRebindIndependentMeasurement(observation,continuityGeneration))return false;
         observation.continuityGeneration=continuityGeneration;
         observation.incomingBarTrackingReference={};
         return true;
@@ -1479,6 +1516,8 @@ namespace SubtitleBoxLookahead
         const char* reason="not-compared";
         bool backingConfirmed=false;
         bool currentCaptureContainsReferenceInk=true;
+        SubtitleBoxRect firstUncoveredFootprint{};
+        bool uncoveredExtension=false;
         unsigned contextMismatch=0;
         // Missing reference/current ink, reference detection/work, current work,
         // reference line count, grid shape, invalid line bounds respectively.
@@ -1580,7 +1619,10 @@ namespace SubtitleBoxLookahead
                         old.sourceRows[size_t(minY)],
                         (std::min)(current.width,maxX*old.step+3),
                         (std::min)(current.height,old.sourceRows[size_t(maxY)]+1)};
-                    diagnostic->currentCaptureContainsReferenceInk &= CurrentGlyphCaptureContains(current,component);
+                    if(diagnostic->currentCaptureContainsReferenceInk && !CurrentGlyphCaptureContains(current,component)) {
+                        diagnostic->currentCaptureContainsReferenceInk=false;
+                        diagnostic->firstUncoveredFootprint=component;
+                    }
                 }
                 if(!backedTracking && owned>=4 && covered*100<owned*85) {
                     // At this sampling scale one fringe pixel is 17--20% of a
@@ -3300,7 +3342,12 @@ public:
                 const auto& r=extension.bounds;
                 const SubtitleBoxRect footprint{(std::max)(0,r.left-2),r.top,
                     (std::min)(preview.current.width,r.right+2),r.bottom};
-                currentCaptureContainsExtensions &= SubtitleBoxLookahead::CurrentGlyphCaptureContains(preview.current,footprint);
+                if(!SubtitleBoxLookahead::CurrentGlyphCaptureContains(preview.current,footprint)) {
+                    currentCaptureContainsExtensions=false;
+                    m_inkDiagnostic.firstUncoveredFootprint=footprint;
+                    m_inkDiagnostic.uncoveredExtension=true;
+                    break;
+                }
             }
         if(m_result.detected && currentTemplateEligible &&
             SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(preview.current) &&

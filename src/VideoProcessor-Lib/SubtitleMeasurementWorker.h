@@ -626,8 +626,8 @@ public:
     // Rebinding modifies only this copy; the cached observation is immutable.
     bool TryRead(const SubtitleBoxObservation& key,SubtitleBoxObservation& out,
         bool backlogRetirementOnly=false, const AnalysisLumaSource* publishedSource=nullptr,
-        const char** alternateOutcome=nullptr) {
-        return ReadReady(key,out,false,backlogRetirementOnly,publishedSource,alternateOutcome);
+        const char** alternateOutcome=nullptr,uint64_t reconstructionRevision=0) {
+        return ReadReady(key,out,false,backlogRetirementOnly,publishedSource,alternateOutcome,reconstructionRevision);
     }
     bool TryTake(const SubtitleBoxObservation& key,SubtitleBoxObservation& out) {
         return ReadReady(key,out,true,false,nullptr,nullptr);
@@ -657,9 +657,18 @@ public:
             Trace(requestKey,"worker-dedup",reason);
             ++m_diagnostics.deduplicated;
         };
-        if(m_active && SameKey(m_activeKey,requestKey))return duplicate("active");
-        for(const auto& job:m_pending)if(SameKey(job.key,requestKey))return duplicate("queued");
-        for(const auto& ready:m_ready)if(SameKey(ready,requestKey))return duplicate("ready");
+        // An unfinished scan cannot promise a usable result after retirement.
+        // A finished scan can suppress new work only if the reader can use it.
+        auto sameRequest=[&](const SubtitleBoxObservation& queued) {
+            return queued.continuityGeneration==requestKey.continuityGeneration &&
+                SameKey(queued,requestKey);
+        };
+        if(m_active && sameRequest(m_activeKey))return duplicate("active");
+        for(const auto& job:m_pending)if(sameRequest(job.key))return duplicate("queued");
+        for(const auto& ready:m_ready)
+            if(SameKey(ready,requestKey) &&
+                SubtitleBoxLookahead::CanRebindIndependentMeasurement(ready,requestKey.continuityGeneration))
+                return duplicate("ready");
         if(m_pending.size()>=PendingCapacity) {
             // Keep the nearest accepted source. A new current-frame request may
             // replace the farthest future; a later future cannot evict the head.
@@ -791,14 +800,18 @@ private:
     };
 
     bool ReadReady(const SubtitleBoxObservation& key,SubtitleBoxObservation& out,bool consume,
-        bool backlogRetirementOnly,const AnalysisLumaSource* publishedSource,const char** alternateOutcome) {
+        bool backlogRetirementOnly,const AnalysisLumaSource* publishedSource,const char** alternateOutcome,
+        uint64_t reconstructionRevision=0) {
         std::lock_guard<std::mutex> lock(m_mutex);
         if(alternateOutcome)*alternateOutcome=nullptr;
         uint64_t mismatches=0;
         bool foundPublishedCaption=false;
+        auto inspected=m_ready.end();
         for(auto i=m_ready.begin();i!=m_ready.end();++i) {
             auto candidate=*i;
             if (!SubtitleBoxLookahead::RebindIndependentPicture(candidate,key.sharedPicture)) {
+                if(reconstructionRevision && SubtitleBoxLookahead::CanDrawInspectedCaption(candidate,key,reconstructionRevision))
+                    inspected=i;
                 // The post-publication read can select a completed alternate
                 // even when the caller never received the old shared preview.
                 // Prefer a ready scan requested on the published planes.
@@ -858,6 +871,14 @@ private:
         }
         if (foundPublishedCaption) {
             Trace(out,"worker-read","published-picture-caption");
+            ++m_diagnostics.exactReads;
+            return true;
+        }
+        if(inspected!=m_ready.end()) {
+            out=*inspected; // Keep inspectionCandidateUsed and the original, unavailable shared snapshot.
+            out.subtitleArProof={};out.subtitleArDarkness={};out.barStripClearance={};
+            out.publishedPictureCaption.reset();out.publishedGuardCaption.reset();out.guardScanHint.reset();
+            Trace(out,"worker-read","exact-inspected-caption");
             ++m_diagnostics.exactReads;
             return true;
         }

@@ -841,7 +841,12 @@ inline SubtitleCutPasteSample MapSubtitleCutPastePixel(
 class SubtitleCutPastePresentation
 {
 public:
-    void Reset() { m_geometry={};m_reference={};m_cue=0;m_policy=m_continuity=0;m_sourcePanel={};m_stablePanel={};m_stableText={};m_stableReference={};m_stablePolicy=m_stableContinuity=0;m_stableFromTop=false;m_relativeDisplay=false;m_backingReason="reset";m_lastRejectReason="none";m_lastRejectFlags=0;m_backingHeld=0;m_guardedCue=false; }
+    enum ContinuationReject : uint32_t {
+        ContinuationSource=1, ContinuationCue=2, ContinuationCachedCue=4, ContinuationCache=8,
+        ContinuationPlacement=16, ContinuationPicture=32, ContinuationGlyphCoverage=64,
+        ContinuationPanelCoverage=128, ContinuationCleanupCoverage=256
+    };
+    void Reset() { m_retryContinuationCoverage=false;m_geometry={};m_reference={};m_cue=0;m_policy=m_continuity=0;m_sourcePanel={};m_stablePanel={};m_stableText={};m_stableReference={};m_stablePolicy=m_stableContinuity=0;m_stableFromTop=false;m_relativeDisplay=false;m_backingReason="reset";m_lastRejectReason="none";m_lastRejectFlags=0;m_backingHeld=0;m_guardedCue=false; }
     void SetBackgroundGuard(SubtitleBackgroundGuardPolicy policy) {
         if(!(m_backgroundGuard==policy)) {Reset();m_backgroundGuard=policy;}
     }
@@ -854,6 +859,9 @@ public:
         const SubtitleBoxRect* displayBounds=nullptr,
         const SubtitleCueContinuation* cueContinuation=nullptr)
     {
+        if(m_retryContinuationCoverage && (!cueContinuation || !cueContinuation->valid ||
+            cueContinuation->localGlyphsOnly || !text.held || preview.current.discontinuity ||
+            preview.current.pendingRefresh || preview.current.analysisRefresh)) Reset();
         m_lastRejectReason="none";m_lastRejectFlags=0;
         const auto reject=[&](const char* reason,uint32_t flags=0) {
             Reset();m_lastRejectReason=reason;m_lastRejectFlags=flags;
@@ -991,28 +999,43 @@ public:
             !containsLocal(SubtitleGlyphCaptureBounds(text,current.width,current.height)))) {
             return reject("capture-outside-current-local-proof");
         }
-        if(cueContinuation && cueContinuation->Matches(current.identity,preview.policyGeneration,
-                preview.continuityGeneration,current.sharedPicture.bounds) &&
-            current.sharedPicture.AvailableFor(current.identity,current.width,current.height) &&
-            cueContinuation->MatchesCue(text) && cueContinuation->MatchesCue(m_cachedText) &&
-            m_geometry.valid && m_cue==text.cue && m_policy==preview.policyGeneration &&
-            m_continuity==preview.continuityGeneration && m_padding==padding && m_gap==gap &&
-            m_relativeDisplay==(displayBounds!=nullptr) &&
-            SubtitleCueContinuation::SameRect(displayBounds?*displayBounds:text.bounds,m_cachedDisplay) &&
-            (cueContinuation->MatchesCachedGlyphPicture(m_geometry.pictureTop,m_geometry.pictureBottom) ||
-                LocalCueSideSamplingJitter(m_geometry,*cueContinuation,current,m_sourcePanel,m_stablePanel)) &&
-            // Source padding is a display envelope; current glyph extraction
-            // and erasure are limited to content and the measured cleanup card.
-            SubtitleCueContinuation::Contains(cueContinuation->sampledBounds,m_geometry.content) &&
-            SubtitleCueContinuation::Contains(cueContinuation->backingVerifiedBounds,m_sourcePanel) &&
-            SubtitleCueContinuation::Contains(cueContinuation->backingVerifiedBounds,m_geometry.generatedCleanup)) {
-            m_backingReason=cueContinuation->MatchesCachedGlyphPicture(m_geometry.pictureTop,m_geometry.pictureBottom)
-                ? "current-cue-missing-edge" : "current-cue-edge-sampling-jitter";
-            return m_geometry;
-        }
         if(cueContinuation && cueContinuation->valid) {
-            // A certificate cannot authorize new padding, backing or placement.
-            Reset();m_backingReason="current-cue-geometry-rejected";m_lastRejectReason="continuation-geometry-rejected";return {};
+            const auto& proof=*cueContinuation;
+            uint32_t flags=0;
+            if(!proof.Matches(current.identity,preview.policyGeneration,preview.continuityGeneration,
+                    current.sharedPicture.bounds) ||
+                !current.sharedPicture.AvailableFor(current.identity,current.width,current.height))
+                flags|=ContinuationSource;
+            if(!proof.MatchesCue(text)) flags|=ContinuationCue;
+            if(!proof.MatchesCue(m_cachedText)) flags|=ContinuationCachedCue;
+            if(!m_geometry.valid || m_cue!=text.cue || m_policy!=preview.policyGeneration ||
+                m_continuity!=preview.continuityGeneration) flags|=ContinuationCache;
+            if(!(m_padding==padding) || m_gap!=gap || m_relativeDisplay!=(displayBounds!=nullptr) ||
+                !SubtitleCueContinuation::SameRect(displayBounds?*displayBounds:text.bounds,m_cachedDisplay))
+                flags|=ContinuationPlacement;
+            const bool samePicture=proof.MatchesCachedGlyphPicture(m_geometry.pictureTop,m_geometry.pictureBottom);
+            if(!samePicture && !LocalCueSideSamplingJitter(m_geometry,proof,current,m_sourcePanel,m_stablePanel))
+                flags|=ContinuationPicture;
+            if(!SubtitleCueContinuation::Contains(proof.sampledBounds,m_geometry.content))
+                flags|=ContinuationGlyphCoverage;
+            if(!SubtitleCueContinuation::Contains(proof.backingVerifiedBounds,m_sourcePanel))
+                flags|=ContinuationPanelCoverage;
+            if(!SubtitleCueContinuation::Contains(proof.backingVerifiedBounds,m_geometry.generatedCleanup))
+                flags|=ContinuationCleanupCoverage;
+            if(!flags) {
+                m_retryContinuationCoverage=false;
+                m_backingReason=samePicture?"current-cue-missing-edge":"current-cue-edge-sampling-jitter";
+                return m_geometry;
+            }
+            const uint32_t coverage=ContinuationGlyphCoverage|ContinuationPanelCoverage|ContinuationCleanupCoverage;
+            // Leave an unchanged placement available to the next exact certificate.
+            // This source still falls back; an ordinary measurement starts fresh.
+            if(flags & ~coverage) Reset();
+            else m_retryContinuationCoverage=true;
+            m_backingReason="current-cue-geometry-rejected";
+            m_lastRejectReason="continuation-geometry-rejected";
+            m_lastRejectFlags=flags;
+            return {};
         }
         bool sameDisplayCue=!glyphLocal && !m_reference.glyphLocalTop && !m_reference.glyphLocalBottom && m_relativeDisplay==(displayBounds!=nullptr) && m_geometry.valid && !current.discontinuity && m_cue==text.cue &&
             m_policy==preview.policyGeneration && m_continuity==preview.continuityGeneration &&
@@ -1351,6 +1374,7 @@ private:
     }
     SubtitleBackgroundGuardPolicy m_backgroundGuard{false};
     bool m_guardedCue=false;
+    bool m_retryContinuationCoverage=false;
     SubtitleBoxResult m_cachedText;
     SubtitleBoxRect m_cachedDisplay;
     SubtitleCutPasteGeometry m_geometry;

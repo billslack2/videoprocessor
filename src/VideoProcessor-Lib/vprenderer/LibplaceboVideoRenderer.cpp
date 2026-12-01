@@ -9519,7 +9519,7 @@ struct LibplaceboVideoRenderer::Impl
         SubtitleScriptHint scriptHint,const SubtitlePictureAuthority& sharedPicture,
         const PreparedAnalysisFrame& prepared, const ActivePictureEvidence& nativeEvidence = {},
         bool backlogRetirementOnly = false, bool allowSubmit = true,
-        const AnalysisLumaSource* publishedSource = nullptr)
+        const AnalysisLumaSource* publishedSource = nullptr, uint64_t reconstructionRevision = 0)
     {
         const double fps=state.displayMode->FrameDuration()>0?double(state.displayMode->TimeScale())/state.displayMode->FrameDuration():60.0;
         SubtitleBoxObservation key;key.sharedPicture=sharedPicture;key.identity=identity;key.policyGeneration=policy;
@@ -9541,9 +9541,13 @@ struct LibplaceboVideoRenderer::Impl
         SubtitleBoxObservation ready;
         const char* alternateOutcome=nullptr;
         const bool haveReady=subtitleMeasurementWorker.TryRead(key,ready,backlogRetirementOnly,publishedSource,
-            publishedSource && DebugLog::IsEnhancedLoggingEnabled()?&alternateOutcome:nullptr);
+            publishedSource && DebugLog::IsEnhancedLoggingEnabled()?&alternateOutcome:nullptr,reconstructionRevision);
         if(alternateOutcome)trace(SubtitleTraceVisit::AlternateWorker,"alternate-worker",alternateOutcome);
         if(haveReady) {
+            if(reconstructionRevision && ready.inspectionCandidateUsed && !key.sharedPicture.inspectionCandidate.valid) {
+                trace(SubtitleTraceVisit::ExactResult,"read","exact-inspected-caption");
+                return ready;
+            }
             if(SubtitleBoxLookahead::CanReuseMeasurement(ready,key.identity,key.width,key.height,
                 policy,continuity,discontinuity,prior,scriptHint)) {
                 trace(SubtitleTraceVisit::ExactResult, "read", "compatible-current-result");
@@ -14974,13 +14978,18 @@ struct LibplaceboVideoRenderer::Impl
                     const auto priorBar = subtitleBoxPresentation.BarTrackingReferenceFor(
                         subtitleIdentity,analysisSource.width,analysisSource.height,
                         localBoundaryPolicyGeneration,localBoundaryContinuityGeneration,activeSettings.subtitleScriptHint);
+                    const bool nativeReconstruction=subtitlePreviewMode==SubtitlePreviewMode::GeneratedGrayBackground &&
+                        nlsGeometryAvailable && nlsGeometrySourceGeneration==frameGeneration &&
+                        nlsGeometryOrigin==ActivePictureAuthorityOrigin::NATIVE &&
+                        nlsGeometryClassification==ActivePictureClassification::BAR_CROP_TRUSTED &&
+                        SameSubtitlePresentationBounds(nlsGeometry,subtitleSharedPicture.bounds);
                     const auto observed = QueueSubtitleMeasurement(videoFrame,state,
                         analysisCache.get(),"live-presentation",subtitleIdentity,
                         videoFrame.IsSourceDiscontinuity(),priorBar,localBoundaryPolicyGeneration,
                         localBoundaryContinuityGeneration,activeSettings.subtitleNearBarDistance,
                         activeSettings.subtitleDetectionOptimization,activeSettings.subtitleScriptHint,subtitleSharedPicture,
                         preparedQueued,{},subtitleBacklogRetirementOnly,!repeatedTemporalOutput,
-                        publishedCaptionEligible ? &analysisSource : nullptr);
+                        publishedCaptionEligible ? &analysisSource : nullptr,nativeReconstruction?nlsGeometryGeneration:0);
                     livePreview = SubtitleBoxLookahead::Resolve(&observed, 1,
                         localBoundaryPolicyGeneration, localBoundaryContinuityGeneration,
                         DebugLog::IsEnhancedLoggingEnabled() ? "live-current" : nullptr);
@@ -15517,6 +15526,21 @@ struct LibplaceboVideoRenderer::Impl
                         currentCapture.left,currentCapture.top,currentCapture.right,currentCapture.bottom,
                         resolvedCapture.left,resolvedCapture.top,resolvedCapture.right,resolvedCapture.bottom,
                         verified.left,verified.top,verified.right,verified.bottom);
+                    if(std::strcmp(subtitleBoxPresentation.DecisionReason(),"current-glyph-footprint-unavailable")==0) {
+                        const auto& ink=subtitleBoxPresentation.InkDiagnostics();
+                        const auto& missing=ink.firstUncoveredFootprint;
+                        DebugLog::Log("SUBTITLE CAPTURE FOOTPRINT: generation=%llu source=%llu kind=%s required=%d,%d-%d,%d verified=%d,%d-%d,%d",
+                            frameGeneration,sourceSequence,ink.uncoveredExtension?"confirmed-extension":"acquired-component",
+                            missing.left,missing.top,missing.right,missing.bottom,
+                            verified.left,verified.top,verified.right,verified.bottom);
+                    }
+                    if(currentCueContinuation.valid && std::strcmp(rejectReason,"continuation-geometry-rejected")==0) {
+                        const auto& glyphs=currentCueContinuation.sampledBounds;
+                        const auto& backing=currentCueContinuation.backingVerifiedBounds;
+                        DebugLog::Log("SUBTITLE CONTINUATION COVERAGE: generation=%llu source=%llu reject_flags=0x%x sampled=%d,%d-%d,%d backing=%d,%d-%d,%d",
+                            frameGeneration,sourceSequence,rejectFlags,glyphs.left,glyphs.top,glyphs.right,glyphs.bottom,
+                            backing.left,backing.top,backing.right,backing.bottom);
+                    }
                     auto event=AnalysisTraceRecord(subtitleIdentity,this,"subtitle-compose-eligibility",rejectReason);
                     event.kind=AnalysisDiagnosticRecordKindV1::Event;
                     event.policyGeneration=subtitlePreview->policyGeneration;

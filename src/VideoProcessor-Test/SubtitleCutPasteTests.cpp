@@ -29,6 +29,71 @@ using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
 namespace Tests {
 TEST_CLASS(SubtitleCutPasteTests) {
+    TEST_METHOD(TwoRowContractionKeepsAnchoredLayoutOverFourSourcesAndTenOutputs) {
+        // Match the Federation incident's four source packets and 3:2 repeats.
+        // The real detector provides each source's glyphs. Only its one-cell
+        // envelope contraction is injected, since OBS omits native bar rows.
+        TerminalCrossingFixture frame;
+        frame.Fill(0,276,3840,1650,130);
+        frame.Fill(0,1650,940,1884,130);
+        frame.Fill(2890,1650,3840,1884,130);
+        SubtitleMeasurementSampler sampler;
+        std::array<SubtitleBoxObservation,3> start;
+        for(size_t i=0;i<start.size();++i)
+            start[i]=sampler.Measure(frame.Source(),frame.Key(98+i),{},24);
+        auto preview=SubtitleBoxLookahead::Resolve(start.data(),3,11,21);
+        SubtitleBoxPresentation tracker;
+        SubtitleCutPastePresentation cutter;
+        SubtitleLayoutAnchor anchor;
+        auto accepted=tracker.Consume(preview,250,1000.0/24);
+        const auto initial=CurrentExtractionFixture::Compose(cutter,anchor,accepted,preview);
+        Assert::IsTrue(initial.valid && accepted.lineCount==2);
+        SubtitleBackedCueShadow::Seed seed;
+        Assert::IsTrue(SubtitleBackedCueShadow::ExtractAccepted(preview,accepted,seed));
+        SubtitleDisplayedRecovery verification;
+        verification.Learn(seed);
+        for(int i=1;i<3;++i) {
+            preview=SubtitleBoxLookahead::Resolve(&start[i],3-i,11,21);
+            auto text=tracker.Consume(preview,250,1000.0/24);
+            Assert::IsTrue(CurrentExtractionFixture::Compose(cutter,anchor,text,preview).valid);
+        }
+        const int repeats[]={3,2,3,2};
+        for(int i=0;i<5;++i) {
+            frame.Fill(190,800,490,950,150+i);
+            if(i==4)frame.Fill(976,1824,1020,1924,12); // remove a real acquired glyph
+            auto current=sampler.Measure(frame.Source(),frame.Key(101+i),{},24);
+            const int line=current.text.lineBounds[0].left<current.text.lineBounds[1].left?0:1;
+            const int step=current.ink->step;
+            current.text.lineBounds[line].left+=step;
+            current.text.bounds.left+=step;
+            const auto proof=ProveCurrentSubtitleGlyphBacking(frame.Source(),current.text,current.ink.get());
+            if(proof.accepted) {
+                current.glyphLocalVerifiedBounds=proof.verifiedBounds;
+                current.sharedNativePhysicalSupport=false;
+                current.glyphLocalBottom=true;
+            }
+            const bool recovered=verification.Apply(frame.Source(),current,24);
+            if(i==4) {
+                Assert::IsFalse(recovered,L"Removed native glyphs must release the held drawing plan");
+                break;
+            }
+            Assert::IsTrue(recovered,L"Verify the four contracted packets independently");
+            Assert::IsTrue(SameAnalysisFrameIdentity(current.glyphSupportIdentity,current.identity));
+            Assert::IsTrue(current.ink!=seed.ink);
+            AttachCanonicalSubtitleContinuityInk(current,frame.Source());
+            preview=CurrentExtractionFixture::Preview(current);
+            for(int j=0;j<repeats[i];++j) {
+                const auto text=tracker.Consume(preview,250,1000.0/(j?60:24));
+                const auto geometry=CurrentExtractionFixture::Compose(cutter,anchor,text,preview);
+                Assert::IsTrue(geometry.valid);
+                Assert::AreEqual(accepted.cue,text.cue);
+                Assert::IsTrue(CurrentExtractionFixture::SameRect(initial.destination,geometry.destination));
+                Assert::AreEqual(initial.glyphTranslateX,geometry.glyphTranslateX);
+                Assert::AreEqual(initial.glyphTranslateY,geometry.glyphTranslateY);
+                Assert::AreEqual(initial.glyphScale,geometry.glyphScale);
+            }
+        }
+    }
     TEST_METHOD(CurrentComponentCaptureSupportsAdjacentMasksWithoutBridgingGaps) {
         SubtitleBoxObservation o;o.width=640;o.height=360;o.text.lineCount=2;
         o.glyphLocalBottom=true;o.glyphLocalVerifiedBounds={190,290,330,340};
