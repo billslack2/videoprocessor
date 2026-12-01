@@ -687,10 +687,9 @@ namespace
 				pixels[i]={gray,gray,gray,255};
 				luma[i]=uint16_t((64+gray*3)<<6);
 			}
-			// A bright descending balustrade edge above the cleanup region must not
-			// be reflected into the old subtitle card below it.
-			if(diagonalStair) for(int y=17;y<=21;++y)
-				for(int x=20+2*(y-19);x<=44+2*(y-19);++x) {
+            // Independent slanted stripe in the eligible movie rows, centered at y=12.
+            if(diagonalStair) for(int y=10;y<=14;++y)
+                for(int x=20+2*(y-12);x<=44+2*(y-12);++x) {
 					pixels[y*width+x]={245,245,245,255};
 					luma[y*width+x]=uint16_t(800<<6);
 				}
@@ -2230,8 +2229,10 @@ namespace VideoProcessorTest
                 const double gamma=transfer==PL_COLOR_TRC_GAMMA18?1.8:transfer==PL_COLOR_TRC_GAMMA20?2.0:
                     transfer==PL_COLOR_TRC_GAMMA22?2.2:transfer==PL_COLOR_TRC_GAMMA26?2.6:
                     transfer==PL_COLOR_TRC_GAMMA28?2.8:2.4;
-				const auto geometry=phase<2 ? ComputeSubtitleCutPaste({20,46,44,61},64,64,8,56,10,15) :
+				// The drawn test pattern and the layout geometry have separate authority.
+				auto geometry=phase<2 ? ComputeSubtitleCutPaste({20,46,44,61},64,64,8,56,10,15) :
 					ComputeSubtitleCutPaste({24,48,36,60},64,64,8,56,2,5);
+				geometry.acceptedMovie={0,8,64,56};
 				Assert::IsTrue(geometry.valid);Assert::IsTrue(BindSubtitleCutPasteHook(hook,geometry));
 				Assert::IsFalse(BindSubtitleCutPasteHook(hook,geometry,-1));
 				Assert::IsFalse(BindSubtitleCutPasteHook(hook,geometry,6));
@@ -2343,7 +2344,8 @@ namespace VideoProcessorTest
 		{
 			TargetLutGpuFixture fixture;Assert::IsTrue(fixture.Create());
 			const auto* hook=CreateSubtitleCutPasteHook(fixture.Gpu());Assert::IsNotNull(hook);
-			const auto geometry=ComputeSubtitleCutPaste({20,46,44,61},64,64,8,56,10,15);
+			auto geometry=ComputeSubtitleCutPaste({20,46,44,61},64,64,8,56,10,15);
+			geometry.acceptedMovie={0,8,64,56};
 			Assert::IsTrue(geometry.valid);
 			const auto baseline=fixture.RenderSubtitlePattern(nullptr,false,0,geometry,PL_COLOR_TRC_SRGB,true);
 			std::array<std::vector<RgbaPixel>,5> keyed;
@@ -2389,10 +2391,17 @@ namespace VideoProcessorTest
 			const uint8_t gray=static_cast<uint8_t>(std::round(encode(0.08)));
 			Assert::IsTrue(PixelDistance(keyed[3][movedBarGap],RgbaPixel{gray,gray,gray,255})<=7,
 				L"dark-gray mode deliberately keeps its panel behind glyphs from either source region");
-			for(const auto channel:{&RgbaPixel::r,&RgbaPixel::g,&RgbaPixel::b})
-				Assert::IsTrue(std::abs(double(keyed[4][movedBarGap].*channel)-
-					encode(decode(baseline[movedBarGap].*channel)*0.15+(4.0/255.0/12.92)*0.85))<=7.0,
-					L"generated-gray backing preserves real destination picture under its gray overlay");
+            // Reconstruction samples the current accepted movie around the panel.
+            // Two uniform movies give every eligible donor a known value while the
+            // crossing glyph and the original black bar remain in the same place.
+            for(const int movieGray:{88,160}) {
+                const auto generated=fixture.RenderSubtitlePattern(hook,false,0,geometry,PL_COLOR_TRC_SRGB,
+                    true,false,movieGray,false,0,nullptr,false,false,nullptr,nullptr,false,-1,false);
+                const double expected=encode(decode(movieGray)*(1.0-tintOnly.opacity)+tintOnly.color[0]*tintOnly.opacity);
+                for(const auto channel:{&RgbaPixel::r,&RgbaPixel::g,&RgbaPixel::b})
+                    Assert::IsTrue(std::abs(double(generated[movedBarGap].*channel)-expected)<=7.0,
+                        L"Reconstructed backing must tint the current movie donor through the original bar gap");
+            }
 			Assert::IsTrue(PixelDistance(keyed[4][movedBarGap],keyed[4][movedBarGap-64])<45,
 				L"the generated panel must not bring the source black-bar color into the picture");
 			const int paddingX=geometry.source.left+2;
@@ -2409,8 +2418,9 @@ namespace VideoProcessorTest
 		{
 			TargetLutGpuFixture fixture;Assert::IsTrue(fixture.Create());
 			const auto* hook=CreateSubtitleCutPasteHook(fixture.Gpu());Assert::IsNotNull(hook);
-			const auto geometry=ComputeSubtitleCutPaste({20,40,44,57},64,64,8,56,
+			auto geometry=ComputeSubtitleCutPaste({20,40,44,57},64,64,8,56,
 				SubtitleBoxPadding(12,12,8));
+			geometry.acceptedMovie={0,8,64,56};
 			Assert::IsTrue(geometry.valid);
 			SubtitleGeneratedGrayStyle style;
 			Assert::IsTrue(ParseSubtitleRgbHex("FF0000",style.color));
@@ -2459,8 +2469,9 @@ namespace VideoProcessorTest
             const auto* hook=CreateSubtitleCutPasteHook(fixture.Gpu());Assert::IsNotNull(hook);
             // Rebind one hook repeatedly: no renderer/device recreation between styles.
             for(bool top:{false,true}) for(int mode:{3,5,3,5}) {
-                const auto g=ComputeSubtitleCutPaste(top?SubtitleBoxRect{20,3,44,18}:SubtitleBoxRect{20,46,44,61},
+                auto g=ComputeSubtitleCutPaste(top?SubtitleBoxRect{20,3,44,18}:SubtitleBoxRect{20,46,44,61},
                     64,64,8,56,SubtitleBoxPadding(4,4,4),6);
+                g.acceptedMovie={0,8,64,56};
                 Assert::IsTrue(g.valid);
                 SubtitleGeneratedGrayStyle style;ParseSubtitleRgbHex("FF0000",style.color);
                 style.opacity=1;style.maxLuminance=1;style.blurPixels=6;
@@ -2495,7 +2506,8 @@ namespace VideoProcessorTest
         {
             TargetLutGpuFixture fixture;Assert::IsTrue(fixture.Create());
             const auto* hook=CreateSubtitleCutPasteHook(fixture.Gpu());Assert::IsNotNull(hook);
-            const auto geometry=ComputeSubtitleCutPaste({20,46,44,61},64,64,8,56,0,0);
+            auto geometry=ComputeSubtitleCutPaste({20,46,44,61},64,64,8,56,0,0);
+            geometry.acceptedMovie={0,8,64,56};
             for(const int mode:{3,5}) for(const bool hdr:{false,true}) {
                 const auto transfer=hdr?PL_COLOR_TRC_PQ:PL_COLOR_TRC_SRGB;
                 SubtitleGeneratedGrayStyle style;
@@ -2524,7 +2536,8 @@ namespace VideoProcessorTest
         {
             TargetLutGpuFixture fixture;Assert::IsTrue(fixture.Create());
             const auto* hook=CreateSubtitleCutPasteHook(fixture.Gpu());Assert::IsNotNull(hook);
-            const auto g=ComputeSubtitleCutPaste({20,40,44,57},64,64,8,56,SubtitleBoxPadding(12,12,8));
+            auto g=ComputeSubtitleCutPaste({20,40,44,57},64,64,8,56,SubtitleBoxPadding(12,12,8));
+            g.acceptedMovie={0,8,64,56};
             SubtitleGeneratedGrayStyle style;
             Assert::IsTrue(ParseSubtitleRgbHex("FF0000",style.color));
             style.opacity=0.0f;style.blurPixels=30;style.maxLuminance=0.01f;
@@ -2549,7 +2562,8 @@ namespace VideoProcessorTest
         {
             TargetLutGpuFixture fixture;Assert::IsTrue(fixture.Create());
             const auto* hook=CreateSubtitleCutPasteHook(fixture.Gpu());Assert::IsNotNull(hook);
-            const auto geometry=ComputeSubtitleCutPaste({20,46,44,61},64,64,8,56,0,0);
+            auto geometry=ComputeSubtitleCutPaste({20,46,44,61},64,64,8,56,0,0);
+            geometry.acceptedMovie={0,8,64,56};
             const auto baseline=fixture.RenderSubtitlePattern(nullptr,false,0,geometry);
             for(const int mode:{3,5}) {
                 Assert::IsTrue(BindSubtitleCutPasteHook(hook,geometry,mode,PL_COLOR_TRC_SRGB));
@@ -2578,8 +2592,9 @@ namespace VideoProcessorTest
             // stroke lies in that fringe, beside the true subtitle glyphs.
             const SubtitleBoxRect content{16,40,48,60};
             const SubtitleBoxRect card{20,36,44,56};
-            const auto geometry=ComputeSubtitleCutPaste(content,64,64,8,56,
+            auto geometry=ComputeSubtitleCutPaste(content,64,64,8,56,
                 SubtitleBoxPadding(0),0,&card);
+            geometry.acceptedMovie={0,8,64,56};
             Assert::IsTrue(geometry.valid);
             const int shift=geometry.destination.top-geometry.source.top;
             const int pictureStroke=(content.top+3+shift)*64+content.left+1;
@@ -2614,8 +2629,9 @@ namespace VideoProcessorTest
             // An inset moves text up but backing now extends to the bar.
             // Untinted reconstruction must preserve live scenery in that fill;
             // solid mode intentionally covers it with the configured color.
-            const auto inset=ComputeSubtitleCutPaste(content,64,64,8,56,
+            auto inset=ComputeSubtitleCutPaste(content,64,64,8,56,
                 SubtitleBoxPadding(0),16,&card);
+            inset.acceptedMovie={0,8,64,56};
             Assert::IsTrue(inset.valid);
             const int originalStroke=(content.top+3)*64+content.left+1;
             for(const int mode:{3,5}) {
@@ -2636,8 +2652,9 @@ namespace VideoProcessorTest
             const auto* hook=CreateSubtitleCutPasteHook(fixture.Gpu());Assert::IsNotNull(hook);
             const SubtitleBoxRect glyphs{20,40,44,57};
             const SubtitleBoxRect card{8,28,56,56};
-            const auto geometry=ComputeSubtitleCutPaste(glyphs,64,64,8,56,
+            auto geometry=ComputeSubtitleCutPaste(glyphs,64,64,8,56,
                 SubtitleBoxPadding(0),0,&card);
+            geometry.acceptedMovie={0,8,64,56};
             Assert::IsTrue(geometry.valid);
             Assert::IsTrue(BindSubtitleCutPasteHook(hook,geometry,3,PL_COLOR_TRC_SRGB));
             const auto baseline=fixture.RenderSubtitlePattern(nullptr,false,0,geometry,
@@ -2660,8 +2677,10 @@ namespace VideoProcessorTest
             // not depend on ComputeSubtitleCutPaste or display padding.
             const SubtitleBoxRect card{8,28,56,56};
             for(const int margin:{0,3,7}) {
-                const auto geometry=ComputeSubtitleCutPaste(glyphs,64,64,8,56,
+                auto geometry=ComputeSubtitleCutPaste(glyphs,64,64,8,56,
                     SubtitleBoxPadding(margin),0,&card);
+                geometry.acceptedMovie={0,8,64,56};
+                geometry=CoverMeasuredSubtitleBacking(geometry);
                 Assert::IsTrue(geometry.valid);
                 Assert::IsTrue(BindSubtitleCutPasteHook(hook,geometry,5,PL_COLOR_TRC_SRGB));
                 const auto baseline=fixture.RenderSubtitlePattern(nullptr,false,0,geometry,
@@ -2678,13 +2697,14 @@ namespace VideoProcessorTest
                 }
                 for(int y=card.top+4;y<card.bottom;++y)
                     for(int x=card.left;x<card.right;++x) {
-                        if(x>=geometry.destination.left && x<geometry.destination.right &&
-                            y>=geometry.destination.top && y<geometry.destination.bottom) continue;
                         const auto& pixel=moved[y*64+x];
                         Assert::IsTrue(pixel.r>40 && pixel.g>40,
                             L"all vacated original-card pixels must be restored, including old glyphs");
                     }
-                for(const int y:{30,40,55})for(const int x:{1,62}) {
+                // This independent wide card reaches both raster sides once
+                // covered. The upper movie rows remain outside the drawn panel.
+                Assert::IsTrue(geometry.destination.top>12);
+                for(const int y:{8,10,12})for(int x=0;x<64;++x) {
                     const int pixel=y*64+x;
                     Assert::IsTrue(PixelDistance(baseline[pixel],moved[pixel])<=6,
                         L"picture beyond measured card and destination must remain unchanged");
@@ -2788,7 +2808,8 @@ namespace VideoProcessorTest
             SubtitleBoxResult text;text.bounds={20,40,44,57};text.lineCount=1;
             text.lineBounds[0]={20,43,44,54};
             const SubtitleBoxRect measuredCard{15,37,49,58},actualCard{16,38,48,55};
-            const auto original=ComputeSubtitleCutPaste(text.bounds,64,64,8,60,4,0,&measuredCard,20);
+            auto original=ComputeSubtitleCutPaste(text.bounds,64,64,8,60,4,0,&measuredCard,20);
+            original.acceptedMovie={0,8,64,60};
             Assert::IsTrue(original.valid);
             auto corrected=original;corrected.content=SubtitleGlyphCaptureBounds(text,64,64);
             const int seamY=56+original.destination.top-original.source.top;
@@ -3071,6 +3092,7 @@ namespace VideoProcessorTest
                 for(int y=ink.top;y<ink.bottom;++y)for(int x=50;x<78;++x)pixels[y*w+x]={255,255,255,255};
                 const SubtitleBoxRect empty{};
                 auto g=ComputeSubtitleCutPaste(ink,w,h,16,112,{5,5,5},12,&empty,0,&empty);
+                g.acceptedMovie={0,16,w,112};
                 g=ApplySubtitleTextReduction(g,0,{5,5,5},rounded,floating);
                 Assert::IsTrue(g.valid);
                 SubtitleGeneratedGrayStyle style;style.color={0,0,0};style.opacity=1;style.blurPixels=6;
@@ -3188,7 +3210,8 @@ namespace VideoProcessorTest
             // extent at 32 used to clip its two rightmost native pixels.
             text.lineBounds[0]={20,43,32,54};
             const SubtitleBoxRect card{15,37,49,58};
-            const auto original=ComputeSubtitleCutPaste(text.bounds,64,64,8,60,4,0,&card,20);
+            auto original=ComputeSubtitleCutPaste(text.bounds,64,64,8,60,4,0,&card,20);
+            original.acceptedMovie={0,8,64,60};
             auto guarded=original;guarded.content=SubtitleGlyphCaptureBounds(text,64,64);
             guarded.glyphLines=SubtitleGlyphCaptureLines(text,64,64);
             const int y=48+original.destination.top-original.source.top;
@@ -3212,7 +3235,8 @@ namespace VideoProcessorTest
             SubtitleBoxResult text;text.bounds={20,40,44,57};text.lineCount=2;
             text.lineBounds[0]={20,40,44,43};text.lineBounds[1]={20,47,44,54};
             const SubtitleBoxRect card{15,37,49,58};
-            const auto original=ComputeSubtitleCutPaste(text.bounds,64,64,8,60,4,0,&card,20);
+            auto original=ComputeSubtitleCutPaste(text.bounds,64,64,8,60,4,0,&card,20);
+            original.acceptedMovie={0,8,64,60};
             auto corrected=original;corrected.content=SubtitleGlyphCaptureBounds(text,64,64);
             corrected.glyphLines=SubtitleGlyphCaptureLines(text,64,64);
             for(const int mode:{3,5}) for(const int sourceY:{44,54,55,56}) {
@@ -3234,8 +3258,9 @@ namespace VideoProcessorTest
             TargetLutGpuFixture fixture;Assert::IsTrue(fixture.Create());
             const auto* hook=CreateSubtitleCutPasteHook(fixture.Gpu());Assert::IsNotNull(hook);
             const SubtitleBoxRect card{10,2,54,19};
-            const auto g=ComputeSubtitleCutPaste({20,3,44,16},64,64,8,56,
+            auto g=ComputeSubtitleCutPaste({20,3,44,16},64,64,8,56,
                 SubtitleBoxPadding(4,2,5),0,&card);
+            g.acceptedMovie={0,8,64,56};
             Assert::IsTrue(g.valid);Assert::AreEqual(8,g.destination.top);
             for(const int mode:{3,5}) {
                 Assert::IsTrue(BindSubtitleCutPasteHook(hook,g,mode,PL_COLOR_TRC_SRGB));
@@ -3254,7 +3279,8 @@ namespace VideoProcessorTest
         {
             TargetLutGpuFixture fixture;Assert::IsTrue(fixture.Create());
             const auto* hook=CreateSubtitleCutPasteHook(fixture.Gpu());Assert::IsNotNull(hook);
-            const auto geometry=ComputeSubtitleCutPaste({20,40,44,57},64,64,8,56,SubtitleBoxPadding(12,12,8));
+            auto geometry=ComputeSubtitleCutPaste({20,40,44,57},64,64,8,56,SubtitleBoxPadding(12,12,8));
+            geometry.acceptedMovie={0,8,64,56};
             Assert::IsTrue(BindSubtitleCutPasteHook(hook,geometry,5,PL_COLOR_TRC_SRGB));
             const auto black=fixture.RenderSubtitlePattern(hook,false,0,geometry,PL_COLOR_TRC_SRGB,true,true,200,false,0);
             const auto gray=fixture.RenderSubtitlePattern(hook,false,0,geometry,PL_COLOR_TRC_SRGB,true,true,200,false,85);
@@ -3271,8 +3297,9 @@ namespace VideoProcessorTest
 		{
 			TargetLutGpuFixture fixture;Assert::IsTrue(fixture.Create());
 			const auto* hook=CreateSubtitleCutPasteHook(fixture.Gpu());Assert::IsNotNull(hook);
-			const auto geometry=ComputeSubtitleCutPaste({12,40,52,57},64,64,8,56,
+			auto geometry=ComputeSubtitleCutPaste({12,40,52,57},64,64,8,56,
 				SubtitleBoxPadding(6,12,8));
+			geometry.acceptedMovie={0,8,64,56};
 			Assert::IsTrue(geometry.valid);
 			SubtitleGeneratedGrayStyle style;
             // This regression exercises the previously configurable gray tint.
@@ -3302,9 +3329,12 @@ namespace VideoProcessorTest
 				L"the old black card must be reconstructed through pictureBottom");
 			const auto noStair=fixture.RenderSubtitlePattern(hook,false,0,geometry,
 				PL_COLOR_TRC_SRGB,true,true,16,false);
-			// The two-pixel donor guard puts the mirror edge at y=26.
-            // Output y=32 samples stair row 19: 2*26-32-1.
-            const int reflectedStair=32*64+25;
+            // The drawn panel starts at y=20. Its guarded mirror edge is 18:
+            // the output center 22.5 samples the current stair at y=12.5.
+            Assert::AreEqual(20,geometry.destination.top);
+            const int reflectedStair=22*64+25;
+            Assert::IsTrue(PixelDistance(dark[32*64+25],noStair[32*64+25])<=2,
+                L"Clamping outside the reflected stripe must retain the surrounding movie");
 			const int textureDelta=int(dark[reflectedStair].r)-int(noStair[reflectedStair].r);
 			const std::wstring textureEvidence=L"reflected texture delta="+std::to_wstring(textureDelta)+
 				L" bright="+std::to_wstring(bright[reflectedStair].r)+
@@ -3320,7 +3350,8 @@ namespace VideoProcessorTest
         {
             TargetLutGpuFixture fixture;Assert::IsTrue(fixture.Create());
             const auto* hook=CreateSubtitleCutPasteHook(fixture.Gpu());Assert::IsNotNull(hook);
-            const auto g=ComputeSubtitleCutPaste({12,40,52,57},64,64,8,56,SubtitleBoxPadding(6,12,8));
+            auto g=ComputeSubtitleCutPaste({12,40,52,57},64,64,8,56,SubtitleBoxPadding(6,12,8));
+            g.acceptedMovie={0,8,64,56};
             SubtitleGeneratedGrayStyle style;style.opacity=0.0f;style.maxLuminance=1.0f;
             for(const bool hdr:{false,true}) {
                 const auto transfer=hdr?PL_COLOR_TRC_PQ:PL_COLOR_TRC_SRGB;
@@ -3362,8 +3393,9 @@ namespace VideoProcessorTest
         TEST_METHOD(GaussianWorkIsLimitedToPaddedSubtitleRegion)
         {
             const SubtitleBoxRect card{1300,1650,2540,1900};
-            const auto g=ComputeSubtitleCutPaste({1320,1700,2520,1930},3840,2160,260,1900,
+            auto g=ComputeSubtitleCutPaste({1320,1700,2520,1930},3840,2160,260,1900,
                 SubtitleBoxPadding(60,30,20),0,&card);
+            g.acceptedMovie={0,260,3840,1900};
             Assert::IsTrue(g.valid);
             for(const float radius:{0.5f,3.0f,8.0f,30.0f}) {
                 const auto roi=ComputeSubtitleGaussianRegion(g,5,radius);
@@ -3385,8 +3417,9 @@ namespace VideoProcessorTest
             const auto* hook=CreateSubtitleCutPasteHook(fixture.Gpu());Assert::IsNotNull(hook);
             const SubtitleBoxRect noCard{};
             for(const bool top:{false,true}) {
-                const auto g=ComputeSubtitleCutPaste(top?SubtitleBoxRect{12,0,52,13}:SubtitleBoxRect{12,50,52,63},
+                auto g=ComputeSubtitleCutPaste(top?SubtitleBoxRect{12,0,52,13}:SubtitleBoxRect{12,50,52,63},
                     64,64,top?16:8,top?56:48,SubtitleBoxPadding(6,6,1),0,&noCard);
+                g.acceptedMovie={0,top?16:8,64,top?56:48};
                 Assert::IsTrue(g.valid);Assert::IsFalse(g.generatedCleanup.Valid());
                 SubtitleGeneratedGrayStyle style;style.opacity=0;style.maxLuminance=1;
                 auto render=[&](float radius) {
@@ -3424,8 +3457,9 @@ namespace VideoProcessorTest
             TargetLutGpuFixture fixture;Assert::IsTrue(fixture.Create());
             const auto* hook=CreateSubtitleCutPasteHook(fixture.Gpu());Assert::IsNotNull(hook);
             for(const bool top:{false,true}) for(const bool measuredCapture:{false,true}) {
-                const auto g=ComputeSubtitleCutPaste(top?SubtitleBoxRect{12,7,52,24}:SubtitleBoxRect{12,40,52,57},
+                auto g=ComputeSubtitleCutPaste(top?SubtitleBoxRect{12,7,52,24}:SubtitleBoxRect{12,40,52,57},
                     64,64,8,56,SubtitleBoxPadding(6,8,8));
+                g.acceptedMovie={0,8,64,56};
                 const SubtitleBoxRect card=g.generatedCleanup;
                 auto geometry=g;
                 // Capture grants permission to key possible glyphs. It is not
@@ -3455,8 +3489,9 @@ namespace VideoProcessorTest
 		{
 			TargetLutGpuFixture fixture;Assert::IsTrue(fixture.Create());
 			const auto* hook=CreateSubtitleCutPasteHook(fixture.Gpu());Assert::IsNotNull(hook);
-			const auto geometry=ComputeSubtitleCutPaste({20,46,44,61},64,64,8,56,
+			auto geometry=ComputeSubtitleCutPaste({20,46,44,61},64,64,8,56,
 				SubtitleBoxPadding(10,10,10));
+			geometry.acceptedMovie={0,8,64,56};
 			Assert::IsTrue(geometry.valid);
 			Assert::IsTrue(BindSubtitleCutPasteHook(hook,geometry,3,PL_COLOR_TRC_SRGB));
 			const auto baseline=fixture.RenderSubtitlePattern(nullptr,false,0,geometry,
