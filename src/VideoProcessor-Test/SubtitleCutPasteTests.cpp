@@ -3712,7 +3712,7 @@ struct SubtitleShaderGpuFixture {
                 L"A next source with no lip cannot reuse the old source cleanup or erase its current picture.");
     }
 
-    void VerifyBlurBackdropExcludesCurrentSourceGlyphs(bool top,bool pending,int edge,bool crossing) {
+    void VerifyBlurBackdropExcludesCurrentSourceGlyphs(bool top,bool pending,int edge,bool crossing,bool disputed=false) {
         const auto mirror=[&](SubtitleBoxRect r) {
             return top ? SubtitleBoxRect{r.left,64-r.bottom,r.right,64-r.top}:r;
         };
@@ -3728,6 +3728,12 @@ struct SubtitleShaderGpuFixture {
             SubtitleBoxRect{50,52,64,58}:edge==3?SubtitleBoxRect{0,52,64,58}:SubtitleBoxRect{24,52,40,58});
         // Tight capture deliberately puts strokes at the old side-donor positions.
         g.content=g.pictureCapture=g.glyphLines[0]=glyph;
+        if(disputed) {
+            g.sourceSupportRequired=false;
+            // On the permissive path a connected stroke at the physical edge
+            // remains eligible beyond the worker's measured card.
+            g.pictureCapture=mirror({glyph.left,40,glyph.right,46});
+        }
         if(crossing)g.generatedCleanup={glyph.left,(std::max)(16,glyph.top),glyph.right,(std::min)(48,glyph.bottom)};
         g.destination=mirror({16,32,48,48});g.glyphScale=1;
         g.glyphTranslateX=0.25f;g.glyphTranslateY=top?16.0f:-16.0f;
@@ -3735,11 +3741,11 @@ struct SubtitleShaderGpuFixture {
         SubtitleGeneratedGrayStyle style;style.blurPixels=30;style.opacity=0.65f;
         style.maxLuminance=0.25f;style.textColor={0.0f,0.0f,0.0f};
         Assert::AreEqual(2.0f,ComputeSubtitleGaussianRegion(g,5,style.blurPixels).step);
-        const auto render=[&](bool withGlyph) {
+        const auto render=[&](bool withGlyph,uint8_t pictureValue=80) {
             std::vector<uint8_t> pixels(64*64*4,255);
             for(int y=0;y<64;++y)for(int x=0;x<64;++x) {
                 const bool ink=x>=glyph.left && x<glyph.right && y>=glyph.top && y<glyph.bottom;
-                const uint8_t value=withGlyph && ink?250:y>=16 && y<48?80:0;
+                const uint8_t value=withGlyph && ink?250:y>=16 && y<48?pictureValue:0;
                 const size_t i=(y*64+x)*4;pixels[i]=pixels[i+1]=pixels[i+2]=value;
             }
             pl_tex_transfer_params upload{};upload.tex=inputTexture;upload.ptr=pixels.data();
@@ -3750,7 +3756,9 @@ struct SubtitleShaderGpuFixture {
             return ReadPreparedRaster(layer);
         };
         const auto withGlyph=render(true),withoutGlyph=render(false);
-        unsigned checked=0;float worst=0;
+        const bool checkMovie=!top && !pending && edge==1 && crossing;
+        const auto changedMovie=checkMovie?render(false,125):std::vector<float>{};
+        unsigned checked=0;float worst=0,movieDifference=0;
         const float glyphTop=float(glyph.top)+g.glyphTranslateY;
         const float glyphBottom=float(glyph.bottom)+g.glyphTranslateY;
         for(int y=g.destination.top+2;y<g.destination.bottom-2;++y)
@@ -3761,12 +3769,16 @@ struct SubtitleShaderGpuFixture {
                 const auto a=Pixel(withGlyph,x,y),b=Pixel(withoutGlyph,x,y);
                 if(a[3]<0.5f || b[3]<0.5f)continue;
                 for(int c=0;c<3;++c)worst=(std::max)(worst,std::abs(a[c]-b[c]));
+                if(checkMovie)movieDifference=(std::max)(movieDifference,
+                    std::abs(Pixel(changedMovie,x,y)[0]-b[0]));
                 ++checked;
             }
         Assert::IsTrue(checked>0,L"Backdrop control must inspect visible non-glyph pixels");
         const auto message=std::wstring(L"Source glyph leaked into blur: top=")+std::to_wstring(top)+
             L" pending="+std::to_wstring(pending)+L" edge="+std::to_wstring(edge)+L" crossing="+std::to_wstring(crossing)+L" difference="+std::to_wstring(worst);
         Assert::IsTrue(worst<0.0006f,message.c_str());
+        if(checkMovie)Assert::IsTrue(movieDifference>0.005f,
+            L"Blurred backing must respond to the current movie around the same glyph");
     }
 
     static float GeneratedBackingPanelDistance(const SubtitleCutPasteGeometry& g,float x,float y) {
@@ -4120,16 +4132,42 @@ struct SubtitleShaderGpuFixture {
         splitTarget.overlays=&overlay;splitTarget.num_overlays=1;
         auto params=pl_render_fast_params;params.dither_params=nullptr;
         pl_frame cleanTarget=splitTarget;cleanTarget.overlays=nullptr;cleanTarget.num_overlays=0;
-        Assert::IsTrue(pl_render_image(renderer,&input,&allTarget,&params));
+        // Use the same source-transfer floating surface as cleanup. Direct
+        // input-to-linear readback omits this conversion, visible at bright HDR values.
+        pl_tex referenceTexture=nullptr;pl_frame reference{};
+        Assert::IsTrue(RenderSubtitleFullRaster(preparation,device->gpu,input,nullptr,
+            &referenceTexture,reference,false,false),L"Unmodified source preparation failed");
+        Assert::IsTrue(pl_render_image(renderer,&reference,&allTarget,&params));
         Assert::IsTrue(pl_render_image(renderer,&clean,&cleanTarget,&params));
         const auto originalSource=ReadLinear(allOutput),cleanedSource=ReadLinear(splitOutput);
+        pl_tex_destroy(device->gpu,&referenceTexture);
         const auto outsideBefore=Pixel(originalSource,3,3),outsideAfter=Pixel(cleanedSource,3,3);
         for(int c=0;c<3;++c)
             Assert::IsTrue(std::abs(outsideBefore[c]-outsideAfter[c])<=0.005f,
                 L"Cleanup changed pixels outside the subtitle footprint");
         const auto glyphBefore=Pixel(originalSource,30,53),glyphAfter=Pixel(cleanedSource,30,53);
-        Assert::IsTrue(glyphBefore[0]-glyphAfter[0]>0.03f,
-            L"Cleanup failed to remove the original glyph");
+        // The source glyph at (30,53) lies in the movie. Only the overlap
+        // and measured-cover fixtures place generated backing over this pixel.
+        if(overlap || cover) {
+            Assert::IsTrue(glyphBefore[0]-glyphAfter[0]>0.03f,
+                L"Cleanup failed to remove the original glyph under the generated backing");
+        } else {
+            for(int c=0;c<3;++c)
+                Assert::IsTrue(std::abs(glyphBefore[c]-glyphAfter[c])<=0.005f,
+                    (std::wstring(L"Cleanup changed the original glyph outside the generated backing; before=")+
+                        std::to_wstring(glyphBefore[c])+L" after="+std::to_wstring(glyphAfter[c])+
+                        L" mode="+std::to_wstring(backgroundMode)+L" transfer="+
+                        std::to_wstring(int(input.color.transfer))).c_str());
+        }
+        // A fractional FP16 alpha over a very bright PQ source can move the
+        // result visibly more than one FP16 unit of the dark output. Measure
+        // the layer itself in the same linear output domain for the edge oracle.
+        std::vector<float> layerColors;
+        if(overlap && input.color.transfer==PL_COLOR_TRC_PQ) {
+            auto opaqueLayer=layer;opaqueLayer.repr.alpha=PL_ALPHA_NONE;
+            Assert::IsTrue(pl_render_image(renderer,&opaqueLayer,&allTarget,&params));
+            layerColors=ReadLinear(allOutput);
+        }
         Assert::IsTrue(pl_render_image(renderer,&all,&allTarget,&params));
         Assert::IsTrue(pl_render_image(renderer,&clean,&splitTarget,&params));
         const auto original=ReadLinear(allOutput),split=ReadLinear(splitOutput);
@@ -4137,8 +4175,22 @@ struct SubtitleShaderGpuFixture {
         int worstX=0,worstY=0,worstChannel=0;
         for(int y=0;y<64;++y)for(int x=0;x<64;++x) {
             const auto a=Pixel(original,x,y),b=Pixel(split,x,y);
+            // The straight lower panel edge maps below all source ink in
+            // this overlap fixture. At a pixel center its signed distance is
+            // -0.5, so smoothstep(-0.75,0.75,d) gives coverage 25/27.
+            float alphaDelta=0;
+            if(!layerColors.empty() && y==geometry.destination.bottom-1 &&
+                x>=geometry.destination.left && x<geometry.destination.right) {
+                constexpr float coverage=25.0f/27.0f;
+                const float ideal=1.0f-(1.0f-coverage)*(1.0f-coverage*style.borderOpacity);
+                alphaDelta=alphaAt(y*64+x)-ideal;
+                Assert::IsTrue(std::abs(alphaDelta)<=1.0f/2048.0f,
+                    L"Stored straight-edge alpha must agree with analytic coverage within one FP16 unit");
+            }
             for(int c=0;c<3;++c) {
-                const float difference=std::abs(a[c]-b[c]);
+                const size_t i=(size_t(y)*64+x)*4+c;
+                const float quantization=alphaDelta?alphaDelta*(layerColors[i]-cleanedSource[i]):0.0f;
+                const float difference=std::abs((a[c]+quantization)-b[c]);
                 const float allowed=(std::max)(0.008f,
                     0.005f*(std::max)(std::abs(a[c]),std::abs(b[c])));
                 if(difference/allowed>worst/(std::max)(worstAllowed,0.000001f)) {
@@ -4150,7 +4202,12 @@ struct SubtitleShaderGpuFixture {
         const std::wstring mismatch=L"Split composition mismatch at ("+
             std::to_wstring(worstX)+L","+std::to_wstring(worstY)+L") channel "+
             std::to_wstring(worstChannel)+L" difference "+std::to_wstring(worst)+
-            L" allowed "+std::to_wstring(worstAllowed);
+            L" allowed "+std::to_wstring(worstAllowed)+L" All "+
+            std::to_wstring(Pixel(original,worstX,worstY)[worstChannel])+L" split "+
+            std::to_wstring(Pixel(split,worstX,worstY)[worstChannel])+L" clean "+
+            std::to_wstring(Pixel(cleanedSource,worstX,worstY)[worstChannel])+L" stored alpha "+
+            std::to_wstring(alphaAt(worstY*64+worstX))+L" mode "+std::to_wstring(backgroundMode)+
+            L" transfer "+std::to_wstring(int(input.color.transfer))+L" planes "+std::to_wstring(input.num_planes);
         Assert::IsTrue(worst<=worstAllowed,mismatch.c_str());
         if(partialAlphaX>=0) {
             const auto cornerAll=Pixel(original,partialAlphaX,partialAlphaY);
@@ -4160,10 +4217,17 @@ struct SubtitleShaderGpuFixture {
                     L"rounded partial-alpha pixels compose as CleanupOnly plus LayerOnly");
         }
         if(backgroundMode==3 && narrow) {
-            const auto repaired=Pixel(cleanedSource,21,53);
-            const auto untouched=Pixel(cleanedSource,10,53);
-            Assert::IsTrue(repaired[0]>0.005f && std::abs(repaired[0]-untouched[0])<0.02f,
-                L"vacated black-panel cleanup uses the current nonblack donor instead of zero");
+            const auto cardBefore=Pixel(originalSource,21,53);
+            const auto cardAfter=Pixel(cleanedSource,21,53);
+            if(cover) {
+                const auto donor=Pixel(cleanedSource,10,53);
+                Assert::IsTrue(cardAfter[0]>0.005f && std::abs(cardAfter[0]-donor[0])<0.02f,
+                    L"Measured backing must repair the covered card using the current nonblack donor");
+            } else {
+                for(int c=0;c<3;++c)
+                    Assert::IsTrue(std::abs(cardBefore[c]-cardAfter[c])<=0.005f,
+                        L"Narrow backing changed the original card beyond its visible footprint");
+            }
             const auto blackPanel=Pixel(original,25,40);
             const auto preservedGlyph=Pixel(original,30,38);
             Assert::IsTrue(blackPanel[0]<0.01f && blackPanel[1]<0.01f && blackPanel[2]<0.01f,
@@ -4351,6 +4415,7 @@ public:
         SubtitleShaderGpuFixture gpu(PL_COLOR_TRC_SRGB);
         for(bool top:{false,true})for(bool pending:{false,true})for(int edge:{0,1,2,3})for(bool crossing:{false,true})
             if(!pending || !crossing)gpu.VerifyBlurBackdropExcludesCurrentSourceGlyphs(top,pending,edge,crossing);
+        for(bool top:{false,true})gpu.VerifyBlurBackdropExcludesCurrentSourceGlyphs(top,false,1,true,true);
     }
     TEST_METHOD(BlurredBackingCleanupMatchesTheFixedRoundedPanelAtBothBars) {
         SubtitleShaderGpuFixture gpu(PL_COLOR_TRC_SRGB);
@@ -4401,6 +4466,9 @@ public:
         nv12.Run(3);nv12.Run(5);
         SubtitleShaderGpuFixture p010(PL_COLOR_TRC_PQ,2);
         p010.Run(3);p010.Run(5);
+    }
+    TEST_METHOD(P010PqSplitCompositionAtAnOverlappingBrightGlyph) {
+        SubtitleShaderGpuFixture p010(PL_COLOR_TRC_PQ,2);
         p010.Run(3,true);p010.Run(5,true);
     }
 };

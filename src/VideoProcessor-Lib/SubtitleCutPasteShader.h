@@ -550,6 +550,27 @@ float subtitleSafeDonorLeft() { return donor_left; }
 float subtitleSafeDonorRight() { return donor_right; }
 )GLSL";
     static const char commonMiddle[]=R"GLSL(
+// A Gaussian donor may reach a current source glyph beyond the drawn box.
+// Keep the chosen local donor unless its bilinear footprint touches that glyph
+// envelope. Project only such a tap onto a clean native movie row or column.
+vec3 subtitleBackdropDonor(vec2 p) {
+#ifdef VP_SUB_GAUSSIAN_DONOR
+    vec2 lo=vec2(content_left,content_top),hi=vec2(content_right,content_bottom);
+    // Strict extraction is confined to the current card. Other extraction can
+    // also own bar-side or connected boundary strokes anywhere inside content.
+    if(source_support_required>0.5) {
+        lo=max(lo,vec2(picture_capture_left,picture_capture_top));
+        hi=min(hi,vec2(picture_capture_right,picture_capture_bottom));
+    }
+    if(all(greaterThan(hi,lo)) && all(greaterThan(p,lo-vec2(0.5))) && all(lessThan(p,hi+vec2(0.5)))) {
+        if(lo.y>movie_top && (donor_from_top<0.5 || hi.y>=movie_bottom))p.y=lo.y-0.5;
+        else if(hi.y<movie_bottom)p.y=hi.y+0.5;
+        else if(lo.x>movie_left)p.x=lo.x-0.5;
+        else p.x=hi.x+0.5; // Binding verified a clean column for this case.
+    }
+#endif
+    return subtitleLinear(HOOKED_tex(p*HOOKED_pt).rgb);
+}
 bool subtitleStretchAvailable() {
     bool fromTop=donor_from_top>0.5;
     float height=movie_bottom-movie_top;
@@ -578,8 +599,8 @@ vec3 subtitleStretchedPicture(vec2 p) {
     float startY=fromTop ? edgeY : edgeY-donorHeight;
     float sampleY=clamp(startY+fraction*donorHeight,movie_top+0.5,movie_bottom-0.5);
     float x=clamp(p.x,movie_left+0.5,movie_right-0.5);
-    vec3 stretched=subtitleLinear(HOOKED_tex(vec2(x,sampleY)*HOOKED_pt).rgb);
-    vec3 edge=subtitleLinear(HOOKED_tex(vec2(x,edgeY)*HOOKED_pt).rgb);
+    vec3 stretched=subtitleBackdropDonor(vec2(x,sampleY));
+    vec3 edge=subtitleBackdropDonor(vec2(x,edgeY));
     float fromEdge=fromTop ? fillBottom-p.y : p.y-fillTop;
     return mix(edge,stretched,smoothstep(0.0,min(20.0,0.25*fillHeight),fromEdge));
 }
@@ -611,8 +632,8 @@ vec3 subtitleSurroundingPicture(vec2 p) {
         d=max(0.0,d);float w=1.0/((d+2.0)*(d+2.0));
         w*=mirrored?0.35:0.65;
         vec2 donor=edge+dir*min(available,(mirrored?1.0:0.35)*d);
-        sum+=w*subtitleLinear(HOOKED_tex(clamp(donor,vec2(movie_left+0.5,movie_top+0.5),
-            vec2(movie_right-0.5,movie_bottom-0.5))*HOOKED_pt).rgb);weights+=w;
+        sum+=w*subtitleBackdropDonor(clamp(donor,vec2(movie_left+0.5,movie_top+0.5),
+            vec2(movie_right-0.5,movie_bottom-0.5)));weights+=w;
     }
     return weights>0.0 ? sum/weights : vec3(0.0);
 }
@@ -652,7 +673,7 @@ vec3 subtitleStableSurroundingPicture(vec2 p) {
             if(tap==1)donor-=tangent*radius;
             else if(tap==2)donor+=tangent*radius;
             else if(tap>=3)donor+=dir*min(available,(tap==3?0.35:1.0)*d);
-            vec3 color=subtitleLinear(HOOKED_tex(clamp(donor,lo,hi)*HOOKED_pt).rgb);
+            vec3 color=subtitleBackdropDonor(clamp(donor,lo,hi));
             if(tap<3)boundary+=(tap==0?0.5:0.25)*color;
             else filled+=(tap==3?0.65:0.35)*color;
         }
@@ -667,7 +688,7 @@ vec3 subtitleStableSurroundingPicture(vec2 p) {
 vec3 subtitleGeneratedRawFill(vec2 p) {
     if(p.x<movie_left || p.x>=movie_right || p.y<movie_top || p.y>=movie_bottom)return vec3(0.0);
     if(donor_right<=donor_left || donor_bottom<=donor_top)
-        return subtitleLinear(HOOKED_tex(p*HOOKED_pt).rgb);
+        return subtitleBackdropDonor(p);
     if(cleanup_fill_mode>2.5) return subtitleStableSurroundingPicture(p);
     if(cleanup_fill_mode>1.5) return subtitleSurroundingPicture(p);
     bool fromTop=donor_from_top>0.5;
@@ -680,7 +701,7 @@ vec3 subtitleGeneratedRawFill(vec2 p) {
         float sampleY=fromTop
             ? clamp(2.0*safeEdge-p.y,safeEdge+0.5,movie_bottom-0.5)
             : clamp(2.0*safeEdge-p.y-1.0,movie_top+0.5,safeEdge-0.5);
-        filled=subtitleLinear(HOOKED_tex(vec2(clamp(p.x,movie_left+0.5,movie_right-0.5),sampleY)*HOOKED_pt).rgb);
+        filled=subtitleBackdropDonor(vec2(clamp(p.x,movie_left+0.5,movie_right-0.5),sampleY));
     }
     float donorLeft=subtitleSafeDonorLeft()-1.5;
     float donorRight=subtitleSafeDonorRight()+1.5;
@@ -688,8 +709,8 @@ vec3 subtitleGeneratedRawFill(vec2 p) {
     bool hasRight=donorRight<=movie_right-0.5;
     if(!hasLeft && !hasRight) return filled;
     vec3 a=filled,b=filled;
-    if(hasLeft) a=subtitleLinear(HOOKED_tex(vec2(donorLeft,p.y)*HOOKED_pt).rgb);
-    if(hasRight) b=subtitleLinear(HOOKED_tex(vec2(donorRight,p.y)*HOOKED_pt).rgb);
+    if(hasLeft) a=subtitleBackdropDonor(vec2(donorLeft,p.y));
+    if(hasRight) b=subtitleBackdropDonor(vec2(donorRight,p.y));
     if(!hasLeft) a=b;
     if(!hasRight) b=a;
     vec3 side=mix(a,b,clamp((p.x-donor_left)/max(donor_right-donor_left,1.0),0.0,1.0));
@@ -699,11 +720,11 @@ vec3 subtitleGeneratedRawFill(vec2 p) {
 }
 vec3 subtitleCleanBackdropSample(vec2 p) {
     p=clamp(p,vec2(movie_left+0.5,movie_top+0.5),vec2(movie_right-0.5,movie_bottom-0.5));
-    // The known drawn box defines a local bar-facing strip. Its sampling is
-    // independent of source glyphs, backing estimates and the current mask.
+    // The drawn box defines the bar-facing fill strip. Both branches source
+    // the Gaussian background through the same current-glyph donor exclusion.
     bool local=donor_from_top>0.5 ? p.y<donor_bottom+0.5 : p.y>=donor_top-0.5;
     if(local)return subtitleGeneratedRawFill(p);
-    return subtitleLinear(HOOKED_tex(p*HOOKED_pt).rgb);
+    return subtitleBackdropDonor(p);
 }
 vec3 subtitleCappedBacking(vec3 backing) {
     float luminance=dot(backing,vec3(0.2126,0.7152,0.0722));
@@ -1024,6 +1045,7 @@ vec4 hook() {
 //!WHEN blur_active
 //!COMPONENTS 3
 //!DESC Subtitle clean background ROI
+#define VP_SUB_GAUSSIAN_DONOR
 )GLSL"+std::string(common)+R"GLSL(
 vec4 hook() {
     vec2 p=vec2(blur_roi_left,blur_roi_top)+HOOKED_pos*vec2(blur_roi_w,blur_roi_h)*blur_step;
@@ -1189,6 +1211,15 @@ inline bool BindSubtitleCutPasteHook(const pl_hook* hook,
     const int displayTop=selectedPicture?geometry.displayPictureTop:geometry.pictureTop;
     const int displayBottom=selectedPicture?geometry.displayPictureBottom:geometry.pictureBottom;
     const auto roi=ComputeSubtitleGaussianRegion(geometry,backgroundMode,generated.blurPixels);
+    const auto& capture=geometry.pictureCapture;
+    auto glyph=geometry.content;
+    if(geometry.sourceSupportRequired || geometry.pendingGlyphsOnly) {
+        glyph.left=(std::max)(glyph.left,capture.left);glyph.right=(std::min)(glyph.right,capture.right);
+        glyph.top=(std::max)(glyph.top,capture.top);glyph.bottom=(std::min)(glyph.bottom,capture.bottom);
+    }
+    if(roi.active && glyph.left<=movie.left && glyph.right>=movie.right &&
+        glyph.top<=movie.top && glyph.bottom>=movie.bottom)return false; // No clean movie donor.
+
     const float values[]={geometry.valid?1.0f:0.0f,float(static_cast<int>(phase)),float(s.left),float(s.top),float(s.right),float(s.bottom),
         float(d.left),float(d.top),float(d.right),float(d.bottom),float(backgroundMode),
         geometry.glyphScale,geometry.glyphTranslateX,geometry.glyphTranslateY,
