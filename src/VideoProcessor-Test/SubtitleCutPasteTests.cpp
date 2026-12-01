@@ -3203,8 +3203,9 @@ struct SubtitleShaderGpuFixture {
         auto g=Geometry();
         const auto flip=[&](SubtitleBoxRect r) {return top?SubtitleBoxRect{r.left,64-r.bottom,r.right,64-r.top}:r;};
         g.source=g.content=g.generatedCleanup=flip({8,38,56,56});
-        // This fixture tests donors around a known local draw box, not relocation.
+        // Keep both measured seam rows inside the opaque panel core. CleanupOnly leaves its AA edge to LayerOnly.
         g.glyphLines[0]={};g.pictureCapture={};g.destination=g.generatedCleanup;
+        --g.destination.top;++g.destination.bottom;
         g.pictureTop=top?8:0;g.pictureBottom=top?64:56;g.acceptedMovie={0,top?8:0,64,top?64:56};g.fromTopBar=top;
         // A sloping color ramp stands in for a skin/clothing contour. The
         // undamaged frame supplies independent ground truth for the removed area.
@@ -3259,8 +3260,9 @@ struct SubtitleShaderGpuFixture {
     }
     void VerifySurroundDonors(bool barAttached,int spatialFill=2) {
         auto g=Geometry();g.source=g.content=g.generatedCleanup={16,24,48,56};
-        // Match the planned draw box to the independently colored local edges.
+        // Keep all four colored donor probes inside the opaque panel core, including when a bar borders the panel.
         g.glyphLines[0]={};g.pictureCapture={};g.destination=g.generatedCleanup;
+        --g.destination.top;++g.destination.bottom;
         g.pictureTop=4;g.pictureBottom=barAttached?56:64;g.acceptedMovie={0,4,64,barAttached?56:64};
         std::vector<uint8_t> pixels(64*64*4,255);
         for(int y=0;y<64;++y)for(int x=0;x<64;++x) {
