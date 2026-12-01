@@ -3373,6 +3373,9 @@ struct SubtitleShaderGpuFixture {
             L"The native sampler must prove a real rounded contour, not a manufactured rectangular certificate.");
         Assert::AreEqual(6u,proof.cleanupRowCount);
         geometry=ApplyCurrentSubtitleBackingLip(geometry,proof,current.identity,7,8);
+        SubtitleLayoutAnchor anchor;
+        geometry=anchor.Consume(geometry,accepted,*preview,padding,4,floating);
+        ConstrainSubtitleCleanupToBacking(geometry);
         Assert::AreEqual(proof.cleanupRowCount,geometry.generatedCleanupRowCount);
         Assert::IsTrue(geometry.generatedCleanup.left>proof.measured.left &&
             geometry.generatedCleanup.right<proof.measured.right,
@@ -3539,7 +3542,6 @@ struct SubtitleShaderGpuFixture {
         text.lineCount=1;text.bounds=text.anchor=text.lineBounds[0]=base.content;
         text.signature.fill(0x55);text.anchorSignature.fill(0x55);text.lineSignatures[0].fill(0x55);
         SubtitleLayoutAnchor finalAnchor;
-        base=finalAnchor.Consume(base,text,preview,padding,4,floating);
         Assert::IsTrue(base.valid && !base.pictureCapture.Valid() && !base.pictureIntrusion && !base.generatedCleanup.Valid());
         const auto original=base;
         base=PreserveExtendedSubtitleBackingWidth(base,padding,!floating);
@@ -3558,7 +3560,9 @@ struct SubtitleShaderGpuFixture {
             const int y=top?proof.measured.top+int(row):proof.measured.bottom-1-int(row);
             proof.bodyRows[row]=proof.cleanupRows[row]={20,y,44,y+1};
         }
-        const auto geometry=ApplyCurrentSubtitleBackingLip(base,proof,preview.current.identity,7,8);
+        auto geometry=ApplyCurrentSubtitleBackingLip(base,proof,preview.current.identity,7,8);
+        geometry=finalAnchor.Consume(geometry,text,preview,padding,4,floating);
+        ConstrainSubtitleCleanupToBacking(geometry);
         Assert::IsTrue(geometry.generatedCleanup.Valid() && !geometry.pictureCapture.Valid() && !geometry.pictureIntrusion);
         Assert::AreEqual(base.source.left,geometry.source.left);Assert::AreEqual(base.source.right,geometry.source.right);
         Assert::AreEqual(base.content.left,geometry.content.left);Assert::AreEqual(base.content.right,geometry.content.right);
@@ -3670,6 +3674,27 @@ struct SubtitleShaderGpuFixture {
             const float expected=linear<=0.0031308f?12.92f*linear:1.055f*std::pow(linear,1.0f/2.4f)-0.055f;
             Assert::IsTrue(std::abs(Pixel(layerPixels,geometry.destination.left+1,centerY)[c]-expected)<0.001f,
                 L"Black mode reconstructs the old lip while the relocated backdrop keeps its configured color.");
+        }
+        if(transparent && floating && !top && !reduction && !brightPicturePadding) {
+            // Acquiring the float before a lip is proved fixes a smaller display box.
+            SubtitleLayoutAnchor early;
+            const auto first=early.Consume(base,text,preview,padding,4,floating);
+            auto later=preview;
+            ++later.current.identity.acceptedSequence;++later.current.identity.sourceFrameNumber;
+            later.current.identity.captureTimestamp+=41708;
+            auto laterProof=proof;laterProof.identity=later.current.identity;
+            auto late=ApplyCurrentSubtitleBackingLip(base,laterProof,later.current.identity,7,8);
+            Assert::IsTrue(late.generatedCleanup.Valid());
+            late=early.Consume(late,text,later,padding,4,floating);
+            Assert::AreEqual(first.destination.bottom,late.destination.bottom);
+            Assert::IsTrue(ConstrainSubtitleCleanupToBacking(late) && !late.generatedCleanup.Valid());
+            Assert::IsTrue(BindFixtureHook(hook,late,mode,input.color.transfer,style,spatialFill,SubtitleCompositionPhase::CleanupOnly));
+            Assert::IsTrue(ComposeSubtitleBeforeCrop(preparation,device->gpu,input,hook,&cleanTexture,clean));
+            Assert::IsTrue(pl_render_image(renderer,&clean,&afterTarget,&params));
+            const auto latePixels=ReadLinear(splitOutput);
+            for(int y=proof.measured.top;y<proof.measured.bottom;++y)for(int x=proof.measured.left;x<proof.measured.right;++x)
+                for(int c=0;c<3;++c)Assert::IsTrue(std::abs(Pixel(latePixels,x,y)[c]-Pixel(before,x,y)[c])<0.005f,
+                    L"Late proof outside the acquired floating backing must preserve the native picture.");
         }
         auto nextIdentity=preview.current.identity;++nextIdentity.acceptedSequence;++nextIdentity.sourceFrameNumber;
         nextIdentity.captureTimestamp+=41708;upload(false);

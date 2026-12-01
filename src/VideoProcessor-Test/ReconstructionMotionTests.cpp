@@ -73,6 +73,7 @@ struct MeasuredReconstructionCue {
     struct { SubtitleCueContinuation proof; SubtitleBoxResult accepted; } decision;
     SubtitleCutPasteGeometry geometry;
     size_t proofReads=0;
+    bool floatBackground=false;
     void Acquire(const NativeReconstructionPixels& pixels,uint64_t sequence) {
         Assert::IsTrue(pixels.hasCue&&sequence>=2);
         const auto source=pixels.Source();
@@ -103,8 +104,8 @@ struct MeasuredReconstructionCue {
         const auto safe=padding.Consume(decision.accepted,preview,{36,24,18},{},proof);
         geometry=compositor.Consume(decision.accepted,preview,safe,24,nullptr,proof);
         geometry=ApplySubtitleTextReduction(FitSubtitleToVisiblePicture(geometry,
-            {0,PictureTop,NativeWidth,PictureBottom},24),30,safe,true,false);
-        geometry=anchor.Consume(geometry,decision.accepted,preview,safe,24,false);
+            {0,PictureTop,NativeWidth,PictureBottom},24),30,safe,true,floatBackground);
+        geometry=PreserveExtendedSubtitleBackingWidth(geometry,safe,!floatBackground);
         Assert::IsTrue(geometry.valid,L"Measured UHD cue did not produce current reconstruction geometry");
         if(!geometry.generatedCleanup.Valid()) {
             const auto cap=backing.Consume(current,preview,decision.accepted,ReconstructionIdentity(sequence),7,8,
@@ -112,6 +113,8 @@ struct MeasuredReconstructionCue {
             Assert::IsTrue(cap.valid,L"Measured UHD backing strip was not currently proved");
             geometry=ApplyCurrentSubtitleBackingLip(geometry,cap,ReconstructionIdentity(sequence),7,8);
         }
+        geometry=anchor.Consume(geometry,decision.accepted,preview,safe,24,floatBackground);
+        ConstrainSubtitleCleanupToBacking(geometry);
         Assert::IsTrue(geometry.valid&&geometry.generatedCleanup.Valid());
         ++proofReads; // Native measurement/admission passes, not sample counts.
     }
@@ -290,10 +293,10 @@ TEST_CLASS(ReconstructionMotionTests) { public:
                     pixels.Fill(x,top+row,x+1,top+row+1,value);
                 }
             }
-            auto cue=std::make_unique<MeasuredReconstructionCue>();cue->Acquire(pixels,2);
+            auto cue=std::make_unique<MeasuredReconstructionCue>();
+            cue->floatBackground=floating;cue->Acquire(pixels,2);
             Assert::IsTrue(cue->geometry.generatedCleanupRowCount>1,
                 L"The regression must use native measured rounded row masks");
-            auto geometry=cue->geometry;geometry.extendToBar=!floating;
             auto g=std::make_unique<ReconstructionMotionGpu>();g->settings.mixer="mitchell_clamp";
             if(clearYellow) {
                 g->style.opacity=0;g->style.blurPixels=0;g->style.borderOpacity=0;
@@ -319,8 +322,8 @@ TEST_CLASS(ReconstructionMotionTests) { public:
             g->temporal.Clear();
             size_t draws=0;
             for(uint64_t sequence=2;sequence<=7;++sequence) {
-                if(sequence>2){cue->Advance(pixels,sequence);geometry=cue->geometry;geometry.extendToBar=!floating;}
-                g->Capture(pixels,sequence,&geometry);
+                if(sequence>2)cue->Advance(pixels,sequence);
+                g->Capture(pixels,sequence,&cue->geometry);
                 for(double pts:g->temporal.outputs) {
                     g->temporal.outputPts=pts;if(!g->temporal.CompositionOutputReady())continue;
                     const auto crop=g->mapped.crop;g->Draw();++draws;
