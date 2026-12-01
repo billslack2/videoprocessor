@@ -7,6 +7,7 @@
 class SubtitleDisplayedRecovery {
     using Seed=SubtitleBackedCueShadow::Seed;
     Seed seed{};
+    uint64_t replacementFor=0;
     ActivePictureFrameIdentity last{};
     static bool Inside(const SubtitleBoxRect& b,int x,int y) {
         return x>=b.left && x<b.right && y>=b.top && y<b.bottom;
@@ -23,14 +24,14 @@ class SubtitleDisplayedRecovery {
         }
         return changed;
     }
-    static bool ComparableGrid(const SubtitleInkSnapshot& old,const SubtitleInkSnapshot& cur) {
+    static bool ComparableGrid(const SubtitleInkSnapshot& old,const SubtitleInkSnapshot& cur,bool requirePaletteMatch=true) {
         if(old.width<1 || old.width>960 || old.height<1 || old.height>540 ||
             old.width!=cur.width || old.height!=cur.height || old.step<1 || old.step>8 ||
             old.step!=cur.step || old.sourceRows!=cur.sourceRows ||
             old.sourceRows.size()!=size_t(old.height) || !old.rawEvidenceComplete ||
             !old.paletteValid || !cur.paletteValid || !cur.rawEvidenceComplete ||
-            std::abs(old.inkU-cur.inkU)>32 || std::abs(old.inkV-cur.inkV)>32 ||
-            std::abs(old.inkFloor-cur.inkFloor)>48 || std::abs(old.blackLimit-cur.blackLimit)>12)return false;
+            (requirePaletteMatch && (std::abs(old.inkU-cur.inkU)>32 || std::abs(old.inkV-cur.inkV)>32 ||
+            std::abs(old.inkFloor-cur.inkFloor)>48 || std::abs(old.blackLimit-cur.blackLimit)>12)))return false;
         const size_t words=(size_t(old.width)*old.height+63)/64;
         return old.rawInk.size()==words && cur.rawInk.size()==words && old.ownedInk.size()==words &&
             cur.ownedInk.size()==words && old.blackBacking.size()==words && cur.blackBacking.size()==words;
@@ -80,14 +81,360 @@ class SubtitleDisplayedRecovery {
         }
         return false;
     }
+
+    // Locate the finite black card on this source from a blank horizontal
+    // margin above a bottom-crossing line. Require an independently visible
+    // top edge and matching dark-to-picture transitions on both sides.
+    bool CurrentCard(const AnalysisLumaSource& src,const SubtitleBoxRect& line,SubtitleBoxRect& card,
+        std::array<SubtitleBoxRect,96>& margins) const {
+        const auto& ink=*seed.ink;const int step=ink.step,h=line.bottom-line.top;
+        if(h<4*step || h>src.height/8 || line.top>=seed.bottom || line.bottom<=seed.bottom ||
+            line.right-line.left>src.width/2 || line.left<h || line.right+h>=src.width)return false;
+        const int first=(line.left-h)/step,end=(line.right+h+step-1)/step;
+        const int l=(line.left+step-1)/step-first,r=(line.right-1)/step-first;
+        if(end-first>960 || end-first<4 || r-l<8)return false;
+        std::array<AnalysisLumaSample,960> pixels;
+        std::array<int,96> lefts{},rights{};int count=0,edge=-1,brightAbove=0;
+        const int limit=(std::min)(64,(std::max)(16,ink.blackLimit+8));
+        auto dark=[&](const AnalysisLumaSample& p) {
+            return p.luma<=limit && std::abs(int(p.chromaU)-512)<=48 && std::abs(int(p.chromaV)-512)<=48;
+        };
+        for(int y=((line.top-1)/step)*step;y>=(std::max)(seed.top,line.top-h);y-=step) {
+            if(!src.SampleRow(y,first*step,step,pixels.data(),end-first))return false;
+            int darkInside=0;for(int x=l;x<=r;++x)darkInside+=dark(pixels[x]);
+            if(darkInside*100<(r-l+1)*97) {
+                if(count>=3 && darkInside*100<(r-l+1)*80){edge=y+step;brightAbove=r-l+1-darkInside;break;}
+                if(count)break;
+                continue;
+            }
+            int a=l,b=r;
+            while(a>=0 && dark(pixels[a]))--a;
+            while(b<end-first && dark(pixels[b]))++b;
+            if(a<0 || b>=end-first || a>=l-1 || b<=r+1 || count>=int(lefts.size()))return false;
+            lefts[count]=(first+a+1)*step;rights[count]=(first+b)*step;
+            margins[count]={lefts[count],y,rights[count],y+step};++count;
+        }
+        if(edge<0 || !brightAbove)return false;
+        auto median=[count](std::array<int,96> values){auto mid=values.begin()+count/2;
+            std::nth_element(values.begin(),mid,values.begin()+count);return *mid;};
+        const int left=median(lefts),right=median(rights);int consistent=0;
+        for(int i=0;i<count;++i)consistent+=std::abs(lefts[i]-left)<=3*step && std::abs(rights[i]-right)<=3*step;
+        if(consistent<3 || consistent*2<count)return false;
+        card={left,edge,right,seed.bottom};return true;
+    }
+
+    // Examine each new current component independently. A single centered
+    // character on a separate card is a possible companion; aggregating
+    // scenery and text into one overall extension rectangle loses this case.
+    bool NewBackedCompanion(const AnalysisLumaSource& src,const SubtitleInkSnapshot& cur,
+        const SubtitleBoxRect& line,const SubtitleBoxRect& card) const {
+        const auto& old=*seed.ink;const int step=cur.step,h=line.bottom-line.top;
+        const auto low=std::lower_bound(cur.sourceRows.begin(),cur.sourceRows.end(),line.top-5*h);
+        const auto stop=std::lower_bound(low,cur.sourceRows.end(),card.top);
+        const int top=int(low-cur.sourceRows.begin()),bottom=int(stop-cur.sourceRows.begin());
+        if(top>=bottom || size_t(bottom-top)*cur.width>131072)return true;
+        // The detector completes its configured edge-band search, which can
+        // leave reachable tall companions above those rows unread. Sample
+        // that bounded gap directly; zero bits there are not absence proof.
+        const int unknownTop=(std::max)(top,cur.rawTopEnd);
+        const int unknownBottom=(std::min)(bottom,cur.rawBottomStart<0?bottom:cur.rawBottomStart);
+        std::vector<uint8_t> gap;
+        if(unknownTop<unknownBottom) {
+            gap.resize(size_t(unknownBottom-unknownTop)*cur.width);
+            std::array<AnalysisLumaSample,960> row;
+            for(int y=unknownTop;y<unknownBottom;++y) {
+                if(!src.SampleRow(cur.sourceRows[y],0,step,row.data(),cur.width))return true;
+                for(int x=0;x<cur.width;++x) {
+                    const auto& q=row[x];
+                    const bool bright=q.luma>=old.inkFloor && std::abs(int(q.chromaU)-old.inkU)<=80 &&
+                        std::abs(int(q.chromaV)-old.inkV)<=80;
+                    gap[size_t(y-unknownTop)*cur.width+x]=bright?2:q.luma<=old.blackLimit+40?1:0;
+                }
+            }
+        }
+        const auto raw=[&](int x,int y) {
+            if(cur.Get(x,y))return true;
+            if(x<0 || x>=cur.width || y<unknownTop || y>=unknownBottom)return false;
+            const size_t at=size_t(y-unknownTop)*cur.width+x;
+            if(gap[at]!=2)return false;
+            for(int dx=-3;dx<=3;++dx)if(x+dx>=0 && x+dx<cur.width && gap[at+dx]==1)return true;
+            for(int dy=-3;dy<=3;++dy)if(y+dy>=unknownTop && y+dy<unknownBottom &&
+                gap[size_t(y+dy-unknownTop)*cur.width+x]==1)return true;
+            return false;
+        };
+        std::vector<uint8_t> seen(size_t(bottom-top)*cur.width);
+        std::vector<int> pixels;size_t samples=0,visited=0;
+        for(int y=top;y<bottom;++y)for(int x=0;x<cur.width;++x) {
+            const int start=(y-top)*cur.width+x;
+            if(seen[start] || !raw(x,y))continue;
+            seen[start]=1;pixels.assign(1,start);int l=x,r=x,t=y,b=y,added=0;
+            for(size_t n=0;n<pixels.size();++n) {
+                const int xx=pixels[n]%cur.width,yy=top+pixels[n]/cur.width;
+                if(++visited>24576)return true;
+                l=(std::min)(l,xx);r=(std::max)(r,xx);t=(std::min)(t,yy);b=(std::max)(b,yy);
+                added+=!old.Get(xx,yy);
+                for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx) {
+                    const int nx=xx+dx,ny=yy+dy;
+                    if(nx<0 || nx>=cur.width || ny<top || ny>=bottom)continue;
+                    const int next=(ny-top)*cur.width+nx;
+                    if(!seen[next] && raw(nx,ny)){seen[next]=1;pixels.push_back(next);}
+                }
+            }
+            const int height=cur.sourceRows[b]+step-cur.sourceRows[t],width=(r-l+1)*step;
+            if(!added || cur.sourceRows[b]+step<line.top-3*h || height*2<h || height>2*h ||
+                width>src.width*4/5 || pixels.size()<4 || (r+1)*step<line.left-2*h ||
+                l*step>line.right+2*h)continue;
+            // For a word or singleton already present in the scene, only new
+            // current bright cells can contradict the acquired cue. Check
+            // ink and whitespace against native current pixels, including
+            // inter-letter spaces. The detector's card model needs 80% dark.
+            int dark=0,count=0,core=0;
+            for(int sy=(std::max)(0,t-2);sy<=(std::min)(cur.height-1,b+2);++sy)
+                for(int sx=(std::max)(0,l-2);sx<=(std::min)(cur.width-1,r+2);++sx) {
+                    bool neighbor=false;
+                    for(int dy=-1;dy<=1 && !neighbor;++dy)for(int dx=-1;dx<=1;++dx)neighbor|=raw(sx+dx,sy+dy);
+                    if(neighbor && !raw(sx,sy))continue;
+                    if(++samples>32768)return true;
+                    AnalysisLumaSample q;if(!src.Sample(sx*step,cur.sourceRows[sy],q))return true;
+                    if(raw(sx,sy)){
+                        core+=q.luma>=old.inkFloor && std::abs(int(q.chromaU)-old.inkU)<=48 &&
+                            std::abs(int(q.chromaV)-old.inkV)<=48;
+                    } else {
+                        ++count;
+                        dark+=q.luma<=(std::min)(96,(std::max)(32,old.blackLimit+12)) && std::abs(int(q.chromaU)-512)<=48 &&
+                            std::abs(int(q.chromaV)-512)<=48;
+                    }
+                }
+            if(core && (count<8 || dark*100>=count*80)){
+                DEBUGLOG_ENHANCED("VP subtitle recovery reject: source=%llu reason=backed-companion xy=%d,%d extent=%d,%d counts=%d/%d/%d",
+                    last.acceptedSequence,l*step,cur.sourceRows[t],width,height,core,dark,count);
+                return true;
+            }
+        }
+        return false;
+    }
+    bool RecoverFiniteCurrentCard(const AnalysisLumaSource& src,SubtitleBoxObservation& c,bool& measured) const {
+        const auto& t=seed.cue;const auto& old=*seed.ink;const auto& cur=*c.ink;
+        auto reject=[&](const char* why,int x=0,int y=0){
+            DEBUGLOG_ENHANCED("VP subtitle recovery reject: source=%llu reason=finite-card-%s xy=%d,%d",c.identity.acceptedSequence,why,x,y);return false;
+        };
+        if(c.text.lineCount>1 || t.lineCount!=1 || !c.text.topSearchComplete ||
+            !c.text.bottomSearchComplete || !t.capturePanelMeasured || !t.nearBarEligible ||
+            !t.topSearchComplete || !t.bottomSearchComplete || !seed.verified.Valid() ||
+            !ComparableGrid(old,cur,false))return false;
+        const auto& line=t.lineBounds[0];SubtitleBoxRect card;
+        std::array<SubtitleBoxRect,96> margins{};
+        if(!CurrentCard(src,line,card,margins))return reject("unmeasured");
+        measured=true;
+        const int step=old.step;
+        const int first=(card.left+step-1)/step,last=(card.right-1)/step;
+        const int endY=(std::min)(c.height,seed.bottom+line.bottom-line.top);
+        if(last<first || (last-first+1)*(endY-card.top)/step>32768)return false;
+        std::array<AnalysisLumaSample,960> row;
+        auto ink=std::make_shared<SubtitleInkSnapshot>(cur);
+        ink->inkFloor=old.inkFloor;ink->blackLimit=old.blackLimit;ink->inkU=old.inkU;ink->inkV=old.inkV;
+        std::fill(ink->ownedInk.begin(),ink->ownedInk.end(),uint64_t{});
+        const int blackLimit=(std::min)(96,(std::max)(32,old.blackLimit+12));
+        for(int y=0;y<cur.height;++y) {
+            const int sy=cur.sourceRows[y];
+            if(sy<card.top || sy>=endY)continue;
+            if(!src.SampleRow(sy,first*step,step,row.data(),last-first+1))return false;
+            for(int x=first;x<=last;++x) {
+                const int sx=x*step;const auto& p=row[x-first];
+                const bool palette=std::abs(int(p.chromaU)-old.inkU)<=80 && std::abs(int(p.chromaV)-old.inkV)<=80;
+                const bool bright=palette && p.luma>=old.inkFloor;
+                const bool black=p.luma<=blackLimit && std::abs(int(p.chromaU)-512)<=48 && std::abs(int(p.chromaV)-512)<=48;
+                const bool nativeRow=Inside(line,sx,sy);
+                if(bright && !nativeRow) {
+                    // Row-specific visible edges follow the rounded top
+                    // corners; a median side cannot classify their exterior.
+                    bool exterior=false;
+                    if(sy<line.top)for(const auto& m:margins) {
+                        if(!m.Valid())break;
+                        if(sy>=m.top && sy<m.bottom){exterior=sx<m.left || sx>=m.right;break;}
+                    }
+                    if(exterior)continue;
+                    return reject("extra-ink",sx,sy);
+                } // new character/row on this card
+                const bool before=old.Get(x,y,true);
+                if(nativeRow && before!=bright) {
+                    bool nearby=false;
+                    for(int dy=-1;dy<=1 && !nearby;++dy)for(int dx=-1;dx<=1;++dx)
+                        nearby|=bright?old.Get(x+dx,y+dy,true):cur.Get(x+dx,y+dy);
+                    if(!nearby && !(before && palette && !black))return reject("changed-glyph",sx,sy);
+                }
+                const size_t bit=size_t(y)*cur.width+x,w=bit/64;const uint64_t mask=uint64_t{1}<<(bit%64);
+                const bool owned=nativeRow && (bright || (before && palette && !black));
+                ink->ownedInk[w]|=owned?mask:0;
+                // Native-fringe ownership is provisional until the final
+                // per-cell bright-core check on this source succeeds.
+                ink->rawInk[w]=(ink->rawInk[w]&~mask)|((bright || owned)?mask:0);
+                ink->blackBacking[w]=(ink->blackBacking[w]&~mask)|(black?mask:0);
+            }
+        }
+        if(NewBackedCompanion(src,cur,line,card))return reject("plausible-companion");
+        unsigned boundaryChecks=0;
+        const auto sceneBoundary=[&](int sx,int sy) {
+            // A sampled row one pixel outside the opposite bar can share
+            // the neighboring movie's resampling ramp. Prove dark beyond
+            // it, rising current luma toward picture, and a broad unbacked
+            // midtone field on BOTH sides. A black-backed caption fails.
+            if(sy!=seed.top-1 || sx<4*step || sx+4*step>=src.width || ++boundaryChecks>256)return false;
+            AnalysisLumaSample bar{},edge{},picture{};
+            if(!src.Sample(sx,sy-2,bar) || !src.Sample(sx,sy,edge) || !src.Sample(sx,sy+2,picture) ||
+                bar.luma>blackLimit || picture.luma<=edge.luma+16)return false;
+            int low=1024,high=0;
+            for(int dy : {1,1+step,1+2*step})for(int dx=-4;dx<=4;++dx) {
+                AnalysisLumaSample q;if(!src.Sample(sx+dx*step,sy+dy,q) || q.luma<=old.blackLimit+85)return false;
+                low=(std::min)(low,int(q.luma));high=(std::max)(high,int(q.luma));
+            }
+            return high-low>=64;
+        };
+        // No new mark may appear elsewhere in either encoded bar.
+        for(size_t w=0;w<cur.rawInk.size();++w) {
+            const uint64_t bits=cur.rawInk[w]&~old.rawInk[w];
+            if(!bits)continue;
+            for(int b=0;b<64;++b)if(bits&(uint64_t{1}<<b)) {
+                const int i=int(w*64)+b,x=i%cur.width,y=i/cur.width;
+                if(y>=cur.height)return false;
+                const int sy=cur.sourceRows[y];
+                if((sy<seed.top || sy>=seed.bottom) && !Inside(line,x*step,sy) &&
+                    !sceneBoundary(x*step,sy))return reject("bar-addition",x*step,sy);
+            }
+        }
+        return PublishCurrentRows(src,c,t,ink);
+    }
+    // When grouping retained every established row but also nominated a
+    // distant interior object, the union can fail its maximum-height check.
+    // Remove only a row outside the detector's own companion and bar reach.
+    // The remaining glyphs and backing must independently pass on THIS source.
+    bool RecoverCompleteCurrentRows(const AnalysisLumaSource& src,SubtitleBoxObservation& c) const {
+        const auto& t=seed.cue;const auto& old=*seed.ink;const auto& cur=*c.ink;
+        auto reject=[&](const char* why,int x=0,int y=0) {
+            DEBUGLOG_ENHANCED("VP subtitle recovery reject: source=%llu reason=current-row-%s xy=%d,%d",c.identity.acceptedSequence,why,x,y);return false;
+        };
+        if(!t.anchor.Valid() || !t.topSearchComplete || !t.bottomSearchComplete ||
+            !c.text.topSearchComplete || !c.text.bottomSearchComplete || !ComparableGrid(old,cur) ||
+            !t.capturePanelMeasured || !t.nearBarEligible || !seed.verified.Valid())return reject("context");
+        const int h=t.anchor.bottom-t.anchor.top;
+        int slots[3]{},matched=0,excluded=0;
+        for(int i=0;i<c.text.lineCount;++i) {
+            const auto& r=c.text.lineBounds[i];
+            if(!r.Valid())return reject("row-bounds");
+            if(matched<t.lineCount && SubtitleBoxLookahead::SameLine(t.lineBounds[matched],r,cur.step)) {
+                slots[matched++]=i;continue;
+            }
+            if(++excluded!=1 || r.top<=seed.top+seed.nearBar+2*h ||
+                r.bottom>=seed.bottom-seed.nearBar-2*h ||
+                !(r.bottom<t.anchor.top-3*h || r.top>t.anchor.bottom+3*h) ||
+                !(r.bottom<seed.verified.top || r.top>seed.verified.bottom))return reject("plausible-extra",r.top,r.bottom);
+        }
+        if(excluded!=1 || matched!=t.lineCount)return reject("slot-count");
+        auto text=t;
+        auto ink=std::make_shared<SubtitleInkSnapshot>(cur);
+        std::fill(ink->ownedInk.begin(),ink->ownedInk.end(),uint64_t{});
+        for(int i=0;i<matched;++i) {
+            const auto& line=c.text.lineBounds[slots[i]];
+            // Recover the full current native row, including independently
+            // measured interior components and punctuation.
+            const auto first=std::lower_bound(cur.sourceRows.begin(),cur.sourceRows.end(),line.top);
+            const auto last=std::lower_bound(first,cur.sourceRows.end(),line.bottom);
+            const int left=(std::max)(0,line.left/cur.step),right=(std::min)(cur.width,(line.right+cur.step-1)/cur.step);
+            for(auto it=first;it!=last;++it)for(int x=left;x<right;++x) {
+                const int y=int(it-cur.sourceRows.begin());
+                const bool before=old.Get(x,y,true),now=cur.Get(x,y,true);
+                if(before!=now) {
+                    const auto& opposite=now?old:cur;bool attached=false;
+                    for(int dy=-1;dy<=1 && !attached;++dy)for(int dx=-1;dx<=1;++dx)
+                        attached|=opposite.Get(x+dx,y+dy,true);
+                    if(!attached)return reject("detached-change",x*cur.step,*it);
+                }
+                if(now){const size_t bit=size_t(y)*cur.width+x;ink->ownedInk[bit/64]|=uint64_t{1}<<(bit%64);}
+            }
+            text.lineBounds[i]=line;
+        }
+        return PublishCurrentRows(src,c,text,ink);
+    }
+    bool PublishCurrentRows(const AnalysisLumaSource& src,SubtitleBoxObservation& c,SubtitleBoxResult current,
+        const std::shared_ptr<SubtitleInkSnapshot>& ink) const {
+        const auto& t=seed.cue;auto observation=c;auto& text=observation.text;text=std::move(current);
+        text.cue=0;text.held=false;text.revised=false;text.confirmationPending=false;text.observations=0;
+        text.provenSourcePanel={};text.cleanupEstimate={};text.cleanupEstimateSamples=0; text.cleanupEstimateContext={};
+        text.cleanupEstimateGeneration=text.cleanupEstimateSource=0;text.cleanupEstimateReason="none";text.panelTopEdges={};
+        const auto proof=ProveCurrentSubtitleGlyphBacking(src,text,ink.get(),64000,true);
+        if(!proof.accepted){DEBUGLOG_ENHANCED("VP subtitle recovery reject: source=%llu reason=publish-%s xy=%d,%d",c.identity.acceptedSequence,proof.reason,proof.mismatchX,proof.mismatchY);return false;}
+        observation.ink=ink;observation.continuityEvidence.reset();
+        auto reference=observation;reference.identity=seed.identity;reference.ink=seed.ink;reference.text=t;
+        SubtitleBoxLookahead::InkMatchDiagnostics comparison;
+        if(!SubtitleBoxLookahead::ConfidentSameInk(reference,observation,&comparison) || !comparison.backingConfirmed){
+            DEBUGLOG_ENHANCED("VP subtitle recovery reject: source=%llu reason=compare-%s xy=%d,%d",c.identity.acceptedSequence,comparison.reason,comparison.minimumCoverage,comparison.maximumDifference);return false;
+        }
+        // A cue match preserves placement. Its current raw fingerprint must
+        // still describe this source when Smooth Motion tests a cue boundary.
+        text.signature={};text.anchorSignature={};text.lineSignatures={};
+        auto unpadded=text.lineBounds[0];
+        for(int i=1;i<text.lineCount;++i) {
+            const auto& l=text.lineBounds[i];
+            unpadded={(std::min)(unpadded.left,l.left),(std::min)(unpadded.top,l.top),
+                (std::max)(unpadded.right,l.right),(std::max)(unpadded.bottom,l.bottom)};
+        }
+        const auto bucket=[](int value,int low,int high,int bins){
+            return (std::min)(bins-1,(value-low)*bins/(high-low));
+        };
+        for(int i=0;i<text.lineCount;++i) {
+            const auto& line=text.lineBounds[i];
+            std::array<uint16_t,1024> samples{},cores{};
+            const bool anchor=SubtitleBoxLookahead::SameLine(t.anchor,line,ink->step);
+            if(anchor)text.anchor=line;
+            const auto start=std::lower_bound(ink->sourceRows.begin(),ink->sourceRows.end(),line.top);
+            const auto last=std::lower_bound(start,ink->sourceRows.end(),line.bottom);
+            for(auto row=start;row!=last;++row)for(int x=(line.left+ink->step-1)/ink->step;x*ink->step<line.right;++x) {
+                const int sx=x*ink->step,sy=*row;
+                const int bx=bucket(sx,line.left,line.right,64),by=bucket(sy,line.top,line.bottom,16);
+                const int cell=64*by+bx;++samples[cell];
+                if(!ink->Get(x,int(row-ink->sourceRows.begin()),true))continue;
+                ++cores[cell];
+                if(anchor)text.anchorSignature[by]|=uint64_t{1}<<bx;
+                text.signature[bucket(sy,unpadded.top,unpadded.bottom,16)]|=
+                    uint64_t{1}<<bucket(sx,unpadded.left,unpadded.right,64);
+            }
+            for(size_t j=0;j<samples.size();++j)if(samples[j])
+                text.lineSignatures[i][j]=uint8_t((255*cores[j]+samples[j]/2)/samples[j]);
+        }
+        text.diagnosticComponentCount=c.text.diagnosticComponentCount;
+        const auto clip=[&](const SubtitleBoxRect& r) {
+            const auto& v=proof.verifiedBounds;
+            const SubtitleBoxRect b{(std::max)(r.left,v.left),(std::max)({r.top,v.top,c.pictureTop}),
+                (std::min)(r.right,v.right),(std::min)({r.bottom,v.bottom,c.pictureBottom})};
+            return b.Valid()?b:SubtitleBoxRect{};
+        };
+        text.sourcePanel=clip(t.sourcePanel);text.capturePanel=clip(t.capturePanel);
+        for(int i=0;i<text.lineCount;++i) {
+            text.linePanels[i]=clip(t.linePanels[i]);text.lineCapturePanels[i]=clip(t.lineCapturePanels[i]);
+        }
+        text.diagnosticReason="displayed-cue-current-pixels";observation.glyphLocalProofReason=text.diagnosticReason;
+        observation.glyphLocalVerifiedBounds=proof.verifiedBounds;observation.glyphLocalBlackFloor=proof.blackFloor;
+        observation.glyphSupportIdentity=c.identity;observation.glyphSupportPolicy=c.policyGeneration;
+        observation.glyphSupportContinuity=c.continuityGeneration;observation.glyphSupportTop=c.pictureTop;
+        observation.glyphSupportBottom=c.pictureBottom;
+        const bool top=t.anchor.top+t.anchor.bottom<c.pictureTop+c.pictureBottom;
+        observation.glyphLocalTop=!c.sharedNativePhysicalSupport && top;
+        observation.glyphLocalBottom=!c.sharedNativePhysicalSupport && !top;
+        c=std::move(observation);return true;
+    }
+
 public:
-    void Learn(const Seed& s) {seed=s;last={};}
+    void Learn(const Seed& s) {seed=s;last={};replacementFor=0;}
     bool Apply(const AnalysisLumaSource& src,SubtitleBoxObservation& c,double fps) {
-        if(!seed.ink)return false;
+        if(!seed.ink) {
+            if(replacementFor && SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(c))
+                c.displayedSeedReplacementFor=replacementFor;
+            return false;
+        }
         const auto& a=seed.identity;const auto& b=c.identity;
         const auto& old=*seed.ink;
         auto reject=[&](const char* reason,int row=-1,int x=-1,int y=-1,int value=-1,int reference=-1){
-            DebugLog::Log("VP subtitle recovery reject: generation=%llu source=%llu source_frame=%llu seed=%llu cue=%llu prior_rows=%d full_rows=%d reason=%s row_index=%d xy=%d,%d measured=%d reference=%d",
+            DEBUGLOG_ENHANCED("VP subtitle recovery reject: generation=%llu source=%llu source_frame=%llu seed=%llu cue=%llu prior_rows=%d full_rows=%d reason=%s row_index=%d xy=%d,%d measured=%d reference=%d",
                 b.transportGeneration,b.acceptedSequence,b.sourceFrameNumber,a.acceptedSequence,seed.cue.cue,seed.cue.lineCount,c.text.lineCount,reason,row,x,y,value,reference);
             return false;
         };
@@ -126,13 +473,26 @@ public:
                     changedOwnership=(old.ownedInk[i]&~c.ink->rawInk[i])!=0 ||
                         (c.ink->ownedInk[i]&~old.ownedInk[i])!=0;
             }
-            if(c.text.lineCount!=t.lineCount || changedOwnership)seed={};
+            if(c.text.lineCount!=t.lineCount || changedOwnership) {
+                replacementFor=seed.identity.acceptedSequence;c.displayedSeedReplacementFor=replacementFor;
+                DEBUGLOG_ENHANCED("VP subtitle recovery reject: source=%llu reason=retire-current-grouping seed=%llu changed_ownership=%d",
+                    c.identity.acceptedSequence,replacementFor,changedOwnership);
+                seed={};
+            }
             return false;
         }
         const bool extraRow=c.text.lineCount==t.lineCount+1 && !c.text.detected &&
             c.text.diagnosticReason && std::strcmp(c.text.diagnosticReason,"unbounded-current-cue")==0;
+        const bool localWorkLimit=!c.text.detected && c.text.lineCount==t.lineCount+1 &&
+            c.text.diagnosticReason && std::strcmp(c.text.diagnosticReason,"local-work-limit")==0;
+        if((extraRow || localWorkLimit) && RecoverCompleteCurrentRows(src,c))return true;
         const bool missingCard=!c.text.detected && !c.text.lineCount && c.text.diagnosticReason &&
             std::strcmp(c.text.diagnosticReason,"card-background-not-dark")==0;
+        if(!strong || contracted) {
+            bool measured=false;
+            if(RecoverFiniteCurrentCard(src,c,measured))return true;
+            if(measured)return false; // A contradicted finite card cannot authorize a weaker legacy path.
+        }
         const bool strict=extraRow || missingCard || contracted;
         if(c.text.lineCount>t.lineCount && !extraRow)return reject("additional-row");
         if(strict) {

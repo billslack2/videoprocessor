@@ -1043,6 +1043,131 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
             }
         }
     }
+    TEST_METHOD(FiniteCrossingCardRecapturesCurrentGlyphsAndRejectsChangedText) {
+        for(int variant=0;variant<10;++variant) {
+            auto f=std::make_unique<TerminalCrossingFixture>();
+            f->Fill(0,0,f->Width,f->Height,12);
+            f->Fill(0,276,3840,1884,180);
+            f->Fill(1650,1784,2184,1884,12);
+            const auto letter=[&](int x,int y) {
+                f->Fill(x,y,x+32,y+96,568);f->Fill(x+8,y+8,x+24,y+88,12);
+            };
+            for(int j=0;j<8;++j)letter(1708+52*j,1824);
+            SubtitleMeasurementSampler sampler;
+            std::array<SubtitleBoxObservation,3> acquired;
+            for(int i=0;i<3;++i)acquired[i]=sampler.Measure(f->Source(),f->Key(100+i),{},24);
+            auto p=SubtitleBoxLookahead::Resolve(acquired.data(),3,11,21);
+            SubtitleBoxPresentation tracker;const auto text=tracker.Consume(p,250,1000./24);
+            SubtitleCutPastePresentation cutter;
+            SubtitleLayoutAnchor anchor;
+            const SubtitleBoxPadding padding{75,35,25};
+            auto draw=[&](const SubtitleBoxPreview& preview,const SubtitleBoxResult& cue) {
+                auto move=cutter.Consume(cue,preview,padding,10);
+                move=ApplySubtitleTextReduction(FitSubtitleToVisiblePicture(move,{0,276,3840,1884},10),30,padding,true,false);
+                move=anchor.Consume(move,cue,preview,padding,10,false);
+                ConstrainSubtitleCleanupToBacking(move);return move;
+            };
+            const auto originalMove=draw(p,text);
+            Assert::IsTrue(originalMove.valid);
+            for(int j=1;j<3;++j) {
+                const auto q=SubtitleBoxLookahead::Resolve(&acquired[j],3-j,11,21);
+                Assert::IsTrue(draw(q,tracker.Consume(q,250,1000./24)).valid);
+            }
+            SubtitleBackedCueShadow::Seed seed;
+            Assert::IsTrue(SubtitleBackedCueShadow::ExtractAccepted(p,text,seed));
+            SubtitleDisplayedRecovery recovery;recovery.Learn(seed);
+            // Change the picture while retaining the separately measured dark card.
+            f->Fill(850,1600,920,1640,568);
+            if(variant==1)f->Fill(1708,1824,1740,1920,12); // erase an acquired letter
+            if(variant==2)f->Fill(2104,1888,2116,1900,568); // appended punctuation on the card
+            if(variant==3){ // separate valid companion; the original line remains intact
+                f->Fill(1720,1596,2116,1736,12);
+                for(int j=0;j<6;++j)letter(1770+48*j,1620);
+            }
+            if(variant==4){ // just one tall centered character on a separate card
+                f->Fill(1832,1540,2000,1688,12);letter(1900,1570);
+            }
+            if(variant==7){ // a reachable singleton above the ordinary near-bar search
+                f->Fill(1832,1460,2000,1580,12);letter(1900,1476);
+            }
+            if(variant==5)f->Fill(1850,224,1874,248,568); // opposite actual bar addition
+            if(variant==6)f->Fill(1650,1760,2184,1814,180); // the upper edge loses its opaque margin
+            if(variant==8)f->Fill(1740,1860,1744,1864,568); // attached current punctuation
+            if(variant==9)f->Fill(1600,1136,2100,1232,568); // distant moving picture detail
+            auto current=sampler.Measure(f->Source(),f->Key(103),{},24);
+            const auto currentLine=current.text.lineBounds[0];
+            current.text={};current.text.topSearchComplete=current.text.bottomSearchComplete=true;
+            current.text.diagnosticReason="card-background-not-dark";
+            current.sharedProbeDetected=current.sharedNativePhysicalSupport=current.glyphLocalTop=current.glyphLocalBottom=false;
+            current.glyphLocalVerifiedBounds={};current.glyphSupportIdentity={};
+            if(variant==9) {
+                current.text.lineBounds[0]={1600,1136,2100,1232};
+                current.text.lineBounds[1]=currentLine;current.text.lineCount=2;
+                current.text.diagnosticReason="local-work-limit";
+            }
+            const bool recovered=recovery.Apply(f->Source(),current,24);
+            if(variant==8 && recovered) {
+                const auto row=std::lower_bound(current.ink->sourceRows.begin(),current.ink->sourceRows.end(),1860);
+                Assert::IsTrue(row!=current.ink->sourceRows.end() && *row==1860);
+                Assert::IsTrue(current.ink->Get(1740/current.ink->step,int(row-current.ink->sourceRows.begin()),true));
+            } else if(variant!=8) Assert::IsTrue(recovered==(variant==0 || variant==9));
+            if(recovered) {
+                Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(current));
+                Assert::IsTrue(SameAnalysisFrameIdentity(current.identity,current.glyphSupportIdentity));
+                Assert::IsTrue(SubtitleBoxLookahead::SameLine(current.text.lineBounds[0],text.lineBounds[0],0));
+                AttachCanonicalSubtitleContinuityInk(current,f->Source());
+                const auto preview=SubtitleBoxLookahead::Resolve(&current,1,11,21);
+                for(int repeat=0;repeat<3;++repeat) {
+                    const auto result=tracker.Consume(preview,250,repeat?1000./60:1000./24);
+                    Assert::AreEqual(text.cue,result.cue);
+                    const auto move=draw(preview,result);
+                    Assert::IsTrue(move.valid);
+                    Assert::IsTrue(SubtitleBoxLookahead::SameLine(originalMove.destination,move.destination,0));
+                    Assert::AreEqual(originalMove.glyphTranslateX,move.glyphTranslateX);
+                    Assert::AreEqual(originalMove.glyphTranslateY,move.glyphTranslateY);
+                }
+            }
+        }
+    }
+    TEST_METHOD(FreshRetiredSeedPublishesOnceInsideNormalDedupWindow) {
+        if(!SubtitleMeasurementWorker::BackedShadowEnabled()) {
+            Logger::WriteMessage("Mailbox integration requires the isolated backed-shadow or stroke trial.");return;
+        }
+        auto f=std::make_unique<TerminalCrossingFixture>();
+        SubtitleMeasurementSampler sampler;SubtitleMeasurementWorker worker;
+        std::array<SubtitleBoxObservation,3> input;
+        for(int i=0;i<3;++i)input[i]=sampler.Measure(f->Source(),f->Key(100+i),{},24);
+        SubtitleBoxPresentation tracker;
+        auto first=SubtitleBoxLookahead::Resolve(input.data(),3,11,21);
+        auto accepted=tracker.Consume(first,250,1000./24);
+        worker.PublishBackedShadowSeed(first,accepted);
+        Assert::AreEqual(uint64_t(1),worker.TakeDiagnostics().shadowPublished);
+        worker.Submit(input[0],[&](SubtitleMeasurementSampler&,const SubtitleBarTrackingReference&){return input[0];});
+        SubtitleBoxObservation ready;
+        const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+        while(!worker.TryRead(input[0],ready) && std::chrono::steady_clock::now()<until)std::this_thread::yield();
+        Assert::IsTrue(ready.analyzed);
+        auto next=SubtitleBoxLookahead::Resolve(&input[1],2,11,21);
+        accepted=tracker.Consume(next,250,1000./24);
+        next.current.displayedSeedReplacementFor=99;
+        worker.PublishBackedShadowSeed(next,accepted);
+        Assert::AreEqual(uint64_t(0),worker.TakeDiagnostics().shadowPublished);
+        next.current.displayedSeedReplacementFor=100;
+        const auto reason=next.current.text.diagnosticReason;
+        next.current.text.diagnosticReason="displayed-cue-current-pixels";
+        worker.PublishBackedShadowSeed(next,accepted);
+        Assert::AreEqual(uint64_t(0),worker.TakeDiagnostics().shadowPublished);
+        next.current.text.diagnosticReason=reason;
+        worker.PublishBackedShadowSeed(next,accepted);
+        Assert::AreEqual(uint64_t(1),worker.TakeDiagnostics().shadowPublished);
+        worker.PublishBackedShadowSeed(next,accepted);
+        auto third=SubtitleBoxLookahead::Resolve(&input[2],1,11,21);
+        third.current.displayedSeedReplacementFor=100;
+        worker.PublishBackedShadowSeed(third,tracker.Consume(third,250,1000./24));
+        const auto counts=worker.TakeDiagnostics();
+        Assert::AreEqual(uint64_t(0),counts.shadowPublished);
+        Assert::AreEqual(uint64_t(0),counts.shadowMailboxDrops);
+    }
     TEST_METHOD(VerifiedWidthContractionKeepsEstablishedCapture) {
         char* value=nullptr; size_t length=0;
         _dupenv_s(&value,&length,"VP_NATIVE_ORBIT_REPLAY");

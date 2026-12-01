@@ -436,6 +436,48 @@ public:
             auto caption=std::make_shared<SubtitleBoxObservation>(*result.publishedGuardCaption);
             m_guardBackingPadding.Apply(source,*caption);result.publishedGuardCaption=std::move(caption);
         }
+        // Keep punctuation ownership local to reconstruction. The independent
+        // native/AR results and cleanup estimates above have already completed.
+        if(result.sharedNativeGeometry && !result.inspectionCandidateUsed && result.sharedProbeDetected &&
+            result.scriptHint==SubtitleScriptHint::Latin && result.text.topSearchComplete && result.text.bottomSearchComplete &&
+            !result.text.detected && !result.text.workLimit && !result.text.held && result.ink &&
+            result.sharedPicture.AvailableFor(result.identity,result.width,result.height) &&
+            std::strcmp(result.glyphLocalProofReason,"unowned-local-pixel-not-dark")==0) {
+            size_t samples=0;
+            const int x=result.glyphLocalMismatchX,y=result.glyphLocalMismatchY;
+            const bool soft=result.glyphLocalMismatchLuma<result.ink->inkFloor;
+            SubtitleLocalGlyphRepairs repairs;
+            const bool softCandidate=soft && (IsolatedCurrentBackingNoise(source,result.text,*result.ink,x,y,samples,1114) ||
+                ConnectedCurrentGlyphFringe(source,result.text,*result.ink,x,y,samples,1114));
+            if(!softCandidate)repairs.dashInk=CurrentInfixDashInk(source,result.text,*result.ink,x,y,samples,3162);
+            if(repairs.dashInk || softCandidate) {
+                auto current=result.text;current.detected=true;
+                const auto proof=ProveCurrentSubtitleGlyphBacking(source,current,
+                    repairs.dashInk?repairs.dashInk.get():result.ink.get(),64000-samples,false,false,&repairs);
+                if(proof.accepted) {
+                    const bool dash=bool(repairs.dashInk);
+                    if(dash)result.ink=std::move(repairs.dashInk);
+                    result.text.detected=true;
+                    if(repairs.connectedFringe) {
+                        result.text.diagnosticReason="current-stroke-fringe";
+                        result.glyphLocalProofReason="current-stroke-fringe-backing";
+                    } else if(repairs.isolatedBacking && !dash) {
+                        result.text.diagnosticReason="current-card-noise";
+                        result.glyphLocalProofReason="current-card-noise-backing";
+                    } else {
+                        result.text.diagnosticReason="current-infix-dash";
+                        result.glyphLocalProofReason="current-infix-dash-backing";
+                    }
+                    result.glyphLocalVerifiedBounds=proof.verifiedBounds;result.glyphLocalBlackFloor=proof.blackFloor;
+                    result.glyphSupportIdentity=result.identity;result.glyphSupportPolicy=result.policyGeneration;
+                    result.glyphSupportContinuity=result.continuityGeneration;
+                    result.glyphSupportTop=result.pictureTop;result.glyphSupportBottom=result.pictureBottom;
+                    result.glyphLocalTop=current.anchor.top+current.anchor.bottom<result.pictureTop+result.pictureBottom;
+                    result.glyphLocalBottom=!result.glyphLocalTop;
+                    result.glyphLocalMismatchX=result.glyphLocalMismatchY=result.glyphLocalMismatchLuma=-1;
+                }
+            }
+        }
         if(m_strokeEnabled)m_stroke.Compare(source,result);
         m_cueRecovery.Apply(source,result,fps);
         if(m_displayedEnabled && m_displayed.Apply(source,result,fps)) {
@@ -531,6 +573,7 @@ public:
            m_shadowLastNear==seed.nearBar && m_shadowLastOptimization==seed.optimization &&
            m_shadowLastScript==int(seed.script) && m_shadowLastStride==seed.stride &&
            m_shadowLastWidth==seed.width && m_shadowLastHeight==seed.height &&
+           !(preview.current.displayedSeedReplacementFor==m_shadowLastSequence && id.acceptedSequence>m_shadowLastSequence && !seed.recovered) &&
            id.acceptedSequence>=m_shadowLastSequence && id.acceptedSequence-m_shadowLastSequence<16u*seed.stride)return;
         std::unique_lock<std::mutex> lock(m_shadowMutex,std::try_to_lock);
         if(!lock.owns_lock() || m_shadowPending) {
@@ -812,6 +855,8 @@ private:
             if (!SubtitleBoxLookahead::RebindIndependentPicture(candidate,key.sharedPicture)) {
                 if(reconstructionRevision && SubtitleBoxLookahead::CanDrawInspectedCaption(candidate,key,reconstructionRevision))
                     inspected=i;
+                else if(reconstructionRevision && SubtitleBoxLookahead::CanInspectPreviouslyMeasuredCaption(candidate,key,reconstructionRevision))
+                    inspected=i;
                 // The post-publication read can select a completed alternate
                 // even when the caller never received the old shared preview.
                 // Prefer a ready scan requested on the published planes.
@@ -875,7 +920,15 @@ private:
             return true;
         }
         if(inspected!=m_ready.end()) {
-            out=*inspected; // Keep inspectionCandidateUsed and the original, unavailable shared snapshot.
+            out=*inspected;
+            if(!out.inspectionCandidateUsed) {
+                out.sharedPicture=key.sharedPicture;
+                out.inspectionCandidateUsed=true;
+                out.pictureAuthorityUnavailableForMeasurement=true;
+                out.barAuthority=false;
+                out.independentBarAnalysis=false;
+                out.barEvidence={};
+            }
             out.subtitleArProof={};out.subtitleArDarkness={};out.barStripClearance={};
             out.publishedPictureCaption.reset();out.publishedGuardCaption.reset();out.guardScanHint.reset();
             Trace(out,"worker-read","exact-inspected-caption");

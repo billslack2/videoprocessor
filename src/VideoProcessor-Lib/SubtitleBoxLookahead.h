@@ -133,6 +133,7 @@ struct SubtitleBoxObservation
     uint64_t policyGeneration = 0, continuityGeneration = 0;
     bool analysisRefresh = false; // Cheap worker fingerprint continuation, not a full scan.
     bool pendingRefresh = false; // Current native pixels revalidated while worker is pending.
+    uint64_t displayedSeedReplacementFor=0; // Retired nomination, never drawing or reset authority.
     // The scan used only this exact frame's physical-bar extraction because
     // no usable shared presentation authority was available at measurement
     // time. This is distinct from independentBarAnalysis: even a negative or
@@ -395,6 +396,21 @@ namespace SubtitleBoxLookahead
                 (observation.sharedNativePhysicalSupport && observation.barAuthority && observation.barEvidence.available &&
                  observation.barEvidence.top>0 && observation.barEvidence.bottom<observation.height));
     }
+    inline bool HasMatchingPositiveCaptionForInspection(const SubtitleBoxObservation& measured,
+        const SubtitleBoxObservation& request)
+    {
+        const auto& id=request.identity;
+        const auto& text=measured.text;
+        return SameAnalysisFrameIdentity(measured.identity,id) && measured.width==request.width && measured.height==request.height &&
+            measured.policyGeneration==request.policyGeneration && measured.continuityGeneration==request.continuityGeneration &&
+            measured.analysisStride==request.analysisStride && measured.scriptHint==request.scriptHint &&
+            measured.nearBarDistance==request.nearBarDistance && measured.optimizationMode==request.optimizationMode &&
+            !measured.discontinuity && !request.discontinuity && !measured.cadenceSkipped && !request.cadenceSkipped &&
+            !measured.barTrackingAuthority && !measured.hasBarTrackingReference && !measured.currentAnchorUsesTrackedEdge &&
+            measured.sharedProbeDetected && !measured.sharedProbeWorkLimit && !text.confirmationPending &&
+            text.nearBarEligibilityMeasured && text.nearBarEligible && text.topSearchComplete && text.bottomSearchComplete &&
+            text.lineCount>=1 && text.lineCount<=3 && text.bounds.Valid() && HasCurrentSharedGlyphSupport(measured);
+    }
     // A full nominated scan can already own this exact frame's glyphs. When
     // the same native geometry becomes available, reconstruction may consume
     // the original observation, with its inspection-only provenance intact.
@@ -404,7 +420,6 @@ namespace SubtitleBoxLookahead
         const auto& hint=measured.sharedPicture.inspectionCandidate;
         const auto& shared=request.sharedPicture;
         const auto& id=request.identity;
-        const auto& text=measured.text;
         if(!nativeRevision || !measured.inspectionCandidateUsed || !measured.pictureAuthorityUnavailableForMeasurement ||
             hint.nativeGeometryRevision!=nativeRevision || hint.discardedBottomOnly ||
             !hint.AvailableFor(id,request.width,request.height,request.policyGeneration,request.continuityGeneration) ||
@@ -414,15 +429,29 @@ namespace SubtitleBoxLookahead
         const auto& bounds=shared.bounds;
         return hint.bounds.left==bounds.left && hint.bounds.right==bounds.right &&
             hint.bounds.top==bounds.top && hint.bounds.bottom==bounds.bottom &&
-            SameAnalysisFrameIdentity(measured.identity,id) && measured.width==request.width && measured.height==request.height &&
-            measured.policyGeneration==request.policyGeneration && measured.continuityGeneration==request.continuityGeneration &&
-            measured.analysisStride==request.analysisStride && measured.scriptHint==request.scriptHint &&
-            measured.nearBarDistance==request.nearBarDistance && measured.optimizationMode==request.optimizationMode &&
-            !measured.discontinuity && !request.discontinuity && !measured.cadenceSkipped && !request.cadenceSkipped &&
-            !measured.barTrackingAuthority && !measured.hasBarTrackingReference && !measured.currentAnchorUsesTrackedEdge &&
-            measured.sharedProbeDetected && !measured.sharedProbeWorkLimit && !text.confirmationPending &&
-            text.nearBarEligibilityMeasured && text.nearBarEligible && text.topSearchComplete && text.bottomSearchComplete &&
-            text.lineCount>=1 && text.lineCount<=3 && text.bounds.Valid() && HasCurrentSharedGlyphSupport(measured);
+            HasMatchingPositiveCaptionForInspection(measured,request);
+    }
+    // The worker may finish before presentation temporarily loses the shared
+    // snapshot. The nomination can consume only exact-source local glyph proof
+    // on the same planes. Downgrade the returned view to inspection authority.
+    inline bool CanInspectPreviouslyMeasuredCaption(const SubtitleBoxObservation& measured,
+        const SubtitleBoxObservation& request, uint64_t nativeRevision)
+    {
+        const auto& id=request.identity;
+        const auto& hint=request.sharedPicture.inspectionCandidate;
+        const auto& shared=measured.sharedPicture;
+        const auto& bounds=shared.bounds;
+        return nativeRevision && nativeRevision==hint.nativeGeometryRevision && !hint.discardedBottomOnly &&
+            hint.AvailableFor(id,request.width,request.height,request.policyGeneration,request.continuityGeneration) &&
+            request.sharedPicture.required && !request.sharedPicture.AvailableFor(id,request.width,request.height) &&
+            !shared.inspectionCandidate.valid && !measured.pictureAuthorityUnavailableForMeasurement &&
+            !measured.inspectionCandidateUsed && shared.AvailableFor(id,request.width,request.height) &&
+            shared.identity.acceptedSequence && shared.identity.acceptedSequence<=hint.originIdentity.acceptedSequence &&
+            bounds.trustedBarAxes==ActivePictureBounds::BarAxes::TOP_BOTTOM &&
+            bounds.left==hint.bounds.left && bounds.right==hint.bounds.right &&
+            bounds.top==hint.bounds.top && bounds.bottom==hint.bounds.bottom &&
+            !measured.sharedNativePhysicalSupport && (measured.glyphLocalTop!=measured.glyphLocalBottom) &&
+            measured.sharedProbeAttempted && HasMatchingPositiveCaptionForInspection(measured,request);
     }
     inline bool GuardHintMatchesCurrentPhysical(const SubtitleGuardScanHint& hint,
         const SubtitleBoxObservation& current,int top,int bottom)

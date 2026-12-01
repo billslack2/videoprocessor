@@ -2,6 +2,7 @@
 #include "CppUnitTest.h"
 #include <SubtitleCutPaste.h>
 #include "SubtitleCurrentExtractionFixture.h"
+#include "SubtitleTerminalCrossingFixture.h"
 #include <SubtitleTemporalFill.h>
 #include <SubtitleCutPasteShader.h>
 #include <SubtitleBackingLip.h>
@@ -29,6 +30,129 @@ using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
 namespace Tests {
 TEST_CLASS(SubtitleCutPasteTests) {
+    TEST_METHOD(CurrentNativeFringeNeedsOwnedCoreAndSparseBackingNoiseStaysUnowned) {
+        constexpr int x=1884,y=1868; // just outside a substantial glyph's right edge
+        for(int variant=0;variant<11;++variant) {
+            TerminalCrossingFixture f;
+            f.Fill(1200,1630,2700,1790,12);
+            if(variant<3) {
+                // The grid sees a dim tip. Between taps the stroke joins an
+                // already owned current core without crossing black pixels.
+                f.Fill(x-8,y+1,x-2,y+4,568);
+                f.Fill(x-5,y,x+1,y+1,128);
+                if(variant==1)f.Fill(x-2,y,x,y+1,12);
+                if(variant==2)for(int yy=y;yy<y+4;++yy)f.SetUV(x-2,yy,670,440);
+            } else {
+                f.SetY(x,y,48);
+                if(variant==4)f.Fill(x,y,x+3,y+1,48); // exceeds the native collar
+                if(variant==5)f.SetY(x+8,y,48); // two independent impulses
+                if(variant==6)f.SetUV(x,y,560,480);
+                if(variant==7)f.SetY(x,y,128); // isolated grey UI
+                if(variant==8)f.SetY(x,y,568); // a bright punctuation core
+                if(variant==9)f.Fill(x,y,x+2,y+1,63); // excess energy
+                if(variant==10)f.Fill(0,1650,3840,1950,12); // real blank
+            }
+            auto key=f.Key(500+variant);key.sharedPicture.bounds.bottom=1902;
+            SubtitleMeasurementSampler worker;
+            const auto current=worker.Measure(f.Source(),key,{},23.976);
+            const bool fringe=std::strcmp(current.glyphLocalProofReason,"current-stroke-fringe-backing")==0;
+            const bool noise=std::strcmp(current.glyphLocalProofReason,"current-card-noise-backing")==0;
+            Assert::AreEqual(variant==0,fringe);
+            Assert::AreEqual(variant==3,noise);
+            if(fringe || noise) {
+                Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(current));
+                Assert::IsFalse(current.ink->Get(x/4,y/4,true));
+                Assert::AreEqual(1902,current.pictureBottom);
+                size_t samples=0;
+                Assert::IsFalse(ConnectedCurrentGlyphFringe(f.Source(),current.text,*current.ink,x,y,samples,24));
+                Assert::IsFalse(IsolatedCurrentBackingNoise(f.Source(),current.text,*current.ink,x,y,samples,24));
+                if(noise) {
+                    size_t inspected=0;
+                    Assert::IsFalse(IsolatedCurrentBackingNoise(f.Source(),current.text,*current.ink,x+1,y,inspected,25));
+                    Assert::AreEqual(size_t(25),inspected); // nearby noise cannot nominate a dark center
+                }
+                Assert::AreEqual(size_t(0),samples);
+            } else if(variant!=8) {
+                Assert::IsFalse(current.text.detected);
+            } else if(current.text.detected) {
+                // A different independent detector can own true punctuation,
+                // but the low-energy backing allowance never accounts for it.
+                Assert::IsTrue(current.ink->Get(x/4,y/4,true));
+            }
+        }
+    }
+    TEST_METHOD(AcquiresOnlyCurrentOpaqueBackedInteriorDashOnMovingSource) {
+        constexpr int mark=979+16*54;
+        for(int variant=0;variant<9;++variant) {
+            TerminalCrossingFixture f;
+            f.Fill(1200,1630,2700,1790,12); // single row crossing the physical picture
+            f.Fill(mark-2,1820,mark+43,1929,12);
+            f.Fill(mark+4,1866,mark+28,1876,568);
+            if(variant==1)f.Fill(mark+2,1861,mark+28,1865,350); // broken enclosure
+            if(variant==2)f.Fill(mark-56,1820,mark-10,1930,12); // missing left letter
+            if(variant==3)f.Fill(mark+52,1820,mark+96,1930,12); // missing right letter
+            if(variant==4)for(int y=1866;y<1876;++y)for(int x=mark+4;x<mark+28;x+=2)
+                f.SetUV(x,y,670,450);
+            if(variant==5)f.Fill(mark+14,1871,mark+15,1872,12); // native gap between grid taps
+            if(variant==6)f.Fill(mark+4,1866,mark+28,1876,12); // genuine punctuation removal
+            if(variant==7)f.Fill(0,1650,3840,1950,12); // cue end
+            if(variant==8)f.Fill(mark+6,1861,mark+7,1862,568); // separate off-grid bright mark
+            SubtitleMeasurementSampler sampler;
+            auto key=f.Key(200+variant);key.sharedPicture.bounds.bottom=1902;
+            f.Fill(0,300,940,1610,200+variant);
+            auto current=sampler.Measure(f.Source(),key,{},23.976);
+            const bool corrected=std::strcmp(current.glyphLocalProofReason,"current-infix-dash-backing")==0;
+            Assert::AreEqual(variant==0,corrected);
+            if(variant==6) {
+                Assert::IsTrue(current.text.detected);
+                Assert::IsFalse(current.ink->Get((mark+8)/4,1868/4,true));
+            } else if(variant!=0) {
+                Assert::IsFalse(current.text.detected);
+            } else {
+                Assert::IsTrue(current.text.detected && current.glyphLocalBottom && !current.sharedNativePhysicalSupport);
+                Assert::AreEqual(1902,current.pictureBottom);
+                SubtitleBoxDetector detector;
+                detector.SetScriptHint(key.scriptHint);detector.SetNearBarDistance(key.nearBarDistance);
+                auto before=SubtitleBoxLookahead::Measure(detector,f.Source(),{},key.identity,false,{},
+                    key.policyGeneration,key.continuityGeneration,key.sharedPicture);
+                Assert::IsFalse(before.text.detected);
+                Assert::AreEqual("unowned-local-pixel-not-dark",before.glyphLocalProofReason);
+                size_t samples=0;
+                Assert::IsFalse(bool(CurrentInfixDashInk(f.Source(),before.text,*before.ink,
+                    before.glyphLocalMismatchX,before.glyphLocalMismatchY,samples,1)));
+                Assert::AreEqual(size_t(0),samples);
+                Assert::AreEqual(before.barEvidence.top,current.barEvidence.top);
+                Assert::AreEqual(before.barEvidence.bottom,current.barEvidence.bottom);
+                Assert::IsTrue(current.ink->Get((mark+8)/4,1868/4,true));
+                // Changing scene on the next two native sources must keep the
+                // marked strokes, stable destination and fully current glyph evidence.
+                std::array<SubtitleBoxObservation,3> frames;frames[0]=current;
+                for(int i=1;i<3;++i) {
+                    f.Fill(10*i,400,620,780,201+i);
+                    auto next=f.Key(key.identity.acceptedSequence+i);next.sharedPicture.bounds.bottom=1902;
+                    frames[i]=sampler.Measure(f.Source(),next,{},23.976);
+                    Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(frames[i]));
+                    Assert::IsTrue(frames[i].ink!=frames[i-1].ink);
+                }
+                SubtitleBoxPresentation tracker;SubtitleCutPastePresentation cutter;
+                SubtitleBoxRect destination;
+                for(int i=0;i<3;++i) {
+                    auto preview=SubtitleBoxLookahead::Resolve(&frames[i],3-i,11,21);
+                    const auto text=tracker.Consume(preview,250,1000.0/24.0);
+                    Assert::IsTrue(text.detected);
+                    for(int repeat=0;repeat<2+(i&1);++repeat) {
+                        auto move=cutter.Consume(text,preview);
+                        move=FitSubtitleToVisiblePicture(move,{0,276,3840,1902},0);
+                        Assert::IsTrue(move.valid);
+                        Assert::IsTrue(SubtitleCueContinuation::Contains(frames[i].glyphLocalVerifiedBounds,move.pictureCapture));
+                        Assert::IsTrue(SubtitleCueContinuation::Contains(frames[i].glyphLocalVerifiedBounds,move.generatedCleanup));
+                        if(destination.Valid())Assert::IsTrue(SubtitleCueContinuation::SameRect(destination,move.destination));
+                        destination=move.destination;
+                    }
+                }
+            }
+        }
+    }
     TEST_METHOD(TwoRowContractionKeepsAnchoredLayoutOverFourSourcesAndTenOutputs) {
         // Match the Federation incident's four source packets and 3:2 repeats.
         // The real detector provides each source's glyphs. Only its one-cell

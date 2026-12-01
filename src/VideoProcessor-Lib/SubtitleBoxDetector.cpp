@@ -570,6 +570,7 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
         }
     }
     for(size_t i=0;i<area;++i) if(m_mask[i]) evidence.rawInk[i/64]|=uint64_t{1}<<(i%64);
+    evidence.rawTopEnd=topEnd;evidence.rawBottomStart=bottomStart;
     evidence.rawEvidenceComplete=true;
     // Components preserve short words and punctuation until line grouping.
     // A hard component count caps noisy-frame work and yields no diagnostic.

@@ -35,6 +35,7 @@ struct SubtitleInkSnapshot {
     std::vector<uint64_t> rawInk,ownedInk;
     // Independent sampled near-black evidence, available even if grouping fails.
     std::vector<uint64_t> blackBacking;
+    int rawTopEnd=0,rawBottomStart=-1; // Fully sampled initial search bands, in grid rows.
     bool Black(int x,int y) const {
         if(x<0 || y<0 || x>=width || y>=height)return false;
         const size_t pixel=static_cast<size_t>(y)*width+x;

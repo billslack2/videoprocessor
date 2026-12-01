@@ -14982,7 +14982,8 @@ struct LibplaceboVideoRenderer::Impl
                         nlsGeometryAvailable && nlsGeometrySourceGeneration==frameGeneration &&
                         nlsGeometryOrigin==ActivePictureAuthorityOrigin::NATIVE &&
                         nlsGeometryClassification==ActivePictureClassification::BAR_CROP_TRUSTED &&
-                        SameSubtitlePresentationBounds(nlsGeometry,subtitleSharedPicture.bounds);
+                        SameSubtitlePresentationBounds(nlsGeometry,subtitleSharedPicture.inspectionCandidate.valid ?
+                            subtitleSharedPicture.inspectionCandidate.bounds : subtitleSharedPicture.bounds);
                     const auto observed = QueueSubtitleMeasurement(videoFrame,state,
                         analysisCache.get(),"live-presentation",subtitleIdentity,
                         videoFrame.IsSourceDiscontinuity(),priorBar,localBoundaryPolicyGeneration,

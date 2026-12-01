@@ -2416,6 +2416,73 @@ public:
         Assert::IsTrue(worker.TryRead(native,read,false,nullptr,nullptr,revision));
         Assert::IsTrue(read.analyzed && !read.text.detected && !read.inspectionCandidateUsed);
     }
+    TEST_METHOD(ReconstructionInspectsCompletedLocalGlyphsWhenNativeSnapshotBecomesUnavailable) {
+        const ActivePictureBounds bounds{0,45,640,315,640,360,640.0/270,ActivePictureBounds::BarAxes::TOP_BOTTOM};
+        auto id=Identity(2954);id.analysisDomainKey=19;
+        SubtitlePictureAuthority shared;shared.required=true;shared.identity=id;shared.bounds=bounds;
+        shared.identity.acceptedSequence-=4;
+        std::vector<uint16_t> pixels(640*360*3/2,uint16_t(512<<6));
+        Fill(pixels,0,0,640,360,64);Text(pixels,200,296,16);
+        SubtitleBoxDetector scanner;scanner.SetNearBarDistance(20);
+        auto measured=SubtitleBoxLookahead::Measure(scanner,Source(pixels),{},id,false,{},7,9,shared);
+        Assert::IsTrue(measured.glyphLocalBottom && !measured.sharedNativePhysicalSupport);
+        auto request=measured;request.sharedPicture.bounds={};
+        auto& hint=request.sharedPicture.inspectionCandidate;
+        hint.valid=true;hint.nativeGeometryRevision=1;hint.originIdentity=id;hint.bounds=bounds;
+        hint.bounds.trustedBarAxes=ActivePictureBounds::BarAxes::NONE;
+        hint.policyGeneration=7;hint.continuityGeneration=9;
+        Assert::IsTrue(SubtitleBoxLookahead::CanInspectPreviouslyMeasuredCaption(measured,request,1));
+        SubtitleMeasurementWorker worker;
+        worker.Submit(measured,[measured](SubtitleMeasurementSampler&,const SubtitleBarTrackingReference&){return measured;});
+        const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+        SubtitleBoxObservation read;
+        while(!worker.TryRead(measured,read) && std::chrono::steady_clock::now()<until)std::this_thread::yield();
+        Assert::IsTrue(read.analyzed);
+        Assert::IsFalse(worker.TryRead(request,read));
+        Assert::IsTrue(worker.TryRead(request,read,false,nullptr,nullptr,1));
+        Assert::IsTrue(read.inspectionCandidateUsed && read.ink==measured.ink);
+        Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(read));
+        Assert::IsFalse(read.barAuthority || read.barStripClearance.available || read.subtitleArProof.accepted);
+        Assert::AreEqual(0,MeasureCurrentCaptionForPresentation(read,read.text,id,true,640,360).rasterWidth);
+        Assert::IsFalse(ConfirmedSubtitleAbsentForPresentation(read,read.text,id));
+        std::array<SubtitleBoxObservation,3> movie;
+        for(int i=0;i<2;++i) {
+            auto prior=Identity(id.acceptedSequence-2+i);prior.analysisDomainKey=id.analysisDomainKey;
+            Fill(pixels,40+8*i,90,48+8*i,98,88);
+            movie[i]=SubtitleBoxLookahead::Measure(scanner,Source(pixels),{},prior,false,{},7,9,shared);
+        }
+        movie[2]=read;
+        SubtitleBoxPresentation tracker;
+        auto start=SubtitleBoxLookahead::Resolve(movie.data(),movie.size(),7,9);
+        const auto first=tracker.Consume(start,250,41.708);
+        Assert::IsTrue(first.detected);
+        auto middle=SubtitleBoxLookahead::Resolve(movie.data()+1,2,7,9);
+        Assert::IsTrue(tracker.Consume(middle,250,41.708).detected);
+        auto inspected=SubtitleBoxLookahead::Resolve(&read,1,7,9);
+        const auto presented=tracker.Consume(inspected,250,41.708);
+        Assert::IsTrue(presented.detected && presented.cue==first.cue);
+        Assert::IsTrue(SubtitleCueContinuation::SameRect(first.bounds,presented.bounds));
+        Assert::IsFalse(worker.TryRead(request,read,false,nullptr,nullptr,2));
+        auto wrong=request;++wrong.identity.captureTimestamp;
+        Assert::IsFalse(worker.TryRead(wrong,read,false,nullptr,nullptr,1));
+        wrong=request;--wrong.sharedPicture.inspectionCandidate.bounds.bottom;
+        Assert::IsFalse(worker.TryRead(wrong,read,false,nullptr,nullptr,1));
+        wrong=request;++wrong.continuityGeneration;
+        Assert::IsFalse(worker.TryRead(wrong,read,false,nullptr,nullptr,1));
+        wrong=request;wrong.sharedPicture.inspectionCandidate.discardedBottomOnly=true;
+        Assert::IsFalse(worker.TryRead(wrong,read,false,nullptr,nullptr,1));
+        auto invalid=measured;invalid.text.detected=false;
+        Assert::IsFalse(SubtitleBoxLookahead::CanInspectPreviouslyMeasuredCaption(invalid,request,1));
+        invalid=measured;invalid.glyphSupportIdentity.captureTimestamp++;
+        Assert::IsFalse(SubtitleBoxLookahead::CanInspectPreviouslyMeasuredCaption(invalid,request,1));
+        // A later exact requested negative has priority over the alternate positive.
+        auto blank=request;blank.text={};blank.analyzed=true;blank.inspectionCandidateUsed=true;
+        worker.Submit(request,[blank](SubtitleMeasurementSampler&,const SubtitleBarTrackingReference&){return blank;});
+        const auto secondUntil=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+        while(!worker.TryRead(request,read) && std::chrono::steady_clock::now()<secondUntil)std::this_thread::yield();
+        Assert::IsTrue(worker.TryRead(request,read,false,nullptr,nullptr,1));
+        Assert::IsFalse(read.text.detected);
+    }
     TEST_METHOD(WorkerKeyIncludesSharedAuthorityEvenForSameSourceFrame) {
         auto a=Cue(1);a.sharedPicture.required=true;a.sharedPicture.identity=Identity(1);
         a.sharedPicture.bounds={0,45,640,315,640,360};auto b=a;
