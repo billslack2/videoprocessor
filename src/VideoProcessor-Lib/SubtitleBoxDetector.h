@@ -197,7 +197,7 @@ private:
     TopologyContext m_topologyContext;
     std::array<TopologyPass,2> m_topologyPasses{};
     unsigned m_topologyNextSlot=0;
-    bool m_topologyEnabled=false;
+    bool m_topologyEnabled=true;
     Diagnostics m_diagnostics;
     bool m_detailedDiagnostics=false;
     struct Line {
