@@ -8,9 +8,8 @@
 #include <NlsGeometryPolicy.h>
 #include <cstdint>
 
-// The published madVR interface defines videoCropRect in originalVideoSize
-// coordinates. Never use arAdjustedVideoSize or output rectangles here: the
-// NLS output DAR changes them and would feed our own stretch back as input.
+// videoCropRect is in input raster coordinates. Output rectangles and
+// arAdjustedVideoSize reflect our own output DAR and cannot measure the source.
 inline NlsSourceGeometry ReadMadVRNlsSourceGeometry(IMadVRInfo* info,
 	int rasterWidth, int rasterHeight)
 {
@@ -22,13 +21,24 @@ inline NlsSourceGeometry ReadMadVRNlsSourceGeometry(IMadVRInfo* info,
 		info->GetRect("videoCropRect", &crop) != S_OK ||
 		info->GetSize("originalVideoSize", &after) != S_OK ||
 		info->GetRect("videoCropRect", &check) != S_OK ||
-		before.cx != rasterWidth || before.cy != rasterHeight ||
 		after.cx != before.cx || after.cy != before.cy ||
 		crop.left != check.left || crop.top != check.top ||
 		crop.right != check.right || crop.bottom != check.bottom)
 		return {};
-	return ResolveNlsSourceGeometry(true, crop.left, crop.top,
+	const auto source = ResolveNlsSourceGeometry(true, crop.left, crop.top,
 		crop.right, crop.bottom, rasterWidth, rasterHeight);
+	if (!source.valid)
+		return {};
+	if (before.cx == rasterWidth && before.cy == rasterHeight)
+		return source;
+
+	// madVR can report the cropped extent as originalVideoSize while keeping
+	// videoCropRect offset in the input raster. A smaller origin-aligned pair
+	// is ambiguous with a different input format during graph transitions.
+	if ((crop.left > 0 || crop.top > 0) &&
+		before.cx == crop.right - crop.left && before.cy == crop.bottom - crop.top)
+		return source;
+	return {};
 }
 
 // Graph-owner state only. madVR owns detection and its temporal stabilization;

@@ -176,6 +176,28 @@ namespace VideoProcessorTest
 				static_cast<int>(narrowerOnly.mode));
 		}
 
+		TEST_METHOD(MadVRCroppedSizeFeedbackUsesInputRasterCoordinates)
+		{
+			MadVRInfoStub info;
+			for (const RECT crop : {RECT{0, 8, 3839, 2156}, RECT{475, 0, 3364, 2159}})
+			{
+				info.crop = crop;
+				info.size = {crop.right - crop.left, crop.bottom - crop.top};
+				const auto source = ReadMadVRNlsSourceGeometry(&info, 3840, 2160);
+				Assert::IsTrue(source.valid);
+				Assert::AreEqual(static_cast<int>(crop.left), source.left);
+				Assert::AreEqual(static_cast<int>(crop.top), source.top);
+				Assert::AreEqual(static_cast<int>(crop.right), source.right);
+				Assert::AreEqual(static_cast<int>(crop.bottom), source.bottom);
+				const auto decision = EvaluateNlsMapping(source.valid, source.aspect,
+					2.35, 5.0, 0.0, NlsAspectDirection::NARROWER_ONLY, 1.4);
+				const auto expected = crop.left == 0 ? NlsMappingMode::ACTIVE : NlsMappingMode::SAFE_FIT;
+				Assert::AreEqual(static_cast<int>(expected), static_cast<int>(decision.mode));
+				++info.size.cy;
+				Assert::IsFalse(ReadMadVRNlsSourceGeometry(&info, 3840, 2160).valid);
+			}
+		}
+
 		TEST_METHOD(MadVRFailedAndMalformedFeedbackNeverGuessesGeometry)
 		{
 			MadVRInfoStub info;
