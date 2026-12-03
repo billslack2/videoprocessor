@@ -549,7 +549,7 @@ public:
         return out;
     }
     static bool StrokeTrialEnabled() {
-        static const bool enabled=[] {char value[2]{};return GetEnvironmentVariableA("VP_SUBTITLE_STROKE_TRIAL",value,sizeof(value))==1 && value[0]=='1';}();
+        static const bool enabled=[] {char value[2]{};const DWORD n=GetEnvironmentVariableA("VP_SUBTITLE_STROKE_TRIAL",value,sizeof(value));return n==0 || (n==1 && value[0]=='1');}();
         return enabled;
     }
     static bool BackedShadowEnabled() {
@@ -954,7 +954,8 @@ private:
         }();
         scanner.SetDetailedDiagnostics(detailed);
         char recoveryFlag[2]{};
-        const bool displayed=StrokeTrialEnabled() && GetEnvironmentVariableA("VP_SUBTITLE_DISPLAYED_RECOVERY",recoveryFlag,2)==1 && recoveryFlag[0]=='1';
+        const DWORD recoveryLength=GetEnvironmentVariableA("VP_SUBTITLE_DISPLAYED_RECOVERY",recoveryFlag,2);
+        const bool displayed=StrokeTrialEnabled() && (recoveryLength==0 || (recoveryLength==1 && recoveryFlag[0]=='1'));
         scanner.EnableDisplayedRecovery(displayed);
         if(displayed)DebugLog::Log("VP displayed subtitle recovery: enabled=1");
         scanner.EnableStrokeTrial(StrokeTrialEnabled());

@@ -4640,7 +4640,8 @@ struct LibplaceboVideoRenderer::Impl
     bool smActiveTraceAnnounced=false;
     const bool cueBoundaryTrialEnabled = [] {
         char value[2]{};
-        return GetEnvironmentVariableA("VP_SM_CUE_BOUNDARY_TRIAL",value,sizeof(value))==1 && value[0]=='1';
+        const DWORD n=GetEnvironmentVariableA("VP_SM_CUE_BOUNDARY_TRIAL",value,sizeof(value));
+        return n==0 || (n==1 && value[0]=='1');
     }();
     uint64_t cueEvidencePresent=0,cueEvidenceAbsent=0,cueEvidenceUnknown=0,cueEvidenceRejected=0;
     double cueEvidenceTotalMs=0,cueEvidencePeakMs=0;
@@ -16237,7 +16238,8 @@ struct LibplaceboVideoRenderer::Impl
                     worker.guardRegroupElapsedMs,worker.guardRegroupPeakMs);
             }
             {char topology[2]{};
-                if(GetEnvironmentVariableA("VP_SUBTITLE_TOPOLOGY_REUSE",topology,sizeof(topology))==1 && topology[0]=='1')
+                const DWORD topologyLength=GetEnvironmentVariableA("VP_SUBTITLE_TOPOLOGY_REUSE",topology,sizeof(topology));
+                if(topologyLength==0 || (topologyLength==1 && topology[0]=='1'))
                     DebugLog::Log("VP subtitle topology reuse: schema=1 window_s=%.3f hits=%llu misses=%llu compared_cells=%llu budget_skips=%llu scope=current_mask_component_traversal",
                         seconds,worker.topologyReuseHits,worker.topologyReuseMisses,worker.topologyComparedCells,worker.topologyBudgetSkips);
             }
