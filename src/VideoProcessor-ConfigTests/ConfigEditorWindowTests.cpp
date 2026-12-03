@@ -2899,6 +2899,17 @@ void testIntegratedUpdatesRespectLocalPackage()
     QTemporaryDir directory;
     QWidget host; host.resize(1000, 700);
     UpdatePanel panel(directory.path(), &host, false);
+    UpdatePanel unavailable(directory.path(), &host, false);
+    unavailable.applyState(QJsonObject{{"error", "Automatic updates require a clean released package. Use a current setup or portable ZIP first."}});
+    auto* unavailableIdentity = unavailable.findChild<QLabel*>("updates.identity");
+    require(unavailableIdentity && unavailableIdentity->text() == "Installation status unavailable",
+        "Initial helper error left installation identity reading indefinitely");
+    require(unavailable.findChild<QLabel*>("updates.status")->text().contains("clean released package"),
+        "Initial helper error did not explain the installation problem");
+    bool retryAvailable = false;
+    for (auto* button : unavailable.findChildren<QPushButton*>())
+        if (button->text() == "Retry" && button->isEnabled()) retryAvailable = true;
+    require(retryAvailable, "Initial installation error did not offer a retry");
     require(!panel.isWindow(), "Updates opened a separate top-level window");
     ConfigEditorWindow window(copyFixture(directory), 0, true);
     auto* entry = window.findChild<QPushButton*>("config.openUpdates");
@@ -2998,6 +3009,39 @@ void testPersistentUpdatePanelBridge()
         QApplication::processEvents(QEventLoop::AllEvents, 50);
         return predicate();
     };
+
+    // A rejected local manifest is terminal until the operator repairs it;
+    // it must not leave a spinner or repeatedly spawn bridge processes.
+    require(manifest.open(QIODevice::WriteOnly | QIODevice::Truncate), "Could not mark test manifest dirty");
+    manifest.write("{\"schemaVersion\":1,\"applicationId\":\"VideoProcessor-42D852F1-70E9-43ED-8739-D61752106D59\",\"flavor\":\"full\",\"coreVersion\":\"panel-bridge-test\",\"dirty\":true,\"files\":[]}");
+    manifest.close();
+    {
+        UpdatePanel rejected(directory.path(), nullptr, true);
+        rejected.show();
+        auto* error = rejected.findChild<QLabel*>("updates.status");
+        auto* identity = rejected.findChild<QLabel*>("updates.identity");
+        require(waitFor([&] { return error && error->text().contains("clean released package"); }, 12000),
+            "Dirty manifest did not report its actual installation error");
+        require(identity && identity->text() == "Installation status unavailable", "Dirty manifest left a loading identity");
+        require(waitFor([&] { return countUpdaterProcesses() == 0; }, 10000), "Rejected installation left updater processes running");
+        QElapsedTimer stillRejected; stillRejected.start();
+        while (stillRejected.elapsed() < 5000) {
+            QApplication::processEvents(QEventLoop::AllEvents, 50);
+            require(countUpdaterProcesses() == 0, "Rejected installation repeatedly restarted the updater");
+            QThread::msleep(50);
+        }
+        require(manifest.open(QIODevice::WriteOnly | QIODevice::Truncate), "Could not repair test manifest");
+        manifest.write("{\"schemaVersion\":1,\"applicationId\":\"VideoProcessor-42D852F1-70E9-43ED-8739-D61752106D59\",\"flavor\":\"full\",\"coreVersion\":\"panel-bridge-test\",\"rpcVersion\":2,\"configurationVersion\":1,\"files\":[]}");
+        manifest.close();
+        QPushButton* retry = nullptr;
+        for (auto* button : rejected.findChildren<QPushButton*>()) if (button->text() == "Retry") retry = button;
+        require(retry && retry->isEnabled(), "Dirty manifest did not offer an enabled Retry button");
+        retry->click();
+        require(waitFor([&] { return identity->text().contains("panel-bridge-test"); }, 12000),
+            "Retry did not reconnect after the manifest was repaired");
+        rejected.hide();
+        require(waitFor([&] { return countUpdaterProcesses() == 0; }, 10000), "Retry left updater processes running");
+    }
 
     UpdatePanel panel(directory.path(), nullptr, true);
     auto* status = panel.findChild<QLabel*>("updates.status");

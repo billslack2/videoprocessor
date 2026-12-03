@@ -95,11 +95,20 @@ public:
             if (wasClosing) serviceActive_ = false;
             else if (preserveFinalError)
             {
-                connectionLost_ = true; setAvailable(false); check_->setText("Reconnect");
-                if (isVisible())
+                connectionLost_ = true; setAvailable(false);
+                if (!identityKnown_)
                 {
-                    if (!wasLost) startHelper();
-                    if (!reconnect_.isActive()) reconnect_.start();
+                    poll_.stop(); reconnect_.stop();
+                    check_->setText("Retry"); check_->setEnabled(true);
+                }
+                else
+                {
+                    check_->setText("Reconnect");
+                    if (isVisible())
+                    {
+                        if (!wasLost) startHelper();
+                        if (!reconnect_.isActive()) reconnect_.start();
+                    }
                 }
             }
             else
@@ -154,9 +163,19 @@ public:
     {
         if (state.contains("error")) {
             if (state.value("connectionError").toBool()) connectionFailed();
-            else { settingsPending_ = false; settingsExpected_ = {}; status_->setText(state.value("error").toString()); }
+            else {
+                settingsPending_ = false; settingsExpected_ = {};
+                status_->setText(state.value("error").toString());
+                if (!identityKnown_) {
+                    identity_->setText("Installation status unavailable");
+                    connectionLost_ = true; poll_.stop(); reconnect_.stop();
+                    setAvailable(false); check_->setText("Retry"); check_->setEnabled(true);
+                }
+            }
             return;
         }
+        identityKnown_ = true;
+        if (connected_ && isVisible() && !poll_.isActive()) poll_.start();
         connectionLost_ = false; check_->setText("Check now");
         const bool preferencesSaved = state.value("status").toString().contains("preferences saved", Qt::CaseInsensitive);
         const bool matchesPendingSettings = preferencesSaved &&
@@ -230,6 +249,7 @@ private:
     void connectionFailed(const QString& reason = {})
     {
         const bool wasLost = connectionLost_;
+        if (!identityKnown_) identity_->setText("Installation status unavailable");
         status_->setProperty("updaterLastFailure", reason);
         connectionLost_ = true; pending_ = {}; // Never replay a possibly completed install or preference change.
         settingsPending_ = false; settingsExpected_ = {};
@@ -331,6 +351,7 @@ private:
     bool connected_;
     bool serviceActive_ = false;
     bool connectionLost_ = false;
+    bool identityKnown_ = false;
     bool sessionReady_ = false;
     bool awaiting_ = false;
     bool closingSession_ = false;
