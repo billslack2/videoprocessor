@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "CppUnitTest.h"
 #include <vprenderer/TemporalRenderer.h>
+#include <vprenderer/PackedRgbGpuUpload.h>
 #include <vprenderer/NativeStatsOverlayPlacement.h>
 #include <vprenderer/DisplayFrameCache.h>
 #include <vprenderer/DisplayVsyncClock.h>
@@ -236,6 +237,81 @@ struct SubtitlePacketHoldFixture {
 };
 }
 TEST_CLASS(MotionRendererTests){public:
+    TEST_METHOD(PackedRgbGpuUploadRetainsSuccessiveFramesWithExactChannelCodes) {
+        GpuFixture g;
+        struct Dispatch {
+            pl_dispatch value = nullptr;
+            ~Dispatch() { pl_dispatch_destroy(&value); }
+        } dispatch;
+        MotionConfig::Settings settings;
+        settings.smoothMotion = "always";
+        settings.mixer = "linear";
+        settings.deinterlace = "off";
+        int sequence = 0;
+        for (auto encoding : { VideoFrameEncoding::R10l, VideoFrameEncoding::R10b }) {
+            AlphaNativeRgbLayout layout;
+            Assert::IsTrue(GetAlphaNativeRgbLayout(encoding, layout));
+            Assert::IsTrue(AlphaNativeRgbLowPadBits(layout) > 0);
+            for (int frame = 0; frame < 2; ++frame) {
+                ++sequence;
+                const int width = 63, height = 8, stride = 64;
+                std::vector<uint32_t> words(stride * height, 0);
+                std::vector<uint32_t> expected(width * height);
+                for (int y = 0; y < height; ++y) {
+                    for (int x = 0; x < width; ++x) {
+                        unsigned r = (x * 31 + sequence) % 1024;
+                        unsigned b = (y * 137 + x) % 1024;
+                        unsigned green = 1023 - r;
+                        unsigned word = (r << 22) | (green << 12) | (b << 2) | 3;
+                        words[y * stride + x] = encoding == VideoFrameEncoding::R10b
+                            ? _byteswap_ulong(word) : word;
+                        expected[y * width + x] = r | (green << 10) | (b << 20) | 0xC0000000u;
+                    }
+                }
+                pl_plane_data plane{};
+                plane.type = PL_FMT_UNORM;
+                plane.width = width;
+                plane.height = height;
+                plane.row_stride = stride * sizeof(uint32_t);
+                plane.pixel_stride = sizeof(uint32_t);
+                plane.pixels = words.data();
+                auto input = g.input;
+                input.crop = {0, 0, float(width), float(height)};
+                Assert::IsTrue(UploadLowPadNativeRgb(g.device->gpu, nullptr, dispatch.value,
+                    g.luma, g.chroma, plane, layout, input.planes[0]));
+                g.temporal.Begin(settings, 24, 60, false, 0, 1, sequence, (sequence - 1) / 24.0, false);
+                bool retained = false;
+                Assert::IsTrue(g.temporal.Capture(g.device->gpu, input, sequence, nullptr, {}, &retained));
+                Assert::IsTrue(retained);
+                pl_tex_params readable = g.chroma->params;
+                readable.blit_dst = true;
+                readable.host_readable = true;
+                Assert::IsTrue(pl_tex_recreate(g.device->gpu, &g.clean, &readable));
+                pl_tex_blit_params copy{};
+                copy.src = g.chroma;
+                copy.dst = g.clean;
+                pl_tex_blit(g.device->gpu, &copy);
+                const bool wide = readable.format->texel_size == 8;
+                std::vector<uint32_t> actual(expected.size());
+                std::vector<uint16_t> rgba16(wide ? expected.size() * 4 : 0);
+                pl_tex_transfer_params read{};
+                read.tex = g.clean;
+                read.ptr = wide ? static_cast<void*>(rgba16.data()) : actual.data();
+                Assert::IsTrue(pl_tex_download(g.device->gpu, &read));
+                if (wide) {
+                    for (size_t i = 0; i < actual.size(); ++i) {
+                        auto code = [&](size_t channel) {
+                            return (rgba16[i * 4 + channel] * 1023u + 32767u) / 65535u;
+                        };
+                        Assert::AreEqual(uint16_t(65535), rgba16[i * 4 + 3]);
+                        actual[i] = code(0) | (code(1) << 10) | (code(2) << 20) | 0xC0000000u;
+                    }
+                }
+                Assert::IsTrue(actual == expected);
+            }
+        }
+    }
+
     TEST_METHOD(SubtitlePreparationBootstrapCompilesWithExplicitMovieDomain) {
         GpuFixture g;
         auto params=pl_render_fast_params;params.deinterlace_params=nullptr;
