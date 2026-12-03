@@ -44,6 +44,10 @@ struct RecallPixels
                 Code(pitch*height+size_t(row)*pitch+size_t(x)*2+2,v);
             }
     }
+    void PaintLocalEdgeRow(int y,int luma,int u,int v)
+    {
+        Rectangle(width/4,y,width/3,y+1,luma,u,v);
+    }
     AnalysisLumaSource Source() const
     {
         return {bytes.data(),bytes.size(),width,height,pitch,pitch,
@@ -1445,9 +1449,20 @@ public:
             const auto stable=GuardedRecallSnapshot(rig.model).stableBounds;
             auto nominateFromFull=[&](const ActivePictureBounds& target,uint64_t scene) {
                 auto trial=rig;
-                for(int i=0;i<ActivePictureTransitionModel::INITIAL_CONFIRMATIONS+2;++i) {
-                    trial.Advance(scene);trial.model.Observe(MakeActivePictureObservation(fullRaw,trial.context.sourceSequence,24));
+                const auto observeCut=[&](const ActivePictureEvidence& incoming) {
+                    for(int i=0;i<ActivePictureTransitionModel::INITIAL_CONFIRMATIONS+2;++i) {
+                        trial.Advance(scene);
+                        trial.model.Observe(MakeActivePictureObservation(incoming,trial.context.sourceSequence,24));
+                    }
+                };
+                if(flatFamily) {
+                    // Removing 40 rows at each end is below the 5% established-aspect gate.
+                    observeCut(fullRaw);
+                    EqualRecallBounds(stable,GuardedRecallSnapshot(trial.model).stableBounds);
+                    observeCut(trial.scopeEvidence);
+                    EqualRecallBounds(trial.scopeEvidence.trustedBounds,GuardedRecallSnapshot(trial.model).stableBounds);
                 }
+                observeCut(fullRaw);
                 EqualRecallBounds(fullRaw.trustedBounds,GuardedRecallSnapshot(trial.model).stableBounds);
                 trial.Advance(scene);auto observed=target;observed.bottom-=80;
                 return trial.model.NominateRememberedEdgeReturn(observed,true,false);
@@ -2062,6 +2077,25 @@ public:
         Assert::IsTrue(result.evidence.authorityOrigin==ActivePictureAuthorityOrigin::REMEMBERED_EDGE_RETURN);
     }
 
+    TEST_METHOD(FullWidthChromaFringeCannotBorrowAnUnmatchedRememberedEdge)
+    {
+        for(bool bottom:{false,true}) {
+            RecallRig rig; rig.QualifiedWide();
+            RecallPixels frame(960,540,false); RecallDarkLowerPicture(frame);
+            if(bottom) for(int y=0;y<frame.height/2;++y)
+                std::swap_ranges(frame.bytes.begin()+size_t(y)*frame.pitch,frame.bytes.begin()+size_t(y+1)*frame.pitch,
+                    frame.bytes.begin()+size_t(frame.height-1-y)*frame.pitch);
+            const auto& target=rig.scopeEvidence.trustedBounds;
+            const int row=bottom?target.bottom:target.top-1;
+            frame.Rectangle(0,row,frame.width,row+1,68,523,502);
+            rig.Advance();
+            const auto raw=ExtractActivePictureEvidence(frame.Source());
+            Assert::IsTrue(raw.classification==ActivePictureClassification::PROVISIONAL);
+            Assert::IsTrue(bottom?raw.proposedBounds.bottom!=target.bottom:raw.proposedBounds.top!=target.top);
+            Assert::IsFalse(rig.Nominate(raw).available);
+        }
+    }
+
     TEST_METHOD(RememberedMatchedEdgeAllowsOnlySmallChromaFringeAcrossFormats)
     {
         for(bool bottom:{false,true}) for(bool p210:{false,true})
@@ -2073,7 +2107,9 @@ public:
                     frame.bytes.begin()+size_t(frame.height-1-y)*frame.pitch);
             const auto target=rig.scopeEvidence.trustedBounds;
             const int row=bottom?target.bottom:target.top-1;
-            frame.Rectangle(0,row,frame.width,row+1,68,523,502);
+            // Localized chroma bleed reaches 8 of the inspector's 96 columns while the native
+            // extractor can still establish the exact edge independently.
+            frame.PaintLocalEdgeRow(row,68,523,502);
             rig.Advance(); const auto raw=ExtractActivePictureEvidence(frame.Source()); AssertRecallRaw(raw);
             const auto nomination=rig.Nominate(raw); Assert::IsTrue(nomination.available);
             const auto check=[&](const AnalysisLumaSource& source) {
@@ -2082,7 +2118,7 @@ public:
                 Assert::IsTrue(result.candidateAvailable,L"Small chroma fringe at the independently matched edge must not defeat a qualified return.");
                 EqualRecallBounds(target,result.evidence.trustedBounds);
                 Assert::AreEqual(0,result.mismatches);
-                Assert::AreEqual(source.format==AnalysisLumaFormat::P010?192:96,result.edgeFringeSamples);
+                Assert::AreEqual(source.format==AnalysisLumaFormat::P010?16:8,result.edgeFringeSamples);
                 Assert::AreEqual(bottom?target.bottom:target.top-(source.format==AnalysisLumaFormat::P010?2:1),result.firstFringeY);
                 Assert::AreEqual(bottom?target.bottom+(source.format==AnalysisLumaFormat::P010?1:0):target.top-1,result.lastFringeY);
                 Assert::IsTrue(observed.axisEvidence==result.evidence.axisEvidence);
@@ -2107,7 +2143,7 @@ public:
             if(fault==2)row=bottom?target.bottom+(p210?1:2):target.top-(p210?2:3);
             if(fault==3)row=bottom?target.top-1:target.bottom; // Opposite edge stays strict.
             if(fault==4){row=bottom?target.bottom+20:target.top-20;u=520;} // Overlay deeper in bar.
-            frame.Rectangle(0,row,frame.width,row+1,y,u,512);
+            frame.PaintLocalEdgeRow(row,y,u,512);
             const auto result=rig.Inspect(frame);
             Assert::IsFalse(result.candidateAvailable,L"Qualified history must not excuse current picture or overlay evidence.");
             // A deeper colored overlay can also contaminate the independently sampled reference.
@@ -2132,7 +2168,7 @@ public:
             RecallPixels frame(2880,1620,false);
             frame.Rectangle(0,bottom?411:207,2880,bottom?1413:1209,300);
             const int row=bottom?(deeper?1414:1413):(deeper?205:206);
-            frame.Rectangle(0,row,2880,row+1,64,524,500);
+            frame.PaintLocalEdgeRow(row,64,524,500);
             rig.Advance();
             auto raw=ExtractActivePictureEvidence(frame.Source()); AssertRecallRaw(raw);
             auto nomination=rig.Nominate(raw); Assert::IsTrue(nomination.available);
@@ -2147,7 +2183,7 @@ public:
                 rig.context.sourceSequence,rig.context.timestampMs);
             Assert::AreEqual(!deeper,result.candidateAvailable);
             if(!deeper) {
-                Assert::AreEqual(96,result.edgeFringeSamples);
+                Assert::AreEqual(8,result.edgeFringeSamples);
                 Assert::AreEqual(row,result.firstFringeY);Assert::AreEqual(row,result.lastFringeY);
                 EqualRecallBounds(nomination.rememberedBounds,result.evidence.trustedBounds);
             }
@@ -2168,12 +2204,12 @@ public:
             RecallPixels frame(2880,1620,false);
             frame.Rectangle(0,bottom?411:207,2880,bottom?1413:1209,300);
             const int row=bottom ? target.bottom+(deeper?2:0) : target.top-(deeper?3:1);
-            frame.Rectangle(0,row,2880,row+1,64,524,500);
+            frame.PaintLocalEdgeRow(row,64,524,500);
             const auto result=rig.Inspect(frame);
             Assert::AreEqual(!deeper,result.candidateAvailable);
             if(!deeper)
             {
-                Assert::AreEqual(192,result.edgeFringeSamples);
+                Assert::AreEqual(16,result.edgeFringeSamples);
                 Assert::AreEqual(row&~1,result.firstFringeY);
                 Assert::AreEqual((row&~1)+1,result.lastFringeY);
                 EqualRecallBounds(target,result.evidence.trustedBounds);
@@ -2194,10 +2230,10 @@ public:
                     frame.bytes.begin()+size_t(frame.height-1-y)*frame.pitch);
             const auto target=rig.scopeEvidence.trustedBounds;
             const int row=bottom?target.bottom:target.top-1;
-            frame.Rectangle(0,row,960,row+1,64,vChannel?512:512+delta,vChannel?512+delta:512);
+            frame.PaintLocalEdgeRow(row,64,vChannel?512:512+delta,vChannel?512+delta:512);
             const auto result=rig.Inspect(frame);
             Assert::AreEqual(std::abs(delta)==12,result.candidateAvailable);
-            if(std::abs(delta)==12)Assert::AreEqual(p210?96:192,result.edgeFringeSamples);
+            if(std::abs(delta)==12)Assert::AreEqual(p210?8:16,result.edgeFringeSamples);
             else Assert::IsTrue(result.mismatches>0);
         }
     }
@@ -2205,7 +2241,7 @@ public:
     TEST_METHOD(RememberedMatchedEdgeFringeCannotMaskSeparateCaption)
     {
         RecallRig rig(3840,2160); rig.QualifiedWide(); RecallPixels frame(3840,2160); RecallDarkLowerPicture(frame);
-        frame.Rectangle(0,275,3840,276,68,523,512);
+        frame.PaintLocalEdgeRow(275,68,523,512);
         frame.Rectangle(1750,1925,1950,1933,700);
         const auto result=rig.Inspect(frame);
         Assert::IsFalse(result.candidateAvailable);
@@ -2215,7 +2251,7 @@ public:
     TEST_METHOD(RememberedMatchedEdgeFringePublishesOnlyAfterExistingConfirmation)
     {
         RecallRig rig(3840,2160); rig.QualifiedWide(); RecallPixels frame(3840,2160); RecallDarkLowerPicture(frame);
-        frame.Rectangle(0,275,3840,276,68,523,512);
+        frame.PaintLocalEdgeRow(275,68,523,512);
         rig.Return(frame);
     }
 
@@ -2236,11 +2272,11 @@ public:
         for(int pattern=0;pattern<2;++pattern)
         {
             RecallRig rig(3840,2160); rig.QualifiedWide(); RecallPixels frame(3840,2160); RecallDarkLowerPicture(frame);
-            if(pattern==0)frame.Rectangle(0,1612,3840,1908,80);
+            if(pattern==0)frame.Rectangle(960,1612,1120,1908,80);
             else
             {
-                frame.Rectangle(0,1612,3840,1848,84);
-                for(int y=1848;y<2048;++y)frame.Rectangle(0,y,3840,y+1,84-(y-1848)*20/200);
+                frame.Rectangle(960,1612,1120,1848,84);
+                for(int y=1848;y<2048;++y)frame.Rectangle(960,y,1120,y+1,84-(y-1848)*20/200);
             }
             const auto raw=ExtractActivePictureEvidence(frame.Source()); AssertRecallRaw(raw);
             Assert::IsTrue(EvaluateActivePicturePresentationRetention(frame.Source(),rig.scopeEvidence.trustedBounds).CanRetainPresentation());
@@ -2271,10 +2307,28 @@ public:
         {
             RecallRig rig; rig.QualifiedWide(); RecallPixels frame; RecallDarkLowerPicture(frame);
             const int bottom=rig.scopeEvidence.trustedBounds.bottom;
-            if(pattern==0)frame.Rectangle(0,bottom,960,bottom+2,64,560,512);
-            else for(int x=0;x<960;x+=20)frame.Rectangle(x,bottom,(std::min)(960,x+20),bottom+2,(x/20)%2?54:74);
+            if(pattern==0)frame.Rectangle(240,bottom,320,bottom+2,64,560,512);
+            else for(int x=240;x<320;x+=20)frame.Rectangle(x,bottom,x+20,bottom+2,(x/20)%2?54:74);
             const auto result=rig.Inspect(frame);
             Assert::IsFalse(result.candidateAvailable); Assert::IsTrue(result.mismatches>0);
+        }
+    }
+
+    TEST_METHOD(FullWidthChromaAndNoisePreventACurrentRecallCertificate)
+    {
+        for(int pattern:{0,1}) {
+            RecallRig rig; rig.QualifiedWide();
+            RecallPixels frame; RecallDarkLowerPicture(frame);
+            const int bottom=rig.scopeEvidence.trustedBounds.bottom;
+            if(pattern==0) frame.Rectangle(0,bottom,frame.width,bottom+2,64,560,512);
+            else for(int x=0;x<frame.width;x+=20)
+                frame.Rectangle(x,bottom,(std::min)(frame.width,x+20),bottom+2,(x/20)%2?54:74);
+            rig.Advance();
+            const auto raw=ExtractActivePictureEvidence(frame.Source());
+            const auto result=InspectRememberedEdgeReturn(frame.Source(),raw,rig.Nominate(raw),
+                rig.context.sourceSequence,rig.context.timestampMs);
+            Assert::IsFalse(result.candidateAvailable);
+            AssertUnchangedRecallEvidence(raw,result.evidence);
         }
     }
 
@@ -2776,7 +2830,7 @@ public:
         RecallRig rig(3840,2160); rig.QualifiedWide();
         RecallPixels good(3840,2160),rejected(3840,2160);
         RecallDarkLowerPicture(good); RecallDarkLowerPicture(rejected);
-        rejected.Rectangle(0,1612,3840,1908,80);
+        rejected.Rectangle(960,1612,1280,1908,80);
         rig.Advance();
         const auto raw=ExtractActivePictureEvidence(good.Source());
         const auto rejectedRaw=ExtractActivePictureEvidence(rejected.Source());

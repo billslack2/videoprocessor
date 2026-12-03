@@ -715,7 +715,7 @@ namespace VideoProcessorTest
             Assert::IsTrue(lifetime.expired());
         }
 
-        TEST_METHOD(ScrubLineAndSeparatedTimeLabelsOwnCompleteBoundedOffFitAndReleaseHold)
+        TEST_METHOD(ScrubLineAndSeparatedTimeLabelsRetainMeasuredBoundsWithoutMovieFitOwnership)
         {
             using namespace AlphaSourceCrop;
             for(bool top:{false,true})for(int shape:{0,1,2}) {
@@ -787,9 +787,9 @@ namespace VideoProcessorTest
                 proof.sourceGeneration=17;proof.sourceSequence=42;proof.upperContent=top;proof.lowerContent=!top;
                 proof.upperOverlayLike=off.upperOverlayLike;proof.lowerOverlayLike=off.lowerOverlayLike;
                 proof.verticalPadding=24;
-                Assert::IsTrue(QualifyConfirmedFitOwnership(proof).available);
+                Assert::IsFalse(QualifyConfirmedFitOwnership(proof).available, L"Measured bar content cannot change movie framing");
                 proof.origin=ConfirmedFitOwnershipOrigin::CURRENT_UI_OVERLAY;
-                Assert::IsFalse(QualifyConfirmedFitOwnership(proof).available, L"Classic keeps its overlay-shape requirement");
+                Assert::IsFalse(QualifyConfirmedFitOwnership(proof).available, L"A scrub overlay cannot change movie framing");
                 Assert::IsTrue(fitted.bounds.top>0 && fitted.bounds.bottom<height);
                 VerticalBarPresentationUpdateInput update;update.current=immediate.effective;update.upperContent=top;update.lowerContent=!top;
                 update.upperContentTop=measured.upperTop;update.lowerContentBottom=measured.lowerBottom;
