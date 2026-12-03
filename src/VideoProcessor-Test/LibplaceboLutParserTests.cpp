@@ -1859,6 +1859,39 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(NormalizedCalibrationLutRunsBeforeLimitedRangeEncoding)
 		{
+			TemporaryFile probeFile;
+			// Interior values survive the final integer-output clamp on both paths.
+			std::string cube = "LUT_3D_SIZE 2\n";
+			for (int i = 0; i < 8; ++i)
+				cube += "0.25 0.75 0.125\n";
+			probeFile.Write(cube.c_str());
+			LoadResult probeLut = Load(nullptr, probeFile.Path());
+			Assert::AreEqual(static_cast<int>(Status::ACTIVE),
+				static_cast<int>(probeLut.status));
+
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(),
+				L"Could not create the libplacebo WARP test device");
+			const RgbaPixel normalized = fixture.Render(probeLut.lut,
+				pl_render_fast_params, PL_COLOR_LEVELS_LIMITED,
+				PL_LUT_NORMALIZED);
+			const RgbaPixel native = fixture.Render(probeLut.lut,
+				pl_render_fast_params, PL_COLOR_LEVELS_LIMITED,
+				PL_LUT_NATIVE);
+			Free(probeLut);
+
+			// 8-bit legal RGB encodes 16 + 219*v. Native LUT output already
+			// uses target code coordinates and quantizes directly to 255*v.
+			Assert::AreEqual(71.0, double(normalized.r), 1.0, L"Normalized limited red");
+			Assert::AreEqual(180.0, double(normalized.g), 1.0, L"Normalized limited green");
+			Assert::AreEqual(43.0, double(normalized.b), 1.0, L"Normalized limited blue");
+			Assert::AreEqual(64.0, double(native.r), 1.0, L"Native limited red");
+			Assert::AreEqual(191.0, double(native.g), 1.0, L"Native limited green");
+			Assert::AreEqual(32.0, double(native.b), 1.0, L"Native limited blue");
+		}
+
+		TEST_METHOD(LimitedIntegerTargetClampsNativeLutEndpoints)
+		{
 			TemporaryFile greenFile;
 			greenFile.Write(Green3dCube);
 			LoadResult greenLut = Load(nullptr, greenFile.Path());
@@ -1880,8 +1913,16 @@ namespace VideoProcessorTest
 				normalized.g >= 233 && normalized.g <= 237 &&
 				normalized.b >= 14 && normalized.b <= 18,
 				L"Normalized target LUT was not followed by legal-range encoding");
-			Assert::IsTrue(native.r < 4 && native.g > 251 && native.b < 4,
-				L"Native target LUT unexpectedly ran before legal-range encoding");
+			// The final integer store clips native LUT results to the limits
+			// published for the actual target representation.
+			auto repr = pl_color_repr_rgb;
+			repr.levels = PL_COLOR_LEVELS_LIMITED;
+			repr.bits.sample_depth = repr.bits.color_depth = 8;
+			float low[4], high[4];
+			pl_color_repr_limits(&repr, low, high);
+			Assert::AreEqual(255.0 * low[0], double(native.r), 1.0, L"Native red floor");
+			Assert::AreEqual(255.0 * high[1], double(native.g), 1.0, L"Native green ceiling");
+			Assert::AreEqual(255.0 * low[2], double(native.b), 1.0, L"Native blue floor");
 		}
 
 		TEST_METHOD(NormalizedCalibrationLutReceivesTargetGammaCoordinates)
