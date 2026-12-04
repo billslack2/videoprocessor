@@ -29,6 +29,50 @@ namespace Tests
 			return detector.Analyze(Input(pixels, sequence, generation));
 		}
 
+
+        TEST_METHOD(LimitedFootroomBarNoiseSettlesTheCutOnTheNextFrame)
+        {
+            for (const auto range : {AnalysisLumaRange::Limited,
+                AnalysisLumaRange::Full, AnalysisLumaRange::Unknown})
+            {
+                SceneDetector detector;
+                std::vector<uint16_t> pixels(64 * 54, uint16_t(512 << 6));
+                AnalysisLumaSource source;
+                source.data = reinterpret_cast<const uint8_t*>(pixels.data());
+                source.dataBytes = pixels.size() * sizeof(uint16_t);
+                source.width = 64;
+                source.height = 36;
+                source.rowBytes = 64 * sizeof(uint16_t);
+                source.chromaRowBytes = source.rowBytes;
+                source.format = AnalysisLumaFormat::P010;
+                source.encoding = VideoFrameEncoding::V210;
+                source.colorspace = ColorSpace::REC_709;
+                source.generation = 1;
+                source.range = range;
+                auto analyze = [&](uint16_t picture, uint16_t bar, uint64_t sequence) {
+                    for (int y = 0; y < 36; ++y)
+                        std::fill_n(pixels.begin() + y * 64, 64,
+                            static_cast<uint16_t>((y < 4 || y >= 32 ? bar : picture) << 6));
+                    auto input = Input(pixels, sequence);
+                    input.analysisSource = &source;
+                    return detector.Analyze(input);
+                };
+                analyze(512, 60, 1);
+                const auto cut = analyze(200, 60, 2);
+                Assert::IsTrue(cut.hardCutCandidate);
+                const auto settled = analyze(200, 64, 3);
+                Assert::AreEqual(range == AnalysisLumaRange::Limited, settled.hardCutConfirmed);
+                if (range == AnalysisLumaRange::Limited)
+                {
+                    Assert::IsTrue(settled.safeBoundary);
+                    Assert::AreEqual(uint8_t{1}, settled.eventFramesBack);
+                    Assert::AreEqual(uint32_t{0}, settled.histogramDistance);
+                }
+                else
+                    Assert::IsTrue(settled.histogramDistance > 140);
+            }
+        }
+
 		TEST_METHOD(GradualNearBlackEntryReportsOnlyDarknessCause)
 		{
 			SceneDetector detector;
