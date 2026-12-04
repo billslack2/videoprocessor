@@ -109,6 +109,7 @@
 #pragma warning(disable: 4244) // conversion warning in an upstream inline helper
 #include <libplacebo/cache.h>
 #include <libplacebo/d3d11.h>
+#include "PackedRgbGpuUpload.h"
 #include <libplacebo/options.h>
 #include <libplacebo/renderer.h>
 #include <libplacebo/shaders/custom.h>
@@ -4574,6 +4575,10 @@ struct LibplaceboVideoRenderer::Impl
     };
 
 	pl_tex textures[2] = { nullptr, nullptr };
+	// R10l/R10b words upload unchanged into this texture; a GPU pass rebuilds
+	// their components into textures[0] (AlphaNativeRgbIngress.h).
+	pl_tex nativeRgbPackedTexture = nullptr;
+	pl_dispatch nativeRgbDispatch = nullptr;
 	double sourceUploadCpuLastMs = 0.0;
 	double sourceUploadCpuIntervalTotalMs = 0.0;
 	double sourceUploadCpuIntervalPeakMs = 0.0;
@@ -5798,6 +5803,8 @@ struct LibplaceboVideoRenderer::Impl
             displayLutCache.Clear();
 			if (d3d11)
 			{
+				pl_dispatch_destroy(&nativeRgbDispatch);
+				pl_tex_destroy(d3d11->gpu, &nativeRgbPackedTexture);
 				pl_tex_destroy(d3d11->gpu, &subtitleBoxTexture);
                 displayFrameCache.Clear();
                 pl_tex_destroy(d3d11->gpu, &subtitleCompositionTexture);
@@ -14455,10 +14462,13 @@ struct LibplaceboVideoRenderer::Impl
 			plane.pixels = videoFrame.GetData();
 			plane.swapped = nativeRgbLayout.swapped;
 			pl_plane_data_from_mask(&plane, nativeRgbLayout.masks);
+			const bool lowPadWords = AlphaNativeRgbLowPadBits(nativeRgbLayout) > 0;
 			frameGpuTiming.BeginStage(
 				AlphaD3D11FrameGpuTimer::Stage::SourceUpload);
-			const bool sourceUploaded = pl_upload_plane(d3d11->gpu,
-				&image.planes[0], &textures[0], &plane);
+			const bool sourceUploaded = lowPadWords ?
+				UploadLowPadNativeRgb(d3d11->gpu, log, nativeRgbDispatch, nativeRgbPackedTexture,
+					textures[0], plane, nativeRgbLayout, image.planes[0]) :
+				pl_upload_plane(d3d11->gpu, &image.planes[0], &textures[0], &plane);
 			frameGpuTiming.EndStage();
 			if (!sourceUploaded)
 				return false;
