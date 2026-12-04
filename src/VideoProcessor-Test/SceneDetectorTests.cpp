@@ -36,7 +36,7 @@ namespace Tests
                 AnalysisLumaRange::Full, AnalysisLumaRange::Unknown})
             {
                 SceneDetector detector;
-                std::vector<uint16_t> pixels(64 * 36);
+                std::vector<uint16_t> pixels(64 * 54, uint16_t(512 << 6));
                 AnalysisLumaSource source;
                 source.data = reinterpret_cast<const uint8_t*>(pixels.data());
                 source.dataBytes = pixels.size() * sizeof(uint16_t);
