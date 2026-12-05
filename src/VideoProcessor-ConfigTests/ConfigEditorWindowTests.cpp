@@ -5250,6 +5250,47 @@ void testNewActionStartsUnconfigured()
         "Automatically drafted action still appeared enabled after saving");
 }
 
+
+void testDetectedAspectActionRoundTrip()
+{
+    QTemporaryDir directory;
+    const QString path = directory.filePath(QStringLiteral("VideoProcessor.cfg"));
+    QFile file(path);
+    require(file.open(QIODevice::WriteOnly), "Cannot write detected-aspect fixture");
+    file.write("[actions.movie]\non: source.detected_aspect.changed\n"
+        "when: ${detected_aspect_available} && ${detected_aspect}>=2.3\n"
+        "run: C:/Windows/System32/cmd.exe /c echo ${detected_aspect}\n");
+    file.close();
+    ConfigEditorWindow window(path, 0, true);
+    window.selectPage(7);
+    QCoreApplication::processEvents();
+    auto* events = requireControl<QListWidget>(window, QStringLiteral("config.actions.on"));
+    bool foundAspect = false, foundAvailability = false;
+    for (int i = 0; i < events->count(); ++i)
+    {
+        auto* item = events->item(i);
+        const auto token = item->data(Qt::UserRole).toString();
+        if (token == QStringLiteral("source.detected_aspect.changed"))
+        {
+            require(item->checkState() == Qt::Checked, "Detected-aspect event did not load");
+            foundAspect = true;
+        }
+        if (token == QStringLiteral("source.detected_aspect_available.changed"))
+        {
+            item->setCheckState(Qt::Checked);
+            foundAvailability = true;
+        }
+    }
+    require(foundAspect && foundAvailability, "Detected-aspect events are absent from Config");
+    save(window);
+    const auto saved = readBytes(path);
+    require(saved.contains("source.detected_aspect.changed") &&
+        saved.contains("source.detected_aspect_available.changed") &&
+        saved.contains("${detected_aspect_available}") &&
+        saved.contains("${detected_aspect}"),
+        "Detected-aspect action variables or events did not save");
+}
+
 void testEmptyActionsShowEmptyState()
 {
     QTemporaryDir directory;
@@ -8961,6 +9002,7 @@ int main(int argc, char** argv)
     failures += run("DirectShow-only input persists and General can be cleared", testDirectShowOnlyInputPersistsAndGeneralCanBeCleared);
     failures += run("display refresh presentation defaults and round trip", testDisplayRefreshPresentationDefaultAndRoundTrip);
     failures += run("new action starts unconfigured", testNewActionStartsUnconfigured);
+    failures += run("detected aspect action round trip", testDetectedAspectActionRoundTrip);
     failures += run("empty actions show an empty state", testEmptyActionsShowEmptyState);
     failures += run("missing configuration can be created from editor",
         testMissingConfigurationCanBeCreatedFromEditor);
