@@ -244,32 +244,123 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0, info.unexpectedReads);
 		}
 
-		TEST_METHOD(MadVRFeedbackLossWithdrawsGeometryAndReacquiresNewGeneration)
+		TEST_METHOD(MadVRFeedbackGapsRetainExactNlsGeometryAndOutputContract)
+		{
+			MadVRInfoStub info;
+			info.crop = {30, 100, 1890, 1000};
+			MadVRNlsSourceGeometryState observer;
+			const auto source = ReadMadVRNlsSourceGeometry(&info, 1920, 1080);
+			const auto first = observer.Update(source, 1920, 1080);
+			for (int frame = 0; frame < 40; ++frame)
+			{
+				info.failCrop = frame % 2 == 0;
+				const auto generation = observer.Update(
+					ReadMadVRNlsSourceGeometry(&info, 1920, 1080), 1920, 1080);
+				const auto& retained = observer.Geometry();
+				Assert::AreEqual(first, generation);
+				Assert::IsTrue(retained.valid);
+				Assert::AreEqual(info.failCrop, observer.UsingLastKnown());
+				Assert::AreEqual(source.left, retained.left);
+				Assert::AreEqual(source.top, retained.top);
+				Assert::AreEqual(source.right, retained.right);
+				Assert::AreEqual(source.bottom, retained.bottom);
+				Assert::AreEqual(source.aspect, retained.aspect);
+				const auto decision = EvaluateNlsMapping(retained.valid, retained.aspect,
+					2.35, 5.0, 0.0, NlsAspectDirection::ANY, 1.4);
+				Assert::AreEqual(static_cast<int>(NlsMappingMode::ACTIVE),
+					static_cast<int>(decision.mode));
+				const MadVRActivePictureGeometry geometry{retained.aspect,
+					retained.left / 1920.0, retained.top / 1080.0,
+					retained.right / 1920.0, retained.bottom / 1080.0,
+					generation, 1, true};
+				const auto plan = ResolveMadVRNlsPresentationPlan(decision, geometry);
+				Assert::IsTrue(plan.customShader);
+				Assert::AreEqual(2.35, plan.rasterAspect *
+					(geometry.right - geometry.left) / (geometry.bottom - geometry.top),
+					0.000001);
+			}
+		}
+
+		TEST_METHOD(MadVRFeedbackGapsPreservePassThroughAndSafeFitModes)
+		{
+			for (const RECT crop : {RECT{0, 132, 1920, 949}, RECT{240, 0, 1680, 1080}})
+			{
+				MadVRInfoStub info;
+				info.crop = crop;
+				MadVRNlsSourceGeometryState observer;
+				const auto source = ReadMadVRNlsSourceGeometry(&info, 1920, 1080);
+				const auto first = observer.Update(source, 1920, 1080);
+				const auto expected = crop.top > 0 ? NlsMappingMode::LINEAR_PASSTHROUGH : NlsMappingMode::SAFE_FIT;
+				for (int frame = 0; frame < 40; ++frame)
+				{
+					Assert::AreEqual(first, observer.Update({}, 1920, 1080));
+					const auto& retained = observer.Geometry();
+					const auto decision = EvaluateNlsMapping(retained.valid, retained.aspect,
+						2.35, 5.0, 0.0, NlsAspectDirection::NARROWER_ONLY, 1.4);
+					Assert::AreEqual(static_cast<int>(expected), static_cast<int>(decision.mode));
+					Assert::AreEqual(source.aspect, retained.aspect);
+				}
+			}
+		}
+
+		TEST_METHOD(MadVRFeedbackRetentionAcceptsNewBoundsImmediately)
 		{
 			MadVRInfoStub info;
 			MadVRNlsSourceGeometryState observer;
-			auto source = ReadMadVRNlsSourceGeometry(&info, 1920, 1080);
-			const auto first = observer.Update(source);
-			Assert::AreEqual(first, observer.Update(source));
-			info.failCrop = true;
-			const auto lost = observer.Update(ReadMadVRNlsSourceGeometry(&info, 1920, 1080));
-			Assert::IsTrue(lost > first);
-			info.failCrop = false;
+			const auto first = observer.Update(
+				ReadMadVRNlsSourceGeometry(&info, 1920, 1080), 1920, 1080);
+			observer.Update({}, 1920, 1080);
 			info.crop = {0,132,1920,949};
-			source = ReadMadVRNlsSourceGeometry(&info, 1920, 1080);
-			const auto scope = observer.Update(source);
-			Assert::IsTrue(scope > lost);
-			Assert::AreEqual(scope, observer.Update(source));
+			const auto scope = observer.Update(
+				ReadMadVRNlsSourceGeometry(&info, 1920, 1080), 1920, 1080);
+			Assert::IsTrue(scope > first);
+			Assert::IsFalse(observer.UsingLastKnown());
+			Assert::AreEqual(132, observer.Geometry().top);
+			Assert::AreEqual(949, observer.Geometry().bottom);
 			// Same aspect but moved bounds still require a new shader rectangle.
 			info.crop = {0, 140, 1920, 957};
-			source = ReadMadVRNlsSourceGeometry(&info, 1920, 1080);
-			const auto moved = observer.Update(source);
+			const auto moved = observer.Update(
+				ReadMadVRNlsSourceGeometry(&info, 1920, 1080), 1920, 1080);
 			Assert::IsTrue(moved > scope);
-			observer.Reset();
-			Assert::IsTrue(observer.Update(source) > moved);
+			Assert::AreEqual(140, observer.Geometry().top);
+			Assert::AreEqual(957, observer.Geometry().bottom);
 		}
 
-		TEST_METHOD(MadVRFeedbackLossClearsShaderAndOutputContract)
+		TEST_METHOD(MadVRFeedbackRetentionNeverGuessesAndResetsWithInputContext)
+		{
+			MadVRInfoStub info;
+			MadVRNlsSourceGeometryState observer;
+			observer.Update({}, 1920, 1080);
+			Assert::IsFalse(observer.Geometry().valid);
+			Assert::IsFalse(observer.UsingLastKnown());
+			const auto source = ReadMadVRNlsSourceGeometry(&info, 1920, 1080);
+			const auto first = observer.Update(source, 1920, 1080);
+			// Failed, torn and malformed queries all retain acquired geometry.
+			for (int failure = 0; failure < 4; ++failure)
+			{
+				info.failSize = failure == 0;
+				info.tearSize = failure == 1;
+				info.tearCrop = failure == 2;
+				info.crop = failure == 3 ? RECT{0, 0, 0, 0} : RECT{0, 0, 1920, 1080};
+				Assert::AreEqual(first, observer.Update(
+					ReadMadVRNlsSourceGeometry(&info, 1920, 1080), 1920, 1080));
+				Assert::IsTrue(observer.Geometry().valid);
+				Assert::IsTrue(observer.UsingLastKnown());
+			}
+			observer.Reset(); // RendererBuild resets even for the same raster.
+			Assert::IsTrue(observer.Update({}, 1920, 1080) > first);
+			Assert::IsFalse(observer.Geometry().valid);
+			observer.Update(source, 1920, 1080);
+			observer.Update({}, 3840, 2160);
+			Assert::IsFalse(observer.Geometry().valid);
+			observer.Update({}, 1920, 1080);
+			Assert::IsFalse(observer.Geometry().valid);
+			observer.Update(source, 1920, 1080);
+			observer.Update({}, 0, 0);
+			Assert::IsFalse(observer.Geometry().valid);
+		}
+
+		TEST_METHOD(MadVRWaitingWithoutAcquiredGeometryClearsShaderAndOutputContract)
 		{
 			MadVRShaderRuntimeState state;
 			const auto renderer = state.BeginRendererGeneration();

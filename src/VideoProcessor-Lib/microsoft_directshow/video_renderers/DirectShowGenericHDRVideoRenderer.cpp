@@ -831,9 +831,17 @@ bool DirectShowGenericHDRVideoRenderer::ResolveNlsSourceRectangle(
 		m_videoState->displayMode->FrameWidth() : 0;
 	const int height = m_videoState && m_videoState->displayMode ?
 		m_videoState->displayMode->FrameHeight() : 0;
-	const NlsSourceGeometry geometry =
+	const NlsSourceGeometry observed =
 		ReadMadVRNlsSourceGeometry(info, width, height);
-	const uint64_t generation = m_madVRNlsGeometry.Update(geometry);
+	const bool wasUsingLastKnown = m_madVRNlsGeometry.UsingLastKnown();
+	const uint64_t generation = m_madVRNlsGeometry.Update(observed, width, height);
+	const NlsSourceGeometry& geometry = m_madVRNlsGeometry.Geometry();
+	if (wasUsingLastKnown != m_madVRNlsGeometry.UsingLastKnown())
+		DebugLog::Log("Shaders: NLS madVR feedback using_last_known=%d "
+			"available=%d raster=%dx%d active_generation=%llu",
+			m_madVRNlsGeometry.UsingLastKnown() ? 1 : 0,
+			observed.valid ? 1 : 0, width, height,
+			static_cast<unsigned long long>(generation));
 	if (!geometry.valid)
 		return false;
 	rectangle = { geometry.left, geometry.top, geometry.right,
@@ -1141,10 +1149,9 @@ bool DirectShowGenericHDRVideoRenderer::RefreshShaderRule(CString& activeRule,
 				return false;
 			}
 
-			// A clear high-confidence transition withdraws stale geometry before
-			// the replacement rectangle is confirmed. Keep the armed output
-			// contract, but temporarily remove the NLS shader so stale crop/
-			// stretch parameters cannot visibly damage the new scene.
+			// No source geometry has been acquired in this graph/input context.
+			// Keep NLS armed with native output until madVR provides it. Once
+			// acquired, temporary query gaps retain the last valid rectangle.
 			MadVRShaderLoader::SetRuntimeShaderSelection(
 				std::string(requestedUtf8), std::string(requestedUtf8),
 				MadVRNlsMappingMode::WAITING);
