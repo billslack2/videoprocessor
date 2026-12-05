@@ -10319,6 +10319,8 @@ QWidget* ConfigEditorWindow::createActionsPage()
         { "source.primaries.changed", "Source primaries changed", "Runs when the reported source color primaries change." },
         { "source.format.changed", "Source pixel format changed", "Runs when the stable source pixel format changes." },
         { "source.resolution.changed", "Source resolution changed", "Runs when the stable source resolution changes." },
+        { "source.detected_aspect.changed", "Detected movie aspect changed", "Runs when the accepted native picture aspect is acquired, changes or becomes unavailable." },
+        { "source.detected_aspect_available.changed", "Detected aspect availability changed", "Runs when native picture aspect detection becomes available or unavailable." },
         { "source.width.changed", "Source width changed", "Runs when the stable source width changes." },
         { "source.height.changed", "Source height changed", "Runs when the stable source height changes." },
         { "source.scan.changed", "Source scan mode changed", "Runs when progressive/interlaced scan reporting changes." },

@@ -9,6 +9,8 @@
 #pragma once
 
 #include <ConsecutiveFrameDurationHistory.h>
+#include <AspectRatioOsd.h>
+#include <DetectedAspectNotification.h>
 
 
 #include <atomic>
@@ -133,6 +135,13 @@ public:
 	}
 	// Returns a temporally stable estimate of the active picture (excluding
 	// encoded black bars). Buffered P010 sources override this.
+	virtual void SetDetectedAspectSink(
+		std::function<bool(const DetectedPictureAspect&)> sink) {}
+	virtual bool GetDetectedPictureAspect(DetectedPictureAspect& result) const
+	{
+		result = {};
+		return true;
+	}
 	virtual bool GetActivePictureAspectRatio(double& aspectRatio) const
 	{
 		aspectRatio = 0.0;

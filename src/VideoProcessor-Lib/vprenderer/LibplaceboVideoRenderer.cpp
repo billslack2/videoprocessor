@@ -53,6 +53,7 @@
 #include <vprenderer/AlphaD3D11FrameGpuTimer.h>
 #include <vprenderer/AlphaRenderLoadMeter.h>
 #include <vprenderer/AlphaNativeRgbIngress.h>
+#include <DetectedAspectNotification.h>
 #include <P210FrameLayout.h>
 #include <vprenderer/AlphaSourceCropPolicy.h>
 #include <vprenderer/SubtitleAspectRetention.h>
@@ -4998,6 +4999,25 @@ struct LibplaceboVideoRenderer::Impl
 	uint64_t activeShaderStatusSerial = 0;
 	uint64_t nlsRendererGeneration = 0;
 	uint64_t nlsGeometryGeneration = 0;
+	DetectedAspectPublisher detectedAspectPublisher;
+
+	DetectedPictureAspect DetectedAspectSnapshot() const
+	{
+		DetectedPictureAspect result;
+		result.sourceGeneration = activePictureAnalysisSourceGeneration;
+		result.publicationGeneration = nlsGeometryGeneration;
+		if (nlsGeometryAvailable &&
+			nlsGeometrySourceGeneration == result.sourceGeneration &&
+			(nlsGeometryClassification == ActivePictureClassification::FULL_RASTER_TRUSTED ||
+			 nlsGeometryClassification == ActivePictureClassification::BAR_CROP_TRUSTED) &&
+			nlsGeometry.right > nlsGeometry.left && nlsGeometry.bottom > nlsGeometry.top)
+		{
+			result.ratio = static_cast<double>(nlsGeometry.right - nlsGeometry.left) /
+				(nlsGeometry.bottom - nlsGeometry.top);
+			result.available = std::isfinite(result.ratio) && result.ratio > 0.0;
+		}
+		return result;
+	}
 	bool nlsRequested = false;
 	uint64_t nativeRgbAnalysisLoggedGeneration = 0;
 	VideoFrameEncoding nativeRgbAnalysisLoggedEncoding =
@@ -13207,7 +13227,16 @@ struct LibplaceboVideoRenderer::Impl
         SourceUploadBatch& sourceUploadBatch,
         ActivePictureMeasurementCache& pixelMeasurements)
 	{
+        struct AspectNotificationScope
+        {
+            Impl& owner;
+            ~AspectNotificationScope()
+            {
+                owner.detectedAspectPublisher.Notify(owner.DetectedAspectSnapshot());
+            }
+        };
         FrameCriticalPathProbe::Scope criticalPath(criticalPathProbe,frameGeneration,sourceSequence,captureRateHz,callbackQpc);
+        AspectNotificationScope aspectNotification{*this};
         const auto requestedLogLevel = DebugLog::IsEnhancedLoggingEnabled() ? PL_LOG_INFO : PL_LOG_WARN;
         if (log && activeLogLevel != requestedLogLevel) {
             pl_log_level_update(log, requestedLogLevel);
@@ -22986,6 +23015,10 @@ void LibplaceboVideoRenderer::Build()
 	// RenderLoop performs the actual initialization on its own thread.
 	m_impl.reset(new Impl());
     m_impl->startupRendererGeneration=m_callbackGeneration;
+	m_impl->detectedAspectPublisher.sink = [this](const DetectedPictureAspect& reading)
+	{
+		return m_callback.OnRendererDetectedAspect(reading, m_callbackGeneration);
+	};
 	m_impl->displayRefreshRate.SetEventSink(
 		[this](const std::string& event, double actualRefreshRate,
 			double requestedRefreshRate, double previousRefreshRate)
@@ -24441,22 +24474,7 @@ bool LibplaceboVideoRenderer::GetDetectedPictureAspect(
 		m_impl->renderMutex, std::try_to_lock);
 	if (!guard.owns_lock())
 		return false;
-	result.sourceGeneration = m_impl->activePictureAnalysisSourceGeneration;
-	result.publicationGeneration = m_impl->nlsGeometryGeneration;
-	const ActivePictureBounds& geometry = m_impl->nlsGeometry;
-	if (m_impl->nlsGeometryAvailable &&
-		m_impl->nlsGeometrySourceGeneration == result.sourceGeneration &&
-		(m_impl->nlsGeometryClassification ==
-			ActivePictureClassification::FULL_RASTER_TRUSTED ||
-		 m_impl->nlsGeometryClassification ==
-			ActivePictureClassification::BAR_CROP_TRUSTED) &&
-		geometry.right > geometry.left && geometry.bottom > geometry.top)
-	{
-		result.ratio = static_cast<double>(geometry.right - geometry.left) /
-			(geometry.bottom - geometry.top);
-		result.available = std::isfinite(result.ratio) &&
-			result.ratio > 0.0;
-	}
+	result = m_impl->DetectedAspectSnapshot();
 	return true;
 }
 

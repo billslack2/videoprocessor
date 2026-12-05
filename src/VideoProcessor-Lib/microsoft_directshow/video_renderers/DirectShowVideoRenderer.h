@@ -160,6 +160,7 @@ public:
 	bool GetFrameRateAndPPM(double& measuredFps, int& ppmDeviation) const override;
 	bool GetDetectedDisplayRefreshRate(double& refreshRateHz) const override;
 	bool GetActivePictureAspectRatio(double& aspectRatio) const;
+	bool GetDetectedPictureAspect(DetectedPictureAspect& result) const override;
 	bool GetActivePictureRectangle(ActivePictureRectangle& rectangle) const;
 
 protected:

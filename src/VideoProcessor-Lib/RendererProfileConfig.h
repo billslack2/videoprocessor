@@ -1122,7 +1122,8 @@ namespace RendererProfileConfig
 			field == "scan" ||
 			field == "hdr_metadata" || field == "interlaced" ||
 			field == "source_rate" || field == "cadence" ||
-			field == "width" || field == "height";
+			field == "width" || field == "height" ||
+			field == "detected_aspect" || field == "detected_aspect_available";
 	}
 
 	inline bool IsActionProfileGroup(const std::string& group)

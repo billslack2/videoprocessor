@@ -29,6 +29,8 @@
 #include <RendererProfileConfig.h>
 #include <ShaderConfigValidation.h>
 #include <UnifiedProfileRuntime.h>
+#include <DetectedAspectRuleContext.h>
+#include <DetectedAspectNotification.h>
 #include <VideoConversionOverride.h>
 #include <vprenderer/LibplaceboRendererPluginApi.h>
 #include "CppUnitTest.h"
@@ -59,6 +61,114 @@ namespace VideoProcessorTest
 			file << "[general]\nvalue: " << value << "\n";
 		}
 	};
+
+
+    TEST_CLASS(DetectedAspectActionTests)
+    {
+    public:
+        TEST_METHOD(DetectorChangesDriveProfilesAndExpandedActionsWithoutAnOsd)
+        {
+            CachedConfigTestFile file;
+            std::ofstream(file.path) <<
+                "[vprenderer.viewport.base]\nscreen_aspect: 16:9\n"
+                "[vprenderer.viewport.scope]\nwhen: ${detected_aspect_available} && ${detected_aspect}>=2.3\nscreen_aspect: 2.35:1\n"
+                "[actions.aspect]\non: source.detected_aspect.changed\n"
+                "when: ${detected_aspect_available}\nrun: cmd.exe /c echo ${detected_aspect}\n"
+                "[actions.return]\non: source.detected_aspect.changed\n"
+                "when: ${detected_aspect_available} && ${previous.detected_aspect_available} && ${detected_aspect}<2.3 && ${previous.detected_aspect}>=2.3\n"
+                "run: cmd.exe /c echo ${previous.detected_aspect}\n";
+            ConfigFile config;
+            Assert::IsTrue(config.Load(file.path));
+            DetectedAspectRuleContext context;
+            context.Update("source1", true, {});
+            auto lookup = [&](const std::string& name, std::string& value) {
+                return context.Lookup(name, value);
+            };
+            UnifiedProfileRuntime::Runtime runtime;
+            std::string error;
+            const bool initialized = runtime.Initialize(config, lookup, error);
+            Assert::IsTrue(initialized, std::wstring(error.begin(), error.end()).c_str());
+            DetectedAspectNotification mailbox;
+            DetectedAspectPublisher publisher;
+            int wakes = 0;
+            publisher.sink = [&](const DetectedPictureAspect& reading) {
+                return mailbox.Publish(reading, 9, [&]() { ++wakes; return true; });
+            };
+            auto consume = [&]() {
+                DetectedPictureAspect reading;
+                uint32_t generation = 0;
+                Assert::IsTrue(mailbox.Take(reading, generation));
+                Assert::AreEqual(uint32_t(9), generation);
+                context.Accept(reading);
+                UnifiedProfileRuntime::RefreshResult result;
+                Assert::IsTrue(runtime.Refresh(lookup, result, error),
+                    std::wstring(error.begin(), error.end()).c_str());
+                return result;
+            };
+            publisher.Notify({1, 1, 2.37, true});
+            const auto scope = consume();
+            Assert::IsTrue(scope.changed);
+            Assert::AreEqual("scope", scope.snapshot->viewport.profile.c_str());
+            Assert::AreEqual(size_t(1), scope.actions.size());
+            double argument = 0;
+            const auto& args = scope.actions.front().action.arguments;
+            Assert::IsTrue(DisplayRuleExpression::ParseNumber(args.substr(args.find_last_of(' ') + 1), argument));
+            Assert::AreEqual(2.37, argument, 0.000001);
+            publisher.Notify({1, 2, 2.37, true});
+            Assert::AreEqual(1, wakes);
+            publisher.Notify({1, 3, 1.78, true});
+            const auto back = consume();
+            Assert::AreEqual("base", back.snapshot->viewport.profile.c_str());
+            Assert::AreEqual(size_t(2), back.actions.size());
+            publisher.Notify({1, 4, 0, false});
+            const auto missing = consume();
+            Assert::IsTrue(missing.changed);
+            Assert::IsTrue(missing.actions.empty());
+            std::string value;
+            Assert::IsFalse(missing.snapshot->LookupVariable("detected_aspect", value));
+            Assert::IsTrue(missing.snapshot->LookupVariable("detected_aspect_available", value));
+            Assert::AreEqual("false", value.c_str());
+            publisher.Notify({2, 1, 1.78, true});
+            Assert::AreEqual(size_t(1), consume().actions.size());
+        }
+
+        TEST_METHOD(NotificationsCoalesceAndRetryFailedWakeWithoutBlockingVideo)
+        {
+            DetectedAspectNotification mailbox;
+            DetectedAspectPublisher publisher;
+            int wakes = 0;
+            bool canWake = false;
+            publisher.sink = [&](const DetectedPictureAspect& reading) {
+                return mailbox.Publish(reading, 5, [&]() { ++wakes; return canWake; });
+            };
+            publisher.Notify({1, 1, 2.37, true});
+            canWake = true;
+            publisher.Notify({1, 1, 2.37, true});
+            publisher.Notify({1, 2, 1.78, true});
+            Assert::IsTrue(mailbox.Publish({1, 3, 2.39, true}, 4,
+                [&]() { ++wakes; return true; }));
+            Assert::AreEqual(2, wakes);
+            DetectedPictureAspect reading;
+            uint32_t generation = 0;
+            Assert::IsTrue(mailbox.Take(reading, generation));
+            Assert::AreEqual(1.78, reading.ratio, 0.000001);
+            Assert::IsFalse(mailbox.Take(reading, generation));
+        }
+
+        TEST_METHOD(SourceContextAndUnavailableReadWithdrawOldAspect)
+        {
+            DetectedAspectRuleContext context;
+            context.Update("first", true, {1, 1, 2.27, true});
+            std::string value;
+            Assert::IsTrue(context.Lookup("detected_aspect", value));
+            context.Update("second", false, {});
+            Assert::IsFalse(context.Lookup("detected_aspect", value));
+            context.Accept({2, 1, 2.39, true});
+            Assert::IsTrue(context.Lookup("detected_aspect", value));
+            context.Accept({2, 2, 0, false});
+            Assert::IsFalse(context.Lookup("detected_aspect", value));
+        }
+    };
 
 	TEST_CLASS(ConfigurationReadCacheTests)
 	{

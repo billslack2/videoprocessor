@@ -2181,6 +2181,10 @@ void DirectShowVideoRenderer::LiveSourceBuildAndConnect()
 	if (ALiveSourceVideoOutputPin* outputPin =
 		m_liveSource->GetVideoOutputPin())
 	{
+		outputPin->SetDetectedAspectSink([this](const DetectedPictureAspect& reading)
+		{
+			return m_callback.OnRendererDetectedAspect(reading, m_callbackGeneration);
+		});
 		outputPin->SetQueueFramePolicy(
 			startupPrerollFrames, steadyTargetFrames,
 			steadyTargetConfigured);
@@ -2657,6 +2661,17 @@ size_t DirectShowVideoRenderer::GetConvertedQueueSize()
 
 	std::shared_lock<std::shared_mutex> lock(m_liveSourceLifetimeMutex);
 	return m_liveSource ? m_liveSource->GetConvertedQueueSize() : 0;
+}
+
+
+bool DirectShowVideoRenderer::GetDetectedPictureAspect(DetectedPictureAspect& result) const
+{
+	result = {};
+	std::shared_lock<std::shared_mutex> lock(m_liveSourceLifetimeMutex, std::try_to_lock);
+	if (!lock.owns_lock())
+		return false;
+	return !m_liveSource || !m_liveSource->GetVideoOutputPin() ||
+		m_liveSource->GetVideoOutputPin()->GetDetectedPictureAspect(result);
 }
 
 

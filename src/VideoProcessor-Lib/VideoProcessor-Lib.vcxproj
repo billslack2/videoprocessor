@@ -186,6 +186,8 @@
     <ClInclude Include="ACaptureDeviceDiscoverer.h" />
     <ClInclude Include="AutoPpmCalibrator.h" />
     <ClInclude Include="AspectRatio.h" />
+    <ClInclude Include="DetectedAspectRuleContext.h" />
+    <ClInclude Include="DetectedAspectNotification.h" />
     <ClInclude Include="BitDepth.h" />
     <ClInclude Include="blackmagic_decklink\BlackMagicDeckLinkCaptureDevice.h" />
     <ClInclude Include="blackmagic_decklink\DeckLinkCaptureDelivery.h" />

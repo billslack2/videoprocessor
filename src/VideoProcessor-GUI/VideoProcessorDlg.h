@@ -55,6 +55,8 @@
 #include <microsoft_directshow/video_renderers/DirectShowVideoRenderer.h>
 #include <StatsOverlayWindow.h>
 #include <AspectRatioOsd.h>
+#include <DetectedAspectRuleContext.h>
+#include <DetectedAspectNotification.h>
 #include <CadenceIntervalEstimate.h>
 #include <ApplicationInterface.h>
 #include <ConfigurationApplyPolicy.h>
@@ -89,6 +91,7 @@
 #define WM_MESSAGE_RENDERER_ACTION_EVENT                 (WM_APP + 20)
 #define WM_MESSAGE_RENDERER_QUEUE_CONTRACT_CHANGED       (WM_APP + 21)
 #define WM_MESSAGE_CONFIGURATION_RPC_REQUEST             (WM_APP + 22)
+#define WM_MESSAGE_DETECTED_ASPECT_CHANGED               (WM_APP + 23)
 
 static_assert(WM_MESSAGE_DIRECTSHOW_NOTIFICATION !=
 	WM_MESSAGE_DIRECTSHOW_OWNER_COMPLETION,
@@ -905,6 +908,10 @@ protected:
 
 	StatsOverlayWindow* m_statsOverlay = nullptr;
 	AspectRatioOsd m_aspectRatioOsd;
+	DetectedAspectRuleContext m_detectedAspectRuleContext;
+	DetectedAspectNotification m_detectedAspectNotification;
+	bool OnRendererDetectedAspect(const DetectedPictureAspect& reading, uint32_t generation) override;
+	afx_msg LRESULT OnDetectedAspectChanged(WPARAM, LPARAM);
 	InputLocked m_cadenceInputLocked = InputLocked::UNKNOWN;
 	CadenceIntervalEstimate m_cadenceIntervalEstimate;
 	ULONGLONG m_lastCadenceIntervalLogTick = 0;
