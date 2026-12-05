@@ -1053,6 +1053,7 @@ protected:
 	void ClearRendererCombo();
 	void UpdateStatsOverlay();
 	void PollAspectRatioOsd();
+	void UpdateAspectRatioOsd(const DetectedPictureAspect& detected);
 	void LogMadVRPostStallResetDiagnostics(const StatsData& stats,
 		double measuredCaptureRateHz);
 	void LogDroppedCounterChanges(const StatsData& stats);

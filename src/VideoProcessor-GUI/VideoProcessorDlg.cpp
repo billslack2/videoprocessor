@@ -8591,6 +8591,7 @@ LRESULT CVideoProcessorDlg::OnDetectedAspectChanged(WPARAM, LPARAM)
 		return 0;
 	GetUnifiedProfileSourceLookup(); // Invalidate the old source/renderer context first.
 	m_detectedAspectRuleContext.Accept(reading);
+	UpdateAspectRatioOsd(reading);
 	RefreshUnifiedProfilesForRuleContext("detected-aspect");
 	return 0;
 }
@@ -15813,6 +15814,18 @@ void CVideoProcessorDlg::PollAspectRatioOsd()
 		LogAspectRatioOsdStateChange(m_aspectRatioOsd, nowMs);
 		return;
 	}
+	UpdateAspectRatioOsd(detected);
+}
+
+void CVideoProcessorDlg::UpdateAspectRatioOsd(const DetectedPictureAspect& detected)
+{
+	if (!m_statsOverlayRequestedVisible || !m_statsOverlay || !m_lastStatsData ||
+		!m_videoRenderer || !m_videoRenderer->SupportsNativeStatsOverlay() ||
+		m_rendererState != RendererState::RENDERSTATE_RENDERING ||
+		m_lastStatsTelemetryRenderer != m_videoRenderer.get() ||
+		m_lastStatsTelemetryGeneration != m_transitionGeneration ||
+		!m_lastStatsData->isAlphaRenderer)
+		return;
 	const uint64_t nowMs = GetTickCount64();
 	const auto& label = m_aspectRatioOsd.Update(detected, nowMs);
 	LogAspectRatioOsdStateChange(m_aspectRatioOsd, nowMs);

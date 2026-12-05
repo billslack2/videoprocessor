@@ -1360,7 +1360,7 @@ namespace RendererProfileConfig
 			"eotf", "transfer", "colorspace", "primaries", "format",
 			"hdr_metadata", "interlaced", "scan", "source_rate", "cadence",
 			"width", "height", "resolution", "renderer", "actual_refresh",
-			"key"
+			"detected_aspect", "detected_aspect_available", "key"
 		};
 
 		for (const auto& spec : ProfileGroups::Definitions())
