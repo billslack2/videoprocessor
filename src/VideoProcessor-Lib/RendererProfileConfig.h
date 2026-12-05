@@ -1122,7 +1122,8 @@ namespace RendererProfileConfig
 			field == "scan" ||
 			field == "hdr_metadata" || field == "interlaced" ||
 			field == "source_rate" || field == "cadence" ||
-			field == "width" || field == "height";
+			field == "width" || field == "height" ||
+			field == "detected_aspect" || field == "detected_aspect_available";
 	}
 
 	inline bool IsActionProfileGroup(const std::string& group)
@@ -1359,7 +1360,7 @@ namespace RendererProfileConfig
 			"eotf", "transfer", "colorspace", "primaries", "format",
 			"hdr_metadata", "interlaced", "scan", "source_rate", "cadence",
 			"width", "height", "resolution", "renderer", "actual_refresh",
-			"key"
+			"detected_aspect", "detected_aspect_available", "key"
 		};
 
 		for (const auto& spec : ProfileGroups::Definitions())

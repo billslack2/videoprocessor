@@ -2071,6 +2071,7 @@ BEGIN_MESSAGE_MAP(CVideoProcessorDlg, CDialog)
 	ON_MESSAGE(WM_MESSAGE_RENDERER_INTENT_READY, &CVideoProcessorDlg::OnMessageRendererIntentReady)
 	ON_MESSAGE(WM_MESSAGE_RENDERER_GRAPH_EVENT, &CVideoProcessorDlg::OnMessageRendererGraphEvent)
 	ON_MESSAGE(WM_MESSAGE_RENDERER_ACTION_EVENT, &CVideoProcessorDlg::OnMessageRendererActionEvent)
+	ON_MESSAGE(WM_MESSAGE_DETECTED_ASPECT_CHANGED, &CVideoProcessorDlg::OnDetectedAspectChanged)
 	ON_MESSAGE(WM_MESSAGE_RENDERER_RESTART_REQUIRED, &CVideoProcessorDlg::OnMessageRendererRestartRequired)
 	ON_MESSAGE(WM_MESSAGE_RENDERER_QUEUE_CONTRACT_CHANGED, &CVideoProcessorDlg::OnMessageRendererQueueContractChanged)
 	ON_MESSAGE(WM_MESSAGE_CONFIGURATION_RPC_REQUEST, &CVideoProcessorDlg::OnConfigurationRpcRequest)
@@ -8569,6 +8570,32 @@ void CVideoProcessorDlg::OnRendererGraphEvent(
 }
 
 
+bool CVideoProcessorDlg::OnRendererDetectedAspect(
+	const DetectedPictureAspect& reading, uint32_t generation)
+{
+	if (generation != m_rendererGeneration.load(std::memory_order_acquire))
+		return true;
+	return m_detectedAspectNotification.Publish(reading, generation, [this]()
+	{
+		return PostMessage(WM_MESSAGE_DETECTED_ASPECT_CHANGED, 0, 0) != FALSE;
+	});
+}
+
+LRESULT CVideoProcessorDlg::OnDetectedAspectChanged(WPARAM, LPARAM)
+{
+	DetectedPictureAspect reading;
+	uint32_t generation = 0;
+	if (!m_detectedAspectNotification.Take(reading, generation) ||
+		generation != m_rendererGeneration.load(std::memory_order_acquire) ||
+		!m_videoRenderer || m_rendererState != RendererState::RENDERSTATE_RENDERING)
+		return 0;
+	GetUnifiedProfileSourceLookup(); // Invalidate the old source/renderer context first.
+	m_detectedAspectRuleContext.Accept(reading);
+	UpdateAspectRatioOsd(reading);
+	RefreshUnifiedProfilesForRuleContext("detected-aspect");
+	return 0;
+}
+
 void CVideoProcessorDlg::OnRendererActionEvent(const char* event,
 	double actualRefreshRate, double requestedRefreshRate,
 	double previousRefreshRate, uint32_t rendererGeneration)
@@ -12257,7 +12284,20 @@ CVideoProcessorDlg::GetUnifiedProfileSourceLookup()
 	}
 	const double actualRefreshRate = GetActiveTargetRefreshRate(displayWindow);
 	const std::string renderer = CStringA(rendererName).GetString();
-	return [sourceValues, renderer, actualRefreshRate](const std::string& name,
+	std::string aspectContext = std::to_string(m_transitionGeneration) + "|" + renderer;
+	for (const char* field : {"format", "resolution", "source_rate", "scan", "eotf", "primaries", "range"})
+	{
+		std::string value;
+		sourceValues(field, value);
+		aspectContext += "|" + value;
+	}
+	const bool sourceActive = m_videoRenderer && m_builtVideoState && m_builtVideoState->valid &&
+		m_rendererState == RendererState::RENDERSTATE_RENDERING &&
+		!m_wantToRestartRenderer && !m_rendererResetTransitionActive &&
+		rendererName == m_activeRendererName;
+	m_detectedAspectRuleContext.Update(aspectContext, !sourceActive, {});
+	const auto aspectValues = m_detectedAspectRuleContext;
+	return [sourceValues, renderer, actualRefreshRate, aspectValues](const std::string& name,
 		std::string& value)
 	{
 		if (name == "renderer")
@@ -12276,6 +12316,8 @@ CVideoProcessorDlg::GetUnifiedProfileSourceLookup()
 			value = refresh.str();
 			return true;
 		}
+		if (aspectValues.Lookup(name, value))
+			return true;
 		return sourceValues(name, value);
 	};
 }
@@ -12318,7 +12360,11 @@ void CVideoProcessorDlg::RefreshUnifiedProfilesForRuleContext(
 	const bool queueProfileReset = previousSnapshot && result.snapshot &&
 		!result.snapshot->queue.profile.empty() &&
 		previousSnapshot->queue.profile != result.snapshot->queue.profile;
-	ApplyUnifiedProfileSnapshot(result.snapshot, true, queueProfileReset);
+	const bool aspectOnly = reason && std::string(reason) == "detected-aspect" &&
+		previousSnapshot && result.snapshot &&
+		previousSnapshot->effectiveSelections == result.snapshot->effectiveSelections;
+	if (!aspectOnly)
+		ApplyUnifiedProfileSnapshot(result.snapshot, true, queueProfileReset);
 	if (queueProfileReset)
 		QueueUnifiedQueueProfileReset(result.snapshot,
 			"rule-context:" + std::string(reason ? reason : "unknown"));
@@ -15768,6 +15814,18 @@ void CVideoProcessorDlg::PollAspectRatioOsd()
 		LogAspectRatioOsdStateChange(m_aspectRatioOsd, nowMs);
 		return;
 	}
+	UpdateAspectRatioOsd(detected);
+}
+
+void CVideoProcessorDlg::UpdateAspectRatioOsd(const DetectedPictureAspect& detected)
+{
+	if (!m_statsOverlayRequestedVisible || !m_statsOverlay || !m_lastStatsData ||
+		!m_videoRenderer || !m_videoRenderer->SupportsNativeStatsOverlay() ||
+		m_rendererState != RendererState::RENDERSTATE_RENDERING ||
+		m_lastStatsTelemetryRenderer != m_videoRenderer.get() ||
+		m_lastStatsTelemetryGeneration != m_transitionGeneration ||
+		!m_lastStatsData->isAlphaRenderer)
+		return;
 	const uint64_t nowMs = GetTickCount64();
 	const auto& label = m_aspectRatioOsd.Update(detected, nowMs);
 	LogAspectRatioOsdStateChange(m_aspectRatioOsd, nowMs);

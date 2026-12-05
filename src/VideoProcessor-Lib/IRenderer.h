@@ -125,6 +125,10 @@ struct IRendererCallback
 	// command discovers that the graph must be replaced.
 	virtual void OnRendererRestartRequired(uint32_t rendererGeneration) {}
 	virtual void OnRendererQueueContractChanged(uint32_t rendererGeneration) {}
+	// Queue the latest accepted detector state. False requests a retry on the
+	// next source observation when the bounded notification slot is busy.
+	virtual bool OnRendererDetectedAspect(const DetectedPictureAspect& reading,
+		uint32_t rendererGeneration) { return true; }
 };
 
 

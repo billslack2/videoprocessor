@@ -175,7 +175,8 @@ namespace
 		for (const char* rawName :
 			{ "eotf", "transfer", "colorspace", "primaries", "format",
 			  "resolution", "range", "scan", "hdr_metadata", "interlaced",
-			  "source_rate", "cadence", "width", "height" })
+			  "source_rate", "cadence", "width", "height",
+			  "detected_aspect", "detected_aspect_available" })
 		{
 			const std::string name(rawName);
 			std::string text;
@@ -862,7 +863,8 @@ namespace UnifiedProfileRuntime
 		for (const char* field :
 			{ "eotf", "transfer", "colorspace", "primaries", "format",
 			  "resolution", "scan", "hdr_metadata", "interlaced",
-			  "source_rate", "cadence", "width", "height" })
+			  "source_rate", "cadence", "width", "height",
+			  "detected_aspect", "detected_aspect_available" })
 			if (SnapshotValueChanged(previous, current, field) &&
 				!CollectActionInvocationsUnlocked("source." +
 					std::string(field) + ".changed", reason, previous, current,

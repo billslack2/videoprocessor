@@ -63,7 +63,8 @@ namespace DisplayRuleExpression
 			type = ValueType::Text;
 			return true;
 		}
-		if (name == "hdr_metadata" || name == "interlaced")
+		if (name == "hdr_metadata" || name == "interlaced" ||
+			name == "detected_aspect_available")
 		{
 			type = ValueType::Boolean;
 			return true;
@@ -72,6 +73,7 @@ namespace DisplayRuleExpression
 			name == "width" || name == "height" ||
 			name == "actual_refresh" || name == "requested_refresh" ||
 			name == "previous_refresh" || name == "screen_aspect" ||
+			name == "detected_aspect" ||
 			name == "anamorphic_scale" ||
 			name == "hdr_peak_analysis_height_percent" ||
 			name == "subtitle_hold_seconds" ||

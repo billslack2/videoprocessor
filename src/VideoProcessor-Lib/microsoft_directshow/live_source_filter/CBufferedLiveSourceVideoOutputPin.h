@@ -97,6 +97,11 @@ public:
 	}
 	bool GetActivePictureAspectRatio(double& aspectRatio) const override;
 	bool GetActivePictureRectangle(ActivePictureRectangle& rectangle) const override;
+	bool GetDetectedPictureAspect(DetectedPictureAspect& result) const override;
+	void SetDetectedAspectSink(std::function<bool(const DetectedPictureAspect&)> sink) override
+	{
+		m_detectedAspectPublisher.sink = std::move(sink);
+	}
 	size_t GetFrameQueueSize() override;
 	bool GetLivenessSnapshot(RendererLivenessSnapshot& snapshot) const override;
 	bool GetLatencySnapshot(RendererLatencySnapshot& snapshot) const override;
@@ -490,6 +495,7 @@ private:
 	ActivePicturePublicationGate m_activePicturePublicationGate;
 	std::atomic<uint64_t> m_activePictureRectangleGeneration = 0;
 	ActivePictureRectangle m_activePictureRectangle;
+	DetectedAspectPublisher m_detectedAspectPublisher;
 
 	// Adapts the DirectShow P010 sample to the renderer-neutral detector.
 	bool AnalyzeSceneDetector(IMediaSample* sample, class SceneDetector& detector,

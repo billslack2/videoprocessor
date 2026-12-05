@@ -47,6 +47,16 @@ public:
 		callback();
 	}
 
+	template <typename ReadCallback>
+	bool TryRead(ReadCallback callback) const
+	{
+		std::unique_lock<std::mutex> lock(m_mutex, std::try_to_lock);
+		if (!lock.owns_lock())
+			return false;
+		callback();
+		return true;
+	}
+
 private:
 	std::atomic<uint64_t> m_generation = 0;
 	mutable std::mutex m_mutex;

@@ -4828,6 +4828,23 @@ bool CBufferedLiveSourceVideoOutputPin::GetActivePictureAspectRatio(
 }
 
 
+bool CBufferedLiveSourceVideoOutputPin::GetDetectedPictureAspect(
+	DetectedPictureAspect& result) const
+{
+	result = {};
+	return m_activePicturePublicationGate.TryRead([this, &result]()
+	{
+		result.sourceGeneration = m_activePicturePublicationGate.Generation();
+		result.publicationGeneration = m_activePictureRectangle.generation;
+		result.available = m_activePictureRectangle.stable &&
+			std::isfinite(m_activePictureRectangle.aspectRatio) &&
+			m_activePictureRectangle.aspectRatio > 0.0;
+		if (result.available)
+			result.ratio = m_activePictureRectangle.aspectRatio;
+	});
+}
+
+
 bool CBufferedLiveSourceVideoOutputPin::GetActivePictureRectangle(
 	ActivePictureRectangle& rectangle) const
 {
@@ -4910,6 +4927,9 @@ void CBufferedLiveSourceVideoOutputPin::UpdateActivePictureAspectRatio(
 				(decision.reason + "; " + evidence.reason).c_str());
 	}
 	PublishActivePictureTransition(decision, detectorGeneration);
+	DetectedPictureAspect reading;
+	if (GetDetectedPictureAspect(reading))
+		m_detectedAspectPublisher.Notify(reading);
 }
 
 
