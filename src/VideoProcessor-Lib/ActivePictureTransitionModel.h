@@ -164,11 +164,16 @@ struct ActivePictureAxisEvidence
 	ActivePictureAxisReason reason = ActivePictureAxisReason::NOT_EVALUATED;
 	bool scanComplete = false;
 	bool barCandidate = false;
+	// Current broad chroma at depth 0 and two inward lines, leading/trailing bits.
+    uint8_t colorAtRasterEdges = 0;
+    // A trusted opposing pair encloses broad picture color at both inner edges.
+    bool colorInsideBarPair = false;
 	bool FailedBar() const { return barCandidate && state == ActivePictureAxisState::UNKNOWN; }
 	bool operator==(const ActivePictureAxisEvidence& other) const
 	{
 		return state == other.state && reason == other.reason &&
-			scanComplete == other.scanComplete && barCandidate == other.barCandidate;
+			scanComplete == other.scanComplete && barCandidate == other.barCandidate &&
+            colorAtRasterEdges == other.colorAtRasterEdges && colorInsideBarPair == other.colorInsideBarPair;
 	}
 };
 struct ActivePictureAxisEvidenceSet
@@ -314,6 +319,7 @@ struct ActivePictureTransitionDecision
 	bool stable = false;
 	bool diagnostic = false;
 	bool clearTransition = false;
+    bool withdrewColoredMatte = false;
 	// The authority owned by the published stable contract. This may differ
 	// from the current raw observation when a provisional sample exactly
 	// reacquires geometry that was trusted earlier in the source generation.

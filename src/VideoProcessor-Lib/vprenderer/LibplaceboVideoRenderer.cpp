@@ -12757,6 +12757,8 @@ struct LibplaceboVideoRenderer::Impl
 			}
 			if (transition.clearTransition)
 			{
+                if (transition.withdrewColoredMatte)
+                    submittedNativeScopeAnchor = {};
 				nlsGeometryAvailable = false;
 				nlsTransitionWithdrawn = true;
 				nlsGeometry = {};

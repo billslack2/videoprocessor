@@ -1,10 +1,12 @@
 #include "../src/VideoProcessor-Lib/vprenderer/ExperimentalAspectActive.h"
 #include "../src/VideoProcessor-Lib/vprenderer/ActivePictureMeasurementCache.h"
+#include <vprenderer/AnamorphicPresentation.h>
 #include <vector>
 #include <cstdio>
 using namespace ExperimentalAspect;
 #include "test_experimental_aspect_sequences.h"
 #include "test_experimental_aspect_oscillation.h"
+#include "test_experimental_aspect_color.h"
 int main(){
  int failures=0;auto check=[&](bool b,const char*s){std::printf("%s %s\n",b?"PASS":"FAIL",s);if(!b)++failures;};
  SetEnvironmentVariableA("VP_AR_EXPERIMENT",nullptr);
@@ -129,5 +131,16 @@ int main(){
  check(RunTemporalAspectSequences(60000.0/1001,31),"59.94 fps temporal sequences");
  check(RunAspectOscillationSequence(24000.0/1001), "23.976 fps rapid aspect reversals");
  check(RunAspectOscillationSequence(60000.0/1001), "59.94 fps rapid aspect reversals");
+ check(TestColoredSides(24,0),"first blue side field after neutral pillars restores the native width");
+ check(TestColoredSides(0,24),"first red side field after neutral pillars restores the native width");
+ check(TestColoredSides(-20,-20),"first green side field after neutral pillars restores the native width");
+ check(TestColoredSides(24,0,ColorLayout::Scope),"side color restores width while preserving true scope rows");
+ check(TestColoredSides(22,0,ColorLayout::NoisyBars),"chroma noise around neutral preserves real pillarbox geometry");
+ check(TestColoredSides(24,0,ColorLayout::LeftOnly),"one colored side withdraws old pillars without publishing an unproven full raster");
+ check(TestColoredSides(24,0,ColorLayout::ThinPillars),"independently measured neutral pillars outside colored artwork survive");
+ check(TestColoredSides(24,0,ColorLayout::Striped),"broad alternating hues remain picture");
+ check(TestColoredSides(24,0,ColorLayout::Solid),"uniform color after neutral pillars independently proves full extent");
+ check(TestColoredSides(12,0,ColorLayout::NearNeutral),"near-neutral chroma stays within matte tolerance");
+ check(TestNativeColorFormats(),"native RGB, SDR carrier, native YUV, P010, P210 and decoded Dolby Vision color");
  return failures?1:0;
 }

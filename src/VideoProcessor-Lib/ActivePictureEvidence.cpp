@@ -1,6 +1,7 @@
 #include "pch.h"
 
 #include "ActivePictureEvidence.h"
+#include "MatteChroma.h"
 #include "SubtitleBarEvidence.h"
 #include "SubtitleBoxLookahead.h"
 
@@ -313,12 +314,14 @@ struct EdgeScan
 	bool complete = false;
 	bool outerContentSupported = false;
     bool nominalOuterContentSupported = false;
+    bool outerTint = false;
 };
 bool ScanBlackLine(SampleContext& samples, bool row, int coordinate, int threshold,
 	bool& contentSupported, bool* nominalContentSupported = nullptr,
-	const EdgeMatteReference* matteReference = nullptr)
+	const EdgeMatteReference* matteReference = nullptr, bool inspectColor = false, bool* tinted = nullptr)
 {
 	int black = 0;
+    MatteChromaVotes chroma;
 	int supported[4] = {};
     int nominalSupported[4] = {};
 	for (int i = 0; i < kLineSamples; ++i)
@@ -328,13 +331,17 @@ bool ScanBlackLine(SampleContext& samples, bool row, int coordinate, int thresho
 		int luma = 0;
 		bool relativeSample = matteReference && matteReference->valid;
 		double colorDelta = 0.0;
-		if (relativeSample)
-		{
-			AnalysisLumaSample sample;
-			if (!samples.Sample(row ? position : coordinate,
-				row ? coordinate : position, sample))
-				return false;
-			luma = sample.luma;
+        AnalysisLumaSample sample;
+        if (relativeSample || inspectColor) {
+            if (!samples.Sample(row ? position : coordinate, row ? coordinate : position, sample))
+                return false;
+            luma = sample.luma;
+            if (inspectColor) chroma.Add(sample.chromaU, sample.chromaV);
+        } else {
+            luma = row ? samples.Luma(position, coordinate) : samples.Luma(coordinate, position);
+        }
+        if (relativeSample)
+        {
 			colorDelta = RgbEquivalentMaxDelta(samples.source, sample, matteReference->center);
 			// The interval between measured noise and reliable picture contrast
 			// is ambiguous. Keep it on the matte side for coarse line scanning;
@@ -344,8 +351,6 @@ bool ScanBlackLine(SampleContext& samples, bool row, int coordinate, int thresho
 		}
 		else
 		{
-			luma = row ? samples.Luma(position, coordinate) :
-				samples.Luma(coordinate, position);
 			black += luma <= threshold;
 			supported[i / 12] += luma > threshold + 24;
 		}
@@ -358,7 +363,13 @@ bool ScanBlackLine(SampleContext& samples, bool row, int coordinate, int thresho
     if (nominalContentSupported)
         *nominalContentSupported = nominalSupported[0] >= 6 && nominalSupported[1] >= 6 &&
             nominalSupported[2] >= 6 && nominalSupported[3] >= 6;
-	return black >= 44;
+	const bool colorField = inspectColor && chroma.Supported(3 * kLineSamples / 4);
+    if (tinted) *tinted = colorField;
+    if (colorField) {
+        contentSupported = true;
+        if (nominalContentSupported) *nominalContentSupported = true;
+    }
+    return !colorField && black >= 44;
 }
 
 // An edge is positive picture evidence only when support is distributed over
@@ -554,6 +565,7 @@ ActivePictureEdgeEvidence InspectHorizontalEdge(SampleContext& samples, bool top
 	int black = 0;
 	int neutral = 0;
 	int continuousLines = 0;
+    MatteChromaVotes tintedDepths;
     const bool inspectMatte = samples.source.range == AnalysisLumaRange::Full && blackFloor > 0;
     std::array<int, kEdgeDepthSamples * kLineSamples> matteU{}, matteV{};
 	double texture = 0.0;
@@ -563,6 +575,7 @@ ActivePictureEdgeEvidence InspectHorizontalEdge(SampleContext& samples, bool top
 			((d * 2 + 1) * barPixels) / (kEdgeDepthSamples * 2));
 		const int y = top ? outerOffset + depth : samples.source.height - 1 - outerOffset - depth;
 		int lineBlack = 0;
+        MatteChromaVotes lineChroma;
 		int previous = -1;
 		std::array<int, 4> aboveNearBlack{};
 		for (int i = 0; i < kLineSamples; ++i)
@@ -606,6 +619,7 @@ ActivePictureEdgeEvidence InspectHorizontalEdge(SampleContext& samples, bool top
                 const size_t index = d * kLineSamples + i;
                 matteU[index] = u; matteV[index] = v;
             }
+			lineChroma.Add(u, v);
 			neutral += std::abs(u - 512) <= 32 &&
 				std::abs(v - 512) <= 32;
 		}
@@ -615,6 +629,7 @@ ActivePictureEdgeEvidence InspectHorizontalEdge(SampleContext& samples, bool top
 				evidence.distributedSupportDepthRowsByQuartile[quartile] |=
 					static_cast<uint8_t>(1u << d);
 		}
+		tintedDepths.AddSupport(lineChroma, 3 * kLineSamples / 4);
 		continuousLines += lineBlack >= 44;
 	}
     if (inspectMatte) evidence.matteReference = InspectRaisedMatteReference(luma, matteU, matteV);
@@ -660,7 +675,8 @@ ActivePictureEdgeEvidence InspectHorizontalEdge(SampleContext& samples, bool top
 	const double requiredContrast = isSmall ? 18.0 : 10.0;
 	const double observedContrast = (std::max)(evidence.innerBoundaryContrast,
 		evidence.rgbBoundaryContrast);
-	evidence.trusted = evidence.blackFraction >= 0.95 &&
+	evidence.coherentMatteTint = tintedDepths.Supported(5);
+	evidence.trusted = !evidence.coherentMatteTint && evidence.blackFraction >= 0.95 &&
 		evidence.lumaP90 <= (matteReference && matteReference->valid ?
 			matteReference->center.luma + matteReference->rgbNoiseTolerance :
 			blackThreshold) &&
@@ -695,6 +711,7 @@ ActivePictureEdgeEvidence InspectVerticalEdge(SampleContext& samples, bool left,
 	int black = 0;
 	int neutral = 0;
 	int continuousLines = 0;
+    MatteChromaVotes tintedDepths;
     const bool inspectMatte = samples.source.range == AnalysisLumaRange::Full && blackFloor > 0;
     std::array<int, kEdgeDepthSamples * kLineSamples> matteU{}, matteV{};
 	double texture = 0.0;
@@ -704,6 +721,7 @@ ActivePictureEdgeEvidence InspectVerticalEdge(SampleContext& samples, bool left,
 			((d * 2 + 1) * barPixels) / (kEdgeDepthSamples * 2));
 		const int x = left ? outerOffset + depth : samples.source.width - 1 - outerOffset - depth;
 		int lineBlack = 0;
+        MatteChromaVotes lineChroma;
 		int previous = -1;
 		std::array<int, 4> aboveNearBlack{};
 		for (int i = 0; i < kLineSamples; ++i)
@@ -743,6 +761,7 @@ ActivePictureEdgeEvidence InspectVerticalEdge(SampleContext& samples, bool left,
                 const size_t index = d * kLineSamples + i;
                 matteU[index] = u; matteV[index] = v;
             }
+			lineChroma.Add(u, v);
 			neutral += std::abs(u - 512) <= 32 &&
 				std::abs(v - 512) <= 32;
 		}
@@ -752,6 +771,7 @@ ActivePictureEdgeEvidence InspectVerticalEdge(SampleContext& samples, bool left,
 				evidence.distributedSupportDepthRowsByQuartile[quartile] |=
 					static_cast<uint8_t>(1u << d);
 		}
+		tintedDepths.AddSupport(lineChroma, 3 * kLineSamples / 4);
 		continuousLines += lineBlack >= 44;
 	}
     if (inspectMatte) evidence.matteReference = InspectRaisedMatteReference(luma, matteU, matteV);
@@ -797,7 +817,8 @@ ActivePictureEdgeEvidence InspectVerticalEdge(SampleContext& samples, bool left,
 	const double requiredContrast = isSmall ? 18.0 : 10.0;
 	const double observedContrast = (std::max)(evidence.innerBoundaryContrast,
 		evidence.rgbBoundaryContrast);
-	evidence.trusted = evidence.blackFraction >= 0.95 &&
+	evidence.coherentMatteTint = tintedDepths.Supported(5);
+	evidence.trusted = !evidence.coherentMatteTint && evidence.blackFraction >= 0.95 &&
 		evidence.lumaP90 <= (matteReference && matteReference->valid ?
 			matteReference->center.luma + matteReference->rgbNoiseTolerance :
 			blackThreshold) &&
@@ -822,7 +843,7 @@ bool ExcludedBandPixelsAreSafe(const ActivePictureEdgeEvidence& evidence)
 		return true;
 	// Retention is deliberately a pixel-safety test, not a second acquisition
 	// test. Inner-boundary contrast is therefore not part of this predicate.
-	return evidence.blackFraction >= 0.95 &&
+	return !evidence.coherentMatteTint && evidence.blackFraction >= 0.95 &&
 		evidence.lumaP90 <= evidence.lumaFloor + 24.0 &&
 		evidence.lumaP90 <= 104.0 &&
 		evidence.lumaDispersion <= 24.0 &&
@@ -1312,7 +1333,7 @@ ActivePictureVerticalBarProfile InspectNativeVerticalBars(const AnalysisLumaSour
 
 ActivePictureEvidence ExtractActivePictureEvidence(
 	const AnalysisLumaSource& source,
-    const AnalysisEvaluationBudget* budget)
+    const AnalysisEvaluationBudget* budget, bool inspectColor)
 {
     CheckAnalysisEvaluationBudget(budget);
 	ActivePictureEvidence result;
@@ -1430,7 +1451,7 @@ ActivePictureEvidence ExtractActivePictureEvidence(
 			matteForScan(true, coordinate < source.height / 2) :
 			matteForScan(false, coordinate < source.width / 2);
         const bool black = ScanBlackLine(samples, row, coordinate, blackThreshold, supported,
-            fullRange && outer ? &scan.nominalOuterContentSupported : nullptr, matte);
+            fullRange && outer ? &scan.nominalOuterContentSupported : nullptr, matte, inspectColor, outer ? &scan.outerTint : nullptr);
 		if (coordinate == 0 || coordinate == (row ? source.height : source.width) - 1)
 			scan.outerContentSupported = supported;
 		if (!black) scan.complete = true;
@@ -1479,7 +1500,7 @@ ActivePictureEvidence ExtractActivePictureEvidence(
 			bool supported = false;
 			const EdgeMatteReference* matte = matteForScan(row, leading);
 			if (!ScanBlackLine(samples, row, coordinate, blackThreshold, supported,
-				nullptr, matte))
+				nullptr, matte, inspectColor))
 			{
 				boundary = leading ? coordinate : coordinate + 1;
 				break;
@@ -1517,6 +1538,27 @@ ActivePictureEvidence ExtractActivePictureEvidence(
 	};
 	result.axisEvidence.horizontal = measuredAxis(leftScan, rightScan, left, source.width-right, xStep);
 	result.axisEvidence.vertical = measuredAxis(topScan, bottomScan, top, source.height-bottom, yStep);
+
+    // An edge line alone can be a colored border. Require the same current
+    // source to carry broad color just inside both edges before a fast release.
+    auto confirmColorExtent = [&](bool row, const EdgeScan& first, const EdgeScan& last,
+        ActivePictureAxisEvidence& axis) {
+        const int extent = row ? source.height : source.width;
+        if (extent < 34) return;
+        for (int side = 0; side < 2; ++side) {
+            if (!(side ? last : first).outerTint) continue;
+            bool verified = true;
+            for (int depth : {4, 16}) {
+                bool supported = false, tinted = false;
+                const int line = side ? extent - 1 - depth : depth;
+                ScanBlackLine(samples, row, line, blackThreshold, supported, nullptr, nullptr, true, &tinted);
+                if (!tinted) { verified = false; break; }
+            }
+            if (verified) axis.colorAtRasterEdges |= static_cast<uint8_t>(1u << side);
+        }
+    };
+    confirmColorExtent(false, leftScan, rightScan, result.axisEvidence.horizontal);
+    confirmColorExtent(true, topScan, bottomScan, result.axisEvidence.vertical);
 
     if (fullRange)
     {
@@ -1558,7 +1600,11 @@ ActivePictureEvidence ExtractActivePictureEvidence(
             static_cast<double>(source.width) / source.height, ActivePictureBounds::BarAxes::NONE };
         result.proposedBounds = result.trustedBounds;
         result.left = {}; result.top = {}; result.right = {}; result.bottom = {};
+        const auto horizontalColor = result.axisEvidence.horizontal.colorAtRasterEdges;
+        const auto verticalColor = result.axisEvidence.vertical.colorAtRasterEdges;
         result.axisEvidence = {};
+        result.axisEvidence.horizontal.colorAtRasterEdges = horizontalColor;
+        result.axisEvidence.vertical.colorAtRasterEdges = verticalColor;
         auto fullAxis = [](ActivePictureAxisEvidence& axis) {
             axis.scanComplete = true;
             axis.state = ActivePictureAxisState::FULL_EXTENT_SUPPORTED;

@@ -1,5 +1,6 @@
 #pragma once
 // VP-0230: measured geometry. History/ratios rank hypotheses, never create edges.
+#include "MatteChroma.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -40,6 +41,7 @@ struct Result {
     double unpairedBoundarySupport[4]{}, fullExtentScore=0;
     // Axis indices follow the directional scans (horizontal X, vertical Y).
     bool opposingMatteQualified[2]{}, exteriorPictureConflict[2]{};
+    bool tintedBand[4]{}, tintedRasterEdge[4]{};
     const char* reason="invalid-source";
 };
 inline double Unit(double x){return (std::max)(0.0,(std::min)(1.0,x));}
@@ -349,15 +351,24 @@ Result Measure(int width,int height,int nominalBlack,Read read,Allow allow,
             // a raised matte do not count as picture. Require variation on
             // several lanes to tolerate isolated overlays in genuine bars.
             int texturedLanes=0, slopingLanes=0;
+            MatteChromaVotes bandColor;
+            std::array<MatteChromaVotes,9> laneColors{};
+            int consistentLanes = 0;
             std::array<std::array<int,9>,4> depthLevels{}, depthChroma{};
             for(int lane=0;lane<9&&!failed;++lane){
                 const int a=(lane+1)*across/10;
                 std::array<int,4> levels{};
+                auto& laneChroma = laneColors[lane];
                 for(int depth=0;depth<4;++depth){
                     const int d=edge.depth*(2*depth+1)/8, coordinate=k?extent-1-d:d;
                     const auto p=evidencePixel(axis==1?a:coordinate,axis==1?coordinate:a);
+                    if constexpr (PixelReader<Read>::hasChroma) laneChroma.Add(p.u, p.v);
                     levels[depth]=depthLevels[depth][lane]=p.luma;
                     depthChroma[depth][lane]=(std::max)(std::abs(p.u-512),std::abs(p.v-512));
+                }
+                if constexpr (PixelReader<Read>::hasChroma) {
+                    bandColor.AddSupport(laneChroma, 3);
+                    consistentLanes += laneChroma.Supported(3);
                 }
                 if(std::abs(levels[3]-levels[0])>=6)++slopingLanes;
                 std::sort(levels.begin(),levels.end());
@@ -381,7 +392,28 @@ Result Measure(int width,int height,int nominalBlack,Read read,Allow allow,
                 if(uv[6]<=32 && y[6]-y[2]<=24)++quiet;
             }
             const bool structuredRaised=raisedDetail>=3 && slopingLanes>=6;
-            distributedPicture[axis+2*k]=structuredRaised || colored>=3 || texturedLanes>=3;
+            out.tintedBand[axis+2*k] = bandColor.Supported(7);
+            if constexpr (PixelReader<Read>::hasChroma) {
+                // Different colored patches can have opposite chroma. Confirm
+                // their local width before treating them as artwork: regular
+                // sampling alone can repeatedly hit the same phase of noise.
+                if (!out.tintedBand[axis+2*k] && consistentLanes >= 7) {
+                    int patches = 0;
+                    for (int lane = 0; lane < 9 && !failed; ++lane) {
+                        MatteChromaVotes polarity;
+                        polarity.AddSupport(laneColors[lane], 3);
+                        const int coordinate = k ? extent-1-edge.depth/2 : edge.depth/2;
+                        for (int offset : {2, 6}) {
+                            const int a = (std::min)(across-1, (lane+1)*across/10 + offset);
+                            const auto p = evidencePixel(axis==1?a:coordinate, axis==1?coordinate:a);
+                            polarity.Add(p.u,p.v);
+                        }
+                        patches += polarity.Supported(3);
+                    }
+                    out.tintedBand[axis+2*k] = patches >= 7;
+                }
+            }
+            distributedPicture[axis+2*k]=out.tintedBand[axis+2*k] || structuredRaised || colored>=3 || texturedLanes>=3;
             conflict=conflict || bright>=3 || distributedPicture[axis+2*k];
             matteSides[k]=quiet>=3 && edge.support>=7.0/9;
         }
@@ -404,6 +436,7 @@ Result Measure(int width,int height,int nominalBlack,Read read,Allow allow,
     if (!failed && !accepted[0] && !accepted[1]) {
         int supportedEdges = 0;
         bool competingBoundary = false;
+        bool allEdgesColored = true;
         // A sparse positive level alone also describes raised matte. Require
         // broad variation that persists inward: independent noise, uniform
         // lifted bars and isolated edge overlays do not supply this evidence.
@@ -446,16 +479,45 @@ Result Measure(int width,int height,int nominalBlack,Read read,Allow allow,
             bool coherent=structuredChannel(&Pixel::luma);
             if(PixelReader<Read>::hasChroma)
                 coherent=coherent || structuredChannel(&Pixel::u) || structuredChannel(&Pixel::v);
+            // A color conflict inside a proposed matte only vetoes that crop.
+            // Prove the actual raster edge independently, including two inward
+            // strips. A full field of color is verified separately on all four sides.
+            const int axis=side%2;
+            if constexpr (PixelReader<Read>::hasChroma) {
+                MatteChromaVotes field;
+                int persistentLanes = 0;
+                for (int lane = 0; lane < 48; ++lane) {
+                    MatteChromaVotes votes;
+                    for (const auto& strip : strips) votes.Add(strip[lane].u, strip[lane].v);
+                    field.AddSupport(votes, 3);
+                    persistentLanes += votes.Supported(3);
+                }
+                const bool solidColor = field.Supported(36);
+                allEdgesColored &= solidColor;
+                if (out.tintedBand[side]) {
+                    out.tintedRasterEdge[side] = solidColor || (persistentLanes >= 36 &&
+                        (structuredChannel(&Pixel::u) || structuredChannel(&Pixel::v)));
+                    coherent |= out.tintedRasterEdge[side];
+                }
+            }
             out.pictureEdgeSupported[side] = coherent;
             if (coherent) ++supportedEdges;
             // A rejected graphic panel can have an abrupt inner edge. Its
             // exterior must independently carry structured picture to both
             // raster sides before that step ceases to compete with full extent.
-            const int axis=side%2;
             const bool exteriorPicture=coherent && distributedPicture[axis] &&
                 distributedPicture[axis+2];
             if (!exteriorPicture && (competingMatteBoundary[side] ||
                 (!coherent && out.unpairedBoundarySupport[side] > 0))) competingBoundary = true;
+        }
+        if constexpr (PixelReader<Read>::hasChroma) {
+            // A uniform colored frame can have no inner step to nominate.
+            // Require the complete perimeter with no competing bar boundary.
+            if (!failed && allEdgesColored && !competingBoundary) {
+                for (int side = 0; side < 4; ++side)
+                    out.pictureEdgeSupported[side] = out.tintedRasterEdge[side] = true;
+                supportedEdges = 4;
+            }
         }
         out.fullExtentScore = supportedEdges / 4.0;
         out.fullExtentQualified = !failed && supportedEdges >= 3 && !competingBoundary;
