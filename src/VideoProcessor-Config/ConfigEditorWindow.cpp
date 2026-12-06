@@ -10445,7 +10445,9 @@ QWidget* ConfigEditorWindow::createActionsPage()
         name->setText(shown);
         enabled->setChecked(configuredBooleanValue(
             value(state->section, QStringLiteral("enabled")), true));
-        const QString configuredRenderer = value(state->section, QStringLiteral("renderer"), QStringLiteral("vprenderer"));
+        size_t line, start, end;
+        const bool activate = document_->Find(state->section.toStdString(), "activate_profiles", line, start, end);
+        const QString configuredRenderer = value(state->section, "renderer", activate ? "*" : "vprenderer");
         int rendererIndex = rendererTarget->findData(configuredRenderer, Qt::UserRole, Qt::MatchFixedString);
         if (rendererIndex < 0)
         {
@@ -10467,8 +10469,6 @@ QWidget* ConfigEditorWindow::createActionsPage()
         }
         delaySeconds->setValue(qBound(0, configuredDelay, 30));
         const QString targetList = value(state->section, "activate_profiles");
-        size_t line, start, end;
-        const bool activate = document_->Find(state->section.toStdString(), "activate_profiles", line, start, end);
         if (activate && value(state->section, "delay_seconds").isEmpty()) delaySeconds->setValue(0);
         actionType->setCurrentIndex(activate ? 1 : 0);
         targets->load(targetList);
@@ -10567,6 +10567,11 @@ QWidget* ConfigEditorWindow::createActionsPage()
             document_->RemoveKnown(section, "activate_profiles");
             if (!command->text().isEmpty()) document_->SetKnown(section, "run", command->text().toStdString());
         }
+        if (value(state->section, "renderer").isEmpty())
+        {
+            const QSignalBlocker blocker(rendererTarget);
+            rendererTarget->setCurrentIndex(rendererTarget->findData(index==1 ? "*" : "vprenderer"));
+        }
         if (value(state->section, "delay_seconds").isEmpty())
         {
             const QSignalBlocker blocker(delaySeconds);
@@ -10589,23 +10594,23 @@ QWidget* ConfigEditorWindow::createActionsPage()
         markDirty();
     });
     connect(rendererTarget, qOverload<int>(&QComboBox::activated), this,
-        [this, state, rendererTarget](int index)
+        [this, state, rendererTarget, actionType](int index)
     {
         if (state->loading || state->section.isEmpty() || index < 0) return;
         const QString selected = rendererTarget->itemData(index).toString();
-        if (selected == QStringLiteral("vprenderer")) document_->RemoveKnown(state->section.toStdString(), "renderer");
+        if (selected == (actionType->currentIndex()==1 ? "*" : "vprenderer")) document_->RemoveKnown(state->section.toStdString(), "renderer");
         else document_->SetKnown(state->section.toStdString(), "renderer", selected.toStdString());
         markDirty();
     });
     connect(rendererTarget->lineEdit(), &QLineEdit::editingFinished, this,
-        [this, state, rendererTarget]
+        [this, state, rendererTarget, actionType]
     {
         if (state->loading || state->section.isEmpty()) return;
         QString selected = rendererTarget->currentText().trimmed();
         const int current = rendererTarget->currentIndex();
         if (current >= 0 && selected == rendererTarget->itemText(current))
             selected = rendererTarget->itemData(current).toString();
-        if (selected.isEmpty() || selected.compare(QStringLiteral("vprenderer"), Qt::CaseInsensitive) == 0)
+        if (selected.isEmpty() || selected.compare(actionType->currentIndex()==1 ? "*" : "vprenderer", Qt::CaseInsensitive) == 0)
             document_->RemoveKnown(state->section.toStdString(), "renderer");
         else document_->SetKnown(state->section.toStdString(), "renderer", selected.toStdString());
         markDirty();
