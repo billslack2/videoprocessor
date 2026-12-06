@@ -79,3 +79,11 @@ static constexpr const char* VP_LIBPLACEBO_HDR_STATUS_EXPORT =
 using VideoProcessorLibplaceboGetHdrStatusFn = bool (__cdecl *)(
 	const IVideoRenderer* renderer,
 	RendererHdrStatus* status);
+
+// Optional, outside the API version, as the HDR status: a source plugin's
+// present waits: plain C, no renderer pointer, so any renderer of the DLL serves them.
+struct vp_source_presented;
+static constexpr const char* VP_LIBPLACEBO_SOURCE_PRESENTED_EXPORT =
+	"VideoProcessorLibplaceboSourceWaitPresented";
+using VideoProcessorLibplaceboSourceWaitPresentedFn = int32_t (__cdecl *)(
+	uint64_t sourceFrame, uint32_t timeoutMs, vp_source_presented* out);

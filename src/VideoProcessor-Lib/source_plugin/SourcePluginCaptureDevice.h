@@ -115,6 +115,8 @@ private:
 	void UpdateState(CaptureDeviceState state);
 
 	static void HostLog(void* context, uint32_t level, const char* messageUtf8);
+	static int32_t HostWaitPresented(void* context, uint64_t sourceFrame,
+		uint32_t timeoutMs, vp_source_presented* out);
 
 	// Starts owned by its creator, which Attach()es it (as the DeckLink
 	// discoverer does).

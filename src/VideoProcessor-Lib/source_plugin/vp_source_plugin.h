@@ -19,6 +19,8 @@
  * release_frame, clock_now, frames_* and host->log on any thread. VP may hold
  * several frames and release them in any order, even after stop; destroy
  * comes once, on any thread, after the last release.
+ * host->wait_presented on the plugin's own threads only: from send_command or
+ * wait_frame it would wait on its own thread.
  *
  * Timestamps are on the plugin's clock, in clock_ticks_per_second ticks.
  *
@@ -161,13 +163,32 @@ typedef struct vp_source_frame {
     void*       handle;         /* opaque, for release_frame */
 } vp_source_frame;
 
-/* Services VP offers the plugin. Valid from create until destroy returns. */
+/* What host->wait_presented saw: a frame handed to the display. */
+typedef struct vp_source_presented {
+    uint32_t struct_size;       /* set by the plugin */
+    uint32_t dxgi_stats;        /* 1: the DXGI fields below are valid */
+    uint64_t source_frame;      /* the frame counter presented (at least the
+                                   one asked for) */
+    uint64_t vp_present;        /* VP's present count */
+    int64_t  submit_qpc;        /* QueryPerformanceCounter at Present */
+    uint32_t dxgi_present_id;   /* DXGI's present count after Present */
+    uint32_t dxgi_shown_id;     /* DXGI's last present on the screen then */
+    int64_t  dxgi_shown_qpc;    /* and when it went on the screen */
+} vp_source_presented;
+
+/* Services VP offers the plugin. Valid from create until destroy returns.
+ * Those after log exist if struct_size covers them; VP_SOURCE_ERROR_UNSUPPORTED: VP cannot. */
 typedef struct vp_source_host {
     uint32_t abi_version;       /* the version this plugin answered */
     uint32_t struct_size;       /* sizeof(vp_source_host), set by VP */
     void*    context;           /* pass back unchanged */
     const char* plugin_dir;     /* UTF-8; the folder holding the plugin DLL */
     void (*log)(void* context, uint32_t level, const char* message_utf8);
+
+    /* Waits until VP has presented a frame of this input whose
+     * counter is source_frame or later, presented after this call began, into *out. */
+    int32_t (*wait_presented)(void* context, uint64_t source_frame,
+                              uint32_t timeout_ms, vp_source_presented* out);
 } vp_source_host;
 
 typedef struct vp_source_instance vp_source_instance;

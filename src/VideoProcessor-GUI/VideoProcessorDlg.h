@@ -62,6 +62,7 @@
 #include <CaptureVideoStatePolicy.h>
 #include <ConfigEditorCore.h>
 #include "ConfigurationRpcServer.h"
+#include "SourcePluginHostCalls.h"
 #include "ModernOperatorView.h"
 
 #include "resource.h"
@@ -635,6 +636,7 @@ protected:
 	// A source plugin asks for its frames 1:1 (VP_SOURCE_STATE_NATIVE_RASTER):
 	// set aside the same way, any plugin, no switch of VP's.
 	bool m_sourceNativeRaster = false;
+	SourcePluginHostCalls m_sourcePluginHostCalls;
 
 	VideoStateComPtr m_builtVideoState = nullptr;  // This is what we make of it
 	OsdInputColorInfo::AcceptedState m_osdAcceptedInputColor;

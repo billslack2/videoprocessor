@@ -119,6 +119,7 @@
 
 #include <dxgi1_6.h>
 #include <nvapi.h>
+#include <vprenderer/SourcePresentBroker.h>
 #include <wincodec.h>
 #include <bcrypt.h>
 
@@ -21370,6 +21371,19 @@ releaseDriftBaseRetention =
                 trace.flags = record.temporalActive ? 1u : 0u;
                 AnalysisDiagnosticTrace::Emit(trace);
             }
+            // A source plugin's present waits (SourcePresentBroker.h): this present.
+            {
+                vp_source_presented presented{};
+                presented.struct_size = sizeof(presented);
+                presented.source_frame = record.sourceFrameNumber;
+                presented.vp_present = successfulPresentCount;
+                presented.submit_qpc = swapStartQpc;
+                presented.dxgi_present_id = static_cast<uint32_t>(record.presentId);
+                presented.dxgi_stats = sample.available ? 1u : 0u;
+                presented.dxgi_shown_id = sample.available ? sample.presentCount : 0u;
+                presented.dxgi_shown_qpc = sample.available ? sample.syncQpc : 0;
+                LibplaceboVideoRenderer::SourceBroker().Presented(presented);
+            }
             if (displayRepeatValid) displayRepeatRecord = record;
 			const AlphaPresentationSnapshot presentationSnapshot =
 				presentationTelemetry.Snapshot();
@@ -24617,6 +24631,13 @@ bool LibplaceboVideoRenderer::GetHdrStatus(RendererHdrStatus& status) const
 	if (!m_impl)
 		return false;
 	return m_impl->HdrStatusSnapshot(status);
+}
+
+
+SourcePresentBroker& LibplaceboVideoRenderer::SourceBroker()
+{
+	static SourcePresentBroker broker;
+	return broker;
 }
 
 

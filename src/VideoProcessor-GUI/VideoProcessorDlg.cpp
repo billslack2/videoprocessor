@@ -5192,6 +5192,7 @@ bool CVideoProcessorDlg::TryGetDisplayRefreshRateOverride(
 CVideoProcessorDlg::~CVideoProcessorDlg()
 {
 	m_configurationRpcServer.Stop();
+	SourcePluginHostServices::Set(nullptr);
 	KillTimer(PROFILE_CHANGE_OVERLAY_TIMER_ID);
 	KillTimer(ANALYSIS_DIAGNOSTIC_STATUS_TIMER_ID);
 	KillTimer(PatgenSdrGamma::TimerId);
@@ -14268,6 +14269,7 @@ BOOL CVideoProcessorDlg::OnInitDialog()
 		const ConfigurationRpcServer::DiscoveryInfo info{
 			identity.str(), ConfigurationRpcUtf8(std::wstring(computerName,
 				computerNameLength)), ConfigurationRpcUtf8(VERSION_DESCRIBE) };
+		SourcePluginHostServices::Set(&m_sourcePluginHostCalls);
 		std::string rpcError;
 		if (!m_configurationRpcServer.Start(GetSafeHwnd(),
 			WM_MESSAGE_CONFIGURATION_RPC_REQUEST, info, rpcError))

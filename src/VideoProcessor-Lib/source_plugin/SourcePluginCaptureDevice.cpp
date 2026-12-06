@@ -19,6 +19,7 @@
 
 #include "SourcePluginBackend.h"
 #include "SourcePluginCaptureDevice.h"
+#include "SourcePluginHostServices.h"
 #include "SourcePluginStartTiming.h"
 
 
@@ -293,6 +294,9 @@ SourcePluginCaptureDevice::SourcePluginCaptureDevice(
 	m_host.context = this;
 	m_host.plugin_dir = m_pluginDirUtf8.c_str();
 	m_host.log = &SourcePluginCaptureDevice::HostLog;
+	// The pattern generator's host calls: always filled; a plugin calls them
+	// only when struct_size covers them.
+	m_host.wait_presented = &SourcePluginCaptureDevice::HostWaitPresented;
 
 	if (m_api->create(&m_host, &m_instance) != VP_SOURCE_OK || !m_instance)
 		throw std::runtime_error("Source plugin: create failed");
@@ -807,4 +811,17 @@ void SourcePluginCaptureDevice::HostLog(void* context, uint32_t level, const cha
 		device ? device->m_nameUtf8.c_str() : "?",
 		LogLevelName(level),
 		messageUtf8 ? messageUtf8 : "");
+}
+
+
+// The pattern generator's host calls: forwarded to VP's main window
+// (SourcePluginHostServices.h); unsupported before it registers.
+int32_t SourcePluginCaptureDevice::HostWaitPresented(void*, uint64_t sourceFrame,
+	uint32_t timeoutMs, vp_source_presented* out)
+{
+	if (!out || out->struct_size == 0)
+		return VP_SOURCE_ERROR_ARGUMENT;
+	ISourcePluginHostServices* services = SourcePluginHostServices::Get();
+	return services ? services->WaitPresented(sourceFrame, timeoutMs, *out) :
+		VP_SOURCE_ERROR_UNSUPPORTED;
 }

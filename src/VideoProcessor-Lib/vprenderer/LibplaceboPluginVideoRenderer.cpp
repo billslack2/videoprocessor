@@ -34,7 +34,11 @@ namespace
 		VideoProcessorLibplaceboDestroyRendererFn destroyRenderer = nullptr;
 		VideoProcessorLibplaceboGetStartupReadinessFn startupReadiness = nullptr;
 		VideoProcessorLibplaceboGetHdrStatusFn getHdrStatus = nullptr; // optional
+		VideoProcessorLibplaceboSourceWaitPresentedFn sourceWaitPresented = nullptr; // optional
 	};
+	// The DLL whose renderer was created last (its source exports serve a
+	// source plugin), else nullptr; validated exports stay loaded (GetPlugin).
+	std::atomic<const PluginExports*> sourceExports{ nullptr };
 
     void __cdecl ForwardAnalysisRecord(void* context,const AnalysisDiagnosticRecordV1* record) {
         if(record) static_cast<AnalysisDiagnosticTrace*>(context)->Submit(*record);
@@ -145,6 +149,8 @@ namespace
 		}
 		result.getHdrStatus = reinterpret_cast<VideoProcessorLibplaceboGetHdrStatusFn>(
 			GetProcAddress(result.module, VP_LIBPLACEBO_HDR_STATUS_EXPORT));
+		result.sourceWaitPresented = reinterpret_cast<VideoProcessorLibplaceboSourceWaitPresentedFn>(
+			GetProcAddress(result.module, VP_LIBPLACEBO_SOURCE_PRESENTED_EXPORT));
 
         const auto diagnostics=reinterpret_cast<VideoProcessorLibplaceboConfigureDiagnosticFn>(
             GetProcAddress(result.module,VP_LIBPLACEBO_DIAGNOSTIC_EXPORT));
@@ -199,6 +205,16 @@ bool LibplaceboPluginVideoRenderer::IsAvailable()
 }
 
 
+int32_t LibplaceboPluginVideoRenderer::SourceWaitPresented(uint64_t sourceFrame,
+	uint32_t timeoutMs, vp_source_presented& out)
+{
+	const PluginExports* plugin = sourceExports.load(std::memory_order_acquire);
+	if (!plugin || !plugin->sourceWaitPresented)
+		return VP_SOURCE_ERROR_UNSUPPORTED;
+	return plugin->sourceWaitPresented(sourceFrame, timeoutMs, &out);
+}
+
+
 LibplaceboPluginVideoRenderer::LibplaceboPluginVideoRenderer(
 	IRendererCallback& callback,
 	uint32_t rendererGeneration,
@@ -235,6 +251,7 @@ LibplaceboPluginVideoRenderer::LibplaceboPluginVideoRenderer(
 	m_destroyRenderer = plugin.destroyRenderer;
 	m_startupReadiness = plugin.startupReadiness;
 	m_getHdrStatus = plugin.getHdrStatus;
+	sourceExports.store(&plugin, std::memory_order_release);
     activeDiagnosticProducers.fetch_add(1, std::memory_order_relaxed);
     AnalysisDiagnosticTrace::Instance().SetProducerAvailable(true,true);
 }
