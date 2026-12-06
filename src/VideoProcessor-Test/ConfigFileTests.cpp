@@ -99,6 +99,43 @@ namespace VideoProcessorTest
             Assert::AreEqual("low", restarted.GetSnapshot()->effectiveSelections.at("state.lamp").front().c_str());
         }
 
+        TEST_METHOD(NativeProfileActionsSwitchBothScreenCasesAndDiscardStaleWork)
+        {
+            CachedConfigTestFile fixture;
+            std::ofstream(fixture.path) <<
+                "[general]\npersist_profile_selection: false\n"
+                "[vprenderer.viewport.scope]\nscreen_aspect: 2.35:1\n"
+                "[vprenderer.viewport.flat]\nscreen_aspect: 16:9\n"
+                "[actions.flat]\non: renderer.ready\nactivate_profiles: viewport=flat\n"
+                "[actions.scope]\non: renderer.ready\nactivate_profiles: viewport=scope\n"
+                "[actions.legacy]\non: renderer.ready\nrun: C:\\Windows\\System32\\cmd.exe /c exit 0\n";
+            ConfigFile config; Assert::IsTrue(config.Load(fixture.path));
+            std::string error; UnifiedProfileRuntime::Runtime runtime;
+            Assert::IsTrue(runtime.Initialize(config, {}, error), std::wstring(error.begin(), error.end()).c_str());
+            UnifiedProfileRuntime::ActionInvocation stale, flat, scope;
+            Assert::IsTrue(runtime.PrepareManualAction("flat", stale, error));
+            Assert::IsTrue(runtime.PrepareManualAction("flat", flat, error));
+            UnifiedProfileRuntime::SelectionResult selected;
+            Assert::IsTrue(runtime.ActivateProfiles(flat, {}, selected, error), std::wstring(error.begin(), error.end()).c_str());
+            Assert::IsTrue(selected.changed);
+            Assert::AreEqual("flat", selected.snapshot->viewport.profile.c_str());
+            Assert::AreEqual(16.0 / 9.0, selected.snapshot->viewport.screenAspect.value, 0.00001);
+            Assert::IsTrue(runtime.PrepareManualAction("scope", scope, error));
+            Assert::IsTrue(runtime.ActivateProfiles(scope, {}, selected, error), std::wstring(error.begin(), error.end()).c_str());
+            Assert::IsTrue(selected.changed);
+            Assert::AreEqual("scope", selected.snapshot->viewport.profile.c_str());
+            Assert::AreEqual(2.35, selected.snapshot->viewport.screenAspect.value, 0.00001);
+            Assert::IsTrue(runtime.ActivateProfiles(stale, {}, selected, error), std::wstring(error.begin(), error.end()).c_str());
+            Assert::IsFalse(selected.changed);
+            Assert::AreEqual("scope", runtime.GetSnapshot()->viewport.profile.c_str());
+            std::vector<UnifiedProfileRuntime::ActionInvocation> ready;
+            Assert::IsTrue(runtime.CollectActionInvocations("renderer.ready", "renderer_ready", nullptr, runtime.GetSnapshot(), ready, error));
+            const auto command = std::find_if(ready.begin(), ready.end(), [](const auto& a) { return a.action.name == "legacy"; });
+            Assert::IsTrue(command != ready.end());
+            Assert::AreEqual("/c exit 0", command->action.arguments.c_str());
+            Assert::IsTrue(command->action.profileActivations.empty());
+        }
+
         TEST_METHOD(StartupProfileActionUsesRestoredStateAndCommitsAtomicallyOnce)
         {
             CachedConfigTestFile fixture;
