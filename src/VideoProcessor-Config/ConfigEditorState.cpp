@@ -158,7 +158,8 @@ QWidget* ConfigEditorWindow::createStatePage()
     auto* defaults = new QFormLayout;
     defaults->addRow(tr("Default value"), def);
     edit->addLayout(defaults);
-    workspace->addWidget(createCard(tr("State details"), tr("Each shortcut selects its assigned value. Actions can read the value ID."), details));
+    workspace->addWidget(createCard(tr("State details"),
+        tr("Type a shortcut next to a value, then click Apply. Actions can read each value ID."), details));
     tabs->addTab(workspace, tr("User-defined states"));
     auto* policies = new QWidget;
     auto* policyLayout = new QGridLayout(policies);
@@ -222,7 +223,25 @@ QWidget* ConfigEditorWindow::createStatePage()
             item->setData(Qt::UserRole, section);
             item->setToolTip(tr("Value ID for Actions: %1").arg(id));
             values->setItem(row, 0, item);
-            values->setItem(row, 1, new QTableWidgetItem(value(section, "shortcut")));
+
+            auto* shortcut = new QLineEdit(value(section, "shortcut"));
+            shortcut->setObjectName("config.state.shortcut." + id);
+            shortcut->setAccessibleName(tr("Shortcut for %1").arg(label));
+            shortcut->setPlaceholderText(tr("e.g. Ctrl+F8"));
+            shortcut->setClearButtonEnabled(true);
+            shortcut->setToolTip(tr("Type a shortcut such as Ctrl+F8. Clear the field to remove it."));
+            values->setCellWidget(row, 1, shortcut);
+            values->setRowHeight(row, qMax(values->rowHeight(row), shortcut->sizeHint().height()));
+            connect(shortcut, &QLineEdit::textChanged, shortcut,
+                [this, section = section.toStdString()](const QString& entered)
+            {
+                const QString chord = entered.trimmed();
+                if (chord.isEmpty())
+                    document_->RemoveKnown(section, "shortcut");
+                else
+                    document_->SetKnown(section, "shortcut", chord.toStdString());
+                markDirty();
+            });
             def->addItem(label, id);
         }
         const int index = def->findData(value(group, "default").toLower());
@@ -308,17 +327,15 @@ QWidget* ConfigEditorWindow::createStatePage()
     });
     connect(values, &QTableWidget::itemChanged, values, [=](QTableWidgetItem* item)
     {
-        const int row = item->row();
-        const auto section = values->item(row,0)->data(Qt::UserRole).toString().toStdString();
+        if (item->column() != 0) return;
         const QString text = item->text().trimmed();
-        if (item->column()==0)
-        {
-            if (text.isEmpty()) { fillValues(); return; }
-            document_->SetKnown(section, "label", text.toStdString());
-            def->setItemText(row,text);
-        }
-        else if (text.isEmpty()) document_->RemoveKnown(section, "shortcut");
-        else document_->SetKnown(section, "shortcut", text.toStdString());
+        if (text.isEmpty()) { fillValues(); return; }
+        const auto section = item->data(Qt::UserRole).toString().toStdString();
+        document_->SetKnown(section, "label", text.toStdString());
+        const int row = item->row();
+        def->setItemText(row, text);
+        if (auto* shortcut = values->cellWidget(row, 1))
+            shortcut->setAccessibleName(tr("Shortcut for %1").arg(text));
         markDirty();
     });
     connect(def, qOverload<int>(&QComboBox::currentIndexChanged), def, [=](int index)
