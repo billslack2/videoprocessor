@@ -2845,6 +2845,9 @@ QString ConfigEditorWindow::value(const QString& section, const QString& key, co
     if (!configurationLoaded_ || !document_) return fallback;
     const std::string result = document_->Get(section.toStdString().c_str(), key.toStdString().c_str());
     if (result.empty()) return fallback;
+    // User-defined state labels are saved as UTF-8 by the State editor.
+    if (key == QStringLiteral("label") && section.startsWith(QStringLiteral("state."), Qt::CaseInsensitive))
+        return QString::fromStdString(result);
     return QString::fromLocal8Bit(result.c_str());
 }
 

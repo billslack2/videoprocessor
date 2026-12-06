@@ -5256,6 +5256,11 @@ void testActionsStateEditingRoundTrip()
         require(lowShortcut->text().isEmpty(), "Clearing a shortcut did not restore an empty value");
         selectData(requireControl<QComboBox>(window, "config.state.default"), "high");
         captureReview("actions-state-values.png");
+        const QString customLabel = QStringLiteral("my_Lampe \u00e9co");
+        auto* stateName = requireControl<QLineEdit>(window, "config.state.name");
+        stateName->setText(customLabel);
+        QMetaObject::invokeMethod(stateName, "editingFinished");
+        values->item(1, 0)->setText(QStringLiteral("tr\u00e8s_High"));
         auto* stateTabs = requireControl<QTabWidget>(window, "config.state.tabs");
         stateTabs->setCurrentIndex(1);
         QCoreApplication::processEvents();
@@ -5309,6 +5314,9 @@ void testActionsStateEditingRoundTrip()
         require(requireControl<QComboBox>(reopened, "config.state.default")->currentData().toString() == "high",
             "State default did not reopen");
         auto* reopenedValues = requireControl<QTableWidget>(reopened, "config.state.values");
+        require(requireControl<QLineEdit>(reopened, "config.state.name")->text() == QStringLiteral("my_Lampe \u00e9co") &&
+            reopenedValues->item(1, 0)->text() == QStringLiteral("tr\u00e8s_High"),
+            "State group and value labels must preserve their exact UTF-8 names");
         auto* reopenedHigh = qobject_cast<QLineEdit*>(reopenedValues->cellWidget(1, 1));
         auto* reopenedLow = qobject_cast<QLineEdit*>(reopenedValues->cellWidget(0, 1));
         require(reopenedHigh && reopenedHigh->text() == "Ctrl+F8", "Typed shortcut did not survive save and reopen");
