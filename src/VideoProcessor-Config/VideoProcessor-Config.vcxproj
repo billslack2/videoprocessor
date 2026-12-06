@@ -120,6 +120,9 @@ copy /Y "$(ProjectDir)..\VideoProcessor-ConfigDiscovery\x64\$(Configuration)\Vid
     <ClInclude Include="ConfigWheelGuard.h" />
     <ClInclude Include="SettingsNavigationIcons.h" />
     <ClInclude Include="ProfileListController.h" />
+    <ClInclude Include="PatternDisplayPeak.h" />
+    <ClInclude Include="PatternLiveKeys.h" />
+    <ClInclude Include="PatternChartSignal.h" />
     <ClInclude Include="Resource.h" />
     <ClInclude Include="VpTheme.h" />
     <ClInclude Include="..\VideoProcessor-ConfigCore\ConfigEditorCore.h" />

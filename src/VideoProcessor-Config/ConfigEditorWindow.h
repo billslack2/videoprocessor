@@ -129,6 +129,10 @@ private:
     // One RunAction on the target VP, off the UI thread; done(success,
     // error) back on it.
     void runTargetAction(const QString& action, std::function<void(bool, const QString&)> done);
+    QWidget* createPatternPage();
+    // Writes the file as last saved plus this one live key, so it never
+    // lights Apply and other edits stay unsaved. False if it cannot write.
+    bool saveLiveSetting(const QString& section, const QString& key);
     QWidget* createProfilePage(const QString& title, const QString& description,
         const QString& sectionPrefix);
     QWidget* createCard(const QString& title, const QString& description, QWidget* content);
@@ -339,6 +343,15 @@ private:
     bool activeProfileSnapshotAvailable_ = false;
     QString subtitleHdrFallbackSelection_;
     std::function<void()> refreshSubtitleHdrFallback_;
+    // The Rendering profile VP reports active; the nits buttons follow it.
+    QString patternRenderingProfile_;
+    std::function<void()> refreshPatternDisplayPeak_;
+    // On the status tick: has ColourSpace replaced the page's chart?
+    std::function<void()> checkPatternChartShowing_;
+    // Takes off a chart an earlier page left up, on the first tick to reach VP.
+    std::function<void()> clearPatternChartOnOpen_;
+    // Shows the generator's raw state in the raw box; never sends.
+    std::function<void()> readPatternRawOutput_;
     // Rendering / DTM: before Save or Apply, writes every rendering profile's
     // settings explicitly so none inherits from the default profile.
     std::function<void()> freezeRenderingProfiles_;
