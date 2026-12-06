@@ -4971,7 +4971,8 @@ bool CVideoProcessorDlg::PublishStagedConfiguration(bool replaceAccelerators)
 	// published configuration on the next overlay update.
 	m_profileChangeOverlaySelectionResolutionInitialized = false;
 	const auto published = result.snapshot ? result.snapshot : m_profileRuntime.GetSnapshot();
-	if (m_stagedConfigurationAction == ConfigurationApplyPolicy::Action::ApplyState)
+	if (m_stagedConfigurationAction == ConfigurationApplyPolicy::Action::ApplyState &&
+		!result.rendererChanged)
 	{
 		PublishActiveProfileStatus();
 		PublishProfileChangeOverlay(published);
@@ -4980,7 +4981,9 @@ bool CVideoProcessorDlg::PublishStagedConfiguration(bool replaceAccelerators)
 	{
 		ApplyUnifiedProfileSnapshot(published,
 			m_stagedConfigurationAction == ConfigurationApplyPolicy::Action::ResetQueues ||
-			m_stagedConfigurationAction == ConfigurationApplyPolicy::Action::ApplyProfiles);
+			m_stagedConfigurationAction == ConfigurationApplyPolicy::Action::ApplyProfiles ||
+			(m_stagedConfigurationAction == ConfigurationApplyPolicy::Action::ApplyState &&
+				result.rendererChanged));
 	}
 	ScheduleUnifiedProfileActions(result.actions);
 	DebugLog::Log(

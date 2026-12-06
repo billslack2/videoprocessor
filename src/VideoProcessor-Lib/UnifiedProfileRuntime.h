@@ -66,6 +66,7 @@ namespace UnifiedProfileRuntime
 	struct RefreshResult
 	{
 		bool changed = false;
+		bool rendererChanged = false;
 		// Source-driven rules were deliberately left on the committed snapshot
 		// because capture has no valid source context yet.
 		bool deferred = false;
@@ -157,15 +158,24 @@ namespace UnifiedProfileRuntime
 			const RendererProfileConfig::Selections& previous,
 			const RendererProfileConfig::Selections& selections,
 			std::string& error) const;
-		std::shared_ptr<const Snapshot> BuildStateSnapshot(const Snapshot& previous,
-			const RendererProfileConfig::Selections& manualSelections) const;
+		bool BuildStateSnapshot(const Snapshot& previous,
+			const RendererProfileConfig::Selections& manualSelections,
+			std::set<std::string>& sessionOverrideGroups,
+			std::shared_ptr<const Snapshot>& snapshot, std::string& error) const;
 		bool BuildSnapshot(
 			const RendererProfileConfig::Selections& manualSelections,
-			const std::set<std::string>& sessionOverrideGroups,
+			std::set<std::string>& sessionOverrideGroups,
 			const DisplayRuleExpression::ValueLookup& sourceValues,
 			uint64_t generation, std::shared_ptr<const Snapshot>& snapshot,
 			std::string& error,
-			const std::vector<RendererProfileConfig::KeySelection>* activationTargets = nullptr) const;
+			const std::vector<RendererProfileConfig::KeySelection>* selections = nullptr,
+			bool nativeAction = false, bool reapplyRules = false) const;
+		bool ResolveContextualRendering(const Snapshot* previous,
+			const RendererProfileConfig::Selections& manualSelections,
+			std::set<std::string>& sessionOverrideGroups,
+			RendererProfileConfig::Selections& effective,
+			const DisplayRuleExpression::ValueLookup& sourceValues,
+			bool reapplyRules, std::string& error) const;
 		bool CollectTransitionActionInvocations(
 			const std::shared_ptr<const Snapshot>& previous,
 			const std::shared_ptr<const Snapshot>& current,

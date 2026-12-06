@@ -213,39 +213,36 @@ namespace
 		"source_rate", "cadence", "width", "height"
 	};
 
-	void PublishSourceVariables(
-		const DisplayRuleExpression::ValueLookup& lookup,
-		std::map<std::string, StateVariables::Value>& variables)
+	constexpr const char* AdditionalRenderingSourceNames[] = { "renderer", "actual_refresh" };
+
+	void PublishSourceVariable(const DisplayRuleExpression::ValueLookup& lookup,
+		const std::string& name, std::map<std::string, StateVariables::Value>& variables)
 	{
-		for (const char* rawName : SourceVariableNames)
+		std::string text;
+		if (!lookup(name, text) || text.empty())
+			return;
+		DisplayRuleExpression::ValueType type;
+		if (!DisplayRuleExpression::GetVariableType(name, type))
+			return;
+		if (type == DisplayRuleExpression::ValueType::Boolean)
 		{
-			const std::string name(rawName);
-			std::string text;
-			if (!lookup(name, text) || text.empty())
-				continue;
-			DisplayRuleExpression::ValueType type;
-			if (!DisplayRuleExpression::GetVariableType(name, type))
-				continue;
-			if (type == DisplayRuleExpression::ValueType::Boolean)
-			{
-				const std::string normalized =
-					ConfigFile::NormalizeName(text);
-				if (normalized == "true" || normalized == "false")
-					variables[name] = StateVariables::Value::Boolean(
-						normalized == "true");
-			}
-			else if (type == DisplayRuleExpression::ValueType::Number)
-			{
-				double number = 0.0;
-				if (DisplayRuleExpression::ParseNumber(text, number))
-					variables[name] =
-						StateVariables::Value::Number(number);
-			}
-			else
-			{
-				variables[name] = StateVariables::Value::Text(text);
-			}
+			const std::string normalized = ConfigFile::NormalizeName(text);
+			if (normalized == "true" || normalized == "false")
+				variables[name] = StateVariables::Value::Boolean(normalized == "true");
 		}
+		else if (type == DisplayRuleExpression::ValueType::Number)
+		{
+			double number = 0.0;
+			if (DisplayRuleExpression::ParseNumber(text, number))
+				variables[name] = StateVariables::Value::Number(number);
+		}
+		else
+			variables[name] = StateVariables::Value::Text(text);
+	}
+
+	bool IsExplicitRenderingSelection(const RendererProfileConfig::KeySelection& selection)
+	{
+		return selection.group == "display" && !selection.resetToAutomatic;
 	}
 
 
@@ -320,7 +317,7 @@ namespace UnifiedProfileRuntime
 
 		m_sessionOverrideGroups.clear();
 		std::shared_ptr<const Snapshot> initial;
-		if (!BuildSnapshot(restored, {}, sourceValues, 1, initial, error))
+		if (!BuildSnapshot(restored, m_sessionOverrideGroups, sourceValues, 1, initial, error))
 			return false;
 
 		m_generation = 1;
@@ -387,10 +384,27 @@ namespace UnifiedProfileRuntime
 			else
 				++selection;
 		}
-		if (stateOnly)
-			candidate = BuildStateSnapshot(*previous, manual);
-		else if (!BuildSnapshot(manual, sessionOverrides, sourceValues, m_generation + 1,
-			candidate, error))
+		// An existing action or shortcut may have selected Rendering before
+		// contextual rules were configured. Let a newly configured route apply.
+		if (previousModel.displayRuleInputs.empty() && !m_model.displayRuleInputs.empty())
+			sessionOverrides.erase("display");
+		const auto reloadSource = [&](const std::string& name, std::string& value)
+		{
+			if (!m_model.displayRuleInputs.empty())
+			{
+				if (previous->LookupVariable(name, value))
+					return true;
+				// Renderer and refresh are application facts that may be newly
+				// referenced by the candidate rules.
+				if (name != "renderer" && name != "actual_refresh")
+					return false;
+			}
+			return sourceValues && sourceValues(name, value);
+		};
+		const bool built = stateOnly ?
+			BuildStateSnapshot(*previous, manual, sessionOverrides, candidate, error) :
+			BuildSnapshot(manual, sessionOverrides, reloadSource, m_generation + 1, candidate, error);
+		if (!built)
 		{
 			m_model = std::move(previousModel);
 			m_configuration = previousConfiguration;
@@ -399,6 +413,9 @@ namespace UnifiedProfileRuntime
 			return false;
 		}
 		result.changed = !previous || !SameEffectiveState(*previous, *candidate);
+		result.rendererChanged = !previous ||
+			GroupSelection(previous->effectiveSelections, "display") !=
+				GroupSelection(candidate->effectiveSelections, "display");
 		// A live switch back to Remember Last makes a selection chosen in this
 		// session durable. If nobody chose one, the prior disk record stays dormant
 		// until a future launch or a new selection.
@@ -451,9 +468,29 @@ namespace UnifiedProfileRuntime
 		const DisplayRuleExpression::ValueLookup values = sourceValues ?
 			sourceValues :
 			[](const std::string&, std::string&) { return false; };
-		if (!RendererProfileConfig::SelectForKey(
-			m_model, key, values, result.selections, error))
+		using KeyGroups = RendererProfileConfig::KeySelectionGroups;
+		const bool contextual = !m_model.displayRuleInputs.empty();
+		if (!RendererProfileConfig::SelectForKey(m_model, key, values,
+			result.selections, error, contextual ? KeyGroups::ExcludeRendering : KeyGroups::All))
 			return false;
+		if (contextual)
+		{
+			const auto previous = std::atomic_load(&m_snapshot);
+			auto prospective = previous->effectiveSelections;
+			for (const auto& selection : result.selections)
+				prospective[selection.group] = selection.profiles;
+			const auto routingValues = [&](const std::string& name, std::string& value)
+			{
+				return RendererProfileConfig::IsRenderingSelectionVariable(name) ?
+					RendererProfileConfig::LookupRenderingSelectionVariable(
+						m_model, prospective, name, value) : previous->LookupVariable(name, value);
+			};
+			std::vector<RendererProfileConfig::KeySelection> rendering;
+			if (!RendererProfileConfig::SelectForKey(m_model, key, routingValues,
+				rendering, error, KeyGroups::Rendering))
+				return false;
+			result.selections.insert(result.selections.end(), rendering.begin(), rendering.end());
+		}
 		return CommitSelections(values, "manual", result, error);
 	}
 
@@ -541,19 +578,16 @@ namespace UnifiedProfileRuntime
 				sessionOverrides.insert(selection.group);
 			}
 		}
-		const bool rendererChanged = std::any_of(result.selections.begin(),
+		const bool explicitRendererTarget = std::any_of(result.selections.begin(),
 			result.selections.end(), [](const RendererProfileConfig::KeySelection& entry)
 			{ return !RendererProfileConfig::IsStateSection(entry.group); });
 		std::shared_ptr<const Snapshot> candidate;
-		if (rendererChanged)
-		{
-			const auto* activationTargets = activationChain.empty() ? nullptr : &result.selections;
-			if (!BuildSnapshot(manual, sessionOverrides, sourceValues, m_generation + 1,
-				candidate, error, activationTargets))
-				return false;
-		}
-		else
-			candidate = BuildStateSnapshot(*current, manual);
+		const bool built = explicitRendererTarget ?
+			BuildSnapshot(manual, sessionOverrides, sourceValues, m_generation + 1,
+				candidate, error, &result.selections, !activationChain.empty()) :
+			BuildStateSnapshot(*current, manual, sessionOverrides, candidate, error);
+		if (!built)
+			return false;
 		if (SameEffectiveState(*current, *candidate) &&
 			sessionOverrides == m_sessionOverrideGroups)
 			return true;
@@ -567,7 +601,16 @@ namespace UnifiedProfileRuntime
 		m_sessionOverrideGroups = std::move(sessionOverrides);
 		std::atomic_store(&m_snapshot, candidate);
 		result.changed = true;
-		result.rendererChanged = rendererChanged;
+		result.rendererChanged = (explicitRendererTarget && m_model.displayRuleInputs.empty()) ||
+			GroupSelection(current->effectiveSelections, "display") !=
+				GroupSelection(candidate->effectiveSelections, "display") ||
+			std::any_of(result.selections.begin(), result.selections.end(),
+				[&](const RendererProfileConfig::KeySelection& entry)
+				{
+					return !RendererProfileConfig::IsStateSection(entry.group) &&
+						GroupSelection(current->effectiveSelections, entry.group) !=
+							GroupSelection(candidate->effectiveSelections, entry.group);
+				});
 		result.snapshot = candidate;
 		return true;
 	}
@@ -628,7 +671,7 @@ namespace UnifiedProfileRuntime
 		{
 			std::vector<RendererProfileConfig::KeySelection> stateSelections;
 			if (!RendererProfileConfig::SelectForKey(m_model, key, values,
-				stateSelections, error, true))
+				stateSelections, error, RendererProfileConfig::KeySelectionGroups::State))
 				return false;
 			result.selections.insert(result.selections.end(),
 				stateSelections.begin(), stateSelections.end());
@@ -743,6 +786,7 @@ namespace UnifiedProfileRuntime
 			return true;
 
 		std::vector<RendererProfileConfig::KeySelection> selections;
+		bool retainRenderingTarget = false;
 		for (const auto& target : invocation.action.profileActivations)
 		{
 			const auto* group = RendererProfileConfig::FindGroup(m_model, target.first);
@@ -765,7 +809,13 @@ namespace UnifiedProfileRuntime
 			}
 			if (active != selected)
 				selections.push_back({ target.first, std::move(selected), false });
+			else if (target.first == "display" && !m_model.displayRuleInputs.empty())
+				retainRenderingTarget = true;
 		}
+		// A state change in the same action must not replace an explicitly
+		// requested Rendering target just because it was already selected.
+		if (retainRenderingTarget && !selections.empty())
+			selections.push_back({ "display", GroupSelection(current->effectiveSelections, "display"), false });
 		result.selections = std::move(selections);
 		return CommitSelections(sourceValues, "action", result, error, chain);
 	}
@@ -802,12 +852,14 @@ namespace UnifiedProfileRuntime
 			return true;
 		}
 		std::shared_ptr<const Snapshot> candidate;
+		auto sessionOverrides = m_sessionOverrideGroups;
 		if (!BuildSnapshot(current->manualSelections,
-			m_sessionOverrideGroups, sourceValues,
+			sessionOverrides, sourceValues,
 			m_generation + 1, candidate, error))
 			return false;
 		if (SameEffectiveState(*current, *candidate))
 		{
+			m_sessionOverrideGroups = std::move(sessionOverrides);
 			result.snapshot = current;
 			return true;
 		}
@@ -815,6 +867,7 @@ namespace UnifiedProfileRuntime
 			result.actions, error))
 			return false;
 		++m_generation;
+		m_sessionOverrideGroups = std::move(sessionOverrides);
 		std::atomic_store(&m_snapshot, candidate);
 		result.changed = true;
 		result.snapshot = candidate;
@@ -857,8 +910,9 @@ namespace UnifiedProfileRuntime
 			return true;
 		}
 		std::shared_ptr<const Snapshot> candidate;
-		if (!BuildSnapshot(current->manualSelections, {}, sourceValues,
-			m_generation + 1, candidate, error))
+		std::set<std::string> noOverrides;
+		if (!BuildSnapshot(current->manualSelections, noOverrides, sourceValues,
+			m_generation + 1, candidate, error, nullptr, false, true))
 			return false;
 
 		const bool effectiveChanged = !SameEffectiveState(*current, *candidate);
@@ -1196,8 +1250,10 @@ namespace UnifiedProfileRuntime
 	}
 
 
-	std::shared_ptr<const Snapshot> Runtime::BuildStateSnapshot(const Snapshot& previous,
-		const RendererProfileConfig::Selections& manualSelections) const
+	bool Runtime::BuildStateSnapshot(const Snapshot& previous,
+		const RendererProfileConfig::Selections& manualSelections,
+		std::set<std::string>& sessionOverrideGroups,
+		std::shared_ptr<const Snapshot>& snapshot, std::string& error) const
 	{
 		// State transactions keep the committed renderer choices and source
 		// facts even if the current capture context is temporarily invalid.
@@ -1231,30 +1287,107 @@ namespace UnifiedProfileRuntime
 			next->effectiveSelections[group.name] = selected;
 			variables[group.name] = StateVariables::Value::Text(selected.front());
 		}
+		if (!m_model.displayRuleInputs.empty())
+		{
+			if (!ResolveContextualRendering(&previous, manualSelections, sessionOverrideGroups,
+				next->effectiveSelections, previous.variables.ExpressionLookup(), false, error))
+				return false;
+			const auto& selected = GroupSelection(next->effectiveSelections, "display");
+			if (GroupSelection(previous.effectiveSelections, "display") != selected)
+			{
+				next->selectionRevisions["display"] = next->generation;
+				if (selected.empty())
+					variables.erase("profile.display");
+				else
+					variables["profile.display"] =
+						StateVariables::Value::Text(RendererProfileConfig::FormatSelection(selected));
+			}
+		}
 		next->variables = StateVariables::Snapshot(next->generation, variables);
-		return next;
+		snapshot = std::move(next);
+		return true;
+	}
+
+	bool Runtime::ResolveContextualRendering(const Snapshot* previous,
+		const RendererProfileConfig::Selections& manualSelections,
+		std::set<std::string>& sessionOverrideGroups,
+		RendererProfileConfig::Selections& effective,
+		const DisplayRuleExpression::ValueLookup& sourceValues,
+		bool reapplyRules, std::string& error) const
+	{
+		const auto routeValues = [&](const std::string& name, std::string& value)
+		{
+			return RendererProfileConfig::IsRenderingSelectionVariable(name) ?
+				RendererProfileConfig::LookupRenderingSelectionVariable(
+					m_model, effective, name, value) : sourceValues(name, value);
+		};
+		const bool inputsChanged = previous && std::any_of(m_model.displayRuleInputs.begin(),
+			m_model.displayRuleInputs.end(), [&](const std::string& name)
+			{
+				std::string before, after;
+				const bool hadBefore = previous->LookupVariable(name, before);
+				const bool hasAfter = routeValues(name, after);
+				if (hadBefore != hasAfter)
+					return true;
+				if (DisplayRuleExpression::IsProfileSelectionVariable(name))
+					return DisplayRuleExpression::NormalizeProfileComparisonName(before) !=
+						DisplayRuleExpression::NormalizeProfileComparisonName(after);
+				return ConfigFile::NormalizeName(before) != ConfigFile::NormalizeName(after);
+			});
+		if (inputsChanged)
+			sessionOverrideGroups.erase("display");
+		if (sessionOverrideGroups.count("display"))
+			return true;
+
+		RendererProfileConfig::Selection selected;
+		if (previous && !inputsChanged && !reapplyRules &&
+			previous->configuration == m_configuration)
+			selected = GroupSelection(previous->effectiveSelections, "display");
+		else
+		{
+			const auto* group = RendererProfileConfig::FindGroup(m_model, "display");
+			RendererProfileConfig::AutomaticSelection automatic;
+			if (!RendererProfileConfig::SelectAutomaticGroup(m_model, *group,
+				routeValues, automatic, error))
+				return false;
+			const auto& manual = GroupSelection(manualSelections, "display");
+			if (!manual.empty() && (automatic.configuredDefault || automatic.profiles.empty()))
+				selected = manual;
+			else
+				selected = std::move(automatic.profiles);
+		}
+		if (selected.empty())
+			effective.erase("display");
+		else
+			effective["display"] = std::move(selected);
+		return true;
 	}
 
 	bool Runtime::BuildSnapshot(
 		const RendererProfileConfig::Selections& manualSelections,
-		const std::set<std::string>& sessionOverrideGroups,
+		std::set<std::string>& sessionOverrideGroups,
 		const DisplayRuleExpression::ValueLookup& sourceValues,
 		uint64_t generation, std::shared_ptr<const Snapshot>& snapshot,
 		std::string& error,
-		const std::vector<RendererProfileConfig::KeySelection>* activationTargets) const
+		const std::vector<RendererProfileConfig::KeySelection>* selections,
+		bool nativeAction, bool reapplyRules) const
 	{
 		error.clear();
 		const auto previous = std::atomic_load(&m_snapshot);
 		const DisplayRuleExpression::ValueLookup values = sourceValues ?
 			sourceValues :
 			[](const std::string&, std::string&) { return false; };
+		const bool targetedSelection = selections &&
+			(nativeAction || !m_model.displayRuleInputs.empty()) &&
+			std::none_of(selections->begin(), selections->end(),
+				[](const RendererProfileConfig::KeySelection& entry) { return entry.resetToAutomatic; });
 		RendererProfileConfig::Selections effective = manualSelections;
-		if (activationTargets)
+		if (targetedSelection)
 		{
-			// An action commits only its explicit targets. A later source
-			// refresh still owns automatic choices for every untouched group.
+			// Keep the committed inputs of unrelated groups. Rendering may
+			// respond to an actual change in one of its configured inputs below.
 			effective = previous->effectiveSelections;
-			for (const auto& target : *activationTargets)
+			for (const auto& target : *selections)
 				effective[target.group] = target.profiles;
 		}
 		else
@@ -1288,6 +1421,37 @@ namespace UnifiedProfileRuntime
 					effective.find(selection.group) == effective.end())
 					effective[selection.group] = selection.profiles;
 			}
+		}
+
+		std::map<std::string, StateVariables::Value> variables;
+		const auto publish = [&](const char* name)
+		{
+			if (targetedSelection)
+			{
+				if (const auto* value = previous->variables.Find(name))
+					variables.emplace(name, *value);
+			}
+			else
+				PublishSourceVariable(values, name, variables);
+		};
+		for (const char* name : SourceVariableNames)
+			publish(name);
+		for (const char* name : AdditionalRenderingSourceNames)
+			if (m_model.displayRuleInputs.count(name))
+				publish(name);
+
+		const bool explicitRendering = selections &&
+			std::any_of(selections->begin(), selections->end(), IsExplicitRenderingSelection);
+		if (!m_model.displayRuleInputs.empty() && !explicitRendering)
+		{
+			const auto capturedSource = [&](const std::string& name, std::string& value)
+			{
+				const auto found = variables.find(name);
+				return found != variables.end() && found->second.ToExpressionText(value);
+			};
+			if (!ResolveContextualRendering(previous.get(), manualSelections, sessionOverrideGroups,
+				effective, capturedSource, reapplyRules, error))
+				return false;
 		}
 
 		std::string viewportProfile = "default";
@@ -1346,15 +1510,6 @@ namespace UnifiedProfileRuntime
 				m_model, selectedLldv->second.front(), lldv, error))
 			return false;
 
-		std::map<std::string, StateVariables::Value> variables;
-		if (activationTargets)
-		{
-			for (const char* name : SourceVariableNames)
-				if (const auto* value = previous->variables.Find(name))
-					variables.emplace(name, *value);
-		}
-		else
-			PublishSourceVariables(values, variables);
 		variables["viewport_profile"] =
 			StateVariables::Value::Text(viewport.profile);
 		variables["zoom_profile"] =
