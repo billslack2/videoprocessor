@@ -27,6 +27,10 @@ namespace SourcePluginBackend
 	// VP's keys and Config find a plugin by its section, never by its name.
 	bool IsSourcePluginSection(ACaptureDevice* device, const char* sectionUtf8);
 
+	// The cfg section the pattern generator's plugin declares: VP's pattern
+	// key and Config's Patterns page find it by this.
+	constexpr const char* PATTERN_SECTION = "pattern";
+
 	// GUI thread. False if the device is not a source plugin; a command the
 	// plugin rejects is logged and still returns true, its result in result.
 	bool SendSourcePluginCommand(ACaptureDevice* device, const char* commandUtf8,

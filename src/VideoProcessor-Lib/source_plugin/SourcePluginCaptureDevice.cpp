@@ -19,6 +19,7 @@
 
 #include "SourcePluginBackend.h"
 #include "SourcePluginCaptureDevice.h"
+#include "SourcePluginStartTiming.h"
 
 
 namespace
@@ -116,6 +117,7 @@ namespace
 	// or keeps it to itself.
 	const char* const KEYS_NOT_FROM_SECTION[] = {
 		"idle_format",
+		SourcePluginStartTiming::Key,
 	};
 
 	bool KeyFromSection(const std::string& key)
@@ -191,11 +193,25 @@ namespace
 		}
 
 		// idle_format: the display VP is fullscreen on, its desktop mode.
-		std::string why;
-		const std::string format = SourcePluginBackend::DesktopModeFormat(why);
+		// The section's "timing" pick, when an Output display profile lists
+		// it, in place of the desktop mode (SourcePluginStartTiming.h).
+		std::string why, pick, note;
+		const std::string desktop = SourcePluginBackend::DesktopModeFormat(why);
+		if (values)
+		{
+			const auto timing = values->find(SourcePluginStartTiming::Key);
+			if (timing != values->end())
+				pick = timing->second;
+		}
+		const std::string format = SourcePluginStartTiming::Choose(pick,
+			SourcePluginStartTiming::AllowedModes(config), desktop, note);
 		if (!format.empty())
 			AppendSetting(line, "idle_format", format);
 		idle = format.empty() ? "none (" + why + ")" : format;
+		if (format != desktop)
+			idle += " (timing " + pick + ", the display's mode " + (desktop.empty() ? "unknown" : desktop) + ")";
+		if (!note.empty())
+			idle += "; " + note + "; the display's mode is used";
 
 		if (line.back() == SETTINGS_SEPARATOR)
 			line.pop_back();
@@ -576,11 +592,13 @@ void SourcePluginCaptureDevice::SendVideoState()
 	const int32_t result = m_api->get_state(m_instance, &state);
 
 	DEBUGLOG("Source plugin state: name=%s result=%d valid=%u size=%ux%u rate=%u/%u "
-		"encoding=%u bit_depth=%u eotf=%u colorspace=%u mastering=%u light_level=%u",
+		"encoding=%u bit_depth=%u eotf=%u colorspace=%u mastering=%u light_level=%u "
+		"flags=%u",
 		m_nameUtf8.c_str(), result, state.valid, state.width, state.height,
 		state.time_scale, state.frame_duration,
 		state.encoding, state.bit_depth, state.eotf, state.colorspace,
-		state.hdr10.has_mastering, state.hdr10.has_light_level);
+		state.hdr10.has_mastering, state.hdr10.has_light_level,
+		state.flags);
 
 	VideoStateComPtr videoState = new VideoState();
 	videoState->valid = false;
@@ -628,6 +646,8 @@ void SourcePluginCaptureDevice::SendVideoState()
 		videoState->videoFrameEncoding = encoding;
 		videoState->eotf = eotf;
 		videoState->colorspace = colorspace;
+		// A plugin that does not fill the flags leaves them as VP zeroed them.
+		videoState->exactSignal = (state.flags & VP_SOURCE_STATE_EXACT_SIGNAL) != 0;
 
 		if (state.hdr10.has_mastering)
 		{

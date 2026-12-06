@@ -61,6 +61,8 @@ extern "C" {
 #define VP_SOURCE_ERROR_ARGUMENT   -2
 #define VP_SOURCE_ERROR_STATE      -3   /* e.g. wait_frame before start */
 #define VP_SOURCE_ERROR_UNSUPPORTED -4
+#define VP_SOURCE_ERROR_TIMEOUT     -5  /* a host call's wait ran out;
+                                           nothing was done */
 
 /* wait_frame outcomes (non-negative). */
 #define VP_SOURCE_WAIT_FRAME          0   /* *frame filled; release it later */
@@ -92,6 +94,11 @@ extern "C" {
 #define VP_SOURCE_FRAME_DISCONTINUITY   (1u << 0)   /* first frame after a
                                                        seek, file change or
                                                        format change */
+
+/* vp_source_state.flags */
+#define VP_SOURCE_STATE_EXACT_SIGNAL    (1u << 0)   /* the plugin generates
+                                                       this signal exactly: VP takes it as
+                                                       declared, no LLDV or Dolby Vision tunnel */
 
 #define VP_SOURCE_LOG_ERROR   0u
 #define VP_SOURCE_LOG_WARNING 1u
@@ -130,6 +137,8 @@ typedef struct vp_source_state {
                                    and R10L only); 0 = the encoding's own
                                    depth */
     vp_source_hdr10    hdr10;
+    uint32_t flags;             /* VP_SOURCE_STATE_*; filled only when
+                                   struct_size covers it */
 } vp_source_state;
 
 /* One frame lent to VP. VP reads data until it calls release_frame with

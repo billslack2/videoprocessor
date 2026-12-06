@@ -585,6 +585,7 @@ const ShortcutDefinition SHORTCUT_DEFINITIONS[] =
 	{ "pq_set",                ID_COMMAND_PQ_SET,                 'P',       FCONTROL | FSHIFT },
 	{ "renderer_restart",      ID_COMMAND_RENDERER_RESTART,       'R',       FSHIFT },
 	{ "renderer_reset",        ID_COMMAND_RENDERER_RESET,         'R',       0 },
+	{ "capture_pattern",       ID_COMMAND_CAPTURE_PATTERN,        'T',       FCONTROL | FALT },
 	{ "capture_1",             ID_COMMAND_CAPTURE_1,              '1',       FCONTROL },
 	{ "capture_2",             ID_COMMAND_CAPTURE_2,              '2',       FCONTROL },
 	{ "capture_3",             ID_COMMAND_CAPTURE_3,              '3',       FCONTROL },
@@ -2112,6 +2113,7 @@ BEGIN_MESSAGE_MAP(CVideoProcessorDlg, CDialog)
 	ON_COMMAND_RANGE(ID_COMMAND_DISPLAY_RULE_FIRST, ID_COMMAND_DISPLAY_RULE_LAST, &CVideoProcessorDlg::OnCommandDisplayRule)
 	ON_COMMAND_RANGE(ID_COMMAND_UNIFIED_PROFILE_FIRST, ID_COMMAND_UNIFIED_PROFILE_LAST, &CVideoProcessorDlg::OnCommandDisplayRule)
 	ON_COMMAND_RANGE(ID_COMMAND_RENDERER_SELECT_FIRST, ID_COMMAND_RENDERER_SELECT_LAST, &CVideoProcessorDlg::OnCommandRendererSelect)
+	ON_COMMAND(ID_COMMAND_CAPTURE_PATTERN, &CVideoProcessorDlg::OnCommandCapturePattern)
 	ON_COMMAND_RANGE(ID_COMMAND_CAPTURE_1, ID_COMMAND_CAPTURE_4, &CVideoProcessorDlg::OnSelectCaptureDevice)
 
 
@@ -3112,12 +3114,29 @@ ConfigurationRpcProtocol::Frame CVideoProcessorDlg::HandleConfigurationRpc(
 			const std::string section = name.substr(0, dot);
 			if (!SourcePluginBackend::IsSourcePluginSection(m_captureDevice, section.c_str()))
 				return ConfigurationRpcError(operation,
+					// Config's Patterns page matches this text word for word.
+					section == SourcePluginBackend::PATTERN_SECTION ? std::string(PatgenLiveSave::NotActiveInput) :
 					"The source plugin of section [" + section + "] is not the active input.");
 			if (verb == "restart")
 			{
 				DebugLog::Log("Source plugin [%s] restart requested by Config", section.c_str());
 				OnBnClickedCaptureRestart();
 			}
+			Frame response;
+			response.operation = static_cast<uint16_t>(operation | ResponseFlag);
+			return response;
+		}
+		// "pattern.<command>" goes to the pattern generator as "<command>".
+		if (name.rfind("pattern.", 0) == 0)
+		{
+			if (!SourcePluginBackend::IsSourcePluginSection(m_captureDevice,
+				SourcePluginBackend::PATTERN_SECTION))
+				return ConfigurationRpcError(operation, PatgenLiveSave::NotActiveInput);
+			int32_t result = 0;
+			SourcePluginBackend::SendSourcePluginCommand(m_captureDevice, command.c_str(), &result);
+			if (result != 0)
+				return ConfigurationRpcError(operation, "The pattern generator refused \"" + command +
+					"\" (" + std::to_string(result) + "); vp.log says why.");
 			Frame response;
 			response.operation = static_cast<uint16_t>(operation | ResponseFlag);
 			return response;
@@ -8927,6 +8946,13 @@ void CVideoProcessorDlg::OnSelectCaptureDevice(UINT nID)
 {
 	int deviceIndex = nID - ID_COMMAND_CAPTURE_1 + 1; // Convert ID to device number
 	SelectCaptureDevice(deviceIndex);
+}
+
+void CVideoProcessorDlg::OnCommandCapturePattern()
+{
+	if (!SelectSourcePluginInput(SourcePluginBackend::PATTERN_SECTION))
+		DebugLog::Log("Pattern generator input key: no source plugin of section [%s] listed",
+			SourcePluginBackend::PATTERN_SECTION);
 }
 
 // By section, never by device type (several plugins may be listed) nor by
