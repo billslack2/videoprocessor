@@ -173,6 +173,13 @@ CString AnalysisDiagnosticPathToCString(const char* utf8Path)
 	return CString(widePath.data());
 }
 
+bool IsProfileTransitionEvent(const std::string& event)
+{
+	return event.rfind("profile.", 0) == 0 &&
+		event.size() > strlen("profile..changed") &&
+		event.compare(event.size() - 8, 8, ".changed") == 0;
+}
+
 bool ReadShortcutsForegroundOnly(const ConfigFile& config, bool& enabled,
 	std::string& error)
 {
@@ -3082,19 +3089,8 @@ ConfigurationRpcProtocol::Frame CVideoProcessorDlg::HandleConfigurationRpc(
 			request.payload[cursor] != 0, GetUnifiedProfileSourceLookup(),
 			result, error))
 			return ConfigurationRpcError(operation, error);
-		if (result.changed)
-		{
-			const bool queueReset = result.snapshot &&
-				QueueProfileRestartPolicy::RequiresResetAfterManualSelection(
-					group == "queue", result.snapshot->queue.profile, true);
-			ApplyUnifiedProfileSnapshot(result.snapshot, true, queueReset);
-			if (!EventActionLauncher::IsRenderingSelectionFeedback(
-				m_profileActionProcessActive.load(), result.selections, false))
-				ScheduleUnifiedProfileActions(result.actions);
-			if (queueReset)
-				QueueUnifiedQueueProfileReset(result.snapshot,
-					"config-ui:" + group + "." + profile);
-		}
+		ApplyUnifiedProfileSelection(result, "config-ui:" + group + "." + profile,
+			ProfileSelectionOrigin::Manual);
 		Frame response;
 		response.operation = static_cast<uint16_t>(operation | ResponseFlag);
 		return response;
@@ -3251,7 +3247,8 @@ bool CVideoProcessorDlg::ApplySavedConfiguration(bool alreadyStaged)
     // Preserve explicit intent before publication clears the staging fields.
     const auto loggingConfig = m_stagedLoggingChanged ? m_stagedConfiguration : nullptr;
     const bool reloadCalibrationLut = m_stagedEditorApply &&
-        m_stagedConfigurationAction != ConfigurationApplyPolicy::Action::ApplyLogging;
+        m_stagedConfigurationAction != ConfigurationApplyPolicy::Action::ApplyLogging &&
+        m_stagedConfigurationAction != ConfigurationApplyPolicy::Action::ApplyState;
     const auto acceptedAction = m_stagedConfigurationAction;
 	// The target is read when a fullscreen host is created, so publish an
 	// accepted monitor change before any renderer transition. This preserves the
@@ -3282,11 +3279,13 @@ bool CVideoProcessorDlg::ApplySavedConfiguration(bool alreadyStaged)
 		break;
 	case ConfigurationApplyPolicy::Action::ResetQueues:
 	case ConfigurationApplyPolicy::Action::ApplyProfiles:
+	case ConfigurationApplyPolicy::Action::ApplyState:
 	{
 		const bool replaceShortcuts = m_stagedShortcutsChanged;
 		if (!PublishStagedConfiguration(replaceShortcuts)) return false;
 		DebugLog::Log(
-			"Configuration transaction accepted: action=reset-queues state=published shortcuts=%s",
+			"Configuration transaction accepted: action=%s state=published shortcuts=%s",
+			ConfigurationApplyPolicy::ActionLabel(acceptedAction),
 			replaceShortcuts ? "replaced" : "retained");
 		break;
 	}
@@ -4927,7 +4926,8 @@ bool CVideoProcessorDlg::PublishStagedConfiguration(bool replaceAccelerators)
 	if (m_profileRuntime.IsInitialized())
 	{
 		if (!m_profileRuntime.Reload(*m_stagedConfiguration,
-			GetUnifiedProfileSourceLookup(), result, error))
+			GetUnifiedProfileSourceLookup(), result, error,
+			m_stagedConfigurationAction == ConfigurationApplyPolicy::Action::ApplyState))
 		{
 			DebugLog::Log(
 				"Configuration publication retained last-known-good: identity=%s failure=%s shortcuts=retained",
@@ -4970,12 +4970,22 @@ bool CVideoProcessorDlg::PublishStagedConfiguration(bool replaceAccelerators)
 	// profile identifiers. Rebuild their cached presentation from the newly
 	// published configuration on the next overlay update.
 	m_profileChangeOverlaySelectionResolutionInitialized = false;
-	ApplyUnifiedProfileSnapshot(result.snapshot ? result.snapshot :
-		m_profileRuntime.GetSnapshot(),
-		m_stagedConfigurationAction ==
-			ConfigurationApplyPolicy::Action::ResetQueues ||
-		m_stagedConfigurationAction ==
-			ConfigurationApplyPolicy::Action::ApplyProfiles);
+	const auto published = result.snapshot ? result.snapshot : m_profileRuntime.GetSnapshot();
+	if (m_stagedConfigurationAction == ConfigurationApplyPolicy::Action::ApplyState &&
+		!result.rendererChanged)
+	{
+		PublishActiveProfileStatus();
+		PublishProfileChangeOverlay(published);
+	}
+	else
+	{
+		ApplyUnifiedProfileSnapshot(published,
+			m_stagedConfigurationAction == ConfigurationApplyPolicy::Action::ResetQueues ||
+			m_stagedConfigurationAction == ConfigurationApplyPolicy::Action::ApplyProfiles ||
+			(m_stagedConfigurationAction == ConfigurationApplyPolicy::Action::ApplyState &&
+				result.rendererChanged));
+	}
+	ScheduleUnifiedProfileActions(result.actions);
 	DebugLog::Log(
 		"Configuration publication complete: identity=%s action=%s shortcuts=%s",
 		m_stagedConfigurationIdentity.c_str(),
@@ -7764,30 +7774,9 @@ void CVideoProcessorDlg::OnCommandDisplayRule(UINT commandId)
 		}
 		DebugLog::Log("Unified profile key selected: %s",
 			activeProfiles.str().c_str());
-		const bool queueWasSelected = std::any_of(result.selections.begin(),
-			result.selections.end(), [](const RendererProfileConfig::KeySelection&
-			selection)
-			{
-				return selection.group == "queue";
-			});
-		const bool queueProfileReset = result.snapshot &&
-			QueueProfileRestartPolicy::RequiresResetAfterManualSelection(
-				queueWasSelected, result.snapshot->queue.profile,
-				result.changed);
-		if (result.changed)
-		{
-			ApplyUnifiedProfileSnapshot(result.snapshot, true,
-				queueProfileReset);
-			if (EventActionLauncher::IsRenderingSelectionFeedback(
-				m_profileActionProcessActive.load(), result.selections, cycleSelection))
-				DebugLog::Log("event action rendering feedback ignored: selection=display actions=%zu", result.actions.size());
-			else
-				ScheduleUnifiedProfileActions(result.actions);
-		}
-		if (queueProfileReset)
-			QueueUnifiedQueueProfileReset(result.snapshot,
-				"shortcut:" + std::string(
-					CStringA(unifiedKey->second).GetString()));
+		ApplyUnifiedProfileSelection(result, "shortcut:" +
+			std::string(CStringA(unifiedKey->second).GetString()),
+			cycleSelection ? ProfileSelectionOrigin::Cycle : ProfileSelectionOrigin::Manual);
 		return;
 	}
 	const auto rule = m_displayRuleShortcutRules.find(static_cast<WORD>(commandId));
@@ -12383,6 +12372,9 @@ CVideoProcessorDlg::GetProfileOverlaySelections(
 		// not a prettified section suffix.
 		for (auto& selection : selections)
 		{
+			// State labels come from the committed application configuration.
+			if (RendererProfileConfig::IsStateSection(selection.first))
+				continue;
 			if (selection.first == "nls" ||
 				selection.first == "standard_shaders")
 			{
@@ -12514,7 +12506,7 @@ void CVideoProcessorDlg::PublishProfileChangeOverlay(
 	snapshot->LookupVariable("screen_config", screenName);
 	const std::vector<ProfileChangeOverlay::Item> changed =
 		ProfileChangeOverlay::CollectChanges(m_profileChangeOverlaySelections,
-			currentSelections, screenName);
+			currentSelections, screenName, snapshot->configuration.get());
 	m_profileChangeOverlaySelections = currentSelections;
 	if (changed.empty())
 		return;
@@ -13203,7 +13195,94 @@ void CVideoProcessorDlg::OnCommandShowProfiles()
 	m_profileChangeOverlaySelections = selections;
 	m_profileChangeOverlayInitialized = true;
 	ShowProfileOverlayItems(ProfileChangeOverlay::CollectAll(
-		selections, screenName), true, "show-profiles-shortcut");
+		selections, screenName, snapshot->configuration.get()), true, "show-profiles-shortcut");
+}
+
+
+void CVideoProcessorDlg::ApplyUnifiedProfileSelection(
+	const UnifiedProfileRuntime::SelectionResult& result, const std::string& source,
+	ProfileSelectionOrigin origin)
+{
+	if (!result.changed || !result.snapshot)
+		return;
+	const bool queueWasSelected = std::any_of(result.selections.begin(),
+		result.selections.end(), [](const RendererProfileConfig::KeySelection& selection)
+		{ return selection.group == "queue"; });
+	const bool queueReset = QueueProfileRestartPolicy::RequiresResetAfterManualSelection(
+		queueWasSelected, result.snapshot->queue.profile, true);
+	if (result.rendererChanged)
+		ApplyUnifiedProfileSnapshot(result.snapshot, true, queueReset);
+	else
+	{
+		PublishActiveProfileStatus();
+		PublishProfileChangeOverlay(result.snapshot);
+	}
+	if (queueReset)
+		QueueUnifiedQueueProfileReset(result.snapshot, source);
+	if (origin == ProfileSelectionOrigin::Manual &&
+		EventActionLauncher::IsRenderingSelectionFeedback(
+			m_profileActionProcessActive.load(), result.selections, false))
+		DebugLog::Log("event action rendering feedback ignored: selection=display actions=%zu",
+			result.actions.size());
+	else
+		ScheduleUnifiedProfileActions(result.actions);
+}
+
+
+void CVideoProcessorDlg::ArmProfileActivationTimer()
+{
+	uint64_t earliest = 0;
+	if (!m_wantToTerminate)
+		for (const auto& pending : m_pendingProfileActivations)
+			if (!earliest || pending.second.dueAt < earliest)
+				earliest = pending.second.dueAt;
+	if (earliest == m_profileActivationTimerDueAt)
+		return;
+	KillTimer(PROFILE_ACTIVATION_TIMER_ID);
+	m_profileActivationTimerDueAt = 0;
+	if (!earliest)
+		return;
+	const uint64_t now = GetTickCount64();
+	if (SetTimer(PROFILE_ACTIVATION_TIMER_ID,
+		earliest > now ? static_cast<UINT>(earliest - now) : 1, nullptr))
+		m_profileActivationTimerDueAt = earliest;
+	else
+		DebugLog::Log("profile activation timer could not be armed");
+}
+
+
+void CVideoProcessorDlg::DispatchPendingProfileActivations()
+{
+	const uint64_t now = GetTickCount64();
+	for (auto pending = m_pendingProfileActivations.begin();
+		pending != m_pendingProfileActivations.end() && !m_wantToTerminate;)
+	{
+		if (pending->second.dueAt > now)
+		{
+			++pending;
+			continue;
+		}
+		const std::string identity = pending->first;
+		PendingProfileActivation activation = std::move(pending->second);
+		m_pendingProfileActivations.erase(pending);
+		const auto& invocation = activation.invocation;
+		if (m_unifiedActionCoalescer.Claim(identity, activation.token) &&
+			IsUnifiedActionRendererSelected(invocation.action))
+		{
+			UnifiedProfileRuntime::SelectionResult result;
+			std::string error;
+			if (m_profileRuntime.ActivateProfiles(invocation, {}, result, error))
+				ApplyUnifiedProfileSelection(result, "action:" + invocation.action.name,
+					ProfileSelectionOrigin::Action);
+			else
+				DebugLog::Log("profile activation failed: action='%s' detail=%s",
+					invocation.action.name.c_str(), error.c_str());
+		}
+		// A committed action may enqueue another activation with this identity.
+		// Let the next timer dispatch it outside the current transaction.
+		break;
+	}
+	ArmProfileActivationTimer();
 }
 
 
@@ -13227,10 +13306,8 @@ void CVideoProcessorDlg::ScheduleUnifiedProfileActionsForRenderer(
 	const bool hasProfileTransition = std::any_of(actions.begin(), actions.end(),
 		[](const UnifiedProfileRuntime::ActionInvocation& invocation)
 		{
-			return invocation.event.rfind("profile.", 0) == 0 &&
-				invocation.event.size() > strlen("profile..changed") &&
-				invocation.event.compare(invocation.event.size() - strlen(".changed"),
-					strlen(".changed"), ".changed") == 0;
+			return invocation.action.profileActivations.empty() &&
+				IsProfileTransitionEvent(invocation.event);
 		});
 	if (processActive && hasProfileTransition)
 		DebugLog::Log("event action profile intent retained while script runs: count=%zu latest-batch-wins=1", actions.size());
@@ -13271,11 +13348,7 @@ void CVideoProcessorDlg::ScheduleUnifiedProfileActionsForRenderer(
 	{
 		const std::string identity = pending.first;
 		const UnifiedProfileRuntime::ActionInvocation invocation = *pending.second;
-		const bool profileTransition =
-			invocation.event.rfind("profile.", 0) == 0 &&
-			invocation.event.size() > strlen("profile..changed") &&
-			invocation.event.compare(invocation.event.size() - strlen(".changed"),
-				strlen(".changed"), ".changed") == 0;
+		const bool profileTransition = IsProfileTransitionEvent(invocation.event);
 		bool superseded = false;
 		const uint64_t generation = m_unifiedActionCoalescer.Schedule(identity, &superseded);
 		if (superseded)
@@ -13293,7 +13366,15 @@ void CVideoProcessorDlg::ScheduleUnifiedProfileActionsForRenderer(
 			invocation.action.name.c_str(), invocation.event.c_str(),
 			invocation.reason.c_str(), delayMs,
 			identity.c_str(), static_cast<unsigned long long>(generation), this);
-		m_unifiedActionWorkers.emplace_back([this, invocation, configPath,
+		if (!invocation.action.profileActivations.empty())
+		{
+			m_pendingProfileActivations[identity] =
+				{ invocation, generation, GetTickCount64() + delayMs };
+			continue;
+		}
+		const bool stateDependent = !invocation.stateInputs.empty() ||
+			RendererProfileConfig::IsStateSection(invocation.event);
+		m_unifiedActionWorkers.emplace_back([this, invocation, configPath, stateDependent,
 			delayMs, identity, generation, profileTransition,
 			profileDebounceGeneration]()
 			{
@@ -13325,6 +13406,8 @@ void CVideoProcessorDlg::ScheduleUnifiedProfileActionsForRenderer(
 							"event action debounce claimed: action='%s' role=%s generation=%llu result=serialized-profile-launch",
 							invocation.action.name.c_str(), identity.c_str(),
 							static_cast<unsigned long long>(generation));
+						if (stateDependent && !m_profileRuntime.IsCurrentActionInvocation(invocation))
+							return;
 						m_profileActionProcessActive.store(true);
 						EventActionLauncher::Launch(invocation.action, configPath, true,
 							reinterpret_cast<uintptr_t>(m_unifiedActionCancelEvent));
@@ -13337,7 +13420,8 @@ void CVideoProcessorDlg::ScheduleUnifiedProfileActionsForRenderer(
 							"generation=%llu result=launching",
 							invocation.action.name.c_str(), identity.c_str(),
 							static_cast<unsigned long long>(generation));
-						EventActionLauncher::Launch(invocation.action, configPath);
+						if (!stateDependent || m_profileRuntime.IsCurrentActionInvocation(invocation))
+							EventActionLauncher::Launch(invocation.action, configPath);
 					}
 					else
 					{
@@ -13358,6 +13442,7 @@ void CVideoProcessorDlg::ScheduleUnifiedProfileActionsForRenderer(
 				}
 			});
 	}
+	ArmProfileActivationTimer();
 }
 
 
@@ -13903,6 +13988,16 @@ BOOL CVideoProcessorDlg::OnInitDialog()
 				info.instanceId.c_str());
 	}
 	
+	if (m_profileRuntime.IsInitialized())
+	{
+		std::vector<UnifiedProfileRuntime::ActionInvocation> actions;
+		std::string error;
+		if (m_profileRuntime.CollectStartupActionInvocations(actions, error))
+			ScheduleUnifiedProfileActions(actions);
+		else
+			DebugLog::Log("startup action evaluation failed: %s", error.c_str());
+	}
+
 	return TRUE;
 }
 
@@ -14985,6 +15080,13 @@ void CVideoProcessorDlg::OnTimer(UINT_PTR nIDEvent)
     { SetTimer(nIDEvent, 6 * 60 * 60 * 1000, nullptr); UpdateLauncher::Launch(true); return; }
 	const ULONGLONG uiNow = GetTickCount64();
 	m_lastUiMessageTick.store(uiNow, std::memory_order_release);
+	if (nIDEvent == PROFILE_ACTIVATION_TIMER_ID)
+	{
+		KillTimer(PROFILE_ACTIVATION_TIMER_ID);
+		m_profileActivationTimerDueAt = 0;
+		DispatchPendingProfileActivations();
+		return;
+	}
 	if (nIDEvent == ANALYSIS_DIAGNOSTIC_STATUS_TIMER_ID)
 	{
 		if (uiNow < m_analysisDiagnosticCaptionUntilTick)

@@ -118,6 +118,7 @@ static_assert(WM_MESSAGE_RENDERER_ACTION_EVENT !=
 #define PROFILE_CHANGE_OVERLAY_TIMER_ID 15
 #define ASPECT_OSD_TIMER_ID 16
 #define ANALYSIS_DIAGNOSTIC_STATUS_TIMER_ID 17
+#define PROFILE_ACTIVATION_TIMER_ID 18
 #define FULLSCREEN_ACTIVATION_TIMER_ID 20
 #define CONFIGURATION_EDITOR_HOTKEY_ID 0x5650
 #define SHADER_RULE_REFRESH_INTERVAL_MS 25
@@ -866,6 +867,14 @@ protected:
 	// while a script runs; independent screen/color/queue intent stays eligible.
 	std::atomic<bool> m_profileActionProcessActive = false;
 	std::vector<std::thread> m_unifiedActionWorkers;
+	struct PendingProfileActivation
+	{
+		UnifiedProfileRuntime::ActionInvocation invocation;
+		uint64_t token = 0;
+		uint64_t dueAt = 0;
+	};
+	std::map<std::string, PendingProfileActivation> m_pendingProfileActivations;
+	uint64_t m_profileActivationTimerDueAt = 0;
 	std::map<WORD, CString> m_unifiedProfileShortcutKeys;
 	WORD m_lastUnifiedProfileCommand = 0;
 	DWORD m_lastUnifiedProfileCommandTime = 0;
@@ -1144,6 +1153,11 @@ protected:
 		const std::string& source);
 	bool TryConsumeQueueProfileResetSatisfiedByFreshConstruction();
 	void DispatchQueuedQueueProfileReset();
+	enum class ProfileSelectionOrigin { Manual, Cycle, Action };
+	void ApplyUnifiedProfileSelection(const UnifiedProfileRuntime::SelectionResult& result,
+		const std::string& source, ProfileSelectionOrigin origin);
+	void ArmProfileActivationTimer();
+	void DispatchPendingProfileActivations();
 	void ScheduleUnifiedProfileActions(
 		const std::vector<UnifiedProfileRuntime::ActionInvocation>& actions);
 	void ScheduleUnifiedProfileActionsForRenderer(

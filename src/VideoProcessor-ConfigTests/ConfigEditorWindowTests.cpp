@@ -78,6 +78,7 @@
 #include <QStackedWidget>
 #include <QTableWidget>
 #include <QTabBar>
+#include <QTabWidget>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QTimer>
@@ -1307,8 +1308,9 @@ void testEveryPageRoundTrips()
 
     QStackedWidget* pages = requireControl<QStackedWidget>(window,
         QStringLiteral("settingsPages"));
-    require(pages->count() == 23,
-        "The top-level Display page and all existing dedicated settings pages were not added");
+    require(pages->count() == 24,
+        "The State page and all existing dedicated settings pages were not added");
+    requireControl<QTabWidget>(window, "config.state.tabs");
     for (QPushButton* button : window.findChildren<QPushButton*>())
         require(!button->property("navChild").toBool(),
             "Grouped settings still expose child entries in the left navigation");
@@ -5184,6 +5186,180 @@ void testGeneralInputApplyPreservesBackendOverrides()
         "Applying a General change flattened the VP Renderer conversion override");
 }
 
+void testRenderingProfileRulesShownOnEachProfile()
+{
+    QTemporaryDir directory;
+    const QString path = directory.filePath("VideoProcessor.cfg");
+    QFile file(path);
+    require(file.open(QIODevice::WriteOnly), "Cannot create Rendering rule fixture");
+    file.write("[state.lamp]\ndefault: low\n[state.lamp.low]\nlabel: Low\n[state.lamp.high]\nlabel: High\n");
+    const QStringList conditions{
+        QStringLiteral("${state.lamp} == \"low\" && ${screen_config} == \"Scope\""),
+        QStringLiteral("${state.lamp} == \"high\" && ${screen_config} == \"16x9\"")
+    };
+    for (int index = 0; index < conditions.size(); ++index)
+        file.write(QStringLiteral("[vprenderer.tone_%1]\nwhen: %2\n").arg(index).arg(conditions[index]).toUtf8());
+    file.close();
+    ConfigEditorWindow window(path, 0, true);
+    window.show();
+    window.selectPage(2);
+    auto* profiles = requireControl<QListWidget>(window, "config.vprenderer.profiles");
+    auto* enabled = requireControl<QCheckBox>(window, "config.vprenderer.use_rule");
+    auto* rule = requireControl<QPlainTextEdit>(window, "config.vprenderer.when");
+    require(profiles->count() == conditions.size(), "Expected one selectable row per Rendering rule");
+    for (int row = 0; row < profiles->count(); ++row)
+    {
+        profiles->setCurrentRow(row);
+        QCoreApplication::processEvents();
+        require(enabled->isChecked() && rule->isVisibleTo(&window) && rule->toPlainText() == conditions[row],
+            "Use rule must reveal the selected Rendering profile's own condition");
+    }
+}
+
+void testActionsStateEditingRoundTrip()
+{
+    QTemporaryDir directory;
+    const QString path = directory.filePath("VideoProcessor.cfg");
+    QFile file(path);
+    require(file.open(QIODevice::WriteOnly | QIODevice::Truncate), "Unable to create Actions State fixture");
+    file.write("[general]\npersist_profile_selection: true\n"
+        "[vprenderer.viewport.scope]\nscreen_aspect: 2.35:1\n"
+        "[vprenderer.viewport.flat]\nscreen_aspect: 16:9\n"
+        "[actions.scene]\non: renderer.ready\nrun: C:\\Windows\\System32\\cmd.exe /c exit 0\n");
+    file.close();
+    {
+        ConfigEditorWindow window(path, 0, true);
+        window.resize(1280, 900);
+        window.show();
+        const QString reviewImages = qEnvironmentVariable("VP_CONFIG_REVIEW_IMAGES");
+        const auto captureReview = [&](const char* name)
+        {
+            if (reviewImages.isEmpty()) return;
+            QDir().mkpath(reviewImages);
+            QCoreApplication::processEvents();
+            require(window.grab().save(QDir(reviewImages).filePath(name)), "Could not capture Actions State review image");
+        };
+        window.selectPage(23);
+        QCoreApplication::processEvents();
+        answerInputDialog("Lamp Level");
+        requireControl<QPushButton>(window, "config.state.add")->click();
+        answerInputDialog("Low");
+        requireControl<QPushButton>(window, "config.state.addValue")->click();
+        answerInputDialog("High");
+        requireControl<QPushButton>(window, "config.state.addValue")->click();
+        auto* values = requireControl<QTableWidget>(window, "config.state.values");
+        require(values->rowCount() == 2, "State value editor did not retain both values");
+        auto* highShortcut = qobject_cast<QLineEdit*>(values->cellWidget(1, 1));
+        auto* lowShortcut = qobject_cast<QLineEdit*>(values->cellWidget(0, 1));
+        require(highShortcut && lowShortcut, "State shortcut fields are not directly editable");
+        require(highShortcut->isVisibleTo(&window) && highShortcut->text().isEmpty() &&
+            highShortcut->placeholderText().contains("Ctrl+F8"),
+            "An empty state shortcut does not show a visible example");
+        const auto clickAndType = [](QLineEdit* field, const QString& text)
+        {
+            const QPoint local = field->rect().center();
+            const QPoint global = field->mapToGlobal(local);
+            QMouseEvent press(QEvent::MouseButtonPress, QPointF(local), QPointF(global),
+                Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(field, &press);
+            QMouseEvent release(QEvent::MouseButtonRelease, QPointF(local), QPointF(global),
+                Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+            QApplication::sendEvent(field, &release);
+            for (const QChar character : text)
+            {
+                const int key = character.toUpper().unicode();
+                QKeyEvent down(QEvent::KeyPress, key, Qt::NoModifier, QString(character));
+                QKeyEvent up(QEvent::KeyRelease, key, Qt::NoModifier, QString(character));
+                QApplication::sendEvent(field, &down);
+                QApplication::sendEvent(field, &up);
+            }
+            QCoreApplication::processEvents();
+        };
+        clickAndType(highShortcut, "Ctrl+F8");
+        require(highShortcut->text() == "Ctrl+F8", "Typing a shortcut did not edit its state value");
+        clickAndType(lowShortcut, "Ctrl+F7");
+        require(lowShortcut->text() == "Ctrl+F7", "A second value could not receive a shortcut");
+        QKeyEvent selectAll(QEvent::KeyPress, Qt::Key_A, Qt::ControlModifier);
+        QApplication::sendEvent(lowShortcut, &selectAll);
+        QKeyEvent erase(QEvent::KeyPress, Qt::Key_Backspace, Qt::NoModifier);
+        QApplication::sendEvent(lowShortcut, &erase);
+        require(lowShortcut->text().isEmpty(), "Clearing a shortcut did not restore an empty value");
+        selectData(requireControl<QComboBox>(window, "config.state.default"), "high");
+        captureReview("actions-state-values.png");
+        const QString customLabel = QStringLiteral("my_Lampe \u00e9co");
+        auto* stateName = requireControl<QLineEdit>(window, "config.state.name");
+        stateName->setText(customLabel);
+        QMetaObject::invokeMethod(stateName, "editingFinished");
+        values->item(1, 0)->setText(QStringLiteral("tr\u00e8s_High"));
+        auto* stateTabs = requireControl<QTabWidget>(window, "config.state.tabs");
+        stateTabs->setCurrentIndex(1);
+        QCoreApplication::processEvents();
+        auto* policy = requireControl<QComboBox>(window, "config.state.policy.state.lamp_level");
+        const int useDefault = policy->findData(false);
+        require(useDefault >= 0, "Use-default policy is missing");
+        policy->setCurrentIndex(useDefault);
+        captureReview("actions-state-startup.png");
+        window.selectPage(7);
+        QCoreApplication::processEvents();
+        auto* events = requireControl<QListWidget>(window, "config.actions.on");
+        bool foundState = false;
+        for (int i = 0; i < events->count(); ++i)
+            if (events->item(i)->data(Qt::UserRole).toString() == "state.lamp_level.changed")
+            { events->item(i)->setCheckState(Qt::Checked); foundState = true; }
+        require(foundState, "New custom-state event was absent from the Actions catalog");
+        for (const char* group : { "input", "scaling", "motion", "display", "output_display", "color", "output", "viewport", "zoom", "subtitles", "queue", "lldv", "nls", "standard_shaders" })
+        {
+            const QString token = QStringLiteral("profile.") + QString::fromLatin1(group) + QStringLiteral(".changed");
+            bool found = false;
+            for (int i = 0; i < events->count(); ++i)
+                found |= events->item(i)->data(Qt::UserRole).toString() == token;
+            require(found, (QStringLiteral("Missing Actions event: ") + token).toStdString().c_str());
+        }
+        requireControl<QCheckBox>(window, "config.actions.evaluate_at_startup")->setChecked(true);
+        selectData(requireControl<QComboBox>(window, "config.actions.type"), "profiles");
+        requireControl<QPushButton>(window, "config.actions.addTarget")->click();
+        auto* targetHost = requireControl<QWidget>(window, "config.actions.targets");
+        auto groups = targetHost->findChildren<QComboBox*>("config.actions.targetGroup");
+        auto profiles = targetHost->findChildren<QComboBox*>("config.actions.targetProfile");
+        require(groups.size() == 1 && profiles.size() == 1, "Profile action target row was not created");
+        selectData(groups.front(), "state.lamp_level");
+        selectData(profiles.front(), "low");
+        for (QWidget* ancestor = targetHost->parentWidget(); ancestor; ancestor = ancestor->parentWidget())
+            if (auto* scroll = qobject_cast<QScrollArea*>(ancestor))
+            { scroll->ensureWidgetVisible(targetHost); break; }
+        captureReview("actions-state-action.png");
+        save(window);
+    }
+    const QByteArray saved = readBytes(path);
+    require(saved.contains("[state.lamp_level]") && saved.contains("default: high") &&
+        saved.contains("[state.lamp_level.high]") && saved.contains("shortcut: Ctrl+F8") &&
+        saved.contains("state.lamp_level: false") && saved.contains("state.lamp_level.changed") &&
+        saved.contains("evaluate_at_startup: true") && saved.contains("state.lamp_level=low"),
+        "State/action edits did not round-trip to configuration");
+    {
+        ConfigEditorWindow reopened(path, 0, true);
+        reopened.selectPage(23);
+        require(requireControl<QListWidget>(reopened, "config.state.groups")->count() == 1,
+            "State did not reopen");
+        require(requireControl<QComboBox>(reopened, "config.state.default")->currentData().toString() == "high",
+            "State default did not reopen");
+        auto* reopenedValues = requireControl<QTableWidget>(reopened, "config.state.values");
+        require(requireControl<QLineEdit>(reopened, "config.state.name")->text() == QStringLiteral("my_Lampe \u00e9co") &&
+            reopenedValues->item(1, 0)->text() == QStringLiteral("tr\u00e8s_High"),
+            "State group and value labels must preserve their exact UTF-8 names");
+        auto* reopenedHigh = qobject_cast<QLineEdit*>(reopenedValues->cellWidget(1, 1));
+        auto* reopenedLow = qobject_cast<QLineEdit*>(reopenedValues->cellWidget(0, 1));
+        require(reopenedHigh && reopenedHigh->text() == "Ctrl+F8", "Typed shortcut did not survive save and reopen");
+        require(reopenedLow && reopenedLow->text().isEmpty() && reopenedLow->placeholderText().contains("Ctrl+F8"),
+            "Cleared shortcut did not reopen empty with its example");
+        reopened.selectPage(7);
+        require(requireControl<QComboBox>(reopened, "config.actions.type")->currentData().toString() == "profiles",
+            "Profile action did not reopen");
+        require(requireControl<QCheckBox>(reopened, "config.actions.evaluate_at_startup")->isChecked(),
+            "Startup action preference did not reopen");
+    }
+}
+
 void testNewActionStartsUnconfigured()
 {
     QTemporaryDir directory;
@@ -8960,6 +9136,8 @@ int main(int argc, char** argv)
 		testGeneralInputApplyPreservesBackendOverrides);
     failures += run("DirectShow-only input persists and General can be cleared", testDirectShowOnlyInputPersistsAndGeneralCanBeCleared);
     failures += run("display refresh presentation defaults and round trip", testDisplayRefreshPresentationDefaultAndRoundTrip);
+    failures += run("Rendering profiles show individual State rules", testRenderingProfileRulesShownOnEachProfile);
+    failures += run("Actions State editing round trip", testActionsStateEditingRoundTrip);
     failures += run("new action starts unconfigured", testNewActionStartsUnconfigured);
     failures += run("empty actions show an empty state", testEmptyActionsShowEmptyState);
     failures += run("missing configuration can be created from editor",

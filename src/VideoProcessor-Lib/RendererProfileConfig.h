@@ -184,6 +184,8 @@ namespace RendererProfileConfig
 		std::string resetWhen;
 		DisplayRuleExpression::Expression resetExpression;
 		bool persistSelection = true;
+		bool stateOnly = false;
+		std::string label;
 	};
 
 	struct Model
@@ -192,6 +194,8 @@ namespace RendererProfileConfig
 		std::vector<std::string> warnings;
 		std::vector<Group> groups;
 		std::map<std::string, Profile> profiles;
+		// Populated only for application-owned Rendering rules that use selections.
+		std::set<std::string> displayRuleInputs;
 		int eventActionDelaySeconds = 5;
 		struct EventAction
 		{
@@ -212,6 +216,8 @@ namespace RendererProfileConfig
 			std::string renderer = "vprenderer";
 			int rendererSelectorIndex = 0;
 			int delaySeconds = 5;
+			Selections profileActivations;
+			bool evaluateAtStartup = false;
 		};
 		std::vector<EventAction> actions;
 	};
@@ -371,6 +377,8 @@ namespace RendererProfileConfig
 		return true;
 	}
 
+	inline bool IsRendererChildNamespace(const std::string& name);
+
 	inline bool IsUnified(const ConfigFile& config)
 	{
 		if (config.HasSection(RendererConfigView::VPRENDERER_SECTION))
@@ -381,10 +389,19 @@ namespace RendererProfileConfig
 			config.HasSection("profiles.viewport"))
 			return true;
 		for (const std::string& section : config.GetSectionNames())
+		{
 			if (section.rfind("profile_groups.", 0) == 0 ||
 				section.rfind("profiles.", 0) == 0 ||
 				section.rfind("event_actions.", 0) == 0)
 				return true;
+			if (section.rfind("vprenderer.", 0) == 0)
+			{
+				const std::string name = section.substr(11);
+				if (!name.empty() && name.find('.') == std::string::npos &&
+					!IsRendererChildNamespace(name))
+					return true;
+			}
+		}
 		return false;
 	}
 
@@ -1014,7 +1031,6 @@ namespace RendererProfileConfig
 
 	// VP-0079 deliberately keeps the old resolver as the runtime engine, but
 	// reads the concise owner/variant grammar into that engine's neutral model.
-	// There is no profile registry and selections never survive a process exit.
 	inline bool IsTargetModel(const ConfigFile& config)
 	{
 		if (config.HasSection(RendererConfigView::VPRENDERER_SECTION))
@@ -1210,7 +1226,175 @@ namespace RendererProfileConfig
         settings[key] = value;
     }
 
-	inline bool IsSupportedActionEvent(const std::string& event)
+	inline bool IsStateSection(const std::string& section)
+	{
+		return section.rfind("state.", 0) == 0;
+	}
+
+	inline const Group* FindGroup(const Model& model, const std::string& name)
+	{
+		const auto group = std::find_if(model.groups.begin(), model.groups.end(),
+			[&name](const Group& entry) { return entry.name == name; });
+		return group == model.groups.end() ? nullptr : &*group;
+	}
+
+	inline bool HasProfile(const Group& group, const std::string& profile)
+	{
+		return std::find(group.profiles.begin(), group.profiles.end(), profile) !=
+			group.profiles.end();
+	}
+
+	inline bool ReadStateGroups(const ConfigFile& config, Model& model,
+		std::string& error)
+	{
+		const auto sections = config.GetSectionNames();
+		for (const std::string& section : sections)
+		{
+			if (!IsStateSection(section) || section.find('.', 6) != std::string::npos)
+				continue;
+			// The active-profile RPC accepts identifiers of at most 64 bytes.
+			if (section.size() > 64 || !IsIdentifier(section.substr(6)))
+			{
+				error = "[" + section + "] has an invalid state group identifier";
+				return false;
+			}
+			Group group;
+			group.name = section;
+			group.stateOnly = true;
+			group.persistSelection = model.persistSelection;
+			config.TryGetString(section, "label", group.label);
+			config.TryGetString(section, "default", group.defaultSelection);
+			group.defaultSelection = ConfigFile::NormalizeName(group.defaultSelection);
+			for (const auto& field : *config.GetSectionValues(section))
+				if (field.first != "label" && field.first != "default")
+				{
+					error = "[" + section + "] unknown key '" + field.first + "'";
+					return false;
+				}
+
+			const std::string prefix = section + ".";
+			std::set<std::string> shortcuts;
+			for (const auto& valueSection : sections)
+			{
+				if (valueSection.rfind(prefix, 0) != 0)
+					continue;
+				const std::string id = valueSection.substr(prefix.size());
+				if (!IsIdentifier(id))
+				{
+					error = "[" + valueSection + "] has an invalid state value identifier";
+					return false;
+				}
+				Profile profile;
+				profile.group = section;
+				profile.name = id;
+				config.TryGetString(valueSection, "label", profile.label);
+				std::string shortcut;
+				config.TryGetString(valueSection, "shortcut", shortcut);
+				for (const auto& field : *config.GetSectionValues(valueSection))
+					if (field.first != "label" && field.first != "shortcut")
+					{
+						error = "[" + valueSection + "] unknown key '" + field.first + "'";
+						return false;
+					}
+				if (!MergeShortcutIntoWhen(shortcut, "[" + valueSection + "]",
+					profile.when, error))
+					return false;
+				if (!profile.when.empty())
+				{
+					if (!profile.whenExpression.Compile(profile.when, error, true))
+						return false;
+					std::string chord;
+					CanonicalizeKeyChord(shortcut, chord);
+					if (!shortcuts.insert(chord).second)
+					{
+						error = "[" + valueSection + "] shortcut also selects another value in [" +
+							section + "]";
+						return false;
+					}
+				}
+				group.profiles.push_back(id);
+				model.profiles.emplace(valueSection, std::move(profile));
+			}
+			if (!HasProfile(group, group.defaultSelection))
+			{
+				error = "[" + section + "] default must name a configured state value";
+				return false;
+			}
+			model.groups.push_back(std::move(group));
+		}
+		for (const std::string& section : sections)
+		{
+			const size_t separator = section.find('.', 6);
+			if (IsStateSection(section) && separator != std::string::npos &&
+				!FindGroup(model, section.substr(0, separator)))
+			{
+				error = "[" + section + "] has no matching state group section";
+				return false;
+			}
+		}
+		if (const auto* persistence = config.GetSectionValues("profile_persistence"))
+			for (const auto& entry : *persistence)
+			{
+				auto group = std::find_if(model.groups.begin(), model.groups.end(),
+					[&entry](const Group& candidate) { return candidate.name == entry.first; });
+				if (group == model.groups.end() &&
+					!DisplayRuleExpression::IsProfileGroup(entry.first))
+				{
+					error = "[profile_persistence] unknown group '" + entry.first + "'";
+					return false;
+				}
+				bool persist = true;
+				if (!ParseBoolean(entry.second, persist))
+				{
+					error = "[profile_persistence] " + entry.first + " must be true or false";
+					return false;
+				}
+				if (group != model.groups.end())
+					group->persistSelection = persist;
+			}
+		return true;
+	}
+
+	inline bool ReadProfileActivations(const std::string& text, const Model& model,
+		Model::EventAction& action, const std::string& section, std::string& error)
+	{
+		size_t start = 0;
+		do
+		{
+			const size_t comma = text.find(',', start);
+			const std::string entry = text.substr(start, comma == std::string::npos ?
+				comma : comma - start);
+			const size_t equals = entry.find('=');
+			const std::string groupName = ConfigFile::NormalizeName(entry.substr(0, equals));
+			const std::string profile = equals == std::string::npos ? std::string() :
+				ConfigFile::NormalizeName(entry.substr(equals + 1));
+			const Group* group = FindGroup(model, groupName);
+			if (!group || !HasProfile(*group, profile))
+			{
+				error = "[" + section + "] activate_profiles has unknown group or profile '" +
+					ConfigFile::Trim(entry) + "'";
+				return false;
+			}
+			auto& selected = action.profileActivations[groupName];
+			if ((!group->multiSelection && !selected.empty()) ||
+				(group->multiSelection && !selected.empty() &&
+					(profile == group->defaultSelection || selected.front() == group->defaultSelection)) ||
+				std::find(selected.begin(), selected.end(), profile) != selected.end())
+			{
+				error = "[" + section + "] activate_profiles has conflicting or duplicate selections for " +
+					groupName;
+				return false;
+			}
+			selected.push_back(profile);
+			if (comma == std::string::npos)
+				break;
+			start = comma + 1;
+		} while (start <= text.size());
+		return true;
+	}
+
+	inline bool IsSupportedActionEvent(const std::string& event,
+		const Model* model = nullptr)
 	{
 		if (event == "refresh.applied" || event == "refresh.confirmed" ||
 			event == "refresh.restored" || event == "state.committed" ||
@@ -1229,6 +1413,13 @@ namespace RendererProfileConfig
 			event.compare(event.size() - changed.size(), changed.size(), changed) == 0)
 			return IsActionProfileGroup(event.substr(profile.size(),
 				event.size() - profile.size() - changed.size()));
+		if (IsStateSection(event) && event.size() > 6 + changed.size() &&
+			event.compare(event.size() - changed.size(), changed.size(), changed) == 0)
+		{
+			const std::string group = event.substr(0, event.size() - changed.size());
+			return DisplayRuleExpression::IsStateVariable(group) &&
+				(!model || FindGroup(*model, group));
+		}
 		return false;
 	}
 
@@ -1244,15 +1435,22 @@ namespace RendererProfileConfig
 	}
 
 	inline bool IsActionVariableAvailableForEvents(
-		const std::string& variable, const std::vector<std::string>& events)
+		const std::string& variable, const std::vector<std::string>& events,
+		const Model* model = nullptr)
 	{
+		if (DisplayRuleExpression::IsStateVariable(variable))
+		{
+			const auto group = variable.rfind("previous.", 0) == 0 ?
+				variable.substr(9) : variable;
+			return !model || FindGroup(*model, group);
+		}
+		if (events.empty())
+			return IsActionSnapshotVariable(variable);
 		for (const std::string& event : events)
 		{
 			const bool supported = IsRefreshActionEvent(event) ?
-				(variable == "event" || variable == "event_reason" ||
-					variable == "actual_refresh" ||
-					variable == "requested_refresh" ||
-					variable == "previous_refresh") :
+				(IsActionSnapshotVariable(variable) || variable == "actual_refresh" ||
+					variable == "requested_refresh" || variable == "previous_refresh") :
 				IsActionSnapshotVariable(variable);
 			if (!supported)
 				return false;
@@ -1263,10 +1461,10 @@ namespace RendererProfileConfig
 	inline bool ValidateTargetActionExpression(
 		const DisplayRuleExpression::Expression& expression,
 		const std::vector<std::string>& events, const std::string& context,
-		std::string& error)
+		std::string& error, const Model* model = nullptr)
 	{
 		for (const std::string& variable : expression.Variables())
-			if (!IsActionVariableAvailableForEvents(variable, events))
+			if (!IsActionVariableAvailableForEvents(variable, events, model))
 			{
 				error = context + " cannot use variable '$" + variable +
 					"' with every event named by on=";
@@ -1277,7 +1475,7 @@ namespace RendererProfileConfig
 
 	inline bool ValidateActionArgumentTemplates(const std::string& arguments,
 		const std::vector<std::string>& events, const std::string& context,
-		std::string& error)
+		std::string& error, const Model* model = nullptr)
 	{
 		size_t cursor = 0;
 		while ((cursor = arguments.find("${", cursor)) != std::string::npos)
@@ -1291,7 +1489,7 @@ namespace RendererProfileConfig
 			const std::string variable = ConfigFile::NormalizeName(
 				arguments.substr(cursor + 2, close - cursor - 2));
 			if (variable.empty() ||
-				!IsActionVariableAvailableForEvents(variable, events))
+				!IsActionVariableAvailableForEvents(variable, events, model))
 			{
 				error = context + " cannot expand variable '${" + variable +
 					"}' for every event named by on=";
@@ -1301,6 +1499,121 @@ namespace RendererProfileConfig
 		}
 		return true;
 	}
+
+	inline bool ReadActionTrigger(const ConfigFile& config, const Model& model,
+		const std::string& section, Model::EventAction& action, std::string& error)
+	{
+		std::string bootstrap;
+		if (config.TryGetString(section, "evaluate_at_startup", bootstrap) &&
+			!ParseBoolean(bootstrap, action.evaluateAtStartup))
+		{
+			error = "[" + section + "] evaluate_at_startup must be true or false";
+			return false;
+		}
+		std::string events;
+		if (config.TryGetString(section, "on", events))
+			action.events = SplitNames(events);
+		if (action.events.empty() && !action.evaluateAtStartup)
+		{
+			error = "[" + section + "] requires on= or evaluate_at_startup=true";
+			return false;
+		}
+		for (const auto& event : action.events)
+			if (!IsSupportedActionEvent(event, &model))
+			{
+				error = "[" + section + "] unsupported event '" + event + "'";
+				return false;
+			}
+		auto validationEvents = action.events;
+		if (action.evaluateAtStartup)
+			validationEvents.push_back("application.startup");
+		return !config.TryGetString(section, "when", action.when) || action.when.empty() ||
+			(action.whenExpression.Compile(action.when, error, true) &&
+			 ValidateTargetActionExpression(action.whenExpression,
+				 validationEvents, "[" + section + "] when=", error, &model));
+	}
+
+	inline bool IsRenderingSelectionVariable(const std::string& name)
+	{
+		return name == "screen_config" || name == "zoom_config" ||
+			name == "viewport_profile" || name == "zoom_profile" ||
+			(IsStateSection(name) && DisplayRuleExpression::IsStateVariable(name)) ||
+			(name != "profile.display" && DisplayRuleExpression::IsProfileVariable(name, "profile."));
+	}
+
+	inline bool CompileProfileRule(Profile& profile, const std::set<std::string>& sourceVariables,
+		const std::string& section, std::string& error)
+	{
+		if (profile.when.empty())
+			return true;
+		if (!profile.whenExpression.Compile(profile.when, error, true))
+			return false;
+		for (const auto& name : profile.whenExpression.Variables())
+			if (!sourceVariables.count(name) &&
+				(profile.group != "display" || !IsRenderingSelectionVariable(name)))
+			{
+				error = "[" + section + "] when= cannot use variable '$" + name + "'";
+				return false;
+			}
+		return true;
+	}
+
+	inline bool ReadRenderingRuleInputs(Model& model, std::string& error)
+	{
+		const Group* group = FindGroup(model, "display");
+		if (!group)
+			return true;
+		bool contextual = false;
+		std::set<std::string> inputs;
+		for (const auto& id : group->profiles)
+		{
+			const auto& profile = model.profiles.at("display." + id);
+			for (const auto& name : profile.whenExpression.Variables())
+			{
+				contextual |= IsRenderingSelectionVariable(name);
+				if (IsStateSection(name) && !FindGroup(model, name))
+				{
+					error = "Rendering profile '" + id + "' uses unknown state '" + name + "'";
+					return false;
+				}
+				if (name != "key")
+					inputs.insert(name);
+			}
+		}
+		if (contextual)
+			model.displayRuleInputs = std::move(inputs);
+		return true;
+	}
+
+	inline bool LookupRenderingSelectionVariable(const Model& model,
+		const Selections& selections, const std::string& name, std::string& value)
+	{
+		const bool screenLabel = name == "screen_config" || name == "profile.viewport_name";
+		const bool zoomLabel = name == "zoom_config" || name == "profile.zoom_name";
+		const bool viewportId = name == "viewport_profile";
+		const bool zoomId = name == "zoom_profile";
+		const std::string group = screenLabel || viewportId ? "viewport" :
+			zoomLabel || zoomId ? "zoom" : IsStateSection(name) ? name : name.substr(8);
+		const auto selected = selections.find(group);
+		if (selected == selections.end() || selected->second.empty())
+		{
+			if (!viewportId && !zoomId)
+				return false;
+			value = "default";
+			return true;
+		}
+		if (screenLabel || zoomLabel)
+		{
+			value = selected->second.front();
+			const auto profile = model.profiles.find(group + "." + value);
+			if (profile != model.profiles.end() && !profile->second.label.empty())
+				value = profile->second.label;
+		}
+		else
+			value = FormatSelection(selected->second);
+		return true;
+	}
+
 
 	inline bool ReadTarget(const ConfigFile& config, Model& model,
 		std::string& error)
@@ -1439,7 +1752,7 @@ namespace RendererProfileConfig
 					}
 					if (entry.first == "when")
 					{
-						if (namedBaseline)
+						if (namedBaseline || group.name == "display")
 							base.when = entry.second;
 						else
 							group.resetWhen = entry.second;
@@ -1514,6 +1827,19 @@ namespace RendererProfileConfig
                             namedBaseline ? prefix + baselineName : section,
                             *baselineValues, entry.first, entry.second);
 				}
+			if (!namedBaseline && group.name == "display" && !base.when.empty())
+			{
+				// The literal root historically used key-only when= as a
+				// reset. Keep it paired with the existing reset shortcut.
+				if (!base.whenExpression.Compile(base.when, error, true))
+					return false;
+				if (base.whenExpression.Variables() == std::set<std::string>{ "key" })
+				{
+					group.resetWhen = std::move(base.when);
+					base.when.clear();
+					base.whenExpression = {};
+				}
+			}
 			if (!MergeShortcutIntoWhen(resetShortcut, "[" + section + "]", group.resetWhen, error) ||
 				!MergeShortcutIntoWhen(baseShortcut, "[" + prefix + baselineName + "]", base.when, error))
 				return false;
@@ -1529,10 +1855,8 @@ namespace RendererProfileConfig
 				 !ValidateExpressionVariables(group.resetExpression, { "key" },
 					"[" + section + "] when=", error)))
 				return false;
-			if (!base.when.empty() &&
-				(!base.whenExpression.Compile(base.when, error, true) ||
-				 !ValidateExpressionVariables(base.whenExpression,
-					expressionVariables, "[" + prefix + baselineName + "] when=", error)))
+			if (!CompileProfileRule(base, expressionVariables,
+				namedBaseline ? prefix + baselineName : section, error))
 				return false;
             const auto validateOutputDisplayProfile = [&](const Profile& candidate, const std::string& owner) {
 				if (group.name != "output_display") return true;
@@ -1648,10 +1972,7 @@ namespace RendererProfileConfig
 					error = "[" + variantSection + "] cycle_shortcut is not a valid shortcut";
 					return false;
 				}
-				if (!profile.when.empty() &&
-					(!profile.whenExpression.Compile(profile.when, error, true) ||
-					 !ValidateExpressionVariables(profile.whenExpression,
-						expressionVariables, "[" + variantSection + "] when=", error)))
+				if (!CompileProfileRule(profile, expressionVariables, variantSection, error))
 					return false;
                 if (!validateToneProfile(profile, variantSection) ||
 				!validateOutputDisplayProfile(profile, variantSection)) return false;
@@ -1784,6 +2105,10 @@ namespace RendererProfileConfig
 			model.groups.push_back(std::move(group));
 		}
 
+		if (!ReadStateGroups(config, model, error) ||
+			!ReadRenderingRuleInputs(model, error))
+			return false;
+
 		std::string configuredActionDelay;
 		if (config.TryGetString("general", "event_action_delay_seconds",
 			configuredActionDelay))
@@ -1817,7 +2142,8 @@ namespace RendererProfileConfig
 					entry.first != "when" && entry.first != "run" &&
 					entry.first != "renderer" &&
 					entry.first != "coalesce_role" &&
-					entry.first != "delay_seconds")
+					entry.first != "delay_seconds" && entry.first != "activate_profiles" &&
+					entry.first != "evaluate_at_startup")
 				{
 					error = "[" + section + "] unknown key '" + entry.first + "'";
 					return false;
@@ -1827,36 +2153,38 @@ namespace RendererProfileConfig
 			// do not publish them to either runtime dispatcher.
 			if (!enabled)
 				continue;
-			std::string events;
-			if (!config.TryGetString(section, "on", events) ||
-				(action.events = SplitNames(events)).empty())
+			if (!ReadActionTrigger(config, model, section, action, error))
+				return false;
+			std::string run;
+			std::string activate;
+			const bool hasRun = config.TryGetString(section, "run", run);
+			const bool hasActivation = config.TryGetString(section, "activate_profiles", activate);
+			if (hasRun == hasActivation)
 			{
-				error = "[" + section + "] requires on="; return false;
+				error = "[" + section + "] requires exactly one of run= or activate_profiles=";
+				return false;
 			}
-			for (const std::string& event : action.events)
-				if (!IsSupportedActionEvent(event))
+			if (hasActivation)
+			{
+				action.delaySeconds = 0;
+				action.renderer = "*";
+				if (!ReadProfileActivations(activate, model, action, section, error))
+					return false;
+			}
+			else
+			{
+				if (!ParseTargetActionRun(run, action.program, action.arguments))
 				{
-					error = "[" + section + "] unsupported event '" + event + "'";
+					error = "[" + section + "] run= must begin with an .exe, .bat, or .cmd path";
 					return false;
 				}
-			if (config.TryGetString(section, "when", action.when) &&
-				!action.when.empty() &&
-				(!action.whenExpression.Compile(action.when, error, true) ||
-				 !ValidateTargetActionExpression(action.whenExpression,
-					action.events, "[" + section + "] when=", error)))
-			{
-				return false;
+				auto validationEvents = action.events;
+				if (action.evaluateAtStartup)
+					validationEvents.push_back("application.startup");
+				if (!ValidateActionArgumentTemplates(action.arguments, validationEvents,
+					"[" + section + "] run=", error, &model))
+					return false;
 			}
-			std::string run;
-			if (!config.TryGetString(section, "run", run) ||
-				!ParseTargetActionRun(run, action.program, action.arguments))
-			{
-				error = "[" + section + "] run= must begin with an .exe, .bat, or .cmd path";
-				return false;
-			}
-			if (!ValidateActionArgumentTemplates(action.arguments, action.events,
-				"[" + section + "] run=", error))
-				return false;
 			std::string renderer;
 			if (config.TryGetString(section, "renderer", renderer) &&
 				!ParseActionRenderer(config, section, renderer, action, error))
@@ -1888,7 +2216,8 @@ namespace RendererProfileConfig
                 !ColorOutputProfileMigration::IsArchive(section) &&
                 !CalibrationProfileMigration::IsArchive(section) &&
 				section.rfind("actions.", 0) != 0 &&
-				section.rfind("shader.", 0) != 0)
+				section.rfind("shader.", 0) != 0 &&
+				section != "profile_persistence" && !IsStateSection(section))
 			{
 				error = "VP-0079 configuration has unknown section [" + section + "]";
 				return false;
@@ -1923,7 +2252,23 @@ namespace RendererProfileConfig
 				model.warnings.push_back(
 					"[display_rules] is legacy-only; migrate to "
 					"[profile_groups.display] and [profiles.display.*]");
-			return true; // Legacy remains a separate, unchanged compatibility path.
+			const auto sections = config.GetSectionNames();
+			if (std::none_of(sections.begin(), sections.end(), [](const std::string& section)
+				{ return section == "profile_persistence" || IsStateSection(section); }))
+				return true;
+			if (!config.GetWarnings().empty())
+			{
+				error = "state configuration is not strict: " + config.GetWarnings().front();
+				return false;
+			}
+			std::string persist;
+			if (config.TryGetString("general", "persist_profile_selection", persist) &&
+				!ParseBoolean(persist, model.persistSelection))
+			{
+				error = "general persist_profile_selection must be true or false";
+				return false;
+			}
+			return ReadStateGroups(config, model, error);
 		}
 
 		if (!config.GetWarnings().empty())
@@ -2158,14 +2503,11 @@ namespace RendererProfileConfig
                             *values, settingKey, value.second);
 					}
 				}
-				if (!profile.when.empty() &&
-					(!profile.whenExpression.Compile(profile.when, error, true) ||
-					 !ValidateExpressionVariables(profile.whenExpression,
-						{ "eotf", "transfer", "colorspace", "primaries", "format",
-						  "hdr_metadata", "interlaced", "scan", "source_rate",
-						  "cadence", "width", "height", "resolution", "renderer",
-						  "actual_refresh", "key" },
-						"[" + profileSection + "] when=", error)))
+				if (!CompileProfileRule(profile,
+					{ "eotf", "transfer", "colorspace", "primaries", "format",
+					  "hdr_metadata", "interlaced", "scan", "source_rate",
+					  "cadence", "width", "height", "resolution", "renderer",
+					  "actual_refresh", "key" }, profileSection, error))
 					return false;
 				model.profiles.emplace(groupName + "." + profileName, std::move(profile));
 			}
@@ -2212,7 +2554,11 @@ namespace RendererProfileConfig
 			model.groups.push_back(std::move(group));
 		}
 
-		std::set<std::string> expectedSections = { "display", "general", "event_actions" };
+		if (!ReadStateGroups(config, model, error) ||
+			!ReadRenderingRuleInputs(model, error))
+			return false;
+
+		std::set<std::string> expectedSections = { "display", "general", "event_actions", "profile_persistence" };
 		for (const Group& group : model.groups)
 		{
 			expectedSections.insert("profile_groups." + group.name);
@@ -2252,50 +2598,54 @@ namespace RendererProfileConfig
 						value.first != "when" && value.first != "program" &&
 						value.first != "arguments" && value.first != "working_directory" &&
 						value.first != "delay_seconds" && value.first != "renderer" &&
-						value.first != "coalesce_role")
+						value.first != "coalesce_role" && value.first != "activate_profiles" &&
+						value.first != "evaluate_at_startup")
 					{
 						error = "[" + section + "] unknown key '" + value.first + "'";
 						return false;
 					}
 				if (!enabled)
 					continue;
-				std::string events;
-				if (!config.TryGetString(section, "on", events) ||
-					(action.events = SplitNames(events)).empty())
+				if (!ReadActionTrigger(config, model, section, action, error))
+					return false;
+				std::string activate;
+				if (config.TryGetString(section, "activate_profiles", activate))
 				{
-					error = "[" + section + "] requires non-empty on="; return false;
-				}
-				for (const std::string& event : action.events)
-					if (!IsSupportedActionEvent(event))
+					if (values->count("program") || values->count("arguments") ||
+						values->count("working_directory"))
 					{
-						error = "[" + section + "] unsupported event '" + event + "'"; return false;
+						error = "[" + section + "] activate_profiles cannot have a program, arguments, or working_directory";
+						return false;
 					}
-				if (config.TryGetString(section, "when", action.when) &&
-					!action.when.empty() &&
-					(!action.whenExpression.Compile(action.when, error, true) ||
-					 !ValidateTargetActionExpression(action.whenExpression,
-						action.events, "[" + section + "] when=", error)))
-				{
-					return false;
+					action.delaySeconds = 0;
+					action.renderer = "*";
+					if (!ReadProfileActivations(activate, model, action, section, error))
+						return false;
 				}
-				if (!config.TryGetString(section, "program", action.program) ||
-					ConfigFile::Trim(action.program).empty())
+				else
 				{
-					error = "[" + section + "] requires program="; return false;
+					if (!config.TryGetString(section, "program", action.program) ||
+						ConfigFile::Trim(action.program).empty())
+					{
+						error = "[" + section + "] requires program="; return false;
+					}
+					const std::string program = ConfigFile::NormalizeName(action.program);
+					if (program.size() < 4 ||
+						(program.substr(program.size() - 4) != ".exe" &&
+						 program.substr(program.size() - 4) != ".bat" &&
+						 program.substr(program.size() - 4) != ".cmd"))
+					{
+						error = "[" + section + "] program must end in .exe, .bat, or .cmd"; return false;
+					}
+					config.TryGetString(section, "arguments", action.arguments);
+					config.TryGetString(section, "working_directory", action.workingDirectory);
+					auto validationEvents = action.events;
+					if (action.evaluateAtStartup)
+						validationEvents.push_back("application.startup");
+					if (!ValidateActionArgumentTemplates(action.arguments,
+						validationEvents, "[" + section + "] arguments=", error, &model))
+						return false;
 				}
-				const std::string program = ConfigFile::NormalizeName(action.program);
-				if (program.size() < 4 ||
-					(program.substr(program.size() - 4) != ".exe" &&
-					 program.substr(program.size() - 4) != ".bat" &&
-					 program.substr(program.size() - 4) != ".cmd"))
-				{
-					error = "[" + section + "] program must end in .exe, .bat, or .cmd"; return false;
-				}
-				config.TryGetString(section, "arguments", action.arguments);
-				config.TryGetString(section, "working_directory", action.workingDirectory);
-				if (!ValidateActionArgumentTemplates(action.arguments,
-					action.events, "[" + section + "] arguments=", error))
-					return false;
 				std::string renderer;
 				if (config.TryGetString(section, "renderer", renderer) &&
 					!ParseActionRenderer(config, section, renderer, action, error))
@@ -2327,6 +2677,7 @@ namespace RendererProfileConfig
 				}
 		for (const std::string& section : config.GetSectionNames())
 			if (expectedSections.find(section) == expectedSections.end() &&
+				!IsStateSection(section) &&
 				!MainConfigSchema::OwnsSection(section) &&
 				!RendererConfigView::OwnsSection(section) &&
 				section != "output_display" && section.rfind("output_display.", 0) != 0 &&
@@ -2359,9 +2710,12 @@ namespace RendererProfileConfig
 	// A physical key event is deliberately resolved across every independent
 	// group.  Thus one chord may select, for example, both a display profile and
 	// a viewport profile.  Ambiguity is only an error within a single group.
+	enum class KeySelectionGroups { All, State, Rendering, ExcludeRendering };
+
 	inline bool SelectForKey(const Model& model, const std::string& key,
 		const DisplayRuleExpression::ValueLookup& sourceValues,
-		std::vector<KeySelection>& selections, std::string& error)
+		std::vector<KeySelection>& selections, std::string& error,
+		KeySelectionGroups groups = KeySelectionGroups::All)
 	{
 		selections.clear();
 		error.clear();
@@ -2399,6 +2753,11 @@ namespace RendererProfileConfig
 
 		for (const Group& group : model.groups)
 		{
+			const bool rendering = group.name == "display";
+			if ((groups == KeySelectionGroups::State && !group.stateOnly) ||
+				(groups == KeySelectionGroups::Rendering && !rendering) ||
+				(groups == KeySelectionGroups::ExcludeRendering && rendering))
+				continue;
 			if (!group.resetWhen.empty())
 			{
 				std::string declaredChord;
@@ -3024,51 +3383,61 @@ namespace RendererProfileConfig
 				lldv.masteringMaxLuminance, true);
 	}
 
-	// Select every group from one immutable source snapshot. The first matching
-	// non-fallback profile in declared/file order wins. If nothing matches, the
-	// configured first/fallback profile is selected; default=auto intentionally
-	// leaves that group without an override.
+	inline bool SelectAutomaticGroup(const Model& model, const Group& group,
+		const DisplayRuleExpression::ValueLookup& sourceValues,
+		AutomaticSelection& selection, std::string& error)
+	{
+		selection = { group.name, {}, false };
+		const auto values = [&](const std::string& name, std::string& value)
+		{
+			if (name == "key") { value = "none"; return true; }
+			return sourceValues && sourceValues(name, value);
+		};
+		if (!group.stateOnly)
+			for (const auto& profileName : group.profiles)
+			{
+				if (profileName == group.defaultSelection && group.name != "display")
+					continue;
+				const auto& profile = model.profiles.at(group.name + "." + profileName);
+				if (profile.when.empty()) continue;
+				int specificity = 0;
+				const bool matches = profile.whenExpression.Matches(values, specificity, error);
+				if (!matches && !error.empty()) return false;
+				if (!matches) continue;
+				selection.profiles.push_back(profileName);
+				if (!group.multiSelection)
+					break;
+			}
+		if (selection.profiles.empty() && (group.stateOnly || group.defaultSelection != "auto"))
+		{
+			selection.profiles = { group.defaultSelection };
+			selection.configuredDefault = true;
+		}
+		return true;
+	}
+
+	// The application resolves selection-dependent Rendering after all input
+	// groups settle. A renderer-only caller can use the configured baseline
+	// until it receives that application-owned selection.
 	inline bool SelectAutomatic(const Model& model,
 		const DisplayRuleExpression::ValueLookup& sourceValues,
 		std::vector<AutomaticSelection>& selections, std::string& error)
 	{
 		selections.clear();
 		error.clear();
-		const DisplayRuleExpression::ValueLookup values =
-			[&](const std::string& name, std::string& value)
-			{
-				if (name == "key") { value = "none"; return true; }
-				return sourceValues(name, value);
-			};
-
 		for (const Group& group : model.groups)
 		{
-			std::vector<const Profile*> selected;
-			for (const std::string& profileName : group.profiles)
+			AutomaticSelection selection;
+			if (group.name == "display" && !model.displayRuleInputs.empty())
 			{
-				if (profileName == group.defaultSelection) continue;
-				const Profile& profile = model.profiles.at(group.name + "." + profileName);
-				if (profile.when.empty()) continue;
-				int specificity = 0;
-				const bool matches = profile.whenExpression.Matches(
-					values, specificity, error);
-				if (!matches && !error.empty()) return false;
-				if (!matches) continue;
-				selected.push_back(&profile);
-				if (!group.multiSelection)
-					break;
+				if (group.defaultSelection == "auto")
+					continue;
+				selection = { group.name, { group.defaultSelection }, true };
 			}
-			if (!selected.empty())
-			{
-				std::vector<std::string> names;
-				for (const Profile* profile : selected) names.push_back(profile->name);
-				selections.push_back({ group.name, std::move(names), false });
-			}
-			else if (group.defaultSelection != "auto")
-			{
-				selections.push_back({ group.name,
-					{ group.defaultSelection }, true });
-			}
+			else if (!SelectAutomaticGroup(model, group, sourceValues, selection, error))
+				return false;
+			if (!selection.profiles.empty())
+				selections.push_back(std::move(selection));
 		}
 		return true;
 	}

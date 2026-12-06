@@ -63,6 +63,596 @@ namespace VideoProcessorTest
 	TEST_CLASS(ConfigurationReadCacheTests)
 	{
 	public:
+        TEST_METHOD(StateOverlayUsesConfiguredLabelsAndRetainsGroupIds)
+        {
+            CachedConfigTestFile fixture;
+            std::ofstream(fixture.path) <<
+                "[state.lamp]\nlabel: Lamp\ndefault: low\n"
+                "[state.lamp.low]\nlabel: Low & Warm\n"
+                "[state.lamp.high]\nlabel: HIGH / 42%!\n"
+                "[state.filter]\nlabel: Color Filter\ndefault: off\n"
+                "[state.filter.off]\nlabel: OFF - bypass\n"
+                "[state.filter.on]\nlabel: On + Cinema!\n"
+                "[state.custom_mode]\ndefault: high_output\n"
+                "[state.custom_mode.high_output]\n";
+            ConfigFile config; Assert::IsTrue(config.Load(fixture.path));
+            const std::map<std::string, std::string> current{
+                {"display", "bt2020"}, {"viewport", "scope"},
+                {"nls", "on:Studio NLS"}, {"state.lamp", "high"},
+                {"state.filter", "on"}, {"state.custom_mode", "high_output"}};
+            const auto all = ProfileChangeOverlay::CollectAll(current, "Scope 2.35", &config);
+            const auto find = [](const std::vector<ProfileChangeOverlay::Item>& items, const char* group)
+                -> const ProfileChangeOverlay::Item&
+            {
+                const auto item = std::find_if(items.begin(), items.end(),
+                    [group](const auto& candidate) { return candidate.group == group; });
+                Assert::IsTrue(item != items.end());
+                return *item;
+            };
+            const auto& lamp = find(all, "state.lamp");
+            Assert::AreEqual("Lamp", lamp.label.c_str());
+            Assert::AreEqual("HIGH / 42%!", lamp.value.c_str());
+            Assert::IsTrue(lamp.indicator == ProfileChangeOverlay::Item::Indicator::None);
+            const auto& filter = find(all, "state.filter");
+            Assert::AreEqual("Color Filter", filter.label.c_str());
+            Assert::AreEqual("On + Cinema!", filter.value.c_str());
+            const auto& fallback = find(all, "state.custom_mode");
+            Assert::AreEqual("custom_mode", fallback.label.c_str());
+            Assert::AreEqual("high_output", fallback.value.c_str());
+            Assert::AreEqual("Rendering", find(all, "display").label.c_str());
+            Assert::AreEqual("BT2020", find(all, "display").value.c_str());
+            Assert::AreEqual("Screen", find(all, "viewport").label.c_str());
+            Assert::AreEqual("Scope 2.35", find(all, "viewport").value.c_str());
+            Assert::AreEqual("NLS", find(all, "nls").label.c_str());
+            Assert::AreEqual("Studio NLS", find(all, "nls").value.c_str());
+            Assert::IsTrue(find(all, "nls").indicator == ProfileChangeOverlay::Item::Indicator::On);
+            const auto withoutConfig = ProfileChangeOverlay::CollectAll(current, "Scope 2.35");
+            Assert::AreEqual("lamp", find(withoutConfig, "state.lamp").label.c_str());
+            Assert::AreEqual("high", find(withoutConfig, "state.lamp").value.c_str());
+            Assert::AreEqual("Screen", find(withoutConfig, "viewport").label.c_str());
+
+            auto previous = current;
+            previous["state.lamp"] = "low";
+            previous["state.filter"] = "off";
+            const auto changed = ProfileChangeOverlay::CollectChanges(previous, current, "Scope 2.35", &config);
+            Assert::AreEqual(size_t(2), changed.size());
+            Assert::AreEqual("Lamp", find(changed, "state.lamp").label.c_str());
+            Assert::AreEqual("HIGH / 42%!", find(changed, "state.lamp").value.c_str());
+            Assert::AreEqual("Color Filter", find(changed, "state.filter").label.c_str());
+            Assert::AreEqual("On + Cinema!", find(changed, "state.filter").value.c_str());
+            Assert::IsTrue(ProfileChangeOverlay::CollectChanges(current, current, "Scope 2.35", &config).empty());
+            auto off = current;
+            off["state.filter"] = "off";
+            const auto offItems = ProfileChangeOverlay::CollectChanges(current, off, {}, &config);
+            Assert::AreEqual(size_t(1), offItems.size());
+            Assert::AreEqual("OFF - bypass", find(offItems, "state.filter").value.c_str());
+            Assert::IsTrue(find(offItems, "state.filter").indicator == ProfileChangeOverlay::Item::Indicator::None);
+        }
+
+        TEST_METHOD(StateDrivenDisplayRulesResolveAllRoutesAtomically)
+        {
+            CachedConfigTestFile fixture;
+            {
+                std::ofstream file(fixture.path);
+                file << "[general]\npersist_profile_selection: true\n"
+                    "[state.lamp]\ndefault: low\n[state.lamp.low]\nlabel: Low\nshortcut: Ctrl+Alt+4\n"
+                    "[state.lamp.high]\nlabel: High\nshortcut: Ctrl+Alt+8\n"
+                    "[state.filter]\ndefault: natural\n[state.filter.natural]\nlabel: Natural\n"
+                    "[state.filter.cinema]\nlabel: Cinema\n"
+                    "[vprenderer.viewport.flat]\nlabel: 16x9\nscreen_aspect: 16:9\n"
+                    "[vprenderer.viewport.scope]\nlabel: Scope\nscreen_aspect: 2.35:1\n"
+                    "[vprenderer.viewport.bottom]\nlabel: Scope - Bottom\nscreen_aspect: 2.35:1\nvertical_alignment: bottom\n"
+                    "[vprenderer.color.reference]\nsdr_target_primaries: REC709\n"
+                    "[vprenderer.zoom.fill]\ncrop_narrower_content_to_fill_screen: true\n";
+                for (const std::string lamp : {"low", "high"})
+                for (const std::string filter : {"natural", "cinema"})
+                for (const std::string screen : {"16x9", "scope"})
+                {
+                    const std::string base = filter == "natural" ? (lamp == "low" ? "standard" : "bright") :
+                        (lamp == "low" ? "low_cinema_filter" : "cinema_filter");
+                    file << "[vprenderer." << base << "_" << screen << "]\nquality: high\n"
+                        << "when: ${state.lamp}==\"" << lamp << "\" && ${state.filter}==\"" << filter << "\" && ";
+                    if (screen == "scope") file << "(${screen_config}==\"Scope\" || ${screen_config}==\"Scope - Bottom\")\n";
+                    else file << "${screen_config}==\"16x9\"\n";
+                }
+                file << "[actions.observe]\non: profile.changed\nrun: C:\\Windows\\System32\\cmd.exe ${state.lamp} ${profile.display}\n"
+                    "[actions.force_cinema]\non: renderer.ready\nactivate_profiles: state.filter=cinema\n";
+            }
+            ConfigFile config; Assert::IsTrue(config.Load(fixture.path));
+            const std::string statePath = RendererProfileConfig::StatePath(config);
+            struct Cleanup { std::string path; ~Cleanup() { DeleteFileA(path.c_str()); } } cleanup{statePath};
+            const auto source = [](const std::string& name, std::string& value)
+            { if (name != "eotf") return false; value = "pq"; return true; };
+            const auto expected = [](const std::string& lamp, const std::string& filter, const std::string& screen)
+            {
+                const std::string base = filter == "natural" ? (lamp == "low" ? "standard" : "bright") :
+                    (lamp == "low" ? "low_cinema_filter" : "cinema_filter");
+                return base + (screen == "flat" ? "_16x9" : "_scope");
+            };
+            for (const std::string lamp : {"low", "high"})
+            for (const std::string filter : {"natural", "cinema"})
+            for (const std::string screen : {"flat", "scope", "bottom"})
+            {
+                { std::ofstream state(statePath, std::ios::trunc);
+                  state << "state.lamp: " << lamp << "\nstate.filter: " << filter <<
+                    "\nprofile.viewport: " << screen << "\nprofile.display: bright_scope\n"; }
+                std::string error; UnifiedProfileRuntime::Runtime runtime;
+                Assert::IsTrue(runtime.Initialize(config, source, error), std::wstring(error.begin(), error.end()).c_str());
+                const auto before = runtime.GetSnapshot();
+                Assert::AreEqual(expected(lamp,filter,screen), before->effectiveSelections.at("display").front(), L"The restored stale display must not override the matching rule");
+                Assert::AreEqual(screen, before->effectiveSelections.at("viewport").front());
+                Assert::AreEqual("reference", before->effectiveSelections.at("color").front().c_str());
+                Assert::AreEqual("fill", before->effectiveSelections.at("zoom").front().c_str());
+                std::string eotf; Assert::IsTrue(before->LookupVariable("eotf", eotf)); Assert::AreEqual("pq", eotf.c_str());
+                UnifiedProfileRuntime::SelectionResult selected;
+                const std::string nextLamp = lamp == "low" ? "high" : "low";
+                Assert::IsTrue(runtime.SelectKey(lamp == "low" ? "Ctrl+Alt+8" : "Ctrl+Alt+4", {}, selected, error), std::wstring(error.begin(), error.end()).c_str());
+                Assert::IsTrue(selected.changed && selected.rendererChanged);
+                Assert::AreEqual(before->generation + 1, selected.snapshot->generation);
+                Assert::AreEqual(expected(nextLamp,filter,screen), selected.snapshot->effectiveSelections.at("display").front());
+                Assert::AreEqual(screen, selected.snapshot->effectiveSelections.at("viewport").front());
+                Assert::AreEqual("reference", selected.snapshot->effectiveSelections.at("color").front().c_str());
+                Assert::AreEqual("fill", selected.snapshot->effectiveSelections.at("zoom").front().c_str());
+                Assert::IsTrue(selected.snapshot->LookupVariable("eotf", eotf)); Assert::AreEqual("pq", eotf.c_str());
+                Assert::AreEqual(size_t(1), selected.actions.size());
+                Assert::AreEqual("profile.changed", selected.actions.front().event.c_str());
+                Assert::AreEqual(nextLamp + " " + expected(nextLamp,filter,screen), selected.actions.front().action.arguments);
+                const auto generation = selected.snapshot->generation;
+                const std::string nextScreen = screen == "flat" ? "scope" : "flat";
+                Assert::IsTrue(runtime.SelectProfile("viewport", nextScreen, true, source, selected, error), std::wstring(error.begin(), error.end()).c_str());
+                Assert::IsTrue(selected.changed && selected.rendererChanged);
+                Assert::AreEqual(generation + 1, selected.snapshot->generation);
+                Assert::AreEqual(expected(nextLamp,filter,nextScreen), selected.snapshot->effectiveSelections.at("display").front());
+                Assert::AreEqual(size_t(1), selected.actions.size());
+                if (filter == "natural")
+                {
+                    UnifiedProfileRuntime::ActionInvocation invocation;
+                    Assert::IsTrue(runtime.PrepareManualAction("force_cinema", invocation, error));
+                    const auto beforeActionGeneration = selected.snapshot->generation;
+                    Assert::IsTrue(runtime.ActivateProfiles(invocation, {}, selected, error), std::wstring(error.begin(), error.end()).c_str());
+                    Assert::IsTrue(selected.changed && selected.rendererChanged);
+                    Assert::AreEqual(beforeActionGeneration + 1, selected.snapshot->generation);
+                    Assert::AreEqual("cinema", selected.snapshot->effectiveSelections.at("state.filter").front().c_str());
+                    Assert::AreEqual(expected(nextLamp,"cinema",nextScreen), selected.snapshot->effectiveSelections.at("display").front());
+                    Assert::AreEqual("fill", selected.snapshot->effectiveSelections.at("zoom").front().c_str());
+                    Assert::IsTrue(selected.snapshot->LookupVariable("eotf", eotf)); Assert::AreEqual("pq", eotf.c_str());
+                }
+            }
+        }
+
+        TEST_METHOD(StateDisplayRuleWithoutMatchKeepsRememberedFallback)
+        {
+            CachedConfigTestFile fixture;
+            std::ofstream(fixture.path) <<
+                "[general]\npersist_profile_selection: true\n"
+                "[state.lamp]\ndefault: low\n[state.lamp.low]\nlabel: Low\n"
+                "[state.lamp.high]\nlabel: High\n"
+                "[vprenderer.base]\nquality: high\nwhen: ${state.lamp}==\"high\"\n"
+                "[vprenderer.other]\nquality: fast\n";
+            ConfigFile config; Assert::IsTrue(config.Load(fixture.path));
+            const std::string statePath = RendererProfileConfig::StatePath(config);
+            struct Cleanup { std::string path; ~Cleanup() { DeleteFileA(path.c_str()); } } cleanup{statePath};
+            std::ofstream(statePath) << "state.lamp: low\nprofile.display: other\n";
+            std::string error; UnifiedProfileRuntime::Runtime runtime;
+            Assert::IsTrue(runtime.Initialize(config, {}, error), std::wstring(error.begin(), error.end()).c_str());
+            Assert::AreEqual("other", runtime.GetSnapshot()->effectiveSelections.at("display").front().c_str());
+            UnifiedProfileRuntime::SelectionResult selected;
+            Assert::IsTrue(runtime.SelectProfile("state.lamp", "high", true, {}, selected, error), std::wstring(error.begin(), error.end()).c_str());
+            Assert::AreEqual("base", selected.snapshot->effectiveSelections.at("display").front().c_str());
+            Assert::IsTrue(runtime.SelectProfile("state.lamp", "low", true, {}, selected, error), std::wstring(error.begin(), error.end()).c_str());
+            Assert::AreEqual("other", selected.snapshot->effectiveSelections.at("display").front().c_str());
+        }
+
+        TEST_METHOD(StateRulesMigrateStaleActionHoldAndPreserveLegacyManualChoices)
+        {
+            CachedConfigTestFile fixture;
+            const auto writeConfig = [&](bool routes)
+            {
+                std::ofstream file(fixture.path, std::ios::trunc);
+                file << "[general]\npersist_profile_selection: false\n"
+                    "[state.lamp]\ndefault: low\n[state.lamp.low]\nlabel: Low\n"
+                    "[state.lamp.high]\nlabel: High\n"
+                    "[state.aux]\ndefault: off\n[state.aux.off]\nlabel: Off\n[state.aux.on]\nlabel: On\n"
+                    "[vprenderer.old]\nquality: fast\n";
+                if (routes) file << "when: ${state.lamp}==\"low\"\n";
+                file << "[vprenderer.routed]\nquality: high\n";
+                if (routes) file << "when: ${state.lamp}==\"high\"\n";
+                file << "[actions.old_hold]\non: renderer.ready\nactivate_profiles: display=old\n";
+            };
+            writeConfig(false);
+            ConfigFile oldConfig; Assert::IsTrue(oldConfig.Load(fixture.path));
+            std::string error; UnifiedProfileRuntime::Runtime runtime;
+            Assert::IsTrue(runtime.Initialize(oldConfig, {}, error), std::wstring(error.begin(), error.end()).c_str());
+            UnifiedProfileRuntime::SelectionResult selected;
+            Assert::IsTrue(runtime.SelectProfile("display", "routed", true, {}, selected, error));
+            Assert::IsTrue(runtime.SelectProfile("state.lamp", "high", true, {}, selected, error));
+            Assert::AreEqual("routed", selected.snapshot->effectiveSelections.at("display").front().c_str(), L"No-rule configurations must retain explicit manual Rendering selections");
+            UnifiedProfileRuntime::ActionInvocation oldHold;
+            Assert::IsTrue(runtime.PrepareManualAction("old_hold", oldHold, error));
+            Assert::IsTrue(runtime.ActivateProfiles(oldHold, {}, selected, error));
+            Assert::AreEqual("old", selected.snapshot->effectiveSelections.at("display").front().c_str());
+            writeConfig(true);
+            ConfigFile migrated; Assert::IsTrue(migrated.Load(fixture.path, ConfigFile::ReadPolicy::Fresh));
+            UnifiedProfileRuntime::RefreshResult reload;
+            Assert::IsTrue(runtime.Reload(migrated, {}, reload, error), std::wstring(error.begin(), error.end()).c_str());
+            Assert::AreEqual("high", reload.snapshot->effectiveSelections.at("state.lamp").front().c_str());
+            Assert::AreEqual("routed", reload.snapshot->effectiveSelections.at("display").front().c_str(), L"A stale native-action Rendering hold must not suppress the migrated rule");
+            Assert::IsTrue(runtime.SelectProfile("state.lamp", "low", true, {}, selected, error));
+            Assert::IsTrue(runtime.SelectProfile("display", "old", true, {}, selected, error));
+            Assert::IsTrue(runtime.SelectProfile("state.aux", "on", true, {}, selected, error));
+            Assert::AreEqual("old", selected.snapshot->effectiveSelections.at("display").front().c_str(), L"An unrelated state change must preserve a manual Rendering choice");
+            Assert::IsTrue(runtime.SelectProfile("state.lamp", "high", true, {}, selected, error), std::wstring(error.begin(), error.end()).c_str());
+            Assert::AreEqual("routed", selected.snapshot->effectiveSelections.at("display").front().c_str(), L"A changed rule input must re-evaluate the Rendering route");
+        }
+
+        TEST_METHOD(SourceOnlyDisplayRuleKeepsManualSessionOverride)
+        {
+            CachedConfigTestFile fixture;
+            std::ofstream(fixture.path) << "[general]\npersist_profile_selection: false\n"
+                "[vprenderer.sdr]\nquality: fast\n"
+                "[vprenderer.hdr]\nquality: high\nwhen: ${eotf}==\"pq\"\n";
+            ConfigFile config; Assert::IsTrue(config.Load(fixture.path));
+            const auto source = [](const char* eotf) { return [eotf](const std::string& name, std::string& value)
+            { if (name != "eotf") return false; value = eotf; return true; }; };
+            std::string error; UnifiedProfileRuntime::Runtime runtime;
+            Assert::IsTrue(runtime.Initialize(config, source("sdr"), error), std::wstring(error.begin(), error.end()).c_str());
+            UnifiedProfileRuntime::SelectionResult selected;
+            Assert::IsTrue(runtime.SelectProfile("display", "sdr", true, source("sdr"), selected, error));
+            UnifiedProfileRuntime::RefreshResult refresh;
+            Assert::IsTrue(runtime.Refresh(source("pq"), refresh, error), std::wstring(error.begin(), error.end()).c_str());
+            Assert::AreEqual("sdr", refresh.snapshot->effectiveSelections.at("display").front().c_str());
+        }
+
+        TEST_METHOD(UserStatePersistenceOverridesLegacyPreferencePerGroup)
+        {
+            CachedConfigTestFile fixture;
+            std::ofstream(fixture.path) <<
+                "[general]\npersist_profile_selection: false\n"
+                "[profile_persistence]\nstate.lamp: true\nviewport: false\n"
+                "[state.lamp]\nlabel: Lamp\ndefault: low\n"
+                "[state.lamp.low]\nlabel: Low\nshortcut: F7\n"
+                "[state.lamp.high]\nlabel: High\nshortcut: F8\n"
+                "[vprenderer.viewport.scope]\nscreen_aspect: 2.35:1\n"
+                "[vprenderer.viewport.flat]\nscreen_aspect: 16:9\n";
+            ConfigFile config; Assert::IsTrue(config.Load(fixture.path));
+            const std::string statePath = RendererProfileConfig::StatePath(config);
+            DeleteFileA(statePath.c_str());
+            struct Cleanup { std::string path; ~Cleanup() { DeleteFileA(path.c_str()); } } cleanup{statePath};
+            std::ofstream(statePath) << "# keep recovery data\nrecovery.example: preserved\n"
+                "state.lamp: high\nprofile.viewport: flat\n";
+            std::string error;
+            UnifiedProfileRuntime::Runtime runtime;
+            Assert::IsTrue(runtime.Initialize(config, {}, error), std::wstring(error.begin(), error.end()).c_str());
+            auto initial = runtime.GetSnapshot();
+            Assert::AreEqual("high", initial->effectiveSelections.at("state.lamp").front().c_str());
+            Assert::AreEqual("scope", initial->effectiveSelections.at("viewport").front().c_str());
+            UnifiedProfileRuntime::SelectionResult selected;
+            Assert::IsTrue(runtime.SelectKey("F7", {}, selected, error), std::wstring(error.begin(), error.end()).c_str());
+            Assert::IsTrue(selected.changed);
+            Assert::AreEqual("low", selected.snapshot->effectiveSelections.at("state.lamp").front().c_str());
+            std::ifstream savedFile(statePath);
+            const std::string saved((std::istreambuf_iterator<char>(savedFile)), std::istreambuf_iterator<char>());
+            Assert::IsTrue(saved.find("state.lamp: low") != std::string::npos);
+            Assert::IsTrue(saved.find("recovery.example: preserved") != std::string::npos);
+            UnifiedProfileRuntime::Runtime restarted;
+            Assert::IsTrue(restarted.Initialize(config, {}, error), std::wstring(error.begin(), error.end()).c_str());
+            Assert::AreEqual("low", restarted.GetSnapshot()->effectiveSelections.at("state.lamp").front().c_str());
+        }
+
+        TEST_METHOD(DisplayActionPreservesCommittedSourceUntilGenuineRefresh)
+        {
+            CachedConfigTestFile fixture;
+            std::ofstream(fixture.path) <<
+                "[general]\npersist_profile_selection: false\n"
+                "[vprenderer.base]\nquality: high\n[vprenderer.cinema]\nquality: fast\n"
+                "[vprenderer.viewport.flat]\nscreen_aspect: 16:9\n"
+                "[vprenderer.viewport.scope]\nwhen: $eotf==\"pq\"\nscreen_aspect: 2.35:1\n"
+                "[vprenderer.color.base]\nsdr_target_primaries: REC709\n"
+                "[vprenderer.color.hdr]\nwhen: $eotf==\"pq\"\nsdr_target_primaries: BT2020\n"
+                "[vprenderer.zoom.base]\ncrop_narrower_content_to_fill_screen: false\n"
+                "[vprenderer.zoom.hdr]\nwhen: $eotf==\"pq\"\ncrop_narrower_content_to_fill_screen: true\n"
+                "[actions.cinema]\non: renderer.ready\nactivate_profiles: display=cinema\n";
+            ConfigFile config; Assert::IsTrue(config.Load(fixture.path));
+            const auto makeSource = [](const char* eotf)
+            {
+                return [eotf](const std::string& name, std::string& value)
+                { if (name != "eotf") return false; value = eotf; return true; };
+            };
+            for (const bool stale : {false, true})
+            {
+                std::string error; UnifiedProfileRuntime::Runtime runtime;
+                Assert::IsTrue(runtime.Initialize(config, makeSource("pq"), error), std::wstring(error.begin(), error.end()).c_str());
+                const auto before = runtime.GetSnapshot();
+                Assert::AreEqual("scope", before->effectiveSelections.at("viewport").front().c_str());
+                Assert::AreEqual("hdr", before->effectiveSelections.at("color").front().c_str());
+                Assert::AreEqual("hdr", before->effectiveSelections.at("zoom").front().c_str());
+                UnifiedProfileRuntime::ActionInvocation invocation;
+                Assert::IsTrue(runtime.PrepareManualAction("cinema", invocation, error));
+                UnifiedProfileRuntime::SelectionResult result;
+                DisplayRuleExpression::ValueLookup pendingSource;
+                if (stale) pendingSource = makeSource("sdr");
+                Assert::IsTrue(runtime.ActivateProfiles(invocation, pendingSource, result, error), std::wstring(error.begin(), error.end()).c_str());
+                Assert::IsTrue(result.changed);
+                Assert::AreEqual("cinema", result.snapshot->effectiveSelections.at("display").front().c_str());
+                for (const char* group : {"viewport", "color", "zoom"})
+                    Assert::AreEqual(before->effectiveSelections.at(group).front(), result.snapshot->effectiveSelections.at(group).front());
+                std::string eotf;
+                Assert::IsTrue(result.snapshot->LookupVariable("eotf", eotf));
+                Assert::AreEqual("pq", eotf.c_str());
+                UnifiedProfileRuntime::RefreshResult refresh;
+                Assert::IsTrue(runtime.Refresh(makeSource("sdr"), refresh, error), std::wstring(error.begin(), error.end()).c_str());
+                Assert::IsTrue(refresh.changed);
+                Assert::AreEqual("flat", refresh.snapshot->effectiveSelections.at("viewport").front().c_str());
+                Assert::AreEqual("cinema", refresh.snapshot->effectiveSelections.at("display").front().c_str());
+            }
+        }
+
+        TEST_METHOD(StateOnlyAutoValueAndMissingSourcePreserveBuiltInProfiles)
+        {
+            CachedConfigTestFile minimal;
+            std::ofstream(minimal.path) << "[general]\npersist_profile_selection: false\n"
+                "[state.mode]\ndefault: auto\n[state.mode.auto]\nlabel: Auto\n"
+                "[state.mode.manual]\nlabel: Manual\nshortcut: F9\n";
+            ConfigFile config; Assert::IsTrue(config.Load(minimal.path));
+            std::string error; UnifiedProfileRuntime::Runtime stateOnly;
+            Assert::IsTrue(stateOnly.Initialize(config, {}, error), std::wstring(error.begin(), error.end()).c_str());
+            Assert::AreEqual("auto", stateOnly.GetSnapshot()->effectiveSelections.at("state.mode").front().c_str());
+            UnifiedProfileRuntime::SelectionResult selected;
+            Assert::IsTrue(stateOnly.SelectKey("F9", {}, selected, error), std::wstring(error.begin(), error.end()).c_str());
+            Assert::AreEqual("manual", selected.snapshot->effectiveSelections.at("state.mode").front().c_str());
+            Assert::IsTrue(stateOnly.SelectProfile("state.mode", "auto", true, {}, selected, error));
+            Assert::AreEqual("auto", selected.snapshot->effectiveSelections.at("state.mode").front().c_str());
+
+            CachedConfigTestFile withRenderer;
+            std::ofstream(withRenderer.path) << "[general]\npersist_profile_selection: false\n"
+                "[state.mode]\ndefault: auto\n[state.mode.auto]\nlabel: Auto\n[state.mode.manual]\nlabel: Manual\n"
+                "[vprenderer.viewport.flat]\nscreen_aspect: 16:9\n"
+                "[vprenderer.viewport.scope]\nwhen: $eotf==\"pq\"\nscreen_aspect: 2.35:1\n";
+            Assert::IsTrue(config.Load(withRenderer.path));
+            const auto source = [](const std::string& name, std::string& value)
+            { if (name != "eotf") return false; value = "pq"; return true; };
+            UnifiedProfileRuntime::Runtime runtime;
+            Assert::IsTrue(runtime.Initialize(config, source, error), std::wstring(error.begin(), error.end()).c_str());
+            Assert::AreEqual("scope", runtime.GetSnapshot()->viewport.profile.c_str());
+            Assert::IsTrue(runtime.SelectProfile("state.mode", "manual", true, {}, selected, error), std::wstring(error.begin(), error.end()).c_str());
+            Assert::IsTrue(selected.changed);
+            Assert::IsFalse(selected.rendererChanged);
+            Assert::AreEqual("scope", selected.snapshot->viewport.profile.c_str());
+            std::string eotf;
+            Assert::IsTrue(selected.snapshot->LookupVariable("eotf", eotf));
+            Assert::AreEqual("pq", eotf.c_str());
+        }
+
+        TEST_METHOD(RoutingActionsFollowStatesAndBothScreensInEitherOrder)
+        {
+            CachedConfigTestFile fixture;
+            std::ofstream(fixture.path) <<
+                "[general]\npersist_profile_selection: false\n"
+                "[state.lamp_level]\ndefault: high\n[state.lamp_level.low]\nlabel: Low\n[state.lamp_level.high]\nlabel: High\nshortcut: F3\n"
+                "[state.filter]\ndefault: off\n[state.filter.off]\nlabel: Off\n[state.filter.on]\nlabel: On\n"
+                "[vprenderer.base]\nquality: high\n"
+                "[vprenderer.low_cinema_filter_scope]\nquality: high\n"
+                "[vprenderer.low_cinema_filter_16x9]\nquality: fast\n"
+                "[vprenderer.viewport.flat]\nlabel: 16x9\nscreen_aspect: 16:9\n"
+                "[vprenderer.viewport.scope]\nlabel: Scope\nscreen_aspect: 2.35:1\n"
+                "[vprenderer.color.reference]\nsdr_target_primaries: REC709\n"
+                "[vprenderer.zoom.fill]\ncrop_narrower_content_to_fill_screen: true\n"
+                "[actions.scope_route]\non: profile.changed\n"
+                "when: ${state.lamp_level}==\"LoW\" && ${state.filter}==\"ON\" && ${screen_config}==\"sCoPe\"\n"
+                "activate_profiles: display=low_cinema_filter_scope\n"
+                "[actions.flat_route]\non: profile.changed\n"
+                "when: ${state.lamp_level}==\"LoW\" && ${state.filter}==\"ON\" && ${screen_config}==\"16x9\"\n"
+                "activate_profiles: display=low_cinema_filter_16x9\n";
+            ConfigFile config; Assert::IsTrue(config.Load(fixture.path));
+            for (const bool stateFirst : {false, true})
+            {
+                std::string error; UnifiedProfileRuntime::Runtime runtime;
+                Assert::IsTrue(runtime.Initialize(config, {}, error), std::wstring(error.begin(), error.end()).c_str());
+                UnifiedProfileRuntime::SelectionResult result;
+                const auto choose = [&](const char* group, const char* value)
+                {
+                    Assert::IsTrue(runtime.SelectProfile(group, value, true, {}, result, error), std::wstring(error.begin(), error.end()).c_str());
+                };
+                if (stateFirst)
+                {
+                    choose("state.lamp_level", "low"); Assert::IsTrue(result.actions.empty());
+                    choose("state.filter", "on");
+                    Assert::AreEqual(size_t(1), result.actions.size());
+                    Assert::AreEqual("flat_route", result.actions.front().action.name.c_str());
+                    auto initialRoute = result.actions.front();
+                    Assert::IsTrue(runtime.ActivateProfiles(initialRoute, {}, result, error), std::wstring(error.begin(), error.end()).c_str());
+                    Assert::IsTrue(result.changed);
+                    Assert::AreEqual("low_cinema_filter_16x9", result.snapshot->effectiveSelections.at("display").front().c_str());
+                    choose("viewport", "scope");
+                }
+                else
+                {
+                    choose("viewport", "scope"); Assert::IsTrue(result.actions.empty());
+                    choose("state.filter", "on"); Assert::IsTrue(result.actions.empty());
+                    choose("state.lamp_level", "low");
+                }
+                Assert::AreEqual(size_t(1), result.actions.size());
+                Assert::AreEqual("scope_route", result.actions.front().action.name.c_str());
+                auto route = result.actions.front();
+                Assert::IsTrue(runtime.ActivateProfiles(route, {}, result, error), std::wstring(error.begin(), error.end()).c_str());
+                Assert::IsTrue(result.changed);
+                Assert::AreEqual("low_cinema_filter_scope", result.snapshot->effectiveSelections.at("display").front().c_str());
+                Assert::AreEqual("reference", result.snapshot->effectiveSelections.at("color").front().c_str());
+                Assert::AreEqual("fill", result.snapshot->effectiveSelections.at("zoom").front().c_str());
+                Assert::IsTrue(result.actions.empty(), L"The causal action must not enqueue itself");
+                Assert::IsTrue(runtime.PrepareManualAction("scope_route", route, error));
+                Assert::IsTrue(runtime.ActivateProfiles(route, {}, result, error), std::wstring(error.begin(), error.end()).c_str());
+                Assert::IsFalse(result.changed);
+                Assert::IsTrue(result.actions.empty());
+                choose("viewport", "flat");
+                Assert::AreEqual(size_t(1), result.actions.size());
+                Assert::AreEqual("flat_route", result.actions.front().action.name.c_str());
+                route = result.actions.front();
+                Assert::IsTrue(runtime.ActivateProfiles(route, {}, result, error), std::wstring(error.begin(), error.end()).c_str());
+                Assert::IsTrue(result.changed);
+                Assert::AreEqual("low_cinema_filter_16x9", result.snapshot->effectiveSelections.at("display").front().c_str());
+                Assert::AreEqual("reference", result.snapshot->effectiveSelections.at("color").front().c_str());
+                Assert::AreEqual("fill", result.snapshot->effectiveSelections.at("zoom").front().c_str());
+                choose("state.filter", "off");
+                Assert::IsTrue(result.actions.empty());
+                choose("viewport", "scope");
+                Assert::IsTrue(result.actions.empty());
+                Assert::IsTrue(runtime.SelectKey("F3", {}, result, error), std::wstring(error.begin(), error.end()).c_str());
+                Assert::AreEqual("high", result.snapshot->effectiveSelections.at("state.lamp_level").front().c_str());
+                Assert::IsTrue(result.actions.empty());
+            }
+        }
+
+        TEST_METHOD(NativeActionCyclesStopWithoutSuppressingFirstTransitions)
+        {
+            CachedConfigTestFile fixture;
+            std::ofstream(fixture.path) <<
+                "[general]\npersist_profile_selection: false\n"
+                "[state.a]\ndefault: low\n[state.a.low]\nlabel: Low\n[state.a.high]\nlabel: High\n"
+                "[state.b]\ndefault: low\n[state.b.low]\nlabel: Low\n[state.b.high]\nlabel: High\n"
+                "[actions.a_high]\non: state.a.changed\nwhen: ${state.a}==\"high\"\nactivate_profiles: state.b=high\n"
+                "[actions.b_high]\non: state.b.changed\nwhen: ${state.b}==\"high\"\nactivate_profiles: state.a=low\n"
+                "[actions.a_low]\non: state.a.changed\nwhen: ${state.a}==\"low\"\nactivate_profiles: state.b=low\n"
+                "[actions.b_low]\non: state.b.changed\nwhen: ${state.b}==\"low\"\nactivate_profiles: state.a=high\n";
+            ConfigFile config; Assert::IsTrue(config.Load(fixture.path));
+            std::string error; UnifiedProfileRuntime::Runtime runtime;
+            Assert::IsTrue(runtime.Initialize(config, {}, error), std::wstring(error.begin(), error.end()).c_str());
+            UnifiedProfileRuntime::SelectionResult selected;
+            Assert::IsTrue(runtime.SelectProfile("state.a", "high", true, {}, selected, error), std::wstring(error.begin(), error.end()).c_str());
+            auto pending = selected.actions;
+            unsigned changes = 0;
+            for (unsigned step = 0; !pending.empty() && step < 10; ++step)
+            {
+                Assert::AreEqual(size_t(1), pending.size());
+                const auto action = pending.front();
+                Assert::IsTrue(runtime.ActivateProfiles(action, {}, selected, error), std::wstring(error.begin(), error.end()).c_str());
+                if (selected.changed) ++changes;
+                pending = selected.actions;
+            }
+            Assert::IsTrue(pending.empty(), L"A cyclic chain kept scheduling native profile actions");
+            Assert::AreEqual(4u, changes, L"Cycle prevention must preserve the initial distinct transitions");
+            Assert::AreEqual("high", runtime.GetSnapshot()->effectiveSelections.at("state.a").front().c_str());
+            Assert::AreEqual("low", runtime.GetSnapshot()->effectiveSelections.at("state.b").front().c_str());
+        }
+
+        TEST_METHOD(NativeProfileActionsSwitchBothScreenCasesAndDiscardStaleWork)
+        {
+            CachedConfigTestFile fixture;
+            std::ofstream(fixture.path) <<
+                "[general]\npersist_profile_selection: false\n"
+                "[vprenderer.viewport.scope]\nscreen_aspect: 2.35:1\n"
+                "[vprenderer.viewport.flat]\nscreen_aspect: 16:9\n"
+                "[actions.flat]\non: renderer.ready\nactivate_profiles: viewport=flat\n"
+                "[actions.scope]\non: renderer.ready\nactivate_profiles: viewport=scope\n"
+                "[actions.legacy]\non: renderer.ready\nrun: C:\\Windows\\System32\\cmd.exe /c exit 0\n";
+            ConfigFile config; Assert::IsTrue(config.Load(fixture.path));
+            std::string error; UnifiedProfileRuntime::Runtime runtime;
+            Assert::IsTrue(runtime.Initialize(config, {}, error), std::wstring(error.begin(), error.end()).c_str());
+            UnifiedProfileRuntime::ActionInvocation stale, flat, scope;
+            Assert::IsTrue(runtime.PrepareManualAction("flat", stale, error));
+            Assert::IsTrue(runtime.PrepareManualAction("flat", flat, error));
+            UnifiedProfileRuntime::SelectionResult selected;
+            Assert::IsTrue(runtime.ActivateProfiles(flat, {}, selected, error), std::wstring(error.begin(), error.end()).c_str());
+            Assert::IsTrue(selected.changed);
+            Assert::AreEqual("flat", selected.snapshot->viewport.profile.c_str());
+            Assert::AreEqual(16.0 / 9.0, selected.snapshot->viewport.screenAspect.value, 0.00001);
+            Assert::IsTrue(runtime.PrepareManualAction("scope", scope, error));
+            Assert::IsTrue(runtime.ActivateProfiles(scope, {}, selected, error), std::wstring(error.begin(), error.end()).c_str());
+            Assert::IsTrue(selected.changed);
+            Assert::AreEqual("scope", selected.snapshot->viewport.profile.c_str());
+            Assert::AreEqual(2.35, selected.snapshot->viewport.screenAspect.value, 0.00001);
+            Assert::IsTrue(runtime.ActivateProfiles(stale, {}, selected, error), std::wstring(error.begin(), error.end()).c_str());
+            Assert::IsFalse(selected.changed);
+            Assert::AreEqual("scope", runtime.GetSnapshot()->viewport.profile.c_str());
+            std::vector<UnifiedProfileRuntime::ActionInvocation> ready;
+            Assert::IsTrue(runtime.CollectActionInvocations("renderer.ready", "renderer_ready", nullptr, runtime.GetSnapshot(), ready, error));
+            const auto command = std::find_if(ready.begin(), ready.end(), [](const auto& a) { return a.action.name == "legacy"; });
+            Assert::IsTrue(command != ready.end());
+            Assert::AreEqual("/c exit 0", command->action.arguments.c_str());
+            Assert::IsTrue(command->action.profileActivations.empty());
+        }
+
+        TEST_METHOD(StartupProfileActionUsesRestoredStateAndCommitsAtomicallyOnce)
+        {
+            CachedConfigTestFile fixture;
+            std::ofstream(fixture.path) <<
+                "[general]\npersist_profile_selection: true\n"
+                "[state.lamp]\ndefault: low\n[state.lamp.low]\nlabel: Low\n"
+                "[state.lamp.high]\nlabel: High\n"
+                "[vprenderer.viewport.scope]\nscreen_aspect: 2.35:1\n"
+                "[vprenderer.viewport.flat]\nscreen_aspect: 16:9\n"
+                "[actions.restore_scene]\nevaluate_at_startup: true\n"
+                "when: ${state.lamp}==\"high\" && ${profile.viewport}==\"scope\"\n"
+                "activate_profiles: state.lamp=low, viewport=flat\n"
+                "[actions.not_startup]\non: renderer.ready\n"
+                "run: C:\\Windows\\System32\\cmd.exe /c exit 0\n";
+            ConfigFile config; Assert::IsTrue(config.Load(fixture.path));
+            const std::string statePath = RendererProfileConfig::StatePath(config);
+            struct Cleanup { std::string path; ~Cleanup() { DeleteFileA(path.c_str()); } } cleanup{statePath};
+            std::ofstream(statePath) << "state.lamp: high\n";
+            std::string error; UnifiedProfileRuntime::Runtime runtime;
+            Assert::IsTrue(runtime.Initialize(config, {}, error), std::wstring(error.begin(), error.end()).c_str());
+            std::vector<UnifiedProfileRuntime::ActionInvocation> startup;
+            Assert::IsTrue(runtime.CollectStartupActionInvocations(startup, error), std::wstring(error.begin(), error.end()).c_str());
+            Assert::AreEqual(size_t(1), startup.size());
+            Assert::AreEqual("restore_scene", startup.front().action.name.c_str());
+            Assert::AreEqual("application.startup", startup.front().event.c_str());
+            const auto invocation = startup.front();
+            UnifiedProfileRuntime::SelectionResult selected;
+            Assert::IsTrue(runtime.ActivateProfiles(invocation, {}, selected, error), std::wstring(error.begin(), error.end()).c_str());
+            Assert::IsTrue(selected.changed);
+            Assert::AreEqual("low", selected.snapshot->effectiveSelections.at("state.lamp").front().c_str());
+            Assert::AreEqual("flat", selected.snapshot->effectiveSelections.at("viewport").front().c_str());
+            Assert::IsTrue(runtime.ActivateProfiles(invocation, {}, selected, error), std::wstring(error.begin(), error.end()).c_str());
+            Assert::IsFalse(selected.changed);
+            Assert::IsTrue(selected.actions.empty());
+            startup.clear();
+            Assert::IsTrue(runtime.CollectStartupActionInvocations(startup, error));
+            Assert::IsTrue(startup.empty());
+        }
+
+        TEST_METHOD(UserStateEventsExposeAllCurrentGroupsAndPreviousValue)
+        {
+            CachedConfigTestFile fixture;
+            std::ofstream(fixture.path) <<
+                "[general]\npersist_profile_selection: false\n"
+                "[state.lamp]\ndefault: low\n[state.lamp.low]\nlabel: Low\n"
+                "[state.lamp.high]\nlabel: High\nshortcut: F8\n"
+                "[state.mode]\ndefault: movie\n[state.mode.movie]\nlabel: Movie\n"
+                "[vprenderer.viewport.scope]\nscreen_aspect: 2.35:1\n"
+                "[actions.specific]\non: state.lamp.changed\n"
+                "when: ${state.lamp}==\"high\" && ${state.mode}==\"movie\" && ${profile.viewport}==\"scope\" && ${previous.state.lamp}==\"low\"\n"
+                "run: C:\\Windows\\System32\\cmd.exe ${state.lamp} ${state.mode} ${profile.viewport}\n"
+                "[actions.any]\non: profile.changed\nwhen: ${state.lamp}==\"high\"\n"
+                "run: C:\\Windows\\System32\\cmd.exe /c exit 0\n"
+                "[actions.refresh]\non: refresh.applied\nwhen: ${state.mode}==\"movie\" && ${profile.viewport}==\"scope\"\n"
+                "run: C:\\Windows\\System32\\cmd.exe ${profile.viewport} ${actual_refresh}\n"
+                "[actions.ready]\non: renderer.ready\nwhen: ${state.lamp}==\"high\" && ${state.mode}==\"movie\"\n"
+                "run: C:\\Windows\\System32\\cmd.exe ${state.mode}\n";
+            ConfigFile config; Assert::IsTrue(config.Load(fixture.path));
+            std::string error; UnifiedProfileRuntime::Runtime runtime;
+            Assert::IsTrue(runtime.Initialize(config, {}, error), std::wstring(error.begin(), error.end()).c_str());
+            UnifiedProfileRuntime::SelectionResult selected;
+            Assert::IsTrue(runtime.SelectKey("F8", {}, selected, error), std::wstring(error.begin(), error.end()).c_str());
+            const auto specific = std::find_if(selected.actions.begin(), selected.actions.end(), [](const auto& action) { return action.action.name == "specific"; });
+            Assert::IsTrue(specific != selected.actions.end());
+            Assert::AreEqual("state.lamp.changed", specific->event.c_str());
+            Assert::AreEqual("high movie scope", specific->action.arguments.c_str());
+            Assert::IsTrue(std::any_of(selected.actions.begin(), selected.actions.end(), [](const auto& action) { return action.action.name == "any" && action.event == "profile.changed"; }));
+            std::vector<UnifiedProfileRuntime::ActionInvocation> ready;
+            Assert::IsTrue(runtime.CollectActionInvocations("renderer.ready", "renderer_ready", nullptr, selected.snapshot, ready, error), std::wstring(error.begin(), error.end()).c_str());
+            Assert::AreEqual(size_t(1), ready.size());
+            Assert::AreEqual("movie", ready.front().action.arguments.c_str());
+            std::vector<UnifiedProfileRuntime::ActionInvocation> refresh;
+            auto values = [](const std::string& name, std::string& value) { if (name != "actual_refresh") return false; value = "59.94"; return true; };
+            Assert::IsTrue(runtime.CollectActionInvocations("refresh.applied", "refresh", nullptr, selected.snapshot, refresh, error, values), std::wstring(error.begin(), error.end()).c_str());
+            Assert::AreEqual(size_t(1), refresh.size());
+            Assert::AreEqual("scope 59.94", refresh.front().action.arguments.c_str());
+            Assert::IsTrue(runtime.SelectKey("F8", {}, selected, error));
+            Assert::IsFalse(selected.changed);
+            Assert::IsTrue(selected.actions.empty());
+        }
+
         TEST_METHOD(PlacementConfigContractRetainsUnknownDetectorKeysAndOrder)
         {
             CachedConfigTestFile file; std::string contract;

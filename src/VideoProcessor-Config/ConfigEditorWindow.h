@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+struct ProfileChoiceGroup;
 class QLabel;
 class QAction;
 class QCheckBox;
@@ -24,6 +25,7 @@ class QListWidget;
 class QMenu;
 class QProgressBar;
 class QPushButton;
+class QPlainTextEdit;
 class QRect;
 class QStackedWidget;
 class QSystemTrayIcon;
@@ -113,6 +115,11 @@ private:
     QWidget* createNlsShadersPage();
     QWidget* createShadersSetupPage();
     QWidget* createActionsPage();
+    QWidget* createStatePage();
+    bool remembersSelection(const QString& group) const;
+    QList<ProfileChoiceGroup> profileChoiceGroups() const;
+    QPushButton* createStateConditionButton(QPlainTextEdit* rule);
+    int statePageIndex_ = -1;
     QWidget* createShortcutsSetupPage();
     QWidget* createShortcutsPage();
     QWidget* createLogsPage();

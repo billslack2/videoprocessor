@@ -81,6 +81,7 @@ copy /Y "$(ProjectDir)..\VideoProcessor-ConfigDiscovery\x64\$(Configuration)\Vid
   <ItemGroup>
     <ClCompile Include="AppMain.cpp" />
     <ClCompile Include="ConfigEditorWindow.cpp" />
+    <ClCompile Include="ConfigEditorState.cpp" />
     <ClCompile Include="VpTheme.cpp" />
     <ClCompile Include="..\VideoProcessor-ChartCore\ToneCurveModel.cpp">
       <ObjectFileName>$(IntDir)ToneCurveModel.obj</ObjectFileName>

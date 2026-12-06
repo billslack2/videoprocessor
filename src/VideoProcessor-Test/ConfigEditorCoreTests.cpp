@@ -552,8 +552,7 @@ namespace VideoProcessorTest
 				// Renderer and legacy profile roots.
 				"profiles", "profiles.viewport.scope",
 				"viewport", "viewport.scope",
-				// Completed-event actions are part of the staged renderer model.
-				"actions.audio_delay_film", "event_actions.legacy"
+				// Action and state edits are classified separately below.
 			};
 			for (const char* section : restartSections)
 			{
@@ -562,6 +561,11 @@ namespace VideoProcessorTest
 				Assert::AreEqual(static_cast<int>(Action::RestartRenderer),
 					static_cast<int>(actual));
 			}
+			for (const char* section : { "actions.audio_delay_film", "event_actions.legacy", "state.lamp", "state.lamp.low", "profile_persistence" })
+				Assert::AreEqual(static_cast<int>(Action::ApplyState),
+					static_cast<int>(ConfigurationApplyPolicy::ClassifySection(section)));
+			Assert::AreEqual(static_cast<int>(Action::ApplyState),
+				static_cast<int>(ConfigurationApplyPolicy::ClassifyChange({ "general", "persist_profile_selection" })));
 			Assert::AreEqual(static_cast<int>(Action::ApplyProfiles),
 				static_cast<int>(ConfigurationApplyPolicy::ClassifySection("vprenderer")));
 			Assert::AreEqual(static_cast<int>(Action::ApplyProfiles),
@@ -908,11 +912,12 @@ namespace VideoProcessorTest
 			const Change representatives[] = {
 				{ "general", "no_ui" },                  // SaveOnly
 				{ "shortcuts", "renderer_restart" },     // ReloadShortcuts
+				{ "state.lamp.low", "shortcut" },       // ApplyState and shortcut update
 				{ "queue.low_latency", "queue_size" },   // ResetQueues
 				{ "vprenderer.rec709", "quality" }       // ApplyProfiles
 			};
 			const Action expected[] = {
-				Action::SaveOnly, Action::ReloadShortcuts,
+				Action::SaveOnly, Action::ReloadShortcuts, Action::ApplyState,
 				Action::ResetQueues, Action::ApplyProfiles
 			};
 			for (size_t left = 0; left < ARRAYSIZE(representatives); ++left)
@@ -931,7 +936,7 @@ namespace VideoProcessorTest
 			Assert::AreEqual(static_cast<int>(Action::ApplyProfiles),
 				static_cast<int>(ConfigurationApplyPolicy::ClassifyChanges(
 					{ representatives[0], representatives[1], representatives[2],
-						representatives[3], representatives[3] })));
+						representatives[3], representatives[4] })));
 			Assert::AreEqual(std::string("Takes effect next start"),
 				std::string(ConfigurationApplyPolicy::ActionLabel(Action::SaveOnly)));
 			Assert::AreEqual(std::string("Apply shortcuts live"),

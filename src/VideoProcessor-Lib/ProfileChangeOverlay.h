@@ -175,10 +175,19 @@ namespace ProfileChangeOverlay
 		return order;
 	}
 
+	inline std::string StateLabel(const ConfigFile* config,
+		const std::string& section, const std::string& fallback)
+	{
+		std::string label;
+		if (config && config->TryGetString(section, "label", label) && !label.empty())
+			return label;
+		return fallback;
+	}
+
 	inline std::vector<Item> Collect(
 		const std::set<std::string>& groups,
 		const std::map<std::string, std::string>& current,
-		const std::string& visibleScreenName = {})
+		const std::string& visibleScreenName = {}, const ConfigFile* config = nullptr)
 	{
 		std::set<std::string> remaining = groups;
 		std::vector<std::string> ordered;
@@ -191,6 +200,12 @@ namespace ProfileChangeOverlay
 		{
 			const auto selection = current.find(group);
 			if (selection == current.end()) continue;
+			if (RendererProfileConfig::IsStateSection(group))
+			{
+				items.push_back({ group, StateLabel(config, group, group.substr(6)),
+					StateLabel(config, group + "." + selection->second, selection->second) });
+				continue;
+			}
 			Item item{ group, GroupLabel(group), ProfileLabel(selection->second) };
 			if (group == "nls" || group == "standard_shaders")
 			{
@@ -215,12 +230,12 @@ namespace ProfileChangeOverlay
 
 	inline std::vector<Item> CollectAll(
 		const std::map<std::string, std::string>& current,
-		const std::string& visibleScreenName = {})
+		const std::string& visibleScreenName = {}, const ConfigFile* config = nullptr)
 	{
 		std::set<std::string> groups;
 		for (const auto& selection : current)
 			groups.insert(selection.first);
-		return Collect(groups, current, visibleScreenName);
+		return Collect(groups, current, visibleScreenName, config);
 	}
 
 	inline std::map<std::string, std::string> FilterSingleOptionGroups(
@@ -251,7 +266,7 @@ namespace ProfileChangeOverlay
 	inline std::vector<Item> CollectChanges(
 		const std::map<std::string, std::string>& previous,
 		const std::map<std::string, std::string>& current,
-		const std::string& visibleScreenName = {})
+		const std::string& visibleScreenName = {}, const ConfigFile* config = nullptr)
 	{
 		std::set<std::string> changed;
 		auto displayCurrent = current;
@@ -273,6 +288,6 @@ namespace ProfileChangeOverlay
 					displayCurrent[selection.first] = "off";
 			}
 
-		return Collect(changed, displayCurrent, visibleScreenName);
+		return Collect(changed, displayCurrent, visibleScreenName, config);
 	}
 }

@@ -56,7 +56,17 @@ Frame ActiveProfileResponse(const Frame& request)
         if (snapshot.profileCount > ActiveProfileStatus::MaximumActiveProfiles)
             return ErrorResponse(request.operation, "Active-profile status is invalid.");
         for (uint32_t index = 0; index < snapshot.profileCount; ++index)
-            status.profiles.push_back(bounded(snapshot.profiles[index]));
+        {
+            if (status.profiles.size() == ConfigurationRpcProtocol::MaximumActiveProfiles)
+                break;
+            auto section = bounded(snapshot.profiles[index]);
+            // Preserve the legacy wire bounds. The local mapping includes the
+            // full state ID even if it is too long for this status protocol.
+            if (section.rfind("state.", 0) == 0 &&
+                section.size() > MaximumProfileSectionBytes)
+                continue;
+            status.profiles.push_back(std::move(section));
+        }
 		status.shaderAvailable = ActiveProfileStatus::ShaderSetIsCurrent(snapshot);
 		if (status.shaderAvailable)
 			for (uint32_t index = 0; index < snapshot.shaderCount; ++index)
