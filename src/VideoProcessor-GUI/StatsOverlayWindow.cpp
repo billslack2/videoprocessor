@@ -123,6 +123,30 @@ bool StatsOverlayWindow::RenderBgra(
 }
 
 
+namespace
+{
+	CStringW ProfileOverlayText(const std::string& text, bool stateLabel)
+	{
+		if (stateLabel)
+		{
+			const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+				text.c_str(), -1, nullptr, 0);
+			if (size > 0)
+			{
+				CStringW wide;
+				wchar_t* buffer = wide.GetBuffer(size);
+				const bool decoded = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+					text.c_str(), -1, buffer, size) == size;
+				wide.ReleaseBuffer(decoded ? size - 1 : 0);
+				if (decoded)
+					return wide;
+			}
+		}
+		// Built-in captions and legacy non-UTF-8 config labels use the ACP.
+		return CStringW(text.c_str());
+	}
+}
+
 bool StatsOverlayWindow::RenderProfileChangesBgra(
 	const std::vector<ProfileChangeOverlay::Item>& items,
 	uint8_t opacity, std::vector<uint8_t>& pixels,
@@ -155,30 +179,38 @@ bool StatsOverlayWindow::RenderProfileChangesBgra(
 	constexpr int minimumColumnWidth = 90;
 	constexpr int indicatorDiameter = 10;
 	constexpr int indicatorGap = 7;
-	std::vector<int> columnWidths;
-	columnWidths.reserve(items.size());
+	struct Column
+	{
+		CStringW label;
+		CStringW value;
+		int width;
+	};
+	std::vector<Column> columns;
+	columns.reserve(items.size());
 	for (const auto& item : items)
 	{
-		const CString label(item.label.c_str());
-		const CString value(item.value.c_str());
+		const bool stateLabel = RendererProfileConfig::IsStateSection(item.group);
+		const CStringW label = ProfileOverlayText(item.label, stateLabel);
+		const CStringW value = ProfileOverlayText(item.value, stateLabel);
 		SIZE labelSize{};
 		SIZE valueSize{};
 		HGDIOBJ oldFont = SelectObject(memory, labelFont);
-		GetTextExtentPoint32(memory, label, label.GetLength(), &labelSize);
+		GetTextExtentPoint32W(memory, label, label.GetLength(), &labelSize);
 		SelectObject(memory, valueFont);
-		GetTextExtentPoint32(memory, value, value.GetLength(), &valueSize);
+		GetTextExtentPoint32W(memory, value, value.GetLength(), &valueSize);
 		SelectObject(memory, oldFont);
 		const int indicatorWidth = item.indicator ==
 			ProfileChangeOverlay::Item::Indicator::None ? 0 :
 			indicatorDiameter + indicatorGap;
-		columnWidths.push_back((std::max)(minimumColumnWidth,
+		const int columnWidth = (std::max)(minimumColumnWidth,
 			static_cast<int>((std::max)(labelSize.cx,
 				valueSize.cx + indicatorWidth)) +
-			horizontalPadding * 2));
+			horizontalPadding * 2);
+		columns.push_back({ label, value, columnWidth });
 	}
 
 	width = 4;
-	for (int columnWidth : columnWidths) width += columnWidth;
+	for (const auto& column : columns) width += column.width;
 	width += separatorGap * static_cast<int>(items.size() - 1);
 	height = 64;
 	stride = width * 4;
@@ -229,13 +261,11 @@ bool StatsOverlayWindow::RenderProfileChangesBgra(
 	int x = 4;
 	for (size_t index = 0; index < items.size(); ++index)
 	{
-		const int columnWidth = columnWidths[index];
-		const CString label(items[index].label.c_str());
-		const CString value(items[index].value.c_str());
+		const auto& column = columns[index];
 		SelectObject(memory, labelFont);
 		SetTextColor(memory, overlayColor(174, 187, 197));
-		TextOut(memory, x + horizontalPadding, 8,
-			label, label.GetLength());
+		TextOutW(memory, x + horizontalPadding, 8,
+			column.label, column.label.GetLength());
 		SelectObject(memory, valueFont);
 		SetTextColor(memory, overlayColor(248, 250, 252));
 		int valueX = x + horizontalPadding;
@@ -279,9 +309,9 @@ bool StatsOverlayWindow::RenderProfileChangesBgra(
             }
 			valueX += indicatorDiameter + indicatorGap;
 		}
-		TextOut(memory, valueX, 29,
-			value, value.GetLength());
-		x += columnWidth;
+		TextOutW(memory, valueX, 29,
+			column.value, column.value.GetLength());
+		x += column.width;
 		if (index + 1 < items.size())
 		{
 			HPEN separator = CreatePen(

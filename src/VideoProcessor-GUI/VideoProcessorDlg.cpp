@@ -12369,6 +12369,9 @@ CVideoProcessorDlg::GetProfileOverlaySelections(
 		// not a prettified section suffix.
 		for (auto& selection : selections)
 		{
+			// State labels come from the committed application configuration.
+			if (RendererProfileConfig::IsStateSection(selection.first))
+				continue;
 			if (selection.first == "nls" ||
 				selection.first == "standard_shaders")
 			{
@@ -12500,7 +12503,7 @@ void CVideoProcessorDlg::PublishProfileChangeOverlay(
 	snapshot->LookupVariable("screen_config", screenName);
 	const std::vector<ProfileChangeOverlay::Item> changed =
 		ProfileChangeOverlay::CollectChanges(m_profileChangeOverlaySelections,
-			currentSelections, screenName);
+			currentSelections, screenName, snapshot->configuration.get());
 	m_profileChangeOverlaySelections = currentSelections;
 	if (changed.empty())
 		return;
@@ -13189,7 +13192,7 @@ void CVideoProcessorDlg::OnCommandShowProfiles()
 	m_profileChangeOverlaySelections = selections;
 	m_profileChangeOverlayInitialized = true;
 	ShowProfileOverlayItems(ProfileChangeOverlay::CollectAll(
-		selections, screenName), true, "show-profiles-shortcut");
+		selections, screenName, snapshot->configuration.get()), true, "show-profiles-shortcut");
 }
 
 
