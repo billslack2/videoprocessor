@@ -256,6 +256,7 @@ QString VpTheme::StyleSheet()
         QLabel[cardTitle="true"] { color: #f0f6fb; font-size: 16px; font-weight: 650; }
         QLabel[help="true"] { color: #93a8bb; font-size: 12px; }
         QLabel { color: #dce8f2; }
+        QTabWidget[statePages="true"]::pane { border: 0; background: #0b121b; }
         QTabBar::tab {
             color: #a9bed0;
             background: #111e2b;

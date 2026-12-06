@@ -101,6 +101,12 @@ QWidget* ConfigEditorWindow::createStatePage()
 {
     auto* tabs = new QTabWidget;
     tabs->setObjectName("config.state.tabs");
+    tabs->setProperty("statePages", true);
+    if (auto* stack = tabs->findChild<QStackedWidget*>())
+    {
+        stack->setObjectName("pageViewport");
+        stack->setAttribute(Qt::WA_StyledBackground);
+    }
     auto* workspace = new AdaptiveProfileWorkspace;
     auto* selection = new QWidget;
     auto* pick = new QVBoxLayout(selection);
