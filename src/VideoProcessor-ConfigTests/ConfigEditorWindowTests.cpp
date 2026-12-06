@@ -78,6 +78,7 @@
 #include <QStackedWidget>
 #include <QTableWidget>
 #include <QTabBar>
+#include <QTabWidget>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QTimer>
@@ -5184,6 +5185,79 @@ void testGeneralInputApplyPreservesBackendOverrides()
         "Applying a General change flattened the VP Renderer conversion override");
 }
 
+void testActionsStateEditingRoundTrip()
+{
+    QTemporaryDir directory;
+    const QString path = directory.filePath("VideoProcessor.cfg");
+    QFile file(path);
+    require(file.open(QIODevice::WriteOnly | QIODevice::Truncate), "Unable to create Actions State fixture");
+    file.write("[general]\npersist_profile_selection: true\n"
+        "[vprenderer.viewport.scope]\nscreen_aspect: 2.35:1\n"
+        "[vprenderer.viewport.flat]\nscreen_aspect: 16:9\n"
+        "[actions.scene]\non: renderer.ready\nrun: C:\\Windows\\System32\\cmd.exe /c exit 0\n");
+    file.close();
+    {
+        ConfigEditorWindow window(path, 0, true);
+        window.show();
+        window.selectPage(23);
+        QCoreApplication::processEvents();
+        answerInputDialog("Lamp Level");
+        requireControl<QPushButton>(window, "config.state.add")->click();
+        answerInputDialog("Low");
+        requireControl<QPushButton>(window, "config.state.addValue")->click();
+        answerInputDialog("High");
+        requireControl<QPushButton>(window, "config.state.addValue")->click();
+        auto* values = requireControl<QTableWidget>(window, "config.state.values");
+        require(values->rowCount() == 2, "State value editor did not retain both values");
+        values->item(1, 1)->setText("Ctrl+F8");
+        selectData(requireControl<QComboBox>(window, "config.state.default"), "high");
+        auto* stateTabs = requireControl<QTabWidget>(window, "config.state.tabs");
+        stateTabs->setCurrentIndex(1);
+        QCoreApplication::processEvents();
+        auto* policy = requireControl<QComboBox>(window, "config.state.policy.state.lamp_level");
+        const int useDefault = policy->findData(false);
+        require(useDefault >= 0, "Use-default policy is missing");
+        policy->setCurrentIndex(useDefault);
+        window.selectPage(7);
+        QCoreApplication::processEvents();
+        auto* events = requireControl<QListWidget>(window, "config.actions.on");
+        bool foundState = false;
+        for (int i = 0; i < events->count(); ++i)
+            if (events->item(i)->data(Qt::UserRole).toString() == "state.lamp_level.changed")
+            { events->item(i)->setCheckState(Qt::Checked); foundState = true; }
+        require(foundState, "New custom-state event was absent from the Actions catalog");
+        requireControl<QCheckBox>(window, "config.actions.evaluate_at_startup")->setChecked(true);
+        selectData(requireControl<QComboBox>(window, "config.actions.type"), "profiles");
+        requireControl<QPushButton>(window, "config.actions.addTarget")->click();
+        auto* targetHost = requireControl<QWidget>(window, "config.actions.targets");
+        auto groups = targetHost->findChildren<QComboBox*>("config.actions.targetGroup");
+        auto profiles = targetHost->findChildren<QComboBox*>("config.actions.targetProfile");
+        require(groups.size() == 1 && profiles.size() == 1, "Profile action target row was not created");
+        selectData(groups.front(), "state.lamp_level");
+        selectData(profiles.front(), "low");
+        save(window);
+    }
+    const QByteArray saved = readBytes(path);
+    require(saved.contains("[state.lamp_level]") && saved.contains("default: high") &&
+        saved.contains("[state.lamp_level.high]") && saved.contains("shortcut: Ctrl+F8") &&
+        saved.contains("state.lamp_level: false") && saved.contains("state.lamp_level.changed") &&
+        saved.contains("evaluate_at_startup: true") && saved.contains("state.lamp_level=low"),
+        "State/action edits did not round-trip to configuration");
+    {
+        ConfigEditorWindow reopened(path, 0, true);
+        reopened.selectPage(23);
+        require(requireControl<QListWidget>(reopened, "config.state.groups")->count() == 1,
+            "State did not reopen");
+        require(requireControl<QComboBox>(reopened, "config.state.default")->currentData().toString() == "high",
+            "State default did not reopen");
+        reopened.selectPage(7);
+        require(requireControl<QComboBox>(reopened, "config.actions.type")->currentData().toString() == "profiles",
+            "Profile action did not reopen");
+        require(requireControl<QCheckBox>(reopened, "config.actions.evaluate_at_startup")->isChecked(),
+            "Startup action preference did not reopen");
+    }
+}
+
 void testNewActionStartsUnconfigured()
 {
     QTemporaryDir directory;
@@ -8960,6 +9034,7 @@ int main(int argc, char** argv)
 		testGeneralInputApplyPreservesBackendOverrides);
     failures += run("DirectShow-only input persists and General can be cleared", testDirectShowOnlyInputPersistsAndGeneralCanBeCleared);
     failures += run("display refresh presentation defaults and round trip", testDisplayRefreshPresentationDefaultAndRoundTrip);
+    failures += run("Actions State editing round trip", testActionsStateEditingRoundTrip);
     failures += run("new action starts unconfigured", testNewActionStartsUnconfigured);
     failures += run("empty actions show an empty state", testEmptyActionsShowEmptyState);
     failures += run("missing configuration can be created from editor",
