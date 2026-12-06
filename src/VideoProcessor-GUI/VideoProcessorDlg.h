@@ -1153,8 +1153,9 @@ protected:
 		const std::string& source);
 	bool TryConsumeQueueProfileResetSatisfiedByFreshConstruction();
 	void DispatchQueuedQueueProfileReset();
+	enum class ProfileSelectionOrigin { Manual, Cycle, Action };
 	void ApplyUnifiedProfileSelection(const UnifiedProfileRuntime::SelectionResult& result,
-		const std::string& source, bool cycleSelection);
+		const std::string& source, ProfileSelectionOrigin origin);
 	void ArmProfileActivationTimer();
 	void DispatchPendingProfileActivations();
 	void ScheduleUnifiedProfileActions(

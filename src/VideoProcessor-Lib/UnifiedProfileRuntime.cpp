@@ -207,14 +207,17 @@ namespace
 	}
 
 
+	constexpr const char* SourceVariableNames[] = {
+		"eotf", "transfer", "colorspace", "primaries", "format",
+		"resolution", "range", "scan", "hdr_metadata", "interlaced",
+		"source_rate", "cadence", "width", "height"
+	};
+
 	void PublishSourceVariables(
 		const DisplayRuleExpression::ValueLookup& lookup,
 		std::map<std::string, StateVariables::Value>& variables)
 	{
-		for (const char* rawName :
-			{ "eotf", "transfer", "colorspace", "primaries", "format",
-			  "resolution", "range", "scan", "hdr_metadata", "interlaced",
-			  "source_rate", "cadence", "width", "height" })
+		for (const char* rawName : SourceVariableNames)
 		{
 			const std::string name(rawName);
 			std::string text;
@@ -544,8 +547,9 @@ namespace UnifiedProfileRuntime
 		std::shared_ptr<const Snapshot> candidate;
 		if (rendererChanged)
 		{
+			const auto* activationTargets = activationChain.empty() ? nullptr : &result.selections;
 			if (!BuildSnapshot(manual, sessionOverrides, sourceValues, m_generation + 1,
-				candidate, error))
+				candidate, error, activationTargets))
 				return false;
 		}
 		else
@@ -1236,41 +1240,54 @@ namespace UnifiedProfileRuntime
 		const std::set<std::string>& sessionOverrideGroups,
 		const DisplayRuleExpression::ValueLookup& sourceValues,
 		uint64_t generation, std::shared_ptr<const Snapshot>& snapshot,
-		std::string& error) const
+		std::string& error,
+		const std::vector<RendererProfileConfig::KeySelection>* activationTargets) const
 	{
 		error.clear();
+		const auto previous = std::atomic_load(&m_snapshot);
 		const DisplayRuleExpression::ValueLookup values = sourceValues ?
 			sourceValues :
 			[](const std::string&, std::string&) { return false; };
-		std::vector<RendererProfileConfig::AutomaticSelection> automatic;
-		if (!RendererProfileConfig::SelectAutomatic(
-			m_model, values, automatic, error))
-			return false;
-
-		// A saved key selection is a fallback for groups without a matching rule.
-		// Source-driven rules can move persisted settings, while an explicit
-		// shortcut is a deliberate session override until this process exits.
 		RendererProfileConfig::Selections effective = manualSelections;
-		for (const RendererProfileConfig::AutomaticSelection& selection :
-			automatic)
+		if (activationTargets)
 		{
-			const RendererProfileConfig::Group* group = nullptr;
-			for (const RendererProfileConfig::Group& candidate : m_model.groups)
-				if (candidate.name == selection.group)
-				{
-					group = &candidate;
-					break;
-				}
-			if (!group)
-				continue;
-			// A configured default supplies an otherwise-unselected group; it is
-			// not a source rule and must not cancel an operator shortcut. A real
-			// when: match remains authoritative over persisted state.
-			if ((!selection.configuredDefault &&
-				sessionOverrideGroups.find(selection.group) ==
-					sessionOverrideGroups.end()) ||
-				effective.find(selection.group) == effective.end())
-				effective[selection.group] = selection.profiles;
+			// An action commits only its explicit targets. A later source
+			// refresh still owns automatic choices for every untouched group.
+			effective = previous->effectiveSelections;
+			for (const auto& target : *activationTargets)
+				effective[target.group] = target.profiles;
+		}
+		else
+		{
+			std::vector<RendererProfileConfig::AutomaticSelection> automatic;
+			if (!RendererProfileConfig::SelectAutomatic(
+				m_model, values, automatic, error))
+				return false;
+
+			// A saved key selection is a fallback for groups without a matching rule.
+			// Source-driven rules can move persisted settings, while an explicit
+			// shortcut is a deliberate session override until this process exits.
+			for (const RendererProfileConfig::AutomaticSelection& selection :
+				automatic)
+			{
+				const RendererProfileConfig::Group* group = nullptr;
+				for (const RendererProfileConfig::Group& candidate : m_model.groups)
+					if (candidate.name == selection.group)
+					{
+						group = &candidate;
+						break;
+					}
+				if (!group)
+					continue;
+				// A configured default supplies an otherwise-unselected group; it is
+				// not a source rule and must not cancel an operator shortcut. A real
+				// when: match remains authoritative over persisted state.
+				if ((!selection.configuredDefault &&
+					sessionOverrideGroups.find(selection.group) ==
+						sessionOverrideGroups.end()) ||
+					effective.find(selection.group) == effective.end())
+					effective[selection.group] = selection.profiles;
+			}
 		}
 
 		std::string viewportProfile = "default";
@@ -1330,7 +1347,14 @@ namespace UnifiedProfileRuntime
 			return false;
 
 		std::map<std::string, StateVariables::Value> variables;
-		PublishSourceVariables(values, variables);
+		if (activationTargets)
+		{
+			for (const char* name : SourceVariableNames)
+				if (const auto* value = previous->variables.Find(name))
+					variables.emplace(name, *value);
+		}
+		else
+			PublishSourceVariables(values, variables);
 		variables["viewport_profile"] =
 			StateVariables::Value::Text(viewport.profile);
 		variables["zoom_profile"] =
@@ -1430,7 +1454,6 @@ namespace UnifiedProfileRuntime
 		next->generation = generation;
 		next->manualSelections = manualSelections;
 		next->effectiveSelections = effective;
-		const auto previous = std::atomic_load(&m_snapshot);
 		if (previous)
 			for (const auto& entry : previous->effectiveSelections)
 				if (!effective.count(entry.first))

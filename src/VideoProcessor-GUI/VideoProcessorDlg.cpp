@@ -3089,7 +3089,8 @@ ConfigurationRpcProtocol::Frame CVideoProcessorDlg::HandleConfigurationRpc(
 			request.payload[cursor] != 0, GetUnifiedProfileSourceLookup(),
 			result, error))
 			return ConfigurationRpcError(operation, error);
-		ApplyUnifiedProfileSelection(result, "config-ui:" + group + "." + profile, false);
+		ApplyUnifiedProfileSelection(result, "config-ui:" + group + "." + profile,
+			ProfileSelectionOrigin::Manual);
 		Frame response;
 		response.operation = static_cast<uint16_t>(operation | ResponseFlag);
 		return response;
@@ -7771,7 +7772,8 @@ void CVideoProcessorDlg::OnCommandDisplayRule(UINT commandId)
 		DebugLog::Log("Unified profile key selected: %s",
 			activeProfiles.str().c_str());
 		ApplyUnifiedProfileSelection(result, "shortcut:" +
-			std::string(CStringA(unifiedKey->second).GetString()), cycleSelection);
+			std::string(CStringA(unifiedKey->second).GetString()),
+			cycleSelection ? ProfileSelectionOrigin::Cycle : ProfileSelectionOrigin::Manual);
 		return;
 	}
 	const auto rule = m_displayRuleShortcutRules.find(static_cast<WORD>(commandId));
@@ -13193,7 +13195,7 @@ void CVideoProcessorDlg::OnCommandShowProfiles()
 
 void CVideoProcessorDlg::ApplyUnifiedProfileSelection(
 	const UnifiedProfileRuntime::SelectionResult& result, const std::string& source,
-	bool cycleSelection)
+	ProfileSelectionOrigin origin)
 {
 	if (!result.changed || !result.snapshot)
 		return;
@@ -13211,8 +13213,9 @@ void CVideoProcessorDlg::ApplyUnifiedProfileSelection(
 	}
 	if (queueReset)
 		QueueUnifiedQueueProfileReset(result.snapshot, source);
-	if (EventActionLauncher::IsRenderingSelectionFeedback(
-		m_profileActionProcessActive.load(), result.selections, cycleSelection))
+	if (origin == ProfileSelectionOrigin::Manual &&
+		EventActionLauncher::IsRenderingSelectionFeedback(
+			m_profileActionProcessActive.load(), result.selections, false))
 		DebugLog::Log("event action rendering feedback ignored: selection=display actions=%zu",
 			result.actions.size());
 	else
@@ -13262,9 +13265,9 @@ void CVideoProcessorDlg::DispatchPendingProfileActivations()
 		{
 			UnifiedProfileRuntime::SelectionResult result;
 			std::string error;
-			if (m_profileRuntime.ActivateProfiles(invocation,
-				GetUnifiedProfileSourceLookup(), result, error))
-				ApplyUnifiedProfileSelection(result, "action:" + invocation.action.name, false);
+			if (m_profileRuntime.ActivateProfiles(invocation, {}, result, error))
+				ApplyUnifiedProfileSelection(result, "action:" + invocation.action.name,
+					ProfileSelectionOrigin::Action);
 			else
 				DebugLog::Log("profile activation failed: action='%s' detail=%s",
 					invocation.action.name.c_str(), error.c_str());

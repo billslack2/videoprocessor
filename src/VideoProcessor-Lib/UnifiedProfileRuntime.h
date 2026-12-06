@@ -164,7 +164,8 @@ namespace UnifiedProfileRuntime
 			const std::set<std::string>& sessionOverrideGroups,
 			const DisplayRuleExpression::ValueLookup& sourceValues,
 			uint64_t generation, std::shared_ptr<const Snapshot>& snapshot,
-			std::string& error) const;
+			std::string& error,
+			const std::vector<RendererProfileConfig::KeySelection>* activationTargets = nullptr) const;
 		bool CollectTransitionActionInvocations(
 			const std::shared_ptr<const Snapshot>& previous,
 			const std::shared_ptr<const Snapshot>& current,
