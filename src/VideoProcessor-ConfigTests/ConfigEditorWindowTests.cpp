@@ -1308,8 +1308,9 @@ void testEveryPageRoundTrips()
 
     QStackedWidget* pages = requireControl<QStackedWidget>(window,
         QStringLiteral("settingsPages"));
-    require(pages->count() == 23,
-        "The top-level Display page and all existing dedicated settings pages were not added");
+    require(pages->count() == 24,
+        "The State page and all existing dedicated settings pages were not added");
+    requireControl<QTabWidget>(window, "config.state.tabs");
     for (QPushButton* button : window.findChildren<QPushButton*>())
         require(!button->property("navChild").toBool(),
             "Grouped settings still expose child entries in the left navigation");
