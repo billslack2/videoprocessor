@@ -725,6 +725,10 @@ namespace AlphaSourceCrop
 	bool CommitSparseTransitionPresentationAuthority(bool previouslyAuthoritative,
 		const ActivePictureTransitionDecision& decision);
 
+	// Raw observations may reaffirm only an already-published bar crop.
+	bool CanReaffirmPublishedBarGeometry(ActivePictureClassification classification,
+		const ActivePictureBounds& bounds);
+
 	// A pending contained candidate cannot reclassify or rearm its old base.
 	bool SparseTransitionMayReaffirmOwnedCrop(const ActivePictureBounds& owned,
 		ActivePictureAuthorityOrigin ownedOrigin, const ActivePictureEvidence& evidence);

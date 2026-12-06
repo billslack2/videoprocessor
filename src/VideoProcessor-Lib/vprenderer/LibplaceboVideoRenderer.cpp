@@ -13042,6 +13042,7 @@ struct LibplaceboVideoRenderer::Impl
 				AlphaSourceCrop::IsPixelSafeCropReaffirmation(nlsGeometry,
 					evidence.trustedBounds, retentionEvidence.excludedBandsPixelSafe);
 			if (nlsGeometryAvailable && evidence.available &&
+				AlphaSourceCrop::CanReaffirmPublishedBarGeometry(nlsGeometryClassification, nlsGeometry) &&
 				AlphaSourceCrop::SparseTransitionMayReaffirmOwnedCrop(nlsGeometry, nlsGeometryOrigin, evidence) &&
 				evidence.classification ==
 					ActivePictureClassification::BAR_CROP_TRUSTED &&
