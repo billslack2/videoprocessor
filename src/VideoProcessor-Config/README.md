@@ -3,8 +3,30 @@
 This is the Qt 6 Widgets configuration editor for VP-0097. General,
 DirectShow, Shortcuts, and the ordered Queue, VP Renderer, Viewport, and LLDV
 profile surfaces are editable and use the shared safe-save/validation core.
-Unknown settings and manual sections are preserved. Shader and action editing
-remain the next structured-editor slices.
+Unknown settings and manual sections are preserved.
+
+## Actions and state
+
+Open **Actions → State → User-defined states** to add a state, define its
+values and optional direct shortcuts, and choose a default. For example, a
+Cinema filter state can have Off and On values. Its shortcuts update VP's
+selection. Equipment commands can run through separate command actions.
+
+Under **Startup selections**, choose **Remember last selection** or **Use group
+default** independently for each group. Groups without a preference inherit
+the general persistence setting.
+
+In the **Actions** tab, choose **Any active profile changed** or specific
+events, then enter a condition. **Insert state condition** inserts a comparison
+using the selected value's ID. For example:
+
+```text
+${state.lamp_level} == "low" && ${state.cinema_filter} == "on" && ${screen_config} == "Scope"
+```
+
+Choose **Activate profiles** and add a row for each target. Select **Also
+evaluate at startup** to evaluate the action once after VP restores its
+selections at launch.
 
 ## Build
 

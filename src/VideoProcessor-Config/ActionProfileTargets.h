@@ -2,7 +2,6 @@
 
 #include <QComboBox>
 #include <QSignalBlocker>
-#include <QSet>
 #include <QHBoxLayout>
 #include <QPushButton>
 #include <QStandardItemModel>
@@ -76,40 +75,41 @@ private:
     QVBoxLayout* rows_;
     QPushButton* add_;
 
-    bool used(const QString& id) const
+    bool available(const ProfileChoiceGroup& group, const QString& value, const QWidget* except) const
     {
-        for (const auto& row : entries_)
-            if (row.group->currentData().toString() == id) return true;
-        return false;
+        for (const Row& other : entries_)
+        {
+            if (other.host == except || other.group->currentData().toString() != group.id) continue;
+            const QString taken = other.profile->currentData().toString();
+            if (!group.multiSelection || taken == value ||
+                value == group.choices.front().first || taken == group.choices.front().first)
+                return false;
+        }
+        return true;
     }
-    QString nextProfile(const ProfileChoiceGroup& group) const
+    QString nextProfile(const ProfileChoiceGroup& group, const QWidget* except = nullptr) const
     {
-        if (!used(group.id)) return group.choices.front().first;
-        if (!group.multiSelection) return {};
-        QSet<QString> selected;
-        for (const auto& row : entries_)
-            if (row.group->currentData().toString() == group.id)
-                selected.insert(row.profile->currentData().toString());
-        if (selected.contains(group.choices.front().first)) return {};
         for (const auto& choice : group.choices)
-            if (choice.first != group.choices.front().first && !selected.contains(choice.first)) return choice.first;
+            if (available(group, choice.first, except)) return choice.first;
         return {};
     }
     void updateAvailability()
     {
-        bool available = false;
-        for (const auto& group : catalog_) available |= !nextProfile(group).isEmpty();
-        add_->setEnabled(available);
+        bool canAdd = false;
+        for (const auto& group : catalog_) canAdd |= !nextProfile(group).isEmpty();
+        add_->setEnabled(canAdd);
         for (const auto& row : entries_)
         {
-            auto* model = qobject_cast<QStandardItemModel*>(row.group->model());
-            for (int i=0; i<row.group->count(); ++i)
-                {
-                const QString id = row.group->itemData(i).toString();
-                bool selectable = i == row.group->currentIndex() || !used(id);
-                for (const auto& group : catalog_)
-                    if (group.id == id && !nextProfile(group).isEmpty()) selectable = true;
-                model->item(i)->setEnabled(selectable);
+            auto* groups = qobject_cast<QStandardItemModel*>(row.group->model());
+            auto* profiles = qobject_cast<QStandardItemModel*>(row.profile->model());
+            for (const auto& group : catalog_)
+            {
+                const int index = row.group->findData(group.id);
+                groups->item(index)->setEnabled(index == row.group->currentIndex() ||
+                    !nextProfile(group, row.host).isEmpty());
+                if (index != row.group->currentIndex()) continue;
+                for (int i = 0; i < row.profile->count(); ++i)
+                    profiles->item(i)->setEnabled(available(group, row.profile->itemData(i).toString(), row.host));
             }
         }
     }
@@ -130,8 +130,11 @@ private:
         const QSignalBlocker blocker(row.profile);
         row.profile->clear();
         for (const auto& group : catalog_)
-            if (group.id == row.group->currentData())
+            if (group.id == row.group->currentData().toString())
+            {
                 for (const auto& choice : group.choices) row.profile->addItem(choice.second, choice.first);
+                if (selected.isEmpty()) selectId(row.profile, nextProfile(group, row.host));
+            }
         selectId(row.profile, selected);
     }
     void append(const QString& groupId, const QString& profileId)

@@ -10242,7 +10242,7 @@ QWidget* ConfigEditorWindow::createActionsPage()
     emptyTitle->setProperty("cardTitle", true);
     emptyLayout->addWidget(emptyTitle);
     emptyLayout->addWidget(helpLabel(QStringLiteral(
-        "Actions are optional. Add an action when you want VideoProcessor to run a command after an event.")));
+        "Add an action to run a command or activate profiles after an event.")));
     emptyLayout->addStretch();
     detailStack->addWidget(emptyDetail);
 
@@ -10367,6 +10367,32 @@ QWidget* ConfigEditorWindow::createActionsPage()
     rule->setPlaceholderText(QStringLiteral("${eotf} == \"PQ\""));
     detailLayout->addWidget(fieldWithHelp(QStringLiteral("Only run when (optional)"), rule,
         QStringLiteral("Leave blank to run for every selected event, or add a condition such as ${eotf} == \"PQ\". For Screen Config actions, use its visible name: ${screen_config} == \"Scope\".")));
+
+    auto* insertCondition = new QToolButton;
+    insertCondition->setText(tr("Insert state condition"));
+    insertCondition->setPopupMode(QToolButton::InstantPopup);
+    auto* conditionMenu = new QMenu(insertCondition);
+    insertCondition->setMenu(conditionMenu);
+    connect(conditionMenu, &QMenu::aboutToShow, conditionMenu, [this, conditionMenu, rule]
+    {
+        conditionMenu->clear();
+        for (const auto& group : profileChoiceGroups())
+        {
+            if (!group.id.startsWith("state.")) continue;
+            auto* values = conditionMenu->addMenu(group.label);
+            for (const auto& choice : group.choices)
+            {
+                const QString expression = QStringLiteral("${%1} == \"%2\"").arg(group.id, choice.first);
+                values->addAction(choice.second, rule, [rule, expression]
+                {
+                    rule->insertPlainText(expression);
+                    rule->setFocus();
+                });
+            }
+        }
+        if (conditionMenu->isEmpty()) conditionMenu->addAction(tr("Add a user-defined state on the State tab"))->setEnabled(false);
+    });
+    detailLayout->addWidget(insertCondition, 0, Qt::AlignLeft);
 
     auto* actionType = new QComboBox;
     actionType->setObjectName("config.actions.type");
