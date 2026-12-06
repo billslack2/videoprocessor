@@ -220,6 +220,29 @@ namespace VideoProcessorTest
             }
         }
 
+        TEST_METHOD(StateDisplayRuleWithoutMatchKeepsRememberedFallback)
+        {
+            CachedConfigTestFile fixture;
+            std::ofstream(fixture.path) <<
+                "[general]\npersist_profile_selection: true\n"
+                "[state.lamp]\ndefault: low\n[state.lamp.low]\nlabel: Low\n"
+                "[state.lamp.high]\nlabel: High\n"
+                "[vprenderer.base]\nquality: high\nwhen: ${state.lamp}==\"high\"\n"
+                "[vprenderer.other]\nquality: fast\n";
+            ConfigFile config; Assert::IsTrue(config.Load(fixture.path));
+            const std::string statePath = RendererProfileConfig::StatePath(config);
+            struct Cleanup { std::string path; ~Cleanup() { DeleteFileA(path.c_str()); } } cleanup{statePath};
+            std::ofstream(statePath) << "state.lamp: low\nprofile.display: other\n";
+            std::string error; UnifiedProfileRuntime::Runtime runtime;
+            Assert::IsTrue(runtime.Initialize(config, {}, error), std::wstring(error.begin(), error.end()).c_str());
+            Assert::AreEqual("other", runtime.GetSnapshot()->effectiveSelections.at("display").front().c_str());
+            UnifiedProfileRuntime::SelectionResult selected;
+            Assert::IsTrue(runtime.SelectProfile("state.lamp", "high", true, {}, selected, error), std::wstring(error.begin(), error.end()).c_str());
+            Assert::AreEqual("base", selected.snapshot->effectiveSelections.at("display").front().c_str());
+            Assert::IsTrue(runtime.SelectProfile("state.lamp", "low", true, {}, selected, error), std::wstring(error.begin(), error.end()).c_str());
+            Assert::AreEqual("other", selected.snapshot->effectiveSelections.at("display").front().c_str());
+        }
+
         TEST_METHOD(StateRulesMigrateStaleActionHoldAndPreserveLegacyManualChoices)
         {
             CachedConfigTestFile fixture;
