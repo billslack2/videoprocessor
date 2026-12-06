@@ -10532,7 +10532,6 @@ QWidget* ConfigEditorWindow::createActionsPage()
         if (index==1)
         {
             document_->RemoveKnown(section, "run");
-            if (targets->value().isEmpty()) targets->appendFirstAvailable();
             document_->SetKnown(section, "activate_profiles", targets->value().toStdString());
         }
         else
