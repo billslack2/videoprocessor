@@ -10376,9 +10376,8 @@ QWidget* ConfigEditorWindow::createActionsPage()
     detailLayout->addWidget(fieldWithHelp(QStringLiteral("Only run when (optional)"), rule,
         QStringLiteral("Leave blank to run for every selected event, or add a condition such as ${eotf} == \"PQ\". For Screen Config actions, use its visible name: ${screen_config} == \"Scope\".")));
 
-    auto* insertCondition = new QToolButton;
+    auto* insertCondition = new QPushButton;
     insertCondition->setText(tr("Insert state condition"));
-    insertCondition->setPopupMode(QToolButton::InstantPopup);
     auto* conditionMenu = new QMenu(insertCondition);
     insertCondition->setMenu(conditionMenu);
     connect(conditionMenu, &QMenu::aboutToShow, conditionMenu, [this, conditionMenu, rule]
