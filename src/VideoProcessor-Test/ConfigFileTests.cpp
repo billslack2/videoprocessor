@@ -79,7 +79,7 @@ namespace VideoProcessorTest
             DeleteFileA(statePath.c_str());
             struct Cleanup { std::string path; ~Cleanup() { DeleteFileA(path.c_str()); } } cleanup{statePath};
             std::ofstream(statePath) << "# keep recovery data\nrecovery.example: preserved\n"
-                "profile.state.lamp: high\nprofile.viewport: flat\n";
+                "state.lamp: high\nprofile.viewport: flat\n";
             std::string error;
             UnifiedProfileRuntime::Runtime runtime;
             Assert::IsTrue(runtime.Initialize(config, {}, error), std::wstring(error.begin(), error.end()).c_str());
@@ -92,11 +92,50 @@ namespace VideoProcessorTest
             Assert::AreEqual("low", selected.snapshot->effectiveSelections.at("state.lamp").front().c_str());
             std::ifstream savedFile(statePath);
             const std::string saved((std::istreambuf_iterator<char>(savedFile)), std::istreambuf_iterator<char>());
-            Assert::IsTrue(saved.find("profile.state.lamp: low") != std::string::npos);
+            Assert::IsTrue(saved.find("state.lamp: low") != std::string::npos);
             Assert::IsTrue(saved.find("recovery.example: preserved") != std::string::npos);
             UnifiedProfileRuntime::Runtime restarted;
             Assert::IsTrue(restarted.Initialize(config, {}, error), std::wstring(error.begin(), error.end()).c_str());
             Assert::AreEqual("low", restarted.GetSnapshot()->effectiveSelections.at("state.lamp").front().c_str());
+        }
+
+        TEST_METHOD(StartupProfileActionUsesRestoredStateAndCommitsAtomicallyOnce)
+        {
+            CachedConfigTestFile fixture;
+            std::ofstream(fixture.path) <<
+                "[general]\npersist_profile_selection: true\n"
+                "[state.lamp]\ndefault: low\n[state.lamp.low]\nlabel: Low\n"
+                "[state.lamp.high]\nlabel: High\n"
+                "[vprenderer.viewport.scope]\nscreen_aspect: 2.35:1\n"
+                "[vprenderer.viewport.flat]\nscreen_aspect: 16:9\n"
+                "[actions.restore_scene]\nevaluate_at_startup: true\n"
+                "when: ${state.lamp}==\"high\" && ${profile.viewport}==\"scope\"\n"
+                "activate_profiles: state.lamp=low, viewport=flat\n"
+                "[actions.not_startup]\non: renderer.ready\n"
+                "run: C:\\Windows\\System32\\cmd.exe /c exit 0\n";
+            ConfigFile config; Assert::IsTrue(config.Load(fixture.path));
+            const std::string statePath = RendererProfileConfig::StatePath(config);
+            struct Cleanup { std::string path; ~Cleanup() { DeleteFileA(path.c_str()); } } cleanup{statePath};
+            std::ofstream(statePath) << "state.lamp: high\n";
+            std::string error; UnifiedProfileRuntime::Runtime runtime;
+            Assert::IsTrue(runtime.Initialize(config, {}, error), std::wstring(error.begin(), error.end()).c_str());
+            std::vector<UnifiedProfileRuntime::ActionInvocation> startup;
+            Assert::IsTrue(runtime.CollectStartupActionInvocations(startup, error), std::wstring(error.begin(), error.end()).c_str());
+            Assert::AreEqual(size_t(1), startup.size());
+            Assert::AreEqual("restore_scene", startup.front().action.name.c_str());
+            Assert::AreEqual("application.startup", startup.front().event.c_str());
+            const auto invocation = startup.front();
+            UnifiedProfileRuntime::SelectionResult selected;
+            Assert::IsTrue(runtime.ActivateProfiles(invocation, {}, selected, error), std::wstring(error.begin(), error.end()).c_str());
+            Assert::IsTrue(selected.changed);
+            Assert::AreEqual("low", selected.snapshot->effectiveSelections.at("state.lamp").front().c_str());
+            Assert::AreEqual("flat", selected.snapshot->effectiveSelections.at("viewport").front().c_str());
+            Assert::IsTrue(runtime.ActivateProfiles(invocation, {}, selected, error), std::wstring(error.begin(), error.end()).c_str());
+            Assert::IsFalse(selected.changed);
+            Assert::IsTrue(selected.actions.empty());
+            startup.clear();
+            Assert::IsTrue(runtime.CollectStartupActionInvocations(startup, error));
+            Assert::IsTrue(startup.empty());
         }
 
         TEST_METHOD(UserStateEventsExposeAllCurrentGroupsAndPreviousValue)
@@ -113,6 +152,8 @@ namespace VideoProcessorTest
                 "run: C:\\Windows\\System32\\cmd.exe ${state.lamp} ${state.mode} ${profile.viewport}\n"
                 "[actions.any]\non: profile.changed\nwhen: ${state.lamp}==\"high\"\n"
                 "run: C:\\Windows\\System32\\cmd.exe /c exit 0\n"
+                "[actions.refresh]\non: refresh.applied\nwhen: ${state.mode}==\"movie\" && ${profile.viewport}==\"scope\"\n"
+                "run: C:\\Windows\\System32\\cmd.exe ${profile.viewport} ${actual_refresh}\n"
                 "[actions.ready]\non: renderer.ready\nwhen: ${state.lamp}==\"high\" && ${state.mode}==\"movie\"\n"
                 "run: C:\\Windows\\System32\\cmd.exe ${state.mode}\n";
             ConfigFile config; Assert::IsTrue(config.Load(fixture.path));
@@ -129,6 +170,11 @@ namespace VideoProcessorTest
             Assert::IsTrue(runtime.CollectActionInvocations("renderer.ready", "renderer_ready", nullptr, selected.snapshot, ready, error), std::wstring(error.begin(), error.end()).c_str());
             Assert::AreEqual(size_t(1), ready.size());
             Assert::AreEqual("movie", ready.front().action.arguments.c_str());
+            std::vector<UnifiedProfileRuntime::ActionInvocation> refresh;
+            auto values = [](const std::string& name, std::string& value) { if (name != "actual_refresh") return false; value = "59.94"; return true; };
+            Assert::IsTrue(runtime.CollectActionInvocations("refresh.applied", "refresh", nullptr, selected.snapshot, refresh, error, values), std::wstring(error.begin(), error.end()).c_str());
+            Assert::AreEqual(size_t(1), refresh.size());
+            Assert::AreEqual("scope 59.94", refresh.front().action.arguments.c_str());
             Assert::IsTrue(runtime.SelectKey("F8", {}, selected, error));
             Assert::IsFalse(selected.changed);
             Assert::IsTrue(selected.actions.empty());
