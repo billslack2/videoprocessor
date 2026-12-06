@@ -101,6 +101,7 @@ QWidget* ConfigEditorWindow::createStatePage()
 {
     auto* tabs = new QTabWidget;
     tabs->setObjectName("config.state.tabs");
+    tabs->setAccessibleName(tr("State configuration"));
     tabs->setProperty("statePages", true);
     if (auto* stack = tabs->findChild<QStackedWidget*>())
     {
@@ -127,9 +128,11 @@ QWidget* ConfigEditorWindow::createStatePage()
     edit->setContentsMargins(0,0,0,0);
     auto* name = new QLineEdit;
     name->setObjectName("config.state.name");
+    name->setAccessibleName(tr("State name"));
     auto* variable = new QLineEdit;
     variable->setReadOnly(true);
     variable->setObjectName("config.state.variable");
+    variable->setAccessibleName(tr("Variable for Actions"));
     auto* fields = new QFormLayout;
     fields->addRow(tr("Name"), name);
     fields->addRow(tr("Variable for Actions"), variable);
@@ -151,6 +154,7 @@ QWidget* ConfigEditorWindow::createStatePage()
     edit->addLayout(buttons);
     auto* def = new QComboBox;
     def->setObjectName("config.state.default");
+    def->setAccessibleName(tr("Default state value"));
     auto* defaults = new QFormLayout;
     defaults->addRow(tr("Default value"), def);
     edit->addLayout(defaults);
