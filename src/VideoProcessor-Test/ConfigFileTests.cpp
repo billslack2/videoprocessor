@@ -99,6 +99,38 @@ namespace VideoProcessorTest
             Assert::AreEqual("low", restarted.GetSnapshot()->effectiveSelections.at("state.lamp").front().c_str());
         }
 
+        TEST_METHOD(NativeActionCyclesStopWithoutSuppressingFirstTransitions)
+        {
+            CachedConfigTestFile fixture;
+            std::ofstream(fixture.path) <<
+                "[general]\npersist_profile_selection: false\n"
+                "[state.a]\ndefault: low\n[state.a.low]\nlabel: Low\n[state.a.high]\nlabel: High\n"
+                "[state.b]\ndefault: low\n[state.b.low]\nlabel: Low\n[state.b.high]\nlabel: High\n"
+                "[actions.a_high]\non: state.a.changed\nwhen: ${state.a}==\"high\"\nactivate_profiles: state.b=high\n"
+                "[actions.b_high]\non: state.b.changed\nwhen: ${state.b}==\"high\"\nactivate_profiles: state.a=low\n"
+                "[actions.a_low]\non: state.a.changed\nwhen: ${state.a}==\"low\"\nactivate_profiles: state.b=low\n"
+                "[actions.b_low]\non: state.b.changed\nwhen: ${state.b}==\"low\"\nactivate_profiles: state.a=high\n";
+            ConfigFile config; Assert::IsTrue(config.Load(fixture.path));
+            std::string error; UnifiedProfileRuntime::Runtime runtime;
+            Assert::IsTrue(runtime.Initialize(config, {}, error), std::wstring(error.begin(), error.end()).c_str());
+            UnifiedProfileRuntime::SelectionResult selected;
+            Assert::IsTrue(runtime.SelectProfile("state.a", "high", true, {}, selected, error), std::wstring(error.begin(), error.end()).c_str());
+            auto pending = selected.actions;
+            unsigned changes = 0;
+            for (unsigned step = 0; !pending.empty() && step < 10; ++step)
+            {
+                Assert::AreEqual(size_t(1), pending.size());
+                const auto action = pending.front();
+                Assert::IsTrue(runtime.ActivateProfiles(action, {}, selected, error), std::wstring(error.begin(), error.end()).c_str());
+                if (selected.changed) ++changes;
+                pending = selected.actions;
+            }
+            Assert::IsTrue(pending.empty(), L"A cyclic chain kept scheduling native profile actions");
+            Assert::AreEqual(4u, changes, L"Cycle prevention must preserve the initial distinct transitions");
+            Assert::AreEqual("high", runtime.GetSnapshot()->effectiveSelections.at("state.a").front().c_str());
+            Assert::AreEqual("low", runtime.GetSnapshot()->effectiveSelections.at("state.b").front().c_str());
+        }
+
         TEST_METHOD(NativeProfileActionsSwitchBothScreenCasesAndDiscardStaleWork)
         {
             CachedConfigTestFile fixture;
