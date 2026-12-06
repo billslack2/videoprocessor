@@ -5219,7 +5219,41 @@ void testActionsStateEditingRoundTrip()
         requireControl<QPushButton>(window, "config.state.addValue")->click();
         auto* values = requireControl<QTableWidget>(window, "config.state.values");
         require(values->rowCount() == 2, "State value editor did not retain both values");
-        values->item(1, 1)->setText("Ctrl+F8");
+        auto* highShortcut = qobject_cast<QLineEdit*>(values->cellWidget(1, 1));
+        auto* lowShortcut = qobject_cast<QLineEdit*>(values->cellWidget(0, 1));
+        require(highShortcut && lowShortcut, "State shortcut fields are not directly editable");
+        require(highShortcut->isVisibleTo(&window) && highShortcut->text().isEmpty() &&
+            highShortcut->placeholderText().contains("Ctrl+F8"),
+            "An empty state shortcut does not show a visible example");
+        const auto clickAndType = [](QLineEdit* field, const QString& text)
+        {
+            const QPoint local = field->rect().center();
+            const QPoint global = field->mapToGlobal(local);
+            QMouseEvent press(QEvent::MouseButtonPress, QPointF(local), QPointF(global),
+                Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(field, &press);
+            QMouseEvent release(QEvent::MouseButtonRelease, QPointF(local), QPointF(global),
+                Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+            QApplication::sendEvent(field, &release);
+            for (const QChar character : text)
+            {
+                const int key = character.toUpper().unicode();
+                QKeyEvent down(QEvent::KeyPress, key, Qt::NoModifier, QString(character));
+                QKeyEvent up(QEvent::KeyRelease, key, Qt::NoModifier, QString(character));
+                QApplication::sendEvent(field, &down);
+                QApplication::sendEvent(field, &up);
+            }
+            QCoreApplication::processEvents();
+        };
+        clickAndType(highShortcut, "Ctrl+F8");
+        require(highShortcut->text() == "Ctrl+F8", "Typing a shortcut did not edit its state value");
+        clickAndType(lowShortcut, "Ctrl+F7");
+        require(lowShortcut->text() == "Ctrl+F7", "A second value could not receive a shortcut");
+        QKeyEvent selectAll(QEvent::KeyPress, Qt::Key_A, Qt::ControlModifier);
+        QApplication::sendEvent(lowShortcut, &selectAll);
+        QKeyEvent erase(QEvent::KeyPress, Qt::Key_Backspace, Qt::NoModifier);
+        QApplication::sendEvent(lowShortcut, &erase);
+        require(lowShortcut->text().isEmpty(), "Clearing a shortcut did not restore an empty value");
         selectData(requireControl<QComboBox>(window, "config.state.default"), "high");
         captureReview("actions-state-values.png");
         auto* stateTabs = requireControl<QTabWidget>(window, "config.state.tabs");
@@ -5274,6 +5308,12 @@ void testActionsStateEditingRoundTrip()
             "State did not reopen");
         require(requireControl<QComboBox>(reopened, "config.state.default")->currentData().toString() == "high",
             "State default did not reopen");
+        auto* reopenedValues = requireControl<QTableWidget>(reopened, "config.state.values");
+        auto* reopenedHigh = qobject_cast<QLineEdit*>(reopenedValues->cellWidget(1, 1));
+        auto* reopenedLow = qobject_cast<QLineEdit*>(reopenedValues->cellWidget(0, 1));
+        require(reopenedHigh && reopenedHigh->text() == "Ctrl+F8", "Typed shortcut did not survive save and reopen");
+        require(reopenedLow && reopenedLow->text().isEmpty() && reopenedLow->placeholderText().contains("Ctrl+F8"),
+            "Cleared shortcut did not reopen empty with its example");
         reopened.selectPage(7);
         require(requireControl<QComboBox>(reopened, "config.actions.type")->currentData().toString() == "profiles",
             "Profile action did not reopen");
