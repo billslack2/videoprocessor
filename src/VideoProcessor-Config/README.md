@@ -16,6 +16,11 @@ Under **Startup selections**, choose **Remember last selection** or **Use group
 default** independently for each group. Groups without a preference inherit
 the general persistence setting.
 
+For tone mapping, select a profile under **VP Renderer → Tone Mapping** and enable
+**Use rule**. **Insert state condition** lists the states and values defined in
+your config. VP evaluates the profile rule at startup and when a referenced
+selection changes.
+
 In the **Actions** tab, choose **Any active profile changed** or specific
 events, then enter a condition. **Insert state condition** inserts a comparison
 using the selected value's ID. For example:

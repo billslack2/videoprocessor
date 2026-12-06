@@ -5272,7 +5272,16 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
     rule->setMinimumHeight(72);
     rule->setMaximumHeight(96);
     auto* ruleField = fieldWithHelp(QStringLiteral("When should VP use this profile?"), rule,
-        QStringLiteral("Optional source-condition rule. Example: ${renderer} ~= \"VP Renderer\" && ${source_rate} <= 30. ~= matches a literal substring (case-insensitive for renderer names). Use one non-empty quoted string with a text variable, not a number, Boolean, or ${key}. Parentheses group conditions; ! negates, then && binds before ||. Active profiles can still be selected manually when their rule is false."));
+        sectionPrefix == QStringLiteral("vprenderer")
+            ? tr("VP checks this rule at startup and when its inputs change. Combine state values and screen selections with && (and) or || (or).")
+            : QStringLiteral("Optional source-condition rule. Example: ${renderer} ~= \"VP Renderer\" && ${source_rate} <= 30. ~= matches a literal substring (case-insensitive for renderer names). Use one non-empty quoted string with a text variable, not a number, Boolean, or ${key}. Parentheses group conditions; ! negates, then && binds before ||. Active profiles can still be selected manually when their rule is false."));
+    if (sectionPrefix == QStringLiteral("vprenderer"))
+    {
+        rule->setPlaceholderText(QStringLiteral("${state.lamp} == \"low\" && ${screen_config} == \"Scope\""));
+        auto* button = createStateConditionButton(rule);
+        ruleField->layout()->addWidget(button);
+        ruleField->layout()->setAlignment(button, Qt::AlignLeft);
+    }
     detailLayout->addWidget(ruleField);
 
     auto* profileFields = new QWidget;
@@ -10214,6 +10223,34 @@ QWidget* ConfigEditorWindow::createStandardShadersPage()
         QStringLiteral("Configure standard shader profiles separately from NLS. Multiple standard shaders profile can be active."), splitter);
 }
 
+QPushButton* ConfigEditorWindow::createStateConditionButton(QPlainTextEdit* rule)
+{
+    auto* insertCondition = new QPushButton;
+    insertCondition->setText(tr("Insert state condition"));
+    auto* conditionMenu = new QMenu(insertCondition);
+    insertCondition->setMenu(conditionMenu);
+    connect(conditionMenu, &QMenu::aboutToShow, conditionMenu, [this, conditionMenu, rule]
+    {
+        conditionMenu->clear();
+        for (const auto& group : profileChoiceGroups())
+        {
+            if (!group.id.startsWith("state.")) continue;
+            auto* values = conditionMenu->addMenu(group.label);
+            for (const auto& choice : group.choices)
+            {
+                const QString expression = QStringLiteral("${%1} == \"%2\"").arg(group.id, choice.first);
+                values->addAction(choice.second, rule, [rule, expression]
+                {
+                    rule->insertPlainText(expression);
+                    rule->setFocus();
+                });
+            }
+        }
+        if (conditionMenu->isEmpty()) conditionMenu->addAction(tr("Add a user-defined state on the State tab"))->setEnabled(false);
+    });
+    return insertCondition;
+}
+
 QWidget* ConfigEditorWindow::createActionsPage()
 {
     struct State { QString section; bool loading = false; };
@@ -10379,30 +10416,7 @@ QWidget* ConfigEditorWindow::createActionsPage()
     detailLayout->addWidget(fieldWithHelp(QStringLiteral("Only run when (optional)"), rule,
         QStringLiteral("Leave blank to run for every selected event, or add a condition such as ${eotf} == \"PQ\". For Screen Config actions, use its visible name: ${screen_config} == \"Scope\".")));
 
-    auto* insertCondition = new QPushButton;
-    insertCondition->setText(tr("Insert state condition"));
-    auto* conditionMenu = new QMenu(insertCondition);
-    insertCondition->setMenu(conditionMenu);
-    connect(conditionMenu, &QMenu::aboutToShow, conditionMenu, [this, conditionMenu, rule]
-    {
-        conditionMenu->clear();
-        for (const auto& group : profileChoiceGroups())
-        {
-            if (!group.id.startsWith("state.")) continue;
-            auto* values = conditionMenu->addMenu(group.label);
-            for (const auto& choice : group.choices)
-            {
-                const QString expression = QStringLiteral("${%1} == \"%2\"").arg(group.id, choice.first);
-                values->addAction(choice.second, rule, [rule, expression]
-                {
-                    rule->insertPlainText(expression);
-                    rule->setFocus();
-                });
-            }
-        }
-        if (conditionMenu->isEmpty()) conditionMenu->addAction(tr("Add a user-defined state on the State tab"))->setEnabled(false);
-    });
-    detailLayout->addWidget(insertCondition, 0, Qt::AlignLeft);
+    detailLayout->addWidget(createStateConditionButton(rule), 0, Qt::AlignLeft);
 
     auto* actionType = new QComboBox;
     actionType->setObjectName("config.actions.type");
