@@ -63,6 +63,72 @@ namespace VideoProcessorTest
 	TEST_CLASS(ConfigurationReadCacheTests)
 	{
 	public:
+        TEST_METHOD(StateOverlayUsesConfiguredLabelsAndRetainsGroupIds)
+        {
+            CachedConfigTestFile fixture;
+            std::ofstream(fixture.path) <<
+                "[state.lamp]\nlabel: Lamp\ndefault: low\n"
+                "[state.lamp.low]\nlabel: Low & Warm\n"
+                "[state.lamp.high]\nlabel: HIGH / 42%!\n"
+                "[state.filter]\nlabel: Color Filter\ndefault: off\n"
+                "[state.filter.off]\nlabel: OFF - bypass\n"
+                "[state.filter.on]\nlabel: On + Cinema!\n"
+                "[state.custom_mode]\ndefault: high_output\n"
+                "[state.custom_mode.high_output]\n";
+            ConfigFile config; Assert::IsTrue(config.Load(fixture.path));
+            const std::map<std::string, std::string> current{
+                {"display", "bt2020"}, {"viewport", "scope"},
+                {"nls", "on:Studio NLS"}, {"state.lamp", "high"},
+                {"state.filter", "on"}, {"state.custom_mode", "high_output"}};
+            const auto all = ProfileChangeOverlay::CollectAll(current, "Scope 2.35", &config);
+            const auto find = [](const std::vector<ProfileChangeOverlay::Item>& items, const char* group)
+                -> const ProfileChangeOverlay::Item&
+            {
+                const auto item = std::find_if(items.begin(), items.end(),
+                    [group](const auto& candidate) { return candidate.group == group; });
+                Assert::IsTrue(item != items.end());
+                return *item;
+            };
+            const auto& lamp = find(all, "state.lamp");
+            Assert::AreEqual("Lamp", lamp.label.c_str());
+            Assert::AreEqual("HIGH / 42%!", lamp.value.c_str());
+            Assert::IsTrue(lamp.indicator == ProfileChangeOverlay::Item::Indicator::None);
+            const auto& filter = find(all, "state.filter");
+            Assert::AreEqual("Color Filter", filter.label.c_str());
+            Assert::AreEqual("On + Cinema!", filter.value.c_str());
+            const auto& fallback = find(all, "state.custom_mode");
+            Assert::AreEqual("custom_mode", fallback.label.c_str());
+            Assert::AreEqual("high_output", fallback.value.c_str());
+            Assert::AreEqual("Rendering", find(all, "display").label.c_str());
+            Assert::AreEqual("BT2020", find(all, "display").value.c_str());
+            Assert::AreEqual("Screen", find(all, "viewport").label.c_str());
+            Assert::AreEqual("Scope 2.35", find(all, "viewport").value.c_str());
+            Assert::AreEqual("NLS", find(all, "nls").label.c_str());
+            Assert::AreEqual("Studio NLS", find(all, "nls").value.c_str());
+            Assert::IsTrue(find(all, "nls").indicator == ProfileChangeOverlay::Item::Indicator::On);
+            const auto withoutConfig = ProfileChangeOverlay::CollectAll(current, "Scope 2.35");
+            Assert::AreEqual("lamp", find(withoutConfig, "state.lamp").label.c_str());
+            Assert::AreEqual("high", find(withoutConfig, "state.lamp").value.c_str());
+            Assert::AreEqual("Screen", find(withoutConfig, "viewport").label.c_str());
+
+            auto previous = current;
+            previous["state.lamp"] = "low";
+            previous["state.filter"] = "off";
+            const auto changed = ProfileChangeOverlay::CollectChanges(previous, current, "Scope 2.35", &config);
+            Assert::AreEqual(size_t(2), changed.size());
+            Assert::AreEqual("Lamp", find(changed, "state.lamp").label.c_str());
+            Assert::AreEqual("HIGH / 42%!", find(changed, "state.lamp").value.c_str());
+            Assert::AreEqual("Color Filter", find(changed, "state.filter").label.c_str());
+            Assert::AreEqual("On + Cinema!", find(changed, "state.filter").value.c_str());
+            Assert::IsTrue(ProfileChangeOverlay::CollectChanges(current, current, "Scope 2.35", &config).empty());
+            auto off = current;
+            off["state.filter"] = "off";
+            const auto offItems = ProfileChangeOverlay::CollectChanges(current, off, {}, &config);
+            Assert::AreEqual(size_t(1), offItems.size());
+            Assert::AreEqual("OFF - bypass", find(offItems, "state.filter").value.c_str());
+            Assert::IsTrue(find(offItems, "state.filter").indicator == ProfileChangeOverlay::Item::Indicator::None);
+        }
+
         TEST_METHOD(UserStatePersistenceOverridesLegacyPreferencePerGroup)
         {
             CachedConfigTestFile fixture;
