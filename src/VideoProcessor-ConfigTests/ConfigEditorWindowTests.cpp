@@ -5198,7 +5198,16 @@ void testActionsStateEditingRoundTrip()
     file.close();
     {
         ConfigEditorWindow window(path, 0, true);
+        window.resize(1280, 900);
         window.show();
+        const QString reviewImages = qEnvironmentVariable("VP_CONFIG_REVIEW_IMAGES");
+        const auto captureReview = [&](const char* name)
+        {
+            if (reviewImages.isEmpty()) return;
+            QDir().mkpath(reviewImages);
+            QCoreApplication::processEvents();
+            require(window.grab().save(QDir(reviewImages).filePath(name)), "Could not capture Actions State review image");
+        };
         window.selectPage(23);
         QCoreApplication::processEvents();
         answerInputDialog("Lamp Level");
@@ -5211,6 +5220,7 @@ void testActionsStateEditingRoundTrip()
         require(values->rowCount() == 2, "State value editor did not retain both values");
         values->item(1, 1)->setText("Ctrl+F8");
         selectData(requireControl<QComboBox>(window, "config.state.default"), "high");
+        captureReview("actions-state-values.png");
         auto* stateTabs = requireControl<QTabWidget>(window, "config.state.tabs");
         stateTabs->setCurrentIndex(1);
         QCoreApplication::processEvents();
@@ -5218,6 +5228,7 @@ void testActionsStateEditingRoundTrip()
         const int useDefault = policy->findData(false);
         require(useDefault >= 0, "Use-default policy is missing");
         policy->setCurrentIndex(useDefault);
+        captureReview("actions-state-startup.png");
         window.selectPage(7);
         QCoreApplication::processEvents();
         auto* events = requireControl<QListWidget>(window, "config.actions.on");
@@ -5235,6 +5246,7 @@ void testActionsStateEditingRoundTrip()
         require(groups.size() == 1 && profiles.size() == 1, "Profile action target row was not created");
         selectData(groups.front(), "state.lamp_level");
         selectData(profiles.front(), "low");
+        captureReview("actions-state-action.png");
         save(window);
     }
     const QByteArray saved = readBytes(path);
