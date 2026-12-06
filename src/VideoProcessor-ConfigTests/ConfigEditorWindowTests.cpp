@@ -5246,6 +5246,9 @@ void testActionsStateEditingRoundTrip()
         require(groups.size() == 1 && profiles.size() == 1, "Profile action target row was not created");
         selectData(groups.front(), "state.lamp_level");
         selectData(profiles.front(), "low");
+        for (QWidget* ancestor = targetHost->parentWidget(); ancestor; ancestor = ancestor->parentWidget())
+            if (auto* scroll = qobject_cast<QScrollArea*>(ancestor))
+            { scroll->ensureWidgetVisible(targetHost); break; }
         captureReview("actions-state-action.png");
         save(window);
     }

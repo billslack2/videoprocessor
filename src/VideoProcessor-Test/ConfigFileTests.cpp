@@ -140,7 +140,7 @@ namespace VideoProcessorTest
             CachedConfigTestFile fixture;
             std::ofstream(fixture.path) <<
                 "[general]\npersist_profile_selection: false\n"
-                "[state.lamp_level]\ndefault: high\n[state.lamp_level.low]\nlabel: Low\n[state.lamp_level.high]\nlabel: High\n"
+                "[state.lamp_level]\ndefault: high\n[state.lamp_level.low]\nlabel: Low\n[state.lamp_level.high]\nlabel: High\nshortcut: F3\n"
                 "[state.filter]\ndefault: off\n[state.filter.off]\nlabel: Off\n[state.filter.on]\nlabel: On\n"
                 "[vprenderer.base]\nquality: high\n"
                 "[vprenderer.low_cinema_filter_scope]\nquality: high\n"
@@ -150,10 +150,10 @@ namespace VideoProcessorTest
                 "[vprenderer.color.reference]\nsdr_target_primaries: REC709\n"
                 "[vprenderer.zoom.fill]\ncrop_narrower_content_to_fill_screen: true\n"
                 "[actions.scope_route]\non: profile.changed\n"
-                "when: ${state.lamp_level}==\"low\" && ${state.filter}==\"on\" && ${screen_config}==\"Scope\"\n"
+                "when: ${state.lamp_level}==\"LoW\" && ${state.filter}==\"ON\" && ${screen_config}==\"sCoPe\"\n"
                 "activate_profiles: display=low_cinema_filter_scope\n"
                 "[actions.flat_route]\non: profile.changed\n"
-                "when: ${state.lamp_level}==\"low\" && ${state.filter}==\"on\" && ${screen_config}==\"16x9\"\n"
+                "when: ${state.lamp_level}==\"LoW\" && ${state.filter}==\"ON\" && ${screen_config}==\"16x9\"\n"
                 "activate_profiles: display=low_cinema_filter_16x9\n";
             ConfigFile config; Assert::IsTrue(config.Load(fixture.path));
             for (const bool stateFirst : {false, true})
@@ -191,8 +191,8 @@ namespace VideoProcessorTest
                 Assert::AreEqual("low_cinema_filter_scope", result.snapshot->effectiveSelections.at("display").front().c_str());
                 Assert::AreEqual("reference", result.snapshot->effectiveSelections.at("color").front().c_str());
                 Assert::AreEqual("fill", result.snapshot->effectiveSelections.at("zoom").front().c_str());
-                Assert::AreEqual(size_t(1), result.actions.size());
-                route = result.actions.front();
+                Assert::IsTrue(result.actions.empty(), L"The causal action must not enqueue itself");
+                Assert::IsTrue(runtime.PrepareManualAction("scope_route", route, error));
                 Assert::IsTrue(runtime.ActivateProfiles(route, {}, result, error), std::wstring(error.begin(), error.end()).c_str());
                 Assert::IsFalse(result.changed);
                 Assert::IsTrue(result.actions.empty());
@@ -208,6 +208,9 @@ namespace VideoProcessorTest
                 choose("state.filter", "off");
                 Assert::IsTrue(result.actions.empty());
                 choose("viewport", "scope");
+                Assert::IsTrue(result.actions.empty());
+                Assert::IsTrue(runtime.SelectKey("F3", {}, result, error), std::wstring(error.begin(), error.end()).c_str());
+                Assert::AreEqual("high", result.snapshot->effectiveSelections.at("state.lamp_level").front().c_str());
                 Assert::IsTrue(result.actions.empty());
             }
         }
