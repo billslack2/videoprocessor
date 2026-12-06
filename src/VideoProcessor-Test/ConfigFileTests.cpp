@@ -99,6 +99,83 @@ namespace VideoProcessorTest
             Assert::AreEqual("low", restarted.GetSnapshot()->effectiveSelections.at("state.lamp").front().c_str());
         }
 
+        TEST_METHOD(RoutingActionsFollowStatesAndBothScreensInEitherOrder)
+        {
+            CachedConfigTestFile fixture;
+            std::ofstream(fixture.path) <<
+                "[general]\npersist_profile_selection: false\n"
+                "[state.lamp_level]\ndefault: high\n[state.lamp_level.low]\nlabel: Low\n[state.lamp_level.high]\nlabel: High\n"
+                "[state.filter]\ndefault: off\n[state.filter.off]\nlabel: Off\n[state.filter.on]\nlabel: On\n"
+                "[vprenderer.base]\nquality: high\n"
+                "[vprenderer.low_cinema_filter_scope]\nquality: high\n"
+                "[vprenderer.low_cinema_filter_16x9]\nquality: fast\n"
+                "[vprenderer.viewport.flat]\nlabel: 16x9\nscreen_aspect: 16:9\n"
+                "[vprenderer.viewport.scope]\nlabel: Scope\nscreen_aspect: 2.35:1\n"
+                "[vprenderer.color.reference]\nsdr_target_primaries: REC709\n"
+                "[vprenderer.zoom.fill]\ncrop_narrower_content_to_fill_screen: true\n"
+                "[actions.scope_route]\non: profile.changed\n"
+                "when: ${state.lamp_level}==\"low\" && ${state.filter}==\"on\" && ${screen_config}==\"Scope\"\n"
+                "activate_profiles: display=low_cinema_filter_scope\n"
+                "[actions.flat_route]\non: profile.changed\n"
+                "when: ${state.lamp_level}==\"low\" && ${state.filter}==\"on\" && ${screen_config}==\"16x9\"\n"
+                "activate_profiles: display=low_cinema_filter_16x9\n";
+            ConfigFile config; Assert::IsTrue(config.Load(fixture.path));
+            for (const bool stateFirst : {false, true})
+            {
+                std::string error; UnifiedProfileRuntime::Runtime runtime;
+                Assert::IsTrue(runtime.Initialize(config, {}, error), std::wstring(error.begin(), error.end()).c_str());
+                UnifiedProfileRuntime::SelectionResult result;
+                const auto choose = [&](const char* group, const char* value)
+                {
+                    Assert::IsTrue(runtime.SelectProfile(group, value, true, {}, result, error), std::wstring(error.begin(), error.end()).c_str());
+                };
+                if (stateFirst)
+                {
+                    choose("state.lamp_level", "low"); Assert::IsTrue(result.actions.empty());
+                    choose("state.filter", "on");
+                    Assert::AreEqual(size_t(1), result.actions.size());
+                    Assert::AreEqual("flat_route", result.actions.front().action.name.c_str());
+                    auto initialRoute = result.actions.front();
+                    Assert::IsTrue(runtime.ActivateProfiles(initialRoute, {}, result, error), std::wstring(error.begin(), error.end()).c_str());
+                    Assert::IsTrue(result.changed);
+                    Assert::AreEqual("low_cinema_filter_16x9", result.snapshot->effectiveSelections.at("display").front().c_str());
+                    choose("viewport", "scope");
+                }
+                else
+                {
+                    choose("viewport", "scope"); Assert::IsTrue(result.actions.empty());
+                    choose("state.filter", "on"); Assert::IsTrue(result.actions.empty());
+                    choose("state.lamp_level", "low");
+                }
+                Assert::AreEqual(size_t(1), result.actions.size());
+                Assert::AreEqual("scope_route", result.actions.front().action.name.c_str());
+                auto route = result.actions.front();
+                Assert::IsTrue(runtime.ActivateProfiles(route, {}, result, error), std::wstring(error.begin(), error.end()).c_str());
+                Assert::IsTrue(result.changed);
+                Assert::AreEqual("low_cinema_filter_scope", result.snapshot->effectiveSelections.at("display").front().c_str());
+                Assert::AreEqual("reference", result.snapshot->effectiveSelections.at("color").front().c_str());
+                Assert::AreEqual("fill", result.snapshot->effectiveSelections.at("zoom").front().c_str());
+                Assert::AreEqual(size_t(1), result.actions.size());
+                route = result.actions.front();
+                Assert::IsTrue(runtime.ActivateProfiles(route, {}, result, error), std::wstring(error.begin(), error.end()).c_str());
+                Assert::IsFalse(result.changed);
+                Assert::IsTrue(result.actions.empty());
+                choose("viewport", "flat");
+                Assert::AreEqual(size_t(1), result.actions.size());
+                Assert::AreEqual("flat_route", result.actions.front().action.name.c_str());
+                route = result.actions.front();
+                Assert::IsTrue(runtime.ActivateProfiles(route, {}, result, error), std::wstring(error.begin(), error.end()).c_str());
+                Assert::IsTrue(result.changed);
+                Assert::AreEqual("low_cinema_filter_16x9", result.snapshot->effectiveSelections.at("display").front().c_str());
+                Assert::AreEqual("reference", result.snapshot->effectiveSelections.at("color").front().c_str());
+                Assert::AreEqual("fill", result.snapshot->effectiveSelections.at("zoom").front().c_str());
+                choose("state.filter", "off");
+                Assert::IsTrue(result.actions.empty());
+                choose("viewport", "scope");
+                Assert::IsTrue(result.actions.empty());
+            }
+        }
+
         TEST_METHOD(NativeActionCyclesStopWithoutSuppressingFirstTransitions)
         {
             CachedConfigTestFile fixture;
