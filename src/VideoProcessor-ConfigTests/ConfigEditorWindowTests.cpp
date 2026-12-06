@@ -5237,6 +5237,14 @@ void testActionsStateEditingRoundTrip()
             if (events->item(i)->data(Qt::UserRole).toString() == "state.lamp_level.changed")
             { events->item(i)->setCheckState(Qt::Checked); foundState = true; }
         require(foundState, "New custom-state event was absent from the Actions catalog");
+        for (const char* group : { "input", "scaling", "motion", "display", "output_display", "color", "output", "viewport", "zoom", "subtitles", "queue", "lldv", "nls", "standard_shaders" })
+        {
+            const QString token = QStringLiteral("profile.") + QString::fromLatin1(group) + QStringLiteral(".changed");
+            bool found = false;
+            for (int i = 0; i < events->count(); ++i)
+                found |= events->item(i)->data(Qt::UserRole).toString() == token;
+            require(found, (QStringLiteral("Missing Actions event: ") + token).toStdString().c_str());
+        }
         requireControl<QCheckBox>(window, "config.actions.evaluate_at_startup")->setChecked(true);
         selectData(requireControl<QComboBox>(window, "config.actions.type"), "profiles");
         requireControl<QPushButton>(window, "config.actions.addTarget")->click();
