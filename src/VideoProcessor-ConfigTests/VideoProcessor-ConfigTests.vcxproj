@@ -54,6 +54,7 @@ copy /Y "$(QtRoot)\plugins\platforms\qoffscreen.dll" "$(TargetDir)platforms\qoff
     <ClCompile Include="..\VideoProcessor-ChartCore\ToneCurveModel.cpp" />
     <ClCompile Include="..\VideoProcessor-ChartCore\ToneCurveRuntime.cpp" />
     <ClCompile Include="..\VideoProcessor-Config\ConfigEditorWindow.cpp" />
+    <ClCompile Include="..\VideoProcessor-Config\ConfigEditorState.cpp" />
     <ClCompile Include="..\VideoProcessor-Config\VpTheme.cpp" />
     <ClCompile Include="..\VideoProcessor-ConfigCore\ConfigEditorCore.cpp" />
     <ClCompile Include="..\VideoProcessor-ConfigCore\ConfigurationRpcClient.cpp" />

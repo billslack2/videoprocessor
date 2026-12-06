@@ -8,6 +8,7 @@
 
 #include "ConfigEditorWindow.h"
 #include "ConfigWheelGuard.h"
+#include "ActionProfileTargets.h"
 #include "SettingsNavigationIcons.h"
 #include "DisplayMonitorInventory.h"
 #include "UpdatePanel.h"
@@ -311,6 +312,7 @@ QString effectCategory(const std::string& section)
     if (ConfigurationApplyPolicy::HasPrefix(normalized, "actions") ||
         ConfigurationApplyPolicy::HasPrefix(normalized, "event_actions"))
         return QStringLiteral("Actions");
+    if (ConfigurationApplyPolicy::HasPrefix(normalized, "state") || normalized == "profile_persistence") return QStringLiteral("State");
     if (normalized == "shortcuts") return QStringLiteral("Shortcuts");
     if (normalized == "logging") return QStringLiteral("Logging");
     if (normalized == "general" || normalized == "command_line" ||
@@ -1748,7 +1750,7 @@ void ConfigEditorWindow::selectPage(int index)
     if (!navigation_) return;
     const int navigationIndex = index == 4 || index == 11 || index == 13 ? 2 :
         index == 12 ? 3 :
-        index == 8 || index == 9 ? 8 : index;
+        index == statePageIndex_ ? 7 : index == 8 || index == 9 ? 8 : index;
     for (QAbstractButton* button : navigation_->findChildren<QAbstractButton*>())
     {
         const bool selected = button->property("pageIndex").isValid() &&
@@ -2844,6 +2846,11 @@ QString ConfigEditorWindow::value(const QString& section, const QString& key, co
     const std::string result = document_->Get(section.toStdString().c_str(), key.toStdString().c_str());
     if (result.empty()) return fallback;
     return QString::fromLocal8Bit(result.c_str());
+}
+
+bool ConfigEditorWindow::remembersSelection(const QString& group) const
+{
+    return configuredBooleanValue(value("profile_persistence", group, value("general", "persist_profile_selection", "true")), true);
 }
 
 QStringList ConfigEditorWindow::profileSections(const QString& root) const
@@ -4031,7 +4038,7 @@ bool ConfigEditorWindow::saveChanges()
     const QStringList shortcutRoots = {
         QStringLiteral("shortcuts"), QStringLiteral("queue"),
         QStringLiteral("lldv"), QStringLiteral("vprenderer"),
-        QStringLiteral("shader"), QStringLiteral("shaders") };
+        QStringLiteral("shader"), QStringLiteral("shaders"), QStringLiteral("state") };
     for (const QString& root : shortcutRoots)
     {
         for (const std::string& section : document_->SectionNamesWithPrefix(
@@ -4322,6 +4329,7 @@ QWidget* ConfigEditorWindow::createShell()
         QStringLiteral("Configure smooth motion and field-aware deinterlacing. Changes apply after renderer restart."),
         QStringLiteral("vprenderer.motion")));
     const int displayPageIndex = pages_->addWidget(createDisplayPage());
+    statePageIndex_ = pages_->addWidget(createStatePage());
     auto* navGroup = new QButtonGroup(root);
     navGroup->setExclusive(true);
     const auto addLeaf = [this, navLayout, navGroup](const QString& title, int page)
@@ -4337,7 +4345,7 @@ QWidget* ConfigEditorWindow::createShell()
     addLeaf(QStringLiteral("Queue"), 1);
     addLeaf(QStringLiteral("DV"), 5);
     QPushButton* shadersNavigation = addLeaf(QStringLiteral("Shaders"), 14);
-    addLeaf(QStringLiteral("Actions"), 7);
+    auto* actionsNavigation = addLeaf(QStringLiteral("Actions"), 7);
     QPushButton* shortcutsNavigation = addLeaf(QStringLiteral("Shortcuts"), 15);
     addLeaf(QStringLiteral("Logs"), 10);
     navLayout->addSpacing(8);
@@ -4388,9 +4396,14 @@ QWidget* ConfigEditorWindow::createShell()
         sectionTabs->setVisible(!entries.empty());
     };
     const auto updateSectionTabs = [showSectionTabs, shadersNavigation,
-        shortcutsNavigation, vpNavigation, directShowNavigation](int page)
+        shortcutsNavigation, vpNavigation, directShowNavigation, actionsNavigation, this](int page)
     {
-        if (page == 8 || page == 9 || page == 14)
+        if (page == 7 || page == statePageIndex_)
+        {
+            actionsNavigation->setChecked(true);
+            showSectionTabs({ { tr("Actions"), 7 }, { tr("State"), statePageIndex_ } }, page);
+        }
+        else if (page == 8 || page == 9 || page == 14)
         {
             shadersNavigation->setChecked(true);
             showSectionTabs({ { QStringLiteral("Setup"), 14 },
@@ -10342,6 +10355,10 @@ QWidget* ConfigEditorWindow::createActionsPage()
     detailLayout->addWidget(fieldWithHelp(QStringLiteral("Run on these events"), events,
         QStringLiteral("Choose one or more moments that may trigger this action. Nothing is selected for a new action; hover an entry for details.")));
 
+    auto* startup = new QCheckBox(tr("Also evaluate at startup"));
+    startup->setObjectName("config.actions.evaluate_at_startup");
+    detailLayout->addWidget(startup);
+
     auto* rule = new QPlainTextEdit;
     rule->setObjectName(QStringLiteral("config.actions.when"));
     rule->setMinimumHeight(72);
@@ -10351,11 +10368,19 @@ QWidget* ConfigEditorWindow::createActionsPage()
     detailLayout->addWidget(fieldWithHelp(QStringLiteral("Only run when (optional)"), rule,
         QStringLiteral("Leave blank to run for every selected event, or add a condition such as ${eotf} == \"PQ\". For Screen Config actions, use its visible name: ${screen_config} == \"Scope\".")));
 
+    auto* actionType = new QComboBox;
+    actionType->setObjectName("config.actions.type");
+    actionType->addItem(tr("Run command"), "command");
+    actionType->addItem(tr("Activate profiles"), "profiles");
+    detailLayout->addWidget(fieldWithHelp(tr("Action type"), actionType, {}));
+    auto* targets = new ActionProfileTargets([this]{ return profileChoiceGroups(); });
     auto* command = new QLineEdit;
     command->setObjectName(QStringLiteral("config.actions.run"));
     command->setPlaceholderText(QStringLiteral("C:\\Tools\\action.cmd argument"));
-    detailLayout->addWidget(fieldWithHelp(QStringLiteral("Command line"), command,
-        QStringLiteral("Required only when enabled. Begin with an .exe, .bat, or .cmd path; arguments may use supported ${variable} placeholders.")));
+    auto* commandField = fieldWithHelp(tr("Command line"), command,
+        tr("Begin with an .exe, .bat, or .cmd path. Arguments may use supported variables."));
+    detailLayout->addWidget(commandField);
+    detailLayout->addWidget(targets);
     detailLayout->addStretch();
     detailStack->addWidget(detail);
 
@@ -10374,7 +10399,7 @@ QWidget* ConfigEditorWindow::createActionsPage()
     };
 
     auto loadDetails = [this, state, list, remove, detailStack, selectedTitle, name, enabled,
-        rendererTarget, coalesceRole, delaySeconds, events, rule, command](QListWidgetItem* current)
+        rendererTarget, coalesceRole, delaySeconds, events, rule, command, actionType, startup, targets, commandField](QListWidgetItem* current)
     {
         state->loading = true;
         state->section = current ? current->data(Qt::UserRole).toString() : QString();
@@ -10413,7 +10438,36 @@ QWidget* ConfigEditorWindow::createActionsPage()
             if (!validDelay) configuredDelay = 5;
         }
         delaySeconds->setValue(qBound(0, configuredDelay, 30));
+        const QString targetList = value(state->section, "activate_profiles");
+        size_t line, start, end;
+        const bool activate = document_->Find(state->section.toStdString(), "activate_profiles", line, start, end);
+        if (activate && value(state->section, "delay_seconds").isEmpty()) delaySeconds->setValue(0);
+        actionType->setCurrentIndex(activate ? 1 : 0);
+        targets->load(targetList);
+        targets->setVisible(activate);
+        commandField->setVisible(!activate);
+        startup->setChecked(configuredBooleanValue(value(state->section, "evaluate_at_startup"), false));
+        for (int index = events->count()-1; index>=0; --index)
+            if (events->item(index)->data(Qt::UserRole+1).toBool()) delete events->takeItem(index);
+        auto addDynamic = [events](const QString& token, const QString& label)
+        {
+            auto* item = new QListWidgetItem(label, events);
+            item->setData(Qt::UserRole, token);
+            item->setData(Qt::UserRole+1, true);
+            item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+            item->setCheckState(Qt::Unchecked);
+        };
+        for (const auto& group : profileSections("state"))
+            if (group.contains('.')) addDynamic(group.toLower()+".changed", tr("%1 changed").arg(value(group, "label", group.mid(6))));
         const QStringList configuredEvents = value(state->section, QStringLiteral("on")).split(u',', Qt::SkipEmptyParts);
+        // Keep unrecognized configured events editable, including references to removed states.
+        for (const auto& configured : configuredEvents)
+        {
+            bool known = false;
+            for (int i=0; i<events->count(); ++i)
+                if (events->item(i)->data(Qt::UserRole).toString().compare(configured.trimmed(), Qt::CaseInsensitive)==0) { known=true; break; }
+            if (!known) addDynamic(configured.trimmed(), configured.trimmed());
+        }
         QListWidgetItem* firstChecked = nullptr;
         for (int index = 0; index < events->count(); ++index)
         {
@@ -10459,6 +10513,47 @@ QWidget* ConfigEditorWindow::createActionsPage()
 
     connect(list, &QListWidget::currentItemChanged, this,
         [loadDetails](QListWidgetItem* current) { loadDetails(current); });
+    connect(pages_, &QStackedWidget::currentChanged, list, [loadDetails,list](int page)
+    {
+        if (page==7) loadDetails(list->currentItem());
+    });
+    targets->edited = [this, state](const QString& selection)
+    {
+        if (state->loading || state->section.isEmpty()) return;
+        document_->SetKnown(state->section.toStdString(), "activate_profiles", selection.toStdString());
+        markDirty();
+    };
+    connect(actionType, qOverload<int>(&QComboBox::currentIndexChanged), actionType, [=](int index)
+    {
+        if (state->loading || state->section.isEmpty()) return;
+        const auto section = state->section.toStdString();
+        commandField->setVisible(index==0);
+        targets->setVisible(index==1);
+        if (index==1)
+        {
+            document_->RemoveKnown(section, "run");
+            if (targets->value().isEmpty()) targets->appendFirstAvailable();
+            document_->SetKnown(section, "activate_profiles", targets->value().toStdString());
+        }
+        else
+        {
+            document_->RemoveKnown(section, "activate_profiles");
+            if (!command->text().isEmpty()) document_->SetKnown(section, "run", command->text().toStdString());
+        }
+        if (value(state->section, "delay_seconds").isEmpty())
+        {
+            const QSignalBlocker blocker(delaySeconds);
+            delaySeconds->setValue(index==1 ? 0 : value("general","event_action_delay_seconds","5").toInt());
+        }
+        markDirty();
+    });
+    connect(startup, &QCheckBox::toggled, startup, [this, state](bool checked)
+    {
+        if (state->loading || state->section.isEmpty()) return;
+        if (checked) document_->SetKnown(state->section.toStdString(), "evaluate_at_startup", "true");
+        else document_->RemoveKnown(state->section.toStdString(), "evaluate_at_startup");
+        markDirty();
+    });
     connect(enabled, &QCheckBox::toggled, this, [this, state](bool checked)
     {
         if (state->loading || state->section.isEmpty()) return;
@@ -10595,9 +10690,9 @@ QWidget* ConfigEditorWindow::createActionsPage()
     splitter->addWidget(createCard(QStringLiteral("Actions"),
         QStringLiteral("Actions have no default or priority. Disabled actions are retained as drafts."), listContent));
     splitter->addWidget(createCard(QStringLiteral("Action details"),
-        QStringLiteral("Choose where and when an action runs, plus the command to start."), detailStack));
+        QStringLiteral("Choose when an action runs and which command or profiles it activates."), detailStack));
     return createPage(QStringLiteral("Actions"),
-        QStringLiteral("Run external commands when selected VideoProcessor events occur."), splitter);
+        QStringLiteral("Run commands or activate profiles when selected VideoProcessor events occur."), splitter);
 }
 
 QWidget* ConfigEditorWindow::createLogsPage()
