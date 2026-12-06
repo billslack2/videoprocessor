@@ -99,6 +99,9 @@ extern "C" {
 #define VP_SOURCE_STATE_EXACT_SIGNAL    (1u << 0)   /* the plugin generates
                                                        this signal exactly: VP takes it as
                                                        declared, no LLDV or Dolby Vision tunnel */
+#define VP_SOURCE_STATE_RAW_OUTPUT      (1u << 1)   /* with EXACT_SIGNAL
+                                                       only: the codes go out unprocessed, else
+                                                       black (R10L, output size, limited range) */
 #define VP_SOURCE_STATE_NATIVE_RASTER   (1u << 2)   /* show the frames
                                                        1:1: Screen and Zoom profiles set
                                                        aside while set; nothing is saved */

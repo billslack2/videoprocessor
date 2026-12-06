@@ -79,6 +79,7 @@ static UINT vpUpdateExitMessage = RegisterWindowMessageW(L"VideoProcessor.Update
 #include <source_plugin/PatgenTargetNits.h>
 #include <source_plugin/PatgenNoCrop.h>
 #include <source_plugin/PatgenChartShowing.h>
+#include <source_plugin/PatgenRawOutput.h>
 #include <MainConfigSchema.h>
 #include <UnifiedProfileRuntime.h>
 
@@ -3182,6 +3183,16 @@ ConfigurationRpcProtocol::Frame CVideoProcessorDlg::HandleConfigurationRpc(
 			}
 			// The page's live boxes: OK for on, refused with the box's off text for off.
 			if (const char* offText = PatgenRawOutput::OffTextFor(command))
+			{
+				if (PatgenRawOutput::IsOff(result))
+					return ConfigurationRpcError(operation, offText);
+				if (!PatgenRawOutput::IsOn(result))
+					return ConfigurationRpcError(operation,
+						"The pattern generator did not answer " + command + " (" + std::to_string(result) + ").");
+				Frame response;
+				response.operation = static_cast<uint16_t>(operation | ResponseFlag);
+				return response;
+			}
 			if (result != 0)
 				return ConfigurationRpcError(operation, "The pattern generator refused \"" + command +
 					"\" (" + std::to_string(result) + "); vp.log says why.");

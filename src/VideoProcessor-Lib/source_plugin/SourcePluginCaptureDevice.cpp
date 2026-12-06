@@ -648,6 +648,10 @@ void SourcePluginCaptureDevice::SendVideoState()
 		videoState->colorspace = colorspace;
 		// A plugin that does not fill the flags leaves them as VP zeroed them.
 		videoState->exactSignal = (state.flags & VP_SOURCE_STATE_EXACT_SIGNAL) != 0;
+		// Raw output only with the exact-signal flag, carrying the source's
+		// own depth; the renderer refuses (black) what it cannot copy.
+		videoState->rawOutputBits = videoState->exactSignal &&
+			(state.flags & VP_SOURCE_STATE_RAW_OUTPUT) != 0 ? bitDepth : 0;
 		// Shown 1:1: the main window reads it with this state.
 		m_nativeRaster.store((state.flags & VP_SOURCE_STATE_NATIVE_RASTER) != 0,
 			std::memory_order_release);
