@@ -9001,8 +9001,20 @@ int main(int argc, char** argv)
         QStringLiteral("--test"))
         testNameFilter = QString::fromLocal8Bit(argv[2]);
     QApplication application(argc, argv);
-    if (!qEnvironmentVariable("VP_CONFIG_REVIEW_IMAGES").isEmpty())
-        QFontDatabase::addApplicationFont(QStringLiteral("C:/Windows/Fonts/segoeui.ttf"));
+    // The offscreen platform does not enumerate Windows fonts. Use the same
+    // typeface as the editor so layout checks measure real glyphs and widths.
+    if (application.platformName() == QStringLiteral("offscreen") ||
+        !qEnvironmentVariable("VP_CONFIG_REVIEW_IMAGES").isEmpty())
+    {
+        const QString fontPath = QDir(qEnvironmentVariable("WINDIR",
+            QStringLiteral("C:/Windows"))).filePath(QStringLiteral("Fonts/segoeui.ttf"));
+        if (QFontDatabase::addApplicationFont(fontPath) < 0)
+        {
+            std::cerr << "Cannot load Segoe UI for Config layout tests: "
+                << fontPath.toStdString() << std::endl;
+            return 1;
+        }
+    }
     QApplication::setStyle(VpTheme::CreateStyle());
     application.setStyleSheet(VpTheme::StyleSheet());
     int failures = 0;
