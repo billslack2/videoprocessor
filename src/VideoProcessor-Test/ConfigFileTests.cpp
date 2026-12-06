@@ -99,6 +99,54 @@ namespace VideoProcessorTest
             Assert::AreEqual("low", restarted.GetSnapshot()->effectiveSelections.at("state.lamp").front().c_str());
         }
 
+        TEST_METHOD(DisplayActionPreservesCommittedSourceUntilGenuineRefresh)
+        {
+            CachedConfigTestFile fixture;
+            std::ofstream(fixture.path) <<
+                "[general]\npersist_profile_selection: false\n"
+                "[vprenderer.base]\nquality: high\n[vprenderer.cinema]\nquality: fast\n"
+                "[vprenderer.viewport.flat]\nscreen_aspect: 16:9\n"
+                "[vprenderer.viewport.scope]\nwhen: $eotf==\"pq\"\nscreen_aspect: 2.35:1\n"
+                "[vprenderer.color.base]\nsdr_target_primaries: REC709\n"
+                "[vprenderer.color.hdr]\nwhen: $eotf==\"pq\"\nsdr_target_primaries: BT2020\n"
+                "[vprenderer.zoom.base]\ncrop_narrower_content_to_fill_screen: false\n"
+                "[vprenderer.zoom.hdr]\nwhen: $eotf==\"pq\"\ncrop_narrower_content_to_fill_screen: true\n"
+                "[actions.cinema]\non: renderer.ready\nactivate_profiles: display=cinema\n";
+            ConfigFile config; Assert::IsTrue(config.Load(fixture.path));
+            const auto makeSource = [](const char* eotf)
+            {
+                return [eotf](const std::string& name, std::string& value)
+                { if (name != "eotf") return false; value = eotf; return true; };
+            };
+            for (const bool stale : {false, true})
+            {
+                std::string error; UnifiedProfileRuntime::Runtime runtime;
+                Assert::IsTrue(runtime.Initialize(config, makeSource("pq"), error), std::wstring(error.begin(), error.end()).c_str());
+                const auto before = runtime.GetSnapshot();
+                Assert::AreEqual("scope", before->effectiveSelections.at("viewport").front().c_str());
+                Assert::AreEqual("hdr", before->effectiveSelections.at("color").front().c_str());
+                Assert::AreEqual("hdr", before->effectiveSelections.at("zoom").front().c_str());
+                UnifiedProfileRuntime::ActionInvocation invocation;
+                Assert::IsTrue(runtime.PrepareManualAction("cinema", invocation, error));
+                UnifiedProfileRuntime::SelectionResult result;
+                DisplayRuleExpression::ValueLookup pendingSource;
+                if (stale) pendingSource = makeSource("sdr");
+                Assert::IsTrue(runtime.ActivateProfiles(invocation, pendingSource, result, error), std::wstring(error.begin(), error.end()).c_str());
+                Assert::IsTrue(result.changed);
+                Assert::AreEqual("cinema", result.snapshot->effectiveSelections.at("display").front().c_str());
+                for (const char* group : {"viewport", "color", "zoom"})
+                    Assert::AreEqual(before->effectiveSelections.at(group).front(), result.snapshot->effectiveSelections.at(group).front());
+                std::string eotf;
+                Assert::IsTrue(result.snapshot->LookupVariable("eotf", eotf));
+                Assert::AreEqual("pq", eotf.c_str());
+                UnifiedProfileRuntime::RefreshResult refresh;
+                Assert::IsTrue(runtime.Refresh(makeSource("sdr"), refresh, error), std::wstring(error.begin(), error.end()).c_str());
+                Assert::IsTrue(refresh.changed);
+                Assert::AreEqual("flat", refresh.snapshot->effectiveSelections.at("viewport").front().c_str());
+                Assert::AreEqual("cinema", refresh.snapshot->effectiveSelections.at("display").front().c_str());
+            }
+        }
+
         TEST_METHOD(StateOnlyAutoValueAndMissingSourcePreserveBuiltInProfiles)
         {
             CachedConfigTestFile minimal;
