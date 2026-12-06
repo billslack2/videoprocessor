@@ -432,6 +432,58 @@ Result Measure(int width,int height,int nominalBlack,Read read,Allow allow,
                 PixelReader<Read>::hasChroma;
         }
     }
+    // A rejected perpendicular pair can still locate the margins of an
+    // inset graphic. Check for current picture crossing the remaining
+    // candidate boundary on both of those margins before treating it as matte.
+    // This can veto an axis, but it cannot grant full-raster authority.
+    for (int axis = 0; axis < 2 && !failed; ++axis) {
+        const int acrossAxis = 1 - axis;
+        if (!accepted[axis] || !out.exteriorPictureConflict[acrossAxis])
+            continue;
+        const int across = axis == 1 ? width : height;
+        const int extent = axis == 1 ? height : width;
+        constexpr int lanes = 32;
+        const int nearFlank = out.edges[acrossAxis].depth;
+        const int farFlank = out.edges[acrossAxis + 2].depth;
+        if (nearFlank < lanes || farFlank < lanes)
+            continue;
+        for (int side : {axis, axis + 2}) {
+            const auto& edge = out.edges[side];
+            const int boundary = side < 2 ? edge.depth : extent - edge.depth;
+            constexpr int offsets[] = {2, 6, 12};
+            if (boundary < offsets[2] || extent - boundary < offsets[2])
+                continue;
+            const double visible = edge.matte + (std::max)(20.0, 2 * edge.noise);
+            const auto crossesFlank = [&](int flank, bool fromFarSide) {
+                bool preceding = false;
+                for (int lane = 0; lane < lanes && !failed; ++lane) {
+                    const int position = (2 * lane + 1) * flank / (2 * lanes);
+                    const int a = fromFarSide ? across - 1 - position : position;
+                    int continuing = 0;
+                    for (int offset : offsets) {
+                        const int beforeEdge = boundary - offset;
+                        const int afterEdge = boundary + offset - 1;
+                        const int before = pixel(axis == 1 ? a : beforeEdge, axis == 1 ? beforeEdge : a);
+                        const int after = pixel(axis == 1 ? a : afterEdge, axis == 1 ? afterEdge : a);
+                        if ((std::min)(before, after) > visible && std::abs(before - after) <= 24)
+                            ++continuing;
+                    }
+                    const bool current = continuing >= 2;
+                    if (current && preceding)
+                        return true;
+                    preceding = current;
+                }
+                return false;
+            };
+            if (!crossesFlank(nearFlank, false) || !crossesFlank(farFlank, true))
+                continue;
+            accepted[axis] = false;
+            out.acceptedPairAttempt[axis] = 0;
+            out.opposingMatteQualified[axis] = false;
+            out.exteriorPictureConflict[axis] = exteriorConflict = true;
+            break;
+        }
+    }
     out.fullScore=*std::min_element(fullSupport.begin(),fullSupport.end());
     if (!failed && !accepted[0] && !accepted[1]) {
         int supportedEdges = 0;

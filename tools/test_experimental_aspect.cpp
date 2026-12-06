@@ -69,8 +69,43 @@ static void CheckDarkPictureEntry() {
     }
 }
 
+static void CheckInsetGraphicMargins() {
+    constexpr int width = 3840, height = 2160;
+    constexpr int left = 264, top = 330, right = width - left, bottom = 1808;
+    for (int crossingFlanks : {0, 1, 2}) {
+        for (int matte : {64, 84, 92}) {
+            const auto measured = Measure(width, height, 64, [&](int x, int y, Pixel& pixel) {
+                const bool insetWidth = x >= left && x < right;
+                const bool insetHeight = y >= top && y < bottom;
+                const int sideDepth = (std::min)(x, width - 1 - x);
+                const bool continues = crossingFlanks == 2 || (crossingFlanks == 1 && x < left);
+                int luma = matte;
+                if (insetWidth && insetHeight)
+                    luma = 320 + (x / 32) % 4 * 24;
+                if ((continues || insetHeight) && std::abs(y - bottom) < 24 &&
+                    sideDepth >= 24 && sideDepth < 76)
+                    luma = matte + 56;
+                // The first exterior check rejects the graphic's side edges.
+                // Its dark upper and lower fields can still look like bars.
+                pixel = {luma, !insetWidth && insetHeight ? 540 : 512, 512};
+                return true;
+            }, [] { return true; });
+            const bool rejectVertical = crossingFlanks == 2;
+            check(measured.complete && measured.exteriorPictureConflict[0] &&
+                    measured.exteriorPictureConflict[1] == rejectVertical &&
+                    (rejectVertical
+                        ? measured.kind == Kind::Unknown && !measured.fullExtentQualified
+                        : measured.kind == Kind::Bars && measured.left == 0 && measured.right == width &&
+                            measured.top == top && measured.bottom == bottom),
+                rejectVertical ? "picture crossing at both margins vetoes the inset graphic crop"
+                               : "genuine Scope bars survive rejected side edges and isolated margin detail");
+        }
+    }
+}
+
 int main(){
  CheckDarkPictureEntry();
+ CheckInsetGraphicMargins();
  auto a=scene(3840,2160,0,277,0,277,true,true);
  dump(a);check(a.kind==Kind::Bars&&a.top==277&&a.bottom==1883&&a.left==0&&a.right==3840,"dirty scope with bottom captions and unsnapped ratio");
  auto b=scene(1920,1080,240,0,240,0);
