@@ -31,6 +31,10 @@ namespace SourcePluginBackend
 	// key and Config's Patterns page find it by this.
 	constexpr const char* PATTERN_SECTION = "pattern";
 
+	// True if the device is a source plugin's input asking for its frames
+	// 1:1 (VP_SOURCE_STATE_NATIVE_RASTER).
+	bool SourcePluginNativeRaster(ACaptureDevice* device);
+
 	// GUI thread. False if the device is not a source plugin; a command the
 	// plugin rejects is logged and still returns true, its result in result.
 	bool SendSourcePluginCommand(ACaptureDevice* device, const char* commandUtf8,

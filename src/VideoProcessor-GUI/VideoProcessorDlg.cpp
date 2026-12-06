@@ -77,6 +77,7 @@ static UINT vpUpdateExitMessage = RegisterWindowMessageW(L"VideoProcessor.Update
 #include <RendererProfileConfig.h>
 #include <source_plugin/PatgenSdrGamma.h>
 #include <source_plugin/PatgenTargetNits.h>
+#include <source_plugin/PatgenNoCrop.h>
 #include <source_plugin/PatgenChartShowing.h>
 #include <MainConfigSchema.h>
 #include <UnifiedProfileRuntime.h>
@@ -2085,6 +2086,7 @@ BEGIN_MESSAGE_MAP(CVideoProcessorDlg, CDialog)
 	ON_MESSAGE(WM_MESSAGE_RENDERER_RESTART_REQUIRED, &CVideoProcessorDlg::OnMessageRendererRestartRequired)
 	ON_MESSAGE(WM_MESSAGE_RENDERER_QUEUE_CONTRACT_CHANGED, &CVideoProcessorDlg::OnMessageRendererQueueContractChanged)
 	ON_MESSAGE(WM_MESSAGE_CONFIGURATION_RPC_REQUEST, &CVideoProcessorDlg::OnConfigurationRpcRequest)
+	ON_MESSAGE(WM_MESSAGE_SOURCE_NATIVE_RASTER, &CVideoProcessorDlg::OnSourceNativeRaster)
 	ON_MESSAGE(WM_MODERN_OPERATOR_ACTION, &CVideoProcessorDlg::OnMessageModernOperatorAction)
 
 	// Command handlers (from accelerator)
@@ -3058,6 +3060,16 @@ LRESULT CVideoProcessorDlg::OnConfigurationRpcRequest(WPARAM id, LPARAM)
 	return 0;
 }
 
+// A source plugin's 1:1 request, on or off: Screen and Zoom set aside as for a
+// native-raster chart.
+LRESULT CVideoProcessorDlg::OnSourceNativeRaster(WPARAM on, LPARAM)
+{
+	m_sourceNativeRaster = on != 0 && m_captureDevice &&
+		SourcePluginBackend::SourcePluginNativeRaster(m_captureDevice);
+	UpdatePatgenNoCrop(m_sourceNativeRaster ? "the source asks for 1:1" : "the source no longer asks for 1:1");
+	return 0;
+}
+
 ConfigurationRpcProtocol::Frame CVideoProcessorDlg::HandleConfigurationRpc(
 	const Frame& request)
 {
@@ -3132,6 +3144,18 @@ ConfigurationRpcProtocol::Frame CVideoProcessorDlg::HandleConfigurationRpc(
 		// "pattern.<command>" goes to the pattern generator as "<command>".
 		if (name.rfind("pattern.", 0) == 0)
 		{
+			const std::string command = name.substr(8);
+			// The "Crop exactly to the chart" switch is VP's own
+			// (PatgenNoCrop.h), kept with or without the generator's input.
+			bool exactCrop = false;
+			if (PatgenNoCrop::ParseCommand(command, exactCrop))
+			{
+				m_patgenExactCropWanted = exactCrop;
+				UpdatePatgenNoCrop(exactCrop ? "switch on" : "switch off");
+				Frame response;
+				response.operation = static_cast<uint16_t>(operation | ResponseFlag);
+				return response;
+			}
 			if (!SourcePluginBackend::IsSourcePluginSection(m_captureDevice,
 				SourcePluginBackend::PATTERN_SECTION))
 				return ConfigurationRpcError(operation, PatgenLiveSave::NotActiveInput);
@@ -3143,6 +3167,7 @@ ConfigurationRpcProtocol::Frame CVideoProcessorDlg::HandleConfigurationRpc(
 				if (PatgenChartShowing::ColourSpaceHasTheScreen(result))
 				{
 					// ColourSpace's patches are never measured through a
+					// chart's crop or set-aside.
 					if (!m_patgenCropRatio.empty() || m_patgenOneToOneChart)
 					{
 						m_patgenCropRatio.clear();
@@ -3155,9 +3180,31 @@ ConfigurationRpcProtocol::Frame CVideoProcessorDlg::HandleConfigurationRpc(
 				response.operation = static_cast<uint16_t>(operation | ResponseFlag);
 				return response;
 			}
+			// The page's live boxes: OK for on, refused with the box's off text for off.
+			if (const char* offText = PatgenRawOutput::OffTextFor(command))
 			if (result != 0)
 				return ConfigurationRpcError(operation, "The pattern generator refused \"" + command +
 					"\" (" + std::to_string(result) + "); vp.log says why.");
+			std::string chartId;
+			if (PatgenNoCrop::ParseChart(command, chartId))
+			{
+				// An aspect chart's ratio comes from the generator; a chart
+				// it cannot answer for gets no crop.
+				m_patgenCropRatio.clear();
+				if (PatgenNoCrop::IsAspectChart(chartId))
+				{
+					int32_t answer = 0;
+					SourcePluginBackend::SendSourcePluginCommand(m_captureDevice,
+						PatgenNoCrop::RatioQuery(chartId).c_str(), &answer);
+					if (!PatgenNoCrop::RatioText(answer, m_patgenCropRatio))
+						DebugLog::Log("PATGEN crop exactly to the chart: no ratio for %s (%d); not cropped",
+							chartId.c_str(), static_cast<int>(answer));
+				}
+				// A native-raster chart is shown 1:1, no switch.
+				m_patgenOneToOneChart = PatgenNoCrop::IsOneToOneChart(chartId);
+				UpdatePatgenNoCrop(m_patgenOneToOneChart ? "native-raster chart" :
+					m_patgenCropRatio.empty() ? "other chart" : "aspect chart");
+			}
 			Frame response;
 			response.operation = static_cast<uint16_t>(operation | ResponseFlag);
 			return response;
@@ -6257,6 +6304,11 @@ LRESULT CVideoProcessorDlg::OnMessageCaptureDeviceVideoStateChange(WPARAM wParam
 		IsNewLldvModeSelected();
 
 	m_captureDeviceVideoState = videoState;
+	// A source plugin's 1:1 request (VP_SOURCE_STATE_NATIVE_RASTER) changed with this state:
+	// applied after this state is (OnSourceNativeRaster).
+	if ((videoState->valid && SourcePluginBackend::SourcePluginNativeRaster(m_captureDevice)) !=
+		m_sourceNativeRaster)
+		PostMessage(WM_MESSAGE_SOURCE_NATIVE_RASTER, m_sourceNativeRaster ? 0 : 1, 0);
 	const bool newLldvJustConfirmed = UpdateNewLldvCandidate();
 	const bool newLldvWasCleared =
 		wasNewLldvEffective && !m_newLldvCandidateConfirmed;
@@ -9352,6 +9404,15 @@ void CVideoProcessorDlg::CaptureRemove()
 	assert(m_rendererState == RendererState::RENDERSTATE_UNKNOWN ||
 		   m_rendererState == RendererState::RENDERSTATE_FAILED);
 
+	// The same restart keeps the generator's chart, shown again at its next start.
+	bool patgenChartKept = false;
+	if (lowLatencyStop == PatgenLowLatency::Event::InputRestarted &&
+		SourcePluginBackend::IsSourcePluginSection(m_captureDevice, SourcePluginBackend::PATTERN_SECTION))
+	{
+		int32_t result = -1;
+		SourcePluginBackend::SendSourcePluginCommand(m_captureDevice, PatgenNoCrop::KeepChartCommand, &result);
+		patgenChartKept = result == 0;
+	}
 	m_captureDeviceState = CaptureDeviceState::CAPTUREDEVICESTATE_UNKNOWN;
 	// The generator's run ends with its device: a restarted generator has lost
 	// what VP told it.
@@ -9368,6 +9429,27 @@ void CVideoProcessorDlg::CaptureRemove()
 	m_captureDevice->SetCallbackHandler(nullptr);
 	m_captureDevice.Release();
 	m_captureDevice = nullptr;
+
+	// The generator's chart ends with its input. One kept through a restart
+	// keeps its crop and 1:1 for the next renderer; a source's 1:1 request ends.
+	const bool oneToOneKept = patgenChartKept && m_patgenOneToOneChart;
+	if (!m_patgenExactCrop.empty() && patgenChartKept)
+		DebugLog::Log("PATGEN crop exactly to the chart: kept at %s, the input restarts with its chart",
+			m_patgenExactCrop.c_str());
+	else if (!m_patgenExactCrop.empty())
+		DebugLog::Log("PATGEN crop exactly to the chart: off, the input stopped; zoom and crop restored");
+	if (oneToOneKept)
+		DebugLog::Log("PATGEN 1:1 chart: on, kept, the input restarts with its chart; the next renderer starts 1:1");
+	else if (m_patgenOneToOne)
+		DebugLog::Log("PATGEN 1:1 chart: off, the input stopped; viewport and zoom restored");
+	if (!patgenChartKept)
+	{
+		m_patgenCropRatio.clear();
+		m_patgenExactCrop.clear();
+		m_patgenOneToOneChart = false;
+	}
+	m_patgenOneToOne = oneToOneKept;
+	m_sourceNativeRaster = false;
 
 	m_desiredCaptureInputId = INVALID_CAPTURE_INPUT_ID;
 	m_currentCaptureInputId = INVALID_CAPTURE_INPUT_ID;
@@ -12969,9 +13051,45 @@ void CVideoProcessorDlg::ApplyUnifiedProfileSnapshot(
 	CString activeState;
 	bool rendererRestartRequired = false;
 	bool liveResetRequired = false;
+	// "Crop exactly to the chart" (PatgenNoCrop.h): the runtime's snapshot and
+	// the file are untouched.
+	UnifiedProfileRuntime::Snapshot exactCrop;
+	const bool cropping = !m_patgenOneToOne && !m_patgenExactCrop.empty() && snapshot->configuration;
+	// A native-raster chart: Screen and Zoom both set aside, pixel for pixel.
+	if (m_patgenOneToOne)
+	{
+		exactCrop = *snapshot;
+		PatgenNoCrop::SetAside(exactCrop.effectiveSelections);
+		const uint64_t viewportGeneration = exactCrop.viewport.generation;
+		exactCrop.viewport = RendererProfileConfig::ResolvedViewport();
+		exactCrop.viewport.profile = PatgenNoCrop::SetAsideName;
+		exactCrop.viewport.zoomProfile = PatgenNoCrop::SetAsideName;
+		exactCrop.viewport.generation = viewportGeneration;
+	}
+	else if (cropping)
+	{
+		exactCrop = *snapshot;
+		const ConfigFile& file = *snapshot->configuration;
+		auto copy = std::make_shared<ConfigFile>(file);
+		const std::string zoom = PatgenNoCrop::CropExactly(*copy,
+			RendererProfileConfig::IsTargetModel(file), exactCrop.effectiveSelections, m_patgenExactCrop);
+		exactCrop.configuration = copy;
+		exactCrop.viewport.zoomProfile = zoom.substr(zoom.rfind('.') + 1);
+		exactCrop.viewport.automaticCrop = false;
+		exactCrop.viewport.cropNarrowerContentToFillScreen = false;
+		exactCrop.viewport.cropWiderContentToFillScreen = false;
+		std::string ratioError;
+		exactCrop.viewport.hasFixedCropAspect = AspectRatioParser::Parse(
+			m_patgenExactCrop, 1.0, 4.0, exactCrop.viewport.fixedCropAspect, ratioError);
+		DebugLog::Log("PATGEN crop exactly to the chart: [%s] fixed_crop_aspect %s, automatic crop off, "
+			"selected in place of zoom profile '%s'; screen profile '%s' as configured",
+			zoom.c_str(), m_patgenExactCrop.c_str(), snapshot->viewport.zoomProfile.c_str(),
+			snapshot->viewport.profile.c_str());
+	}
 	if (!m_videoRenderer->ApplyApplicationState(
 		*snapshot, activeState, rendererRestartRequired, liveResetRequired))
 		return;
+		cropping || m_patgenOneToOne ? exactCrop : *snapshot, activeState, rendererRestartRequired, liveResetRequired))
 	rendererRestartRequired = rendererRestartRequired || shaderRestartRequired;
 
 	DebugLog::Log("Applied unified profile state: %s",
@@ -16019,6 +16137,25 @@ void CVideoProcessorDlg::PollAspectRatioOsd()
 			pixels.data(), pixels.size(), width, height, stride);
 }
 
+// Config's "Crop exactly to the chart": an aspect chart Config picked, at its ratio.
+// 1:1: a native-raster chart, switch or not, or any source plugin that asks for it.
+void CVideoProcessorDlg::UpdatePatgenNoCrop(const char* reason)
+{
+	const bool generator =
+		SourcePluginBackend::IsSourcePluginSection(m_captureDevice, SourcePluginBackend::PATTERN_SECTION);
+	const bool on = generator && m_patgenExactCropWanted && !m_patgenCropRatio.empty();
+	const std::string ratio = on ? m_patgenCropRatio : std::string();
+	const bool oneToOne = (generator && m_patgenOneToOneChart) || m_sourceNativeRaster;
+	if (ratio == m_patgenExactCrop && oneToOne == m_patgenOneToOne)
+		return;
+	if (ratio != m_patgenExactCrop)
+		DebugLog::Log("PATGEN crop exactly to the chart: %s%s (%s)",
+			on ? "on at " : "off, zoom and crop restored", ratio.c_str(), reason);
+	if (oneToOne != m_patgenOneToOne)
+		DebugLog::Log("PATGEN 1:1 chart: %s (%s)",
+			oneToOne ? "on, viewport and zoom set aside" : "off, viewport and zoom restored", reason);
+	m_patgenExactCrop = ratio;
+	m_patgenOneToOne = oneToOne;
 // While the generator's input is capturing, tell it VP's SDR decode gamma on
 // each change (PatgenSdrGamma.h).
 void CVideoProcessorDlg::UpdatePatgenSdrGamma()

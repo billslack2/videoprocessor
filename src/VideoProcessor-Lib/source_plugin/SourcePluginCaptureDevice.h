@@ -42,6 +42,10 @@ public:
 	const std::string& NameUtf8() const { return m_nameUtf8; }
 	const std::string& SectionUtf8() const { return m_sectionUtf8; }
 
+	// The plugin asks for its frames 1:1 (VP_SOURCE_STATE_NATIVE_RASTER), as
+	// of its last video state.
+	bool NativeRaster() const { return m_nativeRaster.load(std::memory_order_acquire); }
+
 	// ACaptureDevice
 	void SetCallbackHandler(ICaptureDeviceCallback*) override;
 	CString GetName() override;
@@ -88,6 +92,7 @@ private:
 	std::thread m_readerThread;
 
 	std::atomic<timingclocktime_t> m_frameOffsetTicks{0};
+	std::atomic_bool m_nativeRaster = false;
 
 	// If false no more data is sent out (DeckLink's pair).
 	std::atomic_bool m_outputCaptureData = false;
