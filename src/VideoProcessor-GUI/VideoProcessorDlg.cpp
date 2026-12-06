@@ -80,6 +80,9 @@ static UINT vpUpdateExitMessage = RegisterWindowMessageW(L"VideoProcessor.Update
 #include <source_plugin/PatgenNoCrop.h>
 #include <source_plugin/PatgenChartShowing.h>
 #include <source_plugin/PatgenRawOutput.h>
+#include <source_plugin/PatgenLowLatency.h>
+#include <source_plugin/PatgenLiveSave.h>
+#include <source_plugin/SourcePluginKeptBack.h>
 #include <MainConfigSchema.h>
 #include <UnifiedProfileRuntime.h>
 
@@ -3153,6 +3156,24 @@ ConfigurationRpcProtocol::Frame CVideoProcessorDlg::HandleConfigurationRpc(
 			{
 				m_patgenExactCropWanted = exactCrop;
 				UpdatePatgenNoCrop(exactCrop ? "switch on" : "switch off");
+				Frame response;
+				response.operation = static_cast<uint16_t>(operation | ResponseFlag);
+				return response;
+			}
+			// The "Low latency" box is VP's own too, on only while the
+			// generator is the input.
+			bool lowLatency = false;
+			if (command == PatgenLowLatency::StateCommand || PatgenLowLatency::ParseCommand(command, lowLatency))
+			{
+				if (command == PatgenLowLatency::StateCommand && !m_patgenLowLatency)
+					return ConfigurationRpcError(operation, PatgenLowLatency::Off);
+				if (lowLatency && !SourcePluginBackend::IsSourcePluginSection(m_captureDevice,
+					SourcePluginBackend::PATTERN_SECTION))
+					return ConfigurationRpcError(operation, PatgenLiveSave::NotActiveInput);
+				if (command != PatgenLowLatency::StateCommand)
+					UpdatePatgenLowLatency(lowLatency, lowLatency ? "switch on" : "switch off");
+				if (lowLatency && !m_patgenLowLatency)
+					return ConfigurationRpcError(operation, PatgenLowLatency::KeptBack);
 				Frame response;
 				response.operation = static_cast<uint16_t>(operation | ResponseFlag);
 				return response;
@@ -8816,6 +8837,16 @@ void CVideoProcessorDlg::UpdateState()
 			m_captureDevice->SetCallbackHandler(this);
 			m_captureDevice->SetFrameOffsetMs(GetTimingClockFrameOffsetMs());
 
+			// No other input inherits the "Low latency" box, whatever path
+			// led here (PatgenLowLatency.h).
+			if (m_patgenLowLatency && !SourcePluginBackend::IsSourcePluginSection(
+				m_captureDevice, SourcePluginBackend::PATTERN_SECTION))
+			{
+				DebugLog::Log("PATGEN low latency: off, another input; the next renderer starts with the user's settings");
+				m_patgenLowLatency = PatgenLowLatency::After(m_patgenLowLatency,
+					PatgenLowLatency::Event::OtherInputStarted);
+			}
+
 			RefreshInputConnectionCombo();
 
 			m_captureInputCombo.EnableWindow(TRUE);
@@ -9415,6 +9446,10 @@ void CVideoProcessorDlg::CaptureRemove()
 	assert(m_rendererState == RendererState::RENDERSTATE_UNKNOWN ||
 		   m_rendererState == RendererState::RENDERSTATE_FAILED);
 
+	// A restart of this same input keeps the "Low latency" box; read before
+	// the device is released below.
+	const PatgenLowLatency::Event lowLatencyStop = PatgenLowLatency::StopEvent(
+		m_wantToRestartCapture, m_desiredCaptureDevice.IsEqualObject(m_captureDevice));
 	// The same restart keeps the generator's chart, shown again at its next start.
 	bool patgenChartKept = false;
 	if (lowLatencyStop == PatgenLowLatency::Event::InputRestarted &&
@@ -9424,6 +9459,7 @@ void CVideoProcessorDlg::CaptureRemove()
 		SourcePluginBackend::SendSourcePluginCommand(m_captureDevice, PatgenNoCrop::KeepChartCommand, &result);
 		patgenChartKept = result == 0;
 	}
+
 	m_captureDeviceState = CaptureDeviceState::CAPTUREDEVICESTATE_UNKNOWN;
 	// The generator's run ends with its device: a restarted generator has lost
 	// what VP told it.
@@ -9461,6 +9497,13 @@ void CVideoProcessorDlg::CaptureRemove()
 	}
 	m_patgenOneToOne = oneToOneKept;
 	m_sourceNativeRaster = false;
+	// The "Low latency" box goes off when the input stops for good, and the
+	// next renderer gets the user's queue and configuration back.
+	if (m_patgenLowLatency)
+		DebugLog::Log(lowLatencyStop == PatgenLowLatency::Event::InputRestarted ?
+			"PATGEN low latency: kept, the input restarts; the next renderer starts at low latency" :
+			"PATGEN low latency: off, the input stopped; the next renderer starts with the user's settings");
+	m_patgenLowLatency = PatgenLowLatency::After(m_patgenLowLatency, lowLatencyStop);
 
 	m_desiredCaptureInputId = INVALID_CAPTURE_INPUT_ID;
 	m_currentCaptureInputId = INVALID_CAPTURE_INPUT_ID;
@@ -12765,14 +12808,17 @@ void CVideoProcessorDlg::ClearProfileChangeOverlay()
 	m_profileChangeOverlayFadeUntil = 0;
 }
 
-void CVideoProcessorDlg::ApplyUnifiedProfileSnapshot(
-	const std::shared_ptr<const UnifiedProfileRuntime::Snapshot>& snapshot,
+bool CVideoProcessorDlg::ApplyUnifiedProfileSnapshot(
+	const std::shared_ptr<const UnifiedProfileRuntime::Snapshot>& requested,
 	bool allowRestart, bool queueProfileResetPending)
 {
-	if (!snapshot)
-		return;
+	if (!requested)
+		return true;
 	PublishActiveProfileStatus();
-	PublishProfileChangeOverlay(snapshot);
+	PublishProfileChangeOverlay(requested);
+	// From here on the "Low latency" copy; its selections are the user's, so
+	// the overlay above shows no change of its own.
+	const std::shared_ptr<const UnifiedProfileRuntime::Snapshot> snapshot = PatgenLowLatencySnapshot(requested);
 
     if (!snapshot->outputDisplayMonitor.empty())
     {
@@ -12879,7 +12925,7 @@ void CVideoProcessorDlg::ApplyUnifiedProfileSnapshot(
 				selectedRendererName.GetString(),
 			snapshot->queue.profile.empty() ? "(none)" :
 				snapshot->queue.profile.c_str());
-		return;
+		return true;
 	}
 
 	bool lldvPolicyChanged = false;
@@ -12927,7 +12973,7 @@ void CVideoProcessorDlg::ApplyUnifiedProfileSnapshot(
 	}
 
 	if (!m_videoRenderer)
-		return;
+		return true;
 	bool shaderRestartRequired = false;
 	CString activeRule;
 	if (m_hasRequestedShaderProfiles &&
@@ -13058,6 +13104,9 @@ void CVideoProcessorDlg::ApplyUnifiedProfileSnapshot(
 				videoProcessorApp.GetActivePictureLookaheadFrames(),
 				m_queueResetDelaySeconds, m_queueResetHighWaterPercent);
 	}
+	// The queue just applied is PATGEN's, or the user's again (PatgenLowLatency.h).
+	if (!snapshot->queue.profile.empty())
+		m_patgenLowLatencyQueue = snapshot->queue.profile == PatgenLowLatency::QueueProfile;
 
 	CString activeState;
 	bool rendererRestartRequired = false;
@@ -13097,10 +13146,11 @@ void CVideoProcessorDlg::ApplyUnifiedProfileSnapshot(
 			zoom.c_str(), m_patgenExactCrop.c_str(), snapshot->viewport.zoomProfile.c_str(),
 			snapshot->viewport.profile.c_str());
 	}
+	// false from the VP renderer: kept back (SourcePluginKeptBack.h); from a
+	// DirectShow renderer: IRenderer's default, for every snapshot.
 	if (!m_videoRenderer->ApplyApplicationState(
-		*snapshot, activeState, rendererRestartRequired, liveResetRequired))
-		return;
 		cropping || m_patgenOneToOne ? exactCrop : *snapshot, activeState, rendererRestartRequired, liveResetRequired))
+		return m_activeRendererIsDirectShow;
 	rendererRestartRequired = rendererRestartRequired || shaderRestartRequired;
 
 	DebugLog::Log("Applied unified profile state: %s",
@@ -13152,6 +13202,7 @@ void CVideoProcessorDlg::ApplyUnifiedProfileSnapshot(
 			RendererResetOrigin::AutomaticProfile,
 			snapshot ? snapshot->generation : 0);
 	}
+	return true;
 }
 
 
@@ -16165,8 +16216,83 @@ void CVideoProcessorDlg::UpdatePatgenNoCrop(const char* reason)
 	if (oneToOne != m_patgenOneToOne)
 		DebugLog::Log("PATGEN 1:1 chart: %s (%s)",
 			oneToOne ? "on, viewport and zoom set aside" : "off, viewport and zoom restored", reason);
+	const std::string ratioBefore = m_patgenExactCrop;
+	const bool oneToOneBefore = m_patgenOneToOne;
 	m_patgenExactCrop = ratio;
 	m_patgenOneToOne = oneToOne;
+	// A kept-back copy that turns the crop or 1:1 on goes back (SourcePluginKeptBack.h).
+	const bool keptBack = !ApplyUnifiedProfileSnapshot(m_profileRuntime.GetSnapshot(), true);
+	if (SourcePluginKeptBack::PutBack(oneToOne || !ratio.empty(), keptBack))
+	{
+		m_patgenExactCrop = ratioBefore;
+		m_patgenOneToOne = oneToOneBefore;
+		DebugLog::Log("PATGEN crop and 1:1: kept back by the renderer (its line above says why); "
+			"back to crop %s, 1:1 %s", ratioBefore.empty() ? "off" : ratioBefore.c_str(),
+			oneToOneBefore ? "on" : "off");
+	}
+	else if (keptBack)
+		DebugLog::Log("PATGEN crop and 1:1 off: kept back by the renderer (its line above says why); "
+			"it keeps them until it takes a later change or rebuilds");
+}
+
+// The depth and motion keys restart the renderer; the new one is built from the
+// same copy (PatgenLowLatencySnapshot), so nothing restarts again.
+void CVideoProcessorDlg::UpdatePatgenLowLatency(bool on, const char* reason)
+{
+	if (on == m_patgenLowLatency)
+		return;
+	m_patgenLowLatency = on;
+	DebugLog::Log("PATGEN low latency: %s (%s)",
+		on ? "on" : "off, the user's queue and renderer settings restored", reason);
+	const bool keptBack = !ApplyUnifiedProfileSnapshot(m_profileRuntime.GetSnapshot(), true);
+	if (!SourcePluginKeptBack::PutBack(on, keptBack))
+	{
+		if (keptBack)
+			DebugLog::Log("PATGEN low latency off: kept back by the renderer (its line above says why); "
+				"it keeps the mode's settings until it takes a later change or rebuilds");
+		return;
+	}
+	// Kept back: the box goes off and the user's queue, applied before the
+	// renderer answered, is applied back. Off is never put back.
+	m_patgenLowLatency = false;
+	DebugLog::Log("PATGEN low latency: back off, kept back by the renderer (its line above says why); "
+		"the user's queue applied back");
+	ApplyUnifiedProfileSnapshot(m_profileRuntime.GetSnapshot(), true);
+}
+
+// Off, the user's snapshot; on, a copy (PatgenLowLatency.h) the 1:1 and crop
+// set-asides build on. The runtime's snapshot and the file stay untouched.
+std::shared_ptr<const UnifiedProfileRuntime::Snapshot> CVideoProcessorDlg::PatgenLowLatencySnapshot(
+	const std::shared_ptr<const UnifiedProfileRuntime::Snapshot>& requested)
+{
+	if (!m_patgenLowLatency)
+	{
+		m_patgenLowLatencyLogged.clear();
+		if (!m_patgenLowLatencyQueue || !requested->queue.profile.empty())
+			return requested;
+		auto restore = std::make_shared<UnifiedProfileRuntime::Snapshot>(*requested);
+		PatgenLowLatency::RestoreQueue(restore->queue);
+		return restore;
+	}
+	auto copy = std::make_shared<UnifiedProfileRuntime::Snapshot>(*requested);
+	PatgenLowLatency::SetQueue(copy->queue);
+	std::string described = "queue only, the snapshot holds no configuration";
+	if (requested->configuration)
+	{
+		auto configuration = std::make_shared<ConfigFile>(*requested->configuration);
+		described = PatgenLowLatency::Describe(PatgenLowLatency::SetAside(*configuration,
+			RendererProfileConfig::IsTargetModel(*requested->configuration),
+			RendererProfileConfig::IsRendererChildNamespace));
+		copy->configuration = configuration;
+	}
+	if (described != m_patgenLowLatencyLogged)
+	{
+		DebugLog::Log("PATGEN low latency: the renderer's copy: %s", described.c_str());
+		m_patgenLowLatencyLogged = described;
+	}
+	return copy;
+}
+
 // While the generator's input is capturing, tell it VP's SDR decode gamma on
 // each change (PatgenSdrGamma.h).
 void CVideoProcessorDlg::UpdatePatgenSdrGamma()
