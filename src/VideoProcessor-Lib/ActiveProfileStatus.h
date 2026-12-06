@@ -13,10 +13,10 @@
 
 namespace ActiveProfileStatus
 {
-    constexpr uint32_t Version = 13;
-    constexpr wchar_t MappingName[] = L"Local\\VideoProcessor.ActiveProfileStatus.v13";
+    constexpr uint32_t Version = 14;
+    constexpr wchar_t MappingName[] = L"Local\\VideoProcessor.ActiveProfileStatus.v14";
     constexpr size_t MaximumActiveShaders = 16;
-    constexpr size_t MaximumActiveProfiles = 32;
+    constexpr size_t MaximumActiveProfiles = 128;
 
     struct Snapshot
     {
@@ -34,7 +34,7 @@ namespace ActiveProfileStatus
         char outputDisplay[96]{};
         char motion[96]{};
         uint32_t profileCount = 0;
-        char profiles[MaximumActiveProfiles][96]{};
+        char profiles[MaximumActiveProfiles][130]{};
         uint64_t rendererGeneration = 0;
         uint64_t shaderGeneration = 0;
         uint32_t shaderAvailable = 0;
@@ -141,6 +141,14 @@ namespace ActiveProfileStatus
         }
         if (queue == selections.end() && next.profileCount < MaximumActiveProfiles)
             Copy(next.profiles[next.profileCount++], sizeof(next.profiles[0]), "queue");
+        for (const auto& selection : selections)
+        {
+            if (next.profileCount == MaximumActiveProfiles)
+                break;
+            if (selection.first.rfind("state.", 0) == 0 && !selection.second.empty())
+                Copy(next.profiles[next.profileCount++], sizeof(next.profiles[0]),
+                    selection.first + "." + selection.second);
+        }
         next.rendererGeneration = rendererGeneration;
         next.shaderAvailable = shaderAvailable ? 1u : 0u;
         next.shaderGeneration = shaderAvailable ? rendererGeneration : 0;

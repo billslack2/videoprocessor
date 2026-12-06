@@ -23289,8 +23289,14 @@ bool LibplaceboVideoRenderer::ApplyApplicationState(
 	liveResetRequired = false;
 
 	std::unique_lock<std::mutex> guard(m_stateMutex);
-	const std::map<std::string, std::string> next =
-		RendererProfileConfig::FormatSelections(snapshot.effectiveSelections);
+	auto next = RendererProfileConfig::FormatSelections(snapshot.effectiveSelections);
+	for (auto selection = next.begin(); selection != next.end();)
+	{
+		if (RendererProfileConfig::IsStateSection(selection->first))
+			selection = next.erase(selection);
+		else
+			++selection;
+	}
 	VideoStateComPtr state = m_videoState;
 	auto candidateConfiguration = m_rendererConfiguration;
 	if (!candidateConfiguration || snapshot.configuration != m_applicationConfiguration)

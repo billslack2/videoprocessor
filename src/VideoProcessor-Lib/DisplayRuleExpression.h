@@ -38,6 +38,16 @@ namespace DisplayRuleExpression
 			IsProfileGroup(name.substr(prefix.size()));
 	}
 
+	inline bool IsStateVariable(const std::string& name)
+	{
+		const size_t offset = name.rfind("previous.state.", 0) == 0 ? 15 : 6;
+		return (offset == 15 || name.rfind("state.", 0) == 0) &&
+			name.size() > offset &&
+			std::isalpha(static_cast<unsigned char>(name[offset])) &&
+			std::all_of(name.begin() + offset + 1, name.end(), [](unsigned char c)
+				{ return std::isalnum(c) || c == '_' || c == '-'; });
+	}
+
 	inline bool GetVariableType(const std::string& name, ValueType& type)
 	{
 		// Event actions evaluate a committed current/previous state pair. Keep
@@ -53,7 +63,7 @@ namespace DisplayRuleExpression
 			name == "screen_config" || name == "zoom_config" ||
 			name == "viewport_profile" || name == "zoom_profile" ||
 			name == "vertical_alignment" ||
-			IsProfileVariable(name, "profile."))
+			IsProfileVariable(name, "profile.") || IsStateVariable(name))
 		{
 			type = ValueType::Text;
 			return true;

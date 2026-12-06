@@ -27,6 +27,8 @@ namespace MainConfigSchema
 	{
 		return section == "command_line" ||
 			section == "general" ||
+			section == "profile_persistence" ||
+			section.rfind("state.", 0) == 0 ||
 			section == "renderer_alias" ||
 			section == "queue" ||
 			section.rfind("queue.", 0) == 0 ||

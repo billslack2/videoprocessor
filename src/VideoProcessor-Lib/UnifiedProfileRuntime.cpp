@@ -35,6 +35,45 @@ namespace
 	}
 
 
+	const RendererProfileConfig::Selection& GroupSelection(
+		const RendererProfileConfig::Selections& selections, const std::string& group)
+	{
+		static const RendererProfileConfig::Selection empty;
+		const auto selected = selections.find(group);
+		return selected == selections.end() ? empty : selected->second;
+	}
+
+	uint64_t SelectionRevision(const UnifiedProfileRuntime::Snapshot& snapshot,
+		const std::string& group)
+	{
+		const auto revision = snapshot.selectionRevisions.find(group);
+		return revision == snapshot.selectionRevisions.end() ? 0 : revision->second;
+	}
+
+	bool IsValidSelection(const RendererProfileConfig::Group& group,
+		const RendererProfileConfig::Selection& profiles)
+	{
+		if (profiles.empty() || (!group.multiSelection && profiles.size() != 1))
+			return false;
+		std::set<std::string> unique;
+		for (const auto& profile : profiles)
+			if (!unique.insert(profile).second ||
+				!RendererProfileConfig::HasProfile(group, profile))
+				return false;
+		return true;
+	}
+
+	bool HasPersistentGroups(const RendererProfileConfig::Model& model)
+	{
+		return std::any_of(model.groups.begin(), model.groups.end(),
+			[](const RendererProfileConfig::Group& group) { return group.persistSelection; });
+	}
+
+	std::string StateKey(const std::string& group)
+	{
+		return RendererProfileConfig::IsStateSection(group) ? group : "profile." + group;
+	}
+
 	bool SameEffectiveState(
 		const UnifiedProfileRuntime::Snapshot& left,
 		const UnifiedProfileRuntime::Snapshot& right)
@@ -269,10 +308,10 @@ namespace UnifiedProfileRuntime
 		m_model = std::move(model);
 		m_configuration = std::make_shared<const ConfigFile>(config);
 		m_configPath = config.GetLoadedPath();
-		m_statePath = m_model.persistSelection ?
+		m_statePath = HasPersistentGroups(m_model) ?
 			RendererProfileConfig::StatePath(config) : std::string();
 		RendererProfileConfig::Selections restored;
-		if (m_model.persistSelection &&
+		if (!m_statePath.empty() &&
 			!LoadPersistedSelections(restored, error))
 			return false;
 
@@ -295,7 +334,7 @@ namespace UnifiedProfileRuntime
 
 	bool Runtime::Reload(const ConfigFile& config,
 		const DisplayRuleExpression::ValueLookup& sourceValues,
-		RefreshResult& result, std::string& error)
+		RefreshResult& result, std::string& error, bool stateOnly)
 	{
 		std::lock_guard<std::mutex> guard(m_mutex);
 		result = {};
@@ -319,7 +358,7 @@ namespace UnifiedProfileRuntime
 		const std::string previousStatePath = m_statePath;
 		m_model = std::move(candidateModel);
 		m_configPath = config.GetLoadedPath();
-		m_statePath = m_model.persistSelection ?
+		m_statePath = HasPersistentGroups(m_model) ?
 			RendererProfileConfig::StatePath(config) : std::string();
 
 		std::shared_ptr<const Snapshot> candidate;
@@ -336,7 +375,7 @@ namespace UnifiedProfileRuntime
 					return candidate.name == selection->first;
 				});
 			const bool valid = group != m_model.groups.end() &&
-				IsPersistedSelectionValid(selection->first, selection->second);
+				IsValidSelection(*group, selection->second);
 			if (!valid)
 			{
 				sessionOverrides.erase(selection->first);
@@ -345,7 +384,9 @@ namespace UnifiedProfileRuntime
 			else
 				++selection;
 		}
-		if (!BuildSnapshot(manual, sessionOverrides, sourceValues, m_generation + 1,
+		if (stateOnly)
+			candidate = BuildStateSnapshot(*previous, manual);
+		else if (!BuildSnapshot(manual, sessionOverrides, sourceValues, m_generation + 1,
 			candidate, error))
 		{
 			m_model = std::move(previousModel);
@@ -355,8 +396,19 @@ namespace UnifiedProfileRuntime
 			return false;
 		}
 		result.changed = !previous || !SameEffectiveState(*previous, *candidate);
-		if (result.changed && !CollectTransitionActionInvocations(previous,
-			candidate, "configuration", result.actions, error))
+		// A live switch back to Remember Last makes a selection chosen in this
+		// session durable. If nobody chose one, the prior disk record stays dormant
+		// until a future launch or a new selection.
+		auto durableBefore = manual;
+		for (const auto& group : m_model.groups)
+		{
+			const auto* oldGroup = RendererProfileConfig::FindGroup(previousModel, group.name);
+			if (oldGroup && !oldGroup->persistSelection && group.persistSelection)
+				durableBefore.erase(group.name);
+		}
+		if ((result.changed && !CollectTransitionActionInvocations(previous,
+			candidate, "configuration", result.actions, error)) ||
+			!PersistSelections(durableBefore, manual, error))
 		{
 			m_model = std::move(previousModel);
 			m_configuration = previousConfiguration;
@@ -399,63 +451,7 @@ namespace UnifiedProfileRuntime
 		if (!RendererProfileConfig::SelectForKey(
 			m_model, key, values, result.selections, error))
 			return false;
-		const std::shared_ptr<const Snapshot> current =
-			std::atomic_load(&m_snapshot);
-		if (result.selections.empty())
-		{
-			result.snapshot = current;
-			return true;
-		}
-
-		RendererProfileConfig::Selections manual =
-			current ? current->manualSelections :
-			RendererProfileConfig::Selections();
-		std::set<std::string> sessionOverrides = m_sessionOverrideGroups;
-		for (const RendererProfileConfig::KeySelection& selection :
-			result.selections)
-		{
-			if (selection.resetToAutomatic)
-			{
-				manual.erase(selection.group);
-				sessionOverrides.erase(selection.group);
-			}
-			else
-			{
-				manual[selection.group] = selection.profiles;
-				sessionOverrides.insert(selection.group);
-			}
-		}
-
-		std::shared_ptr<const Snapshot> candidate;
-		if (!BuildSnapshot(manual, sessionOverrides, values, m_generation + 1,
-			candidate, error))
-			return false;
-		const bool overrideStateChanged =
-			sessionOverrides != m_sessionOverrideGroups;
-		if (current && SameEffectiveState(*current, *candidate) &&
-			!overrideStateChanged)
-		{
-			result.snapshot = current;
-			return true;
-		}
-		if (!CollectTransitionActionInvocations(current, candidate, "manual",
-			result.actions, error))
-			return false;
-		if (m_model.persistSelection &&
-			!PersistSelections(manual, error))
-			return false;
-
-		++m_generation;
-		m_sessionOverrideGroups = std::move(sessionOverrides);
-		std::atomic_store(&m_snapshot, candidate);
-		result.changed = true;
-		result.snapshot = candidate;
-		DebugLog::Log(
-			"unified profile key=%s viewport=%s aspect=%s generation=%llu",
-			key.c_str(), candidate->viewport.profile.c_str(),
-			candidate->viewport.screenAspect.Canonical().c_str(),
-			static_cast<unsigned long long>(candidate->generation));
-		return true;
+		return CommitSelections(values, "manual", result, error);
 	}
 
 	bool Runtime::SelectProfile(const std::string& requestedGroup,
@@ -486,9 +482,6 @@ namespace UnifiedProfileRuntime
 			return false;
 		}
 		const auto current = std::atomic_load(&m_snapshot);
-		RendererProfileConfig::Selections manual = current ?
-			current->manualSelections : RendererProfileConfig::Selections();
-		std::set<std::string> sessionOverrides = m_sessionOverrideGroups;
 		RendererProfileConfig::Selection selected;
 		if (group->multiSelection)
 		{
@@ -516,29 +509,61 @@ namespace UnifiedProfileRuntime
 			selected = std::move(ordered);
 		}
 		else selected = { profileName };
-		manual[groupName] = selected;
-		sessionOverrides.insert(groupName);
 		result.selections.push_back({ groupName, selected, false });
-		const auto values = sourceValues ? sourceValues :
-			DisplayRuleExpression::ValueLookup([](const std::string&,
-				std::string&) { return false; });
-		std::shared_ptr<const Snapshot> candidate;
-		if (!BuildSnapshot(manual, sessionOverrides, values, m_generation + 1,
-			candidate, error)) return false;
-		if (current && SameEffectiveState(*current, *candidate) &&
-			sessionOverrides == m_sessionOverrideGroups)
-		{
-			result.snapshot = current;
+		return CommitSelections(sourceValues, "manual", result, error);
+	}
+
+	bool Runtime::CommitSelections(
+		const DisplayRuleExpression::ValueLookup& sourceValues,
+		const std::string& reason, SelectionResult& result, std::string& error,
+		const std::set<std::string>& activationChain)
+	{
+		const auto current = std::atomic_load(&m_snapshot);
+		result.snapshot = current;
+		if (result.selections.empty())
 			return true;
+
+		auto manual = current->manualSelections;
+		auto sessionOverrides = m_sessionOverrideGroups;
+		for (const auto& selection : result.selections)
+		{
+			if (selection.resetToAutomatic)
+			{
+				manual.erase(selection.group);
+				sessionOverrides.erase(selection.group);
+			}
+			else
+			{
+				manual[selection.group] = selection.profiles;
+				sessionOverrides.insert(selection.group);
+			}
 		}
-		if (!CollectTransitionActionInvocations(current, candidate, "manual",
-			result.actions, error)) return false;
-		if (m_model.persistSelection && !PersistSelections(manual, error))
+		const bool rendererChanged = std::any_of(result.selections.begin(),
+			result.selections.end(), [](const RendererProfileConfig::KeySelection& entry)
+			{ return !RendererProfileConfig::IsStateSection(entry.group); });
+		std::shared_ptr<const Snapshot> candidate;
+		if (rendererChanged)
+		{
+			if (!BuildSnapshot(manual, sessionOverrides, sourceValues, m_generation + 1,
+				candidate, error))
+				return false;
+		}
+		else
+			candidate = BuildStateSnapshot(*current, manual);
+		if (SameEffectiveState(*current, *candidate) &&
+			sessionOverrides == m_sessionOverrideGroups)
+			return true;
+		if (!CollectTransitionActionInvocations(current, candidate, reason,
+			result.actions, error, activationChain) ||
+			!PersistSelections(current->manualSelections, manual, error))
 			return false;
+
+		// The state transaction commits once, before any resulting events run.
 		++m_generation;
 		m_sessionOverrideGroups = std::move(sessionOverrides);
 		std::atomic_store(&m_snapshot, candidate);
 		result.changed = true;
+		result.rendererChanged = rendererChanged;
 		result.snapshot = candidate;
 		return true;
 	}
@@ -571,7 +596,7 @@ namespace UnifiedProfileRuntime
 		if (!EventActionLauncher::ExpandArgumentVariables(*action, values,
 			expanded, error)) return false;
 		expanded.delaySeconds = 0;
-		invocation = { std::move(expanded), "manual", "config-ui" };
+		invocation = { std::move(expanded), "manual", "config-ui", snapshot, snapshot };
 		return true;
 	}
 
@@ -595,43 +620,151 @@ namespace UnifiedProfileRuntime
 		if (!RendererProfileConfig::SelectCycleForKey(m_model, key,
 			currentSelections, result.selections, error))
 			return false;
-		if (result.selections.empty())
+		if (!result.selections.empty())
 		{
-			result.snapshot = current;
-			return true;
+			std::vector<RendererProfileConfig::KeySelection> stateSelections;
+			if (!RendererProfileConfig::SelectForKey(m_model, key, values,
+				stateSelections, error, true))
+				return false;
+			result.selections.insert(result.selections.end(),
+				stateSelections.begin(), stateSelections.end());
 		}
-		RendererProfileConfig::Selections manual = current ? current->manualSelections :
-			RendererProfileConfig::Selections();
-		std::set<std::string> sessionOverrides = m_sessionOverrideGroups;
-		for (const RendererProfileConfig::KeySelection& selection : result.selections)
-		{
-			manual[selection.group] = selection.profiles;
-			sessionOverrides.insert(selection.group);
-		}
-		std::shared_ptr<const Snapshot> candidate;
-		if (!BuildSnapshot(manual, sessionOverrides, values, m_generation + 1,
-			candidate, error))
-			return false;
-		const bool overrideStateChanged = sessionOverrides != m_sessionOverrideGroups;
-		if (current && SameEffectiveState(*current, *candidate) && !overrideStateChanged)
-		{
-			result.snapshot = current;
-			return true;
-		}
-		if (!CollectTransitionActionInvocations(current, candidate, "cycle", result.actions, error))
-			return false;
-		if (m_model.persistSelection && !PersistSelections(manual, error))
-			return false;
-		++m_generation;
-		m_sessionOverrideGroups = std::move(sessionOverrides);
-		std::atomic_store(&m_snapshot, candidate);
-		result.changed = true;
-		result.snapshot = candidate;
-		DebugLog::Log("unified profile cycle key=%s generation=%llu", key.c_str(),
-			static_cast<unsigned long long>(candidate->generation));
-		return true;
+		return CommitSelections(values, "cycle", result, error);
 	}
 
+	bool Runtime::CollectStartupActionInvocations(
+		std::vector<ActionInvocation>& actions, std::string& error)
+	{
+		std::lock_guard<std::mutex> guard(m_mutex);
+		actions.clear();
+		error.clear();
+		if (!m_initialized)
+		{
+			error = "unified profile runtime is not initialized";
+			return false;
+		}
+		if (m_startupActionsCollected)
+			return true;
+		const auto snapshot = std::atomic_load(&m_snapshot);
+		m_startupActionsCollected = true;
+		return CollectActionInvocationsUnlocked("application.startup", "startup",
+			snapshot, snapshot, actions, error);
+	}
+
+	bool Runtime::IsCurrentActionInvocation(const ActionInvocation& invocation) const
+	{
+		std::lock_guard<std::mutex> guard(m_mutex);
+		return IsCurrentActionInvocationUnlocked(invocation);
+	}
+
+	bool Runtime::IsCurrentActionInvocationUnlocked(const ActionInvocation& invocation) const
+	{
+		const auto current = std::atomic_load(&m_snapshot);
+		if (!current || !invocation.current ||
+			current->configuration != invocation.current->configuration)
+			return false;
+		const auto unchangedGroup = [&](const std::string& group)
+		{
+			return SelectionRevision(*current, group) ==
+				SelectionRevision(*invocation.current, group);
+		};
+		for (const auto& target : invocation.action.profileActivations)
+			if (!unchangedGroup(target.first))
+				return false;
+		for (const auto& input : invocation.stateInputs)
+			if (!unchangedGroup(input))
+				return false;
+		// A delayed action should not apply an intent for a profile transition
+		// that another transaction has already superseded, even after A / B / A.
+		if (invocation.event == "profile.changed" || invocation.event == "state.committed")
+		{
+			if (invocation.previous)
+				for (const auto& revision : invocation.current->selectionRevisions)
+					if (revision.second == invocation.current->generation &&
+						!unchangedGroup(revision.first))
+						return false;
+		}
+		else if (invocation.event.size() > 8 &&
+			invocation.event.compare(invocation.event.size() - 8, 8, ".changed") == 0)
+		{
+			const std::string field = invocation.event.substr(0, invocation.event.size() - 8);
+			if (RendererProfileConfig::IsStateSection(field) && !unchangedGroup(field))
+				return false;
+			if (field.rfind("profile.", 0) == 0 && !unchangedGroup(field.substr(8)))
+				return false;
+			if (field.rfind("source.", 0) == 0 &&
+				SnapshotValueChanged(invocation.current, current, field.substr(7)))
+				return false;
+		}
+		if (invocation.event == "manual" || invocation.action.when.empty())
+			return true;
+		const auto values = [&](const std::string& variable, std::string& value)
+		{
+			const auto eventValue = invocation.eventValues.find(variable);
+			if (eventValue != invocation.eventValues.end())
+			{
+				value = eventValue->second;
+				return true;
+			}
+			return LookupActionValue(variable, invocation.event, invocation.reason,
+				invocation.previous, current, value);
+		};
+		int specificity = 0;
+		std::string error;
+		return invocation.action.whenExpression.Matches(values, specificity, error);
+	}
+
+	bool Runtime::ActivateProfiles(const ActionInvocation& invocation,
+		const DisplayRuleExpression::ValueLookup& sourceValues,
+		SelectionResult& result, std::string& error)
+	{
+		std::lock_guard<std::mutex> guard(m_mutex);
+		result = {};
+		error.clear();
+		const auto current = std::atomic_load(&m_snapshot);
+		result.snapshot = current;
+		if (invocation.action.profileActivations.empty())
+		{
+			error = "action does not activate profiles";
+			return false;
+		}
+		if (!IsCurrentActionInvocationUnlocked(invocation))
+		{
+			DebugLog::Log("profile activation skipped: action='%s' reason=superseded",
+				invocation.action.name.c_str());
+			return true;
+		}
+		auto chain = invocation.activationChain;
+		if (!chain.insert(invocation.action.name).second)
+			return true;
+
+		std::vector<RendererProfileConfig::KeySelection> selections;
+		for (const auto& target : invocation.action.profileActivations)
+		{
+			const auto* group = RendererProfileConfig::FindGroup(m_model, target.first);
+			if (!group || !IsValidSelection(*group, target.second))
+			{
+				error = "profile activation target is unavailable: " + target.first;
+				return false;
+			}
+			const auto& active = GroupSelection(current->effectiveSelections, target.first);
+			auto selected = target.second;
+			if (group->multiSelection && selected.front() != group->defaultSelection)
+			{
+				// Standard Shaders is additive, matching an ordinary profile enable.
+				selected.clear();
+				for (const auto& member : group->profiles)
+					if (member != group->defaultSelection &&
+						(std::find(active.begin(), active.end(), member) != active.end() ||
+						 std::find(target.second.begin(), target.second.end(), member) != target.second.end()))
+						selected.push_back(member);
+			}
+			if (active != selected)
+				selections.push_back({ target.first, std::move(selected), false });
+		}
+		result.selections = std::move(selections);
+		return CommitSelections(sourceValues, "action", result, error, chain);
+	}
 
 	bool Runtime::Refresh(
 		const DisplayRuleExpression::ValueLookup& sourceValues,
@@ -788,6 +921,11 @@ namespace UnifiedProfileRuntime
 			error = "unified profile runtime is not initialized";
 			return false;
 		}
+		if (event == "application.startup")
+		{
+			error = "application.startup is dispatched by launch initialization";
+			return false;
+		}
 		return CollectActionInvocationsUnlocked(event, reason, previous,
 			current, actions, error, eventValues);
 	}
@@ -798,9 +936,11 @@ namespace UnifiedProfileRuntime
 		const std::shared_ptr<const Snapshot>& previous,
 		const std::shared_ptr<const Snapshot>& current,
 		std::vector<ActionInvocation>& actions, std::string& error,
-		const EventActionLauncher::ActionValueLookup& eventValues) const
+		const EventActionLauncher::ActionValueLookup& eventValues,
+		const std::set<std::string>& activationChain) const
 	{
-		if (!RendererProfileConfig::IsSupportedActionEvent(event))
+		const bool startup = event == "application.startup";
+		if (!startup && !RendererProfileConfig::IsSupportedActionEvent(event))
 		{
 			error = "unsupported action event '" + event + "'";
 			return false;
@@ -808,13 +948,28 @@ namespace UnifiedProfileRuntime
 		for (const RendererProfileConfig::Model::EventAction& action :
 			m_model.actions)
 		{
-			if (std::find(action.events.begin(), action.events.end(), event) ==
-				action.events.end())
+			const bool subscribed = startup ? action.evaluateAtStartup :
+				std::find(action.events.begin(), action.events.end(), event) != action.events.end();
+			if (!subscribed)
 				continue;
+			if (!action.profileActivations.empty() && activationChain.count(action.name))
+			{
+				DebugLog::Log("profile activation cycle suppressed: action='%s' event=%s",
+					action.name.c_str(), event.c_str());
+				continue;
+			}
+			std::set<std::string> stateInputs;
+			for (const auto& variable : action.whenExpression.Variables())
+				if (DisplayRuleExpression::IsStateVariable(variable))
+					stateInputs.insert(variable.rfind("previous.", 0) == 0 ?
+						variable.substr(9) : variable);
 			const EventActionLauncher::ActionValueLookup values =
-				[&event, &reason, &previous, &current, &eventValues](
+				[&event, &reason, &previous, &current, &eventValues, &stateInputs](
 					const std::string& variable, std::string& value)
 				{
+					if (DisplayRuleExpression::IsStateVariable(variable))
+						stateInputs.insert(variable.rfind("previous.", 0) == 0 ?
+							variable.substr(9) : variable);
 					if (eventValues && eventValues(variable, value))
 						return true;
 					return LookupActionValue(variable, event, reason, previous,
@@ -844,7 +999,26 @@ namespace UnifiedProfileRuntime
 					action.name.c_str(), event.c_str(), expansionError.c_str());
 				continue;
 			}
-			actions.push_back({ std::move(expanded), event, reason });
+			ActionInvocation invocation{ std::move(expanded), event, reason, previous, current };
+			if (current && (event == "profile.changed" || event == "state.committed"))
+				for (const auto& revision : current->selectionRevisions)
+					if (revision.second == current->generation &&
+						RendererProfileConfig::IsStateSection(revision.first))
+						stateInputs.insert(revision.first);
+			invocation.stateInputs = std::move(stateInputs);
+			if (!action.profileActivations.empty() || !invocation.stateInputs.empty() ||
+				RendererProfileConfig::IsStateSection(event))
+			{
+				invocation.activationChain = activationChain;
+				if (eventValues)
+					for (const auto& variable : action.whenExpression.Variables())
+					{
+						std::string value;
+						if (eventValues(variable, value))
+							invocation.eventValues.emplace(variable, std::move(value));
+					}
+			}
+			actions.push_back(std::move(invocation));
 		}
 		return true;
 	}
@@ -854,7 +1028,8 @@ namespace UnifiedProfileRuntime
 		const std::shared_ptr<const Snapshot>& previous,
 		const std::shared_ptr<const Snapshot>& current,
 		const std::string& reason,
-		std::vector<ActionInvocation>& actions, std::string& error) const
+		std::vector<ActionInvocation>& actions, std::string& error,
+		const std::set<std::string>& activationChain) const
 	{
 		actions.clear();
 		if (!current)
@@ -866,38 +1041,28 @@ namespace UnifiedProfileRuntime
 			if (SnapshotValueChanged(previous, current, field) &&
 				!CollectActionInvocationsUnlocked("source." +
 					std::string(field) + ".changed", reason, previous, current,
-					actions, error))
+					actions, error, {}, activationChain))
 				return false;
 
-		std::set<std::string> groups;
-		if (previous)
-			for (const auto& selection : previous->effectiveSelections)
-				groups.insert(selection.first);
-		for (const auto& selection : current->effectiveSelections)
-			groups.insert(selection.first);
 		bool profileChanged = false;
-		for (const std::string& group : groups)
+		for (const auto& revision : current->selectionRevisions)
 		{
-			const RendererProfileConfig::Selection before = previous &&
-				previous->effectiveSelections.count(group) ?
-				previous->effectiveSelections.at(group) :
-				RendererProfileConfig::Selection();
-			const RendererProfileConfig::Selection after =
-				current->effectiveSelections.count(group) ?
-				current->effectiveSelections.at(group) :
-				RendererProfileConfig::Selection();
-			if (before == after)
+			if (revision.second != current->generation)
 				continue;
 			profileChanged = true;
-			if (!CollectActionInvocationsUnlocked("profile." + group +
-				".changed", reason, previous, current, actions, error))
+			const std::string& group = revision.first;
+			const std::string event = RendererProfileConfig::IsStateSection(group) ?
+				group + ".changed" : "profile." + group + ".changed";
+			if (!CollectActionInvocationsUnlocked(event, reason, previous, current,
+				actions, error, {}, activationChain))
 				return false;
 		}
 		if (profileChanged && !CollectActionInvocationsUnlocked(
-			"profile.changed", reason, previous, current, actions, error))
+			"profile.changed", reason, previous, current, actions, error,
+			{}, activationChain))
 			return false;
 		return CollectActionInvocationsUnlocked("state.committed", reason,
-			previous, current, actions, error);
+			previous, current, actions, error, {}, activationChain);
 	}
 
 
@@ -925,17 +1090,19 @@ namespace UnifiedProfileRuntime
 					value.c_str());
 				continue;
 			}
-			if (key.compare(0, 8, "profile.") != 0)
+			const std::string groupName = key.rfind("profile.", 0) == 0 ?
+				key.substr(8) : key;
+			const auto* group = RendererProfileConfig::FindGroup(m_model, groupName);
+			if (!group || !group->persistSelection ||
+				(key.rfind("profile.", 0) != 0 && !group->stateOnly))
 				continue;
-			const std::string group = key.substr(8);
-			const RendererProfileConfig::Selection parsed =
-				RendererProfileConfig::ParseSelection(value);
-			if (IsPersistedSelectionValid(group, parsed))
-				selections[group] = parsed;
+			const auto parsed = RendererProfileConfig::ParseSelection(value);
+			if (IsValidSelection(*group, parsed))
+				selections[groupName] = parsed;
 			else
 				DebugLog::Log(
 					"unified profile state ignored invalid selection %s=%s",
-					group.c_str(), value.c_str());
+					groupName.c_str(), value.c_str());
 		}
 
 		return true;
@@ -943,13 +1110,27 @@ namespace UnifiedProfileRuntime
 
 
 	bool Runtime::PersistSelections(
+		const RendererProfileConfig::Selections& previous,
 		const RendererProfileConfig::Selections& selections,
 		std::string& error) const
 	{
 		error.clear();
-		// The state file is shared with durable application recovery records.
-		// Profile persistence owns profile.* and removes the obsolete
-		// screen_profile entry while retaining every unrelated recovery record.
+		if (m_statePath.empty())
+			return true;
+		std::set<std::string> changedKeys;
+		for (const auto& group : m_model.groups)
+			if (group.persistSelection &&
+				GroupSelection(previous, group.name) != GroupSelection(selections, group.name))
+			{
+				changedKeys.insert(StateKey(group.name));
+				if (group.stateOnly)
+					changedKeys.insert("profile." + group.name);
+			}
+		if (changedKeys.empty())
+			return true;
+
+		// The file also holds recovery and dormant selections for other groups.
+		// Rewrite only the remembered groups changed by this transaction.
 		std::vector<std::string> preservedLines;
 		{
 			std::ifstream existing(m_statePath);
@@ -959,12 +1140,11 @@ namespace UnifiedProfileRuntime
 				std::string key;
 				std::string value;
 				if (ReadStateEntry(line, key, value) &&
-					(key == "screen_profile" ||
-					 key.compare(0, 8, "profile.") == 0))
+					((key == "screen_profile" && changedKeys.count("profile.viewport")) ||
+					 changedKeys.count(key)))
 					continue;
-				if (line == "# Managed by VideoProcessor.")
-					continue;
-				preservedLines.push_back(line);
+				if (line != "# Managed by VideoProcessor.")
+					preservedLines.push_back(line);
 			}
 		}
 		const std::string temporaryPath = m_statePath + ".tmp";
@@ -981,11 +1161,12 @@ namespace UnifiedProfileRuntime
 			output << line << "\n";
 		for (const RendererProfileConfig::Group& group : m_model.groups)
 		{
-			if (!group.persistSelection)
+			const std::string key = StateKey(group.name);
+			if (!group.persistSelection || !changedKeys.count(key))
 				continue;
 			const auto selection = selections.find(group.name);
 			if (selection != selections.end())
-				output << "profile." << group.name << ": " <<
+				output << key << ": " <<
 					RendererProfileConfig::FormatSelection(selection->second) << "\n";
 		}
 		output.close();
@@ -1010,6 +1191,45 @@ namespace UnifiedProfileRuntime
 		return true;
 	}
 
+
+	std::shared_ptr<const Snapshot> Runtime::BuildStateSnapshot(const Snapshot& previous,
+		const RendererProfileConfig::Selections& manualSelections) const
+	{
+		// State transactions keep the committed renderer choices and source
+		// facts even if the current capture context is temporarily invalid.
+		auto next = std::make_shared<Snapshot>(previous);
+		next->generation = m_generation + 1;
+		next->configuration = m_configuration;
+		next->manualSelections = manualSelections;
+		auto variables = previous.variables.Values();
+		for (auto entry = next->effectiveSelections.begin();
+			entry != next->effectiveSelections.end();)
+		{
+			if (RendererProfileConfig::IsStateSection(entry->first) &&
+				!RendererProfileConfig::FindGroup(m_model, entry->first))
+			{
+				next->selectionRevisions[entry->first] = next->generation;
+				variables.erase(entry->first);
+				entry = next->effectiveSelections.erase(entry);
+			}
+			else
+				++entry;
+		}
+		for (const auto& group : m_model.groups)
+		{
+			if (!group.stateOnly)
+				continue;
+			const auto& manual = GroupSelection(manualSelections, group.name);
+			const auto selected = manual.empty() ?
+				RendererProfileConfig::Selection{ group.defaultSelection } : manual;
+			if (GroupSelection(previous.effectiveSelections, group.name) != selected)
+				next->selectionRevisions[group.name] = next->generation;
+			next->effectiveSelections[group.name] = selected;
+			variables[group.name] = StateVariables::Value::Text(selected.front());
+		}
+		next->variables = StateVariables::Snapshot(next->generation, variables);
+		return next;
+	}
 
 	bool Runtime::BuildSnapshot(
 		const RendererProfileConfig::Selections& manualSelections,
@@ -1176,7 +1396,8 @@ namespace UnifiedProfileRuntime
 		for (const auto& selection : effective)
 		{
 			if (selection.second.empty()) continue;
-			variables["profile." + selection.first] =
+			const bool stateOnly = RendererProfileConfig::IsStateSection(selection.first);
+			variables[stateOnly ? selection.first : "profile." + selection.first] =
 				StateVariables::Value::Text(
 					RendererProfileConfig::FormatSelection(selection.second));
 			if (selection.first == "viewport")
@@ -1209,6 +1430,15 @@ namespace UnifiedProfileRuntime
 		next->generation = generation;
 		next->manualSelections = manualSelections;
 		next->effectiveSelections = effective;
+		const auto previous = std::atomic_load(&m_snapshot);
+		if (previous)
+			for (const auto& entry : previous->effectiveSelections)
+				if (!effective.count(entry.first))
+					next->selectionRevisions[entry.first] = generation;
+		for (const auto& entry : effective)
+			next->selectionRevisions[entry.first] = previous &&
+				GroupSelection(previous->effectiveSelections, entry.first) == entry.second ?
+				SelectionRevision(*previous, entry.first) : generation;
 		next->managesShaderProfiles = std::any_of(m_model.groups.begin(),
 			m_model.groups.end(), [](const RendererProfileConfig::Group& group)
 			{
@@ -1228,25 +1458,4 @@ namespace UnifiedProfileRuntime
 		return true;
 	}
 
-
-	bool Runtime::IsPersistedSelectionValid(
-		const std::string& groupName,
-		const RendererProfileConfig::Selection& profiles) const
-	{
-		for (const RendererProfileConfig::Group& group : m_model.groups)
-		{
-			if (group.name != groupName || !group.persistSelection)
-				continue;
-			if (profiles.empty() || (!group.multiSelection && profiles.size() != 1))
-				return false;
-			std::set<std::string> unique;
-			for (const std::string& profile : profiles)
-				if (!unique.insert(profile).second ||
-					std::find(group.profiles.begin(), group.profiles.end(),
-						profile) == group.profiles.end())
-					return false;
-			return true;
-		}
-		return false;
-	}
 }

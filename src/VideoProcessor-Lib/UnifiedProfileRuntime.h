@@ -30,6 +30,8 @@ namespace UnifiedProfileRuntime
 		RendererProfileConfig::ResolvedLldv lldv;
         std::string outputDisplayMonitor;
 		StateVariables::Snapshot variables;
+		// Last effective transition per group, also retained when a group is removed.
+		std::map<std::string, uint64_t> selectionRevisions;
 
 		bool LookupVariable(const std::string& name, std::string& value) const
 		{
@@ -45,11 +47,17 @@ namespace UnifiedProfileRuntime
 		RendererProfileConfig::Model::EventAction action;
 		std::string event;
 		std::string reason;
+		std::shared_ptr<const Snapshot> previous;
+		std::shared_ptr<const Snapshot> current;
+		std::map<std::string, std::string> eventValues;
+		std::set<std::string> stateInputs;
+		std::set<std::string> activationChain;
 	};
 
 	struct SelectionResult
 	{
 		bool changed = false;
+		bool rendererChanged = false;
 		std::vector<RendererProfileConfig::KeySelection> selections;
 		std::shared_ptr<const Snapshot> snapshot;
 		std::vector<ActionInvocation> actions;
@@ -81,7 +89,8 @@ namespace UnifiedProfileRuntime
 		// after the complete candidate configuration has resolved successfully.
 		bool Reload(const ConfigFile& config,
 			const DisplayRuleExpression::ValueLookup& sourceValues,
-			RefreshResult& result, std::string& error);
+			RefreshResult& result, std::string& error,
+			bool stateOnly = false);
 
 		bool SelectKey(const std::string& key,
 			const DisplayRuleExpression::ValueLookup& sourceValues,
@@ -91,6 +100,12 @@ namespace UnifiedProfileRuntime
 			SelectionResult& result, std::string& error);
 		bool PrepareManualAction(const std::string& name,
 			ActionInvocation& invocation, std::string& error) const;
+		bool CollectStartupActionInvocations(std::vector<ActionInvocation>& actions,
+			std::string& error);
+		bool ActivateProfiles(const ActionInvocation& invocation,
+			const DisplayRuleExpression::ValueLookup& sourceValues,
+			SelectionResult& result, std::string& error);
+		bool IsCurrentActionInvocation(const ActionInvocation& invocation) const;
 
 		// Advances each ordered group whose profiles share this cycle key.
 		bool SelectCycleKey(const std::string& key,
@@ -130,12 +145,20 @@ namespace UnifiedProfileRuntime
 		std::string ConfigPath() const;
 
 	private:
+		bool IsCurrentActionInvocationUnlocked(const ActionInvocation& invocation) const;
+		bool CommitSelections(
+			const DisplayRuleExpression::ValueLookup& sourceValues,
+			const std::string& reason, SelectionResult& result, std::string& error,
+			const std::set<std::string>& activationChain = {});
 		bool LoadPersistedSelections(
 			RendererProfileConfig::Selections& selections,
 			std::string& error) const;
 		bool PersistSelections(
+			const RendererProfileConfig::Selections& previous,
 			const RendererProfileConfig::Selections& selections,
 			std::string& error) const;
+		std::shared_ptr<const Snapshot> BuildStateSnapshot(const Snapshot& previous,
+			const RendererProfileConfig::Selections& manualSelections) const;
 		bool BuildSnapshot(
 			const RendererProfileConfig::Selections& manualSelections,
 			const std::set<std::string>& sessionOverrideGroups,
@@ -146,15 +169,15 @@ namespace UnifiedProfileRuntime
 			const std::shared_ptr<const Snapshot>& previous,
 			const std::shared_ptr<const Snapshot>& current,
 			const std::string& reason,
-			std::vector<ActionInvocation>& actions, std::string& error) const;
+			std::vector<ActionInvocation>& actions, std::string& error,
+			const std::set<std::string>& activationChain = {}) const;
 		bool CollectActionInvocationsUnlocked(const std::string& event,
 			const std::string& reason,
 			const std::shared_ptr<const Snapshot>& previous,
 			const std::shared_ptr<const Snapshot>& current,
 			std::vector<ActionInvocation>& actions, std::string& error,
-			const EventActionLauncher::ActionValueLookup& eventValues = {}) const;
-		bool IsPersistedSelectionValid(const std::string& group,
-			const RendererProfileConfig::Selection& profiles) const;
+			const EventActionLauncher::ActionValueLookup& eventValues = {},
+			const std::set<std::string>& activationChain = {}) const;
 
 		mutable std::mutex m_mutex;
 		RendererProfileConfig::Model m_model;
@@ -162,6 +185,7 @@ namespace UnifiedProfileRuntime
 		std::string m_statePath;
 		std::string m_configPath;
 		bool m_initialized = false;
+		bool m_startupActionsCollected = false;
 		uint64_t m_generation = 0;
 		// Runtime-only origin state. Keep it outside Snapshot because Snapshot is
 		// passed across the separately deployed VP Renderer DLL boundary.

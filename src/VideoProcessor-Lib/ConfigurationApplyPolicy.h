@@ -16,6 +16,7 @@ namespace ConfigurationApplyPolicy
 		ApplyLogging,
 		ApplyInterface,
 		ReloadShortcuts,
+		ApplyState,
 		ResetQueues,
 		ApplyProfiles,
 		RestartRenderer,
@@ -56,7 +57,7 @@ namespace ConfigurationApplyPolicy
 		// viewport, and shader profiles. Keep this list aligned with the profile
 		// families accepted by the configuration model; an unknown section that
 		// happens to contain a key named "shortcut" remains save-only.
-		return HasPrefix(section, "output_display") ||
+		return HasPrefix(section, "state") || HasPrefix(section, "output_display") ||
 			HasPrefix(section, "queue") || HasPrefix(section, "lldv") ||
 			HasPrefix(section, "vprenderer") || HasPrefix(section, "viewport") ||
 			HasPrefix(section, "shader") || HasPrefix(section, "shaders") ||
@@ -176,6 +177,9 @@ namespace ConfigurationApplyPolicy
 			return Action::SaveOnly;
 		if (normalized == "shortcuts")
 			return Action::ReloadShortcuts;
+		if (normalized == "profile_persistence" || HasPrefix(normalized, "state") ||
+			HasPrefix(normalized, "actions") || HasPrefix(normalized, "event_actions"))
+			return Action::ApplyState;
 		// Queue profiles exist in both the current [queue.<name>] spelling and
 		// the unified/legacy [profiles.queue.<name>] spelling. Match both before
 		// the generic profiles family below so a queue-only edit never rebuilds
@@ -205,8 +209,8 @@ namespace ConfigurationApplyPolicy
 			IsScalingProfileSection(normalized))
 			return Action::ApplyProfiles;
 
-		// Every known renderer, input, profile, shader, LLDV, presentation, and
-		// completed-event action section follows the coherent renderer-restart
+		// Remaining renderer, input, profile, shader, LLDV and presentation
+		// sections follow the coherent renderer-restart
 		// contract. Unknown text intentionally stays save-only so we never guess
 		// its runtime meaning.
 		if (normalized == "command_line" || normalized == "general" ||
@@ -216,8 +220,7 @@ namespace ConfigurationApplyPolicy
 			normalized == "display_refresh_rate_override" ||
 			HasPrefix(normalized, "lldv") || HasPrefix(normalized, "shader") ||
 			HasPrefix(normalized, "shaders") || HasPrefix(normalized, "vprenderer") ||
-			HasPrefix(normalized, "profiles") || HasPrefix(normalized, "viewport") ||
-			HasPrefix(normalized, "actions") || HasPrefix(normalized, "event_actions"))
+			HasPrefix(normalized, "profiles") || HasPrefix(normalized, "viewport"))
 			return Action::RestartRenderer;
 		return Action::SaveOnly;
 	}
@@ -250,6 +253,11 @@ namespace ConfigurationApplyPolicy
             (NormalizeSection(change.key) == "present_every_vsync" ||
              NormalizeSection(change.key) == "presentation_queue_depth"))
             return directShowRendererActive ? Action::SaveOnly : Action::RestartRenderer;
+		const auto sectionAction = ClassifySection(change.section, directShowRendererActive);
+		if (sectionAction == Action::ApplyState ||
+			(NormalizeSection(change.section) == "general" &&
+			 NormalizeSection(change.key) == "persist_profile_selection"))
+			return Action::ApplyState;
 		if (IsShortcutAffectingChange(change)) return Action::ReloadShortcuts;
 		if (IsOutputExperimentChange(change)) return Action::RestartCapture;
 		const std::string section = NormalizeSection(change.section);
@@ -263,7 +271,7 @@ namespace ConfigurationApplyPolicy
 		if ((section == "general" || section == "command_line") &&
 			(key == "capture_device" || key == "capture_input"))
 			return Action::RestartCapture;
-		return ClassifySection(change.section, directShowRendererActive);
+		return sectionAction;
 	}
 
 	inline Action ClassifyChanges(const std::vector<Change>& changes,
@@ -294,6 +302,7 @@ namespace ConfigurationApplyPolicy
 		case Action::RestartRenderer: return "Restart renderer";
 		case Action::ResetQueues: return "Reset queues";
 		case Action::ApplyProfiles: return "Apply rendering live";
+		case Action::ApplyState: return "Apply state and actions live";
 		case Action::ReloadShortcuts: return "Apply shortcuts live";
 		case Action::ApplyLogging: return "Apply logging live";
 		case Action::ApplyInterface: return "Apply display live";
