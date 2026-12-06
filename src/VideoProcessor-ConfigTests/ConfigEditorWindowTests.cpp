@@ -5186,6 +5186,36 @@ void testGeneralInputApplyPreservesBackendOverrides()
         "Applying a General change flattened the VP Renderer conversion override");
 }
 
+void testRenderingProfileRulesShownOnEachProfile()
+{
+    QTemporaryDir directory;
+    const QString path = directory.filePath("VideoProcessor.cfg");
+    QFile file(path);
+    require(file.open(QIODevice::WriteOnly), "Cannot create Rendering rule fixture");
+    file.write("[state.lamp]\ndefault: low\n[state.lamp.low]\nlabel: Low\n[state.lamp.high]\nlabel: High\n");
+    const QStringList conditions{
+        QStringLiteral("${state.lamp} == \"low\" && ${screen_config} == \"Scope\""),
+        QStringLiteral("${state.lamp} == \"high\" && ${screen_config} == \"16x9\"")
+    };
+    for (int index = 0; index < conditions.size(); ++index)
+        file.write(QStringLiteral("[vprenderer.tone_%1]\nwhen: %2\n").arg(index).arg(conditions[index]).toUtf8());
+    file.close();
+    ConfigEditorWindow window(path, 0, true);
+    window.show();
+    window.selectPage(2);
+    auto* profiles = requireControl<QListWidget>(window, "config.vprenderer.profiles");
+    auto* enabled = requireControl<QCheckBox>(window, "config.vprenderer.use_rule");
+    auto* rule = requireControl<QPlainTextEdit>(window, "config.vprenderer.when");
+    require(profiles->count() == conditions.size(), "Expected one selectable row per Rendering rule");
+    for (int row = 0; row < profiles->count(); ++row)
+    {
+        profiles->setCurrentRow(row);
+        QCoreApplication::processEvents();
+        require(enabled->isChecked() && rule->isVisibleTo(&window) && rule->toPlainText() == conditions[row],
+            "Use rule must reveal the selected Rendering profile's own condition");
+    }
+}
+
 void testActionsStateEditingRoundTrip()
 {
     QTemporaryDir directory;
@@ -9106,6 +9136,7 @@ int main(int argc, char** argv)
 		testGeneralInputApplyPreservesBackendOverrides);
     failures += run("DirectShow-only input persists and General can be cleared", testDirectShowOnlyInputPersistsAndGeneralCanBeCleared);
     failures += run("display refresh presentation defaults and round trip", testDisplayRefreshPresentationDefaultAndRoundTrip);
+    failures += run("Rendering profiles show individual State rules", testRenderingProfileRulesShownOnEachProfile);
     failures += run("Actions State editing round trip", testActionsStateEditingRoundTrip);
     failures += run("new action starts unconfigured", testNewActionStartsUnconfigured);
     failures += run("empty actions show an empty state", testEmptyActionsShowEmptyState);
