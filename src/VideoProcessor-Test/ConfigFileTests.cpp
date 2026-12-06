@@ -99,6 +99,42 @@ namespace VideoProcessorTest
             Assert::AreEqual("low", restarted.GetSnapshot()->effectiveSelections.at("state.lamp").front().c_str());
         }
 
+        TEST_METHOD(StateOnlyAutoValueAndMissingSourcePreserveBuiltInProfiles)
+        {
+            CachedConfigTestFile minimal;
+            std::ofstream(minimal.path) << "[general]\npersist_profile_selection: false\n"
+                "[state.mode]\ndefault: auto\n[state.mode.auto]\nlabel: Auto\n"
+                "[state.mode.manual]\nlabel: Manual\nshortcut: F9\n";
+            ConfigFile config; Assert::IsTrue(config.Load(minimal.path));
+            std::string error; UnifiedProfileRuntime::Runtime stateOnly;
+            Assert::IsTrue(stateOnly.Initialize(config, {}, error), std::wstring(error.begin(), error.end()).c_str());
+            Assert::AreEqual("auto", stateOnly.GetSnapshot()->effectiveSelections.at("state.mode").front().c_str());
+            UnifiedProfileRuntime::SelectionResult selected;
+            Assert::IsTrue(stateOnly.SelectKey("F9", {}, selected, error), std::wstring(error.begin(), error.end()).c_str());
+            Assert::AreEqual("manual", selected.snapshot->effectiveSelections.at("state.mode").front().c_str());
+            Assert::IsTrue(stateOnly.SelectProfile("state.mode", "auto", true, {}, selected, error));
+            Assert::AreEqual("auto", selected.snapshot->effectiveSelections.at("state.mode").front().c_str());
+
+            CachedConfigTestFile withRenderer;
+            std::ofstream(withRenderer.path) << "[general]\npersist_profile_selection: false\n"
+                "[state.mode]\ndefault: auto\n[state.mode.auto]\nlabel: Auto\n[state.mode.manual]\nlabel: Manual\n"
+                "[vprenderer.viewport.flat]\nscreen_aspect: 16:9\n"
+                "[vprenderer.viewport.scope]\nwhen: $eotf==\"pq\"\nscreen_aspect: 2.35:1\n";
+            Assert::IsTrue(config.Load(withRenderer.path));
+            const auto source = [](const std::string& name, std::string& value)
+            { if (name != "eotf") return false; value = "pq"; return true; };
+            UnifiedProfileRuntime::Runtime runtime;
+            Assert::IsTrue(runtime.Initialize(config, source, error), std::wstring(error.begin(), error.end()).c_str());
+            Assert::AreEqual("scope", runtime.GetSnapshot()->viewport.profile.c_str());
+            Assert::IsTrue(runtime.SelectProfile("state.mode", "manual", true, {}, selected, error), std::wstring(error.begin(), error.end()).c_str());
+            Assert::IsTrue(selected.changed);
+            Assert::IsFalse(selected.rendererChanged);
+            Assert::AreEqual("scope", selected.snapshot->viewport.profile.c_str());
+            std::string eotf;
+            Assert::IsTrue(selected.snapshot->LookupVariable("eotf", eotf));
+            Assert::AreEqual("pq", eotf.c_str());
+        }
+
         TEST_METHOD(RoutingActionsFollowStatesAndBothScreensInEitherOrder)
         {
             CachedConfigTestFile fixture;
