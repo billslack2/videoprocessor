@@ -2850,7 +2850,9 @@ QString ConfigEditorWindow::value(const QString& section, const QString& key, co
 
 bool ConfigEditorWindow::remembersSelection(const QString& group) const
 {
-    return configuredBooleanValue(value("profile_persistence", group, value("general", "persist_profile_selection", "true")), true);
+    const QString inherited = value("profile_groups." + group, "persist_profile_selection",
+        value("general", "persist_profile_selection", "true"));
+    return configuredBooleanValue(value("profile_persistence", group, inherited), true);
 }
 
 QStringList ConfigEditorWindow::profileSections(const QString& root) const

@@ -69,6 +69,16 @@ QList<ProfileChoiceGroup> ConfigEditorWindow::profileChoiceGroups() const
             if (base) group.choices.prepend({profile, name});
             else group.choices.append({profile, name});
         }
+        // Older configurations declare the profile order explicitly.
+        if (group.choices.isEmpty() && !id.startsWith("state."))
+        {
+            const auto members = RendererProfileConfig::SplitNames(value("profile_groups." + id, "profiles").toStdString());
+            for (const std::string& member : members)
+            {
+                const QString profile = QString::fromStdString(member);
+                group.choices.append({profile, value("profiles." + id + '.' + profile, "label", profile)});
+            }
+        }
         if (!group.choices.isEmpty()) result.push_back(group);
     };
     const QMap<QString, QString> titles{{"display", tr("VP Renderer")}, {"viewport", tr("Screen Config")},
@@ -76,7 +86,7 @@ QList<ProfileChoiceGroup> ConfigEditorWindow::profileChoiceGroups() const
         {"standard_shaders", tr("Standard shaders")}, {"output_display", tr("Output display")}};
     for (const auto& def : ProfileGroups::Definitions())
     {
-        if (!def.targetModel && !def.shader) continue;
+        if (!def.targetModel && !def.shader && value("profile_groups." + QString::fromLatin1(def.name), "profiles").isEmpty()) continue;
         const QString id = QString::fromLatin1(def.name);
         QString name = id;
         name[0] = name[0].toUpper();
@@ -164,9 +174,11 @@ QWidget* ConfigEditorWindow::createStatePage()
             const bool persist = remembersSelection(group.id);
             choice->setCurrentIndex(persist ? 0 : 1);
             QString defaultText = group.choices.front().second;
-            if (group.id.startsWith("state."))
-                for (const auto& entry : group.choices)
-                    if (entry.first == value(group.id, "default").toLower()) defaultText = entry.second;
+            const QString defaultRoot = group.id.startsWith("state.") ? group.id : "profile_groups." + group.id;
+            const QString configuredDefault = value(defaultRoot, "default").toLower();
+            if (configuredDefault == "auto") defaultText = tr("Automatic");
+            for (const auto& entry : group.choices)
+                if (entry.first == configuredDefault) defaultText = entry.second;
             policyLayout->addWidget(new QLabel(group.label), row, 0);
             policyLayout->addWidget(new QLabel(defaultText), row, 1);
             policyLayout->addWidget(choice, row++, 2);
