@@ -4,6 +4,7 @@
 #include <StartupPresentationReadiness.h>
 #include <ITimingClock.h>
 #include <VideoConversionOverride.h>
+#include <source_plugin/vp_source_plugin.h>
 
 
 // Core-side proxy for the optional VideoProcessorLibplacebo.dll plugin. The
@@ -13,6 +14,11 @@ class LibplaceboPluginVideoRenderer final : public IVideoRenderer
 public:
 	static bool IsAvailable();
 	static void RefreshLoggingOptions();
+
+	// A source plugin's present waits (vp_source_plugin.h),
+	// from the last-created renderer's DLL, blocking; else VP_SOURCE_ERROR_UNSUPPORTED.
+	static int32_t SourceWaitPresented(uint64_t sourceFrame, uint32_t timeoutMs,
+		vp_source_presented& out);
 
 	LibplaceboPluginVideoRenderer(
 		IRendererCallback& callback,

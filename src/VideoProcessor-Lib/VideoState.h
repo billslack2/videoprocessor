@@ -35,6 +35,9 @@ public:
 	VideoFrameEncoding videoFrameEncoding = VideoFrameEncoding::UNKNOWN;
 	EOTF eotf = EOTF::UNKNOWN;
 	ColorSpace colorspace = ColorSpace::UNKNOWN;
+	// A source plugin's raw output: 0, VP processes the picture; 8 or 10, the
+	// source's depth, its R10L codes going out unprocessed.
+	uint32_t rawOutputBits = 0;
 	bool invertedVertical = false;
 	// Capture must clear this when its processing can remap RGB tunnel bytes.
 	bool rgbTunnelBytesPreserved = true;

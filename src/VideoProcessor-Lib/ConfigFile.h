@@ -41,6 +41,19 @@ public:
 	bool TryGetBool(const std::string& section, const std::string& key, bool& value) const;
 	const std::map<std::string, std::string>* GetSectionValues(const std::string& section) const;
 	std::vector<std::string> GetSectionNames() const;
+	// Sets one value in this object only, never the file; a missing section goes at
+	// the end, or the front when first. Header-only for the renderer DLL's ConfigFile.
+	void SetValueInMemory(const std::string& section, const std::string& key,
+		const std::string& value, bool first = false)
+	{
+		const std::string name = NormalizeName(section);
+		if (m_sections.find(name) == m_sections.end())
+		{
+			if (first) m_sectionOrder.insert(m_sectionOrder.begin(), name);
+			else m_sectionOrder.push_back(name);
+		}
+		m_sections[name][NormalizeName(key)] = value;
+	}
 
 	static std::string NormalizeName(const std::string& value);
 	static std::string Trim(const std::string& value);

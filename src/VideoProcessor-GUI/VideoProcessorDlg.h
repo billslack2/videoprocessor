@@ -26,6 +26,7 @@
 
 #include <blackmagic_decklink/BlackMagicDeckLinkCaptureDeviceDiscoverer.h>
 #include <magewell/MagewellBackend.h>
+#include <source_plugin/SourcePluginBackend.h>
 #include <PixelValueRange.h>
 #include <OutputReadinessController.h>
 #include <ShortcutRepeatGuard.h>
@@ -61,6 +62,7 @@
 #include <CaptureVideoStatePolicy.h>
 #include <ConfigEditorCore.h>
 #include "ConfigurationRpcServer.h"
+#include "SourcePluginHostCalls.h"
 #include "ModernOperatorView.h"
 
 #include "resource.h"
@@ -89,6 +91,7 @@
 #define WM_MESSAGE_RENDERER_ACTION_EVENT                 (WM_APP + 20)
 #define WM_MESSAGE_RENDERER_QUEUE_CONTRACT_CHANGED       (WM_APP + 21)
 #define WM_MESSAGE_CONFIGURATION_RPC_REQUEST             (WM_APP + 22)
+#define WM_MESSAGE_SOURCE_NATIVE_RASTER                  (WM_APP + 24)
 
 static_assert(WM_MESSAGE_DIRECTSHOW_NOTIFICATION !=
 	WM_MESSAGE_DIRECTSHOW_OWNER_COMPLETION,
@@ -602,12 +605,38 @@ protected:
 
 	CComPtr<BlackMagicDeckLinkCaptureDeviceDiscoverer> m_blackMagicDeviceDiscoverer;
 	CComPtr<ACaptureDeviceDiscoverer> m_magewellDeviceDiscoverer;
+	CComPtr<ACaptureDeviceDiscoverer> m_sourcePluginDeviceDiscoverer;
 
 	std::set<ACaptureDeviceComPtr> m_captureDevices;
 	CComPtr<ACaptureDevice>	m_captureDevice;
 	CaptureInputId m_currentCaptureInputId = INVALID_CAPTURE_INPUT_ID;
 	CaptureDeviceState m_captureDeviceState = CaptureDeviceState::CAPTUREDEVICESTATE_UNKNOWN;
 	VideoStateComPtr m_captureDeviceVideoState = nullptr;  // This is what we get from the capture card
+
+	// The pattern generator's SDR gamma follows VP (PatgenSdrGamma.h).
+	bool m_patgenGammaRun = false;            // the generator's input is capturing
+	bool m_patgenGammaLive = false;           // frames presented since it started
+	uint64_t m_patgenGammaPresents = UINT64_MAX;
+	std::string m_patgenGammaSent;            // the word PATGEN last accepted
+	bool m_patgenGammaProfileRoute = false;
+	unsigned m_patgenGammaCheckMs = 1000;
+	// Its target nits, on the same timer and run (PatgenTargetNits.h).
+	std::string m_patgenNitsSent;             // the value PATGEN last accepted
+	// Config's "Crop exactly to the chart" switch (PatgenNoCrop.h).
+	bool m_patgenExactCropWanted = false;     // the switch is on
+	std::string m_patgenCropRatio;            // the aspect chart Config last showed, "<n>:<d>"; empty: none
+	std::string m_patgenExactCrop;            // the ratio VP crops to now; empty: the typical path
+	// Native-raster charts shown 1:1, no switch.
+	bool m_patgenOneToOneChart = false;       // the chart Config last showed is one of them
+	bool m_patgenOneToOne = false;            // Screen and Zoom are set aside now
+	// Config's "Low latency" box (PatgenLowLatency.h).
+	bool m_patgenLowLatency = false;          // the box is on (only while the generator is the input)
+	bool m_patgenLowLatencyQueue = false;     // the queue VP last applied is PATGEN's
+	std::string m_patgenLowLatencyLogged;     // the copy vp.log last described
+	// A source plugin asks for its frames 1:1 (VP_SOURCE_STATE_NATIVE_RASTER):
+	// set aside the same way, any plugin, no switch of VP's.
+	bool m_sourceNativeRaster = false;
+	SourcePluginHostCalls m_sourcePluginHostCalls;
 
 	VideoStateComPtr m_builtVideoState = nullptr;  // This is what we make of it
 	OsdInputColorInfo::AcceptedState m_osdAcceptedInputColor;
@@ -989,7 +1018,10 @@ protected:
 	// Helpers
 	void RefreshCaptureDeviceList();
 
+	afx_msg void OnCommandCapturePattern();
 	afx_msg void OnSelectCaptureDevice(UINT nID); // Handler for ON_COMMAND_RANGE
+	// Selects the input of the source plugin declaring that cfg section; false if none is listed.
+	bool SelectSourcePluginInput(const char* sectionUtf8);
 
 	void SelectCaptureDevice(int n); // Function to process capture selection
 	void SelectCaptureDevice(CString& captureDeviceName);
@@ -1054,6 +1086,12 @@ protected:
 	void RebuildRendererCombo();
 	void ClearRendererCombo();
 	void UpdateStatsOverlay();
+	void UpdatePatgenSdrGamma();
+	void UpdatePatgenTargetNits();
+	void UpdatePatgenNoCrop(const char* reason);
+	void UpdatePatgenLowLatency(bool on, const char* reason);
+	std::shared_ptr<const UnifiedProfileRuntime::Snapshot> PatgenLowLatencySnapshot(
+		const std::shared_ptr<const UnifiedProfileRuntime::Snapshot>& requested);
 	void PollAspectRatioOsd();
 	void LogMadVRPostStallResetDiagnostics(const StatsData& stats,
 		double measuredCaptureRateHz);
@@ -1135,7 +1173,8 @@ protected:
 	DisplayRuleExpression::ValueLookup GetUnifiedProfileSourceLookup();
 	void RefreshUnifiedProfilesForRuleContext(const char* reason);
 	void PublishActiveProfileStatus();
-	void ApplyUnifiedProfileSnapshot(
+	// false: the VP renderer kept the snapshot back (SourcePluginKeptBack.h).
+	bool ApplyUnifiedProfileSnapshot(
 		const std::shared_ptr<const UnifiedProfileRuntime::Snapshot>& snapshot,
 		bool allowRestart, bool queueProfileResetPending = false);
 	void PublishProfileChangeOverlay(
@@ -1196,6 +1235,7 @@ protected:
 	afx_msg void OnTimer(UINT_PTR nIDEvent);
 	afx_msg LRESULT OnConfigurationEditorHotkey(WPARAM wParam, LPARAM lParam);
 	afx_msg LRESULT OnConfigurationRpcRequest(WPARAM wParam, LPARAM lParam);
+	afx_msg LRESULT OnSourceNativeRaster(WPARAM wParam, LPARAM lParam);
 	afx_msg LRESULT OnConfigurationEditorAssociation(WPARAM wParam,
 		LPARAM lParam);
 	afx_msg LRESULT OnConfigurationEditorPresentationTargetAcknowledgement(

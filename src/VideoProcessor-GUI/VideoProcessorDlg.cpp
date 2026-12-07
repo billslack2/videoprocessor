@@ -75,6 +75,14 @@ static UINT vpUpdateExitMessage = RegisterWindowMessageW(L"VideoProcessor.Update
 #include <RendererGenerationGate.h>
 #include <RendererQueueLaunchAudit.h>
 #include <RendererProfileConfig.h>
+#include <source_plugin/PatgenSdrGamma.h>
+#include <source_plugin/PatgenTargetNits.h>
+#include <source_plugin/PatgenNoCrop.h>
+#include <source_plugin/PatgenChartShowing.h>
+#include <source_plugin/PatgenRawOutput.h>
+#include <source_plugin/PatgenLowLatency.h>
+#include <source_plugin/PatgenLiveSave.h>
+#include <source_plugin/SourcePluginKeptBack.h>
 #include <MainConfigSchema.h>
 #include <UnifiedProfileRuntime.h>
 
@@ -585,6 +593,7 @@ const ShortcutDefinition SHORTCUT_DEFINITIONS[] =
 	{ "pq_set",                ID_COMMAND_PQ_SET,                 'P',       FCONTROL | FSHIFT },
 	{ "renderer_restart",      ID_COMMAND_RENDERER_RESTART,       'R',       FSHIFT },
 	{ "renderer_reset",        ID_COMMAND_RENDERER_RESET,         'R',       0 },
+	{ "capture_pattern",       ID_COMMAND_CAPTURE_PATTERN,        'T',       FCONTROL | FALT },
 	{ "capture_1",             ID_COMMAND_CAPTURE_1,              '1',       FCONTROL },
 	{ "capture_2",             ID_COMMAND_CAPTURE_2,              '2',       FCONTROL },
 	{ "capture_3",             ID_COMMAND_CAPTURE_3,              '3',       FCONTROL },
@@ -2081,6 +2090,7 @@ BEGIN_MESSAGE_MAP(CVideoProcessorDlg, CDialog)
 	ON_MESSAGE(WM_MESSAGE_RENDERER_RESTART_REQUIRED, &CVideoProcessorDlg::OnMessageRendererRestartRequired)
 	ON_MESSAGE(WM_MESSAGE_RENDERER_QUEUE_CONTRACT_CHANGED, &CVideoProcessorDlg::OnMessageRendererQueueContractChanged)
 	ON_MESSAGE(WM_MESSAGE_CONFIGURATION_RPC_REQUEST, &CVideoProcessorDlg::OnConfigurationRpcRequest)
+	ON_MESSAGE(WM_MESSAGE_SOURCE_NATIVE_RASTER, &CVideoProcessorDlg::OnSourceNativeRaster)
 	ON_MESSAGE(WM_MODERN_OPERATOR_ACTION, &CVideoProcessorDlg::OnMessageModernOperatorAction)
 
 	// Command handlers (from accelerator)
@@ -2112,6 +2122,7 @@ BEGIN_MESSAGE_MAP(CVideoProcessorDlg, CDialog)
 	ON_COMMAND_RANGE(ID_COMMAND_DISPLAY_RULE_FIRST, ID_COMMAND_DISPLAY_RULE_LAST, &CVideoProcessorDlg::OnCommandDisplayRule)
 	ON_COMMAND_RANGE(ID_COMMAND_UNIFIED_PROFILE_FIRST, ID_COMMAND_UNIFIED_PROFILE_LAST, &CVideoProcessorDlg::OnCommandDisplayRule)
 	ON_COMMAND_RANGE(ID_COMMAND_RENDERER_SELECT_FIRST, ID_COMMAND_RENDERER_SELECT_LAST, &CVideoProcessorDlg::OnCommandRendererSelect)
+	ON_COMMAND(ID_COMMAND_CAPTURE_PATTERN, &CVideoProcessorDlg::OnCommandCapturePattern)
 	ON_COMMAND_RANGE(ID_COMMAND_CAPTURE_1, ID_COMMAND_CAPTURE_4, &CVideoProcessorDlg::OnSelectCaptureDevice)
 
 
@@ -2304,6 +2315,7 @@ CVideoProcessorDlg::CVideoProcessorDlg():
 	m_blackMagicDeviceDiscoverer = new BlackMagicDeckLinkCaptureDeviceDiscoverer(
 		*this, deckLinkFormatPreferences);
 	m_magewellDeviceDiscoverer = MagewellBackend::CreateDiscoverer(*this);
+	m_sourcePluginDeviceDiscoverer = SourcePluginBackend::CreateDiscoverer(*this);
 	
 	// Initialize stats overlay
 	m_statsOverlay = new StatsOverlayWindow();
@@ -3052,6 +3064,16 @@ LRESULT CVideoProcessorDlg::OnConfigurationRpcRequest(WPARAM id, LPARAM)
 	return 0;
 }
 
+// A source plugin's 1:1 request, on or off: Screen and Zoom set aside as for a
+// native-raster chart.
+LRESULT CVideoProcessorDlg::OnSourceNativeRaster(WPARAM on, LPARAM)
+{
+	m_sourceNativeRaster = on != 0 && m_captureDevice &&
+		SourcePluginBackend::SourcePluginNativeRaster(m_captureDevice);
+	UpdatePatgenNoCrop(m_sourceNativeRaster ? "the source asks for 1:1" : "the source no longer asks for 1:1");
+	return 0;
+}
+
 ConfigurationRpcProtocol::Frame CVideoProcessorDlg::HandleConfigurationRpc(
 	const Frame& request)
 {
@@ -3102,6 +3124,123 @@ ConfigurationRpcProtocol::Frame CVideoProcessorDlg::HandleConfigurationRpc(
 		if (!ReadString(request.payload, cursor, name) || name.empty() ||
 			name.size() > 64 || cursor != request.payload.size())
 			return ConfigurationRpcError(operation, "Invalid action request.");
+		// "<section>.active": is that section's plugin the active input;
+		// "<section>.restart": restart its capture, which re-sends the section.
+		const size_t dot = name.find('.');
+		const std::string verb = dot == std::string::npos ? std::string() : name.substr(dot + 1);
+		if (verb == "active" || verb == "restart")
+		{
+			const std::string section = name.substr(0, dot);
+			if (!SourcePluginBackend::IsSourcePluginSection(m_captureDevice, section.c_str()))
+				return ConfigurationRpcError(operation,
+					// Config's Patterns page matches this text word for word.
+					section == SourcePluginBackend::PATTERN_SECTION ? std::string(PatgenLiveSave::NotActiveInput) :
+					"The source plugin of section [" + section + "] is not the active input.");
+			if (verb == "restart")
+			{
+				DebugLog::Log("Source plugin [%s] restart requested by Config", section.c_str());
+				OnBnClickedCaptureRestart();
+			}
+			Frame response;
+			response.operation = static_cast<uint16_t>(operation | ResponseFlag);
+			return response;
+		}
+		// "pattern.<command>" goes to the pattern generator as "<command>".
+		if (name.rfind("pattern.", 0) == 0)
+		{
+			const std::string command = name.substr(8);
+			// The "Crop exactly to the chart" switch is VP's own
+			// (PatgenNoCrop.h), kept with or without the generator's input.
+			bool exactCrop = false;
+			if (PatgenNoCrop::ParseCommand(command, exactCrop))
+			{
+				m_patgenExactCropWanted = exactCrop;
+				UpdatePatgenNoCrop(exactCrop ? "switch on" : "switch off");
+				Frame response;
+				response.operation = static_cast<uint16_t>(operation | ResponseFlag);
+				return response;
+			}
+			// The "Low latency" box is VP's own too, on only while the
+			// generator is the input.
+			bool lowLatency = false;
+			if (command == PatgenLowLatency::StateCommand || PatgenLowLatency::ParseCommand(command, lowLatency))
+			{
+				if (command == PatgenLowLatency::StateCommand && !m_patgenLowLatency)
+					return ConfigurationRpcError(operation, PatgenLowLatency::Off);
+				if (lowLatency && !SourcePluginBackend::IsSourcePluginSection(m_captureDevice,
+					SourcePluginBackend::PATTERN_SECTION))
+					return ConfigurationRpcError(operation, PatgenLiveSave::NotActiveInput);
+				if (command != PatgenLowLatency::StateCommand)
+					UpdatePatgenLowLatency(lowLatency, lowLatency ? "switch on" : "switch off");
+				if (lowLatency && !m_patgenLowLatency)
+					return ConfigurationRpcError(operation, PatgenLowLatency::KeptBack);
+				Frame response;
+				response.operation = static_cast<uint16_t>(operation | ResponseFlag);
+				return response;
+			}
+			if (!SourcePluginBackend::IsSourcePluginSection(m_captureDevice,
+				SourcePluginBackend::PATTERN_SECTION))
+				return ConfigurationRpcError(operation, PatgenLiveSave::NotActiveInput);
+			int32_t result = 0;
+			SourcePluginBackend::SendSourcePluginCommand(m_captureDevice, command.c_str(), &result);
+			// Only ColourSpace's answer is refused (PatgenChartShowing.h).
+			if (command == PatgenChartShowing::Command)
+			{
+				if (PatgenChartShowing::ColourSpaceHasTheScreen(result))
+				{
+					// ColourSpace's patches are never measured through a
+					// chart's crop or set-aside.
+					if (!m_patgenCropRatio.empty() || m_patgenOneToOneChart)
+					{
+						m_patgenCropRatio.clear();
+						m_patgenOneToOneChart = false;
+						UpdatePatgenNoCrop("ColourSpace has the screen");
+					}
+					return ConfigurationRpcError(operation, PatgenChartShowing::ColourSpaceHasScreen);
+				}
+				Frame response;
+				response.operation = static_cast<uint16_t>(operation | ResponseFlag);
+				return response;
+			}
+			// The page's live boxes: OK for on, refused with the box's off text for off.
+			if (const char* offText = PatgenRawOutput::OffTextFor(command))
+			{
+				if (PatgenRawOutput::IsOff(result))
+					return ConfigurationRpcError(operation, offText);
+				if (!PatgenRawOutput::IsOn(result))
+					return ConfigurationRpcError(operation,
+						"The pattern generator did not answer " + command + " (" + std::to_string(result) + ").");
+				Frame response;
+				response.operation = static_cast<uint16_t>(operation | ResponseFlag);
+				return response;
+			}
+			if (result != 0)
+				return ConfigurationRpcError(operation, "The pattern generator refused \"" + command +
+					"\" (" + std::to_string(result) + "); vp.log says why.");
+			std::string chartId;
+			if (PatgenNoCrop::ParseChart(command, chartId))
+			{
+				// An aspect chart's ratio comes from the generator; a chart
+				// it cannot answer for gets no crop.
+				m_patgenCropRatio.clear();
+				if (PatgenNoCrop::IsAspectChart(chartId))
+				{
+					int32_t answer = 0;
+					SourcePluginBackend::SendSourcePluginCommand(m_captureDevice,
+						PatgenNoCrop::RatioQuery(chartId).c_str(), &answer);
+					if (!PatgenNoCrop::RatioText(answer, m_patgenCropRatio))
+						DebugLog::Log("PATGEN crop exactly to the chart: no ratio for %s (%d); not cropped",
+							chartId.c_str(), static_cast<int>(answer));
+				}
+				// A native-raster chart is shown 1:1, no switch.
+				m_patgenOneToOneChart = PatgenNoCrop::IsOneToOneChart(chartId);
+				UpdatePatgenNoCrop(m_patgenOneToOneChart ? "native-raster chart" :
+					m_patgenCropRatio.empty() ? "other chart" : "aspect chart");
+			}
+			Frame response;
+			response.operation = static_cast<uint16_t>(operation | ResponseFlag);
+			return response;
+		}
 		UnifiedProfileRuntime::ActionInvocation invocation;
 		if (!m_profileRuntime.PrepareManualAction(name, invocation, error))
 			return ConfigurationRpcError(operation, error);
@@ -5053,8 +5192,10 @@ bool CVideoProcessorDlg::TryGetDisplayRefreshRateOverride(
 CVideoProcessorDlg::~CVideoProcessorDlg()
 {
 	m_configurationRpcServer.Stop();
+	SourcePluginHostServices::Set(nullptr);
 	KillTimer(PROFILE_CHANGE_OVERLAY_TIMER_ID);
 	KillTimer(ANALYSIS_DIAGNOSTIC_STATUS_TIMER_ID);
+	KillTimer(PatgenSdrGamma::TimerId);
 	ClearStagedConfiguration();
 	if (m_fullScreenVideoWindow &&
 		::IsWindow(m_fullScreenVideoWindow->GetHWND()))
@@ -6196,6 +6337,11 @@ LRESULT CVideoProcessorDlg::OnMessageCaptureDeviceVideoStateChange(WPARAM wParam
 		IsNewLldvModeSelected();
 
 	m_captureDeviceVideoState = videoState;
+	// A source plugin's 1:1 request (VP_SOURCE_STATE_NATIVE_RASTER) changed with this state:
+	// applied after this state is (OnSourceNativeRaster).
+	if ((videoState->valid && SourcePluginBackend::SourcePluginNativeRaster(m_captureDevice)) !=
+		m_sourceNativeRaster)
+		PostMessage(WM_MESSAGE_SOURCE_NATIVE_RASTER, m_sourceNativeRaster ? 0 : 1, 0);
 	const bool newLldvJustConfirmed = UpdateNewLldvCandidate();
 	const bool newLldvWasCleared =
 		wasNewLldvEffective && !m_newLldvCandidateConfirmed;
@@ -8692,6 +8838,16 @@ void CVideoProcessorDlg::UpdateState()
 			m_captureDevice->SetCallbackHandler(this);
 			m_captureDevice->SetFrameOffsetMs(GetTimingClockFrameOffsetMs());
 
+			// No other input inherits the "Low latency" box, whatever path
+			// led here (PatgenLowLatency.h).
+			if (m_patgenLowLatency && !SourcePluginBackend::IsSourcePluginSection(
+				m_captureDevice, SourcePluginBackend::PATTERN_SECTION))
+			{
+				DebugLog::Log("PATGEN low latency: off, another input; the next renderer starts with the user's settings");
+				m_patgenLowLatency = PatgenLowLatency::After(m_patgenLowLatency,
+					PatgenLowLatency::Event::OtherInputStarted);
+			}
+
 			RefreshInputConnectionCombo();
 
 			m_captureInputCombo.EnableWindow(TRUE);
@@ -8907,6 +9063,33 @@ void CVideoProcessorDlg::OnSelectCaptureDevice(UINT nID)
 {
 	int deviceIndex = nID - ID_COMMAND_CAPTURE_1 + 1; // Convert ID to device number
 	SelectCaptureDevice(deviceIndex);
+}
+
+void CVideoProcessorDlg::OnCommandCapturePattern()
+{
+	if (!SelectSourcePluginInput(SourcePluginBackend::PATTERN_SECTION))
+		DebugLog::Log("Pattern generator input key: no source plugin of section [%s] listed",
+			SourcePluginBackend::PATTERN_SECTION);
+}
+
+// By section, never by device type (several plugins may be listed) nor by
+// SelectCaptureDevice's regex, which selects entry 0 when nothing matches.
+bool CVideoProcessorDlg::SelectSourcePluginInput(const char* sectionUtf8)
+{
+	const int itemCount = m_captureDeviceCombo.GetCount();
+	for (int i = 0; i < itemCount; ++i)
+	{
+		if (!SourcePluginBackend::IsSourcePluginSection(
+			static_cast<ACaptureDevice*>(m_captureDeviceCombo.GetItemDataPtr(i)), sectionUtf8))
+			continue;
+		if (i != m_captureDeviceCombo.GetCurSel())
+		{
+			m_captureDeviceCombo.SetCurSel(i);
+			OnCaptureDeviceSelected();
+		}
+		return true;
+	}
+	return false;
 }
 
 void CVideoProcessorDlg::SelectCaptureDevice(int n)
@@ -9181,6 +9364,11 @@ void CVideoProcessorDlg::CaptureStart()
         captureRenderer->backend == RendererBackend::LIBPLACEBO &&
         (m_profileDolbyVisionTunnelOverride >= 0 ?
             m_profileDolbyVisionTunnelOverride != 0 : m_enableDolbyVisionTunnel));
+
+	// A source plugin's idle picture takes this display's desktop mode, read as it starts.
+	if (SourcePluginBackend::IsSourcePluginDevice(m_captureDevice))
+		SourcePluginBackend::SetFullscreenMonitor(SelectFullscreenMonitor());
+
 	m_captureDevice->StartCapture(captureRunToken);
 
 	// Update GUI
@@ -9259,7 +9447,24 @@ void CVideoProcessorDlg::CaptureRemove()
 	assert(m_rendererState == RendererState::RENDERSTATE_UNKNOWN ||
 		   m_rendererState == RendererState::RENDERSTATE_FAILED);
 
+	// A restart of this same input keeps the "Low latency" box; read before
+	// the device is released below.
+	const PatgenLowLatency::Event lowLatencyStop = PatgenLowLatency::StopEvent(
+		m_wantToRestartCapture, m_desiredCaptureDevice.IsEqualObject(m_captureDevice));
+	// The same restart keeps the generator's chart, shown again at its next start.
+	bool patgenChartKept = false;
+	if (lowLatencyStop == PatgenLowLatency::Event::InputRestarted &&
+		SourcePluginBackend::IsSourcePluginSection(m_captureDevice, SourcePluginBackend::PATTERN_SECTION))
+	{
+		int32_t result = -1;
+		SourcePluginBackend::SendSourcePluginCommand(m_captureDevice, PatgenNoCrop::KeepChartCommand, &result);
+		patgenChartKept = result == 0;
+	}
+
 	m_captureDeviceState = CaptureDeviceState::CAPTUREDEVICESTATE_UNKNOWN;
+	// The generator's run ends with its device: a restarted generator has lost
+	// what VP told it.
+	m_patgenGammaRun = false;
 	{
 		std::lock_guard<std::mutex> sourceLock(
 			m_captureVideoStateNotificationMutex);
@@ -9272,6 +9477,34 @@ void CVideoProcessorDlg::CaptureRemove()
 	m_captureDevice->SetCallbackHandler(nullptr);
 	m_captureDevice.Release();
 	m_captureDevice = nullptr;
+
+	// The generator's chart ends with its input. One kept through a restart
+	// keeps its crop and 1:1 for the next renderer; a source's 1:1 request ends.
+	const bool oneToOneKept = patgenChartKept && m_patgenOneToOneChart;
+	if (!m_patgenExactCrop.empty() && patgenChartKept)
+		DebugLog::Log("PATGEN crop exactly to the chart: kept at %s, the input restarts with its chart",
+			m_patgenExactCrop.c_str());
+	else if (!m_patgenExactCrop.empty())
+		DebugLog::Log("PATGEN crop exactly to the chart: off, the input stopped; zoom and crop restored");
+	if (oneToOneKept)
+		DebugLog::Log("PATGEN 1:1 chart: on, kept, the input restarts with its chart; the next renderer starts 1:1");
+	else if (m_patgenOneToOne)
+		DebugLog::Log("PATGEN 1:1 chart: off, the input stopped; viewport and zoom restored");
+	if (!patgenChartKept)
+	{
+		m_patgenCropRatio.clear();
+		m_patgenExactCrop.clear();
+		m_patgenOneToOneChart = false;
+	}
+	m_patgenOneToOne = oneToOneKept;
+	m_sourceNativeRaster = false;
+	// The "Low latency" box goes off when the input stops for good, and the
+	// next renderer gets the user's queue and configuration back.
+	if (m_patgenLowLatency)
+		DebugLog::Log(lowLatencyStop == PatgenLowLatency::Event::InputRestarted ?
+			"PATGEN low latency: kept, the input restarts; the next renderer starts at low latency" :
+			"PATGEN low latency: off, the input stopped; the next renderer starts with the user's settings");
+	m_patgenLowLatency = PatgenLowLatency::After(m_patgenLowLatency, lowLatencyStop);
 
 	m_desiredCaptureInputId = INVALID_CAPTURE_INPUT_ID;
 	m_currentCaptureInputId = INVALID_CAPTURE_INPUT_ID;
@@ -9539,6 +9772,10 @@ void CVideoProcessorDlg::RenderStart()
 	assert(i >= 0);
 	VideoConversionOverride videoConversionOverride =
 		(VideoConversionOverride)m_rendererVideoConversionCombo.GetItemData(i);
+	// The override is for card input; on a source plugin it would only refuse
+	// its frames. The saved setting still applies to a card.
+	if (SourcePluginBackend::IsSourcePluginDevice(m_captureDevice))
+		videoConversionOverride = VideoConversionOverride::VIDEOCONVERSION_NONE;
 
 	i = m_rendererNominalRangeCombo.GetCurSel();
 	assert(i >= 0);
@@ -11977,7 +12214,8 @@ bool CVideoProcessorDlg::BuildPushVideoState()
         rendererId && rendererId->backend == RendererBackend::LIBPLACEBO);
     const bool nativeP210Allowed = rendererId &&
         rendererId->backend == RendererBackend::LIBPLACEBO &&
-        m_vpRendererVideoConversionOverride == VideoConversionOverride::VIDEOCONVERSION_NONE;
+        (m_vpRendererVideoConversionOverride == VideoConversionOverride::VIDEOCONVERSION_NONE ||
+            SourcePluginBackend::IsSourcePluginDevice(m_captureDevice)); // see RenderStart()
     if (m_captureDevice) m_captureDevice->SetNativeP210Capture(nativeP210Allowed);
     if ((videoState->videoFrameEncoding == VideoFrameEncoding::P210 ||
         videoState->videoFrameEncoding == VideoFrameEncoding::P010) && !nativeP210Allowed)
@@ -12571,14 +12809,17 @@ void CVideoProcessorDlg::ClearProfileChangeOverlay()
 	m_profileChangeOverlayFadeUntil = 0;
 }
 
-void CVideoProcessorDlg::ApplyUnifiedProfileSnapshot(
-	const std::shared_ptr<const UnifiedProfileRuntime::Snapshot>& snapshot,
+bool CVideoProcessorDlg::ApplyUnifiedProfileSnapshot(
+	const std::shared_ptr<const UnifiedProfileRuntime::Snapshot>& requested,
 	bool allowRestart, bool queueProfileResetPending)
 {
-	if (!snapshot)
-		return;
+	if (!requested)
+		return true;
 	PublishActiveProfileStatus();
-	PublishProfileChangeOverlay(snapshot);
+	PublishProfileChangeOverlay(requested);
+	// From here on the "Low latency" copy; its selections are the user's, so
+	// the overlay above shows no change of its own.
+	const std::shared_ptr<const UnifiedProfileRuntime::Snapshot> snapshot = PatgenLowLatencySnapshot(requested);
 
     if (!snapshot->outputDisplayMonitor.empty())
     {
@@ -12685,7 +12926,7 @@ void CVideoProcessorDlg::ApplyUnifiedProfileSnapshot(
 				selectedRendererName.GetString(),
 			snapshot->queue.profile.empty() ? "(none)" :
 				snapshot->queue.profile.c_str());
-		return;
+		return true;
 	}
 
 	bool lldvPolicyChanged = false;
@@ -12733,7 +12974,7 @@ void CVideoProcessorDlg::ApplyUnifiedProfileSnapshot(
 	}
 
 	if (!m_videoRenderer)
-		return;
+		return true;
 	bool shaderRestartRequired = false;
 	CString activeRule;
 	if (m_hasRequestedShaderProfiles &&
@@ -12864,13 +13105,53 @@ void CVideoProcessorDlg::ApplyUnifiedProfileSnapshot(
 				videoProcessorApp.GetActivePictureLookaheadFrames(),
 				m_queueResetDelaySeconds, m_queueResetHighWaterPercent);
 	}
+	// The queue just applied is PATGEN's, or the user's again (PatgenLowLatency.h).
+	if (!snapshot->queue.profile.empty())
+		m_patgenLowLatencyQueue = snapshot->queue.profile == PatgenLowLatency::QueueProfile;
 
 	CString activeState;
 	bool rendererRestartRequired = false;
 	bool liveResetRequired = false;
+	// "Crop exactly to the chart" (PatgenNoCrop.h): the runtime's snapshot and
+	// the file are untouched.
+	UnifiedProfileRuntime::Snapshot exactCrop;
+	const bool cropping = !m_patgenOneToOne && !m_patgenExactCrop.empty() && snapshot->configuration;
+	// A native-raster chart: Screen and Zoom both set aside, pixel for pixel.
+	if (m_patgenOneToOne)
+	{
+		exactCrop = *snapshot;
+		PatgenNoCrop::SetAside(exactCrop.effectiveSelections);
+		const uint64_t viewportGeneration = exactCrop.viewport.generation;
+		exactCrop.viewport = RendererProfileConfig::ResolvedViewport();
+		exactCrop.viewport.profile = PatgenNoCrop::SetAsideName;
+		exactCrop.viewport.zoomProfile = PatgenNoCrop::SetAsideName;
+		exactCrop.viewport.generation = viewportGeneration;
+	}
+	else if (cropping)
+	{
+		exactCrop = *snapshot;
+		const ConfigFile& file = *snapshot->configuration;
+		auto copy = std::make_shared<ConfigFile>(file);
+		const std::string zoom = PatgenNoCrop::CropExactly(*copy,
+			RendererProfileConfig::IsTargetModel(file), exactCrop.effectiveSelections, m_patgenExactCrop);
+		exactCrop.configuration = copy;
+		exactCrop.viewport.zoomProfile = zoom.substr(zoom.rfind('.') + 1);
+		exactCrop.viewport.automaticCrop = false;
+		exactCrop.viewport.cropNarrowerContentToFillScreen = false;
+		exactCrop.viewport.cropWiderContentToFillScreen = false;
+		std::string ratioError;
+		exactCrop.viewport.hasFixedCropAspect = AspectRatioParser::Parse(
+			m_patgenExactCrop, 1.0, 4.0, exactCrop.viewport.fixedCropAspect, ratioError);
+		DebugLog::Log("PATGEN crop exactly to the chart: [%s] fixed_crop_aspect %s, automatic crop off, "
+			"selected in place of zoom profile '%s'; screen profile '%s' as configured",
+			zoom.c_str(), m_patgenExactCrop.c_str(), snapshot->viewport.zoomProfile.c_str(),
+			snapshot->viewport.profile.c_str());
+	}
+	// false from the VP renderer: kept back (SourcePluginKeptBack.h); from a
+	// DirectShow renderer: IRenderer's default, for every snapshot.
 	if (!m_videoRenderer->ApplyApplicationState(
-		*snapshot, activeState, rendererRestartRequired, liveResetRequired))
-		return;
+		cropping || m_patgenOneToOne ? exactCrop : *snapshot, activeState, rendererRestartRequired, liveResetRequired))
+		return m_activeRendererIsDirectShow;
 	rendererRestartRequired = rendererRestartRequired || shaderRestartRequired;
 
 	DebugLog::Log("Applied unified profile state: %s",
@@ -12922,6 +13203,7 @@ void CVideoProcessorDlg::ApplyUnifiedProfileSnapshot(
 			RendererResetOrigin::AutomaticProfile,
 			snapshot ? snapshot->generation : 0);
 	}
+	return true;
 }
 
 
@@ -13873,6 +14155,15 @@ BOOL CVideoProcessorDlg::OnInitDialog()
 		DebugLog::Log("Magewell discovery unavailable: %s", exception.what());
 	}
 
+	try
+	{
+		m_sourcePluginDeviceDiscoverer->Start();
+	}
+	catch (const std::exception& exception)
+	{
+		DebugLog::Log("Source plugin discovery unavailable: %s", exception.what());
+	}
+
 	const CString magewellUnavailable = MagewellBackend::UnavailableMessage(m_initialCaptureDevice);
 	if (!magewellUnavailable.IsEmpty())
     {
@@ -13931,6 +14222,7 @@ BOOL CVideoProcessorDlg::OnInitDialog()
     }
     SetTimer(UpdateLauncher::StartupTimer, 30000, nullptr);
 	SetTimer(TIMER_ID_1SECOND, 1000, nullptr);
+	SetTimer(PatgenSdrGamma::TimerId, m_patgenGammaCheckMs, nullptr);
 	// Active-picture analysis remains sparse on the conversion worker. This
 	// cheap generation poll only consumes a published change, bounding NLS
 	// mapping reaction without putting image analysis on the UI thread.
@@ -13977,6 +14269,7 @@ BOOL CVideoProcessorDlg::OnInitDialog()
 		const ConfigurationRpcServer::DiscoveryInfo info{
 			identity.str(), ConfigurationRpcUtf8(std::wstring(computerName,
 				computerNameLength)), ConfigurationRpcUtf8(VERSION_DESCRIBE) };
+		SourcePluginHostServices::Set(&m_sourcePluginHostCalls);
 		std::string rpcError;
 		if (!m_configurationRpcServer.Start(GetSafeHwnd(),
 			WM_MESSAGE_CONFIGURATION_RPC_REQUEST, info, rpcError))
@@ -15020,6 +15313,19 @@ void CVideoProcessorDlg::OnClose()
 		m_magewellDeviceDiscoverer.Release();
 	}
 
+	if (m_sourcePluginDeviceDiscoverer)
+	{
+		try
+		{
+			m_sourcePluginDeviceDiscoverer->Stop();
+		}
+		catch (const std::exception&)
+		{
+			// Never started. Nothing to unwind.
+		}
+		m_sourcePluginDeviceDiscoverer.Release();
+	}
+
 	UpdateState();
 
 	// Remove all renderers
@@ -15097,6 +15403,12 @@ void CVideoProcessorDlg::OnTimer(UINT_PTR nIDEvent)
 		m_analysisDiagnosticCaptionBeforeStatus.Empty();
 		m_analysisDiagnosticCaptionUntilTick = 0;
 		m_analysisDiagnosticCaptionActive = false;
+		return;
+	}
+	if (nIDEvent == PatgenSdrGamma::TimerId)
+	{
+		UpdatePatgenSdrGamma();
+		UpdatePatgenTargetNits();
 		return;
 	}
 	if (nIDEvent == PROFILE_CHANGE_OVERLAY_TIMER_ID)
@@ -15887,6 +16199,215 @@ void CVideoProcessorDlg::PollAspectRatioOsd()
 	if (m_statsOverlay->RenderBgra(pixels, width, height, stride))
 		m_videoRenderer->SetNativeStatsOverlay(
 			pixels.data(), pixels.size(), width, height, stride);
+}
+
+// Config's "Crop exactly to the chart": an aspect chart Config picked, at its ratio.
+// 1:1: a native-raster chart, switch or not, or any source plugin that asks for it.
+void CVideoProcessorDlg::UpdatePatgenNoCrop(const char* reason)
+{
+	const bool generator =
+		SourcePluginBackend::IsSourcePluginSection(m_captureDevice, SourcePluginBackend::PATTERN_SECTION);
+	const bool on = generator && m_patgenExactCropWanted && !m_patgenCropRatio.empty();
+	const std::string ratio = on ? m_patgenCropRatio : std::string();
+	const bool oneToOne = (generator && m_patgenOneToOneChart) || m_sourceNativeRaster;
+	if (ratio == m_patgenExactCrop && oneToOne == m_patgenOneToOne)
+		return;
+	if (ratio != m_patgenExactCrop)
+		DebugLog::Log("PATGEN crop exactly to the chart: %s%s (%s)",
+			on ? "on at " : "off, zoom and crop restored", ratio.c_str(), reason);
+	if (oneToOne != m_patgenOneToOne)
+		DebugLog::Log("PATGEN 1:1 chart: %s (%s)",
+			oneToOne ? "on, viewport and zoom set aside" : "off, viewport and zoom restored", reason);
+	const std::string ratioBefore = m_patgenExactCrop;
+	const bool oneToOneBefore = m_patgenOneToOne;
+	m_patgenExactCrop = ratio;
+	m_patgenOneToOne = oneToOne;
+	// A kept-back copy that turns the crop or 1:1 on goes back (SourcePluginKeptBack.h).
+	const bool keptBack = !ApplyUnifiedProfileSnapshot(m_profileRuntime.GetSnapshot(), true);
+	if (SourcePluginKeptBack::PutBack(oneToOne || !ratio.empty(), keptBack))
+	{
+		m_patgenExactCrop = ratioBefore;
+		m_patgenOneToOne = oneToOneBefore;
+		DebugLog::Log("PATGEN crop and 1:1: kept back by the renderer (its line above says why); "
+			"back to crop %s, 1:1 %s", ratioBefore.empty() ? "off" : ratioBefore.c_str(),
+			oneToOneBefore ? "on" : "off");
+	}
+	else if (keptBack)
+		DebugLog::Log("PATGEN crop and 1:1 off: kept back by the renderer (its line above says why); "
+			"it keeps them until it takes a later change or rebuilds");
+}
+
+// The depth and motion keys restart the renderer; the new one is built from the
+// same copy (PatgenLowLatencySnapshot), so nothing restarts again.
+void CVideoProcessorDlg::UpdatePatgenLowLatency(bool on, const char* reason)
+{
+	if (on == m_patgenLowLatency)
+		return;
+	m_patgenLowLatency = on;
+	DebugLog::Log("PATGEN low latency: %s (%s)",
+		on ? "on" : "off, the user's queue and renderer settings restored", reason);
+	const bool keptBack = !ApplyUnifiedProfileSnapshot(m_profileRuntime.GetSnapshot(), true);
+	if (!SourcePluginKeptBack::PutBack(on, keptBack))
+	{
+		if (keptBack)
+			DebugLog::Log("PATGEN low latency off: kept back by the renderer (its line above says why); "
+				"it keeps the mode's settings until it takes a later change or rebuilds");
+		return;
+	}
+	// Kept back: the box goes off and the user's queue, applied before the
+	// renderer answered, is applied back. Off is never put back.
+	m_patgenLowLatency = false;
+	DebugLog::Log("PATGEN low latency: back off, kept back by the renderer (its line above says why); "
+		"the user's queue applied back");
+	ApplyUnifiedProfileSnapshot(m_profileRuntime.GetSnapshot(), true);
+}
+
+// Off, the user's snapshot; on, a copy (PatgenLowLatency.h) the 1:1 and crop
+// set-asides build on. The runtime's snapshot and the file stay untouched.
+std::shared_ptr<const UnifiedProfileRuntime::Snapshot> CVideoProcessorDlg::PatgenLowLatencySnapshot(
+	const std::shared_ptr<const UnifiedProfileRuntime::Snapshot>& requested)
+{
+	if (!m_patgenLowLatency)
+	{
+		m_patgenLowLatencyLogged.clear();
+		if (!m_patgenLowLatencyQueue || !requested->queue.profile.empty())
+			return requested;
+		auto restore = std::make_shared<UnifiedProfileRuntime::Snapshot>(*requested);
+		PatgenLowLatency::RestoreQueue(restore->queue);
+		return restore;
+	}
+	auto copy = std::make_shared<UnifiedProfileRuntime::Snapshot>(*requested);
+	PatgenLowLatency::SetQueue(copy->queue);
+	std::string described = "queue only, the snapshot holds no configuration";
+	if (requested->configuration)
+	{
+		auto configuration = std::make_shared<ConfigFile>(*requested->configuration);
+		described = PatgenLowLatency::Describe(PatgenLowLatency::SetAside(*configuration,
+			RendererProfileConfig::IsTargetModel(*requested->configuration),
+			RendererProfileConfig::IsRendererChildNamespace));
+		copy->configuration = configuration;
+	}
+	if (described != m_patgenLowLatencyLogged)
+	{
+		DebugLog::Log("PATGEN low latency: the renderer's copy: %s", described.c_str());
+		m_patgenLowLatencyLogged = described;
+	}
+	return copy;
+}
+
+// While the generator's input is capturing, tell it VP's SDR decode gamma on
+// each change (PatgenSdrGamma.h).
+void CVideoProcessorDlg::UpdatePatgenSdrGamma()
+{
+	const bool active = m_captureDeviceState == CaptureDeviceState::CAPTUREDEVICESTATE_CAPTURING &&
+		SourcePluginBackend::IsSourcePluginSection(m_captureDevice, SourcePluginBackend::PATTERN_SECTION);
+	if (!active)
+	{
+		m_patgenGammaRun = false;
+		return;
+	}
+	if (!m_patgenGammaRun)
+	{
+		// A new run: its [pattern] keys, and nothing sent yet. The first look
+		// waits one interval.
+		m_patgenGammaRun = true;
+		m_patgenGammaLive = false;
+		m_patgenGammaPresents = UINT64_MAX;
+		m_patgenGammaSent.clear();
+		m_patgenNitsSent.clear();
+		ConfigFile config;
+		bool routeValid = true, msValid = true;
+		PatgenSdrGamma::Route route = PatgenSdrGamma::Route::Renderer;
+		unsigned ms = PatgenSdrGamma::DefaultCheckMs;
+		if (config.Load(ConfigFile::DEFAULT_FILENAME, ConfigFile::ReadPolicy::Fresh))
+		{
+			route = PatgenSdrGamma::ReadRoute(config, routeValid);
+			ms = PatgenSdrGamma::ReadCheckMs(config, msValid);
+		}
+		if (!routeValid)
+			DebugLog::Log("PATGEN SDR gamma: [pattern] sdr_gamma_route refused (renderer or profile); using renderer");
+		if (!msValid)
+			DebugLog::Log("PATGEN SDR gamma: [pattern] sdr_gamma_check_ms refused (%u to %u); using %u",
+				PatgenSdrGamma::MinimumCheckMs, PatgenSdrGamma::MaximumCheckMs, PatgenSdrGamma::DefaultCheckMs);
+		m_patgenGammaProfileRoute = route == PatgenSdrGamma::Route::Profile;
+		if (ms != m_patgenGammaCheckMs)
+		{
+			m_patgenGammaCheckMs = ms;
+			SetTimer(PatgenSdrGamma::TimerId, m_patgenGammaCheckMs, nullptr);
+		}
+		DebugLog::Log("PATGEN SDR gamma: route=%s, every %u ms", PatgenSdrGamma::RouteName(route), ms);
+		return;
+	}
+
+	// Until the renderer has presented frames since the run began, its
+	// decision may still be the previous input's.
+	if (!m_patgenGammaLive)
+	{
+		RendererOutputContract::Status status;
+		if (!m_videoRenderer || !m_videoRenderer->GetOutputContractStatus(status))
+			return;
+		if (m_patgenGammaPresents == UINT64_MAX || status.successfulPresents == m_patgenGammaPresents)
+		{
+			m_patgenGammaPresents = status.successfulPresents;
+			return;
+		}
+		m_patgenGammaLive = true;
+	}
+
+	std::string word;
+	if (!m_patgenGammaProfileRoute)
+	{
+		CString info;
+		if (!m_videoRenderer || !m_videoRenderer->GetOutputModeInfo(info))
+			return;
+		if (!PatgenSdrGamma::FromRendererLine(std::string(CStringA(info).GetString()), word))
+			return;
+	}
+	else
+	{
+		const auto snapshot = m_profileRuntime.GetSnapshot();
+		if (!snapshot || !snapshot->configuration)
+			return;
+		const auto selections = RendererProfileConfig::FormatSelections(snapshot->effectiveSelections);
+		const auto color = selections.find("color");
+		const std::string section = color == selections.end() || color->second.empty() ? std::string() :
+			ActiveProfileStatus::SectionFor(PatgenSdrGamma::ColorRoot, color->second, snapshot->configuration.get());
+		word = PatgenSdrGamma::FromProfile(*snapshot->configuration, section);
+	}
+	if (word == m_patgenGammaSent)
+		return;
+	const std::string command = "gamma " + word;
+	int32_t result = 0;
+	SourcePluginBackend::SendSourcePluginCommand(m_captureDevice, command.c_str(), &result);
+	DebugLog::Log("PATGEN SDR gamma: VP decodes SDR as %s (route %s); sent, result=%d", word.c_str(),
+		m_patgenGammaProfileRoute ? "profile" : "renderer", result);
+	if (result == 0)
+		m_patgenGammaSent = word;
+}
+
+// During the gamma timer's run, tell the generator VP's target nits on each
+// change (PatgenTargetNits.h).
+void CVideoProcessorDlg::UpdatePatgenTargetNits()
+{
+	if (!m_patgenGammaRun)
+		return;
+	const auto snapshot = m_profileRuntime.GetSnapshot();
+	if (!snapshot || !snapshot->configuration)
+		return;
+	const auto selections = RendererProfileConfig::FormatSelections(snapshot->effectiveSelections);
+	const auto display = selections.find("display");
+	const std::string section = display == selections.end() || display->second.empty() ? std::string() :
+		ActiveProfileStatus::SectionFor("vprenderer", display->second, snapshot->configuration.get());
+	const std::string word = PatgenTargetNits::Word(PatgenTargetNits::Resolve(*snapshot->configuration, section));
+	if (word == m_patgenNitsSent)
+		return;
+	const std::string command = "target_nits " + word;
+	int32_t result = 0;
+	SourcePluginBackend::SendSourcePluginCommand(m_captureDevice, command.c_str(), &result);
+	DebugLog::Log("PATGEN target nits: %s cd/m2 (Rendering profile %s); sent, result=%d", word.c_str(),
+		section.empty() ? "base" : section.c_str(), result);
+	if (result == 0)
+		m_patgenNitsSent = word;
 }
 
 void CVideoProcessorDlg::UpdateStatsOverlay()

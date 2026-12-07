@@ -6,6 +6,7 @@
 #include <AnalysisDiagnosticHooks.h>
 #include <vprenderer/LibplaceboRendererPluginApi.h>
 #include <vprenderer/LibplaceboVideoRenderer.h>
+#include <vprenderer/SourcePresentBroker.h>
 
 
 extern "C" __declspec(dllexport) void __cdecl VideoProcessorLibplaceboSetLogOptions(bool enabled, bool enhanced, bool counter)
@@ -88,6 +89,15 @@ VideoProcessorLibplaceboGetHdrStatus(
 	if (!renderer || !status || !status->Supported())
 		return false;
 	return static_cast<const LibplaceboVideoRenderer*>(renderer)->GetHdrStatus(*status);
+}
+
+extern "C" __declspec(dllexport) int32_t __cdecl
+VideoProcessorLibplaceboSourceWaitPresented(uint64_t sourceFrame, uint32_t timeoutMs,
+	vp_source_presented* out)
+{
+	if (!out || out->struct_size == 0)
+		return VP_SOURCE_ERROR_ARGUMENT;
+	return LibplaceboVideoRenderer::SourceBroker().WaitPresented(sourceFrame, timeoutMs, *out);
 }
 
 extern "C" __declspec(dllexport) bool __cdecl VideoProcessorLibplaceboIsBeta()
