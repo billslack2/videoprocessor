@@ -1195,7 +1195,12 @@ bool DirectShowGenericHDRVideoRenderer::RefreshShaderRule(CString& activeRule,
 			!CanReuseMadVRNlsShaderGeometry(m_appliedNlsGeometry, geometry) ||
 			m_viewportGeneration != m_appliedViewportGeneration;
 		if (!mappingChanged)
+		{
+			// This observation has been evaluated. Keep the installed geometry
+			// as the reuse reference so successive small changes cannot drift.
+			m_appliedActivePictureGeneration = activeRectangle.generation;
 			return false;
+		}
 
 		MadVRShaderLoader::SetRuntimeNlsDecision(decision);
 		if (!MadVRShaderLoader::SetRuntimeActivePictureGeometry(geometry))
