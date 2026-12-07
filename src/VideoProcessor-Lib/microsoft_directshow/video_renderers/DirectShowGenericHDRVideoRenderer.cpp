@@ -1387,14 +1387,11 @@ bool DirectShowGenericHDRVideoRenderer::ApplyApplicationState(
 		CString activeRule = m_activeShaderRule;
 		bool mappingRestartRequired = false;
 		RefreshShaderRule(activeRule, mappingRestartRequired);
-		unsigned long desiredAspectX = 0;
-		unsigned long desiredAspectY = 0;
-		rendererRestartRequired = mappingRestartRequired ||
-			(m_requestedRuleUsesNlsMapping &&
-				MadVRShaderLoader::GetRuntimeOutputAspectRatio(
-					desiredAspectX, desiredAspectY) &&
-				DoesOutputAspectRequireRestart(
-					desiredAspectX, desiredAspectY));
+		// RefreshShaderRule owns dynamic DAR negotiation and explicitly requests
+		// replacement only when the live update is rejected. An unapplied or
+		// deferred mapping can differ from the current contract while delivery
+		// continues; that mismatch alone must not tear down madVR and its queues.
+		rendererRestartRequired = mappingRestartRequired;
 	}
 	activeState.Format(TEXT("Viewport: %S (%S, alignment %S%s)"),
 		viewport.profile.c_str(),

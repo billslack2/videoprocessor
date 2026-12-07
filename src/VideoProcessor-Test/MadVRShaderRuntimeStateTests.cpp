@@ -86,10 +86,11 @@ namespace VideoProcessorTest
 			}
 		}
 
-		std::string ExpandNlsHlsl(int quality, bool vertical, int geometry)
+		std::string ExpandNlsHlsl(int quality, bool vertical, int geometry,
+			const std::map<std::string, std::string>& overrides = {})
 		{
 			std::string source = LoadNlsHlsl();
-			const std::map<std::string, std::string> parameters = {
+			std::map<std::string, std::string> parameters = {
 				{ "strength", "1.0" },
 				{ "curve", "2.0" },
 				{ "stretch_ratio", "1.33333333" },
@@ -105,6 +106,8 @@ namespace VideoProcessorTest
 				{ "safe_fit_fraction", "1.0" },
 				{ "center_protection", geometry ? "0.25" : "0.0" }
 			};
+			for (const auto& parameter : overrides)
+				parameters[parameter.first] = parameter.second;
 			for (const auto& parameter : parameters)
 				ReplaceAll(source, "{{" + parameter.first + "}}",
 					parameter.second);
@@ -1115,6 +1118,38 @@ namespace VideoProcessorTest
 				plan.shaderGeometry.right, 0.000001);
 			Assert::AreEqual(16.0 / 9.0,
 				plan.rasterAspect * 0.75, 0.000001);
+		}
+
+		TEST_METHOD(LoggedMadVRCropVariantsCompileWithoutPreflightNormalization)
+		{
+			// Actual runtime values for the two 1080p rectangles in the NLS-2
+			// activation log. Compile these sources, not identity preflight inputs.
+			for (int cropped = 0; cropped <= 1; ++cropped)
+			{
+				const std::map<std::string, std::string> parameters = {
+					{ "active_left", "0.00000000" },
+					{ "active_top", "0.00000000" },
+					{ "active_right", cropped ? "0.99947917" : "1.00000000" },
+					{ "active_bottom", cropped ? "0.99907407" : "1.00000000" },
+					{ "stretch_ratio", cropped ? "1.32133924" : "1.32187500" }
+				};
+				for (int quality = 0; quality <= 3; ++quality)
+				{
+					for (int geometry = 0; geometry <= 1; ++geometry)
+					{
+						const auto source = ExpandNlsHlsl(quality, false, geometry, parameters);
+						Assert::IsTrue(source.find("{{") == std::string::npos);
+						CComPtr<ID3DBlob> bytecode, diagnostics;
+						const auto result = D3DCompile(source.data(), source.size(),
+							"NLS.hlsl", nullptr, nullptr, "main", "ps_3_0", 0, 0,
+							&bytecode, &diagnostics);
+						if (FAILED(result) && diagnostics)
+							Logger::WriteMessage(static_cast<const char*>(diagnostics->GetBufferPointer()));
+						Assert::IsTrue(SUCCEEDED(result));
+						Assert::IsNotNull(bytecode.p);
+					}
+				}
+			}
 		}
 
 		TEST_METHOD(BarPreservingNlsHlslCompilesEveryRuntimeVariant)
