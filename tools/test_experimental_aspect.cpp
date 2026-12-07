@@ -72,25 +72,34 @@ static void CheckDarkPictureEntry() {
 static void CheckInsetGraphicMargins() {
     constexpr int width = 3840, height = 2160;
     constexpr int left = 264, top = 330, right = width - left, bottom = 1808;
-    for (int crossingFlanks : {0, 1, 2}) {
+    enum class Margin { None, OneBright, BothBright, BrightAndTexture, BrightAndMismatched };
+    for (Margin margin : {Margin::None, Margin::OneBright, Margin::BothBright,
+                          Margin::BrightAndTexture, Margin::BrightAndMismatched}) {
         for (int matte : {64, 84, 92}) {
             const auto measured = Measure(width, height, 64, [&](int x, int y, Pixel& pixel) {
                 const bool insetWidth = x >= left && x < right;
                 const bool insetHeight = y >= top && y < bottom;
                 const int sideDepth = (std::min)(x, width - 1 - x);
-                const bool continues = crossingFlanks == 2 || (crossingFlanks == 1 && x < left);
+                const bool textured = margin == Margin::BrightAndTexture || margin == Margin::BrightAndMismatched;
+                const bool continues = margin == Margin::BothBright ||
+                    (margin == Margin::OneBright && x < left) || (textured && x >= right);
                 int luma = matte;
                 if (insetWidth && insetHeight)
                     luma = 320 + (x / 32) % 4 * 24;
                 if ((continues || insetHeight) && std::abs(y - bottom) < 24 &&
                     sideDepth >= 24 && sideDepth < 76)
                     luma = matte + 56;
+                if (textured && x < left && std::abs(y - bottom) < 24 &&
+                    sideDepth >= 24 && sideDepth < 76) {
+                    const int phase = margin == Margin::BrightAndMismatched && !insetHeight ? 1 : 0;
+                    luma = matte + 16 + 16 * ((sideDepth / 8 + phase) % 2);
+                }
                 // The first exterior check rejects the graphic's side edges.
                 // Its dark upper and lower fields can still look like bars.
                 pixel = {luma, !insetWidth && insetHeight ? 540 : 512, 512};
                 return true;
             }, [] { return true; });
-            const bool rejectVertical = crossingFlanks == 2;
+            const bool rejectVertical = margin == Margin::BothBright || margin == Margin::BrightAndTexture;
             check(measured.complete && measured.exteriorPictureConflict[0] &&
                     measured.exteriorPictureConflict[1] == rejectVertical &&
                     (rejectVertical

@@ -454,29 +454,50 @@ Result Measure(int width,int height,int nominalBlack,Read read,Allow allow,
             if (boundary < offsets[2] || extent - boundary < offsets[2])
                 continue;
             const double visible = edge.matte + (std::max)(20.0, 2 * edge.noise);
+            enum class FlankEvidence { None, Texture, Bright };
             const auto crossesFlank = [&](int flank, bool fromFarSide) {
-                bool preceding = false;
+                std::array<int, 3> previousBefore{}, previousAfter{};
+                std::array<bool, 3> previousContinuous{};
+                bool precedingBright = false;
+                int texturedPairs = 0;
                 for (int lane = 0; lane < lanes && !failed; ++lane) {
                     const int position = (2 * lane + 1) * flank / (2 * lanes);
                     const int a = fromFarSide ? across - 1 - position : position;
-                    int continuing = 0;
-                    for (int offset : offsets) {
-                        const int beforeEdge = boundary - offset;
-                        const int afterEdge = boundary + offset - 1;
+                    int brightDepths = 0, texturedDepths = 0;
+                    for (int i = 0; i < 3; ++i) {
+                        const int beforeEdge = boundary - offsets[i];
+                        const int afterEdge = boundary + offsets[i] - 1;
                         const int before = pixel(axis == 1 ? a : beforeEdge, axis == 1 ? beforeEdge : a);
                         const int after = pixel(axis == 1 ? a : afterEdge, axis == 1 ? afterEdge : a);
-                        if ((std::min)(before, after) > visible && std::abs(before - after) <= 24)
-                            ++continuing;
+                        const bool continuous = std::abs(before - after) <= 24;
+                        if (continuous && (std::min)(before, after) > visible) ++brightDepths;
+
+                        // A dim margin can still show the same lateral detail on
+                        // both sides of the proposed boundary. Require matching
+                        // signed variation across several depths and lane pairs.
+                        const bool aboveBlack = (std::min)(before, after) > nominalBlack + 12;
+                        const int beforeStep = before - previousBefore[i];
+                        const int afterStep = after - previousAfter[i];
+                        if (continuous && aboveBlack && previousContinuous[i] &&
+                            std::abs(beforeStep) >= 12 && std::abs(afterStep) >= 12 &&
+                            (beforeStep > 0) == (afterStep > 0)) ++texturedDepths;
+                        previousBefore[i] = before;
+                        previousAfter[i] = after;
+                        previousContinuous[i] = continuous && aboveBlack;
                     }
-                    const bool current = continuing >= 2;
-                    if (current && preceding)
-                        return true;
-                    preceding = current;
+                    const bool currentBright = brightDepths >= 2;
+                    if (currentBright && precedingBright) return FlankEvidence::Bright;
+                    precedingBright = currentBright;
+                    if (texturedDepths >= 2) ++texturedPairs;
                 }
-                return false;
+                return texturedPairs >= 3 ? FlankEvidence::Texture : FlankEvidence::None;
             };
-            if (!crossesFlank(nearFlank, false) || !crossesFlank(farFlank, true))
-                continue;
+            const auto nearEvidence = crossesFlank(nearFlank, false);
+            if (nearEvidence == FlankEvidence::None) continue;
+            const auto farEvidence = crossesFlank(farFlank, true);
+            // Keep independent bright corroboration on at least one flank.
+            if (farEvidence == FlankEvidence::None ||
+                (nearEvidence != FlankEvidence::Bright && farEvidence != FlankEvidence::Bright)) continue;
             accepted[axis] = false;
             out.acceptedPairAttempt[axis] = 0;
             out.opposingMatteQualified[axis] = false;
