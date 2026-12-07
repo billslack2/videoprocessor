@@ -901,9 +901,7 @@ bool ActivePictureTransitionModel::HasAuthorityForCroppedAxes(
 	const bool cropsLeftRight = cropsLeft || cropsRight;
 	if (!cropsTopBottom && !cropsLeftRight)
 		return false;
-	if (cropsTopBottom && !(cropsTop && cropsBottom))
-		return false;
-	if (cropsLeftRight && !(cropsLeft && cropsRight))
+	if ((cropsTop != cropsBottom || cropsLeft != cropsRight) && !bounds.MatchesMeasuredPerimeter())
 		return false;
 	if (cropsTopBottom &&
 		(axes & static_cast<uint8_t>(
@@ -1285,6 +1283,11 @@ ActivePictureTransitionDecision ActivePictureTransitionModel::Observe(
     {
         const auto& b = observation.bounds;
         const auto& axes = observation.axisEvidence;
+        if (axes.currentInsetPerimeterMeasured && b.MatchesMeasuredPerimeter() &&
+            !SameBounds(b, m_stable)) {
+            StartCandidate(observation);
+            return CommitCandidate(observation, "current native perimeter disproves inset graphic crop");
+        }
         auto colorProvesExpansion = [](const ActivePictureAxisEvidence& axis, int extent,
             int oldStart, int oldEnd, int start, int end) {
             if (axis.state == ActivePictureAxisState::FULL_EXTENT_SUPPORTED)

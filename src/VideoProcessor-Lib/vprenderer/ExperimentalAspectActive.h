@@ -93,6 +93,14 @@ inline ActivePictureEvidence EvidenceFromMeasurement(const AnalysisLumaSource& s
     // Retain a whole chroma pair at odd native boundaries; never round inward.
     auto& b=out.trustedBounds;b.left&=~1;b.top&=~1;b.right=(std::min)(w,(b.right+1)&~1);b.bottom=(std::min)(h,(b.bottom+1)&~1);
     b.aspectRatio=double(b.right-b.left)/(b.bottom-b.top);
+    if (measured.nativePerimeterMeasured) {
+        out.axisEvidence.currentInsetPerimeterMeasured = true;
+        b.measuredPerimeter = {b.left, b.top, b.right, b.bottom, w, h};
+        b.trustedBarAxes = static_cast<ActivePictureBounds::BarAxes>(
+            (b.top > 0 || b.bottom < h ? 1 : 0) | (b.left > 0 || b.right < w ? 2 : 0));
+        if (b.trustedBarAxes == ActivePictureBounds::BarAxes::NONE)
+            out.classification = ActivePictureClassification::FULL_RASTER_TRUSTED;
+    }
     out.lumaSamples=measured.samples;out.reason="experimental joint current-pixel boundary measurement";
     ActivePictureEdgeEvidence* edges[]={&out.left,&out.top,&out.right,&out.bottom};
     for(int side=0;side<4;++side){auto& e=*edges[side];const auto& m=measured.edges[side];

@@ -70,6 +70,14 @@ struct ActivePictureBounds
 		BOTH = 3
 	};
 	BarAxes trustedBarAxes = BarAxes::NONE;
+	// Exact aligned rectangle and raster from the completed four-edge scan.
+	// A copied rectangle loses this exception as soon as any coordinate changes.
+	std::array<int, 6> measuredPerimeter{};
+	bool MatchesMeasuredPerimeter() const
+	{
+		return rasterWidth > 0 && rasterHeight > 0 &&
+			measuredPerimeter == std::array<int, 6>{left, top, right, bottom, rasterWidth, rasterHeight};
+	}
 
 	bool SameRectangleAndAxes(const ActivePictureBounds& other) const
 	{
@@ -207,6 +215,7 @@ struct ActivePictureAxisEvidenceSet
 	// Completed current native measurements of opposing matte strips, bound to
 	// the rectangle measured on that source. The axes indicate verified pairs.
 	ActivePictureBounds measuredMatteBounds;
+	bool currentInsetPerimeterMeasured = false;
 
 	bool HasMeasuredWindowbox(const ActivePictureBounds& bounds) const
 	{

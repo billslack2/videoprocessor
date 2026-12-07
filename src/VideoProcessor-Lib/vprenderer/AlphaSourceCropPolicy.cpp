@@ -68,8 +68,8 @@ namespace AlphaSourceCrop
 			const bool cropsTopBottom = cropsTop || cropsBottom;
 			const bool cropsLeftRight = cropsLeft || cropsRight;
 			return (cropsTopBottom || cropsLeftRight) &&
-				(!cropsTopBottom || (cropsTop && cropsBottom)) &&
-				(!cropsLeftRight || (cropsLeft && cropsRight)) &&
+				((cropsTop == cropsBottom && cropsLeft == cropsRight) ||
+					(bounds.rasterWidth == width && bounds.rasterHeight == height && bounds.MatchesMeasuredPerimeter())) &&
 				(!cropsTopBottom ||
 					(axes & static_cast<uint8_t>(
 						ActivePictureBounds::BarAxes::TOP_BOTTOM)) != 0) &&
