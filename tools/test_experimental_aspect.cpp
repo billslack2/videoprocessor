@@ -112,7 +112,30 @@ static void CheckInsetGraphicMargins() {
     }
 }
 
+static void CheckNearBlackPerimeter() {
+    constexpr int width = 1920, height = 1080;
+    for (int black : {0,64}) {
+        for (int padding : {0,11,120}) {
+            for (bool textured : {false,true}) {
+                auto read = [&](int x, int y) -> Pixel {
+                    int value = black;
+                    if (y >= padding && x >= 2)
+                        value += 26 + (textured ? 9*((x/67)%5 + (y/47)%5) : 0);
+                    return {value,512,512};
+                };
+                std::array<Edge,4> edges{};
+                const bool valid = MeasurePicturePerimeter(width,height,black,read,false,edges);
+                const bool expected = textured && padding < 32;
+                check(valid == expected && (!valid || (edges[0].depth==2 &&
+                    edges[1].depth==padding && edges[2].depth==0 && edges[3].depth==0)),
+                    "perimeter requires distributed picture and measures asymmetric neutral padding");
+            }
+        }
+    }
+}
+
 int main(){
+ CheckNearBlackPerimeter();
  CheckDarkPictureEntry();
  CheckInsetGraphicMargins();
  auto a=scene(3840,2160,0,277,0,277,true,true);

@@ -97,12 +97,18 @@ inline ActivePictureEvidence EvidenceFromMeasurement(const AnalysisLumaSource& s
     ActivePictureEdgeEvidence* edges[]={&out.left,&out.top,&out.right,&out.bottom};
     for(int side=0;side<4;++side){auto& e=*edges[side];const auto& m=measured.edges[side];
         const bool cropped=(side==0||side==2)?horizontal:vertical;
-        if(cropped){e.barPixels=m.depth;e.continuity=m.support;e.innerBoundaryContrast=m.contrast;
+        if(cropped && (!measured.nativePerimeterMeasured || m.depth > 0)){e.barPixels=m.depth;e.continuity=m.support;e.innerBoundaryContrast=m.contrast;
             e.lumaFloor=m.matte;e.lumaP90=m.matteP90;e.lumaDispersion=m.noise;e.confidence=m.score;e.trusted=true;}
     }
     auto axis=[&](bool cropped,bool alongX){
         ActivePictureAxisEvidence e;e.scanComplete=true;e.barCandidate=cropped;
         if(cropped){e.state=ActivePictureAxisState::TRUSTED_BARS;e.reason=ActivePictureAxisReason::BAR_CONFIRMED;return e;}
+        if (measured.nativePerimeterMeasured && measured.pictureEdgeSupported[alongX ? 0 : 1] &&
+            measured.pictureEdgeSupported[alongX ? 2 : 3]) {
+            e.state=ActivePictureAxisState::FULL_EXTENT_SUPPORTED;
+            e.reason=ActivePictureAxisReason::FULL_EXTENT_SUPPORTED;
+            return e;
+        }
         e.reason=ActivePictureAxisReason::NO_FULL_EXTENT_SUPPORT;
         int supported[2]{}, colored[2]{};
         for(int side=0;side<2;++side)for(int lane=0;lane<9;++lane){

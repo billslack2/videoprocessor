@@ -37,6 +37,7 @@ struct Result {
     unsigned pairAttempts[2]{}, acceptedPairAttempt[2]{};
     // Structured current-pixel support ranks a full-extent hypothesis; an
     // unsupported edge remains unknown, never a fabricated picture certificate.
+    bool nativePerimeterMeasured=false;
     bool fullExtentQualified=false, pictureEdgeSupported[4]{};
     double unpairedBoundarySupport[4]{}, fullExtentScore=0;
     // Axis indices follow the directional scans (horizontal X, vertical Y).
@@ -55,6 +56,58 @@ template<size_t N> inline int Median(std::array<int,N> a,size_t n){std::sort(a.b
 inline double RatioSupport(double ar){
     constexpr double ratios[]={1.33,1.43,1.66,1.78,1.85,1.90,2,2.20,2.35,2.39,2.40,2.55,2.76};
     double support=0;for(double r:ratios)support=(std::max)(support,Unit(1-std::abs(ar/r-1)/.015));return support;
+}
+// Used only after current picture crosses a rejected inset boundary. All
+// four sides need independent pixel evidence before replacing that geometry.
+template<class Read>
+bool MeasurePicturePerimeter(int width, int height, int nominalBlack, Read& evidencePixel,
+    const bool& failed, std::array<Edge,4>& perimeter) {
+    bool verified = true;
+    for (int side = 0; side < 4 && verified && !failed; ++side) {
+        const bool row = side % 2 != 0;
+        const int across = row ? width : height, extent = row ? height : width;
+        const int limit = (std::min)(32, extent / 64);
+        constexpr int lanes = 48;
+        const auto readLine = [&](int depth, std::array<int,lanes>& values) {
+            const int at = side < 2 ? depth : extent - 1 - depth;
+            bool black = true;
+            for (int i = 0; i < lanes && !failed; ++i) {
+                const int a = (2*i+1)*across/(2*lanes);
+                const Pixel p = evidencePixel(row ? a : at, row ? at : a);
+                values[i] = p.luma;
+                black = black && std::abs(p.luma-nominalBlack)<=8 &&
+                    std::abs(p.u-512)<=12 && std::abs(p.v-512)<=12;
+            }
+            return black;
+        };
+        std::array<int,lanes> line{}, inner{};
+        int depth = 0;
+        while (depth < limit && !failed && readLine(depth,line)) ++depth;
+        if (failed || depth >= limit) { verified = false; break; }
+        // Include the soft transition at the first nonblack line.
+        // Look just inside it for repeated, spatially distributed
+        // texture at two depths. Flat lifted gray cannot qualify.
+        readLine(depth+2,line);
+        readLine(depth+8,inner);
+        int populated = 0, rises = 0, falls = 0;
+        unsigned regions = 0;
+        for (int i=0; i<lanes; ++i) {
+            if ((std::min)(line[i],inner[i]) <= nominalBlack+12) continue;
+            ++populated;
+            if (i==0) continue;
+            int a=line[i]-line[i-1], b=inner[i]-inner[i-1];
+            if (a>=8 && b>=8) ++rises;
+            else if (a<=-8 && b<=-8) ++falls;
+            else continue;
+            regions |= 1u << (4*i/lanes);
+        }
+        verified = populated >= lanes*3/4 && rises >= 2 && falls >= 2 &&
+            (regions & (regions-1)) != 0;
+        perimeter[side].depth = depth;
+        perimeter[side].matte = nominalBlack;
+        perimeter[side].support = double(populated)/lanes;
+    }
+    return verified && !failed;
 }
 // Coarse profiles retain alternatives until opposing edges are considered together.
 // Filtering is parallel to the edge; final coordinates come from native pixels.
@@ -432,6 +485,7 @@ Result Measure(int width,int height,int nominalBlack,Read read,Allow allow,
                 PixelReader<Read>::hasChroma;
         }
     }
+    bool insetBoundaryCrossed = false;
     // A rejected perpendicular pair can still locate the margins of an
     // inset graphic. Check for current picture crossing the remaining
     // candidate boundary on both of those margins before treating it as matte.
@@ -501,6 +555,7 @@ Result Measure(int width,int height,int nominalBlack,Read read,Allow allow,
             accepted[axis] = false;
             out.acceptedPairAttempt[axis] = 0;
             out.opposingMatteQualified[axis] = false;
+            insetBoundaryCrossed = true;
             out.exteriorPictureConflict[axis] = exteriorConflict = true;
             break;
         }
@@ -594,6 +649,31 @@ Result Measure(int width,int height,int nominalBlack,Read read,Allow allow,
         }
         out.fullExtentScore = supportedEdges / 4.0;
         out.fullExtentQualified = !failed && supportedEdges >= 3 && !competingBoundary;
+    }
+    // A graphic can hide the middle of the original picture. Reacquire its
+    // outer bounds independently, including thin, asymmetric input padding.
+    // Inconclusive evidence on any edge leaves the result provisional.
+    if constexpr (PixelReader<Read>::hasChroma) {
+        if (insetBoundaryCrossed && !failed && !accepted[0] && !accepted[1]) {
+            std::array<Edge,4> perimeter{};
+            const bool verified = MeasurePicturePerimeter(width, height, nominalBlack,
+                evidencePixel, failed, perimeter);
+            if (verified && !failed && allow()) {
+                std::copy(perimeter.begin(),perimeter.end(),out.edges);
+                out.left = perimeter[0].depth; out.top = perimeter[1].depth;
+                out.right = width-perimeter[2].depth; out.bottom = height-perimeter[3].depth;
+                out.fullExtentQualified = out.left==0 && out.top==0 && out.right==width && out.bottom==height;
+                out.nativePerimeterMeasured = true;
+                out.score = 1.0;
+                for (const Edge& edge : perimeter) out.score = (std::min)(out.score,edge.support);
+                for (int side=0;side<4;++side) out.pictureEdgeSupported[side]=perimeter[side].depth==0;
+                out.fullExtentScore = std::count(std::begin(out.pictureEdgeSupported),std::end(out.pictureEdgeSupported),true) / 4.0;
+                out.kind = out.fullExtentQualified ? Kind::FullRaster : Kind::Bars;
+                out.reason = "native-perimeter-after-inset-graphic";
+                out.complete = true;
+                return out;
+            }
+        }
     }
     if(failed||!allow()){
         if(!failed)exhaustBudget();
