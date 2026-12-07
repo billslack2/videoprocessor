@@ -69,9 +69,21 @@ public:
 		m_sourceDiscontinuity = discontinuity;
 	}
 
+	// The frame where the source's own timing has settled (e.g. after a seek); the
+	// renderer restarts its cadence estimate here. Independent of the discontinuity.
+	bool IsSourceCadenceRestart() const { return m_sourceCadenceRestart; }
+	void SetSourceCadenceRestart(bool restart)
+	{
+		m_sourceCadenceRestart = restart;
+	}
+
 	// Memory functions to hold onto the video buffer for longer
 	void SourceBufferAddRef();
 	void SourceBufferRelease();
+
+	// The buffer the frame's data lives in (may be null). Query it for more
+	// about the frame, e.g. ISourceCueCarrier.
+	IUnknown* GetSourceBuffer() const { return m_sourceBuffer; }
 
 	VideoFrame& operator= (const VideoFrame& videoFrame);
 
@@ -82,5 +94,7 @@ private:
 	timingclocktime_t m_captureTimingTimestamp = TIMING_CLOCK_TIME_INVALID;
 	uint64_t m_captureArrivalTick = 0;
 	bool m_sourceDiscontinuity = false;
+	// Here so it fills padding and no field shared with the renderer plugin moves.
+	bool m_sourceCadenceRestart = false;
 	IUnknown* m_sourceBuffer;
 };

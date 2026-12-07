@@ -26,6 +26,7 @@
 
 #include <blackmagic_decklink/BlackMagicDeckLinkCaptureDeviceDiscoverer.h>
 #include <magewell/MagewellBackend.h>
+#include <source_plugin/SourcePluginBackend.h>
 #include <PixelValueRange.h>
 #include <OutputReadinessController.h>
 #include <ShortcutRepeatGuard.h>
@@ -602,6 +603,7 @@ protected:
 
 	CComPtr<BlackMagicDeckLinkCaptureDeviceDiscoverer> m_blackMagicDeviceDiscoverer;
 	CComPtr<ACaptureDeviceDiscoverer> m_magewellDeviceDiscoverer;
+	CComPtr<ACaptureDeviceDiscoverer> m_sourcePluginDeviceDiscoverer;
 
 	std::set<ACaptureDeviceComPtr> m_captureDevices;
 	CComPtr<ACaptureDevice>	m_captureDevice;
@@ -990,6 +992,11 @@ protected:
 	void RefreshCaptureDeviceList();
 
 	afx_msg void OnSelectCaptureDevice(UINT nID); // Handler for ON_COMMAND_RANGE
+	afx_msg void OnCommandCapturePlayer();
+	// Selects the input of the source plugin declaring that cfg section; false if none is listed.
+	bool SelectSourcePluginInput(const char* sectionUtf8);
+	afx_msg void OnCommandPlayerTransport(UINT nID);
+	void UpdateSourcePluginPlayerKeys();
 
 	void SelectCaptureDevice(int n); // Function to process capture selection
 	void SelectCaptureDevice(CString& captureDeviceName);
