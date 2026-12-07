@@ -118,6 +118,53 @@ namespace VideoProcessorTest
 	TEST_CLASS(MadVRShaderRuntimeStateTests)
 	{
 	public:
+		TEST_METHOD(LoggedMadVRGeometryJitterReusesInstalledNlsShader)
+		{
+			const MadVRActivePictureGeometry installed{3840.0/2160.0, 0, 0, 1, 1, 3, 1, true};
+			for (const int top : {0, 6, 2, 0, 2, 3, 0, 4, 0, 5, 2, 0, 0, 0, 0})
+			{
+				auto observed = installed;
+				observed.right = 3839.0/3840.0;
+				observed.top = top/2160.0;
+				observed.bottom = 2159.0/2160.0;
+				observed.aspectRatio = 3839.0/(2159-top);
+				++observed.generation;
+				Assert::IsTrue(CanReuseMadVRNlsShaderGeometry(installed, observed));
+			}
+		}
+
+		TEST_METHOD(NlsShaderToleranceAnchorsDriftToInstalledGeometry)
+		{
+			const MadVRActivePictureGeometry installed{16.0/9.0, 0, 0, 1, 1, 1, 1, true};
+			for (int rows = 1; rows <= 24; ++rows)
+			{
+				auto observed = installed;
+				observed.top = rows/2160.0;
+				observed.aspectRatio = 3840.0/(2160-rows);
+				Assert::AreEqual(rows <= 21, CanReuseMadVRNlsShaderGeometry(installed, observed));
+			}
+		}
+
+		TEST_METHOD(NlsShaderToleranceChecksPositionSizeAndContext)
+		{
+			const MadVRActivePictureGeometry installed{2.35, 0, .1, 1, .9, 1, 1, true};
+			auto observed = installed;
+			observed.top += .02; observed.bottom += .02;
+			Assert::IsFalse(CanReuseMadVRNlsShaderGeometry(installed, observed), L"Same AR cannot hide a translated crop.");
+			observed = installed; observed.left += .006; observed.right -= .006;
+			Assert::IsFalse(CanReuseMadVRNlsShaderGeometry(installed, observed), L"Two small edge changes can exceed the size tolerance.");
+			observed = installed; observed.aspectRatio *= 1.011;
+			Assert::IsFalse(CanReuseMadVRNlsShaderGeometry(installed, observed));
+			observed = installed; ++observed.rendererGeneration;
+			Assert::IsFalse(CanReuseMadVRNlsShaderGeometry(installed, observed));
+			observed = installed; observed.stable = false;
+			Assert::IsFalse(CanReuseMadVRNlsShaderGeometry(installed, observed));
+			observed = installed; observed.right = std::numeric_limits<double>::quiet_NaN();
+			Assert::IsFalse(CanReuseMadVRNlsShaderGeometry(installed, observed));
+			observed = installed; observed.top = 0; observed.bottom = 1; observed.aspectRatio = 16.0/9.0;
+			Assert::IsFalse(CanReuseMadVRNlsShaderGeometry(installed, observed), L"Real AR changes apply immediately.");
+		}
+
 		TEST_METHOD(MadVRScopeFeedbackPassesThroughMatchingTarget)
 		{
 			MadVRInfoStub info;

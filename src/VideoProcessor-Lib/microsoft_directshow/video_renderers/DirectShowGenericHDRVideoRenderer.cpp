@@ -955,6 +955,7 @@ bool DirectShowGenericHDRVideoRenderer::SelectShaderRule(const CString& ruleName
 			m_requestedShaderApplied ? activeAspectRatio : 0.0;
 		m_appliedActivePictureGeneration =
 			m_requestedShaderApplied ? activeRectangle.generation : 0;
+		m_appliedNlsGeometry = m_requestedShaderApplied ? geometry : MadVRActivePictureGeometry{};
 		m_appliedViewportGeneration = m_viewportGeneration;
 		activeRule = m_activeShaderRule;
 		rendererRestartRequired = DoesOutputAspectRequireRestart(
@@ -1139,9 +1140,9 @@ bool DirectShowGenericHDRVideoRenderer::RefreshShaderRule(CString& activeRule,
 		decision = ConstrainMadVRNlsMappingToGeometry(decision, geometry);
 		if (!aspectAvailable)
 			decision.reason = "madVR source crop feedback is unavailable or invalid";
-		MadVRShaderLoader::SetRuntimeNlsDecision(decision);
 		if (decision.mode == MadVRNlsMappingMode::WAITING)
 		{
+			MadVRShaderLoader::SetRuntimeNlsDecision(decision);
 			if (!m_shaderRuleApplicationPending &&
 				m_nlsMappingMode == MadVRNlsMappingMode::WAITING)
 			{
@@ -1191,12 +1192,12 @@ bool DirectShowGenericHDRVideoRenderer::RefreshShaderRule(CString& activeRule,
 		const bool mappingChanged = m_shaderRuleApplicationPending ||
 			decision.mode != m_nlsMappingMode ||
 			!m_requestedShaderApplied ||
-			std::abs(activeAspectRatio - m_appliedShaderAspectRatio) > 0.01 ||
-			activeRectangle.generation != m_appliedActivePictureGeneration ||
+			!CanReuseMadVRNlsShaderGeometry(m_appliedNlsGeometry, geometry) ||
 			m_viewportGeneration != m_appliedViewportGeneration;
 		if (!mappingChanged)
 			return false;
 
+		MadVRShaderLoader::SetRuntimeNlsDecision(decision);
 		if (!MadVRShaderLoader::SetRuntimeActivePictureGeometry(geometry))
 		{
 			DebugLog::Log(
@@ -1228,6 +1229,7 @@ bool DirectShowGenericHDRVideoRenderer::RefreshShaderRule(CString& activeRule,
 		m_requestedShaderApplied = true;
 		m_appliedShaderAspectRatio = activeAspectRatio;
 		m_appliedActivePictureGeneration = activeRectangle.generation;
+		m_appliedNlsGeometry = geometry;
 		m_appliedViewportGeneration = m_viewportGeneration;
 		activeRule = m_activeShaderRule;
 		rendererRestartRequired = DoesOutputAspectRequireRestart(

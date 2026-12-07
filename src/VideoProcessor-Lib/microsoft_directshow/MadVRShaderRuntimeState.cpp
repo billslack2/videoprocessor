@@ -15,6 +15,34 @@
 #include <sstream>
 
 
+bool CanReuseMadVRNlsShaderGeometry(const MadVRActivePictureGeometry& installed,
+	const MadVRActivePictureGeometry& observed)
+{
+	const auto valid = [](const MadVRActivePictureGeometry& g) {
+		return g.stable && std::isfinite(g.aspectRatio) && g.aspectRatio > 0.0 &&
+			std::isfinite(g.left) && std::isfinite(g.top) &&
+			std::isfinite(g.right) && std::isfinite(g.bottom) &&
+			g.left >= 0.0 && g.top >= 0.0 && g.right <= 1.0 && g.bottom <= 1.0 &&
+			g.right > g.left && g.bottom > g.top;
+	};
+	if (!valid(installed) || !valid(observed) ||
+		installed.rendererGeneration != observed.rendererGeneration)
+		return false;
+	constexpr double tolerance = 0.01;
+	const auto close = [](double a, double b, double scale) {
+		return std::abs(a - b) <= tolerance * scale;
+	};
+	const double width = installed.right - installed.left;
+	const double height = installed.bottom - installed.top;
+	return close(installed.aspectRatio, observed.aspectRatio, installed.aspectRatio) &&
+		close(installed.left, observed.left, width) &&
+		close(installed.right, observed.right, width) &&
+		close(installed.top, observed.top, height) &&
+		close(installed.bottom, observed.bottom, height) &&
+		close(width, observed.right - observed.left, width) &&
+		close(height, observed.bottom - observed.top, height);
+}
+
 bool ResolveMadVRNlsOutputAspect(double targetAspect,
 	unsigned long& aspectX, unsigned long& aspectY)
 {
