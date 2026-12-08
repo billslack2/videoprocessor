@@ -2,6 +2,14 @@ $ErrorActionPreference = 'Stop'
 $qa = 'C:\vp-release-qa'
 Start-Transcript -Path "$qa\qa.log"
 try {
+    $qaTemp = Join-Path $qa 'temp'
+    New-Item -ItemType Directory -Path $qaTemp -Force | Out-Null
+    $env:TEMP = $qaTemp
+    $env:TMP = $qaTemp
+    $env:LOCALAPPDATA = [Environment]::GetFolderPath('LocalApplicationData')
+    $env:APPDATA = [Environment]::GetFolderPath('ApplicationData')
+    $env:USERPROFILE = [Environment]::GetFolderPath('UserProfile')
+    Write-Host "QA user $([Environment]::UserName), profile $env:USERPROFILE, temp $env:TEMP"
     $setup = (Get-ChildItem "$qa\VideoProcessorSetup-*.exe").FullName
     $dest = Join-Path $env:LOCALAPPDATA 'VP-release-test'
     function Run-Setup([string]$label) {
