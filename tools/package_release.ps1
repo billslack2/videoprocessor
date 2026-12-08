@@ -1,4 +1,4 @@
-﻿[CmdletBinding(SupportsShouldProcess = $true)]
+[CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [string]$BuildRoot,
     [string]$StageRoot,
@@ -152,11 +152,11 @@ if ($expected.Contains('CONFIGURATION.html') -or
 $shaderDestinations = @($copyPlan | Where-Object {
     $_.RelativeDestination -like 'shaders\*'
 })
-if ($shaderDestinations.Count -ne 7 -or
+if ($shaderDestinations.Count -ne 8 -or -not $expected.Contains('shaders\NLS-post.hlsl') -or
     @($copyPlan | Where-Object {
         $_.RelativeDestination -like 'vprenderer\shaders\*'
     }).Count -ne 0) {
-    throw 'The release must contain exactly one seven-file shader tree at the application root.'
+    throw 'The release must contain exactly one eight-file shader tree including NLS-post.hlsl at the application root.'
 }
 
 Write-Host "Microsoft x64 runtime minimum: $($runtimeRequirement.minimumVersion); installer: $($runtimeRequirement.installerVersion)"
