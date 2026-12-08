@@ -1849,7 +1849,7 @@ namespace Tests
 					policy.geometryAvailable = policy.geometryIsCurrentGeneration = policy.latestEvidenceIsCurrent = true;
 					policy.geometryClassification = ActivePictureClassification::FULL_RASTER_TRUSTED;
 					policy.latestClassification = ActivePictureClassification::UNAVAILABLE;
-					Assert::AreEqual(static_cast<int>(ScenePresentationAction::WITHDRAW),
+					Assert::AreEqual(static_cast<int>(ScenePresentationAction::KEEP_CURRENT),
 						static_cast<int>(EvaluateSceneBoundary(policy).action));
 					policy.knownFullRasterDarknessRetention = keep;
 					Assert::AreEqual(static_cast<int>(ScenePresentationAction::KEEP_CURRENT),
@@ -1875,7 +1875,7 @@ namespace Tests
 			Assert::IsTrue(sawDarknessBoundary);
 		}
 
-		TEST_METHOD(DarknessBoundaryAbruptDarkCutStillWithdrawsThroughRealPolicyChain)
+		TEST_METHOD(DarknessBoundaryAbruptDarkCutPreservesUncertainNativeReference)
 		{
 			for (bool rawBars : {false, true})
 			{
@@ -1905,8 +1905,8 @@ namespace Tests
 				policy.latestClassification = retention.rawClassification;
 				policy.knownFullRasterDarknessRetention = keep;
 				const auto sceneDecision = EvaluateSceneBoundary(policy);
-				Assert::AreEqual(static_cast<int>(ScenePresentationAction::WITHDRAW), static_cast<int>(sceneDecision.action));
-				retention.committedFullAvailable = false;
+				Assert::AreEqual(static_cast<int>(ScenePresentationAction::KEEP_CURRENT), static_cast<int>(sceneDecision.action));
+				retention.committedFullAvailable = true;
 				retention.sceneBoundary = scene.safeBoundary && !keep;
 				retention.previous = UpdateKnownFullRasterRetention(retention);
 				Assert::IsFalse(retention.previous.available);
@@ -2028,7 +2028,7 @@ namespace Tests
 				static_cast<int>(EvaluateSceneBoundary(input).action));
 			input.geometryIsCurrentGeneration = true;
 			input.latestClassification = ActivePictureClassification::BAR_CROP_TRUSTED;
-			Assert::AreEqual(static_cast<int>(ScenePresentationAction::WITHDRAW),
+			Assert::AreEqual(static_cast<int>(ScenePresentationAction::KEEP_CURRENT),
 				static_cast<int>(EvaluateSceneBoundary(input).action));
 		}
 
@@ -11148,6 +11148,36 @@ namespace Tests
 				static_cast<int>(EvaluateSceneBoundary(full).action));
 		}
 
+		TEST_METHOD(RawBarObservationCannotRelabelAcceptedFullRaster)
+		{
+			const ActivePictureBounds full = {0, 0, 3840, 2160, 3840, 2160, 16.0 / 9.0, ActivePictureBounds::BarAxes::NONE};
+			Assert::IsFalse(CanReaffirmPublishedBarGeometry(ActivePictureClassification::FULL_RASTER_TRUSTED, full));
+			Assert::IsFalse(CanReaffirmPublishedBarGeometry(ActivePictureClassification::BAR_CROP_TRUSTED, full));
+			const auto crop = TrustedScopeCrop().geometry;
+			Assert::IsFalse(CanReaffirmPublishedBarGeometry(ActivePictureClassification::FULL_RASTER_TRUSTED, crop));
+			Assert::IsTrue(CanReaffirmPublishedBarGeometry(ActivePictureClassification::BAR_CROP_TRUSTED, crop));
+		}
+
+		TEST_METHOD(UncertainCutKeepsAcceptedFullRasterAndRejectsStaleContext)
+		{
+			SceneInput input;
+			input.geometryAvailable = input.geometryIsCurrentGeneration = input.latestEvidenceIsCurrent = true;
+			input.geometryClassification = ActivePictureClassification::FULL_RASTER_TRUSTED;
+			for (const auto classification : {ActivePictureClassification::PROVISIONAL, ActivePictureClassification::UNAVAILABLE, ActivePictureClassification::BAR_CROP_TRUSTED, ActivePictureClassification::FULL_RASTER_TRUSTED})
+			{
+				input.latestClassification = classification;
+				Assert::AreEqual(static_cast<int>(ScenePresentationAction::KEEP_CURRENT),
+					static_cast<int>(EvaluateSceneBoundary(input).action));
+			}
+			input.geometryIsCurrentGeneration = false;
+			Assert::AreEqual(static_cast<int>(ScenePresentationAction::WITHDRAW),
+				static_cast<int>(EvaluateSceneBoundary(input).action));
+			input.geometryIsCurrentGeneration = true;
+			input.latestEvidenceIsCurrent = false;
+			Assert::AreEqual(static_cast<int>(ScenePresentationAction::KEEP_CURRENT),
+				static_cast<int>(EvaluateSceneBoundary(input).action));
+		}
+
 		TEST_METHOD(SceneBoundaryHoldsOnlyExistingTrustedScopeSnapshot)
 		{
 			SceneInput provisional;
@@ -11179,7 +11209,7 @@ namespace Tests
 			darkFade.geometryClassification =
 				ActivePictureClassification::FULL_RASTER_TRUSTED;
 			Assert::AreEqual(
-				static_cast<int>(ScenePresentationAction::WITHDRAW),
+				static_cast<int>(ScenePresentationAction::KEEP_CURRENT),
 				static_cast<int>(EvaluateSceneBoundary(darkFade).action));
 		}
 

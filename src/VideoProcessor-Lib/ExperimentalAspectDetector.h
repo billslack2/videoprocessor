@@ -1,5 +1,6 @@
 #pragma once
 // VP-0230: measured geometry. History/ratios rank hypotheses, never create edges.
+#include "MatteChroma.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -36,10 +37,12 @@ struct Result {
     unsigned pairAttempts[2]{}, acceptedPairAttempt[2]{};
     // Structured current-pixel support ranks a full-extent hypothesis; an
     // unsupported edge remains unknown, never a fabricated picture certificate.
+    bool nativePerimeterMeasured=false;
     bool fullExtentQualified=false, pictureEdgeSupported[4]{};
     double unpairedBoundarySupport[4]{}, fullExtentScore=0;
     // Axis indices follow the directional scans (horizontal X, vertical Y).
     bool opposingMatteQualified[2]{}, exteriorPictureConflict[2]{};
+    bool tintedBand[4]{}, tintedRasterEdge[4]{};
     const char* reason="invalid-source";
 };
 inline double Unit(double x){return (std::max)(0.0,(std::min)(1.0,x));}
@@ -53,6 +56,58 @@ template<size_t N> inline int Median(std::array<int,N> a,size_t n){std::sort(a.b
 inline double RatioSupport(double ar){
     constexpr double ratios[]={1.33,1.43,1.66,1.78,1.85,1.90,2,2.20,2.35,2.39,2.40,2.55,2.76};
     double support=0;for(double r:ratios)support=(std::max)(support,Unit(1-std::abs(ar/r-1)/.015));return support;
+}
+// Used only after current picture crosses a rejected inset boundary. All
+// four sides need independent pixel evidence before replacing that geometry.
+template<class Read>
+bool MeasurePicturePerimeter(int width, int height, int nominalBlack, Read& evidencePixel,
+    const bool& failed, std::array<Edge,4>& perimeter) {
+    bool verified = true;
+    for (int side = 0; side < 4 && verified && !failed; ++side) {
+        const bool row = side % 2 != 0;
+        const int across = row ? width : height, extent = row ? height : width;
+        const int limit = (std::min)(32, extent / 64);
+        constexpr int lanes = 48;
+        const auto readLine = [&](int depth, std::array<int,lanes>& values) {
+            const int at = side < 2 ? depth : extent - 1 - depth;
+            bool black = true;
+            for (int i = 0; i < lanes && !failed; ++i) {
+                const int a = (2*i+1)*across/(2*lanes);
+                const Pixel p = evidencePixel(row ? a : at, row ? at : a);
+                values[i] = p.luma;
+                black = black && std::abs(p.luma-nominalBlack)<=8 &&
+                    std::abs(p.u-512)<=12 && std::abs(p.v-512)<=12;
+            }
+            return black;
+        };
+        std::array<int,lanes> line{}, inner{};
+        int depth = 0;
+        while (depth < limit && !failed && readLine(depth,line)) ++depth;
+        if (failed || depth >= limit) { verified = false; break; }
+        // Include the soft transition at the first nonblack line.
+        // Look just inside it for repeated, spatially distributed
+        // texture at two depths. Flat lifted gray cannot qualify.
+        readLine(depth+2,line);
+        readLine(depth+8,inner);
+        int populated = 0, rises = 0, falls = 0;
+        unsigned regions = 0;
+        for (int i=0; i<lanes; ++i) {
+            if ((std::min)(line[i],inner[i]) <= nominalBlack+12) continue;
+            ++populated;
+            if (i==0) continue;
+            int a=line[i]-line[i-1], b=inner[i]-inner[i-1];
+            if (a>=8 && b>=8) ++rises;
+            else if (a<=-8 && b<=-8) ++falls;
+            else continue;
+            regions |= 1u << (4*i/lanes);
+        }
+        verified = populated >= lanes*3/4 && rises >= 2 && falls >= 2 &&
+            (regions & (regions-1)) != 0;
+        perimeter[side].depth = depth;
+        perimeter[side].matte = nominalBlack;
+        perimeter[side].support = double(populated)/lanes;
+    }
+    return verified && !failed;
 }
 // Coarse profiles retain alternatives until opposing edges are considered together.
 // Filtering is parallel to the edge; final coordinates come from native pixels.
@@ -349,15 +404,24 @@ Result Measure(int width,int height,int nominalBlack,Read read,Allow allow,
             // a raised matte do not count as picture. Require variation on
             // several lanes to tolerate isolated overlays in genuine bars.
             int texturedLanes=0, slopingLanes=0;
+            MatteChromaVotes bandColor;
+            std::array<MatteChromaVotes,9> laneColors{};
+            int consistentLanes = 0;
             std::array<std::array<int,9>,4> depthLevels{}, depthChroma{};
             for(int lane=0;lane<9&&!failed;++lane){
                 const int a=(lane+1)*across/10;
                 std::array<int,4> levels{};
+                auto& laneChroma = laneColors[lane];
                 for(int depth=0;depth<4;++depth){
                     const int d=edge.depth*(2*depth+1)/8, coordinate=k?extent-1-d:d;
                     const auto p=evidencePixel(axis==1?a:coordinate,axis==1?coordinate:a);
+                    if constexpr (PixelReader<Read>::hasChroma) laneChroma.Add(p.u, p.v);
                     levels[depth]=depthLevels[depth][lane]=p.luma;
                     depthChroma[depth][lane]=(std::max)(std::abs(p.u-512),std::abs(p.v-512));
+                }
+                if constexpr (PixelReader<Read>::hasChroma) {
+                    bandColor.AddSupport(laneChroma, 3);
+                    consistentLanes += laneChroma.Supported(3);
                 }
                 if(std::abs(levels[3]-levels[0])>=6)++slopingLanes;
                 std::sort(levels.begin(),levels.end());
@@ -381,7 +445,28 @@ Result Measure(int width,int height,int nominalBlack,Read read,Allow allow,
                 if(uv[6]<=32 && y[6]-y[2]<=24)++quiet;
             }
             const bool structuredRaised=raisedDetail>=3 && slopingLanes>=6;
-            distributedPicture[axis+2*k]=structuredRaised || colored>=3 || texturedLanes>=3;
+            out.tintedBand[axis+2*k] = bandColor.Supported(7);
+            if constexpr (PixelReader<Read>::hasChroma) {
+                // Different colored patches can have opposite chroma. Confirm
+                // their local width before treating them as artwork: regular
+                // sampling alone can repeatedly hit the same phase of noise.
+                if (!out.tintedBand[axis+2*k] && consistentLanes >= 7) {
+                    int patches = 0;
+                    for (int lane = 0; lane < 9 && !failed; ++lane) {
+                        MatteChromaVotes polarity;
+                        polarity.AddSupport(laneColors[lane], 3);
+                        const int coordinate = k ? extent-1-edge.depth/2 : edge.depth/2;
+                        for (int offset : {2, 6}) {
+                            const int a = (std::min)(across-1, (lane+1)*across/10 + offset);
+                            const auto p = evidencePixel(axis==1?a:coordinate, axis==1?coordinate:a);
+                            polarity.Add(p.u,p.v);
+                        }
+                        patches += polarity.Supported(3);
+                    }
+                    out.tintedBand[axis+2*k] = patches >= 7;
+                }
+            }
+            distributedPicture[axis+2*k]=out.tintedBand[axis+2*k] || structuredRaised || colored>=3 || texturedLanes>=3;
             conflict=conflict || bright>=3 || distributedPicture[axis+2*k];
             matteSides[k]=quiet>=3 && edge.support>=7.0/9;
         }
@@ -400,10 +485,86 @@ Result Measure(int width,int height,int nominalBlack,Read read,Allow allow,
                 PixelReader<Read>::hasChroma;
         }
     }
+    bool insetBoundaryCrossed = false;
+    // A rejected perpendicular pair can still locate the margins of an
+    // inset graphic. Check for current picture crossing the remaining
+    // candidate boundary on both of those margins before treating it as matte.
+    // This can veto an axis, but it cannot grant full-raster authority.
+    for (int axis = 0; axis < 2 && !failed; ++axis) {
+        const int acrossAxis = 1 - axis;
+        if (!accepted[axis] || !out.exteriorPictureConflict[acrossAxis])
+            continue;
+        const int across = axis == 1 ? width : height;
+        const int extent = axis == 1 ? height : width;
+        constexpr int lanes = 32;
+        const int nearFlank = out.edges[acrossAxis].depth;
+        const int farFlank = out.edges[acrossAxis + 2].depth;
+        if (nearFlank < lanes || farFlank < lanes)
+            continue;
+        for (int side : {axis, axis + 2}) {
+            const auto& edge = out.edges[side];
+            const int boundary = side < 2 ? edge.depth : extent - edge.depth;
+            constexpr int offsets[] = {2, 6, 12};
+            if (boundary < offsets[2] || extent - boundary < offsets[2])
+                continue;
+            const double visible = edge.matte + (std::max)(20.0, 2 * edge.noise);
+            enum class FlankEvidence { None, Texture, Bright };
+            const auto crossesFlank = [&](int flank, bool fromFarSide) {
+                std::array<int, 3> previousBefore{}, previousAfter{};
+                std::array<bool, 3> previousContinuous{};
+                bool precedingBright = false;
+                int texturedPairs = 0;
+                for (int lane = 0; lane < lanes && !failed; ++lane) {
+                    const int position = (2 * lane + 1) * flank / (2 * lanes);
+                    const int a = fromFarSide ? across - 1 - position : position;
+                    int brightDepths = 0, texturedDepths = 0;
+                    for (int i = 0; i < 3; ++i) {
+                        const int beforeEdge = boundary - offsets[i];
+                        const int afterEdge = boundary + offsets[i] - 1;
+                        const int before = pixel(axis == 1 ? a : beforeEdge, axis == 1 ? beforeEdge : a);
+                        const int after = pixel(axis == 1 ? a : afterEdge, axis == 1 ? afterEdge : a);
+                        const bool continuous = std::abs(before - after) <= 24;
+                        if (continuous && (std::min)(before, after) > visible) ++brightDepths;
+
+                        // A dim margin can still show the same lateral detail on
+                        // both sides of the proposed boundary. Require matching
+                        // signed variation across several depths and lane pairs.
+                        const bool aboveBlack = (std::min)(before, after) > nominalBlack + 12;
+                        const int beforeStep = before - previousBefore[i];
+                        const int afterStep = after - previousAfter[i];
+                        if (continuous && aboveBlack && previousContinuous[i] &&
+                            std::abs(beforeStep) >= 12 && std::abs(afterStep) >= 12 &&
+                            (beforeStep > 0) == (afterStep > 0)) ++texturedDepths;
+                        previousBefore[i] = before;
+                        previousAfter[i] = after;
+                        previousContinuous[i] = continuous && aboveBlack;
+                    }
+                    const bool currentBright = brightDepths >= 2;
+                    if (currentBright && precedingBright) return FlankEvidence::Bright;
+                    precedingBright = currentBright;
+                    if (texturedDepths >= 2) ++texturedPairs;
+                }
+                return texturedPairs >= 3 ? FlankEvidence::Texture : FlankEvidence::None;
+            };
+            const auto nearEvidence = crossesFlank(nearFlank, false);
+            if (nearEvidence == FlankEvidence::None) continue;
+            const auto farEvidence = crossesFlank(farFlank, true);
+            // Keep independent bright corroboration on at least one flank.
+            if (farEvidence == FlankEvidence::None ||
+                (nearEvidence != FlankEvidence::Bright && farEvidence != FlankEvidence::Bright)) continue;
+            accepted[axis] = false;
+            out.acceptedPairAttempt[axis] = 0;
+            out.opposingMatteQualified[axis] = false;
+            insetBoundaryCrossed = true;
+            out.exteriorPictureConflict[axis] = exteriorConflict = true;
+            break;
+        }
+    }
     out.fullScore=*std::min_element(fullSupport.begin(),fullSupport.end());
     if (!failed && !accepted[0] && !accepted[1]) {
         int supportedEdges = 0;
         bool competingBoundary = false;
+        bool allEdgesColored = true;
         // A sparse positive level alone also describes raised matte. Require
         // broad variation that persists inward: independent noise, uniform
         // lifted bars and isolated edge overlays do not supply this evidence.
@@ -446,19 +607,73 @@ Result Measure(int width,int height,int nominalBlack,Read read,Allow allow,
             bool coherent=structuredChannel(&Pixel::luma);
             if(PixelReader<Read>::hasChroma)
                 coherent=coherent || structuredChannel(&Pixel::u) || structuredChannel(&Pixel::v);
+            // A color conflict inside a proposed matte only vetoes that crop.
+            // Prove the actual raster edge independently, including two inward
+            // strips. A full field of color is verified separately on all four sides.
+            const int axis=side%2;
+            if constexpr (PixelReader<Read>::hasChroma) {
+                MatteChromaVotes field;
+                int persistentLanes = 0;
+                for (int lane = 0; lane < 48; ++lane) {
+                    MatteChromaVotes votes;
+                    for (const auto& strip : strips) votes.Add(strip[lane].u, strip[lane].v);
+                    field.AddSupport(votes, 3);
+                    persistentLanes += votes.Supported(3);
+                }
+                const bool solidColor = field.Supported(36);
+                allEdgesColored &= solidColor;
+                if (out.tintedBand[side]) {
+                    out.tintedRasterEdge[side] = solidColor || (persistentLanes >= 36 &&
+                        (structuredChannel(&Pixel::u) || structuredChannel(&Pixel::v)));
+                    coherent |= out.tintedRasterEdge[side];
+                }
+            }
             out.pictureEdgeSupported[side] = coherent;
             if (coherent) ++supportedEdges;
             // A rejected graphic panel can have an abrupt inner edge. Its
             // exterior must independently carry structured picture to both
             // raster sides before that step ceases to compete with full extent.
-            const int axis=side%2;
             const bool exteriorPicture=coherent && distributedPicture[axis] &&
                 distributedPicture[axis+2];
             if (!exteriorPicture && (competingMatteBoundary[side] ||
                 (!coherent && out.unpairedBoundarySupport[side] > 0))) competingBoundary = true;
         }
+        if constexpr (PixelReader<Read>::hasChroma) {
+            // A uniform colored frame can have no inner step to nominate.
+            // Require the complete perimeter with no competing bar boundary.
+            if (!failed && allEdgesColored && !competingBoundary) {
+                for (int side = 0; side < 4; ++side)
+                    out.pictureEdgeSupported[side] = out.tintedRasterEdge[side] = true;
+                supportedEdges = 4;
+            }
+        }
         out.fullExtentScore = supportedEdges / 4.0;
         out.fullExtentQualified = !failed && supportedEdges >= 3 && !competingBoundary;
+    }
+    // A graphic can hide the middle of the original picture. Reacquire its
+    // outer bounds independently, including thin, asymmetric input padding.
+    // Inconclusive evidence on any edge leaves the result provisional.
+    if constexpr (PixelReader<Read>::hasChroma) {
+        if (insetBoundaryCrossed && !failed && !accepted[0] && !accepted[1]) {
+            std::array<Edge,4> perimeter{};
+            const bool verified = MeasurePicturePerimeter(width, height, nominalBlack,
+                evidencePixel, failed, perimeter);
+            if (verified && !failed && allow()) {
+                std::copy(perimeter.begin(),perimeter.end(),out.edges);
+                out.left = perimeter[0].depth; out.top = perimeter[1].depth;
+                out.right = width-perimeter[2].depth; out.bottom = height-perimeter[3].depth;
+                out.fullExtentQualified = out.left==0 && out.top==0 && out.right==width && out.bottom==height;
+                out.nativePerimeterMeasured = true;
+                out.score = 1.0;
+                for (const Edge& edge : perimeter) out.score = (std::min)(out.score,edge.support);
+                for (int side=0;side<4;++side) out.pictureEdgeSupported[side]=perimeter[side].depth==0;
+                out.fullExtentScore = std::count(std::begin(out.pictureEdgeSupported),std::end(out.pictureEdgeSupported),true) / 4.0;
+                out.kind = out.fullExtentQualified ? Kind::FullRaster : Kind::Bars;
+                out.reason = "native-perimeter-after-inset-graphic";
+                out.complete = true;
+                return out;
+            }
+        }
     }
     if(failed||!allow()){
         if(!failed)exhaustBudget();

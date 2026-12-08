@@ -901,9 +901,7 @@ bool ActivePictureTransitionModel::HasAuthorityForCroppedAxes(
 	const bool cropsLeftRight = cropsLeft || cropsRight;
 	if (!cropsTopBottom && !cropsLeftRight)
 		return false;
-	if (cropsTopBottom && !(cropsTop && cropsBottom))
-		return false;
-	if (cropsLeftRight && !(cropsLeft && cropsRight))
+	if ((cropsTop != cropsBottom || cropsLeft != cropsRight) && !bounds.MatchesMeasuredPerimeter())
 		return false;
 	if (cropsTopBottom &&
 		(axes & static_cast<uint8_t>(
@@ -1220,6 +1218,40 @@ ActivePictureTransitionDecision ActivePictureTransitionModel::Observe(
 		decision.reason = "current presentation evidence defers logical transition";
 		return decision;
 	}
+    // A failed opposing pair carries no replacement aspect. If the known
+    // picture reaches the raster edge excluded by our sole accepted bar pair,
+    // withdraw that obsolete crop. No ratio or orthogonal crop is inferred.
+    if (m_hasStable && observation.authorityOrigin == ActivePictureAuthorityOrigin::NATIVE &&
+        !HasCropAuthority(observation) && observation.bounds.rasterWidth == m_stable.rasterWidth &&
+        observation.bounds.rasterHeight == m_stable.rasterHeight)
+    {
+        auto excludesColor = [](const ActivePictureAxisEvidence& axis, int before, int after) {
+            return ((axis.colorAtRasterEdges & 1) && before > 0) ||
+                ((axis.colorAtRasterEdges & 2) && after > 0);
+        };
+        const bool sideConflict = m_stable.trustedBarAxes == ActivePictureBounds::BarAxes::LEFT_RIGHT &&
+            excludesColor(observation.axisEvidence.horizontal, m_stable.left, m_stable.rasterWidth - m_stable.right);
+        const bool rowConflict = m_stable.trustedBarAxes == ActivePictureBounds::BarAxes::TOP_BOTTOM &&
+            excludesColor(observation.axisEvidence.vertical, m_stable.top, m_stable.rasterHeight - m_stable.bottom);
+        if (sideConflict || rowConflict) {
+            const ActivePictureBounds raster{0, 0, m_stable.rasterWidth, m_stable.rasterHeight,
+                m_stable.rasterWidth, m_stable.rasterHeight, double(m_stable.rasterWidth) / m_stable.rasterHeight};
+            if (StableRetentionAdmission(raster, ActivePictureClassification::FULL_RASTER_TRUSTED, nullptr)
+                == ActivePicturePublicationAdmission::ACCEPTED) {
+                m_hasStable = false;
+                m_stable = {};
+                m_stableClassification = ActivePictureClassification::UNAVAILABLE;
+                m_hasGuardedRememberedEnvelope = false;
+                m_guardedRememberedNominal = {};
+                ClearCandidate();
+                decision = {};
+                decision.clearTransition = decision.withdrewColoredMatte = true;
+                decision.diagnostic = true;
+                decision.reason = "current raster-edge color disproves the retained matte";
+                return decision;
+            }
+        }
+    }
 	if (!observation.available)
 	{
 		if (m_unavailableCandidates < 255)
@@ -1242,6 +1274,38 @@ ActivePictureTransitionDecision ActivePictureTransitionModel::Observe(
 		return decision;
 	}
 	m_unavailableCandidates = 0;
+    // Only release the old pair when the current native measurement proves
+    // picture at both new boundaries. Keep the independent axis exactly fixed.
+    // CommitCandidate still checks the established aspect and geometry deadbands.
+    if (m_hasStable && observation.authorityOrigin == ActivePictureAuthorityOrigin::NATIVE &&
+        HasCropAuthority(observation) && ContainsPicture(observation.bounds, m_stable) &&
+        !observation.axisEvidence.HasBlockingFailedBar(observation.bounds))
+    {
+        const auto& b = observation.bounds;
+        const auto& axes = observation.axisEvidence;
+        if (axes.currentInsetPerimeterMeasured && b.MatchesMeasuredPerimeter() &&
+            !SameBounds(b, m_stable)) {
+            StartCandidate(observation);
+            return CommitCandidate(observation, "current native perimeter disproves inset graphic crop");
+        }
+        auto colorProvesExpansion = [](const ActivePictureAxisEvidence& axis, int extent,
+            int oldStart, int oldEnd, int start, int end) {
+            if (axis.state == ActivePictureAxisState::FULL_EXTENT_SUPPORTED)
+                return axis.colorAtRasterEdges == 3 && start == 0 && end == extent &&
+                    (oldStart > start || oldEnd < end);
+            // The deepest inner color sample must lie inside the old matte.
+            return axis.state == ActivePictureAxisState::TRUSTED_BARS && axis.colorInsideBarPair &&
+                oldStart - start > 16 && end - oldEnd > 16;
+        };
+        const bool wider = b.top == m_stable.top && b.bottom == m_stable.bottom &&
+            colorProvesExpansion(axes.horizontal, b.rasterWidth, m_stable.left, m_stable.right, b.left, b.right);
+        const bool taller = b.left == m_stable.left && b.right == m_stable.right &&
+            colorProvesExpansion(axes.vertical, b.rasterHeight, m_stable.top, m_stable.bottom, b.top, b.bottom);
+        if (wider || taller) {
+            StartCandidate(observation);
+            return CommitCandidate(observation, "current color extends to both measured picture edges");
+        }
+    }
     if (ValidCurrentSpatialExpansion(observation))
     {
         // One completed spatial proof is one observation, not fabricated

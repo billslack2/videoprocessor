@@ -83,6 +83,7 @@ struct ActivePictureEdgeEvidence
 	double continuity = 0.0;
 	double confidence = 0.0;
 	bool trusted = false;
+    bool coherentMatteTint = false;
 };
 
 
@@ -351,8 +352,8 @@ ActivePictureEvidence ExtractP010ActivePictureEvidence(
 // point remains above for callers with a planar frame; native RGB callers use
 // this bounded source sampler and retain source-raster coordinates.
 ActivePictureEvidence ExtractActivePictureEvidence(
-	const AnalysisLumaSource& source,
-    const AnalysisEvaluationBudget* budget = nullptr);
+    const AnalysisLumaSource& source, const AnalysisEvaluationBudget* budget = nullptr,
+    bool inspectColor = false);
 
 ActivePictureGlobalNearBlackEvidence EvaluateActivePictureGlobalNearBlack(
 	const AnalysisLumaSource& source,

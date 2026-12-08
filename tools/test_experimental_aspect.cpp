@@ -69,8 +69,75 @@ static void CheckDarkPictureEntry() {
     }
 }
 
+static void CheckInsetGraphicMargins() {
+    constexpr int width = 3840, height = 2160;
+    constexpr int left = 264, top = 330, right = width - left, bottom = 1808;
+    enum class Margin { None, OneBright, BothBright, BrightAndTexture, BrightAndMismatched };
+    for (Margin margin : {Margin::None, Margin::OneBright, Margin::BothBright,
+                          Margin::BrightAndTexture, Margin::BrightAndMismatched}) {
+        for (int matte : {64, 84, 92}) {
+            const auto measured = Measure(width, height, 64, [&](int x, int y, Pixel& pixel) {
+                const bool insetWidth = x >= left && x < right;
+                const bool insetHeight = y >= top && y < bottom;
+                const int sideDepth = (std::min)(x, width - 1 - x);
+                const bool textured = margin == Margin::BrightAndTexture || margin == Margin::BrightAndMismatched;
+                const bool continues = margin == Margin::BothBright ||
+                    (margin == Margin::OneBright && x < left) || (textured && x >= right);
+                int luma = matte;
+                if (insetWidth && insetHeight)
+                    luma = 320 + (x / 32) % 4 * 24;
+                if ((continues || insetHeight) && std::abs(y - bottom) < 24 &&
+                    sideDepth >= 24 && sideDepth < 76)
+                    luma = matte + 56;
+                if (textured && x < left && std::abs(y - bottom) < 24 &&
+                    sideDepth >= 24 && sideDepth < 76) {
+                    const int phase = margin == Margin::BrightAndMismatched && !insetHeight ? 1 : 0;
+                    luma = matte + 16 + 16 * ((sideDepth / 8 + phase) % 2);
+                }
+                // The first exterior check rejects the graphic's side edges.
+                // Its dark upper and lower fields can still look like bars.
+                pixel = {luma, !insetWidth && insetHeight ? 540 : 512, 512};
+                return true;
+            }, [] { return true; });
+            const bool rejectVertical = margin == Margin::BothBright || margin == Margin::BrightAndTexture;
+            check(measured.complete && measured.exteriorPictureConflict[0] &&
+                    measured.exteriorPictureConflict[1] == rejectVertical &&
+                    (rejectVertical
+                        ? measured.kind == Kind::Unknown && !measured.fullExtentQualified
+                        : measured.kind == Kind::Bars && measured.left == 0 && measured.right == width &&
+                            measured.top == top && measured.bottom == bottom),
+                rejectVertical ? "picture crossing at both margins vetoes the inset graphic crop"
+                               : "genuine Scope bars survive rejected side edges and isolated margin detail");
+        }
+    }
+}
+
+static void CheckNearBlackPerimeter() {
+    constexpr int width = 1920, height = 1080;
+    for (int black : {0,64}) {
+        for (int padding : {0,11,120}) {
+            for (bool textured : {false,true}) {
+                auto read = [&](int x, int y) -> Pixel {
+                    int value = black;
+                    if (y >= padding && x >= 2)
+                        value += 26 + (textured ? 9*((x/67)%5 + (y/47)%5) : 0);
+                    return {value,512,512};
+                };
+                std::array<Edge,4> edges{};
+                const bool valid = MeasurePicturePerimeter(width,height,black,read,false,edges);
+                const bool expected = textured && padding < 32;
+                check(valid == expected && (!valid || (edges[0].depth==2 &&
+                    edges[1].depth==padding && edges[2].depth==0 && edges[3].depth==0)),
+                    "perimeter requires distributed picture and measures asymmetric neutral padding");
+            }
+        }
+    }
+}
+
 int main(){
+ CheckNearBlackPerimeter();
  CheckDarkPictureEntry();
+ CheckInsetGraphicMargins();
  auto a=scene(3840,2160,0,277,0,277,true,true);
  dump(a);check(a.kind==Kind::Bars&&a.top==277&&a.bottom==1883&&a.left==0&&a.right==3840,"dirty scope with bottom captions and unsnapped ratio");
  auto b=scene(1920,1080,240,0,240,0);

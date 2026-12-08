@@ -68,8 +68,8 @@ namespace AlphaSourceCrop
 			const bool cropsTopBottom = cropsTop || cropsBottom;
 			const bool cropsLeftRight = cropsLeft || cropsRight;
 			return (cropsTopBottom || cropsLeftRight) &&
-				(!cropsTopBottom || (cropsTop && cropsBottom)) &&
-				(!cropsLeftRight || (cropsLeft && cropsRight)) &&
+				((cropsTop == cropsBottom && cropsLeft == cropsRight) ||
+					(bounds.rasterWidth == width && bounds.rasterHeight == height && bounds.MatchesMeasuredPerimeter())) &&
 				(!cropsTopBottom ||
 					(axes & static_cast<uint8_t>(
 						ActivePictureBounds::BarAxes::TOP_BOTTOM)) != 0) &&
@@ -2083,6 +2083,16 @@ namespace AlphaSourceCrop
 			bounds.right == bounds.rasterWidth && bounds.top > 0 &&
 			bounds.bottom < bounds.rasterHeight && bounds.bottom > bounds.top;
 		return committed ? false : previouslyAuthoritative;
+	}
+
+	bool CanReaffirmPublishedBarGeometry(ActivePictureClassification classification,
+		const ActivePictureBounds& bounds)
+	{
+		return classification == ActivePictureClassification::BAR_CROP_TRUSTED &&
+			ValidBounds(bounds, bounds.rasterWidth, bounds.rasterHeight) &&
+			bounds.trustedBarAxes != ActivePictureBounds::BarAxes::NONE &&
+			(bounds.left > 0 || bounds.top > 0 ||
+			 bounds.right < bounds.rasterWidth || bounds.bottom < bounds.rasterHeight);
 	}
 
 	bool SparseTransitionMayReaffirmOwnedCrop(const ActivePictureBounds& owned,
@@ -6384,12 +6394,9 @@ namespace AlphaSourceCrop
 	SceneDecision EvaluateSceneBoundary(const SceneInput& input)
 	{
 		SceneDecision decision;
-		if (!input.geometryAvailable ||
-			!input.geometryIsCurrentGeneration ||
-			!input.latestEvidenceIsCurrent)
+		if (!input.geometryAvailable || !input.geometryIsCurrentGeneration)
 		{
-			decision.reason =
-				"scene evidence or presentation geometry is not current";
+			decision.reason = "presentation geometry is not current";
 			return decision;
 		}
 
@@ -6401,13 +6408,19 @@ namespace AlphaSourceCrop
 			decision.reason = "darkness-only boundary retains previously committed full raster";
 			return decision;
 		}
-		if (input.latestClassification ==
-				ActivePictureClassification::FULL_RASTER_TRUSTED &&
-			input.geometryClassification ==
-				ActivePictureClassification::FULL_RASTER_TRUSTED)
+		// The current observation, including a trusted bar candidate, is not
+		// a replacement for the model's published full-raster geometry. A new
+		// accepted crop is already reflected in geometryClassification here.
+		if (input.geometryClassification ==
+			ActivePictureClassification::FULL_RASTER_TRUSTED)
 		{
 			decision.action = ScenePresentationAction::KEEP_CURRENT;
-			decision.reason = "cut frame reaffirms full-raster presentation";
+			decision.reason = "cut retains accepted full-raster presentation";
+			return decision;
+		}
+		if (!input.latestEvidenceIsCurrent)
+		{
+			decision.reason = "scene evidence is not current";
 			return decision;
 		}
 		if (input.latestClassification ==

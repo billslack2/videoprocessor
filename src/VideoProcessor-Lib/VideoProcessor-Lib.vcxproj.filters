@@ -434,6 +434,9 @@
     <ClInclude Include="ActivePictureEvidence.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="MatteChroma.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="LocalBoundaryDiagnostics.h">
       <Filter>Header Files</Filter>
     </ClInclude>

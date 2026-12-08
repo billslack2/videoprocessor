@@ -70,6 +70,14 @@ struct ActivePictureBounds
 		BOTH = 3
 	};
 	BarAxes trustedBarAxes = BarAxes::NONE;
+	// Exact aligned rectangle and raster from the completed four-edge scan.
+	// A copied rectangle loses this exception as soon as any coordinate changes.
+	std::array<int, 6> measuredPerimeter{};
+	bool MatchesMeasuredPerimeter() const
+	{
+		return rasterWidth > 0 && rasterHeight > 0 &&
+			measuredPerimeter == std::array<int, 6>{left, top, right, bottom, rasterWidth, rasterHeight};
+	}
 
 	bool SameRectangleAndAxes(const ActivePictureBounds& other) const
 	{
@@ -164,11 +172,16 @@ struct ActivePictureAxisEvidence
 	ActivePictureAxisReason reason = ActivePictureAxisReason::NOT_EVALUATED;
 	bool scanComplete = false;
 	bool barCandidate = false;
+	// Current broad chroma at depth 0 and two inward lines, leading/trailing bits.
+    uint8_t colorAtRasterEdges = 0;
+    // A trusted opposing pair encloses broad picture color at both inner edges.
+    bool colorInsideBarPair = false;
 	bool FailedBar() const { return barCandidate && state == ActivePictureAxisState::UNKNOWN; }
 	bool operator==(const ActivePictureAxisEvidence& other) const
 	{
 		return state == other.state && reason == other.reason &&
-			scanComplete == other.scanComplete && barCandidate == other.barCandidate;
+			scanComplete == other.scanComplete && barCandidate == other.barCandidate &&
+            colorAtRasterEdges == other.colorAtRasterEdges && colorInsideBarPair == other.colorInsideBarPair;
 	}
 };
 struct ActivePictureAxisEvidenceSet
@@ -202,6 +215,7 @@ struct ActivePictureAxisEvidenceSet
 	// Completed current native measurements of opposing matte strips, bound to
 	// the rectangle measured on that source. The axes indicate verified pairs.
 	ActivePictureBounds measuredMatteBounds;
+	bool currentInsetPerimeterMeasured = false;
 
 	bool HasMeasuredWindowbox(const ActivePictureBounds& bounds) const
 	{
@@ -314,6 +328,7 @@ struct ActivePictureTransitionDecision
 	bool stable = false;
 	bool diagnostic = false;
 	bool clearTransition = false;
+    bool withdrewColoredMatte = false;
 	// The authority owned by the published stable contract. This may differ
 	// from the current raw observation when a provisional sample exactly
 	// reacquires geometry that was trusted earlier in the source generation.

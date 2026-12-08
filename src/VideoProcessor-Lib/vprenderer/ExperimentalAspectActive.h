@@ -73,6 +73,7 @@ inline ActivePictureEvidence EvidenceFromMeasurement(const AnalysisLumaSource& s
             // A dark/ambiguous edge stays unknown. Do not manufacture four-edge
             // support, matte calibration, glyph ownership or crop certificates.
             const bool both=measured.pictureEdgeSupported[first]&&measured.pictureEdgeSupported[opposite];
+            axis.colorAtRasterEdges = (measured.tintedRasterEdge[first] ? 1 : 0) | (measured.tintedRasterEdge[opposite] ? 2 : 0);
             axis.state=both?ActivePictureAxisState::FULL_EXTENT_SUPPORTED:ActivePictureAxisState::UNKNOWN;
             axis.reason=both?ActivePictureAxisReason::FULL_EXTENT_SUPPORTED:ActivePictureAxisReason::NO_FULL_EXTENT_SUPPORT;
             return axis;
@@ -92,18 +93,32 @@ inline ActivePictureEvidence EvidenceFromMeasurement(const AnalysisLumaSource& s
     // Retain a whole chroma pair at odd native boundaries; never round inward.
     auto& b=out.trustedBounds;b.left&=~1;b.top&=~1;b.right=(std::min)(w,(b.right+1)&~1);b.bottom=(std::min)(h,(b.bottom+1)&~1);
     b.aspectRatio=double(b.right-b.left)/(b.bottom-b.top);
+    if (measured.nativePerimeterMeasured) {
+        out.axisEvidence.currentInsetPerimeterMeasured = true;
+        b.measuredPerimeter = {b.left, b.top, b.right, b.bottom, w, h};
+        b.trustedBarAxes = static_cast<ActivePictureBounds::BarAxes>(
+            (b.top > 0 || b.bottom < h ? 1 : 0) | (b.left > 0 || b.right < w ? 2 : 0));
+        if (b.trustedBarAxes == ActivePictureBounds::BarAxes::NONE)
+            out.classification = ActivePictureClassification::FULL_RASTER_TRUSTED;
+    }
     out.lumaSamples=measured.samples;out.reason="experimental joint current-pixel boundary measurement";
     ActivePictureEdgeEvidence* edges[]={&out.left,&out.top,&out.right,&out.bottom};
     for(int side=0;side<4;++side){auto& e=*edges[side];const auto& m=measured.edges[side];
         const bool cropped=(side==0||side==2)?horizontal:vertical;
-        if(cropped){e.barPixels=m.depth;e.continuity=m.support;e.innerBoundaryContrast=m.contrast;
+        if(cropped && (!measured.nativePerimeterMeasured || m.depth > 0)){e.barPixels=m.depth;e.continuity=m.support;e.innerBoundaryContrast=m.contrast;
             e.lumaFloor=m.matte;e.lumaP90=m.matteP90;e.lumaDispersion=m.noise;e.confidence=m.score;e.trusted=true;}
     }
     auto axis=[&](bool cropped,bool alongX){
         ActivePictureAxisEvidence e;e.scanComplete=true;e.barCandidate=cropped;
         if(cropped){e.state=ActivePictureAxisState::TRUSTED_BARS;e.reason=ActivePictureAxisReason::BAR_CONFIRMED;return e;}
+        if (measured.nativePerimeterMeasured && measured.pictureEdgeSupported[alongX ? 0 : 1] &&
+            measured.pictureEdgeSupported[alongX ? 2 : 3]) {
+            e.state=ActivePictureAxisState::FULL_EXTENT_SUPPORTED;
+            e.reason=ActivePictureAxisReason::FULL_EXTENT_SUPPORTED;
+            return e;
+        }
         e.reason=ActivePictureAxisReason::NO_FULL_EXTENT_SUPPORT;
-        int supported[2]{};
+        int supported[2]{}, colored[2]{};
         for(int side=0;side<2;++side)for(int lane=0;lane<9;++lane){
             const int across=alongX?b.top+(lane+1)*(b.bottom-b.top)/10:b.left+(lane+1)*(b.right-b.left)/10;
             AnalysisLumaSample outer,inner;
@@ -111,9 +126,24 @@ inline ActivePictureEvidence EvidenceFromMeasurement(const AnalysisLumaSource& s
             if(source.Sample(alongX?d:across,alongX?across:d,outer)&&source.Sample(alongX?inside:across,alongX?across:inside,inner)){
                 out.lumaSamples+=2;const int black=source.range==AnalysisLumaRange::Full?0:64;
                 if(outer.luma>black+48&&inner.luma>black+48)++supported[side];
+                if (measured.tintedBand[(alongX ? 0 : 1) + 2 * side]) {
+                    MatteChromaVotes votes;
+                    votes.Add(outer.chromaU, outer.chromaV);
+                    votes.Add(inner.chromaU, inner.chromaV);
+                    if (votes.Supported(2)) {
+                        AnalysisLumaSample deep;
+                        const int depth = side ? extent - 17 : 16;
+                        if (source.Sample(alongX ? depth : across, alongX ? across : depth, deep)) {
+                            votes.Add(deep.chromaU, deep.chromaV);
+                            colored[side] += votes.Supported(3);
+                            out.chromaSamples += 3;
+                        }
+                    }
+                }
             }
         }
-        if(supported[0]>=7&&supported[1]>=7){e.state=ActivePictureAxisState::FULL_EXTENT_SUPPORTED;e.reason=ActivePictureAxisReason::FULL_EXTENT_SUPPORTED;}
+        e.colorAtRasterEdges = (colored[0] >= 7) | ((colored[1] >= 7) << 1);
+        if(e.colorAtRasterEdges == 3 || (supported[0]>=7&&supported[1]>=7)){e.state=ActivePictureAxisState::FULL_EXTENT_SUPPORTED;e.reason=ActivePictureAxisReason::FULL_EXTENT_SUPPORTED;}
         return e;
     };
     out.axisEvidence.horizontal=axis(horizontal,true);out.axisEvidence.vertical=axis(vertical,false);
@@ -135,13 +165,16 @@ inline ActivePictureEvidence EvidenceFromMeasurement(const AnalysisLumaSource& s
 // An interrupted nomination leaves geometry unavailable for this source. The
 // legacy scan can misclassify lifted bars as full raster when it follows a
 // timeout. Completed ambiguity can still use its independent current pixels.
-inline ActivePictureEvidence CurrentFallback(const AnalysisLumaSource& source,const Result& result){
+inline ActivePictureEvidence CurrentFallback(const AnalysisLumaSource& source,const Result& result,
+    const AnalysisEvaluationBudget* budget = nullptr){
     if(result.budgetExhausted){
         ActivePictureEvidence unavailable;
         unavailable.reason="experimental measurement budget exhausted";
         return unavailable;
     }
-    auto evidence=ExtractActivePictureEvidence(source);
+    const bool inspectColor = result.complete && std::any_of(std::begin(result.tintedBand),
+        std::end(result.tintedBand), [](bool tinted) { return tinted; });
+    auto evidence = ExtractActivePictureEvidence(source, inspectColor ? budget : nullptr, inspectColor);
     const auto& b=evidence.trustedBounds;
     if(evidence.classification==ActivePictureClassification::BAR_CROP_TRUSTED){
         const int black=source.range==AnalysisLumaRange::Limited?64:0;
@@ -162,12 +195,52 @@ inline ActivePictureEvidence CurrentFallback(const AnalysisLumaSource& source,co
         };
         const bool horizontal=b.left>0 || b.right<source.width;
         const bool vertical=b.top>0 || b.bottom<source.height;
-        if((horizontal && ((result.complete && result.exteriorPictureConflict[0]) ||
-                          contradictsMatte(evidence.left,evidence.right))) ||
-           (vertical && ((result.complete && result.exteriorPictureConflict[1]) ||
-                        contradictsMatte(evidence.top,evidence.bottom)))){
+        // A color conflict in a deep nomination cannot veto a different,
+        // independently verified pair of thin neutral bars wholly outside
+        // the first disputed depth. Compare each side in native pixels.
+        auto conflictsWithCrop = [&](int axis, const ActivePictureEdgeEvidence& first,
+            const ActivePictureEdgeEvidence& last) {
+            if (contradictsMatte(first, last)) return true;
+            if (!result.complete || !result.exteriorPictureConflict[axis]) return false;
+            if (!result.tintedBand[axis] && !result.tintedBand[axis + 2]) return true;
+            return !first.trusted || !last.trusted ||
+                first.barPixels > result.edges[axis].depth / 8 ||
+                last.barPixels > result.edges[axis + 2].depth / 8;
+        };
+        if ((horizontal && conflictsWithCrop(0, evidence.left, evidence.right)) ||
+            (vertical && conflictsWithCrop(1, evidence.top, evidence.bottom))) {
             evidence={};
             evidence.reason="current exterior evidence contradicts fallback crop";
+        } else if (inspectColor) {
+            // A second, thinner bar pair can be genuine. Verify that the
+            // picture immediately inside it is the colored field on this frame.
+            auto confirmInnerColor = [&](int axis, int start, int end, int acrossStart, int acrossEnd) {
+                if (!result.tintedBand[axis] || !result.tintedBand[axis + 2] || end - start < 34)
+                    return false;
+                for (int side = 0; side < 2; ++side) {
+                    CheckAnalysisEvaluationBudget(budget);
+                    MatteChromaVotes field;
+                    for (int lane = 0; lane < 9; ++lane) {
+                        const int across = acrossStart + (lane + 1) * (acrossEnd - acrossStart) / 10;
+                        MatteChromaVotes strip;
+                        for (int depth : {0, 4, 16}) {
+                            const int p = side ? end - 1 - depth : start + depth;
+                            AnalysisLumaSample sample;
+                            if (!source.Sample(axis ? across : p, axis ? p : across, sample))
+                                return false;
+                            strip.Add(sample.chromaU, sample.chromaV);
+                            ++evidence.chromaSamples;
+                        }
+                        field.AddSupport(strip, 3);
+                    }
+                    if (!field.Supported(7)) return false;
+                }
+                return true;
+            };
+            if (horizontal && evidence.left.trusted && evidence.right.trusted)
+                evidence.axisEvidence.horizontal.colorInsideBarPair = confirmInnerColor(0, b.left, b.right, b.top, b.bottom);
+            if (vertical && evidence.top.trusted && evidence.bottom.trusted)
+                evidence.axisEvidence.vertical.colorInsideBarPair = confirmInnerColor(1, b.top, b.bottom, b.left, b.right);
         }
     }
     return evidence;
@@ -196,7 +269,19 @@ inline ActivePictureEvidence MeasureActiveTrial(const AnalysisLumaSource& source
     const bool applied=evidence.available;
     // Unknown, missing work and sparse full-extent guesses gain no new authority.
     // Use the existing CURRENT-frame detector, not old crop/picture pixels.
-    if(!applied)evidence=CurrentFallback(source,result);
+    if (!applied) {
+        auto deadline = start + std::chrono::milliseconds(ActiveMeasurementBudgetMilliseconds);
+        auto expired = [](void* context) {
+            return Clock::now() >= *static_cast<const Clock::time_point*>(context);
+        };
+        AnalysisEvaluationBudget budget(expired, &deadline);
+        try {
+            evidence = CurrentFallback(source, result, &budget);
+        } catch (const AnalysisEvaluationCancelled&) {
+            evidence = {};
+            evidence.reason = "color verification budget exhausted";
+        }
+    }
     static thread_local uint64_t nextLogMs=0;
     static thread_local bool previousApplied=false;
     if(nowMs>=nextLogMs||applied!=previousApplied){

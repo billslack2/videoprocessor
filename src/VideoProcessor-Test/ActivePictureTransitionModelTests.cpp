@@ -84,6 +84,26 @@ namespace VideoProcessorTest
 	TEST_CLASS(ActivePictureTransitionModelTests)
 	{
 	public:
+		TEST_METHOD(VerifiedThinTopPaddingReleasesInsetOnCurrentObservation)
+		{
+			ActivePictureTransitionModel model;
+			auto frame = Establish(model, LoggedScopeBounds());
+			ActivePictureBounds pad{0,10,3840,2160,3840,2160,3840.0/2150,
+				ActivePictureBounds::BarAxes::TOP_BOTTOM};
+			ActivePictureObservation candidate{pad,frame++,true,ActivePictureClassification::BAR_CROP_TRUSTED,60};
+			candidate.axisEvidence.vertical.state = ActivePictureAxisState::TRUSTED_BARS;
+			candidate.axisEvidence.currentInsetPerimeterMeasured = true;
+			Assert::IsFalse(model.Observe(candidate).publish);
+			candidate.bounds.measuredPerimeter = {0,10,3840,2160,3840,2160};
+			candidate.bounds.top = 14;
+			candidate.frameNumber = frame++;
+			Assert::IsFalse(model.Observe(candidate).publish);
+			candidate.bounds.top = 10;
+			candidate.frameNumber = frame++;
+			const auto recovered = model.Observe(candidate);
+			Assert::IsTrue(recovered.publish && recovered.bounds.SameRectangleAndAxes(pad));
+		}
+
 		TEST_METHOD(EstablishedAspectRejectsScopeFamilyDriftInBothDirections)
 		{
 			const ActivePictureBounds wide = {0,280,3840,1880,3840,2160,

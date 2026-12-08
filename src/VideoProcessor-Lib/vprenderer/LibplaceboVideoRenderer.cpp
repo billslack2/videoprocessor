@@ -12757,6 +12757,8 @@ struct LibplaceboVideoRenderer::Impl
 			}
 			if (transition.clearTransition)
 			{
+                if (transition.withdrewColoredMatte)
+                    submittedNativeScopeAnchor = {};
 				nlsGeometryAvailable = false;
 				nlsTransitionWithdrawn = true;
 				nlsGeometry = {};
@@ -13040,6 +13042,7 @@ struct LibplaceboVideoRenderer::Impl
 				AlphaSourceCrop::IsPixelSafeCropReaffirmation(nlsGeometry,
 					evidence.trustedBounds, retentionEvidence.excludedBandsPixelSafe);
 			if (nlsGeometryAvailable && evidence.available &&
+				AlphaSourceCrop::CanReaffirmPublishedBarGeometry(nlsGeometryClassification, nlsGeometry) &&
 				AlphaSourceCrop::SparseTransitionMayReaffirmOwnedCrop(nlsGeometry, nlsGeometryOrigin, evidence) &&
 				evidence.classification ==
 					ActivePictureClassification::BAR_CROP_TRUSTED &&
