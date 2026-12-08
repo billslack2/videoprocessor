@@ -138,6 +138,7 @@ private:
 	bool m_requestedShaderApplied = false;
 	double m_appliedShaderAspectRatio = 0.0;
 	uint64_t m_appliedActivePictureGeneration = 0;
+	MadVRActivePictureGeometry m_appliedNlsGeometry;
 	MadVRNlsSourceGeometryState m_madVRNlsGeometry;
 	uint64_t m_rendererGeneration = 0;
 	uint64_t m_viewportGeneration = 0;

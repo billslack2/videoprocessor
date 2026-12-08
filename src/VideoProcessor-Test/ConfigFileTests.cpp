@@ -5321,10 +5321,15 @@ namespace VideoProcessorTest
 			Assert::IsTrue(config.TryGetString(
 				"shader.nls.standard", "stage", value));
 			Assert::AreEqual("pre_resize", value.c_str(),
-				L"Bundled madVR NLS must run before madVR enlarges the presentation surface");
+				L"Keep the bundled GLSL shader at its original stage");
 			Assert::IsTrue(config.TryGetString(
 				"shader.nls.standard", "order", value));
 			Assert::AreEqual("10", value.c_str());
+			for (const char* profile : { "shader.nls.standard", "shader.nls.protected" })
+			{
+				Assert::IsTrue(config.TryGetString(profile, "hlsl_file", value));
+				Assert::AreEqual("NLS-post.hlsl", value.c_str());
+			}
 			Assert::IsTrue(config.TryGetString("shader.standard", "type", value));
 			Assert::AreEqual("multi", value.c_str());
 			const std::pair<const char*, const char*> standardShaders[] = {

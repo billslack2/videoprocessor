@@ -95,6 +95,7 @@ public:
 
 	// Returns the presentation aspect ratio requested by the currently selected
 	// runtime rule. False means retain the source's native aspect ratio.
+	static bool NativeFitTrial();
 	static bool GetRuntimeOutputAspectRatio(unsigned long& aspectX,
 		unsigned long& aspectY);
 

@@ -17,6 +17,8 @@
 #include <AspectRatio.h>
 #include <ActivePictureTransitionModel.h>
 #include <microsoft_directshow/MadVRExternalPixelShaders.h>
+#include <microsoft_directshow/MadVRRuntimeInterfaces.h>
+#include <microsoft_directshow/video_renderers/MadVROsdRefresh.h>
 
 #include <d3dcompiler.h>
 #include <d3d9.h>
@@ -1464,6 +1466,14 @@ ShaderRule LoadTargetRule(const ConfigFile& config, const std::string& name,
 		return rule;
 	}
 	rule.filename = ConfigFile::Trim(filename);
+	if (backend == ShaderRendererBackend::MADVR && rule.nls &&
+		(ConfigFile::NormalizeName(rule.filename) == "nls.hlsl" ||
+		 ConfigFile::NormalizeName(rule.filename) == "nls-post.hlsl"))
+	{
+		// Existing built-in profiles name the original pre-resize shader.
+		rule.filename = "NLS-post.hlsl";
+		stage = "post_resize";
+	}
 	rule.sourceBackend = backend == ShaderRendererBackend::MADVR ?
 		ShaderSourceBackend::MADVR : ShaderSourceBackend::LIBPLACEBO;
 	const std::filesystem::path path = ResolveShaderPath(rule.filename);
@@ -2026,8 +2036,8 @@ bool ResolveNlsRuleForFrame(ShaderRule& rule,
 			static_cast<unsigned long long>(runtime.rendererGeneration));
 		return true;
 	}
-	outputAspectX = plan.aspectX;
-	outputAspectY = plan.aspectY;
+	outputAspectX = MadVRShaderLoader::NativeFitTrial() ? 0 : plan.aspectX;
+	outputAspectY = MadVRShaderLoader::NativeFitTrial() ? 0 : plan.aspectY;
 	if (activeAspect <= 0.0 || !videoState.displayMode)
 		return true;
 
@@ -2080,7 +2090,7 @@ bool ResolveNlsRuleForFrame(ShaderRule& rule,
 }
 
 
-void ApplyShaderEntries(IBaseFilter* renderer, const std::vector<ShaderEntry>& preScale,
+void ApplyShaderEntries(IBaseFilter* renderer, std::vector<ShaderEntry> preScale,
 	const std::vector<ShaderEntry>& postScale, const std::string& defaultProfile,
 	MadVRShaderSelection& selection)
 {
@@ -2097,6 +2107,30 @@ void ApplyShaderEntries(IBaseFilter* renderer, const std::vector<ShaderEntry>& p
 	// unavoidable visible mutation window begins after all fallible preparation.
 	const uint64_t rendererGeneration =
 		g_runtimeState.GetSnapshot().rendererGeneration;
+	wchar_t trialMode[16]{};
+	GetEnvironmentVariableW(L"VP_TRIAL_MADVR_NLS", trialMode, _countof(trialMode));
+	const bool zoomTrial = wcscmp(trialMode, L"zoom") == 0;
+	const bool scopeTrial = MadVRShaderLoader::NativeFitTrial() || zoomTrial || wcscmp(trialMode, L"stretch") == 0;
+	const auto isTrialShader = [](const auto& entry) {
+		return entry.path.filename() == L"NLS-input-size.hlsl" || entry.path.filename() == L"NLS-post.hlsl";
+	};
+	const auto trial = std::find_if(preScale.begin(), preScale.end(), isTrialShader);
+	const bool postTrial = std::any_of(postScale.begin(), postScale.end(), isTrialShader);
+	double screenAspect = 0.0;
+	if (scopeTrial && (trial != preScale.end() || postTrial))
+	{
+		CComQIPtr<IMadVRInfo> info(renderer);
+		RECT visible{};
+		if (!info || info->GetRect("fullscreenRect", &visible) != S_OK ||
+			visible.right <= visible.left || visible.bottom <= visible.top)
+		{
+			DebugLog::Log("Scope trial: waiting for madVR visible rectangle");
+			return;
+		}
+		screenAspect = double(visible.right - visible.left) / (visible.bottom - visible.top);
+		if (trial != preScale.end())
+			trial->parameters["trial_target"] = std::to_string(screenAspect);
+	}
 	PreparedShaderStage desiredPre;
 	PreparedShaderStage desiredPost;
 	if (!PrepareStage(preScale, "pre-resize", defaultProfile, false,
@@ -2171,6 +2205,25 @@ void ApplyShaderEntries(IBaseFilter* renderer, const std::vector<ShaderEntry>& p
 		selection.activeShaders = desiredPre.activeShaders;
 		selection.activeShaders.insert(selection.activeShaders.end(),
 			desiredPost.activeShaders.begin(), desiredPost.activeShaders.end());
+	}
+	if (scopeTrial && succeeded && (plan.Any() || !previous.preScale.known))
+	{
+		const bool wasActive = std::any_of(previous.preScale.prepared.entries.begin(),
+			previous.preScale.prepared.entries.end(), isTrialShader) ||
+			std::any_of(previous.postScale.prepared.entries.begin(), previous.postScale.prepared.entries.end(), isTrialShader);
+		const bool active = postTrial || trial != preScale.end();
+		if (active || wasActive || (MadVRShaderLoader::NativeFitTrial() && !previous.preScale.known))
+		{
+			CComQIPtr<IMadVRCommand> command(renderer);
+			wchar_t mode[16]{};
+			wcscpy_s(mode, active ? (zoomTrial ? L"touchInside" : L"stretch") : (MadVRShaderLoader::NativeFitTrial() ? L"touchInside" : L"autoDetect"));
+			const double zoomX = active && zoomTrial ? screenAspect / (16.0 / 9.0) : 1.0;
+			const HRESULT modeHr = command ? command->SendCommandString("setZoomMode", mode) : E_NOINTERFACE;
+			const HRESULT xHr = command ? command->SendCommandDouble("setZoomFactorX", zoomX) : E_NOINTERFACE;
+			const HRESULT yHr = command ? command->SendCommandDouble("setZoomFactorY", 1.0) : E_NOINTERFACE;
+			DebugLog::Log("Scope trial: active=%d mode=%ls screen=%.6f x=%.6f results=%08lx/%08lx/%08lx",
+				active, mode, screenAspect, zoomX, modeHr, xHr, yHr);
+		}
 	}
 	const auto transitionFinished = std::chrono::steady_clock::now();
 	DebugLog::Log(
@@ -2612,6 +2665,16 @@ MadVRShaderSelection MadVRShaderLoader::ApplyConfiguredShaderRule(IBaseFilter* r
 	return ApplyConfiguredShaders(renderer, videoState);
 }
 
+bool MadVRShaderLoader::NativeFitTrial()
+{
+	static const bool enabled = [] {
+		wchar_t value[16]{};
+		GetEnvironmentVariableW(L"VP_TRIAL_MADVR_NLS", value, _countof(value));
+		return value[0] == 0 || wcscmp(value, L"nativeFit") == 0;
+	}();
+	return enabled;
+}
+
 bool MadVRShaderLoader::GetRuntimeOutputAspectRatio(unsigned long& aspectX,
 	unsigned long& aspectY)
 {
@@ -2648,8 +2711,8 @@ bool MadVRShaderLoader::GetRuntimeOutputAspectRatio(unsigned long& aspectX,
 				const MadVRNlsPresentationPlan plan =
 					ResolveMadVRNlsPresentationPlan(
 						decision, runtime.activeGeometry);
-				ruleX = plan.aspectX;
-				ruleY = plan.aspectY;
+				ruleX = NativeFitTrial() ? 0 : plan.aspectX;
+				ruleY = NativeFitTrial() ? 0 : plan.aspectY;
 			}
 			else
 			{
