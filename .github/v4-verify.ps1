@@ -6,12 +6,13 @@ try {
     New-Item -ItemType Directory -Path $qaTemp -Force | Out-Null
     $env:TEMP = $qaTemp
     $env:TMP = $qaTemp
-    $env:LOCALAPPDATA = [Environment]::GetFolderPath('LocalApplicationData')
-    $env:APPDATA = [Environment]::GetFolderPath('ApplicationData')
+    $env:USERPROFILE = [Environment]::GetFolderPath('UserProfile')
+    $env:LOCALAPPDATA = Join-Path $env:USERPROFILE 'AppData\Local'
+    $env:APPDATA = Join-Path $env:USERPROFILE 'AppData\Roaming'
     $env:USERPROFILE = [Environment]::GetFolderPath('UserProfile')
     Write-Host "QA user $([Environment]::UserName), profile $env:USERPROFILE, temp $env:TEMP"
     $setup = (Get-ChildItem "$qa\VideoProcessorSetup-*.exe").FullName
-    $dest = Join-Path $env:LOCALAPPDATA 'VP-release-test'
+    $dest = Join-Path $qa 'InstalledVP'
     function Run-Setup([string]$label) {
         $proc = Start-Process $setup -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',"/DIR=`"$dest`"","/LOG=`"$qa\$label.log`"") -WindowStyle Hidden -PassThru -Wait
         if ($proc.ExitCode) { throw "$label returned $($proc.ExitCode)" }
