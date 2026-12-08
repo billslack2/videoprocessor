@@ -1,0 +1,47 @@
+name: madVR NLS v4 installer qualification
+on:
+  push:
+    branches: [qa/madvr-nls-v4-installer]
+permissions:
+  contents: read
+jobs:
+  installer:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download and verify the exact installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $qa = 'C:\vp-release-qa'
+          New-Item -ItemType Directory -Path $qa
+          gh release download 2.0-beta-rc1-madvr-nls-v4-post-resize -p '*.exe' -D $qa
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $installer = Get-Item "$qa\VideoProcessorSetup-2.0.0-rc1-madvr-nls-4-111e68d8e7b6.exe"
+          if ((Get-FileHash $installer).Hash -ne '1C67A6EA374DB303E713A41B2890F789791B6B5421DBCA59C8EB992B75FE79CC') { throw 'Unexpected installer digest' }
+      - name: Run fresh install, repair, uninstall and helper tests as a standard user
+        run: |
+          $qa = 'C:\vp-release-qa'
+          $name = 'VpReleaseTester'
+          $password = [guid]::NewGuid().ToString('N') + 'aA!2'
+          New-LocalUser -Name $name -Password (ConvertTo-SecureString $password -AsPlainText -Force)
+          $account = "$env:COMPUTERNAME\$name"
+          Copy-Item tools -Destination $qa -Recurse
+          New-Item -ItemType Directory -Path "$qa\src"
+          Copy-Item src/VideoProcessor-InstallSupport "$qa\src" -Recurse
+          Copy-Item .github/v4-verify.ps1 $qa
+          icacls $qa /grant "${account}:(OI)(CI)M"
+          if ($LASTEXITCODE) { throw 'QA directory permission failed' }
+          $action = New-ScheduledTaskAction -Execute (Get-Command pwsh).Source -Argument '-NoProfile -File C:\vp-release-qa\v4-verify.ps1' -WorkingDirectory $qa
+          Register-ScheduledTask -TaskName VPReleaseTest -Action $action -User $account -Password $password -RunLevel Limited | Out-Null
+          Start-ScheduledTask VPReleaseTest
+          Start-Sleep -Seconds 3
+          while ((Get-ScheduledTask VPReleaseTest).State -eq 'Running') { Start-Sleep -Seconds 3 }
+          Get-Content "$qa\qa.log" -Tail 85
+          if ((Get-ScheduledTaskInfo VPReleaseTest).LastTaskResult -ne 0 -or !(Test-Path "$qa\passed")) {
+            Get-ChildItem $qa -Filter '*.log' | ForEach-Object { Get-Content $_ -Tail 8 }
+            throw 'Standard-user installer qualification failed'
+          }
