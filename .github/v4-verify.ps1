@@ -36,7 +36,8 @@ try {
     $saved = (Get-FileHash "$dest\VideoProcessor.cfg").Hash
     Run-Setup 'repair'
     if ((Get-FileHash "$dest\VideoProcessor.cfg").Hash -ne $saved) { throw 'Repair changed user settings' }
-    $uninstaller = (Get-ChildItem $dest -Recurse -Filter 'unins*.exe' | Select-Object -First 1).FullName
+    $registration = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{42D852F1-70E9-43ED-8739-D61752106D59}_is1'
+    $uninstaller = $registration.UninstallString.Trim('"')
     $p = Start-Process $uninstaller -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/LOG=`"$qa\uninstall.log`"") -WindowStyle Hidden -PassThru -Wait
     if ($p.ExitCode -or (Test-Path "$dest\VideoProcessor.exe") -or (Get-FileHash "$dest\VideoProcessor.cfg").Hash -ne $saved) { throw 'Uninstall or configuration preservation failed' }
     & "$qa\tools\test_installer_support.ps1"
