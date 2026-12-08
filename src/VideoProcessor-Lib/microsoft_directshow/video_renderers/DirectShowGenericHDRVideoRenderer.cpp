@@ -831,8 +831,23 @@ bool DirectShowGenericHDRVideoRenderer::ResolveNlsSourceRectangle(
 		m_videoState->displayMode->FrameWidth() : 0;
 	const int height = m_videoState && m_videoState->displayMode ?
 		m_videoState->displayMode->FrameHeight() : 0;
+	if (MadVRShaderLoader::NativeFitTrial() && info)
+	{
+		RECT visible{};
+		if (info->GetRect("fullscreenRect", &visible) == S_OK &&
+			visible.right > visible.left && visible.bottom > visible.top)
+		{
+			const double target = double(visible.right - visible.left) / (visible.bottom - visible.top);
+			if (std::abs(target - m_nlsTargetAspect) > 0.0001)
+			{
+				m_nlsTargetAspect = target;
+				MadVRShaderLoader::SetRuntimeNlsTargetAspect(target);
+				m_shaderRuleApplicationPending = true;
+			}
+		}
+	}
 	const NlsSourceGeometry observed =
-		ReadMadVRNlsSourceGeometry(info, width, height);
+		ReadMadVRNlsSourceGeometry(info, width, height, MadVRShaderLoader::NativeFitTrial());
 	const bool wasUsingLastKnown = m_madVRNlsGeometry.UsingLastKnown();
 	const uint64_t generation = m_madVRNlsGeometry.Update(observed, width, height);
 	const NlsSourceGeometry& geometry = m_madVRNlsGeometry.Geometry();
@@ -1448,7 +1463,7 @@ void DirectShowGenericHDRVideoRenderer::ResolveVideoWindowPlacement(
 {
 	const DirectShowViewportPlacement placement =
 		ResolveDirectShowViewportPlacement(hostWidth, hostHeight, fullscreen,
-			m_requestedRuleUsesNlsMapping, m_nlsTargetAspect);
+			m_requestedRuleUsesNlsMapping && !MadVRShaderLoader::NativeFitTrial(), m_nlsTargetAspect);
 	x = placement.x;
 	y = placement.y;
 	width = placement.width;

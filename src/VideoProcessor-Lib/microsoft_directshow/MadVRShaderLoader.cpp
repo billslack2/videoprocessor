@@ -2028,8 +2028,8 @@ bool ResolveNlsRuleForFrame(ShaderRule& rule,
 			static_cast<unsigned long long>(runtime.rendererGeneration));
 		return true;
 	}
-	outputAspectX = plan.aspectX;
-	outputAspectY = plan.aspectY;
+	outputAspectX = MadVRShaderLoader::NativeFitTrial() ? 0 : plan.aspectX;
+	outputAspectY = MadVRShaderLoader::NativeFitTrial() ? 0 : plan.aspectY;
 	if (activeAspect <= 0.0 || !videoState.displayMode)
 		return true;
 
@@ -2102,7 +2102,7 @@ void ApplyShaderEntries(IBaseFilter* renderer, std::vector<ShaderEntry> preScale
 	wchar_t trialMode[16]{};
 	GetEnvironmentVariableW(L"VP_TRIAL_MADVR_NLS", trialMode, _countof(trialMode));
 	const bool zoomTrial = wcscmp(trialMode, L"zoom") == 0;
-	const bool scopeTrial = zoomTrial || wcscmp(trialMode, L"stretch") == 0;
+	const bool scopeTrial = MadVRShaderLoader::NativeFitTrial() || zoomTrial || wcscmp(trialMode, L"stretch") == 0;
 	const auto isTrialShader = [](const auto& entry) {
 		return entry.path.filename() == L"NLS-input-size.hlsl";
 	};
@@ -2196,16 +2196,16 @@ void ApplyShaderEntries(IBaseFilter* renderer, std::vector<ShaderEntry> preScale
 		selection.activeShaders.insert(selection.activeShaders.end(),
 			desiredPost.activeShaders.begin(), desiredPost.activeShaders.end());
 	}
-	if (scopeTrial && succeeded && plan.preScale)
+	if (scopeTrial && succeeded && (plan.preScale || !previous.preScale.known))
 	{
 		const bool wasActive = std::any_of(previous.preScale.prepared.entries.begin(),
 			previous.preScale.prepared.entries.end(), isTrialShader);
 		const bool active = trial != preScale.end();
-		if (active || wasActive)
+		if (active || wasActive || (MadVRShaderLoader::NativeFitTrial() && !previous.preScale.known))
 		{
 			CComQIPtr<IMadVRCommand> command(renderer);
 			wchar_t mode[16]{};
-			wcscpy_s(mode, active ? (zoomTrial ? L"touchInside" : L"stretch") : L"autoDetect");
+			wcscpy_s(mode, active ? (zoomTrial ? L"touchInside" : L"stretch") : (MadVRShaderLoader::NativeFitTrial() ? L"touchInside" : L"autoDetect"));
 			const double zoomX = active && zoomTrial ? screenAspect / (16.0 / 9.0) : 1.0;
 			const HRESULT modeHr = command ? command->SendCommandString("setZoomMode", mode) : E_NOINTERFACE;
 			const HRESULT xHr = command ? command->SendCommandDouble("setZoomFactorX", zoomX) : E_NOINTERFACE;
@@ -2654,6 +2654,16 @@ MadVRShaderSelection MadVRShaderLoader::ApplyConfiguredShaderRule(IBaseFilter* r
 	return ApplyConfiguredShaders(renderer, videoState);
 }
 
+bool MadVRShaderLoader::NativeFitTrial()
+{
+	static const bool enabled = [] {
+		wchar_t value[16]{};
+		GetEnvironmentVariableW(L"VP_TRIAL_MADVR_NLS", value, _countof(value));
+		return wcscmp(value, L"nativeFit") == 0;
+	}();
+	return enabled;
+}
+
 bool MadVRShaderLoader::GetRuntimeOutputAspectRatio(unsigned long& aspectX,
 	unsigned long& aspectY)
 {
@@ -2690,8 +2700,8 @@ bool MadVRShaderLoader::GetRuntimeOutputAspectRatio(unsigned long& aspectX,
 				const MadVRNlsPresentationPlan plan =
 					ResolveMadVRNlsPresentationPlan(
 						decision, runtime.activeGeometry);
-				ruleX = plan.aspectX;
-				ruleY = plan.aspectY;
+				ruleX = NativeFitTrial() ? 0 : plan.aspectX;
+				ruleY = NativeFitTrial() ? 0 : plan.aspectY;
 			}
 			else
 			{

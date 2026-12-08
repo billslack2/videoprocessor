@@ -11,7 +11,7 @@
 // videoCropRect is in input raster coordinates. Output rectangles and
 // arAdjustedVideoSize reflect our own output DAR and cannot measure the source.
 inline NlsSourceGeometry ReadMadVRNlsSourceGeometry(IMadVRInfo* info,
-	int rasterWidth, int rasterHeight)
+	int rasterWidth, int rasterHeight, bool allowNearFull = false)
 {
 	if (!info || rasterWidth <= 0 || rasterHeight <= 0)
 		return {};
@@ -35,7 +35,9 @@ inline NlsSourceGeometry ReadMadVRNlsSourceGeometry(IMadVRInfo* info,
 	// madVR can report the cropped extent as originalVideoSize while keeping
 	// videoCropRect offset in the input raster. A smaller origin-aligned pair
 	// is ambiguous with a different input format during graph transitions.
-	if ((crop.left > 0 || crop.top > 0) &&
+	const bool nearFull = allowNearFull && rasterWidth - crop.right <= 1 &&
+		rasterHeight - crop.bottom <= 1 && crop.left == 0 && crop.top == 0;
+	if ((crop.left > 0 || crop.top > 0 || nearFull) &&
 		before.cx == crop.right - crop.left && before.cy == crop.bottom - crop.top)
 		return source;
 	return {};
