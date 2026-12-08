@@ -1466,6 +1466,14 @@ ShaderRule LoadTargetRule(const ConfigFile& config, const std::string& name,
 		return rule;
 	}
 	rule.filename = ConfigFile::Trim(filename);
+	if (backend == ShaderRendererBackend::MADVR && rule.nls &&
+		(ConfigFile::NormalizeName(rule.filename) == "nls.hlsl" ||
+		 ConfigFile::NormalizeName(rule.filename) == "nls-post.hlsl"))
+	{
+		// Existing built-in profiles name the original pre-resize shader.
+		rule.filename = "NLS-post.hlsl";
+		stage = "post_resize";
+	}
 	rule.sourceBackend = backend == ShaderRendererBackend::MADVR ?
 		ShaderSourceBackend::MADVR : ShaderSourceBackend::LIBPLACEBO;
 	const std::filesystem::path path = ResolveShaderPath(rule.filename);
@@ -2662,7 +2670,7 @@ bool MadVRShaderLoader::NativeFitTrial()
 	static const bool enabled = [] {
 		wchar_t value[16]{};
 		GetEnvironmentVariableW(L"VP_TRIAL_MADVR_NLS", value, _countof(value));
-		return wcscmp(value, L"nativeFit") == 0;
+		return value[0] == 0 || wcscmp(value, L"nativeFit") == 0;
 	}();
 	return enabled;
 }
