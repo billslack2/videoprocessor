@@ -28,6 +28,7 @@ jobs:
           $name = 'VpReleaseTester'
           $password = [guid]::NewGuid().ToString('N') + 'aA!2'
           New-LocalUser -Name $name -Password (ConvertTo-SecureString $password -AsPlainText -Force)
+          if (!(Get-LocalGroupMember Users | Where-Object Name -eq "$env:COMPUTERNAME\$name")) { Add-LocalGroupMember -Group Users -Member $name }
           $account = "$env:COMPUTERNAME\$name"
           Copy-Item tools -Destination $qa -Recurse
           New-Item -ItemType Directory -Path "$qa\src"
@@ -38,9 +39,11 @@ jobs:
           $action = New-ScheduledTaskAction -Execute (Get-Command pwsh).Source -Argument '-NoProfile -File C:\vp-release-qa\v4-verify.ps1' -WorkingDirectory $qa
           Register-ScheduledTask -TaskName VPReleaseTest -Action $action -User $account -Password $password -RunLevel Limited | Out-Null
           Start-ScheduledTask VPReleaseTest
-          Start-Sleep -Seconds 3
-          while ((Get-ScheduledTask VPReleaseTest).State -eq 'Running') { Start-Sleep -Seconds 3 }
-          Get-Content "$qa\qa.log" -Tail 85
+          Start-Sleep -Seconds 12
+          while ((Get-ScheduledTask VPReleaseTest).State -in @('Queued', 'Running')) { Start-Sleep -Seconds 3 }
+          Get-ScheduledTaskInfo VPReleaseTest | Format-List *
+          Get-ScheduledTaskInfo VPReleaseTest | Format-List LastRunTime,LastTaskResult
+          Get-Content "$qa\qa.log" -Tail 85 -ErrorAction SilentlyContinue
           if ((Get-ScheduledTaskInfo VPReleaseTest).LastTaskResult -ne 0 -or !(Test-Path "$qa\passed")) {
             Get-ChildItem $qa -Filter '*.log' | ForEach-Object { Get-Content $_ -Tail 8 }
             throw 'Standard-user installer qualification failed'
