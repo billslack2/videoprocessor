@@ -18,7 +18,7 @@ jobs:
         run: |
           $qa = 'C:\vp-release-qa'
           New-Item -ItemType Directory -Path $qa
-          gh release download 2.0-beta-rc1-madvr-nls-v4-post-resize -p '*.exe' -D $qa
+          curl.exe -fLsS -H "Authorization: Bearer $env:GH_TOKEN" -H "Accept: application/octet-stream" https://api.github.com/repos/billslack2/videoprocessor/releases/assets/848751827 -o "$qa\VideoProcessorSetup-2.0.0-rc1-madvr-nls-4-111e68d8e7b6.exe"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $installer = Get-Item "$qa\VideoProcessorSetup-2.0.0-rc1-madvr-nls-4-111e68d8e7b6.exe"
           if ((Get-FileHash $installer).Hash -ne '1C67A6EA374DB303E713A41B2890F789791B6B5421DBCA59C8EB992B75FE79CC') { throw 'Unexpected installer digest' }
