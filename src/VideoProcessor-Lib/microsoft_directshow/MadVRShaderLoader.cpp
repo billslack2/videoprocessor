@@ -2104,11 +2104,12 @@ void ApplyShaderEntries(IBaseFilter* renderer, std::vector<ShaderEntry> preScale
 	const bool zoomTrial = wcscmp(trialMode, L"zoom") == 0;
 	const bool scopeTrial = MadVRShaderLoader::NativeFitTrial() || zoomTrial || wcscmp(trialMode, L"stretch") == 0;
 	const auto isTrialShader = [](const auto& entry) {
-		return entry.path.filename() == L"NLS-input-size.hlsl";
+		return entry.path.filename() == L"NLS-input-size.hlsl" || entry.path.filename() == L"NLS-post.hlsl";
 	};
 	const auto trial = std::find_if(preScale.begin(), preScale.end(), isTrialShader);
+	const bool postTrial = std::any_of(postScale.begin(), postScale.end(), isTrialShader);
 	double screenAspect = 0.0;
-	if (scopeTrial && trial != preScale.end())
+	if (scopeTrial && (trial != preScale.end() || postTrial))
 	{
 		CComQIPtr<IMadVRInfo> info(renderer);
 		RECT visible{};
@@ -2119,7 +2120,8 @@ void ApplyShaderEntries(IBaseFilter* renderer, std::vector<ShaderEntry> preScale
 			return;
 		}
 		screenAspect = double(visible.right - visible.left) / (visible.bottom - visible.top);
-		trial->parameters["trial_target"] = std::to_string(screenAspect);
+		if (trial != preScale.end())
+			trial->parameters["trial_target"] = std::to_string(screenAspect);
 	}
 	PreparedShaderStage desiredPre;
 	PreparedShaderStage desiredPost;
@@ -2196,11 +2198,12 @@ void ApplyShaderEntries(IBaseFilter* renderer, std::vector<ShaderEntry> preScale
 		selection.activeShaders.insert(selection.activeShaders.end(),
 			desiredPost.activeShaders.begin(), desiredPost.activeShaders.end());
 	}
-	if (scopeTrial && succeeded && (plan.preScale || !previous.preScale.known))
+	if (scopeTrial && succeeded && (plan.Any() || !previous.preScale.known))
 	{
 		const bool wasActive = std::any_of(previous.preScale.prepared.entries.begin(),
-			previous.preScale.prepared.entries.end(), isTrialShader);
-		const bool active = trial != preScale.end();
+			previous.preScale.prepared.entries.end(), isTrialShader) ||
+			std::any_of(previous.postScale.prepared.entries.begin(), previous.postScale.prepared.entries.end(), isTrialShader);
+		const bool active = postTrial || trial != preScale.end();
 		if (active || wasActive || (MadVRShaderLoader::NativeFitTrial() && !previous.preScale.known))
 		{
 			CComQIPtr<IMadVRCommand> command(renderer);
