@@ -36,15 +36,11 @@ jobs:
           Copy-Item .github/v4-verify.ps1 $qa
           icacls $qa /grant "${account}:(OI)(CI)M"
           if ($LASTEXITCODE) { throw 'QA directory permission failed' }
-          $action = New-ScheduledTaskAction -Execute (Get-Command pwsh).Source -Argument '-NoProfile -File C:\vp-release-qa\v4-verify.ps1' -WorkingDirectory $qa
-          Register-ScheduledTask -TaskName VPReleaseTest -Action $action -User $account -Password $password -RunLevel Limited | Out-Null
-          Start-ScheduledTask VPReleaseTest
-          Start-Sleep -Seconds 12
-          while ((Get-ScheduledTask VPReleaseTest).State -in @('Queued', 'Running')) { Start-Sleep -Seconds 3 }
-          Get-ScheduledTaskInfo VPReleaseTest | Format-List *
-          Get-ScheduledTaskInfo VPReleaseTest | Format-List LastRunTime,LastTaskResult
+          Start-Service seclogon
+          $credential = [pscredential]::new($account, (ConvertTo-SecureString $password -AsPlainText -Force))
+          $check = Start-Process -FilePath (Get-Command pwsh).Source -ArgumentList @('-NoProfile','-File','C:\vp-release-qa\v4-verify.ps1') -Credential $credential -LoadUserProfile -WorkingDirectory $qa -WindowStyle Hidden -Wait -PassThru
           Get-Content "$qa\qa.log" -Tail 85 -ErrorAction SilentlyContinue
-          if ((Get-ScheduledTaskInfo VPReleaseTest).LastTaskResult -ne 0 -or !(Test-Path "$qa\passed")) {
+          if ($check.ExitCode -ne 0 -or !(Test-Path "$qa\passed")) {
             Get-ChildItem $qa -Filter '*.log' | ForEach-Object { Get-Content $_ -Tail 8 }
             throw 'Standard-user installer qualification failed'
           }
