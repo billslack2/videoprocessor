@@ -2,6 +2,7 @@
 #include "CppUnitTest.h"
 
 #include <vprenderer/AlphaQueuePolicy.h>
+#include <vprenderer/AlphaRecoveryHistory.h>
 #include <vprenderer/DisplayVsyncClock.h>
 #include <vprenderer/AlphaConversionTimingWindow.h>
 
@@ -461,6 +462,98 @@ namespace Tests
 				AlphaQueuePolicy::RenderStallThresholdMs(59.94), 0.01);
 			Assert::AreEqual(83.42,
 				AlphaQueuePolicy::RenderStallThresholdMs(23.976), 0.01);
+		}
+
+		TEST_METHOD(AgeRecoveryRechecksEachHeadAtThe092836Incident)
+		{
+			struct Item { double age; bool cadenceRepeat = false; };
+			// Logged endpoints, intermediate ages reconstructed at regular cadence.
+			std::deque<Item> q{{100.428},{83.745},{67.062},{50.588},{33.7},{17.0},{0.3}};
+			auto age = [](const Item& item){ return item.age; };
+			auto retire = [&] { return AlphaQueuePolicy::RecoveryDropCount(q,4,7.390,59.941137,age); };
+			Assert::AreEqual<size_t>(1,retire());
+			q[0].age = 99.999;
+			Assert::AreEqual<size_t>(0,retire());
+			q[0].age = 100.0;
+			Assert::AreEqual<size_t>(1,retire());
+			q[0].age = 118;
+			q[1].age = 101;
+			Assert::AreEqual<size_t>(2,retire());
+			q[1].cadenceRepeat = true;
+			Assert::AreEqual<size_t>(1,retire());
+			q[0].cadenceRepeat = true;
+			Assert::AreEqual<size_t>(0,retire());
+			Assert::AreEqual<size_t>(3,AlphaQueuePolicy::RecoveryDropCount(q,4,50.0,59.941137,age));
+			Assert::AreEqual<size_t>(0,AlphaQueuePolicy::RecoveryDropCount(q,7,500.0,59.941137,age));
+		}
+
+		TEST_METHOD(AgeRecoveryRespectsRateAndStartupReserve)
+		{
+			using namespace AlphaQueuePolicy;
+			struct Item { double age; bool cadenceRepeat = false; };
+			for (double hz : {23.976,24.0,25.0,29.97,30.0,50.0,59.94,60.0,120.0,144.0}) {
+				const auto limit = StaleBacklogAgeThresholdMs(hz,4);
+				std::deque<Item> q{{limit+0.1},{limit-0.1},{10},{9},{8},{7},{6}};
+				auto age = [](const Item& item){return item.age;};
+				Assert::AreEqual<size_t>(1,RecoveryDropCount(q,4,5,hz,age));
+				Assert::AreEqual<size_t>(0,RecoveryDropCount(q,TransferTarget(4,7,8),1000,hz,age));
+				Assert::AreEqual<size_t>(3,RecoveryDropCount(q,4,RenderStallThresholdMs(hz),hz,age));
+				for (auto& item:q) item.age=limit;
+				Assert::AreEqual<size_t>(3,RecoveryDropCount(q,4,5,hz,age));
+			}
+		}
+
+		TEST_METHOD(RecoveryHistoryEmitsBoundedContextAndOnlyMatchingGpuResults)
+		{
+			AlphaRecoveryHistory history;
+			std::vector<AlphaRecoveryHistory::Row> log;
+			auto emit = [&](const auto& row){log.push_back(row);};
+			for (uint64_t n=1; n<=40; ++n) {
+				AlphaRecoveryHistory::Row r{};
+				r.generation=7; r.epoch=3; r.serial=n; r.source=n+50;
+				history.Push(r,emit);
+				if (n==18) {
+					Assert::IsTrue(history.Mark(7,n,100,"gap",false));
+					Assert::IsTrue(history.Mark(7,n,100,"stale_age",true));
+				}
+				if (n==19) Assert::IsFalse(history.Mark(7,n,120,"stale_age",true));
+				if (n==22) {
+					history.Resolve(7,68,18,2.5,1.5);
+					history.Resolve(6,69,19,8,8);
+					history.Resolve(7,90,20,8,8);
+					history.Resolve(7,71,5,8,8);
+				}
+			}
+			history.Flush(emit);
+			Assert::AreEqual<size_t>(11,log.size());
+			for (size_t i=0;i<log.size();++i) {
+				Assert::AreEqual<uint64_t>(12+i,log[i].serial);
+				Assert::AreEqual<uint64_t>(18,log[i].trigger);
+				Assert::IsTrue(std::string(log[i].reason)=="stale_age");
+				Assert::AreEqual(i==6?2.5:-1.0,log[i].gpu,0.001);
+			}
+		}
+
+		TEST_METHOD(RecoveryHistoryIsolatesGenerationOutputAndSubmissionGaps)
+		{
+			AlphaRecoveryHistory history;
+			std::vector<AlphaRecoveryHistory::Row> log;
+			auto emit = [&](const auto& row){log.push_back(row);};
+			AlphaRecoveryHistory::Row r{};
+			r.generation=1; r.epoch=1; r.serial=1;
+			for (int i=0; i<3; ++i) {
+				history.Push(r,emit);
+				Assert::IsTrue(history.Mark(r.generation,r.serial,0,"gap",false));
+				++r.serial;
+				if (i==0) ++r.generation;
+				if (i==1) ++r.epoch;
+				if (i==2) ++r.serial;
+			}
+			history.Push(r,emit);
+			Assert::IsFalse(history.Mark(1,r.serial,3000,"old",true));
+			history.Flush(emit);
+			Assert::AreEqual<size_t>(3,log.size());
+			for (const auto& entry:log) Assert::AreEqual(entry.serial,entry.trigger);
 		}
 
 		TEST_METHOD(BacklogRecoveryRequiresExcessDepthAndBoundedStaleness)

@@ -27,7 +27,7 @@ public:
         signal.reset();
         reserved = false;
         waitStart = 0;
-        waitMs = 0.0;
+        waitMs = creditMs = maxLeadMs = 0.0;
         bypass = false;
         readyAt = 0;
     }
@@ -92,7 +92,8 @@ public:
         if (!Same(lease) || reserved) return false;
         const auto now = Now();
         if (result == WAIT_TIMEOUT && Ms(now - waitStart) < 20.0) return false;
-        waitMs = Ms(now - waitStart);
+        waitMs = creditMs = Ms(now - waitStart);
+        maxLeadMs = 0.0;
         waitStart = 0;
         readyAt = now;
         // A minimized or removed display must not wedge shutdown waiting for a
@@ -129,17 +130,22 @@ public:
         return hr;
     }
 
-    // A monitor-rate hold is part of slot admission. Keep it separate from
+    // A capture timestamp hold is part of slot admission. Keep it separate from
     // render cost while preserving the original end-to-end gap measurements.
-    void FinishPacing()
+    void FinishPacing(double leadMs)
     {
         if (reserved && readyAt) {
             const auto now = Now();
+            if (leadMs > maxLeadMs) maxLeadMs = leadMs;
             waitMs += Ms(now - readyAt);
             readyAt = now;
         }
     }
 
+    double CreditWaitMs() const { return creditMs; }
+    double PacingMs() const { return waitMs - creditMs; }
+    double MaxLeadMs() const { return maxLeadMs; }
+    bool Bypassed() const { return bypass; }
     double LastWaitMs() const { return waitMs; }
     int64_t ReadyAt() const { return readyAt; }
     uint64_t waitFailures = 0, busyRetries = 0;
@@ -149,5 +155,5 @@ private:
     std::atomic_bool eligible{false};
     bool reserved = false, bypass = false;
     int64_t waitStart = 0, readyAt = 0;
-    double waitMs = 0.0;
+    double waitMs = 0.0, creditMs = 0.0, maxLeadMs = 0.0;
 };

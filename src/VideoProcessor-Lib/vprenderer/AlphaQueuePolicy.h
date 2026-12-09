@@ -213,6 +213,24 @@ namespace AlphaQueuePolicy
 			oldestQueuedAgeMs >= StaleBacklogAgeThresholdMs(frameRateHz, desiredDepth);
 	}
 
+	// Inspect all heads at one fixed observation time. A single old entry
+	// cannot authorize discarding newer ones. True stalls retain the full
+	// flush, including the existing cancellation of pending repeats.
+	template<class Queue, class AgeMs>
+	size_t RecoveryDropCount(const Queue& queue, size_t target,
+		double cycleMs, double hz, AgeMs ageMs)
+	{
+		target = NormalizeDesiredDepth(target);
+		if (queue.size() <= target) return 0;
+		const size_t excess = queue.size() - target;
+		if (cycleMs >= RenderStallThresholdMs(hz)) return excess;
+		size_t n = 0;
+		while (n < excess && !queue[n].cadenceRepeat &&
+			ShouldRecoverBacklog(queue.size() - n, target, ageMs(queue[n]), cycleMs, hz))
+			++n;
+		return n;
+	}
+
 	inline bool TryParsePositiveSize(const std::string& value, size_t& parsedValue)
 	{
 		if (value.empty())

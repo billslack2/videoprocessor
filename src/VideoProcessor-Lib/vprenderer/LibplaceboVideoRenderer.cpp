@@ -47,6 +47,7 @@
 #include <microsoft_directshow/MadVRShaderLoader.h>
 #include <vprenderer/AlphaCadenceCorrectionPolicy.h>
 #include <vprenderer/AlphaQueuePolicy.h>
+#include <vprenderer/AlphaRecoveryHistory.h>
 #include "DxgiFlipQueue.h"
 #include <vprenderer/LibplaceboDisplayLut.h>
 #include <vprenderer/LibplaceboCalibrationLutPolicy.h>
@@ -4560,6 +4561,16 @@ struct LibplaceboVideoRenderer::Impl
         double captureHoldPeak=0;
         double maxSoftwareWait=0, maxAvoidedWait=0;
     } flipWindow;
+    AlphaRecoveryHistory recoveryHistory;
+
+    static void LogRecoveryRow(const AlphaRecoveryHistory::Row& r)
+    {
+        DebugLog::Log("VP recovery history: generation=%llu epoch=%llu trigger_serial=%llu reason=%s serial=%llu source=%llu frame=%llu repeat=%d timestamp=%lld submit_qpc=%lld gap_ms=%.3f credit_wait_ms=%.3f pacing_ms=%.3f max_lead_ms=%.3f bypass=%d work_ms=%.3f present_ms=%.3f gpu_ms=%.3f gpu_core_ms=%.3f fifo_after=%zu oldest_at_dequeue_ms=%.3f callback_age_ms=%.3f enqueue_age_ms=%.3f present_id=%u stats_valid=%d disjoint=%d displayed=%u sync_refresh=%u present_refresh=%u",
+            r.generation,r.epoch,r.trigger,r.reason,r.serial,r.source,r.frame,int(r.repeat),
+            r.timestamp,r.submitQpc,r.gap,r.credit,r.pacing,r.requestedHold,int(r.bypass),
+            r.work,r.swap,r.gpu,r.core,r.depth,r.oldest,r.callbackAge,r.enqueueAge,
+            r.present,int(r.stats),int(r.disjoint),r.displayed,r.sync,r.refresh);
+    }
 
     // Keep raw input identity separate from repeated outputs. The slot wait is
     // backpressure; report work after admission and callback-to-submit age too.
@@ -4567,7 +4578,6 @@ struct LibplaceboVideoRenderer::Impl
     {
         flipReporting.store(flipQueue.Active(), std::memory_order_relaxed);
         flipStatsAvailable.store(sample.available, std::memory_order_relaxed);
-        if (!flipQueue.Active()) return;
         const auto now = GetTickCount64();
         auto& w = flipWindow;
         if (!w.start || w.generation != record.generation || w.epoch != displayCadenceOutputEpoch)
@@ -4583,6 +4593,7 @@ struct LibplaceboVideoRenderer::Impl
         // Measure the two clocks independently over the same uninterrupted
         // epoch. Re-anchor after DXGI counter changes instead of treating a
         // reset as millions of missing vblanks. Pending is an estimate only.
+        bool syncBreak = sample.disjoint;
         if (sample.available && sample.syncQpc > 0 && sample.qpcFrequency > 0) {
             const uint32_t pending = record.presentId - sample.presentCount;
             if (record.presentId && sample.presentCount && pending <= appliedPresentationDepth + 1) {
@@ -4593,6 +4604,7 @@ struct LibplaceboVideoRenderer::Impl
                 const uint32_t steps = sample.syncRefreshCount - w.lastSyncRefresh;
                 if (!w.lastSync || !steps || steps > 8 || sample.syncQpc <= w.lastSync ||
                     sample.syncQpc - w.lastSync > sample.qpcFrequency / 4) {
+                    syncBreak = syncBreak || w.lastSync != 0;
                     w.firstSync = sample.syncQpc;
                     w.firstSyncRefresh = sample.syncRefreshCount;
                     w.firstCallback = 0;
@@ -4612,11 +4624,52 @@ struct LibplaceboVideoRenderer::Impl
             w.lastCallback = record.callbackQpc;
             w.lastSequence = record.sourceSequence;
         }
-        w.maxGap = (std::max)(w.maxGap,elapsed(w.previousSubmit));
+        const double gap = elapsed(w.previousSubmit);
+        const bool flipActive = flipQueue.Active();
+        const double work = flipActive && flipQueue.ReadyAt() ?
+            elapsed(flipQueue.ReadyAt()) + record.swapBlockMs : -1.0;
+        AlphaRecoveryHistory::Row row{};
+        row.generation = record.generation;
+        row.epoch = displayCadenceOutputEpoch;
+        row.serial = renderLoadSubmissionSerial;
+        row.source = record.sourceSequence;
+        row.frame = record.sourceFrameNumber;
+        row.repeat = record.cadenceRepeat;
+        row.timestamp = record.captureTimestamp;
+        row.submitQpc = record.submitQpc;
+        row.gap = gap;
+        row.credit = flipActive ? flipQueue.CreditWaitMs() : -1.0;
+        row.pacing = flipActive ? flipQueue.PacingMs() : -1.0;
+        row.requestedHold = flipActive ? flipQueue.MaxLeadMs() : -1.0;
+        row.bypass = flipActive && flipQueue.Bypassed();
+        row.work = work;
+        row.swap = record.swapBlockMs;
+        row.depth = row.repeat ? 0 : record.queueDepthAfterDequeue;
+        row.oldest = row.repeat ? -1.0 : record.oldestQueuedAgeMs;
+        row.callbackAge = row.repeat ? -1.0 : elapsed(record.callbackQpc);
+        row.enqueueAge = row.repeat ? -1.0 : elapsed(record.enqueueQpc);
+        row.present = record.presentId;
+        row.stats = sample.available;
+        row.disjoint = sample.disjoint;
+        row.displayed = sample.presentCount;
+        row.sync = sample.syncRefreshCount;
+        row.refresh = sample.presentRefreshCount;
+        recoveryHistory.Push(row, LogRecoveryRow);
+        const double budget = sample.expectedDisplayHz > 0 ? 1000.0/sample.expectedDisplayHz : 0;
+        const bool skippedSource = !row.repeat && w.lastSource && row.source > w.lastSource + 1;
+        const char* trigger = syncBreak ? "sync_break" : row.bypass ? "slot_bypass" :
+            skippedSource ? "source_gap" : budget > 0 && work > budget ? "over_budget" :
+            budget > 0 && activeSettings.presentEveryVsync && gap > 1.5*budget ? "submit_gap" : nullptr;
+        if (trigger) recoveryHistory.Mark(row.generation,row.serial,now,trigger,false);
+        if (!flipActive) {
+            w.previousSubmit = record.submitQpc;
+            if (!row.repeat) w.lastSource = row.source;
+            return;
+        }
+        w.maxGap = (std::max)(w.maxGap,gap);
         w.previousSubmit = record.submitQpc;
         w.maxSlotWait = (std::max)(w.maxSlotWait,flipQueue.LastWaitMs());
         w.maxPresent = (std::max)(w.maxPresent,record.swapBlockMs);
-        const double work = elapsed(flipQueue.ReadyAt()) + record.swapBlockMs;
         w.maxWork = (std::max)(w.maxWork,work);
         if (sample.expectedDisplayHz > 0 && work > 1000.0/sample.expectedDisplayHz) ++w.overBudget;
         if (record.cadenceRepeat) {
@@ -4671,6 +4724,7 @@ struct LibplaceboVideoRenderer::Impl
     }
     bool CreatePresentationChain(pl_d3d11_swapchain_params& params)
     {
+        recoveryHistory.Flush(LogRecoveryRow);
         flipQueue.Reset();
         flipWindow = {};
         captureClock.Reset();
@@ -6181,6 +6235,7 @@ struct LibplaceboVideoRenderer::Impl
         FlushActiveOverrun();
         if (outputTraceEnabled) outputCorrelationTrace.Flush();
         if (incidentTraceEnabled) outputIncidentTrace.Flush();
+        recoveryHistory.Flush(LogRecoveryRow);
 		if (!externalStateAbandonedForShutdown && !RetireOutput())
 			DebugLog::Log(
 				"VP Renderer retirement: final external-state restoration "
@@ -14559,6 +14614,8 @@ struct LibplaceboVideoRenderer::Impl
 				if (resolveResult ==
 					AlphaD3D11FrameGpuTimer::ResolveResult::Resolved)
 				{
+                    recoveryHistory.Resolve(gpuSample.generation, gpuSample.sourceSequence,
+                        gpuSample.submissionSerial, gpuSample.milliseconds, gpuSample.coreRenderMilliseconds);
                     if (legacyActiveWorkTrace) RecordActiveOverrunGpu(gpuSample);
                     if (smActiveTraceEnabled) {
                         SmActiveWorkTrace::GpuSample observed{};
@@ -22580,10 +22637,10 @@ releaseDriftBaseRetention =
         record.swapBlockMs = frequency.QuadPart > 0 ?
             (PerformanceCounterNow() - started) * 1000.0 / frequency.QuadPart : 0.0;
         displayVsyncClock.Submitted();
+        ++renderLoadSubmissionSerial;
         ObservePresent(record);
         LogFrameStamp(stamp,record);
         ++successfulPresentCount;
-        ++renderLoadSubmissionSerial;
         if(smActiveTraceEnabled) {
             smActiveTrace.ObserveCachedSubmit(record.generation,record.presentationEpoch,
                 renderLoadSubmissionSerial,record.submitQpc,frequency.QuadPart,GetTickCount64());
@@ -26758,7 +26815,7 @@ bool LibplaceboVideoRenderer::WaitForDisplaySlot(
             m_impl->paceTimer.Wait((std::min)(lead, int64_t(4000000)));
             renderGuard.lock();
             if (queue.Same(lease)) {
-                queue.FinishPacing();
+                queue.FinishPacing(lead / 1.0e6);
                 auto& w = m_impl->flipWindow;
                 ++w.captureHolds;
                 w.captureHoldPeak = (std::max)(w.captureHoldPeak, lead / 1.0e6);
@@ -27958,6 +28015,10 @@ void LibplaceboVideoRenderer::RenderLoop()
 					double oldestBeforeMs = 0.0;
 					double oldestAfterMs = 0.0;
 					bool recoveredBacklog = false;
+					uint64_t firstRemoved = 0, lastRemoved = 0, retainedSource = 0;
+					double lastRemovedMs = 0.0;
+					struct Removed { uint64_t source; double age; bool repeat; };
+					std::array<Removed, 8> removed;
 					{
 						std::lock_guard<std::mutex> queueGuard(m_queueMutex);
 						queueBefore = m_frameQueue.size();
@@ -27977,16 +28038,21 @@ void LibplaceboVideoRenderer::RenderLoop()
 						};
 						if (!m_frameQueue.empty())
 							oldestBeforeMs = queuedAgeMs(m_frameQueue.front());
-						recoveredBacklog = AlphaQueuePolicy::ShouldRecoverBacklog(
-							queueBefore,
-							recoveryTarget,
-							oldestBeforeMs,
-							renderCycleMs,
-							captureRateHz);
+						// A reset while rendering cannot evict entries of the new generation.
+						const size_t retire = !m_stopRequested && m_queueGeneration == frameGeneration ?
+							AlphaQueuePolicy::RecoveryDropCount(m_frameQueue, recoveryTarget,
+								renderCycleMs, captureRateHz, queuedAgeMs) : 0;
+						recoveredBacklog = retire != 0;
 						if (recoveredBacklog)
 						{
-							while (m_frameQueue.size() > recoveryTarget)
+							while (droppedFrames < retire)
 							{
+								const auto& head = m_frameQueue.front();
+								lastRemoved = head.sourceSequence;
+								lastRemovedMs = queuedAgeMs(head);
+								if (!droppedFrames) firstRemoved = lastRemoved;
+								if (droppedFrames < removed.size())
+									removed[droppedFrames] = {lastRemoved, lastRemovedMs, head.cadenceRepeat};
 								if (m_frameQueue.front().cadenceRepeat)
 									++canceledRepeats;
 								m_activePictureTimeline.MarkDiscarded(
@@ -27998,8 +28064,10 @@ void LibplaceboVideoRenderer::RenderLoop()
 								++droppedFrames;
 							}
 							queueAfter = m_frameQueue.size();
-							if (!m_frameQueue.empty())
+							if (!m_frameQueue.empty()) {
 								oldestAfterMs = queuedAgeMs(m_frameQueue.front());
+								retainedSource = m_frameQueue.front().sourceSequence;
+							}
 							m_queueDepthWindowStartNs = SteadyClockNowNs();
 							m_queueDepthWindowDequeues = 0;
 							m_queueDepthWindowHasSamples = false;
@@ -28024,7 +28092,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 							m_impl->activeNlsShaderPath.empty() ? "none" :
 							FileNameFromPath(m_impl->activeNlsShaderPath);
 						DebugLog::Log(
-							"Alpha backlog recovery: generation=%llu source=%llu trigger=%s render_cycle_ms=%.3f threshold_ms=%.3f stale_age_threshold_ms=%.3f output_draws=%d source_period_ms=%.3f queue_before=%zu target=%zu oldest_before_ms=%.3f dropped=%zu dropped_total=%llu canceled_repeats=%zu queue_after=%zu oldest_after_ms=%.3f shader=%s mapping=%s decision=flush_to_target",
+							"Alpha backlog recovery: generation=%llu source=%llu trigger=%s render_cycle_ms=%.3f threshold_ms=%.3f stale_age_threshold_ms=%.3f output_draws=%d source_period_ms=%.3f queue_before=%zu target=%zu oldest_before_ms=%.3f dropped=%zu dropped_total=%llu canceled_repeats=%zu queue_after=%zu oldest_after_ms=%.3f shader=%s mapping=%s decision=%s serial=%llu first_removed=%llu last_removed=%llu last_removed_age_ms=%.3f first_retained=%llu",
 							static_cast<unsigned long long>(frameGeneration),
 							static_cast<unsigned long long>(sourceSequence),
 							renderStall ? "render_stall" : "stale_age",
@@ -28042,7 +28110,20 @@ void LibplaceboVideoRenderer::RenderLoop()
 							queueAfter,
 							oldestAfterMs,
 							shaderName.c_str(),
-							NlsMappingModeName(m_impl->nlsDecision.mode));
+							NlsMappingModeName(m_impl->nlsDecision.mode),
+							renderStall ? "flush_to_target" : "trim_expired",
+							m_impl->renderLoadSubmissionSerial, firstRemoved, lastRemoved,
+							lastRemovedMs, retainedSource);
+						if (actuallySubmitted && m_impl->recoveryHistory.Mark(frameGeneration,
+							m_impl->renderLoadSubmissionSerial, GetTickCount64(),
+							renderStall ? "render_stall" : "stale_age", true))
+						{
+							const size_t logged = (std::min)(droppedFrames, removed.size());
+							for (size_t i = 0; i < logged; ++i)
+								DebugLog::Log("VP recovery removal: generation=%llu serial=%llu index=%zu logged=%zu dropped=%zu source=%llu age_ms=%.3f repeat=%d",
+									frameGeneration, m_impl->renderLoadSubmissionSerial, i, logged, droppedFrames,
+									removed[i].source, removed[i].age, int(removed[i].repeat));
+						}
 						m_queueChanged.notify_all();
 					}
 				}
