@@ -18,8 +18,37 @@
 #include <vector>
 
 // Simple stats data structure - no complex types that need initialization
-struct StatsData
+#include <PlaybackCounters.h>
+
+struct OsdCounters : PlaybackCountersV1
 {
+    uint64_t rendererCapturedFrames = 0;
+    uint64_t capturedDroppedFrames = 0;
+    uint64_t queueDroppedFrames = 0;
+    uint64_t sceneDetectCorrectionDrops = 0;
+    uint64_t sceneDetectCorrectionRepeats = 0;
+    uint64_t sceneDetectDetected = 0;
+
+    void Subtract(const OsdCounters& baseline)
+    {
+        // A device can restart independently of the host. Never underflow.
+        static constexpr uint64_t OsdCounters::* fields[] = {
+            &OsdCounters::rendererCapturedFrames, &OsdCounters::capturedDroppedFrames,
+            &OsdCounters::queueDroppedFrames, &OsdCounters::sceneDetectCorrectionDrops,
+            &OsdCounters::sceneDetectCorrectionRepeats, &OsdCounters::sceneDetectDetected,
+            &OsdCounters::overflowDrops, &OsdCounters::recoveryDrops,
+            &OsdCounters::longSubmissions, &OsdCounters::twoRefresh, &OsdCounters::repeatPresents
+        };
+        for (auto field : fields)
+            if (this->*field >= baseline.*field)
+                this->*field -= baseline.*field;
+    }
+};
+
+struct StatsData : OsdCounters
+{
+    bool hasPlaybackCounters = false;
+    uint64_t playbackSeconds = 0;
 	// Video format info
 	CString resolution;        // e.g., "3840x2160"
 	CString aspectRatio;       // VP Renderer detected active picture
@@ -87,14 +116,8 @@ struct StatsData
 
 	// Frame counts
 	uint64_t capturedFrames = 0;
-	uint64_t rendererCapturedFrames = 0;
-	uint64_t capturedDroppedFrames = 0;
     bool captureDeliverySupported = false;
     CaptureDeliveryStats captureDelivery;
-	uint64_t queueDroppedFrames = 0;
-	uint64_t sceneDetectCorrectionDrops = 0;
-	uint64_t sceneDetectCorrectionRepeats = 0;
-	uint64_t sceneDetectDetected = 0;
 	CString sceneDetectMode;
 	CString sceneTimingStatus;
 	bool sceneCorrectionPredictionValid = false;

@@ -96,6 +96,35 @@ public:
             VerifyNative(stats);
         }
     }
+    TEST_METHOD(PlaybackCountersResetTogetherWithoutResettingRawTelemetry)
+    {
+        auto raw = Example(true);
+        raw.hasPlaybackCounters = raw.flipActive = raw.statsAvailable = true;
+        raw.rendererCapturedFrames = 170181;
+        raw.queueDroppedFrames = 34;
+        raw.overflowDrops = 18;
+        raw.recoveryDrops = 16;
+        raw.capturedDroppedFrames = 7;
+        raw.longSubmissions = 4;
+        raw.twoRefresh = 3;
+        raw.repeatPresents = 2;
+        raw.sceneDetectCorrectionRepeats = 6;
+        auto shown = raw;
+        shown.Subtract(raw);
+        const auto rows = StatsOverlayWindow::BuildStatsRows(shown);
+        for (auto label : {L"Input frames:", L"Render dropped:", L"Capture missed:",
+            L"- Overflow:", L"- Recovery:", L"Submit gaps:", L"2-refresh gaps:", L"Frame repeats:"})
+            Assert::AreEqual(L"0", Find(rows, label).value.c_str());
+        Assert::AreEqual(uint64_t(0), shown.sceneDetectCorrectionRepeats);
+        Assert::AreEqual(uint64_t(34), raw.queueDroppedFrames);
+        VerifyNative(shown);
+        shown = raw;
+        shown.queueDroppedFrames += 3;
+        shown.capturedDroppedFrames = 1;
+        shown.Subtract(raw);
+        Assert::AreEqual(uint64_t(3), shown.queueDroppedFrames);
+        Assert::AreEqual(uint64_t(1), shown.capturedDroppedFrames);
+    }
     TEST_METHOD(CaptureUnderDeliveryIsVisibleSeparatelyFromRendererDrops)
     {
         auto stats = Example(true);
@@ -109,7 +138,7 @@ public:
         stats.queueDroppedFrames = 0;
         auto rows = StatsOverlayWindow::BuildStatsRows(stats);
         Assert::AreEqual(L"46.10 / 50.00 expected (5s)", Find(rows,L"Capture fps:").value.c_str());
-        Assert::AreEqual(L"238 total; 19 last 5s", Find(rows,L"Capture missed:").value.c_str());
+        Assert::AreEqual(L"238", Find(rows,L"Capture missed:").value.c_str());
         Assert::AreEqual(L"0", Find(rows,L"Render dropped:").value.c_str());
         Assert::AreEqual(L"RGB24 -> BGRA (lossless)", Find(rows,L"Capture packing:").value.c_str());
         VerifyNative(stats);
@@ -122,7 +151,7 @@ public:
         // Unsupported backends retain the existing counters and layout.
         stats.captureDeliverySupported = false;
         rows = StatsOverlayWindow::BuildStatsRows(stats);
-        Assert::AreEqual(L"238/0", Find(rows,L"Dropped:").value.c_str());
+        Assert::AreEqual(L"238", Find(rows,L"Capture missed:").value.c_str());
     }
     TEST_METHOD(DeckLinkCaptureStatsRenderInBothOsdPathsWithoutMagewellPackingLabel)
     {
@@ -137,7 +166,7 @@ public:
             stats.queueDroppedFrames = 2;
             const auto rows = StatsOverlayWindow::BuildStatsRows(stats);
             Assert::AreEqual(L"59.94 / 59.94 expected (5s)", Find(rows, L"Capture fps:").value.c_str());
-            Assert::AreEqual(L"23 total; 0 last 5s", Find(rows, L"Capture missed:").value.c_str());
+            Assert::AreEqual(L"23", Find(rows, L"Capture missed:").value.c_str());
             Assert::AreEqual(L"2", Find(rows, L"Render dropped:").value.c_str());
             Assert::IsTrue(std::none_of(rows.begin(), rows.end(), [](const auto& row) {
                 return row.label == L"Capture packing:" || row.label == L"Dropped:";
@@ -288,7 +317,7 @@ public:
                 Find(rows, L"GPU frame:"); Find(rows, L"10s avg/max:");
                 Find(rows, L"Source interval:"); Find(rows, L"Render budget:");
                 Find(rows, alpha ? L"Queue:" : L"Queue R/C/T:");
-                Find(rows, L"VFrames:"); Find(rows, L"Dropped:"); Find(rows, L"D/R estimate:");
+                Find(rows, L"Input frames:"); Find(rows, L"Render dropped:"); Find(rows, L"D/R estimate:");
                 if (available)
                 {
                     Assert::IsTrue(Find(rows,L"GPU frame:").value.find(L"50/120 async (10 s)") != std::wstring::npos);

@@ -4522,6 +4522,10 @@ struct LibplaceboVideoRenderer::Impl
 	pl_swapchain swapchain = nullptr;
     DxgiFlipQueue flipQueue;
     bool requestFlipQueue = false;
+    // Lifetime counters are sampled without taking the render lock. An OSD
+    // reset changes only the host's baseline, never these or the log windows.
+    std::atomic<uint64_t> longSubmissions{0}, twoRefresh{0}, repeatPresents{0};
+    std::atomic<bool> flipReporting{false}, flipStatsAvailable{false};
     struct FlipWindow {
         uint64_t generation=0, epoch=0, start=0, lastSource=0;
         uint64_t sources=0, repeats=0, skipped=0, nonadvancing=0, refreshGaps=0;
@@ -4538,6 +4542,8 @@ struct LibplaceboVideoRenderer::Impl
     // backpressure; report work after admission and callback-to-submit age too.
     void ObserveFlip(const AlphaPresentationRecord& record, const AlphaDxgiPresentationSample& sample)
     {
+        flipReporting.store(flipQueue.Active(), std::memory_order_relaxed);
+        flipStatsAvailable.store(sample.available, std::memory_order_relaxed);
         if (!flipQueue.Active()) return;
         const auto now = GetTickCount64();
         auto& w = flipWindow;
@@ -4558,7 +4564,10 @@ struct LibplaceboVideoRenderer::Impl
         const double work = elapsed(flipQueue.ReadyAt()) + record.swapBlockMs;
         w.maxWork = (std::max)(w.maxWork,work);
         if (sample.expectedDisplayHz > 0 && work > 1000.0/sample.expectedDisplayHz) ++w.overBudget;
-        if (record.cadenceRepeat) ++w.repeats;
+        if (record.cadenceRepeat) {
+            ++w.repeats;
+            repeatPresents.fetch_add(1, std::memory_order_relaxed);
+        }
         else
         {
             ++w.sources;
@@ -4573,7 +4582,10 @@ struct LibplaceboVideoRenderer::Impl
             w.high = (std::max)(w.high,record.queueDepthAfterDequeue);
         }
         if (sample.available && w.validStats && sample.presentCount-w.previousPresent==1 &&
-            sample.presentRefreshCount-w.previousRefresh==2) ++w.refreshGaps;
+            sample.presentRefreshCount-w.previousRefresh==2) {
+            ++w.refreshGaps;
+            twoRefresh.fetch_add(1, std::memory_order_relaxed);
+        }
         w.validStats = sample.available;
         w.previousPresent = sample.presentCount;
         w.previousRefresh = sample.presentRefreshCount;
@@ -21771,6 +21783,7 @@ releaseDriftBaseRetention =
 			const bool displayRefreshGap =
 				expectedMaximumRefreshes > 0 && statsPresentDelta == 1 &&
 				statsRefreshDelta > expectedMaximumRefreshes;
+			if (submitGap) longSubmissions.fetch_add(1, std::memory_order_relaxed);
 			const uint64_t pacingTraceTick = GetTickCount64();
 			if ((submitGap || displayRefreshGap) &&
 				pacingTraceTick >= nextFramePacingTraceTick)
@@ -24617,6 +24630,19 @@ bool LibplaceboVideoRenderer::GetRenderLoad(RendererRenderLoad& load) const
 	return load.supported;
 }
 
+
+bool LibplaceboVideoRenderer::GetPlaybackCounters(PlaybackCountersV1& counts) const
+{
+    if (!m_impl) return false;
+    counts.overflowDrops = m_queueCapacityDrops.load(std::memory_order_relaxed);
+    counts.recoveryDrops = m_recoveryDrops.load(std::memory_order_relaxed);
+    counts.longSubmissions = m_impl->longSubmissions.load(std::memory_order_relaxed);
+    counts.twoRefresh = m_impl->twoRefresh.load(std::memory_order_relaxed);
+    counts.repeatPresents = m_impl->repeatPresents.load(std::memory_order_relaxed);
+    counts.flipActive = m_impl->flipReporting.load(std::memory_order_relaxed);
+    counts.statsAvailable = m_impl->flipStatsAvailable.load(std::memory_order_relaxed);
+    return true;
+}
 
 bool LibplaceboVideoRenderer::GetHdrStatus(RendererHdrStatus& status) const
 {
@@ -27847,6 +27873,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 							m_droppedFrames.fetch_add(
 								droppedFrames, std::memory_order_relaxed) +
 							droppedFrames;
+						m_recoveryDrops.fetch_add(droppedFrames, std::memory_order_relaxed);
 						m_impl->ResetTimingAfterBacklogRecovery(frameGeneration);
 						m_presentationTargetTimingKnown.store(
 							false, std::memory_order_release);

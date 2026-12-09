@@ -1,5 +1,6 @@
 struct AnalysisDiagnosticRecordV1;
 #pragma once
+#include <PlaybackCounters.h>
 #include "PreparedPictureEvidence.h"
 #include "PreparedOutwardWindow.h"
 
@@ -134,6 +135,7 @@ public:
 	bool GetPresentationTimingStatus(CString& status) const override;
 	bool GetRenderLoad(RendererRenderLoad& load) const override;
 	// Reached through the plugin's HDR status export, not IRenderer.
+	bool GetPlaybackCounters(PlaybackCountersV1& counts) const;
 	bool GetHdrStatus(RendererHdrStatus& status) const;
 	void SetRenderLoadDisplayRefreshRate(double refreshRateHz) override;
 	bool SupportsNativeStatsOverlay() const override { return true; }
@@ -313,6 +315,7 @@ private:
 	std::atomic<double> m_captureToPresentationTargetMs{0.0};
 	std::atomic<uint64_t> m_droppedFrames{0};
 	std::atomic<uint64_t> m_queueCapacityDrops{0};
+	std::atomic<uint64_t> m_recoveryDrops{0};
 	std::atomic<uint64_t> m_conversionFailures{0};
 	std::atomic<size_t> m_activePictureLookaheadFrames{0};
 	uint64_t m_activePictureLookaheadLoggedGeneration = 0;

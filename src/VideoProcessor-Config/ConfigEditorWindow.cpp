@@ -10876,6 +10876,7 @@ QWidget* ConfigEditorWindow::createShortcutsPage()
         { "Toggle fullscreen", "fullscreen_toggle", "Alt+Enter" },
         { "Exit fullscreen", "fullscreen_exit", "Esc" },
         { "Toggle statistics", "toggle_stats_overlay", "Ctrl+I" },
+        { "Reset playback statistics", "reset_stats", "F12" },
         { "Screenshot", "capture_rendered_output", "Ctrl+Alt+S" },
         { "Re-apply rules", "reapply_rules", "" },
         { "Show profiles", "show_profiles", "Ctrl+Alt+I" },

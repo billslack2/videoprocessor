@@ -290,6 +290,7 @@ public:
 	void OnCommandPQSet();
 	void OnCommandAutoSet();
 	void OnCommandToggleStatsOverlay();
+	void OnCommandResetStats();
 	void OnCommandCaptureRenderedOutput();
 	void OnCommandCaptureAnalysisDiagnostics(bool includeFrames);
 	void OnCommandConfigEditor();
@@ -1053,7 +1054,9 @@ protected:
 	void UpdateTimingClockFrameOffset();
 	void RebuildRendererCombo();
 	void ClearRendererCombo();
-	void UpdateStatsOverlay();
+	void UpdateStatsOverlay(bool resetCounters = false);
+	OsdCounters m_statsBaseline;
+	ULONGLONG m_statsStarted = 0;
 	void PollAspectRatioOsd();
 	void LogMadVRPostStallResetDiagnostics(const StatsData& stats,
 		double measuredCaptureRateHz);

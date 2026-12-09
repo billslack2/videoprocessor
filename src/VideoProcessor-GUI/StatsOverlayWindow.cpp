@@ -691,7 +691,10 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
                 : CString(L"cadence unavailable");
         add(L"Render budget:", outputInterval);
     }
-    add(L"VFrames:", format(L"%llu", stats.rendererCapturedFrames));
+    gap = StatsOverlayLayout::SectionGap;
+    add(L"Stats elapsed:", format(L"%02llu:%02llu:%02llu", stats.playbackSeconds / 3600,
+        stats.playbackSeconds / 60 % 60, stats.playbackSeconds % 60));
+    add(L"Input frames:", format(L"%llu", stats.rendererCapturedFrames));
     if (stats.captureDeliverySupported)
     {
         const auto& capture = stats.captureDelivery;
@@ -700,14 +703,22 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
                 capture.expectedFps, capture.windowSeconds)
             : capture.expectedFps > 0.0 ? format(L"starting / %.2f expected", capture.expectedFps)
             : CString(L"unavailable"));
-        add(L"Capture missed:", capture.windowSeconds > 0.0
-            ? format(L"%llu total; %llu last %.0fs", stats.capturedDroppedFrames,
-                capture.recentMissedFrames, capture.windowSeconds)
-            : format(L"%llu", stats.capturedDroppedFrames));
-        add(L"Render dropped:", format(L"%llu", stats.queueDroppedFrames));
         if(capture.losslessRgb24Capture) add(L"Capture packing:",L"RGB24 -> BGRA (lossless)");
     }
-    else add(L"Dropped:", format(L"%llu/%llu", stats.capturedDroppedFrames, stats.queueDroppedFrames));
+    add(L"Capture missed:", format(L"%llu", stats.capturedDroppedFrames));
+    add(L"Render dropped:", format(L"%llu", stats.queueDroppedFrames));
+    if (stats.hasPlaybackCounters)
+    {
+        add(L"- Overflow:", format(L"%llu", stats.overflowDrops));
+        add(L"- Recovery:", format(L"%llu", stats.recoveryDrops));
+        add(L"Submit gaps:", format(L"%llu", stats.longSubmissions));
+        if (stats.flipActive)
+        {
+            add(L"2-refresh gaps:", stats.statsAvailable ? format(L"%llu", stats.twoRefresh)
+                : format(L"%llu (no signal)", stats.twoRefresh));
+            add(L"Frame repeats:", format(L"%llu", stats.repeatPresents));
+        }
+    }
     add(L"D/R estimate:", present(stats.cadenceIntervalEstimate, L"Unavailable"));
     add(L"Scene Mode:", present(stats.sceneDetectMode, L"Off"));
     CString sceneStatus;
