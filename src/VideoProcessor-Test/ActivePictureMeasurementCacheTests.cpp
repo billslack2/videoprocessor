@@ -1,4 +1,6 @@
 #include "pch.h"
+#include <vprenderer/PreparedSubtitleBars.h>
+#include <future>
 #include <vprenderer/ActivePictureMeasurementCache.h>
 #include <vprenderer/AlphaSourceCropPolicy.h>
 #include "CppUnitTest.h"
@@ -332,6 +334,78 @@ namespace VideoProcessorTest
     TEST_CLASS(ActivePictureMeasurementCacheTests)
     {
     public:
+        TEST_METHOD(BarWorkerRejectsLateOrReinterpretedEvidence)
+        {
+            OwnedMeasurementFrame frame;
+            auto queued = frame.Source();
+            auto id = Identity();
+            queued.generation = id.sourceFormatGeneration;
+            auto live = queued;
+            live.generation = id.transportGeneration;
+            ActivePictureMeasurementCache cache;
+            cache.Begin(live, id, 11, 12);
+            SubtitleBarWorker worker;
+            Assert::IsTrue(worker.StartBeforePlayback());
+            auto slot = std::make_shared<SubtitleBarWorker::Slot>();
+            std::promise<void> release;
+            auto gate = release.get_future().share();
+            Assert::IsTrue(worker.Submit(slot, id.transportGeneration, id.acceptedSequence,
+                id.acceptedSequence, [gate, queued, id] {
+                    gate.wait();
+                    return PreparedSubtitleBars::Measure(queued, id, Scope(), 11, 12, true);
+                }));
+            const auto pending = SubtitleBarWorker::Ready(slot);
+            release.set_value();
+            Assert::IsFalse(bool(pending));
+            for (int i = 0; i < 1000 && !SubtitleBarWorker::Ready(slot); ++i) Sleep(1);
+            auto result = SubtitleBarWorker::Ready(slot);
+            Assert::IsTrue(result && result->Matches(cache, Scope()));
+            auto box = Scope();
+            ++box.top;
+            Assert::IsFalse(result->Matches(cache, box));
+            cache.Begin(live, id, 11, 13);
+            Assert::IsFalse(result->Matches(cache, Scope()));
+            cache.Begin(live, id, 12, 12);
+            Assert::IsFalse(result->Matches(cache, Scope()));
+            auto next = id;
+            ++next.acceptedSequence;
+            cache.Begin(live, next, 11, 12);
+            Assert::IsFalse(result->Matches(cache, Scope()));
+            live.backingOwner = OwnedMeasurementFrame(1).pixels;
+            cache.Begin(live, id, 11, 12);
+            Assert::IsFalse(result->Matches(cache, Scope()));
+        }
+
+        TEST_METHOD(BarWorkerTracksChangingVolumeAndSideOverlays)
+        {
+            OwnedMeasurementFrame frame(1);
+            auto source = frame.Source();
+            auto id = Identity();
+            source.generation = id.sourceFormatGeneration;
+            auto box = Scope();
+            box.left = 40;
+            box.right = 280;
+            auto blank = PreparedSubtitleBars::Measure(source, id, box, 11, 12, true);
+            Assert::IsTrue(blank.complete && !blank.left && !blank.right && !blank.vertical.upper);
+            auto pixels = std::make_shared<std::vector<uint8_t>>(*frame.pixels);
+            for (int y = 8; y < 14; ++y)
+                for (int x = 80; x < 220; ++x)
+                    frame.Write(*pixels, y * frame.pitch + 2 * x, 940);
+            for (int y = 40; y < 100; ++y)
+                for (int x : { 8, 9, 307, 308 })
+                    frame.Write(*pixels, y * frame.pitch + 2 * x, 940);
+            ++id.acceptedSequence;
+            source.data = pixels->data();
+            source.backingOwner = pixels;
+            auto overlay = PreparedSubtitleBars::Measure(source, id, box, 11, 12, true);
+            Assert::IsTrue(overlay.complete && overlay.vertical.upper && !overlay.vertical.lower);
+            Assert::IsTrue(overlay.left && overlay.right && overlay.leftEdge == 8 && overlay.rightEdge == 309);
+            auto vertical = PreparedSubtitleBars::Measure(source, id, box, 11, 12, false);
+            Assert::IsTrue(vertical.complete && vertical.vertical.upper && !vertical.sidesScanned);
+            source.backingOwner.reset();
+            Assert::IsFalse(PreparedSubtitleBars::Measure(source, id, box, 11, 12, true).complete);
+        }
+
         TEST_METHOD(SingleOutputReusesRawGlobalAndArAcrossCurrentRetentionBases)
         {
             const OwnedMeasurementFrame frame;

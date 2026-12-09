@@ -8,6 +8,7 @@ struct AnalysisDiagnosticRecordV1;
 #include <StartupPresentationReadiness.h>
 #include <AnalysisFrame.h>
 #include <vprenderer/OptionalAnalysisWorker.h>
+#include <vprenderer/PreparedSubtitleBars.h>
 #include <ITimingClock.h>
 #include <VideoConversionOverride.h>
 #include <ActivePictureDecisionTimeline.h>
@@ -172,6 +173,7 @@ private:
         using OutwardWindowWorker = OptionalAnalysisWorker<OutwardWindowResult, 4>;
         struct AnalysisPayload
         {
+            std::shared_ptr<SubtitleBarWorker::Slot> bars = std::make_shared<SubtitleBarWorker::Slot>();
             std::shared_ptr<LookaheadWorker::Slot> lookahead = std::make_shared<LookaheadWorker::Slot>();
             std::shared_ptr<OutwardWindowWorker::Slot> outwardWindow;
             AlphaSourceCrop::AsyncOutwardWindowContext outwardContext;
@@ -227,7 +229,7 @@ private:
     void PrimePictureProofMeasurements(const std::vector<QueuedFrame>& frames,
         uint64_t policyGeneration, uint64_t continuityGeneration);
     void PrimeActivePictureMeasurements(const std::vector<QueuedFrame>& frames,
-        uint64_t policyGeneration, uint64_t continuityGeneration);
+        uint64_t policyGeneration, uint64_t continuityGeneration, uint64_t headSequence);
     void PrimeBufferedOutwardWindow(const std::vector<QueuedFrame>& futureFrames,
         uint64_t policyGeneration, uint64_t continuityGeneration,
         size_t& gateIndex, size_t& gateContributor, AnalysisDiagnosticRecordV1& gateTrace);

@@ -11,7 +11,7 @@ class ActivePictureMeasurementCache
 public:
     struct VerticalBarContent
     {
-        bool upper = false, lower = false;
+        bool upper = false, lower = false, incomplete = false;
         int upperTop = 0, upperBottom = 0, lowerTop = 0, lowerBottom = 0;
         int upperPeak = 0, lowerPeak = 0;
         int upperOccupiedRows = 0, lowerOccupiedRows = 0;
@@ -54,6 +54,16 @@ public:
         m_cacheable = cacheable;
     }
 
+    bool MatchesQueued(const AnalysisLumaSource& queued, const ActivePictureFrameIdentity& id,
+        uint64_t policy, uint64_t continuity) const
+    {
+        auto rebound = queued;
+        rebound.generation = m_source.generation;
+        return m_cacheable && policy == m_policyGeneration && continuity == m_continuityGeneration &&
+            SameAnalysisFrameIdentity(id, m_identity) && queued.generation == id.sourceFormatGeneration &&
+            m_source.generation == id.transportGeneration && SameSource(rebound, m_source);
+    }
+
     // Import only independent native measurements from this exact immutable
     // frame. Queued analysis uses the format generation; live analysis uses
     // the transport generation. Rebind that adapter field only after the full
@@ -63,12 +73,7 @@ public:
         const ActivePictureEvidence& picture,
         const ActivePictureArDarknessEvidence& darkness)
     {
-        auto rebound = queuedSource;
-        rebound.generation = m_source.generation;
-        if (!m_cacheable || !SameAnalysisFrameIdentity(identity, m_identity) ||
-            queuedSource.generation != identity.sourceFormatGeneration ||
-            m_source.generation != identity.transportGeneration ||
-            !SameSource(rebound, m_source))
+        if (!MatchesQueued(queuedSource, identity, m_policyGeneration, m_continuityGeneration))
         {
             ++m_statistics.workerImportRejects;
             return false;
@@ -165,6 +170,7 @@ public:
                     AnalysisLumaRowContent row;
                     if (!m_source.MeasureLumaRowContent(y, x0, x1, xStep,
                             static_cast<uint16_t>(limit), row)) {
+                        measured.incomplete = true;
                         first = last = peak = occupiedRows = 0;
                         return false;
                     }

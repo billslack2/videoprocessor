@@ -4914,6 +4914,9 @@ struct LibplaceboVideoRenderer::Impl
 	SubtitleMeasurementWorker subtitleMeasurementWorker;
     bool autoRasterIncidentActive = false;
     uint64_t lookaheadProofCancellations=0,lookaheadDiagnosticSkips=0;
+    SubtitleBarWorker barWorker;
+    bool barWorkerStarted = false;
+    uint64_t barRequests = 0, barMisses = 0, barSideMisses = 0, barLogTick = 0;
     PreparedPictureEvidenceWorker pictureProofWorker;
     LookaheadPerformanceWindow lookaheadPerformance;
     PreparedPictureEvidenceWorker::Metrics previousPictureProofMetrics;
@@ -6110,6 +6113,7 @@ struct LibplaceboVideoRenderer::Impl
 		{
             nlsPreparation.Stop();
             subtitlePipelinePreparation.Stop();
+            barWorker.Stop();
             pictureProofWorker.Stop();
             lookaheadMeasurementWorker.Stop();
             outwardWindowWorker.Stop();
@@ -7373,6 +7377,7 @@ struct LibplaceboVideoRenderer::Impl
 		const ActivePictureBounds* barAuthority,
 		uint64_t sourceSequence,
         ActivePictureMeasurementCache& pixelMeasurements,
+        const std::shared_ptr<SubtitleBarWorker::Slot>& barSlot,
 		bool forceAnalysis = false,
 		bool heldBarAnalysisAuthority = false,
 		bool* analysisScheduled = nullptr,
@@ -7485,59 +7490,29 @@ struct LibplaceboVideoRenderer::Impl
         scopeSubtitleAnalysisBounds={scopeSubtitlePictureLeft,scopeSubtitlePictureTop,
             scopeSubtitlePictureRight,scopeSubtitlePictureBottom,width,height,0.0,
             ActivePictureBounds::BarAxes::TOP_BOTTOM};
-		// This inexpensive pass deliberately avoids OCR and models. Shared crop
-		// authority supplies the bar edges; this code only finds meaningful
-		// non-black content inside those already-proven encoded bars.
-		// Sampling every third rendered frame keeps the 4K CPU cost negligible
-		// while still reacting in roughly 50-125 ms.
-		const bool subtitleAnalysisScheduled = authorityIsCurrentBars &&
-			++scopeSubtitleAnalysisFrame % 3 == 0;
-		const bool subtitleAnalysisEvaluated = authorityIsCurrentBars &&
-			(forceAnalysis || subtitleAnalysisScheduled);
-		if (analysisScheduled)
-			*analysisScheduled = subtitleAnalysisEvaluated;
-		if (subtitleAnalysisEvaluated)
-		{
-			if (forceAnalysis && !subtitleAnalysisScheduled)
-			{
-				DebugLog::Log(
-					"libplacebo scope subtitle fit: forcing immediate bar scan after retained crop became pixel-unsafe");
-			}
-			// This is intentionally fixed-capacity: no full-frame surface and no
-			// recurring heap allocation is needed to establish the black floor.
-			std::array<uint16_t, 8192> blackSamples{};
-			size_t blackSampleCount = 0;
-			auto lumaCode = [source](int x, int y)
-			{
-				AnalysisLumaSample sample;
-				return source->Sample(x, y, sample) ?
-					static_cast<int>(sample.luma) : 0;
-			};
-			auto appendBlackSample = [&blackSamples, &blackSampleCount](int value)
-			{
-				if (blackSampleCount < blackSamples.size())
-					blackSamples[blackSampleCount++] = static_cast<uint16_t>(value);
-			};
-			const int sampleStep = std::max(2, width / 256);
-			const int edgeWidth = std::max(16, width / 5);
-			const int edgeRows = std::max(3, std::min(10, height / 60));
-			for (int y = height - edgeRows; y < height; ++y)
-			{
-				for (int x = 0; x < edgeWidth; x += sampleStep)
-					appendBlackSample(lumaCode(x, y));
-				for (int x = width - edgeWidth; x < width; x += sampleStep)
-					appendBlackSample(lumaCode(x, y));
-			}
-
-			if (blackSampleCount == 0)
-				return 0.0f;
-			const size_t median = blackSampleCount / 2;
-			std::nth_element(
-				blackSamples.begin(),
-				blackSamples.begin() + median,
-				blackSamples.begin() + blackSampleCount);
-			const int blackCode = blackSamples[median];
-
+        // A missed deadline is unknown. Never retry a pixel scan on the presenter.
+        const bool due = authorityIsCurrentBars && ++scopeSubtitleAnalysisFrame % 3 == 0;
+        const bool requested = authorityIsCurrentBars && (forceAnalysis || due);
+        const auto bars = requested ? SubtitleBarWorker::Ready(barSlot) : nullptr;
+        const bool subtitleAnalysisEvaluated = bars && bars->Matches(pixelMeasurements, scopeSubtitleAnalysisBounds);
+        if (analysisScheduled) *analysisScheduled = requested;
+        if (requested)
+        {
+            ++barRequests;
+            if (!subtitleAnalysisEvaluated) ++barMisses;
+            if (due && automaticSourceCrop && (scopeSubtitlePictureLeft || scopeSubtitlePictureRight < width) &&
+                (!subtitleAnalysisEvaluated || !bars->sidesScanned)) ++barSideMisses;
+            if (now - barLogTick >= 5000)
+            {
+                barLogTick = now;
+                const auto m = barWorker.Snapshot();
+                DebugLog::Log("VP bar worker: sequence=%llu requests=%llu unavailable=%llu side_misses=%llu completed=%llu failed=%llu cancelled=%llu queued=%llu peak_ms=%.3f queue_peak_ms=%.3f",
+                    sourceSequence, barRequests, barMisses, barSideMisses, m.completed, m.failed,
+                    m.cancelled, m.queued, m.wallPeakUs / 1000.0, m.queuePeakUs / 1000.0);
+            }
+        }
+        if (subtitleAnalysisEvaluated)
+        {
 			// Subtitle fitting deliberately uses a simple, renderer-local rule:
 			// meaningful non-black content inside a confirmed encoded black bar
 			// must remain visible. It does not try to recognize glyphs, language,
@@ -7550,8 +7525,7 @@ struct LibplaceboVideoRenderer::Impl
                 const int x1 = width - x0;
                 const int xStep = std::max(1, width / 1920);
                 const int sampledColumns = std::max(1, (x1 - x0) / xStep);
-                const auto content = pixelMeasurements.SubtitleContent(
-                    scopeSubtitleAnalysisBounds, blackCode);
+                const auto& content = bars->vertical;
                 const bool upperContent = content.upper, lowerContent = content.lower;
                 const int upperContentTop = content.upperTop, upperContentBottom = content.upperBottom;
                 const int lowerContentTop = content.lowerTop, lowerContentBottom = content.lowerBottom;
@@ -7800,70 +7774,8 @@ struct LibplaceboVideoRenderer::Impl
 				(scopeSubtitlePictureLeft > 0 ||
 				 scopeSubtitlePictureRight < width))
 			{
-				const int y0 = height / 32;
-				const int y1 = height - y0;
-				const int yStep = std::max(1, height / 1080);
-				const int columnStep = std::max(1, width / 1920);
-				const int contentLimit = std::min(1023, blackCode + 32);
-				const int sampledRows = std::max(1, (y1 - y0) / yStep);
-				const int minimumContentSamples =
-					std::max(8, sampledRows / 192);
-				const int minimumContentSpan = std::max(16, height / 48);
-				const int minimumContentColumns = 2;
-				const int barInset = std::max(1, columnStep);
-
-				auto findSideContent =
-					[&](int searchLeft, int searchRight,
-						int& detectedLeft, int& detectedRight)
-					{
-						detectedLeft = width;
-						detectedRight = 0;
-						int contentColumns = 0;
-						for (int x = searchLeft; x < searchRight;
-							x += columnStep)
-						{
-							int contentSamples = 0;
-							int top = height;
-							int bottom = 0;
-							for (int y = y0; y < y1; y += yStep)
-							{
-								if (lumaCode(x, y) <= contentLimit)
-									continue;
-								++contentSamples;
-								top = std::min(top, y);
-								bottom = std::max(bottom, y);
-							}
-							if (contentSamples < minimumContentSamples ||
-								bottom - top < minimumContentSpan)
-								continue;
-							++contentColumns;
-							detectedLeft = std::min(detectedLeft, x);
-							detectedRight =
-								std::max(detectedRight, x + columnStep);
-						}
-						if (contentColumns < minimumContentColumns)
-						{
-							detectedLeft = 0;
-							detectedRight = 0;
-							return false;
-						}
-						return true;
-					};
-
-				int leftContentLeft = 0;
-				int leftContentRight = 0;
-				int rightContentLeft = 0;
-				int rightContentRight = 0;
-				const bool leftContent =
-					scopeSubtitlePictureLeft > barInset * 2 &&
-					findSideContent(barInset,
-						scopeSubtitlePictureLeft - barInset,
-						leftContentLeft, leftContentRight);
-				const bool rightContent =
-					scopeSubtitlePictureRight + barInset * 2 < width &&
-					findSideContent(scopeSubtitlePictureRight + barInset,
-						width - barInset,
-						rightContentLeft, rightContentRight);
+                const bool leftContent = bars->left, rightContent = bars->right;
+                const int leftContentLeft = bars->leftEdge, rightContentRight = bars->rightEdge;
 				if (leftContent)
 				{
 					scopeSubtitleDetectedLeft = leftContentLeft;
@@ -14694,7 +14606,8 @@ struct LibplaceboVideoRenderer::Impl
         const float subtitleShiftSourcePixels = inwardCaptionProtected ? 0.0f :
             UpdateScopeSubtitleShift(&analysisSource,
                 width, height, configuredScreenActive, subtitleBarAuthority,
-                sourceSequence, pixelMeasurements, forceSubtitleBarAnalysis,
+                sourceSequence, pixelMeasurements, analysisCache ? analysisCache->bars : nullptr,
+                forceSubtitleBarAnalysis,
                 heldBarAnalysisAuthority, &subtitleBarAnalysisScheduled,
                 &subtitleBarAnalysisCompleted, retiringTranslationFitInspection);
         subtitleSharedPicture.required=true;
@@ -23459,6 +23372,7 @@ void LibplaceboVideoRenderer::Build()
 	// driver for seconds. Build only captures an immutable construction request;
 	// RenderLoop performs the actual initialization on its own thread.
 	m_impl.reset(new Impl());
+    m_impl->barWorkerStarted = m_impl->barWorker.StartBeforePlayback();
     m_impl->startupRendererGeneration=m_callbackGeneration;
 	m_impl->displayRefreshRate.SetEventSink(
 		[this](const std::string& event, double actualRefreshRate,
@@ -25424,9 +25338,12 @@ void LibplaceboVideoRenderer::PrimeBufferedOutwardWindow(
 }
 
 void LibplaceboVideoRenderer::PrimeActivePictureMeasurements(
-    const std::vector<QueuedFrame>& frames, uint64_t policy, uint64_t continuity)
+    const std::vector<QueuedFrame>& frames, uint64_t policy, uint64_t continuity, uint64_t headSequence)
 {
     if (frames.empty()) return;
+    ActivePictureBounds prior{};
+    uint64_t phase = 0;
+    bool scanBars = false, scanSides = false;
     {
         std::unique_lock<std::mutex> guard(m_impl->renderMutex,std::try_to_lock);
         if (!guard.owns_lock() ||
@@ -25434,6 +25351,11 @@ void LibplaceboVideoRenderer::PrimeActivePictureMeasurements(
             continuity != m_impl->localBoundaryContinuityGeneration ||
             frames.front().activePictureIdentity.viewportGeneration !=
                 m_impl->renderViewportRequestSerial) return;
+        scanBars = m_impl->barWorkerStarted && m_impl->renderConfiguredScreenActive &&
+            (m_impl->automaticSourceCrop || m_impl->scopeSubtitleFit);
+        scanSides = m_impl->automaticSourceCrop;
+        prior = m_impl->scopeSubtitleAnalysisBounds;
+        phase = m_impl->scopeSubtitleAnalysisFrame;
     }
     const auto minimumSequence=frames.front().activePictureIdentity.acceptedSequence;
     const size_t limit=(std::min)(frames.size(),
@@ -25453,6 +25375,28 @@ void LibplaceboVideoRenderer::PrimeActivePictureMeasurements(
         if(!prepared.IsValid()) continue;
         const auto& slot=queued.analysis->lookahead;
         const auto ready=QueuedFrame::LookaheadWorker::Ready(slot);
+        // Prime only buffered future sources. Preserve every-third side scans,
+        // and prepare horizontal evidence for unscheduled caption onsets too.
+        const auto& barSlot = queued.analysis->bars;
+        if (scanBars && queued.activePictureIdentity.acceptedSequence > headSequence && !barSlot->pending.load(std::memory_order_acquire) &&
+            !SubtitleBarWorker::Ready(barSlot)) {
+            auto id = queued.activePictureIdentity;
+            id.analysisDomainKey = prepared.domainKey;
+            auto box = prior;
+            const auto pixels = prepared.source;
+            if (!PreparedSubtitleBars::Eligible(box, pixels.width, pixels.height) &&
+                CurrentLookaheadMeasurement(prepared, id, ready))
+                box = ready->evidence.trustedBounds;
+            const size_t advance = i + (minimumSequence == headSequence ? 1 : 2);
+            const bool sides = scanSides && (phase + advance) % 3 == 0;
+            if (PreparedSubtitleBars::Eligible(box, pixels.width, pixels.height) &&
+                ((box.top > 0 && box.bottom < pixels.height) || sides)) {
+                m_impl->barWorker.Submit(barSlot, id.transportGeneration, id.acceptedSequence,
+                    minimumSequence, [pixels,id,box,policy,continuity,sides] {
+                        return PreparedSubtitleBars::Measure(pixels,id,box,policy,continuity,sides);
+                    });
+            }
+        }
         if((ready && ready->domainKey==prepared.domainKey) ||
             slot->pending.load(std::memory_order_acquire)) continue;
         const auto identity=queued.activePictureIdentity;
@@ -27455,7 +27399,8 @@ void LibplaceboVideoRenderer::RenderLoop()
 		const auto preRenderActiveStart = SteadyClock::now();
         try {
             PrimeActivePictureMeasurements(pictureMeasurementFrames,
-                activePictureLookaheadPolicyGeneration,activePictureContinuityGeneration);
+                activePictureLookaheadPolicyGeneration,activePictureContinuityGeneration,
+                outwardPrimeHead.acceptedSequence);
         } catch(const std::exception& error) {
             DebugLog::Log("Alpha look-ahead prime: failed=%s action=continue-current-source",error.what());
         } catch(...) {
