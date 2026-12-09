@@ -50,6 +50,8 @@
 #include <vprenderer/AlphaCadenceCorrectionPolicy.h>
 #include <vprenderer/AlphaQueuePolicy.h>
 #include <vprenderer/AlphaRecoveryHistory.h>
+#include <vprenderer/VpGeometryWarmup.h>
+#include <optional>
 #include "DxgiFlipQueue.h"
 #include <vprenderer/LibplaceboDisplayLut.h>
 #include <vprenderer/LibplaceboCalibrationLutPolicy.h>
@@ -754,6 +756,36 @@ namespace
 		return *value;
 	}
 
+    // Synchronous libplacebo diagnostics scoped to the calling render thread.
+    // Do not forward debug shader source, or change the normal logging level.
+    struct ProgramSample {
+        unsigned translations=0,hits=0;
+        double compileMs=0;
+        static inline thread_local ProgramSample* current=nullptr;
+        pl_log context;
+        pl_log_level previous;
+        ProgramSample* parent;
+        explicit ProgramSample(pl_log ctx): context(ctx),previous(PL_LOG_NONE),parent(current) {
+            if(context) {
+                current=this;
+                previous=pl_log_level_update(context,PL_LOG_DEBUG);
+            }
+        }
+        ~ProgramSample() {
+            if(context) {
+                pl_log_level_update(context,previous);
+                current=parent;
+            }
+        }
+        void Observe(const char* msg) {
+            if(strstr(msg,"Using cached DXBC")) ++hits;
+            if(strncmp(msg,"Spent ",6)==0 && strstr(msg," translating ")) {
+                compileMs+=std::strtod(msg+6,nullptr);
+                if(strstr(msg,"GLSL to SPIR-V")) ++translations;
+            }
+        }
+    };
+
 	void LibplaceboLog(void* privateContext, enum pl_log_level level,
 		const char* message)
 	{
@@ -761,6 +793,11 @@ namespace
 		if (!message)
 			return;
 
+        if(ProgramSample::current) {
+            ProgramSample::current->Observe(message);
+            if(level>=PL_LOG_INFO) return;
+        }
+        if(level>=PL_LOG_DEBUG) return;
 		const char* label = "info";
 		switch (level)
 		{
@@ -4608,6 +4645,10 @@ struct LibplaceboVideoRenderer::Impl
         double captureHoldPeak=0;
         double maxSoftwareWait=0, maxAvoidedWait=0;
     } flipWindow;
+    std::array<float,8> lastProgramGeometry{};
+    bool traceGeometryReuse=false;
+    uint64_t nextGeometryTraceTick=0;
+    unsigned geometryTraceBurst=0;
     AlphaRecoveryHistory recoveryHistory;
     uint64_t nextKeptHeadLogMs = 0;
 
@@ -9022,6 +9063,78 @@ struct LibplaceboVideoRenderer::Impl
 		}
 	}
 
+    // Called only while the renderer is initializing, before it accepts
+    // capture callbacks. Never put prewarming on a live geometry change.
+    void PrepareGeometryPrograms(const VideoState& state, VideoConversionOverride conversion)
+    {
+        char disabled[2]{};
+        if (!shaderCacheEnabled || !cache || !state.displayMode || state.dolbyVisionTunnel ||
+            (GetEnvironmentVariableA("VP_DISABLE_GEOMETRY_WARMUP",disabled,sizeof(disabled))==1 && disabled[0]=='1'))
+            return;
+        const auto enc=state.videoFrameEncoding;
+        const bool planar=IsNativePlanarUpload(enc,conversion,false);
+        const bool p210=(planar && enc==VideoFrameEncoding::P210) ||
+            ((enc==VideoFrameEncoding::V210 || enc==VideoFrameEncoding::UYVY ||
+                enc==VideoFrameEncoding::HDYC) && conversion==VideoConversionOverride::VIDEOCONVERSION_NONE);
+        if (!planar && !p210) return;
+        CComPtr<IDXGISwapChain> native;
+        native.Attach(pl_d3d11_swapchain_unwrap(swapchain));
+        DXGI_SWAP_CHAIN_DESC desc{};
+        if (!native || FAILED(native->GetDesc(&desc))) return;
+        const bool ten=desc.BufferDesc.Format==DXGI_FORMAT_R10G10B10A2_UNORM;
+        if (!ten && desc.BufferDesc.Format!=DXGI_FORMAT_R8G8B8A8_UNORM) return;
+        const int w=int(state.displayMode->FrameWidth()), h=int(state.displayMode->FrameHeight());
+        const int ow=int(desc.BufferDesc.Width), oh=int(desc.BufferDesc.Height);
+        if (!ow || !oh) return;
+        const auto plan=VpGeometryWarmup::Build(w,h,ow,oh,
+            configuredScreenTarget ? configuredScreenAspect : double(ow)/oh);
+        if (!plan.count) return;
+        pl_frame src{},dst{};
+        src.repr.sys=TranslateSystem(state.colorspace);
+        src.repr.alpha=PL_ALPHA_NONE;
+        src.repr.levels=PL_COLOR_LEVELS_LIMITED;
+        src.repr.bits.sample_depth=16;
+        src.repr.bits.color_depth=10;
+        src.repr.bits.bit_shift=6;
+        src.color=TranslateColorSpace(state);
+        const bool sdr=state.eotf==EOTF::SDR;
+        if(sdr && sdrInputTransfer!=PL_COLOR_TRC_UNKNOWN) src.color.transfer=sdrInputTransfer;
+        const auto transfers=LibplaceboOutput::ResolveCalibrationTransfers(sdr,actualOutput.safeToRender,
+            displayLutParsed && displayLut,sdrAdjustGamma,LibplaceboOutput::ParseGamma(activeSettings.outputGamma),
+            LibplaceboOutput::ParseGamma(activeSettings.hdrToneMapTargetGamma),ToSdrTransfer(src.color.transfer),
+            ToSdrTransfer(ResolvedPixelTransfer(actualOutput.encoding,actualOutput.targetTransfer)),
+            LibplaceboOutput::ParseGamma(activeSettings.sdrLutInputGamma));
+        const auto effective=FromSdrTransfer(transfers.sdr.effectiveSource);
+        if (transfers.sdr.action==LibplaceboOutput::SdrGammaAction::SUPPRESS &&
+            effective!=PL_COLOR_TRC_UNKNOWN) src.color.transfer=effective;
+        LibplaceboRenderParameters::ApplySourceLuminance(sdr,src.color);
+        dst.repr.sys=PL_COLOR_SYSTEM_RGB;
+        dst.repr.levels=EncodingLevels(actualOutput.encoding);
+        dst.repr.bits.sample_depth=dst.repr.bits.color_depth=ten?10:8;
+        LibplaceboRenderParameters::ApplyDisplayBitDepth(activeSettings.displayBitDepth,dst.repr);
+        dst.color=configuredOutputColor;
+        dst.color.primaries=TargetPlPrimaries();
+        const auto transfer=FromSdrTransfer(transfers.targetTransfer);
+        if(transfer!=PL_COLOR_TRC_UNKNOWN) dst.color.transfer=transfer;
+        LibplaceboRenderParameters::ApplyTargetLuminance(sdr,float(sdrTargetNits),float(sdrBlackNits),dst.color);
+        if(displayLutParsed && displayLut) {dst.lut=displayLut;dst.lut_type=PL_LUT_NORMALIZED;}
+        const auto begin=SteadyClock::now();
+        const int initial=pl_cache_objects(cache);
+        bool warmed=false;
+        {
+            ProgramSample sample(log);
+            warmed=VpGeometryWarmup::Run(d3d11->gpu,log,cache,plan,w,h,ow,oh,!p210,
+                ten?"rgb10a2":"rgba8",src,dst,renderParams,
+                [&](const char* name,bool ok,double ms,int added,double allocation){
+                    DebugLog::Log("VP geometry warmup: case=%s ok=%d draw_ms=%.3f texture_setup_ms=%.3f cache_delta=%d translates=%u compile_ms=%.3f dxbc_hits=%u",
+                        name,int(ok),ms,allocation,added,sample.translations,sample.compileMs,sample.hits);
+                    sample.translations=sample.hits=0;sample.compileMs=0;
+                });
+        }
+        DebugLog::Log("VP geometry prepared: ok=%d input=%dx%d output=%dx%d elapsed_ms=%.3f new_objects=%d",
+            int(warmed),w,h,ow,oh,VpGeometryWarmup::Ms(begin),pl_cache_objects(cache)-initial);
+    }
+
 	void Initialize(const ConfigFile& config, HWND videoHwnd, VideoStateComPtr& state, const std::string& manualRule,
 		const std::map<std::string, std::string>& manualUnifiedProfiles,
 		VideoConversionOverride videoConversionOverride)
@@ -9334,6 +9447,8 @@ struct LibplaceboVideoRenderer::Impl
 		}
 		LoadDisplayLut(settings);
 		ConfigureRenderParams(settings, "renderer initialization");
+        try { PrepareGeometryPrograms(*state,videoConversionOverride); }
+        catch (...) { DebugLog::Log("VP geometry warmup unavailable; continuing normal initialization"); }
 
 		DebugLog::Log(
 			"libplacebo initialized: D3D11, %s upload, SDR target request=%s %.1f nits",
@@ -20720,6 +20835,24 @@ releaseDriftBaseRetention =
         nlsPreparationFailed.store(false, std::memory_order_release);
 		}
 		criticalPath.Mark();
+        const std::array<float,8> programGeometry{renderImage.crop.x0,renderImage.crop.y0,
+            renderImage.crop.x1,renderImage.crop.y1,target.crop.x0,target.crop.y0,target.crop.x1,target.crop.y1};
+        const bool geometryChanged=programGeometry!=lastProgramGeometry;
+        const bool traceGeometry=(geometryChanged || traceGeometryReuse) && shaderCacheEnabled && cache &&
+            (geometryTraceBurst<6 || GetTickCount64()>=nextGeometryTraceTick) &&
+            DebugLog::IsEnhancedLoggingEnabled();
+        lastProgramGeometry=programGeometry;
+        traceGeometryReuse=geometryChanged;
+        const int objectsBefore=traceGeometry?pl_cache_objects(cache):0;
+        std::optional<ProgramSample> programSample;
+        if(traceGeometry) programSample.emplace(log);
+        const auto threadCpu=[]() -> uint64_t {
+            FILETIME created{},exited{},kernel{},user{};
+            if(!GetThreadTimes(GetCurrentThread(),&created,&exited,&kernel,&user)) return 0;
+            return (uint64_t(kernel.dwHighDateTime)<<32)+kernel.dwLowDateTime+
+                   (uint64_t(user.dwHighDateTime)<<32)+user.dwLowDateTime;
+        };
+        const auto cpuBefore=traceGeometry?threadCpu():0;
 		const SteadyClock::time_point renderStart = SteadyClock::now();
         const auto directHdrSource=FrameHdrStatus::Source(renderImage,sourceSequence,frameDvLuminance);
 		const bool targetLutApplied =
@@ -20784,7 +20917,7 @@ releaseDriftBaseRetention =
                 SetShaderStatus("NLS: Safe fit (hook failure)");
                 assembleOverlays();
             }, [&](const pl_frame& source, const pl_frame& destination, pl_render_params& parameters) {
-                const auto drawStart=traceActiveOverrun?SteadyClock::now():SteadyClock::time_point{};
+                const auto drawStart=(traceActiveOverrun || traceGeometry)?SteadyClock::now():SteadyClock::time_point{};
                 bool drawn=false;
                 if (!outputTraceEnabled && !incidentTraceEnabled && !smCaptureDispatch && peakSweepPhase<0) {
                     drawn=temporalRenderer.Render(renderer,source,destination,parameters,pictureProcessingEpoch);
@@ -20807,7 +20940,7 @@ releaseDriftBaseRetention =
                     drawn=temporalRenderer.Render(renderer,source,destination,drawParams,pictureProcessingEpoch,
                         (outputTraceEnabled || incidentTraceEnabled || smCaptureDispatch)?&dispatchTrace:nullptr);
                 }
-                if (traceActiveOverrun)
+                if (traceActiveOverrun || traceGeometry)
                 {
                     ++drawCalls;
                     drawWallMs+=std::chrono::duration<double,std::milli>(SteadyClock::now()-drawStart).count();
@@ -20885,6 +21018,23 @@ releaseDriftBaseRetention =
 		const auto renderEnd = SteadyClock::now();
 		const double renderMs = std::chrono::duration<double, std::milli>(
 			renderEnd - renderStart).count();
+        if(programSample) {
+            const auto cpuAfter=threadCpu();
+            const auto sampleMs=programSample->compileMs;
+            const auto translates=programSample->translations, hits=programSample->hits;
+            programSample.reset();
+            const auto now=GetTickCount64();
+            if(now>=nextGeometryTraceTick || geometryTraceBurst<6 || renderMs>=10.0 || translates) {
+                if(now>=nextGeometryTraceTick) {geometryTraceBurst=0;nextGeometryTraceTick=now+1000;}
+                ++geometryTraceBurst;
+                DebugLog::Log("VP geometry draw: source=%llu phase=%s rendered=%d render_ms=%.3f cpu_ms=%.3f draw_ms=%.3f cache_delta=%d translates=%u compile_ms=%.3f dxbc_hits=%u src=%.1fx%.1f dst=%.1fx%.1f",
+                    sourceSequence,geometryChanged?"change":"reuse",int(rendered),renderMs,
+                    cpuBefore && cpuAfter>=cpuBefore ? double(cpuAfter-cpuBefore)/10000.0 : -1.0,
+                    drawWallMs,pl_cache_objects(cache)-objectsBefore,translates,sampleMs,hits,
+                    renderImage.crop.x1-renderImage.crop.x0,renderImage.crop.y1-renderImage.crop.y0,
+                    target.crop.x1-target.crop.x0,target.crop.y1-target.crop.y0);
+            }
+        }
         criticalPath.Mark();
         if (!rendered && targetLutApplied)
             RejectDisplayLutAfterRenderFailure();
