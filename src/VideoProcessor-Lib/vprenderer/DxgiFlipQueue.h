@@ -54,8 +54,9 @@ public:
     }
 
     bool Active() const { return !!signal; }
+    bool HasCredit() const { return signal && reserved && !bypass; }
     bool Elastic() const { return eligible.load(std::memory_order_acquire); }
-    void AllowElastic(bool allow) { eligible.store(allow && !!signal && reserved, std::memory_order_release); }
+    void AllowElastic(bool allow) { eligible.store(allow && HasCredit(), std::memory_order_release); }
     Lease Pending() const { return reserved ? nullptr : signal; }
     bool Same(const Lease& lease) const { return signal && signal == lease; }
 
@@ -110,7 +111,7 @@ public:
 
     HRESULT Present(IDXGISwapChain* chain)
     {
-        const bool async = Active() && reserved && !bypass;
+        const bool async = HasCredit();
         reserved = false;
         eligible.store(false, std::memory_order_release);
         if (!chain) return E_POINTER;

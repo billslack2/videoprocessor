@@ -259,6 +259,19 @@ namespace Tests
 			Assert::IsFalse(MatchedFlipSlot(true,true,60,std::numeric_limits<double>::quiet_NaN()));
 		}
 
+		TEST_METHOD(HealthyFlipCreditOwnsRefreshPhaseButCannotDisableRunawayGuard)
+		{
+			using AlphaQueuePolicy::HardwarePacesFlip;
+			const double period = 1.0e9 / 59.94;
+			Assert::IsTrue(HardwarePacesFlip(true,true,false,59.94,59.94,period-1));
+			Assert::IsFalse(HardwarePacesFlip(true,true,false,59.94,59.94,period));
+			Assert::IsFalse(HardwarePacesFlip(false,true,false,59.94,59.94,1));
+			Assert::IsFalse(HardwarePacesFlip(true,false,false,59.94,59.94,1));
+			Assert::IsFalse(HardwarePacesFlip(true,true,true,59.94,59.94,1));
+			Assert::IsFalse(HardwarePacesFlip(true,true,false,59.94,120,1));
+			Assert::IsFalse(HardwarePacesFlip(true,true,false,24,59.94,1));
+		}
+
 		TEST_METHOD(FlipSlotConsumesReadyReserveButNeverSkipsConversionOrStartup)
 		{
 			using AlphaQueuePolicy::CanDequeuePrepared;

@@ -4530,7 +4530,8 @@ struct LibplaceboVideoRenderer::Impl
         bool validStats=false;
         size_t low=SIZE_MAX, high=0;
         double maxSlotWait=0, maxPresent=0, maxWork=0, maxAge=0, maxGap=0, maxSourceGap=0;
-        uint64_t overBudget=0;
+        uint64_t overBudget=0, softwareWaits=0, avoidedWaits=0;
+        double maxSoftwareWait=0, maxAvoidedWait=0;
     } flipWindow;
 
     // Keep raw input identity separate from repeated outputs. The slot wait is
@@ -4577,12 +4578,15 @@ struct LibplaceboVideoRenderer::Impl
         w.previousPresent = sample.presentCount;
         w.previousRefresh = sample.presentRefreshCount;
         if (now-w.start < 5000) return;
-        DebugLog::Log("VP async flip window: generation=%llu epoch=%llu window_ms=%llu source=%llu sources=%llu repeats=%llu skipped=%llu nonadvancing=%llu fifo_after=%zu..%zu slot_wait_peak_ms=%.3f slot_to_submit_end_peak_ms=%.3f over_budget=%llu swap_peak_ms=%.3f callback_to_submit_peak_ms=%.3f submit_gap_peak_ms=%.3f source_gap_peak_ms=%.3f two_refresh=%llu slot_failures_total=%llu busy_retries_total=%llu",
+        DebugLog::Log("VP async flip window: generation=%llu epoch=%llu window_ms=%llu source=%llu sources=%llu repeats=%llu skipped=%llu nonadvancing=%llu fifo_after=%zu..%zu slot_wait_peak_ms=%.3f slot_to_submit_end_peak_ms=%.3f over_budget=%llu swap_peak_ms=%.3f callback_to_submit_peak_ms=%.3f submit_gap_peak_ms=%.3f source_gap_peak_ms=%.3f two_refresh=%llu slot_failures_total=%llu busy_retries_total=%llu software_sleeps=%llu sleep_peak_ms=%.3f avoided_sleeps=%llu avoided_peak_ms=%.3f",
             w.generation,w.epoch,now-w.start,w.lastSource,w.sources,w.repeats,w.skipped,w.nonadvancing,
             w.sources?w.low:0,w.high,w.maxSlotWait,w.maxWork,w.overBudget,w.maxPresent,w.maxAge,w.maxGap,
-            w.maxSourceGap,w.refreshGaps,flipQueue.waitFailures,flipQueue.busyRetries);
+            w.maxSourceGap,w.refreshGaps,flipQueue.waitFailures,flipQueue.busyRetries,
+            w.softwareWaits,w.maxSoftwareWait,w.avoidedWaits,w.maxAvoidedWait);
         w.start=now;
         w.sources=w.repeats=w.skipped=w.nonadvancing=w.refreshGaps=w.overBudget=0;
+        w.softwareWaits=w.avoidedWaits=0;
+        w.maxSoftwareWait=w.maxAvoidedWait=0;
         w.low=SIZE_MAX; w.high=0;
         w.maxSlotWait=w.maxPresent=w.maxWork=w.maxAge=w.maxGap=w.maxSourceGap=0;
     }
@@ -26618,6 +26622,19 @@ bool LibplaceboVideoRenderer::WaitForDisplaySlot(
         const int64_t waitNs = m_impl->displayVsyncClock.SubmissionWaitNs(
             nowNs, m_impl->appliedPresentationDepth);
         if (waitNs <= 0) return true;
+        // The waitable chain is created only for progressive 60p. Retain
+        // the source clock's PTS decisions and the runaway compositor guard.
+        if (AlphaQueuePolicy::HardwarePacesFlip(queue.HasCredit(),
+                m_impl->displayCadenceHealth.Get().state == DisplayCadenceHealth::State::Healthy,
+                m_impl->temporalRenderer.Mixing(), m_measuredFrameRate.load(std::memory_order_relaxed),
+                m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire),
+                static_cast<double>(waitNs)))
+        {
+            auto& window = m_impl->flipWindow;
+            ++window.avoidedWaits;
+            window.maxAvoidedWait = (std::max)(window.maxAvoidedWait, waitNs / 1.0e6);
+            return true;
+        }
         // Count each successful submission once, rather than each CV wake.
         m_impl->displayCadenceRecovery.RecordWorkahead(nowNs,
             m_impl->renderLoadSubmissionSerial, waitNs);
@@ -26628,6 +26645,11 @@ bool LibplaceboVideoRenderer::WaitForDisplaySlot(
                 std::chrono::nanoseconds((std::min)(waitNs, int64_t(10000000))));
         }
         renderGuard.lock();
+        if (queue.Active()) {
+            auto& window = m_impl->flipWindow;
+            ++window.softwareWaits;
+            window.maxSoftwareWait = (std::max)(window.maxSoftwareWait, (SteadyClockNowNs()-nowNs) / 1.0e6);
+        }
     }
 }
 
