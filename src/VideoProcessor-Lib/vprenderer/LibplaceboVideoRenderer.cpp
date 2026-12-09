@@ -8928,8 +8928,8 @@ struct LibplaceboVideoRenderer::Impl
         const bool disabled = GetEnvironmentVariableA("VP_DISABLE_ASYNC_FLIP", disableAsync,
             sizeof(disableAsync)) == 1 && disableAsync[0] == '1';
         requestFlipQueue = !disabled && state && state->displayMode &&
-            !state->displayMode->IsInterlaced() && state->displayMode->RefreshRateHz() >= 59.0 &&
-            state->displayMode->RefreshRateHz() <= 61.0;
+            AlphaQueuePolicy::CaptureFlipSource(!state->displayMode->IsInterlaced(),
+                state->displayMode->RefreshRateHz());
         WindowsDisplayDiagnostics::Log(videoHwnd, "vp-before-initialize", L"VP Renderer", this);
 		const RendererSettings settings = LoadRendererSettings(
 			config, *state, activeDisplayRule, manualRule, manualUnifiedProfiles);
@@ -26714,9 +26714,8 @@ bool LibplaceboVideoRenderer::WaitForDisplaySlot(
                 const double display = m_impl->renderLoadDisplayRefreshHz.load();
                 if (head.state && head.state->displayMode && head.generation == m_queueGeneration &&
                     !head.cadenceRepeat && head.callbackQpc > 0 &&
-                    AlphaQueuePolicy::MatchedFlipSlot(true, !head.state->displayMode->IsInterlaced(),
-                        head.state->displayMode->RefreshRateHz(), display) &&
-                    std::abs(head.state->displayMode->RefreshRateHz()-display) < 0.01)
+                    AlphaQueuePolicy::CaptureFlipSource(!head.state->displayMode->IsInterlaced(),
+                        head.state->displayMode->RefreshRateHz()))
                 {
                     const auto qpcNs = [](int64_t ticks) -> int64_t {
                         return std::llround(DxgiFlipQueue::Ms(ticks)*1.0e6);
@@ -26728,10 +26727,27 @@ bool LibplaceboVideoRenderer::WaitForDisplaySlot(
                         m_impl->displayCadenceOutputEpoch, head.frame.GetTimingTimestamp(),
                         m_timingClock->TimingClockTicksPerSecond(), qpcNs(head.callbackQpc),
                         head.state->displayMode->RefreshRateHz(), reserve, head.frame.IsSourceDiscontinuity());
+                    // When every-refresh conversion is requested, its existing
+                    // slot selector compares capture PTS with the output timeline.
+                    // Waiting for the next source here would starve intervening
+                    // repeats (e.g. 24 -> 120) or prevent retirement (60 -> 50).
+                    const bool conversion = m_impl->activeSettings.presentEveryVsync &&
+                        !AlphaQueuePolicy::MatchedFlipSlot(true, true,
+                            head.state->displayMode->RefreshRateHz(), display);
                     if (deadline) {
-                        m_impl->capturePacedSlot = true;
-                        lead = deadline - qpcNs(DxgiFlipQueue::Now());
-                        if (lead <= 0) return true;
+                        auto& clock = m_impl->displayVsyncClock;
+                        double pts = 0;
+                        if (conversion && clock.Matches(m_queueGeneration, display) &&
+                            m_impl->displayRepeatValid && !head.frame.IsSourceDiscontinuity()) {
+                            clock.SkipMissed(SteadyClockNowNs());
+                            pts = m_impl->displaySourceClock.Preview(
+                                double(head.frame.GetTimingTimestamp()) / m_timingClock->TimingClockTicksPerSecond(),
+                                head.sourceSequence, m_measuredFrameRate.load(), m_queueGeneration);
+                        }
+                        lead = clock.CaptureWaitNs(deadline, qpcNs(DxgiFlipQueue::Now()), conversion, pts);
+                        // Conversion must still run the normal repeat/retirement checks.
+                        m_impl->capturePacedSlot = !conversion;
+                        if (!conversion && lead <= 0) return true;
                     }
                 }
             }
@@ -26767,10 +26783,8 @@ bool LibplaceboVideoRenderer::WaitForDisplaySlot(
         m_impl->displayVsyncClock.SkipMissed(nowNs);
         const int64_t waitNs = m_impl->displayVsyncClock.SubmissionWaitNs(
             nowNs, m_impl->appliedPresentationDepth);
-        const double outputHz = m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire);
-        const double inputHz = m_measuredFrameRate.load(std::memory_order_relaxed);
         if (waitNs <= 0) return true;
-        // The waitable chain is created only for progressive 60p. Retain
+        // The waitable chain covers progressive capture rates. Retain
         // the source clock's PTS decisions and the runaway compositor guard.
         if (AlphaQueuePolicy::HardwarePacesFlip(queue.HasCredit(),
                 m_impl->displayCadenceHealth.Get().state == DisplayCadenceHealth::State::Healthy,

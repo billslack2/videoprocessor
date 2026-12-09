@@ -14,7 +14,7 @@ public:
     int64_t DeadlineNs(uint64_t generation, uint64_t epoch, int64_t pts,
         int64_t frequency, int64_t callbackNs, double hz, size_t reserve, bool discontinuity)
     {
-        if (frequency <= 0 || callbackNs <= 0 || pts < 0 || !(hz >= 59 && hz <= 61)) {
+        if (frequency <= 0 || callbackNs <= 0 || pts < 0 || !std::isfinite(hz) || hz < 1.0) {
             Reset();
             return 0;
         }
@@ -123,6 +123,13 @@ public:
     bool SourceDue(double pts) const
     {
         return !Active() || (std::isfinite(pts) && pts <= SourcePts() + DecisionBandSeconds());
+    }
+    // A conversion slot before the next source PTS must remain available
+    // for a repeat. Only wait on capture time for a source-bearing slot.
+    int64_t CaptureWaitNs(int64_t deadline, int64_t now, bool conversion, double pts) const
+    {
+        if (deadline <= now || (conversion && !SourceDue(pts))) return 0;
+        return deadline - now;
     }
     bool CanRetireBefore(double nextPts) const
     {

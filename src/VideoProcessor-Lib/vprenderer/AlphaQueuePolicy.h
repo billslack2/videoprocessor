@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstddef>
 #include <cstdlib>
 #include <limits>
@@ -105,13 +106,21 @@ namespace AlphaQueuePolicy
 		return desired;
 	}
 
+	// Capture timing is independent of the chosen output mode.
+	inline bool CaptureFlipSource(bool progressive, double hz)
+	{
+		return progressive && std::isfinite(hz) && hz >= 1.0;
+	}
+
 	// A matched progressive stream can spend its reserve when the hardware
 	// presenter has space. Startup still primes the entire configured target.
 	// The display clock separately decides whether a source timestamp is due.
 	inline bool MatchedFlipSlot(bool slot, bool progressive, double sourceHz, double displayHz)
 	{
-		return slot && progressive && sourceHz >= 59.0 && sourceHz <= 61.0 &&
-			displayHz >= sourceHz - 0.12 && displayHz <= sourceHz + 0.12;
+		// Preserve the previous 0.12 Hz at 60 Hz as a relative margin.
+		// This only selects one-to-one vs conversion, never the source rate.
+		return slot && CaptureFlipSource(progressive, sourceHz) &&
+			std::isfinite(displayHz) && std::abs(displayHz-sourceHz) <= sourceHz * 0.002;
 	}
 
 	// Only startup must stock both stages. The capacity is a hard user

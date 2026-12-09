@@ -247,6 +247,28 @@ namespace Tests
 			Assert::IsTrue(AlphaQueuePolicy::CanDequeue(1, 1, false));
 		}
 
+		TEST_METHOD(CapturePacingUsesHardwareTimeAcrossProgressiveRates)
+		{
+			for (double rate : {24000.0/1001,24.0,25.0,30000.0/1001,30.0,48.0,50.0,
+				60000.0/1001,60.0,72.0,90.0,100.0,120000.0/1001,120.0,144.0,240.0}) {
+				Assert::IsTrue(AlphaQueuePolicy::CaptureFlipSource(true,rate));
+				Assert::IsTrue(AlphaQueuePolicy::MatchedFlipSlot(true,true,rate,rate*1.0002));
+				Assert::IsFalse(AlphaQueuePolicy::MatchedFlipSlot(true,true,rate,rate*2));
+				CaptureDeliveryClock clock;
+				const int64_t origin = 123456789000LL;
+				for (int n : {0,1,2,9,100,10000,350000}) {
+					const int64_t pts = std::llround(n*1.0e6/rate);
+					const auto due = clock.DeadlineNs(1,1,pts,1000000,
+						origin+pts*1000+(n%3)*1000000,rate,4,false);
+					Assert::AreEqual<int64_t>(origin+pts*1000+std::llround(4.0e9/rate),due);
+				}
+			}
+			Assert::IsFalse(AlphaQueuePolicy::CaptureFlipSource(false,25));
+			Assert::IsFalse(AlphaQueuePolicy::CaptureFlipSource(true,0));
+			Assert::IsFalse(AlphaQueuePolicy::CaptureFlipSource(true,std::numeric_limits<double>::infinity()));
+			Assert::IsFalse(AlphaQueuePolicy::MatchedFlipSlot(true,true,60,50));
+		}
+
 		TEST_METHOD(FlipAdmissionRequiresMatchedProgressiveOutput)
 		{
 			using AlphaQueuePolicy::MatchedFlipSlot;
