@@ -114,6 +114,23 @@ namespace AlphaQueuePolicy
 			displayHz >= sourceHz - 0.12 && displayHz <= sourceHz + 0.12;
 	}
 
+	// Only startup must stock both stages. The capacity is a hard user
+	// limit even if it leaves less room than the requested combined prime.
+	inline size_t StartupStock(size_t steady, size_t preroll, size_t flipDepth, size_t capacity)
+	{
+		const size_t target = ClampDesiredDepthToCapacity(steady, capacity);
+		if (!flipDepth) return target;
+		const size_t reserve = ClampDesiredDepthToCapacity(std::max(steady, preroll), capacity);
+		return reserve + std::min(flipDepth, HardCapacity(capacity) - reserve);
+	}
+
+	// The first few source dequeues transfer the extra stock into DXGI.
+	// Do not mistake those same sources for stale backlog during that transfer.
+	inline size_t TransferTarget(size_t steady, size_t stock, size_t capacity)
+	{
+		return ClampDesiredDepthToCapacity(std::max(steady, stock), capacity);
+	}
+
 	// A verified slot on a healthy, rate-matched flip chain already accounts
 	// for the queued presents. The estimated tail also includes refresh phase,
 	// so waiting on its fractional lead a second time starves that same FIFO.

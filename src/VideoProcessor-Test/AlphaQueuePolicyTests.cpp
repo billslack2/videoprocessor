@@ -287,6 +287,65 @@ namespace Tests
 			Assert::IsTrue(CanDequeuePrepared(1,9,false,true,false,true,true));
 		}
 
+		TEST_METHOD(StartupStocksBothStagesOnceWithinHardCapacity)
+		{
+			using namespace AlphaQueuePolicy;
+			Assert::AreEqual<size_t>(8, StartupStock(4,4,4,8));
+			Assert::AreEqual<size_t>(8, StartupStock(4,2,4,16));
+			Assert::AreEqual<size_t>(10, StartupStock(4,6,4,16));
+			Assert::AreEqual<size_t>(4, StartupStock(4,4,4,4));
+			Assert::AreEqual<size_t>(4, StartupStock(4,6,0,16));
+			Assert::AreEqual<size_t>(1, StartupStock(4,4,4,1));
+			for (size_t depth=1; depth<=8; ++depth) {
+				const auto stock = StartupStock(4,4,depth,16);
+				Assert::IsFalse(CanDequeuePrepared(stock-1,stock,true,true,true,false,true));
+				Assert::IsFalse(CanDequeuePrepared(stock,stock,true,true,false,false,true));
+				Assert::IsTrue(CanDequeuePrepared(stock,stock,true,true,true,false,true));
+				for (size_t left=stock-1;left>=4;--left) {
+					const auto keep = TransferTarget(4,left,16);
+					Assert::IsFalse(ShouldRecoverBacklog(left,keep,1000.0,5.0,59.94));
+				}
+				Assert::IsTrue(ShouldRecoverBacklog(7,TransferTarget(4,0,16),120.0,5.0,59.94));
+				Assert::IsTrue(CanDequeuePrepared(1,4,false,true,true,false,true));
+			}
+		}
+
+		TEST_METHOD(FourHoursWithMatchedClocksAndBurstyCallbacksPreserveSourceOrder)
+		{
+			using namespace AlphaQueuePolicy;
+			// Deterministic FIFO model. DXGI retires one frame per display
+			// tick. Inject a delayed pair of HDMI callbacks and a delayed
+			// renderer independently, then let each stage spend its reserve.
+			for (int ppm : {-2, 0, 2}) {
+				const size_t stock = StartupStock(4,4,4,8);
+				std::deque<uint64_t> input, flips;
+				uint64_t captured=0, shown=0;
+				for (size_t n=0;n<stock;++n) input.push_back(++captured);
+				int phase=0;
+				for (int tick=0; tick<=864000; ++tick) {
+					if (tick) {
+						if (flips.empty() || flips.front()!=++shown) Assert::Fail(L"Display underflow or reordered source");
+						flips.pop_front();
+						int arrivals = tick%6300==50 ? 0 : tick%6300==51 ? 2 : 1;
+						phase+=ppm;
+						if (phase>=1000000) { ++arrivals; phase-=1000000; }
+						if (phase<=-1000000) { --arrivals; phase+=1000000; }
+						while (arrivals-->0) input.push_back(++captured);
+					}
+					if (input.size()>8) Assert::Fail(L"Input capacity exceeded");
+					if (tick%997==20) continue;
+					while (flips.size()<4 && CanDequeuePrepared(input.size(),tick?4:stock,
+						!tick && flips.empty(),true,true,false,true)) {
+						flips.push_back(input.front());
+						input.pop_front();
+					}
+					if (!tick) Assert::AreEqual<size_t>(4,input.size());
+				}
+				Assert::AreEqual<uint64_t>(864000,shown);
+				Assert::AreEqual<uint64_t>(captured,shown+input.size()+flips.size());
+			}
+		}
+
 		TEST_METHOD(IndependentFlipSlotsCoverBurstyCaptureAndResetWithoutSourceReuse)
 		{
 			using AlphaQueuePolicy::CanDequeuePrepared;

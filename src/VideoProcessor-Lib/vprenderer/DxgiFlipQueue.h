@@ -18,11 +18,12 @@ public:
     };
     using Lease = std::shared_ptr<Signal>;
 
-    // Access under renderMutex except the published eligibility bit. A waiter
+    // Access under renderMutex except the published depth and eligibility bit. A waiter
     // retains only the signal (never the old swapchain or a backbuffer).
     void Reset()
     {
         eligible.store(false, std::memory_order_release);
+        verifiedDepth.store(0, std::memory_order_release);
         signal.reset();
         reserved = false;
         waitStart = 0;
@@ -50,9 +51,11 @@ public:
         chain2->Release();
         if (!next->handle) return false;
         signal = std::move(next);
+        verifiedDepth.store(actual, std::memory_order_release);
         return true;
     }
 
+    UINT Depth() const { return verifiedDepth.load(std::memory_order_acquire); }
     bool Active() const { return !!signal; }
     bool HasCredit() const { return signal && reserved && !bypass; }
     bool Elastic() const { return eligible.load(std::memory_order_acquire); }
@@ -130,6 +133,7 @@ public:
     uint64_t waitFailures = 0, busyRetries = 0;
 private:
     Lease signal;
+    std::atomic<UINT> verifiedDepth{0};
     std::atomic_bool eligible{false};
     bool reserved = false, bypass = false;
     int64_t waitStart = 0, readyAt = 0;

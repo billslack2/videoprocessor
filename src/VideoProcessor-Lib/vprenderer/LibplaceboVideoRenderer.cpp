@@ -4531,6 +4531,10 @@ struct LibplaceboVideoRenderer::Impl
         uint64_t sources=0, repeats=0, skipped=0, nonadvancing=0, refreshGaps=0;
         int64_t previousSubmit=0, previousSourceSubmit=0;
         uint32_t previousPresent=0, previousRefresh=0;
+        uint32_t firstSyncRefresh=0, lastSyncRefresh=0;
+        int64_t firstSync=0, lastSync=0, firstCallback=0, lastCallback=0;
+        uint64_t firstSequence=0, lastSequence=0;
+        unsigned pendingMin=UINT_MAX, pendingMax=0;
         bool validStats=false;
         size_t low=SIZE_MAX, high=0;
         double maxSlotWait=0, maxPresent=0, maxWork=0, maxAge=0, maxGap=0, maxSourceGap=0;
@@ -4557,6 +4561,38 @@ struct LibplaceboVideoRenderer::Impl
         const auto elapsed = [&](int64_t from) {
             return from > 0 && record.submitQpc > from ? DxgiFlipQueue::Ms(record.submitQpc-from) : 0.0;
         };
+        // Measure the two clocks independently over the same uninterrupted
+        // epoch. Re-anchor after DXGI counter changes instead of treating a
+        // reset as millions of missing vblanks. Pending is an estimate only.
+        if (sample.available && sample.syncQpc > 0 && sample.qpcFrequency > 0) {
+            const uint32_t pending = record.presentId - sample.presentCount;
+            if (record.presentId && sample.presentCount && pending <= appliedPresentationDepth + 1) {
+                w.pendingMin = (std::min)(w.pendingMin, pending);
+                w.pendingMax = (std::max)(w.pendingMax, pending);
+            }
+            if (sample.syncQpc != w.lastSync || sample.syncRefreshCount != w.lastSyncRefresh) {
+                const uint32_t steps = sample.syncRefreshCount - w.lastSyncRefresh;
+                if (!w.lastSync || !steps || steps > 8 || sample.syncQpc <= w.lastSync ||
+                    sample.syncQpc - w.lastSync > sample.qpcFrequency / 4) {
+                    w.firstSync = sample.syncQpc;
+                    w.firstSyncRefresh = sample.syncRefreshCount;
+                    w.firstCallback = 0;
+                }
+                w.lastSync = sample.syncQpc;
+                w.lastSyncRefresh = sample.syncRefreshCount;
+            }
+        } else {
+            w.firstSync = w.lastSync = w.firstCallback = 0;
+        }
+        if (!record.cadenceRepeat && record.callbackQpc > 0) {
+            if (!w.firstCallback || record.sourceSequence <= w.lastSequence ||
+                record.callbackQpc <= w.lastCallback) {
+                w.firstCallback = record.callbackQpc;
+                w.firstSequence = record.sourceSequence;
+            }
+            w.lastCallback = record.callbackQpc;
+            w.lastSequence = record.sourceSequence;
+        }
         w.maxGap = (std::max)(w.maxGap,elapsed(w.previousSubmit));
         w.previousSubmit = record.submitQpc;
         w.maxSlotWait = (std::max)(w.maxSlotWait,flipQueue.LastWaitMs());
@@ -4590,11 +4626,21 @@ struct LibplaceboVideoRenderer::Impl
         w.previousPresent = sample.presentCount;
         w.previousRefresh = sample.presentRefreshCount;
         if (now-w.start < 5000) return;
-        DebugLog::Log("VP async flip window: generation=%llu epoch=%llu window_ms=%llu source=%llu sources=%llu repeats=%llu skipped=%llu nonadvancing=%llu fifo_after=%zu..%zu slot_wait_peak_ms=%.3f slot_to_submit_end_peak_ms=%.3f over_budget=%llu swap_peak_ms=%.3f callback_to_submit_peak_ms=%.3f submit_gap_peak_ms=%.3f source_gap_peak_ms=%.3f two_refresh=%llu slot_failures_total=%llu busy_retries_total=%llu software_sleeps=%llu sleep_peak_ms=%.3f avoided_sleeps=%llu avoided_peak_ms=%.3f",
+        const double syncHz = w.firstSync && w.lastSync > w.firstSync ?
+            (w.lastSyncRefresh - w.firstSyncRefresh) * static_cast<double>(sample.qpcFrequency) /
+            (w.lastSync - w.firstSync) : 0.0;
+        const double inputHz = w.firstCallback && w.lastCallback > w.firstCallback ?
+            (w.lastSequence - w.firstSequence) * static_cast<double>(sample.qpcFrequency) /
+            (w.lastCallback - w.firstCallback) : 0.0;
+        DebugLog::Log("VP async flip window: generation=%llu epoch=%llu window_ms=%llu source=%llu sources=%llu repeats=%llu skipped=%llu nonadvancing=%llu fifo_after=%zu..%zu slot_wait_peak_ms=%.3f slot_to_submit_end_peak_ms=%.3f over_budget=%llu swap_peak_ms=%.3f callback_to_submit_peak_ms=%.3f submit_gap_peak_ms=%.3f source_gap_peak_ms=%.3f two_refresh=%llu slot_failures_total=%llu busy_retries_total=%llu software_sleeps=%llu sleep_peak_ms=%.3f avoided_sleeps=%llu avoided_peak_ms=%.3f pending_est=%d..%d sync_hz=%.6f source_hz=%.6f sync_span_s=%.2f",
             w.generation,w.epoch,now-w.start,w.lastSource,w.sources,w.repeats,w.skipped,w.nonadvancing,
             w.sources?w.low:0,w.high,w.maxSlotWait,w.maxWork,w.overBudget,w.maxPresent,w.maxAge,w.maxGap,
             w.maxSourceGap,w.refreshGaps,flipQueue.waitFailures,flipQueue.busyRetries,
-            w.softwareWaits,w.maxSoftwareWait,w.avoidedWaits,w.maxAvoidedWait);
+            w.softwareWaits,w.maxSoftwareWait,w.avoidedWaits,w.maxAvoidedWait,
+            w.pendingMin==UINT_MAX?-1:static_cast<int>(w.pendingMin),
+            w.pendingMin==UINT_MAX?-1:static_cast<int>(w.pendingMax),syncHz,inputHz,
+            w.firstSync ? DxgiFlipQueue::Ms(w.lastSync-w.firstSync)/1000.0 : 0.0);
+        w.pendingMin=UINT_MAX; w.pendingMax=0;
         w.start=now;
         w.sources=w.repeats=w.skipped=w.nonadvancing=w.refreshGaps=w.overBudget=0;
         w.softwareWaits=w.avoidedWaits=0;
@@ -24113,16 +24159,14 @@ void LibplaceboVideoRenderer::SetFrameQueueMaxSize(size_t size)
 }
 
 void LibplaceboVideoRenderer::SetQueueFramePolicy(
-	size_t, size_t steadyReserveFrames, bool hasSteadyReserveFrames)
+	size_t startupPrerollFrames, size_t steadyReserveFrames, bool hasSteadyReserveFrames)
 {
 	if (!hasSteadyReserveFrames)
 		return;
 
 	{
 		std::lock_guard<std::mutex> guard(m_queueMutex);
-		// Alpha has one VP-owned FIFO.  target_frames selects the
-		// live/prefill target; queue_size remains the independently configured
-		// hard capacity used for bursts and overflow protection.
+		m_sourcePreroll = startupPrerollFrames;
 		m_frameQueueDesiredDepth = AlphaQueuePolicy::ClampDesiredDepthToCapacity(
 			steadyReserveFrames, m_frameQueueMaxSize);
 		ObservePreviewEligibilityLocked("target-change");
@@ -26947,7 +26991,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 			const auto queueState = [this]() {
 				AlphaPreviewQueueState state;
 				state.depth = m_frameQueue.size();
-				state.target = PrefillTargetLocked();
+				state.target = StartupStockLocked();
 				state.startupPrefill = m_startupPrefillPending;
 				state.depthGate = AlphaQueuePolicy::CanDequeue(
 					state.depth, state.target, state.startupPrefill, MatchedFlipSlotLocked()) ? "ready" :
@@ -27205,10 +27249,11 @@ void LibplaceboVideoRenderer::RenderLoop()
 				SteadyClock::now() - waitStarted).count();
 			if (m_startupPrefillPending)
 			{
+				prefillTarget = StartupStockLocked();
+				m_transferStock = prefillTarget;
 				m_startupPrefillPending = false;
 				prefillReleased = true;
 				prefillDepth = m_frameQueue.size();
-				prefillTarget = PrefillTargetLocked();
 			}
 			frame = m_frameQueue.front().frame;
 			state = m_frameQueue.front().state;
@@ -27322,6 +27367,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 
 			const size_t remainingDepth = m_frameQueue.size();
 			queueDepthAfterDequeue = remainingDepth;
+			if (m_transferStock) --m_transferStock;
 			desiredQueueDepth = PrefillTargetLocked();
 			dequeueQpc = PerformanceCounterNow();
 			LARGE_INTEGER qpcFrequency{};
@@ -27392,10 +27438,10 @@ void LibplaceboVideoRenderer::RenderLoop()
 		if (prefillReleased)
 		{
 			DebugLog::Log(
-				"Alpha queue startup prefill released: generation=%llu depth=%zu target=%zu",
+				"Alpha queue startup prefill released: generation=%llu depth=%zu target=%zu source_target=%zu verified_flip_depth=%u",
 				static_cast<unsigned long long>(frameGeneration),
 				prefillDepth,
-				prefillTarget);
+				prefillTarget, desiredQueueDepth, m_impl->flipQueue.Depth());
 		}
 		if (depthSummaryReady)
 		{
@@ -27823,7 +27869,8 @@ void LibplaceboVideoRenderer::RenderLoop()
 					{
 						std::lock_guard<std::mutex> queueGuard(m_queueMutex);
 						queueBefore = m_frameQueue.size();
-						recoveryTarget = PrefillTargetLocked();
+						recoveryTarget = AlphaQueuePolicy::TransferTarget(
+							PrefillTargetLocked(), m_transferStock, m_frameQueueMaxSize);
 						LARGE_INTEGER qpcFrequency{};
 						const int64_t nowQpc = PerformanceCounterNow();
 						const bool qpcAvailable =
@@ -28362,6 +28409,7 @@ void LibplaceboVideoRenderer::BeginQueueGeneration(
 		m_activePictureTimeline.Reset(m_queueGeneration);
 		m_overflowLoggedGeneration = 0;
 		m_startupPrefillPending = true;
+		m_transferStock = 0;
 		m_queueDepthWindowStartNs = SteadyClockNowNs();
 		m_queueDepthWindowDequeues = 0;
 		m_queueDepthWindowHasSamples = false;
@@ -28476,11 +28524,28 @@ bool LibplaceboVideoRenderer::MatchedFlipSlotLocked() const
 		m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire));
 }
 
+size_t LibplaceboVideoRenderer::StartupStockLocked() const
+{
+	const size_t steady = PrefillTargetLocked();
+	if (!m_startupPrefillPending || !m_useFrameQueue || !m_impl || m_frameQueue.empty())
+		return steady;
+	const auto& head = m_frameQueue.front();
+	if (!head.state || !head.state->displayMode || head.generation != m_queueGeneration ||
+		head.cadenceRepeat || !m_impl->flipQueue.Elastic())
+		return steady;
+	const auto& mode = head.state->displayMode;
+	const double display = m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire);
+	if (!AlphaQueuePolicy::MatchedFlipSlot(true, !mode->IsInterlaced(), mode->RefreshRateHz(), display))
+		return steady;
+	return AlphaQueuePolicy::StartupStock(steady, m_sourcePreroll,
+		m_impl->flipQueue.Depth(), m_frameQueueMaxSize);
+}
+
 bool LibplaceboVideoRenderer::CanDequeueLocked() const
 {
 	return AlphaQueuePolicy::CanDequeuePrepared(
 		m_frameQueue.size(),
-		PrefillTargetLocked(),
+		StartupStockLocked(),
 		m_startupPrefillPending,
 		m_impl && m_impl->formatter != nullptr,
 		!m_frameQueue.empty() && m_frameQueue.front().converted != nullptr,

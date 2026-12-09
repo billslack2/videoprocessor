@@ -240,6 +240,7 @@ private:
 	void BeginQueueGeneration(const char* reason, bool clearStopRequest = false);
 	void ClearQueueLocked(const char* reason);
 	size_t PrefillTargetLocked() const;
+	size_t StartupStockLocked() const;
 	bool MatchedFlipSlotLocked() const;
 	bool CanDequeueLocked() const;
 	void ObservePreviewEligibilityLocked(const char* event);
@@ -281,6 +282,8 @@ private:
 	std::deque<QueuedFrame> m_frameQueue;
 	ActivePictureDecisionTimeline m_activePictureTimeline;
 	size_t m_frameQueueDesiredDepth = 1;
+	size_t m_sourcePreroll = 0;
+	size_t m_transferStock = 0;
 	size_t m_frameQueueMaxSize = 1;
 	uint64_t m_queueGeneration = 0;
 	uint64_t m_overflowLoggedGeneration = 0;
