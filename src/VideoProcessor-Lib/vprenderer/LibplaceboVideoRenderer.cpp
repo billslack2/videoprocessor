@@ -47,6 +47,7 @@
 #include <microsoft_directshow/MadVRShaderLoader.h>
 #include <vprenderer/AlphaCadenceCorrectionPolicy.h>
 #include <vprenderer/AlphaQueuePolicy.h>
+#include "DxgiFlipQueue.h"
 #include <vprenderer/LibplaceboDisplayLut.h>
 #include <vprenderer/LibplaceboCalibrationLutPolicy.h>
 #include <vprenderer/AlphaPresentationTelemetry.h>
@@ -4519,6 +4520,98 @@ struct LibplaceboVideoRenderer::Impl
 	pl_d3d11 d3d11 = nullptr;
 	pl_cache cache = nullptr;
 	pl_swapchain swapchain = nullptr;
+    DxgiFlipQueue flipQueue;
+    bool requestFlipQueue = false;
+    struct FlipWindow {
+        uint64_t generation=0, epoch=0, start=0, lastSource=0;
+        uint64_t sources=0, repeats=0, skipped=0, nonadvancing=0, refreshGaps=0;
+        int64_t previousSubmit=0, previousSourceSubmit=0;
+        uint32_t previousPresent=0, previousRefresh=0;
+        bool validStats=false;
+        size_t low=SIZE_MAX, high=0;
+        double maxSlotWait=0, maxPresent=0, maxWork=0, maxAge=0, maxGap=0, maxSourceGap=0;
+        uint64_t overBudget=0;
+    } flipWindow;
+
+    // Keep raw input identity separate from repeated outputs. The slot wait is
+    // backpressure; report work after admission and callback-to-submit age too.
+    void ObserveFlip(const AlphaPresentationRecord& record, const AlphaDxgiPresentationSample& sample)
+    {
+        if (!flipQueue.Active()) return;
+        const auto now = GetTickCount64();
+        auto& w = flipWindow;
+        if (!w.start || w.generation != record.generation || w.epoch != displayCadenceOutputEpoch)
+        {
+            w = {};
+            w.start = now;
+            w.generation = record.generation;
+            w.epoch = displayCadenceOutputEpoch;
+        }
+        const auto elapsed = [&](int64_t from) {
+            return from > 0 && record.submitQpc > from ? DxgiFlipQueue::Ms(record.submitQpc-from) : 0.0;
+        };
+        w.maxGap = (std::max)(w.maxGap,elapsed(w.previousSubmit));
+        w.previousSubmit = record.submitQpc;
+        w.maxSlotWait = (std::max)(w.maxSlotWait,flipQueue.LastWaitMs());
+        w.maxPresent = (std::max)(w.maxPresent,record.swapBlockMs);
+        const double work = elapsed(flipQueue.ReadyAt()) + record.swapBlockMs;
+        w.maxWork = (std::max)(w.maxWork,work);
+        if (sample.expectedDisplayHz > 0 && work > 1000.0/sample.expectedDisplayHz) ++w.overBudget;
+        if (record.cadenceRepeat) ++w.repeats;
+        else
+        {
+            ++w.sources;
+            if (w.lastSource && record.sourceSequence > w.lastSource+1)
+                w.skipped += record.sourceSequence - w.lastSource - 1;
+            if (w.lastSource && record.sourceSequence <= w.lastSource) ++w.nonadvancing;
+            w.lastSource = record.sourceSequence;
+            w.maxSourceGap = (std::max)(w.maxSourceGap,elapsed(w.previousSourceSubmit));
+            w.previousSourceSubmit = record.submitQpc;
+            w.maxAge = (std::max)(w.maxAge,elapsed(record.callbackQpc));
+            w.low = (std::min)(w.low,record.queueDepthAfterDequeue);
+            w.high = (std::max)(w.high,record.queueDepthAfterDequeue);
+        }
+        if (sample.available && w.validStats && sample.presentCount-w.previousPresent==1 &&
+            sample.presentRefreshCount-w.previousRefresh==2) ++w.refreshGaps;
+        w.validStats = sample.available;
+        w.previousPresent = sample.presentCount;
+        w.previousRefresh = sample.presentRefreshCount;
+        if (now-w.start < 5000) return;
+        DebugLog::Log("VP async flip window: generation=%llu epoch=%llu window_ms=%llu source=%llu sources=%llu repeats=%llu skipped=%llu nonadvancing=%llu fifo_after=%zu..%zu slot_wait_peak_ms=%.3f slot_to_submit_end_peak_ms=%.3f over_budget=%llu swap_peak_ms=%.3f callback_to_submit_peak_ms=%.3f submit_gap_peak_ms=%.3f source_gap_peak_ms=%.3f two_refresh=%llu slot_failures_total=%llu busy_retries_total=%llu",
+            w.generation,w.epoch,now-w.start,w.lastSource,w.sources,w.repeats,w.skipped,w.nonadvancing,
+            w.sources?w.low:0,w.high,w.maxSlotWait,w.maxWork,w.overBudget,w.maxPresent,w.maxAge,w.maxGap,
+            w.maxSourceGap,w.refreshGaps,flipQueue.waitFailures,flipQueue.busyRetries);
+        w.start=now;
+        w.sources=w.repeats=w.skipped=w.nonadvancing=w.refreshGaps=w.overBudget=0;
+        w.low=SIZE_MAX; w.high=0;
+        w.maxSlotWait=w.maxPresent=w.maxWork=w.maxAge=w.maxGap=w.maxSourceGap=0;
+    }
+    bool CreatePresentationChain(pl_d3d11_swapchain_params& params)
+    {
+        flipQueue.Reset();
+        flipWindow = {};
+        if (requestFlipQueue && !params.blit && !params.swapchain)
+        {
+            params.flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+            swapchain = pl_d3d11_create_swapchain(d3d11, &params);
+            if (swapchain)
+            {
+                CComPtr<IDXGISwapChain> native;
+                native.Attach(pl_d3d11_swapchain_unwrap(swapchain));
+                if (flipQueue.Attach(native, appliedPresentationDepth))
+                {
+                    DebugLog::Log("VP async flip: enabled=1 chain_depth=%u admission=waitable present=interval1_nonblocking", appliedPresentationDepth);
+                    return true;
+                }
+                native.Release();
+                pl_swapchain_destroy(&swapchain);
+            }
+            params.flags &= ~DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+            DebugLog::Log("VP async flip: enabled=0 reason=unsupported using conventional presentation");
+        }
+        swapchain = pl_d3d11_create_swapchain(d3d11, &params);
+        return swapchain != nullptr;
+    }
     DisplayVsyncClock displayVsyncClock;
     DisplaySourceClock displaySourceClock;
     DisplayCadenceHealth displayCadenceHealth;
@@ -5817,6 +5910,7 @@ struct LibplaceboVideoRenderer::Impl
 				for (pl_tex& texture : textures)
 					pl_tex_destroy(d3d11->gpu, &texture);
 			}
+			flipQueue.Reset();
 			pl_swapchain_destroy(&swapchain);
 			vpOwnedSwapchain.Release();
 			gpuFrameTimer.ReleaseResources();
@@ -6064,6 +6158,7 @@ struct LibplaceboVideoRenderer::Impl
 			return presented;
 		}
 
+		flipQueue.EnsureSlot();
 		struct pl_swapchain_frame swapchainFrame{};
 		if (!pl_swapchain_start_frame(swapchain, &swapchainFrame))
 			return false;
@@ -6075,6 +6170,12 @@ struct LibplaceboVideoRenderer::Impl
 		if (!pl_swapchain_submit_frame(swapchain))
 			return false;
 
+		if (flipQueue.Active())
+		{
+			CComPtr<IDXGISwapChain> native;
+			native.Attach(pl_d3d11_swapchain_unwrap(swapchain));
+			return flipQueue.Present(native) == S_OK;
+		}
 		pl_swapchain_swap_buffers(swapchain);
 		return true;
 	}
@@ -8386,12 +8487,14 @@ struct LibplaceboVideoRenderer::Impl
 		osdTelemetry.InvalidateOutput();
         displayRefreshRate.ForgetDrawnRaster();
 		temporalRenderer.Clear();
+        flipQueue.Reset();
         pl_swapchain_destroy(&swapchain);
 		ReleaseVpOwnedSwapchain();
 		swapchainBlit = blit;
 		suppressLimitedNegotiation = suppressLimited;
 		auto markUnavailable = [&](const char* reason)
 		{
+			flipQueue.Reset();
 			pl_swapchain_destroy(&swapchain);
 			actualOutput = {};
 			actualOutput.safeToRender = false;
@@ -8432,8 +8535,7 @@ struct LibplaceboVideoRenderer::Impl
 			swapchainParams.window = videoHwnd;
 			swapchainParams.blit = blit;
 		}
-		swapchain = pl_d3d11_create_swapchain(d3d11, &swapchainParams);
-		if (!swapchain)
+		if (!CreatePresentationChain(swapchainParams))
 		{
 			markUnavailable("failed to recreate the DXGI swapchain");
 			DebugLog::Log(
@@ -8737,6 +8839,12 @@ struct LibplaceboVideoRenderer::Impl
 		VideoConversionOverride videoConversionOverride)
 	{
 		this->videoHwnd = videoHwnd;
+        char disableAsync[8]{};
+        const bool disabled = GetEnvironmentVariableA("VP_DISABLE_ASYNC_FLIP", disableAsync,
+            sizeof(disableAsync)) == 1 && disableAsync[0] == '1';
+        requestFlipQueue = !disabled && state && state->displayMode &&
+            !state->displayMode->IsInterlaced() && state->displayMode->RefreshRateHz() >= 59.0 &&
+            state->displayMode->RefreshRateHz() <= 61.0;
         WindowsDisplayDiagnostics::Log(videoHwnd, "vp-before-initialize", L"VP Renderer", this);
 		const RendererSettings settings = LoadRendererSettings(
 			config, *state, activeDisplayRule, manualRule, manualUnifiedProfiles);
@@ -8925,8 +9033,7 @@ struct LibplaceboVideoRenderer::Impl
 			swapchainParams.window = videoHwnd;
 			swapchainParams.blit = outputPlan.useBlit;
 		}
-		swapchain = pl_d3d11_create_swapchain(d3d11, &swapchainParams);
-		if (!swapchain)
+		if (!CreatePresentationChain(swapchainParams))
 			throw std::runtime_error("Failed to create libplacebo D3D11 swapchain");
 
 		sdrTargetNits = settings.sdrTargetNits;
@@ -16279,6 +16386,7 @@ struct LibplaceboVideoRenderer::Impl
 		struct pl_frame baseTarget{};
 		const float black[] = { 0.0f, 0.0f, 0.0f };
 		auto acquireTarget=[&]() -> bool {
+		flipQueue.EnsureSlot();
 		if (vpOwnedSwapchain)
 		{
 			const HRESULT getBufferResult = vpOwnedSwapchain->GetBuffer(
@@ -22177,6 +22285,7 @@ releaseDriftBaseRetention =
             sample.presentRefreshCount;
         record.observedSyncRefreshCount = sample.syncRefreshCount;
         record.observedSyncQpc = sample.syncQpc;
+        ObserveFlip(record, sample);
         presentationTelemetry.RecordSubmission(record);
         presentationTelemetry.Observe(sample);
 
@@ -22234,7 +22343,7 @@ releaseDriftBaseRetention =
     uint64_t lastUnavailablePresentLogTick=0;
     bool PresentNativeChecked(IDXGISwapChain* chain)
     {
-        const HRESULT result = chain ? chain->Present(1, 0) : E_POINTER;
+        const HRESULT result = flipQueue.Present(chain);
         presentationAttempt.Presented(result == DXGI_STATUS_OCCLUDED);
         if (result == S_OK) return true;
         displayRepeatValid = false;
@@ -22321,6 +22430,7 @@ releaseDriftBaseRetention =
         auto failed = [&]() {
             displayRepeatValid = false; displayVsyncClock.Reset(); return false;
         };
+        flipQueue.EnsureSlot();
         pl_swapchain_frame acquired{};
         pl_tex wrapped = nullptr;
         CComPtr<ID3D11Texture2D> backbuffer;
@@ -26477,6 +26587,22 @@ bool LibplaceboVideoRenderer::WaitForDisplaySlot(
             if (m_stopRequested || (sourceGeneration && sourceGeneration != m_queueGeneration))
                 return false;
             m_impl->SyncDisplayWorkaheadScope(m_queueGeneration);
+        }
+        auto& queue = m_impl->flipQueue;
+        if (auto pending = queue.Pending())
+        {
+            queue.BeginWait();
+            renderGuard.unlock();
+            const DWORD result = DxgiFlipQueue::Wait(pending, 4);
+            renderGuard.lock();
+            queue.Complete(pending, result);
+            // Recheck shutdown, generation, and replacement even on success.
+            continue;
+        }
+        {
+            std::lock_guard<std::mutex> queueGuard(m_queueMutex);
+            if (m_stopRequested || (sourceGeneration && sourceGeneration != m_queueGeneration))
+                return false;
             if (!m_impl->displayVsyncClock.Matches(m_queueGeneration,
                     m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire)))
                 return true;
@@ -26581,6 +26707,9 @@ void LibplaceboVideoRenderer::RenderLoop()
             if (!WaitForDisplaySlot(renderGuard, 0)) break;
             auto& output = *m_impl;
             output.RecoverDisplayCadenceLocked();
+            output.flipQueue.AllowElastic(!output.temporalRenderer.Mixing() &&
+                !output.displayCadenceRecovery.Fallback() && !output.displayCadenceRecovery.Pending() &&
+                !output.resizePending.load() && !output.outputRenegotiationPending.load());
             auto pendingOutput = [&]() {
                 bool pendingShader = false;
                 {
@@ -26773,7 +26902,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 				state.target = PrefillTargetLocked();
 				state.startupPrefill = m_startupPrefillPending;
 				state.depthGate = AlphaQueuePolicy::CanDequeue(
-					state.depth, state.target, state.startupPrefill) ? "ready" :
+					state.depth, state.target, state.startupPrefill, MatchedFlipSlotLocked()) ? "ready" :
 					state.depth == 0 ? "empty" :
 					state.startupPrefill ? "startup-prefill" : "steady-low-water";
 				if (!m_frameQueue.empty())
@@ -28287,6 +28416,17 @@ void LibplaceboVideoRenderer::ObservePreviewEligibilityLocked(const char* event)
 	}
 }
 
+bool LibplaceboVideoRenderer::MatchedFlipSlotLocked() const
+{
+	if (!m_impl || !m_impl->flipQueue.Elastic() || m_frameQueue.empty()) return false;
+	const auto& head = m_frameQueue.front();
+	if (!head.state || !head.state->displayMode || head.generation != m_queueGeneration ||
+		head.frame.IsSourceDiscontinuity() || head.cadenceRepeat) return false;
+	return AlphaQueuePolicy::MatchedFlipSlot(true, !head.state->displayMode->IsInterlaced(),
+		head.state->displayMode->RefreshRateHz(),
+		m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire));
+}
+
 bool LibplaceboVideoRenderer::CanDequeueLocked() const
 {
 	return AlphaQueuePolicy::CanDequeuePrepared(
@@ -28295,7 +28435,8 @@ bool LibplaceboVideoRenderer::CanDequeueLocked() const
 		m_startupPrefillPending,
 		m_impl && m_impl->formatter != nullptr,
 		!m_frameQueue.empty() && m_frameQueue.front().converted != nullptr,
-		!m_frameQueue.empty() && m_frameQueue.front().conversionFailed);
+		!m_frameQueue.empty() && m_frameQueue.front().conversionFailed,
+		MatchedFlipSlotLocked());
 }
 
 

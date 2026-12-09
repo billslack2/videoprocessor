@@ -105,8 +105,17 @@ namespace AlphaQueuePolicy
 		return desired;
 	}
 
+	// A matched progressive stream can spend its reserve when the hardware
+	// presenter has space. Startup still primes the entire configured target.
+	// The display clock separately decides whether a source timestamp is due.
+	inline bool MatchedFlipSlot(bool slot, bool progressive, double sourceHz, double displayHz)
+	{
+		return slot && progressive && sourceHz >= 59.0 && sourceHz <= 61.0 &&
+			displayHz >= sourceHz - 0.12 && displayHz <= sourceHz + 0.12;
+	}
+
 	inline bool CanDequeue(size_t queueDepth, size_t desiredDepth,
-		bool startupPrefillPending)
+		bool startupPrefillPending, bool flipSlot = false)
 	{
 		if (queueDepth == 0)
 			return false;
@@ -114,7 +123,7 @@ namespace AlphaQueuePolicy
 		const size_t desired = NormalizeDesiredDepth(desiredDepth);
 		return startupPrefillPending ?
 			queueDepth >= desired :
-			queueDepth > HealthyLowWater(desired);
+			flipSlot || queueDepth > HealthyLowWater(desired);
 	}
 
 	inline size_t ConversionPreparationDepth(size_t queueDepth,
@@ -125,9 +134,9 @@ namespace AlphaQueuePolicy
 
 	inline bool CanDequeuePrepared(size_t queueDepth, size_t desiredDepth,
 		bool startupPrefillPending, bool requiresConversion,
-		bool converted, bool conversionFailed)
+		bool converted, bool conversionFailed, bool flipSlot = false)
 	{
-		return CanDequeue(queueDepth, desiredDepth, startupPrefillPending) &&
+		return CanDequeue(queueDepth, desiredDepth, startupPrefillPending, flipSlot) &&
 			(!requiresConversion || converted || conversionFailed);
 	}
 

@@ -246,6 +246,64 @@ namespace Tests
 			Assert::IsTrue(AlphaQueuePolicy::CanDequeue(1, 1, false));
 		}
 
+		TEST_METHOD(FlipAdmissionRequiresMatchedProgressiveOutput)
+		{
+			using AlphaQueuePolicy::MatchedFlipSlot;
+			Assert::IsTrue(MatchedFlipSlot(true,true,59.94,59.941));
+			Assert::IsTrue(MatchedFlipSlot(true,true,60,60));
+			Assert::IsFalse(MatchedFlipSlot(false,true,60,60));
+			Assert::IsFalse(MatchedFlipSlot(true,false,60,60));
+			Assert::IsFalse(MatchedFlipSlot(true,true,23.976,59.94));
+			Assert::IsFalse(MatchedFlipSlot(true,true,60,120));
+			Assert::IsFalse(MatchedFlipSlot(true,true,60,0));
+			Assert::IsFalse(MatchedFlipSlot(true,true,60,std::numeric_limits<double>::quiet_NaN()));
+		}
+
+		TEST_METHOD(FlipSlotConsumesReadyReserveButNeverSkipsConversionOrStartup)
+		{
+			using AlphaQueuePolicy::CanDequeuePrepared;
+			for (size_t depth=0; depth<=9; ++depth)
+			{
+				Assert::IsTrue(CanDequeuePrepared(depth,9,true,true,true,false,true)==(depth==9));
+				Assert::IsTrue(CanDequeuePrepared(depth,9,false,true,true,false,true)==(depth>0));
+				Assert::IsTrue(CanDequeuePrepared(depth,9,false,true,true,false,false)==(depth==9));
+				Assert::IsFalse(CanDequeuePrepared(depth,9,false,true,false,false,true));
+				Assert::IsTrue(CanDequeuePrepared(depth,9,false,false,false,false,true)==(depth>0));
+			}
+			// Failures must reach the existing explicit discard path.
+			Assert::IsTrue(CanDequeuePrepared(1,9,false,true,false,true,true));
+		}
+
+		TEST_METHOD(IndependentFlipSlotsCoverBurstyCaptureAndResetWithoutSourceReuse)
+		{
+			using AlphaQueuePolicy::CanDequeuePrepared;
+			for (size_t capacity : {1u, 2u, 3u, 8u})
+			{
+				std::deque<int> input, output;
+				int captured=0, shown=0;
+				for (int i=0;i<9;++i) input.push_back(++captured);
+				bool startup=true;
+				for (int tick=0;tick<1200;++tick)
+				{
+					if (tick) {
+						Assert::IsFalse(output.empty());
+						Assert::AreEqual(++shown,output.front());
+						output.pop_front();
+						// A delayed callback followed by a pair leaves the mean rate intact.
+						const int count=tick%20==4?0:tick%20==5?2:1;
+						for (int i=0;i<count;++i) input.push_back(++captured);
+					}
+					while (output.size()<capacity &&
+						CanDequeuePrepared(input.size(),9,startup,true,true,false,true)) {
+						output.push_back(input.front()); input.pop_front(); startup=false;
+					}
+					Assert::IsTrue(output.size()<=capacity);
+					Assert::AreEqual(9u-(tick%20==4?1u:0u),static_cast<unsigned>(input.size()+output.size()));
+				}
+				Assert::IsFalse(CanDequeuePrepared(input.size(),9,true,true,true,false,true));
+			}
+		}
+
 		TEST_METHOD(ConversionWorkerPreparesOnlyThePresentationWindow)
 		{
 			Assert::AreEqual<size_t>(0,

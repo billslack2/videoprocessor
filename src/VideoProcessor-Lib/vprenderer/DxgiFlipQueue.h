@@ -1,0 +1,136 @@
+#pragma once
+
+#include <windows.h>
+#include <dxgi1_3.h>
+#include <cstdint>
+#include <atomic>
+#include <memory>
+
+// DXGI owns the FIFO of immutable submitted backbuffers. Only the render thread
+// touches the immediate context or submits. A slot is capacity, never a clock,
+// a source timestamp, or evidence that a particular image was displayed.
+class DxgiFlipQueue
+{
+public:
+    struct Signal {
+        HANDLE handle = nullptr;
+        ~Signal() { if (handle) CloseHandle(handle); }
+    };
+    using Lease = std::shared_ptr<Signal>;
+
+    // Access under renderMutex except the published eligibility bit. A waiter
+    // retains only the signal (never the old swapchain or a backbuffer).
+    void Reset()
+    {
+        eligible.store(false, std::memory_order_release);
+        signal.reset();
+        reserved = false;
+        waitStart = 0;
+        waitMs = 0.0;
+        bypass = false;
+        readyAt = 0;
+    }
+
+    bool Attach(IDXGISwapChain* chain, UINT depth)
+    {
+        Reset();
+        DXGI_SWAP_CHAIN_DESC desc{};
+        if (!chain || FAILED(chain->GetDesc(&desc)) ||
+            !(desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) ||
+            (desc.SwapEffect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL &&
+             desc.SwapEffect != DXGI_SWAP_EFFECT_FLIP_DISCARD) ||
+            desc.BufferCount < depth + 1) return false;
+        auto next = std::make_shared<Signal>();
+        IDXGISwapChain2* chain2 = nullptr;
+        if (FAILED(chain->QueryInterface(IID_PPV_ARGS(&chain2)))) return false;
+        UINT actual = 0;
+        if (SUCCEEDED(chain2->SetMaximumFrameLatency(depth)) &&
+            SUCCEEDED(chain2->GetMaximumFrameLatency(&actual)) && actual == depth)
+            next->handle = chain2->GetFrameLatencyWaitableObject();
+        chain2->Release();
+        if (!next->handle) return false;
+        signal = std::move(next);
+        return true;
+    }
+
+    bool Active() const { return !!signal; }
+    bool Elastic() const { return eligible.load(std::memory_order_acquire); }
+    void AllowElastic(bool allow) { eligible.store(allow && !!signal && reserved, std::memory_order_release); }
+    Lease Pending() const { return reserved ? nullptr : signal; }
+    bool Same(const Lease& lease) const { return signal && signal == lease; }
+
+    static int64_t Now()
+    {
+        LARGE_INTEGER value{};
+        QueryPerformanceCounter(&value);
+        return value.QuadPart;
+    }
+    static double Ms(int64_t ticks)
+    {
+        static const double scale = [] {
+            LARGE_INTEGER f{};
+            QueryPerformanceFrequency(&f);
+            return 1000.0 / f.QuadPart;
+        }();
+        return ticks * scale;
+    }
+
+    // Called with the render lock released for the normal path. A stale signal
+    // cannot admit work against a newly created chain.
+    static DWORD Wait(const Lease& lease, DWORD timeout)
+    {
+        return WaitForSingleObjectEx(lease->handle, timeout, FALSE);
+    }
+    void BeginWait() { if (!waitStart) waitStart = Now(); }
+    bool Complete(const Lease& lease, DWORD result)
+    {
+        if (!Same(lease) || reserved) return false;
+        const auto now = Now();
+        if (result == WAIT_TIMEOUT && Ms(now - waitStart) < 20.0) return false;
+        waitMs = Ms(now - waitStart);
+        waitStart = 0;
+        readyAt = now;
+        // A minimized or removed display must not wedge shutdown waiting for a
+        // credit. Use one checked, conventional Present to observe its status.
+        bypass = result != WAIT_OBJECT_0;
+        if (bypass) ++waitFailures;
+        reserved = true;
+        return true;
+    }
+
+    // A chain may be replaced inside RenderLocked after normal slot admission.
+    // Also covers transition clears and repeats within a multi-output batch.
+    void EnsureSlot()
+    {
+        if (auto pending = Pending()) {
+            BeginWait();
+            Complete(pending, Wait(pending, 21));
+        }
+    }
+
+    HRESULT Present(IDXGISwapChain* chain)
+    {
+        const bool async = Active() && reserved && !bypass;
+        reserved = false;
+        eligible.store(false, std::memory_order_release);
+        if (!chain) return E_POINTER;
+        HRESULT hr = chain->Present(1, async ? DXGI_PRESENT_DO_NOT_WAIT : 0);
+        // A rejected nonblocking call did not transfer ownership. Finish the
+        // SAME backbuffer once, without rendering a duplicate or losing its ID.
+        if (async && (hr == DXGI_ERROR_WAS_STILL_DRAWING || hr == DXGI_ERROR_INVALID_CALL)) {
+            ++busyRetries;
+            hr = chain->Present(1, 0);
+        }
+        return hr;
+    }
+
+    double LastWaitMs() const { return waitMs; }
+    int64_t ReadyAt() const { return readyAt; }
+    uint64_t waitFailures = 0, busyRetries = 0;
+private:
+    Lease signal;
+    std::atomic_bool eligible{false};
+    bool reserved = false, bypass = false;
+    int64_t waitStart = 0, readyAt = 0;
+    double waitMs = 0.0;
+};
