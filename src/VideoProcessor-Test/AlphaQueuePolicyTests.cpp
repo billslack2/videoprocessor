@@ -2,6 +2,7 @@
 #include "CppUnitTest.h"
 
 #include <vprenderer/AlphaQueuePolicy.h>
+#include <vprenderer/DisplayVsyncClock.h>
 #include <vprenderer/AlphaConversionTimingWindow.h>
 
 #include <limits>
@@ -285,6 +286,34 @@ namespace Tests
 			}
 			// Failures must reach the existing explicit discard path.
 			Assert::IsTrue(CanDequeuePrepared(1,9,false,true,false,true,true));
+		}
+
+		TEST_METHOD(FasterCompositorCannotDrainTheProjectorReserveOverFourHours)
+		{
+			MonitorFlipPacer pacer;
+			const double projector = 59.94117, compositor = 59.95062;
+			constexpr int64_t origin = 118374656000000LL;
+			const int ticks = static_cast<int>(projector * 14400);
+			int64_t last = origin;
+			for (int n=0; n<ticks; ++n) {
+				const int64_t credit = origin + static_cast<int64_t>(std::llround(
+					(std::max)(0,n-3)*1.0e9/compositor));
+				const auto now = (std::max)(last,credit);
+				const auto wait = pacer.WaitNs(now);
+				if (n<4 && wait) Assert::Fail(L"Initial prime was throttled");
+				last = now + wait;
+				const int arrivals = static_cast<int>((last-origin)*projector/1.0e9);
+				const int reserve = 8 + arrivals - n - 1;
+				if (n>=4 && (reserve<3 || reserve>5)) Assert::Fail(L"Reserve escaped the phase margin");
+				pacer.Submitted(last,projector,4,1,1);
+			}
+			Assert::IsTrue(pacer.Matches(1,1,projector));
+			Assert::IsFalse(pacer.Matches(1,2,projector));
+			Assert::IsFalse(pacer.Matches(2,1,projector));
+			pacer.Submitted(last,projector,4,2,1);
+			Assert::AreEqual<int64_t>(0,pacer.WaitNs(last));
+			pacer.Submitted(last,24,4,2,1);
+			Assert::IsFalse(pacer.Matches(2,1,24));
 		}
 
 		TEST_METHOD(StartupStocksBothStagesOnceWithinHardCapacity)

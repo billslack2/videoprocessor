@@ -60,6 +60,7 @@ public:
     bool HasCredit() const { return signal && reserved && !bypass; }
     bool Elastic() const { return eligible.load(std::memory_order_acquire); }
     void AllowElastic(bool allow) { eligible.store(allow && HasCredit(), std::memory_order_release); }
+    Lease CurrentSignal() const { return signal; }
     Lease Pending() const { return reserved ? nullptr : signal; }
     bool Same(const Lease& lease) const { return signal && signal == lease; }
 
@@ -126,6 +127,17 @@ public:
             hr = chain->Present(1, 0);
         }
         return hr;
+    }
+
+    // A monitor-rate hold is part of slot admission. Keep it separate from
+    // render cost while preserving the original end-to-end gap measurements.
+    void FinishPacing()
+    {
+        if (reserved && readyAt) {
+            const auto now = Now();
+            waitMs += Ms(now - readyAt);
+            readyAt = now;
+        }
     }
 
     double LastWaitMs() const { return waitMs; }

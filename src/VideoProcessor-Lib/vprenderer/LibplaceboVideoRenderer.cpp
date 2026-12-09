@@ -4522,6 +4522,22 @@ struct LibplaceboVideoRenderer::Impl
 	pl_swapchain swapchain = nullptr;
     DxgiFlipQueue flipQueue;
     bool requestFlipQueue = false;
+    MonitorFlipPacer monitorPacer;
+    // Only the render thread uses this timer. Its lifetime spans unlocked
+    // waits, including a concurrent output replacement.
+    struct PaceTimer {
+        HANDLE handle = CreateWaitableTimerExW(nullptr, nullptr, 0x2 /* high resolution */, TIMER_ALL_ACCESS);
+        ~PaceTimer() { if (handle) CloseHandle(handle); }
+        void Wait(int64_t ns)
+        {
+            LARGE_INTEGER due{};
+            due.QuadPart = -((ns + 99) / 100);
+            if (handle && SetWaitableTimer(handle, &due, 0, nullptr, nullptr, FALSE))
+                WaitForSingleObject(handle, 5);
+            else
+                std::this_thread::sleep_for(std::chrono::nanoseconds(ns));
+        }
+    } paceTimer;
     // Lifetime counters are sampled without taking the render lock. An OSD
     // reset changes only the host's baseline, never these or the log windows.
     std::atomic<uint64_t> longSubmissions{0}, twoRefresh{0}, repeatPresents{0};
@@ -4539,6 +4555,8 @@ struct LibplaceboVideoRenderer::Impl
         size_t low=SIZE_MAX, high=0;
         double maxSlotWait=0, maxPresent=0, maxWork=0, maxAge=0, maxGap=0, maxSourceGap=0;
         uint64_t overBudget=0, softwareWaits=0, avoidedWaits=0;
+        uint64_t monitorHolds=0;
+        double monitorHoldPeak=0;
         double maxSoftwareWait=0, maxAvoidedWait=0;
     } flipWindow;
 
@@ -4549,6 +4567,8 @@ struct LibplaceboVideoRenderer::Impl
         flipReporting.store(flipQueue.Active(), std::memory_order_relaxed);
         flipStatsAvailable.store(sample.available, std::memory_order_relaxed);
         if (!flipQueue.Active()) return;
+        monitorPacer.Submitted(SteadyClockNowNs(), sample.expectedDisplayHz,
+            appliedPresentationDepth, record.generation, displayCadenceOutputEpoch);
         const auto now = GetTickCount64();
         auto& w = flipWindow;
         if (!w.start || w.generation != record.generation || w.epoch != displayCadenceOutputEpoch)
@@ -4632,14 +4652,16 @@ struct LibplaceboVideoRenderer::Impl
         const double inputHz = w.firstCallback && w.lastCallback > w.firstCallback ?
             (w.lastSequence - w.firstSequence) * static_cast<double>(sample.qpcFrequency) /
             (w.lastCallback - w.firstCallback) : 0.0;
-        DebugLog::Log("VP async flip window: generation=%llu epoch=%llu window_ms=%llu source=%llu sources=%llu repeats=%llu skipped=%llu nonadvancing=%llu fifo_after=%zu..%zu slot_wait_peak_ms=%.3f slot_to_submit_end_peak_ms=%.3f over_budget=%llu swap_peak_ms=%.3f callback_to_submit_peak_ms=%.3f submit_gap_peak_ms=%.3f source_gap_peak_ms=%.3f two_refresh=%llu slot_failures_total=%llu busy_retries_total=%llu software_sleeps=%llu sleep_peak_ms=%.3f avoided_sleeps=%llu avoided_peak_ms=%.3f pending_est=%d..%d sync_hz=%.6f source_hz=%.6f sync_span_s=%.2f",
+        DebugLog::Log("VP async flip window: generation=%llu epoch=%llu window_ms=%llu source=%llu sources=%llu repeats=%llu skipped=%llu nonadvancing=%llu fifo_after=%zu..%zu slot_wait_peak_ms=%.3f slot_to_submit_end_peak_ms=%.3f over_budget=%llu swap_peak_ms=%.3f callback_to_submit_peak_ms=%.3f submit_gap_peak_ms=%.3f source_gap_peak_ms=%.3f two_refresh=%llu slot_failures_total=%llu busy_retries_total=%llu software_sleeps=%llu sleep_peak_ms=%.3f avoided_sleeps=%llu avoided_peak_ms=%.3f pending_est=%d..%d sync_hz=%.6f source_hz=%.6f sync_span_s=%.2f monitor_holds=%llu monitor_peak_ms=%.3f",
             w.generation,w.epoch,now-w.start,w.lastSource,w.sources,w.repeats,w.skipped,w.nonadvancing,
             w.sources?w.low:0,w.high,w.maxSlotWait,w.maxWork,w.overBudget,w.maxPresent,w.maxAge,w.maxGap,
             w.maxSourceGap,w.refreshGaps,flipQueue.waitFailures,flipQueue.busyRetries,
             w.softwareWaits,w.maxSoftwareWait,w.avoidedWaits,w.maxAvoidedWait,
             w.pendingMin==UINT_MAX?-1:static_cast<int>(w.pendingMin),
             w.pendingMin==UINT_MAX?-1:static_cast<int>(w.pendingMax),syncHz,inputHz,
-            w.firstSync ? DxgiFlipQueue::Ms(w.lastSync-w.firstSync)/1000.0 : 0.0);
+            w.firstSync ? DxgiFlipQueue::Ms(w.lastSync-w.firstSync)/1000.0 : 0.0,
+            w.monitorHolds,w.monitorHoldPeak);
+        w.monitorHolds=0; w.monitorHoldPeak=0;
         w.pendingMin=UINT_MAX; w.pendingMax=0;
         w.start=now;
         w.sources=w.repeats=w.skipped=w.nonadvancing=w.refreshGaps=w.overBudget=0;
@@ -4652,6 +4674,7 @@ struct LibplaceboVideoRenderer::Impl
     {
         flipQueue.Reset();
         flipWindow = {};
+        monitorPacer.Reset();
         if (requestFlipQueue && !params.blit && !params.swapchain)
         {
             params.flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
@@ -26691,6 +26714,31 @@ bool LibplaceboVideoRenderer::WaitForDisplaySlot(
         m_impl->displayVsyncClock.SkipMissed(nowNs);
         const int64_t waitNs = m_impl->displayVsyncClock.SubmissionWaitNs(
             nowNs, m_impl->appliedPresentationDepth);
+        const double outputHz = m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire);
+        const double inputHz = m_measuredFrameRate.load(std::memory_order_relaxed);
+        // The selected display sets the sustained rate. DXGI still owns
+        // capacity. Ignore a queue-tail estimate paced by another monitor.
+        if (queue.HasCredit() && !m_impl->temporalRenderer.Mixing() &&
+            m_impl->displayCadenceHealth.Get().state == DisplayCadenceHealth::State::Healthy &&
+            AlphaQueuePolicy::MatchedFlipSlot(true, true, inputHz, outputHz) &&
+            std::abs(inputHz-outputHz) < 0.01 &&
+            m_impl->monitorPacer.Matches(m_impl->displayCadenceSourceGeneration,
+                m_impl->displayCadenceOutputEpoch, outputHz))
+        {
+            const auto lead = m_impl->monitorPacer.WaitNs(nowNs);
+            if (lead <= 0) return true;
+            auto lease = queue.CurrentSignal();
+            renderGuard.unlock();
+            m_impl->paceTimer.Wait((std::min)(lead, int64_t(4000000)));
+            renderGuard.lock();
+            if (queue.Same(lease)) {
+                queue.FinishPacing();
+                auto& w = m_impl->flipWindow;
+                ++w.monitorHolds;
+                w.monitorHoldPeak = (std::max)(w.monitorHoldPeak, lead / 1.0e6);
+            }
+            continue;
+        }
         if (waitNs <= 0) return true;
         // The waitable chain is created only for progressive 60p. Retain
         // the source clock's PTS decisions and the runaway compositor guard.
