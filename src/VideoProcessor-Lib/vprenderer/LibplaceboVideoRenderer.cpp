@@ -51,7 +51,6 @@
 #include <vprenderer/AlphaQueuePolicy.h>
 #include <vprenderer/AlphaRecoveryHistory.h>
 #include <vprenderer/VpGeometryWarmup.h>
-#include <optional>
 #include "DxgiFlipQueue.h"
 #include <vprenderer/LibplaceboDisplayLut.h>
 #include <vprenderer/LibplaceboCalibrationLutPolicy.h>
@@ -761,7 +760,7 @@ namespace
     struct ProgramSample {
         unsigned translations=0,hits=0;
         double compileMs=0;
-        static inline thread_local ProgramSample* current=nullptr;
+        static thread_local ProgramSample* current;
         pl_log context;
         pl_log_level previous;
         ProgramSample* parent;
@@ -771,10 +770,12 @@ namespace
                 previous=pl_log_level_update(context,PL_LOG_DEBUG);
             }
         }
-        ~ProgramSample() {
+        ~ProgramSample() { Finish(); }
+        void Finish() {
             if(context) {
                 pl_log_level_update(context,previous);
                 current=parent;
+                context=nullptr;
             }
         }
         void Observe(const char* msg) {
@@ -785,6 +786,8 @@ namespace
             }
         }
     };
+
+    thread_local ProgramSample* ProgramSample::current=nullptr;
 
 	void LibplaceboLog(void* privateContext, enum pl_log_level level,
 		const char* message)
@@ -20844,8 +20847,7 @@ releaseDriftBaseRetention =
         lastProgramGeometry=programGeometry;
         traceGeometryReuse=geometryChanged;
         const int objectsBefore=traceGeometry?pl_cache_objects(cache):0;
-        std::optional<ProgramSample> programSample;
-        if(traceGeometry) programSample.emplace(log);
+        ProgramSample programSample(traceGeometry?log:nullptr);
         const auto threadCpu=[]() -> uint64_t {
             FILETIME created{},exited{},kernel{},user{};
             if(!GetThreadTimes(GetCurrentThread(),&created,&exited,&kernel,&user)) return 0;
@@ -21018,11 +21020,11 @@ releaseDriftBaseRetention =
 		const auto renderEnd = SteadyClock::now();
 		const double renderMs = std::chrono::duration<double, std::milli>(
 			renderEnd - renderStart).count();
-        if(programSample) {
+        if(traceGeometry) {
             const auto cpuAfter=threadCpu();
-            const auto sampleMs=programSample->compileMs;
-            const auto translates=programSample->translations, hits=programSample->hits;
-            programSample.reset();
+            const auto sampleMs=programSample.compileMs;
+            const auto translates=programSample.translations, hits=programSample.hits;
+            programSample.Finish();
             const auto now=GetTickCount64();
             if(now>=nextGeometryTraceTick || geometryTraceBurst<6 || renderMs>=10.0 || translates) {
                 if(now>=nextGeometryTraceTick) {geometryTraceBurst=0;nextGeometryTraceTick=now+1000;}
