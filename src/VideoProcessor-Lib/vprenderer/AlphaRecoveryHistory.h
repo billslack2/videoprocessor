@@ -45,6 +45,44 @@ public:
         if (count < Capacity) ++count;
     }
 
+    // Only override a single age-based removal. The check runs at render
+    // completion, when a new arrival can add a frame to the dequeue sample.
+    // No wait, timer, or dependency on optional DXGI statistics.
+    bool CanKeepReadyHead(uint64_t gen, uint64_t outputEpoch, uint64_t serial,
+        uint64_t head, size_t depth, size_t target, size_t capacity,
+        double ageMs, double periodMs, double cycleMs) const
+    {
+        if (gen != generation || outputEpoch != epoch || serial != last ||
+            count < Before + 1 || depth <= target || depth >= capacity ||
+            depth - target > 3 || !(periodMs > 0) ||
+            !(cycleMs > 0 && cycleMs < 1.5 * periodMs) ||
+            !(ageMs > 0 && ageMs <= (depth - 1 + 0.125) * periodMs))
+            return false;
+        const auto& current = rows[last % Capacity];
+        if (current.source + 1 != head || current.depth + 2 < depth ||
+            current.depth > depth || !(current.oldest > 0)) return false;
+        const auto& first = rows[(last - Before) % Capacity];
+        // Reject a growing backlog even when each individual gap is small.
+        if (current.oldest > first.oldest + 0.25 * periodMs ||
+            current.depth > first.depth + 1) return false;
+        double elapsed = 0;
+        for (size_t i = 0; i <= Before; ++i) {
+            const auto& row = rows[(last - i) % Capacity];
+            if (row.repeat || row.disjoint || row.bypass ||
+                row.source + i != current.source || !(row.oldest > 0) ||
+                row.depth > target + 2 || row.depth + 2 < depth) return false;
+            if (i == Before) break;
+            const auto& prev = rows[(last - i - 1) % Capacity];
+            if (!(row.gap > 0 && row.gap < 1.5 * periodMs)) return false;
+            if (row.stats && prev.stats &&
+                (row.refresh - prev.refresh != 1 || row.displayed - prev.displayed != 1))
+                return false;
+            elapsed += row.gap;
+        }
+        return elapsed >= (Before - 0.25) * periodMs &&
+               elapsed <= (Before + 0.25) * periodMs;
+    }
+
     void Resolve(uint64_t gen, uint64_t source, uint64_t serial, double total, double core)
     {
         auto& row = rows[serial % Capacity];

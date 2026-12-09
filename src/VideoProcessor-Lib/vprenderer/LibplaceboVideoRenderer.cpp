@@ -4609,6 +4609,7 @@ struct LibplaceboVideoRenderer::Impl
         double maxSoftwareWait=0, maxAvoidedWait=0;
     } flipWindow;
     AlphaRecoveryHistory recoveryHistory;
+    uint64_t nextKeptHeadLogMs = 0;
 
     static void LogRecoveryRow(const AlphaRecoveryHistory::Row& r)
     {
@@ -28089,6 +28090,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 					bool recoveredBacklog = false;
 					uint64_t firstRemoved = 0, lastRemoved = 0, retainedSource = 0;
 					double lastRemovedMs = 0.0;
+					uint64_t keptHead = 0;
 					struct Removed { uint64_t source; double age; bool repeat; };
 					std::array<Removed, 8> removed;
 					{
@@ -28111,9 +28113,23 @@ void LibplaceboVideoRenderer::RenderLoop()
 						if (!m_frameQueue.empty())
 							oldestBeforeMs = queuedAgeMs(m_frameQueue.front());
 						// A reset while rendering cannot evict entries of the new generation.
-						const size_t retire = !m_stopRequested && m_queueGeneration == frameGeneration ?
+						size_t retire = !m_stopRequested && m_queueGeneration == frameGeneration ?
 							AlphaQueuePolicy::RecoveryDropCount(m_frameQueue, recoveryTarget,
 								renderCycleMs, captureRateHz, queuedAgeMs) : 0;
+						if (retire == 1 && actuallySubmitted && motionDraws == 1 &&
+						    !cadenceRepeat && !m_startupPrefillPending && m_impl->flipQueue.Active() &&
+						    captureRateHz >= 10 && captureRateHz <= 240 &&
+						    renderCycleMs < AlphaQueuePolicy::RenderStallThresholdMs(captureRateHz) &&
+						    !m_frameQueue.front().cadenceRepeat && !m_frameQueue.front().conversionFailed &&
+						    m_frameQueue.front().sourceSequence == sourceSequence + 1 && CanDequeueLocked() &&
+						    m_impl->recoveryHistory.CanKeepReadyHead(frameGeneration,
+						        m_impl->displayCadenceOutputEpoch, m_impl->renderLoadSubmissionSerial,
+						        m_frameQueue.front().sourceSequence, queueBefore, recoveryTarget,
+						        m_frameQueueMaxSize, oldestBeforeMs, 1000.0 / captureRateHz, renderCycleMs))
+						{
+						    keptHead = m_frameQueue.front().sourceSequence;
+						    retire = 0;
+						}
 						recoveredBacklog = retire != 0;
 						if (recoveredBacklog)
 						{
@@ -28146,6 +28162,13 @@ void LibplaceboVideoRenderer::RenderLoop()
 						}
 					}
 
+					if (keptHead && GetTickCount64() >= m_impl->nextKeptHeadLogMs)
+					{
+					    m_impl->nextKeptHeadLogMs = GetTickCount64() + 5000;
+					    DebugLog::Log("VP recovery keep: source=%llu next=%llu depth=%zu target=%zu age_ms=%.3f period_ms=%.3f cycle_ms=%.3f reason=steady_progress",
+					        sourceSequence, keptHead, queueBefore, recoveryTarget,
+					        oldestBeforeMs, 1000.0 / captureRateHz, renderCycleMs);
+					}
 					if (recoveredBacklog)
 					{
 						const uint64_t droppedTotal =

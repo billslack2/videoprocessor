@@ -503,6 +503,74 @@ namespace Tests
 			}
 		}
 
+        TEST_METHOD(ReadyHeadSurvivesLiveTv134430WithoutDelayingSubmissions)
+        {
+            using namespace AlphaQueuePolicy;
+            const double period = 1000.0 / 59.941124;
+            const double gaps[] = {16.187,17.300,16.542,16.522,16.891,15.958,17.075};
+            const double ages[] = {82.758,83.395,82.380,82.646,82.894,82.101,83.027};
+            const size_t depths[] = {5,6,5,5,6,5,5};
+            AlphaRecoveryHistory history;
+            auto emit = [](const AlphaRecoveryHistory::Row&){};
+            AlphaRecoveryHistory::Row row{};
+            row.generation=1; row.epoch=3; row.stats=true;
+            for (size_t i=0; i<7; ++i) {
+                row.serial=243886+i; row.source=244293+i; row.depth=depths[i];
+                row.oldest=ages[i]; row.gap=gaps[i];
+                row.displayed=243880+static_cast<uint32_t>(i);
+                row.refresh=2841332+static_cast<uint32_t>(i);
+                history.Push(row,emit);
+            }
+            struct Item { double age; bool cadenceRepeat=false; };
+            std::deque<Item> queue{{100.106},{83.282},{66.6},{50},{33},{16},{0}};
+            auto age=[](const Item& item){return item.age;};
+            Assert::AreEqual<size_t>(1,RecoveryDropCount(queue,4,17.076,59.941124,age));
+            auto keep=[&](size_t depth,double oldest,double cycle) {
+                return history.CanKeepReadyHead(1,3,row.serial,row.source+1,depth,4,8,oldest,period,cycle);
+            };
+            Assert::IsTrue(keep(7,100.106,17.076));
+            Assert::IsFalse(keep(8,100.106,17.076));
+            Assert::IsFalse(keep(7,110,17.076));
+            Assert::IsFalse(keep(7,100.106,105.400));
+            Assert::IsFalse(history.CanKeepReadyHead(1,4,row.serial,244300,7,4,8,100.106,period,17.076));
+            queue.push_back({0});
+            Assert::AreEqual<size_t>(4,RecoveryDropCount(queue,4,105.400,59.941124,age));
+            // Counterfactual steady continuation, one arrival and dequeue each period.
+            for (size_t i=0; i<600; ++i) {
+                ++row.source; ++row.serial; ++row.displayed; ++row.refresh;
+                row.depth=6; row.oldest=5*period; row.gap=period;
+                history.Push(row,emit);
+                Assert::IsTrue(keep(7,6*period,period));
+            }
+            ++row.source; ++row.serial; ++row.displayed; row.refresh+=2;
+            history.Push(row,emit);
+            Assert::IsFalse(keep(7,6*period,period));
+        }
+
+        TEST_METHOD(ReadyHeadNeedsStableProgressAtEveryRate)
+        {
+            for (double hz : {23.976,24.0,25.0,29.97,30.0,50.0,59.94,60.0,120.0,144.0,240.0}) {
+                const double p=1000.0/hz;
+                for (int fault=0; fault<8; ++fault) {
+                    AlphaRecoveryHistory h;
+                    for (int i=0;i<7;++i) {
+                        AlphaRecoveryHistory::Row r{};
+                        r.serial=10+i; r.source=100+i; r.generation=1; r.epoch=4;
+                        r.depth=5; r.oldest=5*p; r.gap=p;
+                        if (fault==1 && i==3) r.repeat=true;
+                        if (fault==2 && i==2) r.bypass=true;
+                        if (fault==3 && i==4) r.disjoint=true;
+                        if (fault==4 && i==5) r.gap=2*p;
+                        if (fault==5 && i==0) r.oldest=4*p;
+                        if (fault==6 && i==1) r.source--;
+                        if (fault==7) r.gap*=1.08;
+                        h.Push(r,[](const AlphaRecoveryHistory::Row&){});
+                    }
+                    Assert::AreEqual(fault==0,h.CanKeepReadyHead(1,4,16,107,7,4,8,6*p,p,p));
+                }
+            }
+        }
+
 		TEST_METHOD(RecoveryHistoryEmitsBoundedContextAndOnlyMatchingGpuResults)
 		{
 			AlphaRecoveryHistory history;
