@@ -503,6 +503,94 @@ namespace Tests
 			}
 		}
 
+        TEST_METHOD(CoveredSlotTimeoutKeeps75882AndCatchesUpWithoutWaiting)
+        {
+            // 16:03:39. Seven known observations only; the following four
+            // submission times are used solely to test the counterfactual.
+            using namespace AlphaQueuePolicy;
+            const double p=16.683;
+            const double gaps[]={16.884,16.859,16.925,15.918,17.203,17.217,41.935};
+            const double ages[]={68.348,68.536,68.440,68.393,68.331,68.331,95.193};
+            AlphaRecoveryHistory h;
+            AlphaRecoveryHistory::Row r{};
+            r.generation=1; r.epoch=3; r.stats=true;
+            auto emit=[](const AlphaRecoveryHistory::Row&){};
+            for (unsigned i=0;i<7;++i) {
+                r.serial=r.source=75875+i; r.gap=gaps[i]; r.oldest=ages[i];
+                r.depth=i==6?6:5; r.displayed=75871+i+(i==6);
+                r.sync=r.refresh=3341758+i+(i==6);
+                r.slotTimeout=r.bypass=i==6; r.credit=i==6?20.544:10.0; r.swap=0.133;
+                h.Push(r,emit);
+            }
+            struct Item { uint64_t source; double arrival; bool cadenceRepeat=false; };
+            std::deque<Item> q;
+            for (unsigned i=0;i<6;++i) q.push_back({75882+i,-100.091+i*p});
+            double now=0;
+            auto age=[&](const Item& item){return now-item.arrival;};
+            const double hz=1000.0/p;
+            Assert::AreEqual<size_t>(1,RecoveryDropCount(q,4,4.896,hz,age));
+            Assert::IsFalse(h.CanKeepReadyHead(1,3,75881,75882,6,4,8,100.091,p,4.896));
+            Assert::IsTrue(h.CanKeepAfterCoveredGap(1,3,r.serial,q.front().source,q.size(),4,8,
+                age(q.front()),StaleBacklogAgeThresholdMs(hz,4),p,4.896));
+            // A sixth period elapsed just before the sample. Model the next
+            // arrival immediately and then at the source rate, never delaying a dequeue.
+            unsigned arrived=0;
+            const double dt[]={4.928,8.782,9.761,16.976};
+            for (unsigned i=0;i<4;++i) {
+                now+=dt[i];
+                while (arrived*p<=now) {
+                    q.push_back({75888+arrived,arrived*p}); ++arrived;
+                    Assert::IsTrue(q.size()<8);
+                }
+                Assert::AreEqual<uint64_t>(75882+i,q.front().source);
+                q.pop_front();
+                Assert::AreEqual<size_t>(0,RecoveryDropCount(q,4,5.0,hz,age));
+            }
+            Assert::AreEqual<size_t>(5,q.size());
+            Assert::AreEqual(40.447,now,0.001);
+            Assert::AreEqual(73.806,age(q.front()),0.005);
+            ++r.serial; ++r.source; r.displayed+=2; r.refresh+=2; r.sync+=2;
+            h.Push(r,emit);
+            Assert::IsFalse(h.CanKeepAfterCoveredGap(1,3,r.serial,r.source+1,6,4,8,100.091,100,p,4.896));
+        }
+
+        TEST_METHOD(CoveredSlotTimeoutRejectsUnsafeRecovery)
+        {
+            for (double hz:{23.976,24.0,25.0,29.97,30.0,50.0,59.94,60.0,120.0,144.0}) {
+                const double p=1000.0/hz;
+                const double limit=AlphaQueuePolicy::StaleBacklogAgeThresholdMs(hz,4);
+                for (int fault=0;fault<18;++fault) {
+                    AlphaRecoveryHistory h;
+                    for(unsigned i=0;i<7;++i){
+                        AlphaRecoveryHistory::Row r{};
+                        r.generation=1; r.epoch=3; r.stats=true; r.serial=r.source=100+i;
+                        r.displayed=r.sync=r.refresh=80+i+(i==6);
+                        r.credit=p; r.swap=0.1; r.depth=i==6?6:5;
+                        r.oldest=i==6?limit-0.25*p:4*p;
+                        r.gap=i==6?2.5*p:p; r.bypass=r.slotTimeout=i==6;
+                        if(i==6) {
+                            if(fault==1) r.stats=false;
+                            if(fault==2) --r.displayed;
+                            if(fault==3) ++r.sync;
+                            if(fault==4) r.slotTimeout=false;
+                            if(fault==5) r.gap=3.1*p;
+                            if(fault==6) r.disjoint=true;
+                            if(fault==7) r.swap=2*p;
+                            if(fault==8) r.repeat=true;
+                        }
+                        if(fault==9 && i==3) r.bypass=true;
+                        if(fault==10 && i==5) r.oldest=4.5*p;
+                        if(fault==11 && i==2) r.source++;
+                        h.Push(r,[](const AlphaRecoveryHistory::Row&){});
+                    }
+                    const bool keep=h.CanKeepAfterCoveredGap(fault==12?2:1,fault==13?4:3,
+                        106,fault==14?108:107,6,4,fault==15?7:8,
+                        limit+(fault==16?0.5:0.005)*p,limit,p,fault==17?3*p:0.3*p);
+                    Assert::AreEqual(fault==0 && limit+0.005*p<=6.125*p,keep);
+                }
+            }
+        }
+
         TEST_METHOD(ReadyHeadSurvivesLiveTv134430WithoutDelayingSubmissions)
         {
             using namespace AlphaQueuePolicy;

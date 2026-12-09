@@ -23,6 +23,8 @@ public:
         double oldest = 0, callbackAge = 0, enqueueAge = 0, gap = 0;
         double credit = 0, pacing = 0, requestedHold = 0, work = 0, swap = 0;
         double gpu = -1, core = -1;
+        bool slotTimeout = false;
+        double softwareMs = 0;
     };
 
     template<class Emit>
@@ -81,6 +83,50 @@ public:
         }
         return elapsed >= (Before - 0.25) * periodMs &&
                elapsed <= (Before + 0.25) * periodMs;
+    }
+
+    // One isolated slot timeout after steady one-to-one delivery. The
+    // existing steady-progress exception deliberately rejects any bypass.
+    // Here, only positive, paired display evidence can excuse the long gap.
+    // No future sample, retry, or deadline extension is needed. The bypass
+    // stays in history, so the very next decision cannot reuse this exception.
+    bool CanKeepAfterCoveredGap(uint64_t gen, uint64_t outputEpoch, uint64_t serial,
+        uint64_t head, size_t depth, size_t target, size_t capacity,
+        double ageMs, double thresholdMs, double periodMs, double cycleMs) const
+    {
+        if (gen != generation || outputEpoch != epoch || last != serial ||
+            count < Before + 1 || depth <= target || depth - target > 2 ||
+            capacity <= depth || capacity - depth < 2 ||
+            !(periodMs > 0 && cycleMs > 0 && cycleMs < periodMs) ||
+            !(ageMs >= thresholdMs && ageMs <= thresholdMs + periodMs / 8 &&
+              ageMs <= (depth + 0.125) * periodMs)) return false;
+        const auto& current = rows[last % Capacity];
+        if (!current.bypass || !current.slotTimeout || current.source + 1 != head ||
+            current.depth != depth || !(current.credit > 0) ||
+            !(current.gap >= 1.5 * periodMs && current.gap <= 3 * periodMs) ||
+            !(current.swap >= 0 && current.swap < periodMs) ||
+            !(current.oldest > 0 && current.oldest <= ageMs)) return false;
+        double priorElapsed = 0;
+        for (size_t i=0; i<=Before; ++i) {
+            const auto& r=rows[(last-i)%Capacity];
+            if (!r.stats || r.disjoint || r.repeat || r.source+i != current.source)
+                return false;
+            if (i && (r.bypass || r.depth > target+1 ||
+                !(r.oldest > 0 && r.oldest < thresholdMs))) return false;
+            if (i==Before) break;
+            const auto& prev=rows[(last-i-1)%Capacity];
+            const uint32_t advances=r.displayed-prev.displayed;
+            if (advances != r.refresh-prev.refresh || advances != r.sync-prev.sync ||
+                (i ? advances != 1 : (advances < 2 || advances > 3))) return false;
+            if (i) {
+                if (!(r.gap > 0 && r.gap < 1.5 * periodMs)) return false;
+                priorElapsed+=r.gap;
+            }
+        }
+        const auto& prior=rows[(last-1)%Capacity];
+        const auto& first=rows[(last-Before)%Capacity];
+        return prior.depth <= first.depth && prior.oldest <= first.oldest + 0.25 * periodMs &&
+            priorElapsed >= (Before-1.25)*periodMs && priorElapsed <= (Before-0.75)*periodMs;
     }
 
     void Resolve(uint64_t gen, uint64_t source, uint64_t serial, double total, double core)

@@ -28,7 +28,8 @@ public:
         reserved = false;
         waitStart = 0;
         waitMs = creditMs = maxLeadMs = 0.0;
-        bypass = false;
+        bypass = slotTimeout = false;
+        softwareMs = 0;
         readyAt = 0;
     }
 
@@ -98,6 +99,8 @@ public:
         readyAt = now;
         // A minimized or removed display must not wedge shutdown waiting for a
         // credit. Use one checked, conventional Present to observe its status.
+        slotTimeout = result == WAIT_TIMEOUT;
+        softwareMs = 0;
         bypass = result != WAIT_OBJECT_0;
         if (bypass) ++waitFailures;
         reserved = true;
@@ -145,6 +148,9 @@ public:
     double CreditWaitMs() const { return creditMs; }
     double PacingMs() const { return waitMs - creditMs; }
     double MaxLeadMs() const { return maxLeadMs; }
+    bool TimedOut() const { return slotTimeout; }
+    void AddSoftwareWait(double ms) { if (reserved) softwareMs+=ms; }
+    double SoftwareWaitMs() const { return softwareMs; }
     bool Bypassed() const { return bypass; }
     double LastWaitMs() const { return waitMs; }
     int64_t ReadyAt() const { return readyAt; }
@@ -154,6 +160,8 @@ private:
     std::atomic<UINT> verifiedDepth{0};
     std::atomic_bool eligible{false};
     bool reserved = false, bypass = false;
+    bool slotTimeout = false;
+    double softwareMs = 0;
     int64_t waitStart = 0, readyAt = 0;
     double waitMs = 0.0, creditMs = 0.0, maxLeadMs = 0.0;
 };

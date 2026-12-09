@@ -4657,11 +4657,11 @@ struct LibplaceboVideoRenderer::Impl
 
     static void LogRecoveryRow(const AlphaRecoveryHistory::Row& r)
     {
-        DebugLog::Log("VP recovery history: generation=%llu epoch=%llu trigger_serial=%llu reason=%s serial=%llu source=%llu frame=%llu repeat=%d timestamp=%lld submit_qpc=%lld gap_ms=%.3f credit_wait_ms=%.3f pacing_ms=%.3f max_lead_ms=%.3f bypass=%d work_ms=%.3f present_ms=%.3f gpu_ms=%.3f gpu_core_ms=%.3f fifo_after=%zu oldest_at_dequeue_ms=%.3f callback_age_ms=%.3f enqueue_age_ms=%.3f present_id=%u stats_valid=%d disjoint=%d displayed=%u sync_refresh=%u present_refresh=%u",
+        DebugLog::Log("VP recovery history: generation=%llu epoch=%llu trigger_serial=%llu reason=%s serial=%llu source=%llu frame=%llu repeat=%d timestamp=%lld submit_qpc=%lld gap_ms=%.3f credit_wait_ms=%.3f pacing_ms=%.3f max_lead_ms=%.3f bypass=%d work_ms=%.3f present_ms=%.3f gpu_ms=%.3f gpu_core_ms=%.3f fifo_after=%zu oldest_at_dequeue_ms=%.3f callback_age_ms=%.3f enqueue_age_ms=%.3f present_id=%u stats_valid=%d disjoint=%d displayed=%u sync_refresh=%u present_refresh=%u slot_timeout=%d software_wait_ms=%.3f",
             r.generation,r.epoch,r.trigger,r.reason,r.serial,r.source,r.frame,int(r.repeat),
             r.timestamp,r.submitQpc,r.gap,r.credit,r.pacing,r.requestedHold,int(r.bypass),
             r.work,r.swap,r.gpu,r.core,r.depth,r.oldest,r.callbackAge,r.enqueueAge,
-            r.present,int(r.stats),int(r.disjoint),r.displayed,r.sync,r.refresh);
+            r.present,int(r.stats),int(r.disjoint),r.displayed,r.sync,r.refresh,int(r.slotTimeout),r.softwareMs);
     }
 
     // Keep raw input identity separate from repeated outputs. The slot wait is
@@ -4734,6 +4734,8 @@ struct LibplaceboVideoRenderer::Impl
         row.pacing = flipActive ? flipQueue.PacingMs() : -1.0;
         row.requestedHold = flipActive ? flipQueue.MaxLeadMs() : -1.0;
         row.bypass = flipActive && flipQueue.Bypassed();
+        row.slotTimeout = flipActive && flipQueue.TimedOut();
+        row.softwareMs = flipActive ? flipQueue.SoftwareWaitMs() : 0;
         row.work = work;
         row.swap = record.swapBlockMs;
         row.depth = row.repeat ? 0 : record.queueDepthAfterDequeue;
@@ -27071,6 +27073,7 @@ bool LibplaceboVideoRenderer::WaitForDisplaySlot(
             return true;
         }
         // Count each successful submission once, rather than each CV wake.
+        const auto waitLease=queue.CurrentSignal();
         m_impl->displayCadenceRecovery.RecordWorkahead(nowNs,
             m_impl->renderLoadSubmissionSerial, waitNs);
         renderGuard.unlock();
@@ -27080,7 +27083,8 @@ bool LibplaceboVideoRenderer::WaitForDisplaySlot(
                 std::chrono::nanoseconds((std::min)(waitNs, int64_t(10000000))));
         }
         renderGuard.lock();
-        if (queue.Active()) {
+        if (queue.Same(waitLease)) {
+            queue.AddSoftwareWait((SteadyClockNowNs()-nowNs)/1.0e6);
             auto& window = m_impl->flipWindow;
             ++window.softwareWaits;
             window.maxSoftwareWait = (std::max)(window.maxSoftwareWait, (SteadyClockNowNs()-nowNs) / 1.0e6);
@@ -28247,6 +28251,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 					uint64_t firstRemoved = 0, lastRemoved = 0, retainedSource = 0;
 					double lastRemovedMs = 0.0;
 					uint64_t keptHead = 0;
+					bool coveredGap = false;
 					struct Removed { uint64_t source; double age; bool repeat; };
 					std::array<Removed, 8> removed;
 					{
@@ -28277,14 +28282,32 @@ void LibplaceboVideoRenderer::RenderLoop()
 						    captureRateHz >= 10 && captureRateHz <= 240 &&
 						    renderCycleMs < AlphaQueuePolicy::RenderStallThresholdMs(captureRateHz) &&
 						    !m_frameQueue.front().cadenceRepeat && !m_frameQueue.front().conversionFailed &&
-						    m_frameQueue.front().sourceSequence == sourceSequence + 1 && CanDequeueLocked() &&
-						    m_impl->recoveryHistory.CanKeepReadyHead(frameGeneration,
-						        m_impl->displayCadenceOutputEpoch, m_impl->renderLoadSubmissionSerial,
-						        m_frameQueue.front().sourceSequence, queueBefore, recoveryTarget,
-						        m_frameQueueMaxSize, oldestBeforeMs, 1000.0 / captureRateHz, renderCycleMs))
+						    m_frameQueue.front().sourceSequence == sourceSequence + 1 && CanDequeueLocked())
 						{
-						    keptHead = m_frameQueue.front().sourceSequence;
-						    retire = 0;
+							const auto& head=m_frameQueue.front();
+							const auto period=1000.0/captureRateHz;
+							const auto& history=m_impl->recoveryHistory;
+							const auto epoch=m_impl->displayCadenceOutputEpoch;
+							const auto serial=m_impl->renderLoadSubmissionSerial;
+							const bool steady=history.CanKeepReadyHead(frameGeneration,epoch,serial,
+								head.sourceSequence,queueBefore,recoveryTarget,m_frameQueueMaxSize,
+								oldestBeforeMs,period,renderCycleMs);
+							coveredGap=!steady && m_impl->flipQueue.TimedOut() &&
+								head.generation==frameGeneration && !head.frame.IsSourceDiscontinuity() &&
+								!frame.IsSourceDiscontinuity() && !m_impl->temporalRenderer.Mixing() &&
+								!m_impl->displayCadenceRecovery.Pending() && !m_impl->displayCadenceRecovery.Fallback() &&
+								!m_impl->resizePending.load() && !m_impl->outputRenegotiationPending.load() &&
+								head.state && head.state->displayMode &&
+								AlphaQueuePolicy::MatchedFlipSlot(true,!head.state->displayMode->IsInterlaced(),
+									captureRateHz,m_impl->renderLoadDisplayRefreshHz.load()) &&
+								history.CanKeepAfterCoveredGap(frameGeneration,epoch,serial,
+									head.sourceSequence,queueBefore,recoveryTarget,m_frameQueueMaxSize,oldestBeforeMs,
+									AlphaQueuePolicy::StaleBacklogAgeThresholdMs(captureRateHz,recoveryTarget),
+									period,renderCycleMs);
+							if (steady || coveredGap) {
+								keptHead=head.sourceSequence;
+								retire=0;
+							}
 						}
 						recoveredBacklog = retire != 0;
 						if (recoveredBacklog)
@@ -28318,12 +28341,16 @@ void LibplaceboVideoRenderer::RenderLoop()
 						}
 					}
 
-					if (keptHead && GetTickCount64() >= m_impl->nextKeptHeadLogMs)
+					if (keptHead && (coveredGap || GetTickCount64() >= m_impl->nextKeptHeadLogMs))
 					{
 					    m_impl->nextKeptHeadLogMs = GetTickCount64() + 5000;
-					    DebugLog::Log("VP recovery keep: source=%llu next=%llu depth=%zu target=%zu age_ms=%.3f period_ms=%.3f cycle_ms=%.3f reason=steady_progress",
+					    DebugLog::Log("VP recovery keep: source=%llu next=%llu depth=%zu target=%zu age_ms=%.3f period_ms=%.3f cycle_ms=%.3f reason=%s software_wait_ms=%.3f",
 					        sourceSequence, keptHead, queueBefore, recoveryTarget,
-					        oldestBeforeMs, 1000.0 / captureRateHz, renderCycleMs);
+					        oldestBeforeMs, 1000.0 / captureRateHz, renderCycleMs,
+                            coveredGap?"covered_slot_timeout":"steady_progress",m_impl->flipQueue.SoftwareWaitMs());
+                        if (coveredGap)
+                            m_impl->recoveryHistory.Mark(frameGeneration,m_impl->renderLoadSubmissionSerial,
+                                GetTickCount64(),"covered_slot_timeout",true);
 					}
 					if (recoveredBacklog)
 					{
