@@ -715,7 +715,7 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
         if (stats.flipActive)
         {
             add(L"2-refresh gaps:", stats.statsAvailable ? format(L"%llu", stats.twoRefresh)
-                : format(L"%llu (no signal)", stats.twoRefresh));
+                : format(L"%llu (DXGI unavailable)", stats.twoRefresh));
             add(L"Frame repeats:", format(L"%llu", stats.repeatPresents));
         }
     }

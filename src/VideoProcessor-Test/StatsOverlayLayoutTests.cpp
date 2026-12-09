@@ -110,7 +110,8 @@ public:
         raw.repeatPresents = 2;
         raw.sceneDetectCorrectionRepeats = 6;
         auto shown = raw;
-        shown.Subtract(raw);
+        OsdCounters baseline = raw;
+        shown.Subtract(baseline);
         const auto rows = StatsOverlayWindow::BuildStatsRows(shown);
         for (auto label : {L"Input frames:", L"Render dropped:", L"Capture missed:",
             L"- Overflow:", L"- Recovery:", L"Submit gaps:", L"2-refresh gaps:", L"Frame repeats:"})
@@ -121,9 +122,29 @@ public:
         shown = raw;
         shown.queueDroppedFrames += 3;
         shown.capturedDroppedFrames = 1;
-        shown.Subtract(raw);
+        shown.Subtract(baseline);
         Assert::AreEqual(uint64_t(3), shown.queueDroppedFrames);
         Assert::AreEqual(uint64_t(1), shown.capturedDroppedFrames);
+        shown = raw;
+        shown.capturedDroppedFrames = 9;
+        shown.Subtract(baseline);
+        Assert::AreEqual(uint64_t(9), shown.capturedDroppedFrames);
+    }
+    TEST_METHOD(ElapsedAndAvailabilityRemainExplicitAfterReset)
+    {
+        auto stats = Example(true);
+        stats.playbackSeconds = 3661;
+        stats.hasPlaybackCounters = true;
+        stats.twoRefresh = 2;
+        auto rows = StatsOverlayWindow::BuildStatsRows(stats);
+        Assert::AreEqual(L"01:01:01", Find(rows, L"Stats elapsed:").value.c_str());
+        Assert::IsTrue(std::none_of(rows.begin(), rows.end(), [](const auto& row) {
+            return row.label == L"2-refresh gaps:" || row.label == L"Frame repeats:";
+        }));
+        stats.flipActive = true;
+        rows = StatsOverlayWindow::BuildStatsRows(stats);
+        Assert::AreEqual(L"2 (DXGI unavailable)", Find(rows, L"2-refresh gaps:").value.c_str());
+        VerifyNative(stats);
     }
     TEST_METHOD(CaptureUnderDeliveryIsVisibleSeparatelyFromRendererDrops)
     {
@@ -267,7 +288,8 @@ public:
             Assert::AreEqual(StatsOverlayLayout::SectionGap, Find(rows, L"Delay:").gapBefore);
             Assert::AreEqual(StatsOverlayLayout::SectionGap, Find(rows, alpha ? L"Queue:" : L"Queue R/C/T:").gapBefore);
             const int gaps = std::accumulate(rows.begin(), rows.end(), 0, [](int sum, const auto& row) { return sum + row.gapBefore; });
-            Assert::AreEqual((alpha ? 2 : 3) * StatsOverlayLayout::SectionGap, gaps);
+            Assert::AreEqual(StatsOverlayLayout::SectionGap, Find(rows, L"Stats elapsed:").gapBefore);
+            Assert::AreEqual((alpha ? 3 : 4) * StatsOverlayLayout::SectionGap, gaps);
         }
     }
     TEST_METHOD(ProcessingRowsKeepTwoSecondCpuCountsSeparateFromAsyncGpuCoverage)

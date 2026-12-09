@@ -17,7 +17,6 @@
 #include <mutex>
 #include <vector>
 
-// Simple stats data structure - no complex types that need initialization
 #include <PlaybackCounters.h>
 
 struct OsdCounters : PlaybackCountersV1
@@ -29,7 +28,7 @@ struct OsdCounters : PlaybackCountersV1
     uint64_t sceneDetectCorrectionRepeats = 0;
     uint64_t sceneDetectDetected = 0;
 
-    void Subtract(const OsdCounters& baseline)
+    void Subtract(OsdCounters& baseline)
     {
         // A device can restart independently of the host. Never underflow.
         static constexpr uint64_t OsdCounters::* fields[] = {
@@ -40,8 +39,11 @@ struct OsdCounters : PlaybackCountersV1
             &OsdCounters::longSubmissions, &OsdCounters::twoRefresh, &OsdCounters::repeatPresents
         };
         for (auto field : fields)
-            if (this->*field >= baseline.*field)
-                this->*field -= baseline.*field;
+        {
+            if (this->*field < baseline.*field)
+                baseline.*field = 0;
+            this->*field -= baseline.*field;
+        }
     }
 };
 
