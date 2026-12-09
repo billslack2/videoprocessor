@@ -1,4 +1,4 @@
-﻿#include "pch.h"
+ï»¿#include "pch.h"
 #include "CppUnitTest.h"
 
 #include <vprenderer/AlphaQueuePolicy.h>
@@ -290,30 +290,34 @@ namespace Tests
 
 		TEST_METHOD(FasterCompositorCannotDrainTheProjectorReserveOverFourHours)
 		{
-			MonitorFlipPacer pacer;
-			const double projector = 59.94117, compositor = 59.95062;
+			CaptureDeliveryClock clock;
+			const double capture = 59.94107, compositor = 59.95062;
 			constexpr int64_t origin = 118374656000000LL;
-			const int ticks = static_cast<int>(projector * 14400);
-			int64_t last = origin;
-			for (int n=0; n<ticks; ++n) {
-				const int64_t credit = origin + static_cast<int64_t>(std::llround(
-					(std::max)(0,n-3)*1.0e9/compositor));
-				const auto now = (std::max)(last,credit);
-				const auto wait = pacer.WaitNs(now);
-				if (n<4 && wait) Assert::Fail(L"Initial prime was throttled");
-				last = now + wait;
-				const int arrivals = static_cast<int>((last-origin)*projector/1.0e9);
-				const int reserve = 8 + arrivals - n - 1;
+			const auto prime = origin + std::llround(7.0e9/capture);
+			int64_t last = prime;
+			for (int n=0; n<static_cast<int>(capture * 14400); ++n) {
+				const int64_t pts = std::llround(n*1.0e6/capture);
+				const int64_t callback = origin + pts*1000 + (n%5)*250000;
+				const int64_t credit = prime + std::llround((std::max)(0,n-3)*1.0e9/compositor);
+				const auto due = clock.DeadlineNs(1,1,pts,1000000,callback,capture,4,false);
+				if (std::abs(due-origin-std::llround((n+4)*1.0e9/capture))>501)
+					Assert::Fail(L"Capture timestamp drifted");
+				last = (std::max)((std::max)(last,credit),due);
+				if (n<4 && last-prime>501) Assert::Fail(L"Initial prime was throttled");
+				const int reserve = 8 + static_cast<int>((last-prime)*capture/1.0e9) - n - 1;
 				if (n>=4 && (reserve<3 || reserve>5)) Assert::Fail(L"Reserve escaped the phase margin");
-				pacer.Submitted(last,projector,4,1,1);
 			}
-			Assert::IsTrue(pacer.Matches(1,1,projector));
-			Assert::IsFalse(pacer.Matches(1,2,projector));
-			Assert::IsFalse(pacer.Matches(2,1,projector));
-			pacer.Submitted(last,projector,4,2,1);
-			Assert::AreEqual<int64_t>(0,pacer.WaitNs(last));
-			pacer.Submitted(last,24,4,2,1);
-			Assert::IsFalse(pacer.Matches(2,1,24));
+		}
+
+		TEST_METHOD(CaptureDeadlinesFollowHardwareAndResetAtBoundaries)
+		{
+			CaptureDeliveryClock clock;
+			Assert::AreEqual<int64_t>(1000000000,clock.DeadlineNs(1,1,10,1000000,1000000000,60,0,false));
+			Assert::AreEqual<int64_t>(1016667000,clock.DeadlineNs(1,1,16677,1000000,1020000000,60,0,false));
+			Assert::AreEqual<int64_t>(1030000000,clock.DeadlineNs(2,1,33343,1000000,1030000000,60,0,false));
+			Assert::AreEqual<int64_t>(1050000000,clock.DeadlineNs(2,2,50010,1000000,1050000000,60,0,false));
+			Assert::AreEqual<int64_t>(1070000000,clock.DeadlineNs(2,2,66677,1000000,1070000000,60,0,true));
+			Assert::AreEqual<int64_t>(0,clock.DeadlineNs(2,2,66677,0,1070000000,60,0,false));
 		}
 
 		TEST_METHOD(StartupStocksBothStagesOnceWithinHardCapacity)

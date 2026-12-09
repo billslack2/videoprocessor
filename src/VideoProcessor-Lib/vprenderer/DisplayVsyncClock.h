@@ -5,47 +5,36 @@
 #include <cstdint>
 #include <limits>
 
-// A free swapchain buffer may be signalled at a compositor rate different
-// from the selected monitor. Limit long-term consumption to that monitor,
-// independently of queue-tail feedback. Only accepted presents consume time.
-// No per-frame anchoring to the wake time: scheduler jitter must not add drift.
-class MonitorFlipPacer
+// Map the hardware timestamp timeline to QPC once per continuous source.
+// Arrival jitter and swapchain credits never change the timeline's slope.
+class CaptureDeliveryClock
 {
 public:
     void Reset() { *this = {}; }
-    void Submitted(int64_t nowNs, double hz, unsigned depth, uint64_t generation, uint64_t epoch)
+    int64_t DeadlineNs(uint64_t generation, uint64_t epoch, int64_t pts,
+        int64_t frequency, int64_t callbackNs, double hz, size_t reserve, bool discontinuity)
     {
-        if (!(hz >= 59 && hz <= 61) || !depth || depth > 8) { Reset(); return; }
-        const double period = 1.0e9 / hz;
-        if (!active || source != generation || output != epoch || capacity != depth ||
-            std::abs(hz - rate) > 0.05)
+        if (frequency <= 0 || callbackNs <= 0 || pts < 0 || !(hz >= 59 && hz <= 61)) {
+            Reset();
+            return 0;
+        }
+        const double elapsed = (double(pts) - double(originPts)) * 1.0e9 / frequency;
+        if (!originNs || generation != source || epoch != output || discontinuity ||
+            frequency != scale || pts < previous || std::abs(elapsed - (callbackNs-originNs)) > 5.0e8)
         {
-            active = true;
             source = generation;
             output = epoch;
-            capacity = depth;
-            // Permit the initial FIFO fill. Leave half a frame of phase room
-            // so normal slot releases don't compete with another periodic wait.
-            next = nowNs - (depth - 0.5) * period;
+            originPts = pts;
+            scale = frequency;
+            originNs = callbackNs;
         }
-        rate = hz;
-        next += period;
-        // A display interruption cannot bank unlimited catch-up submissions.
-        next = (std::max)(next, nowNs - (depth - 1) * period);
-    }
-    bool Matches(uint64_t generation, uint64_t epoch, double hz) const
-    {
-        return active && source == generation && output == epoch && std::abs(rate-hz) <= 0.05;
-    }
-    int64_t WaitNs(int64_t nowNs) const
-    {
-        return active ? (std::max)(int64_t(0), static_cast<int64_t>(std::llround(next)) - nowNs) : 0;
+        previous = pts;
+        return originNs + std::llround((double(pts)-double(originPts))*1.0e9/frequency +
+            reserve * 1.0e9 / hz);
     }
 private:
-    bool active = false;
     uint64_t source = 0, output = 0;
-    unsigned capacity = 0;
-    double next = 0, rate = 0;
+    int64_t originPts = 0, previous = 0, originNs = 0, scale = 0;
 };
 
 // Render-thread-only next-unsubmitted-slot estimate, not scanout confirmation.
