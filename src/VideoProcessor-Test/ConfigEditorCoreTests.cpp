@@ -90,9 +90,11 @@ namespace VideoProcessorTest
                 Assert::AreEqual(int(Action::RestartRenderer),int(ConfigurationApplyPolicy::ClassifyChange({"general",key},false)));
                 Assert::AreEqual(int(Action::SaveOnly),int(ConfigurationApplyPolicy::ClassifyChange({"general",key},true)));
                 const bool flag=std::string(key)=="vp_conversion_above_normal" || std::string(key)=="vp_capture_mmcss";
-                for(const auto* invalid:{"3","-1","1.5","bad"}) {
+                for(const auto* invalid:{"3","-1","/1","1.5","bad"}) {
                     doc.SetKnown("general",key,invalid);
-                    Assert::IsFalse(ConfigEditorCore::ValidateCandidate(doc,error));
+                    const std::string why=std::string("Unexpectedly accepted ")+key+"="+invalid;
+                    Assert::IsFalse(ConfigEditorCore::ValidateCandidate(doc,error),
+                        std::wstring(why.begin(),why.end()).c_str());
                 }
                 doc.SetKnown("general",key,flag?"true":"2");
                 Assert::IsTrue(ConfigEditorCore::ValidateCandidate(doc,error),error.c_str());

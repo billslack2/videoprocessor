@@ -7,14 +7,25 @@ namespace PresentationConfig
 {
     constexpr int DefaultDepth = 2;
     constexpr int MaximumDepth = 8;
+    // NormalizeName also strips command-line prefixes. A file value like
+    // -1 must never silently opt a driver callback into priority changes.
+    inline ConfigSchema::KeyRule SchedulingSwitch(const char* key)
+    {
+        auto rule = ConfigSchema::Boolean(key);
+        rule.validator = [valid=rule.validator](const std::string& text) {
+            const auto value = ConfigFile::Trim(text);
+            return !value.empty() && value[0] != '-' && value[0] != '/' && valid(value);
+        };
+        return rule;
+    }
     inline bool Validate(const ConfigFile& config, std::string& error)
     {
         const std::vector<ConfigSchema::KeyRule> rules = {
             ConfigSchema::Boolean("present_every_vsync"),
             ConfigSchema::Integer("presentation_queue_depth", 1, MaximumDepth),
             ConfigSchema::Integer("vp_render_mmcss", 0, 2),
-            ConfigSchema::Boolean("vp_capture_mmcss"),
-            ConfigSchema::Boolean("vp_conversion_above_normal"),
+            PresentationConfig::SchedulingSwitch("vp_capture_mmcss"),
+            PresentationConfig::SchedulingSwitch("vp_conversion_above_normal"),
             ConfigSchema::Integer("vp_gpu_priority", 0, 2)
         };
         // Validate only owned fields here; other owners validate their fields.
@@ -42,8 +53,14 @@ namespace PresentationConfig
         };
         s.playback = level("vp_render_mmcss");
         s.gpu = level("vp_gpu_priority");
-        config.TryGetBool("general","vp_capture_mmcss",s.capture);
-        config.TryGetBool("general","vp_conversion_above_normal",s.conversion);
+        const auto enabled = [&](const char* key) {
+            std::string text;
+            bool value = false;
+            return config.TryGetString("general",key,text) && SchedulingSwitch(key).validator(text) &&
+                config.TryGetBool("general",key,value) && value;
+        };
+        s.capture = enabled("vp_capture_mmcss");
+        s.conversion = enabled("vp_conversion_above_normal");
         return s;
     }
     inline int Depth(const ConfigFile& config)
