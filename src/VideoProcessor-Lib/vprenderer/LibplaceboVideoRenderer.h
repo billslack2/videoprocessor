@@ -294,6 +294,8 @@ private:
 	uint64_t m_queueDepthWindowDequeues = 0;
 	bool m_queueDepthWindowHasSamples = false;
 	bool m_stopRequested = false;
+    std::atomic_bool m_captureMmcss{false};
+    std::atomic_bool m_captureMmcssLogged{false};
 	std::thread m_renderThread;
 	std::thread m_conversionThread;
 	std::mutex m_conversionPoolMutex;

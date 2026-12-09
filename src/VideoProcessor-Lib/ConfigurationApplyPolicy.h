@@ -251,7 +251,11 @@ namespace ConfigurationApplyPolicy
 			return Action::ApplyInterface;
         if (NormalizeSection(change.section) == "general" &&
             (NormalizeSection(change.key) == "present_every_vsync" ||
-             NormalizeSection(change.key) == "presentation_queue_depth"))
+             NormalizeSection(change.key) == "presentation_queue_depth" ||
+             NormalizeSection(change.key) == "vp_render_mmcss" ||
+             NormalizeSection(change.key) == "vp_capture_mmcss" ||
+             NormalizeSection(change.key) == "vp_conversion_above_normal" ||
+             NormalizeSection(change.key) == "vp_gpu_priority"))
             return directShowRendererActive ? Action::SaveOnly : Action::RestartRenderer;
 		const auto sectionAction = ClassifySection(change.section, directShowRendererActive);
 		if (sectionAction == Action::ApplyState ||

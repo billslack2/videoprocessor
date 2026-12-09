@@ -42,6 +42,8 @@
 #include <RendererPostStallResetAdvisor.h>
 #include <UnifiedProfileRuntime.h>
 #include <DebugLog.h>
+#include <avrt.h>
+#pragma comment(lib, "avrt.lib")
 #include <AnalysisDiagnosticHooks.h>
 #include <DisplayRuleExpression.h>
 #include <microsoft_directshow/MadVRShaderLoader.h>
@@ -144,6 +146,46 @@
 
 namespace
 {
+    // MMCSS registration and reversion must run on the same thread. The
+    // driver owns ingress threads, so never retain their registration beyond
+    // a callback. Failure is diagnostic only and never blocks playback.
+    class ScopedVpMmcss
+    {
+        HANDLE handle = nullptr;
+    public:
+        ScopedVpMmcss() = default;
+        ScopedVpMmcss(const ScopedVpMmcss&) = delete;
+        ScopedVpMmcss& operator=(const ScopedVpMmcss&) = delete;
+        void Start(bool capture, int level, bool report)
+        {
+            DWORD index = 0, error = 0;
+            bool prioritySet = false;
+            if (level) {
+                handle = AvSetMmThreadCharacteristicsW(capture ? L"Capture" : L"Playback", &index);
+                if (!handle) error = GetLastError();
+                else {
+                    prioritySet = AvSetMmThreadPriority(handle,
+                        level == 2 ? AVRT_PRIORITY_HIGH : AVRT_PRIORITY_NORMAL) != FALSE;
+                    if (!prioritySet) error = GetLastError();
+                }
+            }
+            if (report)
+                DebugLog::Log("VP scheduling: thread=%s tid=%lu requested=%d mmcss_registered=%d relative_priority_set=%d win32_error=%lu",
+                    capture ? "capture_callback" : "playback", GetCurrentThreadId(),
+                    level, int(handle != nullptr), int(prioritySet), error);
+        }
+        ~ScopedVpMmcss()
+        {
+            if (handle && !AvRevertMmThreadCharacteristics(handle)) {
+                const DWORD error = GetLastError();
+                static std::atomic_bool reported{false};
+                if (!reported.exchange(true))
+                    DebugLog::Log("VP scheduling: MMCSS revert failed tid=%lu win32_error=%lu",
+                        GetCurrentThreadId(),error);
+            }
+        }
+    };
+
     using LookaheadPerf = LookaheadPerformanceWindow;
     using PictureKind = PreparedPictureEvidenceKind;
 
@@ -982,6 +1024,7 @@ namespace
 		bool switchRefreshRate = true;
         bool presentEveryVsync = false;
         int presentationQueueDepth = PresentationConfig::DefaultDepth;
+        PresentationConfig::Scheduling scheduling;
 		RefreshRateSwitchMode refreshRateSwitchMode =
 			RefreshRateSwitchMode::FullscreenOnly;
 		bool outputDisplayAdvanced = false;
@@ -1138,7 +1181,10 @@ namespace
 			<< settings.configurationIdentity << '|' << settings.configurationPath << '|'
             << settings.sdrTargetNits << '|' << settings.sdrBlackNits << '|'
 			<< static_cast<int>(settings.refreshRateSwitchMode) << '|'
-			<< settings.presentEveryVsync << '|' << settings.presentationQueueDepth << '|' << settings.outputDisplayAdvanced << '|'
+			<< settings.presentEveryVsync << '|' << settings.presentationQueueDepth << '|'
+            << settings.scheduling.playback << '|' << settings.scheduling.gpu << '|'
+            << settings.scheduling.capture << '|' << settings.scheduling.conversion << '|'
+            << settings.outputDisplayAdvanced << '|'
 			<< settings.restorePreviousDisplayMode << '|' << settings.outputDisplayMonitor << '|';
 		for (const DisplayOutputMode& mode : settings.allowedDisplayModes)
 			stream << mode.width << 'x' << mode.height << 'p'
@@ -2366,6 +2412,7 @@ namespace
 		config.TryGetBool("general", "scale_osd", settings.scaleOsd);
         config.TryGetBool("general", "present_every_vsync", settings.presentEveryVsync);
         settings.presentationQueueDepth = PresentationConfig::Depth(config);
+        settings.scheduling = PresentationConfig::ReadScheduling(config);
         settings.statsOsdSizePercent = StatsOsdSettings::ReadSizePercent(&config);
         TryGetDisplayBool(config, "subtitle_bbox_test", settings.subtitleBoxTest);
         TryGetDisplayBool(config, "subtitle_cut_paste_test", settings.subtitleCutPasteTest);
@@ -9025,6 +9072,15 @@ struct LibplaceboVideoRenderer::Impl
             FAILED(latencyDevice->GetMaximumFrameLatency(&appliedPresentationDepth)) ||
             appliedPresentationDepth != static_cast<UINT>(settings.presentationQueueDepth))
             throw std::runtime_error("D3D11 could not apply the presentation queue depth");
+        // Relative DXGI priority on VP's device only. A zero request leaves
+        // the freshly created device untouched. Read back even after rejection.
+        INT gpuPriority = 0;
+        const HRESULT setGpu = settings.scheduling.gpu ?
+            latencyDevice->SetGPUThreadPriority(settings.scheduling.gpu) : S_FALSE;
+        const HRESULT readGpu = latencyDevice->GetGPUThreadPriority(&gpuPriority);
+        DebugLog::Log("VP scheduling: gpu_requested=%d gpu_readback=%d readback_valid=%d set_hr=0x%08lX read_hr=0x%08lX",
+            settings.scheduling.gpu, gpuPriority, int(SUCCEEDED(readGpu)),
+            static_cast<unsigned long>(setGpu), static_cast<unsigned long>(readGpu));
         DebugLog::Log("VP presentation queue: requested=%d applied_device_limit=%u scope=device occupancy=unknown flip_buffers_if_flip_model=%u pacing=dxgi_sync_interval_1",
             settings.presentationQueueDepth, appliedPresentationDepth,
             PresentationConfig::BufferCount(appliedPresentationDepth, false));
@@ -22948,6 +23004,9 @@ void LibplaceboVideoRenderer::OnVideoFrame(VideoFrame& videoFrame)
 	const int64_t callbackQpc = PerformanceCounterNow();
 	if (m_state.load(std::memory_order_acquire) != RendererState::RENDERSTATE_RENDERING)
 		return;
+    ScopedVpMmcss callbackPriority;
+    if (m_captureMmcss.load(std::memory_order_relaxed))
+        callbackPriority.Start(true, 1, !m_captureMmcssLogged.exchange(true));
 
 	uint64_t enqueueGeneration = 0;
 	{
@@ -26874,6 +26933,8 @@ bool LibplaceboVideoRenderer::WaitForDisplaySlot(
 
 void LibplaceboVideoRenderer::RenderLoop()
 {
+    ScopedVpMmcss playbackPriority;
+    PresentationConfig::Scheduling scheduling;
 	unsigned int consecutiveFailures = 0;
     bool presentationPauseLogged=false;
 	try
@@ -26896,19 +26957,30 @@ void LibplaceboVideoRenderer::RenderLoop()
 				m_implInitialized.store(true, std::memory_order_release);
                 RefreshOsdCacheLocked();
 			}
+            scheduling = m_impl->activeSettings.scheduling;
 			// A graph stop/run may follow an HDMI re-sync while retaining this
 			// renderer instance. Emit libplacebo's resolved view at the real render-
 			// thread initialization boundary.
 			m_impl->LogResolvedRenderOptions(
 				"renderer start/restart (including HDMI re-sync)");
 		}
+        playbackPriority.Start(false, scheduling.playback, true);
+        m_captureMmcssLogged.store(false);
+        m_captureMmcss.store(scheduling.capture);
+        DebugLog::Log("VP scheduling: capture_mmcss=%d conversion_above_normal=%d conversion_worker_needed=%d",
+            int(scheduling.capture), int(scheduling.conversion), int(m_impl->formatter != nullptr));
 		{
 			std::lock_guard<std::mutex> queueGuard(m_queueMutex);
 			if (m_stopRequested)
 				return;
 			if (m_impl->formatter && !m_conversionThread.joinable())
-				m_conversionThread = std::thread(
-					&LibplaceboVideoRenderer::ConversionLoop, this);
+				m_conversionThread = std::thread([this, elevate=scheduling.conversion]() {
+                    const BOOL ok = !elevate || SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                    const DWORD error = ok ? 0 : GetLastError();
+                    DebugLog::Log("VP scheduling: thread=conversion tid=%lu above_normal_requested=%d relative_readback=%d win32_error=%lu",
+                        GetCurrentThreadId(), int(elevate), GetThreadPriority(GetCurrentThread()), error);
+                    ConversionLoop();
+                });
 			SetState(RendererState::RENDERSTATE_RENDERING);
 		}
 	}
