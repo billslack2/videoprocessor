@@ -9134,8 +9134,13 @@ struct LibplaceboVideoRenderer::Impl
                     sample.translations=sample.hits=0;sample.compileMs=0;
                 });
         }
-        DebugLog::Log("VP geometry prepared: ok=%d input=%dx%d output=%dx%d elapsed_ms=%.3f new_objects=%d",
-            int(warmed),w,h,ow,oh,VpGeometryWarmup::Ms(begin),pl_cache_objects(cache)-initial);
+        // Drain synthetic draws before admitting the first capture callback.
+        // This initialization-only fence never executes on a live AR change.
+        const auto drain=SteadyClock::now();
+        pl_gpu_finish(d3d11->gpu);
+        DebugLog::Log("VP geometry prepared: ok=%d input=%dx%d output=%dx%d elapsed_ms=%.3f new_objects=%d startup_drain_ms=%.3f",
+            int(warmed),w,h,ow,oh,VpGeometryWarmup::Ms(begin),pl_cache_objects(cache)-initial,
+            VpGeometryWarmup::Ms(drain));
     }
 
 	void Initialize(const ConfigFile& config, HWND videoHwnd, VideoStateComPtr& state, const std::string& manualRule,
@@ -20842,8 +20847,7 @@ releaseDriftBaseRetention =
             renderImage.crop.x1,renderImage.crop.y1,target.crop.x0,target.crop.y0,target.crop.x1,target.crop.y1};
         const bool geometryChanged=programGeometry!=lastProgramGeometry;
         const bool traceGeometry=(geometryChanged || traceGeometryReuse) && shaderCacheEnabled && cache &&
-            (geometryTraceBurst<6 || GetTickCount64()>=nextGeometryTraceTick) &&
-            DebugLog::IsEnhancedLoggingEnabled();
+            (geometryTraceBurst<6 || GetTickCount64()>=nextGeometryTraceTick);
         lastProgramGeometry=programGeometry;
         traceGeometryReuse=geometryChanged;
         const int objectsBefore=traceGeometry?pl_cache_objects(cache):0;
@@ -21026,7 +21030,7 @@ releaseDriftBaseRetention =
             const auto translates=programSample.translations, hits=programSample.hits;
             programSample.Finish();
             const auto now=GetTickCount64();
-            if(now>=nextGeometryTraceTick || geometryTraceBurst<6 || renderMs>=10.0 || translates) {
+            {
                 if(now>=nextGeometryTraceTick) {geometryTraceBurst=0;nextGeometryTraceTick=now+1000;}
                 ++geometryTraceBurst;
                 DebugLog::Log("VP geometry draw: source=%llu phase=%s rendered=%d render_ms=%.3f cpu_ms=%.3f draw_ms=%.3f cache_delta=%d translates=%u compile_ms=%.3f dxbc_hits=%u src=%.1fx%.1f dst=%.1fx%.1f",
