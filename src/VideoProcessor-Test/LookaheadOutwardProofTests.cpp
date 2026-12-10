@@ -247,6 +247,81 @@ namespace Tests
 	TEST_CLASS(LookaheadOutwardProofTests)
 	{
 	public:
+        TEST_METHOD(ThreeCompleteNativePicturesCanReleaseScopeOnTheFirstSource)
+        {
+            const std::array<BufferedPixelSample,3> frames{
+                BufferedPixelSample(0,2160),BufferedPixelSample(0,2160),BufferedPixelSample(0,2160)};
+            const auto samples=BufferedSamples(frames);
+            const auto proof=BuildBufferedPictureExpansion(samples.data(),3,BufferedScope(),2,2,19,23);
+            Assert::IsTrue(proof.valid && !proof.relativeContrast && !proof.fastSnap);
+            const auto& d=proof.decision;
+            Assert::IsTrue(d.transition.authoritativeClassification==ActivePictureClassification::FULL_RASTER_TRUSTED);
+            Assert::IsTrue(d.effectiveIdentity.acceptedSequence==100 && d.observationIdentity.acceptedSequence==102);
+            auto input=BufferedLiveInput(frames[0]);
+            const auto current=samples[0].identity;
+            ActivePictureDecisionTimeline timeline;
+            ActivePictureTransitionModel model;
+            EstablishBufferedScope(timeline,model);
+            Assert::IsTrue(EvaluateTransitionAdmission(input).deferOutward);
+            Assert::IsTrue(ValidateBufferedPictureExpansion(proof,current,input,
+                model.WouldAdmitGeometryChange(samples[0].observation)));
+            Assert::IsFalse(ValidateBufferedPictureExpansion(proof,current,input,false));
+            Assert::IsTrue(model.AdoptPublishedDecision(d.transition,input.evidence.classification,false,
+                nullptr,&input.evidence.axisEvidence,true,&samples[0].observation));
+            Assert::IsTrue(d.transition.bounds.SameRectangleAndAxes(input.evidence.trustedBounds));
+            FinalAspectLimitFillInput f;
+            auto& crop=f.crop;
+            crop.automaticCropEnabled=crop.sharedGeometryAvailable=true;
+            crop.geometry=d.transition.bounds;
+            crop.classification=d.transition.authoritativeClassification;
+            crop.frameSourceGeneration=crop.geometrySourceGeneration=7;
+            crop.frameSourceSequence=100;
+            crop.framePresentationEpoch=f.evidence.presentationEpoch=13;
+            crop.rasterWidth=3840;crop.rasterHeight=2160;
+            f.evidence.crop=crop;
+            f.presentation=ResolveMoviePresentation(f.evidence,{});
+            f.configuredScreenActive=true;
+            f.configured.screenAspect=2.35;
+            f.configured.cropNarrowerContentToFillScreen=f.configured.narrowerLimitConfigured=true;
+            f.configured.narrowerAspectLimit=2.32;
+            const auto fill=EvaluateFinalAspectLimitFill(f);
+            Assert::IsFalse(fill.applied);
+            Assert::IsTrue(f.presentation.sourceBounds.SameRectangleAndAxes(d.transition.bounds));
+            input.evidence.axisEvidence.horizontal.state=ActivePictureAxisState::UNKNOWN;
+            Assert::IsFalse(ValidateBufferedPictureExpansion(proof,current,input,true));
+        }
+
+        TEST_METHOD(FullExtentLookaheadRequiresThreeFreshSourcesBothAxesAndBothStrips)
+        {
+            const std::array<BufferedPixelSample,3> frames{
+                BufferedPixelSample(0,2160),BufferedPixelSample(0,2160),BufferedPixelSample(0,2160)};
+            auto original=BufferedSamples(frames);
+            Assert::IsTrue(BuildBufferedPictureExpansion(original.data(),3,BufferedScope(),2,2,19,23).valid);
+            for (int depth=0;depth<2;++depth) {
+                Assert::IsFalse(BuildBufferedPictureExpansion(original.data(),3,BufferedScope(),depth,2,19,23).valid);
+                Assert::IsFalse(BuildBufferedPictureExpansion(original.data(),3,BufferedScope(),2,depth,19,23).valid);
+            }
+            for (int i=0;i<3;++i) for(int fault=0;fault<12;++fault) {
+                auto samples=original;
+                auto& s=samples[i];
+                switch(fault) {
+                case 0: s.observation.axisEvidence.vertical.scanComplete=false; break;
+                case 1: s.observation.axisEvidence.horizontal.state=ActivePictureAxisState::UNKNOWN; break;
+                case 2: s.retention.expandingTop.blackFraction=1; break;
+                case 3: s.retention.expandingBottom.blackFraction=1; break;
+                case 4: s.observation.authorityOrigin=ActivePictureAuthorityOrigin::SPARSE_EXPERIMENT; break;
+                case 5: s.observation.classification=ActivePictureClassification::PROVISIONAL; break;
+                case 6: s.retention.globalNearBlack=true;s.retention.distributedDarkPicture=false;break;
+                case 7: s.observation.bounds.top=2;s.retention.expansionCandidate=s.observation.bounds;break;
+                case 8: s.observation.transitionDeferred=true;break;
+                case 9: s.identity.sourceFrameNumber=i?100:101;break;
+                case 10: s.nearBlackEvaluated=false;break;
+                case 11: ++s.identity.analysisDomainKey;break;
+                }
+                Assert::IsFalse(BuildBufferedPictureExpansion(samples.data(),3,BufferedScope(),2,2,19,23).valid);
+            }
+        }
+
         TEST_METHOD(TwoNativeFramesCanAdvanceOnlyOptedInSnap)
         {
             const std::array<BufferedPixelSample,3> frames{};

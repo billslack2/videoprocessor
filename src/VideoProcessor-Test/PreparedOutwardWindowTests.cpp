@@ -106,9 +106,12 @@ namespace VideoProcessorTest
             Assert::IsTrue(result.proof.decision.effectiveIdentity.acceptedSequence==100);
             for (size_t i=0;i<3;++i)
             {
-                Assert::IsTrue(PreparedOutwardRawMeasurementCurrent(window.request.frames[i],
-                    window.request.identities[i],WindowRequest::RawWorker::Ready(window.request.rawSlots[i])));
-                Assert::IsNotNull(window.caches[i].Lookup(window.request.retentionKeys[i]).get());
+                // The proof is complete even if the frame worker hasn't run.
+                // Neither a private result nor its retention may seed live AR.
+                Assert::IsNull(WindowRequest::RawWorker::Ready(window.request.rawSlots[i]).get());
+                Assert::IsNull(window.caches[i].Lookup(window.request.retentionKeys[i]).get());
+                window.PublishRaw(i);
+                window.PublishRetention(i);
             }
             const auto reused=EvaluatePreparedOutwardWindow(window.request);
             Assert::IsTrue(reused.proof.valid);
@@ -180,12 +183,16 @@ namespace VideoProcessorTest
             const auto result=EvaluatePreparedOutwardWindow(window.request);
             Assert::IsTrue(result.proof.valid);
             Assert::IsTrue(result.rawComputed==1 && result.rawReused==2);
-            Assert::IsTrue(result.retentionComputed==1 && result.retentionReused==2);
+            // The wrong raw identity also invalidates that slot's retention.
+            Assert::IsTrue(result.retentionComputed==2 && result.retentionReused==1);
+            Assert::IsTrue(WindowRequest::RawWorker::Ready(window.request.rawSlots[1])==wrongRaw);
+            Assert::IsTrue(PreparedPictureEvidenceWorker::Ready(window.request.retentionSlots[2])==wrongRetention);
         }
 
         TEST_METHOD(IdenticalLateRawCompletionDoesNotInvalidateStableRequestSlotKey)
         {
             OwnedWindow window;
+            for(size_t i=0;i<3;++i)window.PublishRaw(i);
             Assert::IsTrue(EvaluatePreparedOutwardWindow(window.request).proof.valid);
             const auto earlier=WindowRequest::RawWorker::Ready(window.request.rawSlots[0]);
             const auto replacement=window.PublishRaw(0);
@@ -194,6 +201,44 @@ namespace VideoProcessorTest
             Assert::IsTrue(result.proof.valid);
             Assert::IsTrue(result.rawReused==3 && result.retentionReused==3);
             Assert::IsTrue(result.retentionComputed==0);
+        }
+
+        TEST_METHOD(PendingFrameMeasurementCannotBeReplacedByOutwardLookahead)
+        {
+            OwnedWindow window;
+            const auto& request=window.request;
+            window.PublishRaw(0);
+            window.PublishRaw(1);
+            const auto& slot=request.rawSlots[2];
+            slot->pending.store(true);
+            const auto first=EvaluatePreparedOutwardWindow(request);
+            Assert::IsTrue(first.proof.valid && first.rawReused==2 && first.rawComputed==1);
+            Assert::IsTrue(slot->pending.load());
+            Assert::IsNull(WindowRequest::RawWorker::Ready(slot).get());
+            Assert::IsNull(window.caches[2].Lookup(request.retentionKeys[2]).get());
+            const auto owner=window.PublishRaw(2);
+            slot->pending.store(false);
+            const auto next=EvaluatePreparedOutwardWindow(request);
+            Assert::IsTrue(next.proof.valid && next.rawReused==3 && next.rawComputed==0);
+            Assert::IsTrue(next.retentionReused==2 && next.retentionComputed==1);
+            Assert::IsTrue(WindowRequest::RawWorker::Ready(slot)==owner);
+        }
+
+        TEST_METHOD(OutwardLookaheadLeavesPendingFrameRetentionToItsOwner)
+        {
+            OwnedWindow window;
+            for(size_t i=0;i<3;++i)window.PublishRaw(i);
+            const auto& slot=window.request.retentionSlots[1];
+            slot->pending.store(true);
+            const auto result=EvaluatePreparedOutwardWindow(window.request);
+            Assert::IsTrue(result.proof.valid && result.rawReused==3);
+            Assert::IsTrue(slot->pending.load());
+            Assert::IsNull(PreparedPictureEvidenceWorker::Ready(slot).get());
+            window.PublishRetention(1);
+            slot->pending.store(false);
+            const auto before=PreparedPictureEvidenceWorker::Ready(slot);
+            Assert::IsTrue(EvaluatePreparedOutwardWindow(window.request).retentionReused==3);
+            Assert::IsTrue(PreparedPictureEvidenceWorker::Ready(slot)==before);
         }
 
         TEST_METHOD(OldContextCompletionCannotPublishIntoReplacementRetentionSlots)
@@ -208,6 +253,7 @@ namespace VideoProcessorTest
                 newer.retentionSlots[i]=window.caches[i].Request(newer.retentionKeys[i]);
                 Assert::IsTrue(newer.retentionSlots[i]!=window.request.retentionSlots[i]);
             }
+            for(size_t i=0;i<3;++i)window.PublishRaw(i);
             const auto old=EvaluatePreparedOutwardWindow(window.request);
             Assert::IsTrue(old.proof.valid);
             for(size_t i=0;i<3;++i)

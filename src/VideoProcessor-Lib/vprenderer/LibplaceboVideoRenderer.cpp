@@ -12721,20 +12721,22 @@ struct LibplaceboVideoRenderer::Impl
                 !movingPictureTransition.active && !movingPictureTransition.awaitingPublication &&
                 AlphaSourceCrop::ValidateBufferedFastSnap(*bufferedExpansion,currentIdentity,admissionInput,
                     eligiblePictureChange,activeSettings.subtitleInPictureAspectMax);
+            // A full-height endpoint is optional and worker-only. A dark
+            // episode, ramp, or repeat must still follow the live detector.
+            const bool fullWindow = bufferedExpansion && bufferedExpansion->decision.transition.authoritativeClassification ==
+                ActivePictureClassification::FULL_RASTER_TRUSTED;
+            const bool fullWindowEligible = asyncOutwardProof && !cadenceRepeat && !sourceDiscontinuity &&
+                !nearBlackAcquisitionBlocked && !wasMovingPicture && !wasAwaitingPicturePublication &&
+                !movingPictureTransition.awaitingPublication &&
+                nearBlackPresentationEpisode.mode == AlphaSourceCrop::NearBlackPresentationMode::INACTIVE;
             const bool bufferedExpansionReady = !currentSpatialReady && !movingPictureOnset &&
+                (!fullWindow || fullWindowEligible) &&
                 (bufferedFastSnapReady || bufferedTranslationHandoff || bufferedRelativeReady ||
                  (!movingPictureTransition.active && bufferedExpansion &&
                   AlphaSourceCrop::ValidateBufferedPictureExpansion(*bufferedExpansion,
                     currentIdentity, admissionInput, eligiblePictureChange)));
 			if (bufferedExpansionReady)
 			{
-                if (asyncOutwardProof &&
-                    (outwardAsyncLastAdoptedGeneration!=currentIdentity.transportGeneration ||
-                     outwardAsyncLastAdoptedSequence!=currentIdentity.acceptedSequence)) {
-                    ++outwardAsyncAdopted;
-                    outwardAsyncLastAdoptedGeneration=currentIdentity.transportGeneration;
-                    outwardAsyncLastAdoptedSequence=currentIdentity.acceptedSequence;
-                }
 				// All three source frames were proved before dequeue. Reuse that
 				// proof only for this exact current frame; do not advance live counters
 				// to a future sequence or weaken the model's publication vetoes.
@@ -12839,6 +12841,8 @@ struct LibplaceboVideoRenderer::Impl
                 lookaheadPerformance.RecordRejected(LookaheadPerf::ProofKind::GuardedReturn,
                     LookaheadPerf::Rejection::Other);
             auto fallbackObservation = observation;
+            if (fullWindow && bufferedExpansionReady && !applyScheduledDecision)
+                fallbackObservation = AlphaSourceCrop::EvaluateTransitionAdmission(admissionInput).observation;
             if (guardedCurrent.candidateAvailable && !applyGuardedReturn && !currentSpatialReady)
             {
                 // A rejected queued certificate must not become ordinary live
@@ -12848,6 +12852,13 @@ struct LibplaceboVideoRenderer::Impl
             }
             const ActivePictureTransitionDecision transition = applyScheduledDecision ? scheduledDecision->transition :
                 applyGuardedReturn ? guardedDecision : nlsTransition.Observe(fallbackObservation);
+            if (applyScheduledDecision && bufferedExpansionReady && asyncOutwardProof &&
+                (outwardAsyncLastAdoptedGeneration!=currentIdentity.transportGeneration ||
+                 outwardAsyncLastAdoptedSequence!=currentIdentity.acceptedSequence)) {
+                ++outwardAsyncAdopted;
+                outwardAsyncLastAdoptedGeneration=currentIdentity.transportGeneration;
+                outwardAsyncLastAdoptedSequence=currentIdentity.acceptedSequence;
+            }
             if (currentSpatialReady)
                 DebugLog::Log("[AR-CURRENT-EXPANSION] generation=%llu source=%llu measured=%d,%d,%d,%d published=%d reason=%s",
                     analysisSource.generation, frameNumber, evidence.trustedBounds.left, evidence.trustedBounds.top,
@@ -27908,6 +27919,10 @@ void LibplaceboVideoRenderer::RenderLoop()
 					m_stopRequested || frameGeneration != m_queueGeneration;
                 if (!bufferedExpansion.valid && asyncOutwardQueueCurrent &&
                     asyncOutwardReady && asyncOutwardReady->proof.valid &&
+                    (asyncOutwardReady->proof.decision.transition.authoritativeClassification !=
+                        ActivePictureClassification::FULL_RASTER_TRUSTED ||
+                     m_activePictureLookaheadFrames.load(std::memory_order_acquire) >=
+                        AlphaSourceCrop::OUTWARD_PICTURE_CONFIRMATIONS_REQUIRED - 1) &&
                     m_impl->automaticSourceCrop && m_impl->renderConfiguredScreenActive &&
                     !m_impl->nlsRequested && !m_impl->fixedCropAspectConfigured &&
                     m_impl->nlsGeometryAvailable &&
