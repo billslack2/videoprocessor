@@ -1034,6 +1034,39 @@ namespace AlphaSourceCrop
 			candidateGeometry.bottom > trustedGeometry.bottom;
 	}
 
+    static bool CurrentPixelsDisproveSidePair(const TransitionAdmissionInput& input)
+    {
+        const auto& base = input.trustedGeometry;
+        const auto& r = input.retention;
+        const auto& measured = input.evidence.proposedBounds;
+        if (!input.trustedGeometryAvailable || !input.compatiblePresentation ||
+            !input.sourceGeneration || !input.sourceSequence ||
+            input.trustedGeneration != input.sourceGeneration ||
+            input.sourceIdentity.transportGeneration != input.sourceGeneration ||
+            input.sourceIdentity.acceptedSequence != input.sourceSequence ||
+            base.trustedBarAxes != ActivePictureBounds::BarAxes::LEFT_RIGHT ||
+            base.top || base.bottom != base.rasterHeight ||
+            !SameTrustedCropContract(base, input.presentationBeforeObservation) ||
+            !input.evidence.available || input.evidence.authorityOrigin != ActivePictureAuthorityOrigin::NATIVE ||
+            input.evidence.classification != ActivePictureClassification::PROVISIONAL ||
+            !ValidBounds(measured, base.rasterWidth, base.rasterHeight) ||
+            !r.analysisValid || !r.presentationValid || r.EffectiveArNearBlack() ||
+            !r.expansionStripsAvailable || !SameTrustedCropContract(r.expansionBase, base) ||
+            !SameBounds(r.expansionCandidate, measured) || r.relocatedOverlayExclusionEvaluated)
+            return false;
+
+        // The independent dense edge scan must reach the raster itself, before
+        // adding any presentation padding. An inset logo cannot supply this.
+        auto reachesEdge = [](const ActivePictureEdgeEvidence& strip,
+            const ActivePictureVisibleExtentDiagnostic& edge, int boundary) {
+            return strip.crossesSideBoundary && edge.available && edge.coordinate == boundary &&
+                edge.firstLineSupport >= 22 && edge.secondLineSupport >= 22;
+        };
+        return (base.left > 0 && measured.left == 0 && reachesEdge(r.excludedLeft, r.visibleLeft, 0)) ||
+            (base.right < base.rasterWidth && measured.right == base.rasterWidth &&
+             reachesEdge(r.excludedRight, r.visibleRight, base.rasterWidth));
+    }
+
 	TransitionAdmissionDecision EvaluateTransitionAdmission(const TransitionAdmissionInput& input)
 	{
 		TransitionAdmissionDecision decision;
@@ -1098,6 +1131,12 @@ namespace AlphaSourceCrop
 		// the unresolved horizontal pixels and grants no horizontal crop authority.
 		decision.observation.transitionDeferred = decision.observation.transitionDeferred ||
 			decision.deferPartialComposition;
+        if (decision.deferOutward && !decision.deferPresentation && !decision.deferPartialComposition &&
+            CurrentPixelsDisproveSidePair(input))
+        {
+            decision.observation.disprovedSideBase = input.trustedGeometry;
+            decision.observation.disprovedSideSequence = input.sourceSequence;
+        }
         const char* spatialRejection = decision.deferPartialComposition ? "partial-composition" :
             CurrentSpatialExpansionRejection(input,decision.currentSpatialRelative);
         decision.currentSpatialExpansion = spatialRejection == nullptr;

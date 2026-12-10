@@ -47,7 +47,8 @@ inline bool ActiveTrialEnabled(){
 }
 // No legacy certificates are copied to new geometry. Uncropped axes remain
 // explicitly unknown unless current perimeter samples independently support them.
-inline ActivePictureEvidence EvidenceFromMeasurement(const AnalysisLumaSource& source,const Result& measured){
+inline ActivePictureEvidence EvidenceFromMeasurement(const AnalysisLumaSource& source,const Result& measured,
+    const AnalysisEvaluationBudget* budget = nullptr){
     ActivePictureEvidence out;
     if(!measured.complete||!source.IsValid()||source.range==AnalysisLumaRange::Unknown)return out;
     // Retention consumes these code thresholds even without a calibrated matte
@@ -160,6 +161,7 @@ inline ActivePictureEvidence EvidenceFromMeasurement(const AnalysisLumaSource& s
     out.strongCurrentBarMeasurement=source.IsValid()&&source.range!=AnalysisLumaRange::Unknown&&
         (!horizontal||(measured.acceptedPairAttempt[0]>0&&measured.edges[0].support>=7.0/9&&measured.edges[2].support>=7.0/9))&&
         (!vertical||(measured.acceptedPairAttempt[1]>0&&measured.edges[1].support>=7.0/9&&measured.edges[3].support>=7.0/9));
+    CheckSidePairComposition(source, out, budget);
     return out;
 }
 // An interrupted nomination leaves geometry unavailable for this source. The
@@ -264,23 +266,24 @@ inline ActivePictureEvidence MeasureActiveTrial(const AnalysisLumaSource& source
             },
             [&]{return Clock::now()-start<std::chrono::milliseconds(ActiveMeasurementBudgetMilliseconds);},24000,&prior);
     }
-    history.Observe(result,source.width,source.height,nowMs);
-    auto evidence=EvidenceFromMeasurement(source,result);
-    const bool applied=evidence.available;
-    // Unknown, missing work and sparse full-extent guesses gain no new authority.
-    // Use the existing CURRENT-frame detector, not old crop/picture pixels.
-    if (!applied) {
-        auto deadline = start + std::chrono::milliseconds(ActiveMeasurementBudgetMilliseconds);
-        auto expired = [](void* context) {
-            return Clock::now() >= *static_cast<const Clock::time_point*>(context);
-        };
-        AnalysisEvaluationBudget budget(expired, &deadline);
-        try {
-            evidence = CurrentFallback(source, result, &budget);
-        } catch (const AnalysisEvaluationCancelled&) {
-            evidence = {};
-            evidence.reason = "color verification budget exhausted";
-        }
+    auto deadline = start + std::chrono::milliseconds(ActiveMeasurementBudgetMilliseconds);
+    auto expired = [](void* context) {
+        return Clock::now() >= *static_cast<const Clock::time_point*>(context);
+    };
+    AnalysisEvaluationBudget budget(expired, &deadline);
+    ActivePictureEvidence evidence;
+    bool applied = false;
+    try {
+        evidence = EvidenceFromMeasurement(source, result, &budget);
+        applied = evidence.available;
+        if (applied && evidence.classification == ActivePictureClassification::BAR_CROP_TRUSTED)
+            history.Observe(result,source.width,source.height,nowMs);
+        // A composition veto is a completed provisional observation. Do not
+        // feed the rejected pair to history or retry it as a different crop.
+        if (!applied) evidence = CurrentFallback(source, result, &budget);
+    } catch (const AnalysisEvaluationCancelled&) {
+        evidence = {};
+        evidence.reason = "current picture verification budget exhausted";
     }
     static thread_local uint64_t nextLogMs=0;
     static thread_local bool previousApplied=false;

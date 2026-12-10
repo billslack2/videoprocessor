@@ -55,6 +55,8 @@ bool SameLookaheadObservation(
 		left.available == right.available &&
 		left.classification == right.classification &&
 		left.axisEvidence == right.axisEvidence &&
+        left.disprovedSideSequence == right.disprovedSideSequence &&
+        (!left.disprovedSideSequence || SameTrustedBounds(left.disprovedSideBase, right.disprovedSideBase)) &&
 		left.transitionDeferred == right.transitionDeferred &&
 		SameTrustedBounds(left.bounds, right.bounds);
 }

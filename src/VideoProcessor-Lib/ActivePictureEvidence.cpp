@@ -837,6 +837,7 @@ ActivePictureEdgeEvidence InspectVerticalEdge(SampleContext& samples, bool left,
 		static_cast<double>(std::accumulate(luma.begin(), luma.end(), 0LL)) /
 		luma.size();
 	double innerMean = 0.0;
+    int consecutivePictureRows = 0;
 	for (int i = 0; i < kLineSamples; ++i)
 	{
 		const int y = ((i * 2 + 1) * samples.source.height) /
@@ -851,8 +852,31 @@ ActivePictureEdgeEvidence InspectVerticalEdge(SampleContext& samples, bool left,
 			innerRgbDeltas.push_back(static_cast<int>(std::ceil(
 				RgbEquivalentMaxDelta(samples.source, sample, matteReference->center))));
 		}
-		else
-			innerMean += samples.Luma(x, y);
+        else
+        {
+            const int inner = samples.Luma(x, y);
+            innerMean += inner;
+            // Reuse the 48 x 6 strip samples and the inside column. Require a
+            // contiguous run across the boundary, not a flat raised matte or
+            // isolated marks somewhere in the bar. Four rows span 1/12 height.
+            if (!outerOffset && barPixels >= kEdgeDepthSamples && inner > blackThreshold + 8 &&
+                !evidence.crossesSideBoundary)
+            {
+                int lo = 1024, hi = 0;
+                for (int depth = 0; depth < kEdgeDepthSamples; ++depth)
+                {
+                    const int value = luma[depth * kLineSamples + i];
+                    lo = (std::min)(lo, value);
+                    hi = (std::max)(hi, value);
+                    if (lo <= blackThreshold + 8) break;
+                }
+                consecutivePictureRows = lo > blackThreshold + 8 && hi - lo >= 24
+                    ? consecutivePictureRows + 1 : 0;
+                evidence.crossesSideBoundary = consecutivePictureRows >= kLineSamples / 12;
+            }
+            else
+                consecutivePictureRows = 0;
+        }
 	}
 	innerMean /= kLineSamples;
 	evidence.blackFraction = static_cast<double>(black) / luma.size();
@@ -1389,6 +1413,86 @@ ActivePictureVerticalBarProfile InspectNativeVerticalBars(const AnalysisLumaSour
     return InspectVerticalCropBarProfile(samples, candidate.top, candidate.bottom);
 }
 
+// A repeated inset can look like two opposing mattes while a panel scrolls.
+// Check inside the candidate, where a real side pair should describe the same
+// picture. A dark gap alone (e.g. a night scene) supplies no veto.
+void CheckSidePairComposition(const AnalysisLumaSource& source, ActivePictureEvidence& evidence,
+    const AnalysisEvaluationBudget* budget)
+{
+    const auto base = evidence.trustedBounds;
+    if (!evidence.available || evidence.classification != ActivePictureClassification::BAR_CROP_TRUSTED ||
+        base.trustedBarAxes != ActivePictureBounds::BarAxes::LEFT_RIGHT ||
+        base.top != 0 || base.bottom != source.height || base.left <= 0 || base.right >= source.width ||
+        base.right - base.left < 64 || source.height < 128)
+        return;
+
+    constexpr int rows = 64;
+    struct Row { bool empty, populated, left, right, insetLeft, insetRight; };
+    std::array<Row, rows> lines{};
+    const int width = base.right - base.left;
+    const int black = source.range == AnalysisLumaRange::Limited ? 64 : 0;
+    SampleContext samples{source};
+    samples.budget = budget;
+    for (int i = 0; i < rows; ++i) {
+        const int y = (2*i+1) * source.height / (2*rows);
+        auto bright = [&](int offset) { return samples.Luma(base.left+offset, y) > black+32; };
+        // Two near-edge taps per side, plus a uniform 16-column interior grid.
+        const int inner = width/200, outer = 3*width/200;
+        const bool left = bright(inner) || bright(outer);
+        const bool right = bright(width-1-inner) || bright(width-1-outer);
+        unsigned mask = 0;
+        int count = 0;
+        for (int j = 0; j < 16; ++j)
+            if (bright((2*j+1)*width/32)) { mask |= 1u << j; ++count; }
+        auto& row = lines[i];
+        row.empty = count + left + right <= 1;
+        // A thin band can fade to two edge clusters and sparse interior
+        // detail. Edge-only marks still do not establish a separate region.
+        row.populated = count >= 4 || (count > 0 && left && right);
+        row.left = left || (mask & 1u);
+        row.right = right || (mask & 0x8000u);
+        row.insetLeft = count >= 9 && row.right && !left && !(mask & 3u);
+        row.insetRight = count >= 9 && row.left && !right && !(mask & 0xc000u);
+    }
+    evidence.lumaSamples += samples.lumaSamples;
+    // Find a broad region flush with only one edge, separated by two quiet
+    // rows from independent content reaching both edges. Mirror both axes.
+    auto divided = [&](bool reverse) {
+        int left = 0, right = 0, populated = 0, insetLeft = 0, insetRight = 0;
+        bool separated = false, previousEmpty = false;
+        for (int i=0; i<rows; ++i) {
+            const auto& row = lines[reverse ? rows-1-i : i];
+            if (previousEmpty && row.empty && left >= 2 && right >= 2 && populated >= 3)
+                separated = true;
+            if (separated) {
+                insetLeft = row.insetLeft ? insetLeft + 1 : 0;
+                insetRight = row.insetRight ? insetRight + 1 : 0;
+                if (insetLeft >= 3 || insetRight >= 3) return true;
+            }
+            previousEmpty = row.empty;
+            left += row.left;
+            right += row.right;
+            populated += row.populated;
+        }
+        return false;
+    };
+    if (!samples.sampleFailed && !divided(false) && !divided(true)) return;
+
+    // Withdraw only this nomination. A layout is neither a measured aspect
+    // nor positive evidence of picture at the four raster edges.
+    evidence.classification = ActivePictureClassification::PROVISIONAL;
+    evidence.trustedBounds = {0,0,source.width,source.height,source.width,source.height,
+        double(source.width)/source.height,ActivePictureBounds::BarAxes::NONE};
+    evidence.axisEvidence.horizontal.state = ActivePictureAxisState::UNKNOWN;
+    evidence.axisEvidence.horizontal.barCandidate = true;
+    evidence.axisEvidence.horizontal.reason = ActivePictureAxisReason::BAR_EDGE_REJECTED;
+    evidence.axisEvidence.measuredMatteBounds = {};
+    evidence.strongCurrentBarMeasurement = false;
+    evidence.left.trusted = evidence.right.trusted = false;
+    evidence.reason = samples.sampleFailed ? "side composition inspection incomplete" :
+        "separated picture regions have different side boundaries";
+}
+
 ActivePictureEvidence ExtractActivePictureEvidence(
 	const AnalysisLumaSource& source,
     const AnalysisEvaluationBudget* budget, bool inspectColor)
@@ -1914,6 +2018,7 @@ ActivePictureEvidence ExtractActivePictureEvidence(
         result.reason = "raised Full-range matte reference is unresolved; no new crop or full-raster authority";
     }
     else RecoverLowContrastOpposingBoundary(source,result,budget);
+    CheckSidePairComposition(source, result, budget);
     CheckAnalysisEvaluationBudget(budget);
 	return result;
 }

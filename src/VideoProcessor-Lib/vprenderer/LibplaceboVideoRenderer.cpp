@@ -13114,8 +13114,12 @@ struct LibplaceboVideoRenderer::Impl
 			}
 			if (transition.clearTransition)
 			{
-                if (transition.withdrewColoredMatte)
+                if (transition.withdrewInvalidMatte)
+                {
                     submittedNativeScopeAnchor = {};
+                    DebugLog::Log("VP withdrew invalid matte: generation=%llu source=%llu reason=%s",
+                        analysisSource.generation, frameNumber, transition.reason.c_str());
+                }
 				nlsGeometryAvailable = false;
 				nlsTransitionWithdrawn = true;
 				nlsGeometry = {};
