@@ -640,11 +640,12 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
     }
     gap = StatsOverlayLayout::SectionGap;
     const bool delayKnown = stats.isAlphaRenderer ? stats.presentationTargetTimingKnown : stats.scheduledLatencyKnown;
-    add(L"Delay:", delayKnown ? format(L"%.0f ms", stats.isAlphaRenderer
+    const auto delayFormat = stats.isAlphaRenderer ? L"~%.0f ms (DXGI)" : L"%.0f ms";
+    add(L"Delay:", delayKnown ? format(delayFormat, stats.isAlphaRenderer
         ? stats.captureToPresentationTargetMs : stats.scheduledLatencyMs) : CString(L"---"));
     add(L"- Renderer:", stats.vpInternalLatencyKnown ? format(L"%.0f ms", stats.vpInternalLatencyMs) : CString(L"---"));
     CString presentDelay(L"---");
-    if (delayKnown) presentDelay = format(L"%.0f ms", stats.isAlphaRenderer
+    if (delayKnown) presentDelay = format(delayFormat, stats.isAlphaRenderer
         ? stats.presentationTargetLeadMs : stats.dsScheduleLeadMs);
     else if (stats.isAlphaRenderer && !stats.presentationTimingStatus.IsEmpty())
         presentDelay = format(L"--- (%s)", OsdTimingPolicy::Status(stats.presentationTimingStatus.GetString()).c_str());
@@ -714,8 +715,8 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
         add(L"Submit gaps:", format(L"%llu", stats.longSubmissions));
         if (stats.flipActive)
         {
-            add(L"2-refresh gaps:", stats.statsAvailable ? format(L"%llu", stats.twoRefresh)
-                : format(L"%llu (DXGI unavailable)", stats.twoRefresh));
+            // Swapchain refresh deltas can describe the other monitor.
+            // Keep them in the diagnostic log, separate from VP events.
             add(L"Frame repeats:", format(L"%llu", stats.repeatPresents));
         }
     }

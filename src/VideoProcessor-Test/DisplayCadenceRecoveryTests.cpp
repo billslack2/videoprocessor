@@ -79,10 +79,7 @@ namespace Tests
                         firstSerial++, PeriodNs(expectedHz) / 2));
                 }
 
-                const auto state = health.Get().state;
-                recovery.Observe(
-                    state == DisplayCadenceHealth::State::Mismatch,
-                    state == DisplayCadenceHealth::State::Healthy, nowNs);
+                recovery.ObserveSubmission(index+1, nowNs, 2, true);
             }
         }
 
@@ -114,25 +111,16 @@ namespace Tests
                     baseNs + static_cast<int64_t>(std::floor(refresh * 1e9 / 60.0)));
                 sample.qpcFrequency = 1'000'000'000LL;
                 health.Observe(sample, nowNs, 1);
-                const auto state = health.Get().state;
-                recovery.Observe(state == DisplayCadenceHealth::State::Mismatch,
-                    state == DisplayCadenceHealth::State::Healthy, nowNs);
-                if (recovery.Fallback())
-                {
-                    Assert::IsTrue(nowNs - baseNs < 500'000'000LL);
-                    clock.Reset(); // Renderer preserves this qualified candidate.
-                    return recovery.TakeRequest(nowNs);
-                }
+                recovery.ObserveSubmission(submissionSerial, nowNs, depth, true);
+                if (recovery.Fallback()) return true;
             }
-            Assert::Fail(L"Fresh 60 Hz statistics never reached mismatch");
-            return false;
+            Assert::IsTrue(health.Get().state == DisplayCadenceHealth::State::Mismatch);
+            return recovery.Pending();
         }
 
-        TEST_METHOD(FastPresentsNeedRealClockClampEvidenceBeforeRebuild)
+        TEST_METHOD(FastPresentsBoundedByLocalClampNeedNoRebuild)
         {
-            Assert::IsTrue(SimulateUntilMismatch(60.0, 2));
-            // At depth8 fallback arrives before enough clamps; no speculative
-            // near-cap inference authorizes a rebuild.
+            Assert::IsFalse(SimulateUntilMismatch(60.0, 2));
             Assert::IsFalse(SimulateUntilMismatch(60.0, 8));
         }
 
@@ -155,14 +143,14 @@ namespace Tests
             Assert::AreEqual(uint32_t(2), recovery.Attempts());
         }
 
-        TEST_METHOD(StatsOnlyMismatchFallsBackButCannotRequestRebuild)
+        TEST_METHOD(FastSubmissionWithoutWorkaheadCannotSuppressRepeatsOrRebuild)
         {
-            DisplayCadenceRecovery recovery = MakeRecovery();
-            recovery.Observe(true, false, 1'000'000'000LL);
-
-            Assert::IsTrue(recovery.Fallback());
+            auto recovery = MakeRecovery();
+            for (int i=0; i<=12; ++i)
+                recovery.ObserveSubmission(1+i, 1000000000LL+i*16666667LL, 2, true);
+            Assert::IsFalse(recovery.Fallback());
             Assert::IsFalse(recovery.Pending());
-            Assert::IsFalse(recovery.TakeRequest(1'000'000'000LL));
+            Assert::IsFalse(recovery.TakeRequest(1200000000LL));
             Assert::AreEqual(uint32_t(0), recovery.Attempts());
         }
 
@@ -434,7 +422,7 @@ namespace Tests
             Assert::IsFalse(recovery.Fallback());
         }
 
-        TEST_METHOD(HealthMismatchNeedsClampProofAndHealthyScanoutRestoresRepeats)
+        TEST_METHOD(LocalRunawayNeedsClampProofAndBoundedSubmissionsRestoreRepeats)
         {
             DisplayCadenceHealth health;
             DisplayCadenceRecovery recovery = MakeRecovery();
@@ -454,18 +442,14 @@ namespace Tests
             health.Reset();
             recovery.OutputChanged();
             const int64_t healthyStartQpc = wrongStartQpc + 12 * 16'667 + 1;
-            for (uint32_t index = 0; index <= 17; ++index)
+            for (uint32_t index = 0; index <= 25; ++index)
             {
                 const int64_t syncQpc = healthyStartQpc +
                     static_cast<int64_t>(index) * 41'708;
                 const auto sample = MakeSample(23.976, 200 + index, syncQpc);
                 health.Observe(sample, syncQpc, 2);
-                const auto state = health.Get().state;
-                recovery.Observe(
-                    state == DisplayCadenceHealth::State::Mismatch,
-                    state == DisplayCadenceHealth::State::Healthy,
-                    syncQpc * 1'000);
-                if (index == 16)
+                recovery.ObserveSubmission(100+index, syncQpc*1000, 2, false);
+                if (index == 23)
                     Assert::IsTrue(recovery.Fallback());
             }
 
@@ -473,6 +457,36 @@ namespace Tests
             Assert::IsFalse(recovery.Fallback());
             Assert::IsFalse(recovery.Pending());
             Assert::AreEqual(uint32_t(1), recovery.Attempts());
+        }
+
+        TEST_METHOD(ContinuousLocalProgressRefillsBudgetButCannotBridgeAStall)
+        {
+            for (int fault=0;fault<5;++fault) {
+                auto recovery=MakeRecovery();
+                constexpr int64_t base=1000000000;
+                for (int i=0;i<=12;++i) {
+                    const auto now=base+i*16666667LL;
+                    if (i==6 || i==9 || i==12)
+                        recovery.RecordWorkahead(now,i,PeriodNs()/2);
+                    recovery.ObserveSubmission(i+1,now,2,true);
+                }
+                Assert::IsTrue(recovery.TakeRequest(base+12*16666667LL));
+                recovery.OutputChanged();
+                uint64_t serial=14;
+                int64_t now=base+250000000;
+                for (int i=0;i<=144;++i) {
+                    if (i==72) {
+                        if (fault==1) ++serial;
+                        if (fault==2) now+=2000000000;
+                        if (fault==3) recovery.OutputChanged();
+                    }
+                    recovery.ObserveSubmission(serial++,now,fault==4 && i>=72 ? 3 : 2,
+                        !recovery.Fallback());
+                    now+=PeriodNs();
+                }
+                Assert::IsFalse(recovery.Fallback());
+                Assert::AreEqual<uint32_t>(fault ? 1u : 0u,recovery.Attempts());
+            }
         }
 
         TEST_METHOD(PersistentWrongCadenceCapsAtTwoProofBackedAttempts)

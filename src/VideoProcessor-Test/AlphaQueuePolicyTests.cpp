@@ -283,17 +283,16 @@ namespace Tests
 			Assert::IsFalse(MatchedFlipSlot(true,true,60,std::numeric_limits<double>::quiet_NaN()));
 		}
 
-		TEST_METHOD(HealthyFlipCreditOwnsRefreshPhaseButCannotDisableRunawayGuard)
+		TEST_METHOD(MatchedFlipCreditRetainsRunawayGuardWithoutStats)
 		{
 			using AlphaQueuePolicy::HardwarePacesFlip;
 			const double period = 1.0e9 / 59.94;
-			Assert::IsTrue(HardwarePacesFlip(true,true,false,59.94,59.94,period-1));
-			Assert::IsFalse(HardwarePacesFlip(true,true,false,59.94,59.94,period));
-			Assert::IsFalse(HardwarePacesFlip(false,true,false,59.94,59.94,1));
-			Assert::IsFalse(HardwarePacesFlip(true,false,false,59.94,59.94,1));
-			Assert::IsFalse(HardwarePacesFlip(true,true,true,59.94,59.94,1));
-			Assert::IsFalse(HardwarePacesFlip(true,true,false,59.94,120,1));
-			Assert::IsFalse(HardwarePacesFlip(true,true,false,24,59.94,1));
+			Assert::IsTrue(HardwarePacesFlip(true,false,59.94,59.94,period-1));
+			Assert::IsFalse(HardwarePacesFlip(true,false,59.94,59.94,period));
+			Assert::IsFalse(HardwarePacesFlip(false,false,59.94,59.94,1));
+			Assert::IsFalse(HardwarePacesFlip(true,true,59.94,59.94,1));
+			Assert::IsFalse(HardwarePacesFlip(true,false,59.94,120,1));
+			Assert::IsFalse(HardwarePacesFlip(true,false,24,59.94,1));
 		}
 
 		TEST_METHOD(FlipSlotConsumesReadyReserveButNeverSkipsConversionOrStartup)
@@ -559,13 +558,13 @@ namespace Tests
             for (double hz:{23.976,24.0,25.0,29.97,30.0,50.0,59.94,60.0,120.0,144.0}) {
                 const double p=1000.0/hz;
                 const double limit=AlphaQueuePolicy::StaleBacklogAgeThresholdMs(hz,4);
-                for (int fault=0;fault<18;++fault) {
+                for (int fault=0;fault<20;++fault) {
                     AlphaRecoveryHistory h;
                     for(unsigned i=0;i<7;++i){
                         AlphaRecoveryHistory::Row r{};
                         r.generation=1; r.epoch=3; r.stats=true; r.serial=r.source=100+i;
                         r.displayed=r.sync=r.refresh=80+i+(i==6);
-                        r.credit=p; r.swap=0.1; r.depth=i==6?6:5;
+                        r.credit=1.2*p; r.swap=0.1; r.depth=i==6?6:5;
                         r.oldest=i==6?limit-0.25*p:4*p;
                         r.gap=i==6?2.5*p:p; r.bypass=r.slotTimeout=i==6;
                         if(i==6) {
@@ -577,6 +576,8 @@ namespace Tests
                             if(fault==6) r.disjoint=true;
                             if(fault==7) r.swap=2*p;
                             if(fault==8) r.repeat=true;
+                            if(fault==18) r.credit=0.25*p; // long gap outside slot wait
+                            if(fault==19) r.credit=3*p; // impossible wait duration
                         }
                         if(fault==9 && i==3) r.bypass=true;
                         if(fault==10 && i==5) r.oldest=4.5*p;
@@ -586,8 +587,45 @@ namespace Tests
                     const bool keep=h.CanKeepAfterCoveredGap(fault==12?2:1,fault==13?4:3,
                         106,fault==14?108:107,6,4,fault==15?7:8,
                         limit+(fault==16?0.5:0.005)*p,limit,p,fault==17?3*p:0.3*p);
-                    Assert::AreEqual(fault==0 && limit+0.005*p<=6.125*p,keep);
+                    const bool localProgress=fault==0 || fault==1 || fault==2 || fault==3 || fault==6;
+                    Assert::AreEqual(localProgress && limit+0.005*p<=6.125*p,keep);
                 }
+            }
+        }
+
+        TEST_METHOD(OneVerifiedRepeatProtects383876OnlyOnceAtTheAgeBoundary)
+        {
+            const double period=16.683;
+            const double gaps[]={15.618,17.963,16.067,18.280,10.912,16.644,21.582};
+            const double ages[]={87.135,86.857,87.146,78.805,-1,78.573,95.380};
+            for(int fault=0;fault<=11;++fault) {
+                AlphaRecoveryHistory h;
+                for(unsigned i=0;i<7;++i) {
+                    AlphaRecoveryHistory::Row r{};
+                    r.generation=1; r.epoch=4; r.serial=383870+i;
+                    r.source=r.serial-(i>=4 ? 1 : 0); r.repeat=i==4;
+                    r.depth=r.repeat ? 0 : i==6 ? 6 : 5;
+                    r.gap=gaps[i]; r.oldest=ages[i]; r.stats=true;
+                    r.displayed=383867+i; r.refresh=4925678+i;
+                    if(i==3) {
+                        if(fault==1) r.stats=false;
+                        if(fault==2) r.disjoint=true;
+                        if(fault==3) ++r.refresh;
+                        if(fault==4) r.repeat=true;
+                        if(fault==5) r.slotTimeout=true;
+                        if(fault==6) ++r.source;
+                        if(fault==11) r.swap=period;
+                    }
+                    h.Push(r,[](const AlphaRecoveryHistory::Row&){});
+                }
+                const auto attempt=[&] {
+                    return h.KeepAfterRepeat(1,fault==7 ? 5 : 4,383876,383876,7,4,
+                        fault==8 ? 7 : 8,fault==9 ? 103.0 : 100.403,100,period,
+                        fault==10 ? 50.0 : 5.021);
+                };
+                // Missing, disjoint, and doubled flip statistics are diagnostic only.
+                Assert::AreEqual(fault<=3,attempt());
+                Assert::IsFalse(attempt());
             }
         }
 
@@ -632,6 +670,9 @@ namespace Tests
             }
             ++row.source; ++row.serial; ++row.displayed; row.refresh+=2;
             history.Push(row,emit);
+            Assert::IsTrue(keep(7,6*period,period));
+            ++row.source; ++row.serial; row.slotTimeout=true;
+            history.Push(row,emit);
             Assert::IsFalse(keep(7,6*period,period));
         }
 
@@ -654,7 +695,7 @@ namespace Tests
                         if (fault==7) r.gap*=1.08;
                         h.Push(r,[](const AlphaRecoveryHistory::Row&){});
                     }
-                    Assert::AreEqual(fault==0,h.CanKeepReadyHead(1,4,16,107,7,4,8,6*p,p,p));
+                    Assert::AreEqual(fault==0 || fault==3,h.CanKeepReadyHead(1,4,16,107,7,4,8,6*p,p,p));
                 }
             }
         }

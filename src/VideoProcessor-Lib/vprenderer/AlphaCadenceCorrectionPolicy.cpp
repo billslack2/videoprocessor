@@ -78,7 +78,7 @@ AlphaCadenceCorrectionDecision AlphaCadenceCorrectionPolicy::Evaluate(
 		decision.timingStatus = !input.enabled
 			? AlphaCadenceTimingStatus::Disabled
 			: (input.presentationEvidence != AlphaPresentationEvidence::Stable
-				? AlphaCadenceTimingStatus::WaitingForDxgi
+				? AlphaCadenceTimingStatus::WaitingForOutput
 				: AlphaCadenceTimingStatus::Measuring);
 		decision.blockReason = !input.enabled
 			? AlphaCadenceBlockReason::Disabled
