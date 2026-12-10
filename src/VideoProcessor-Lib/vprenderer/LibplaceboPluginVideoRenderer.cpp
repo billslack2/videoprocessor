@@ -33,6 +33,7 @@ namespace
 		VideoProcessorLibplaceboCreateRendererFn createRenderer = nullptr;
 		VideoProcessorLibplaceboDestroyRendererFn destroyRenderer = nullptr;
 		VideoProcessorLibplaceboGetStartupReadinessFn startupReadiness = nullptr;
+		GetPlaybackCountersFn getPlaybackCounters = nullptr;
 		VideoProcessorLibplaceboGetHdrStatusFn getHdrStatus = nullptr; // optional
 	};
 
@@ -143,6 +144,8 @@ namespace
 			FreeLibrary(result.module);
 			return PluginExports{};
 		}
+		result.getPlaybackCounters = reinterpret_cast<GetPlaybackCountersFn>(
+			GetProcAddress(result.module, VP_PLAYBACK_COUNTERS_EXPORT));
 		result.getHdrStatus = reinterpret_cast<VideoProcessorLibplaceboGetHdrStatusFn>(
 			GetProcAddress(result.module, VP_LIBPLACEBO_HDR_STATUS_EXPORT));
 
@@ -234,6 +237,7 @@ LibplaceboPluginVideoRenderer::LibplaceboPluginVideoRenderer(
 		throw std::runtime_error("optional libplacebo renderer plugin failed to create a renderer");
 	m_destroyRenderer = plugin.destroyRenderer;
 	m_startupReadiness = plugin.startupReadiness;
+	m_getPlaybackCounters = plugin.getPlaybackCounters;
 	m_getHdrStatus = plugin.getHdrStatus;
     activeDiagnosticProducers.fetch_add(1, std::memory_order_relaxed);
     AnalysisDiagnosticTrace::Instance().SetProducerAvailable(true,true);
@@ -601,6 +605,12 @@ bool LibplaceboPluginVideoRenderer::GetRenderLoad(RendererRenderLoad& load) cons
 	return m_renderer->GetRenderLoad(load);
 }
 
+
+bool LibplaceboPluginVideoRenderer::GetPlaybackCounters(PlaybackCountersV1& counts) const
+{
+    counts = {};
+    return m_getPlaybackCounters && m_getPlaybackCounters(m_renderer, &counts);
+}
 
 bool LibplaceboPluginVideoRenderer::GetHdrStatus(RendererHdrStatus& status) const
 {

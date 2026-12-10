@@ -2,6 +2,8 @@
 #include "CppUnitTest.h"
 
 #include <vprenderer/AlphaQueuePolicy.h>
+#include <vprenderer/AlphaRecoveryHistory.h>
+#include <vprenderer/DisplayVsyncClock.h>
 #include <vprenderer/AlphaConversionTimingWindow.h>
 
 #include <limits>
@@ -246,6 +248,190 @@ namespace Tests
 			Assert::IsTrue(AlphaQueuePolicy::CanDequeue(1, 1, false));
 		}
 
+		TEST_METHOD(CapturePacingUsesHardwareTimeAcrossProgressiveRates)
+		{
+			for (double rate : {24000.0/1001,24.0,25.0,30000.0/1001,30.0,48.0,50.0,
+				60000.0/1001,60.0,72.0,90.0,100.0,120000.0/1001,120.0,144.0,240.0}) {
+				Assert::IsTrue(AlphaQueuePolicy::CaptureFlipSource(true,rate));
+				Assert::IsTrue(AlphaQueuePolicy::MatchedFlipSlot(true,true,rate,rate*1.0002));
+				Assert::IsFalse(AlphaQueuePolicy::MatchedFlipSlot(true,true,rate,rate*2));
+				CaptureDeliveryClock clock;
+				const int64_t origin = 123456789000LL;
+				for (int n : {0,1,2,9,100,10000,350000}) {
+					const int64_t pts = std::llround(n*1.0e6/rate);
+					const auto due = clock.DeadlineNs(1,1,pts,1000000,
+						origin+pts*1000+(n%3)*1000000,rate,4,false);
+					Assert::AreEqual<int64_t>(origin+pts*1000+std::llround(4.0e9/rate),due);
+				}
+			}
+			Assert::IsFalse(AlphaQueuePolicy::CaptureFlipSource(false,25));
+			Assert::IsFalse(AlphaQueuePolicy::CaptureFlipSource(true,0));
+			Assert::IsFalse(AlphaQueuePolicy::CaptureFlipSource(true,std::numeric_limits<double>::infinity()));
+			Assert::IsFalse(AlphaQueuePolicy::MatchedFlipSlot(true,true,60,50));
+		}
+
+		TEST_METHOD(FlipAdmissionRequiresMatchedProgressiveOutput)
+		{
+			using AlphaQueuePolicy::MatchedFlipSlot;
+			Assert::IsTrue(MatchedFlipSlot(true,true,59.94,59.941));
+			Assert::IsTrue(MatchedFlipSlot(true,true,60,60));
+			Assert::IsFalse(MatchedFlipSlot(false,true,60,60));
+			Assert::IsFalse(MatchedFlipSlot(true,false,60,60));
+			Assert::IsFalse(MatchedFlipSlot(true,true,23.976,59.94));
+			Assert::IsFalse(MatchedFlipSlot(true,true,60,120));
+			Assert::IsFalse(MatchedFlipSlot(true,true,60,0));
+			Assert::IsFalse(MatchedFlipSlot(true,true,60,std::numeric_limits<double>::quiet_NaN()));
+		}
+
+		TEST_METHOD(HealthyFlipCreditOwnsRefreshPhaseButCannotDisableRunawayGuard)
+		{
+			using AlphaQueuePolicy::HardwarePacesFlip;
+			const double period = 1.0e9 / 59.94;
+			Assert::IsTrue(HardwarePacesFlip(true,true,false,59.94,59.94,period-1));
+			Assert::IsFalse(HardwarePacesFlip(true,true,false,59.94,59.94,period));
+			Assert::IsFalse(HardwarePacesFlip(false,true,false,59.94,59.94,1));
+			Assert::IsFalse(HardwarePacesFlip(true,false,false,59.94,59.94,1));
+			Assert::IsFalse(HardwarePacesFlip(true,true,true,59.94,59.94,1));
+			Assert::IsFalse(HardwarePacesFlip(true,true,false,59.94,120,1));
+			Assert::IsFalse(HardwarePacesFlip(true,true,false,24,59.94,1));
+		}
+
+		TEST_METHOD(FlipSlotConsumesReadyReserveButNeverSkipsConversionOrStartup)
+		{
+			using AlphaQueuePolicy::CanDequeuePrepared;
+			for (size_t depth=0; depth<=9; ++depth)
+			{
+				Assert::IsTrue(CanDequeuePrepared(depth,9,true,true,true,false,true)==(depth==9));
+				Assert::IsTrue(CanDequeuePrepared(depth,9,false,true,true,false,true)==(depth>0));
+				Assert::IsTrue(CanDequeuePrepared(depth,9,false,true,true,false,false)==(depth==9));
+				Assert::IsFalse(CanDequeuePrepared(depth,9,false,true,false,false,true));
+				Assert::IsTrue(CanDequeuePrepared(depth,9,false,false,false,false,true)==(depth>0));
+			}
+			// Failures must reach the existing explicit discard path.
+			Assert::IsTrue(CanDequeuePrepared(1,9,false,true,false,true,true));
+		}
+
+		TEST_METHOD(FasterCompositorCannotDrainTheProjectorReserveOverFourHours)
+		{
+			CaptureDeliveryClock clock;
+			const double capture = 59.94107, compositor = 59.95062;
+			constexpr int64_t origin = 118374656000000LL;
+			const auto prime = origin + std::llround(7.0e9/capture);
+			int64_t last = prime;
+			for (int n=0; n<static_cast<int>(capture * 14400); ++n) {
+				const int64_t pts = std::llround(n*1.0e6/capture);
+				const int64_t callback = origin + pts*1000 + (n%5)*250000;
+				const int64_t credit = prime + std::llround((std::max)(0,n-3)*1.0e9/compositor);
+				const auto due = clock.DeadlineNs(1,1,pts,1000000,callback,capture,4,false);
+				if (std::abs(due-origin-std::llround((n+4)*1.0e9/capture))>501)
+					Assert::Fail(L"Capture timestamp drifted");
+				last = (std::max)((std::max)(last,credit),due);
+				if (n<4 && last-prime>501) Assert::Fail(L"Initial prime was throttled");
+				const int reserve = 8 + static_cast<int>((last-prime)*capture/1.0e9) - n - 1;
+				if (n>=4 && (reserve<3 || reserve>5)) Assert::Fail(L"Reserve escaped the phase margin");
+			}
+		}
+
+		TEST_METHOD(CaptureDeadlinesFollowHardwareAndResetAtBoundaries)
+		{
+			CaptureDeliveryClock clock;
+			Assert::AreEqual<int64_t>(1000000000,clock.DeadlineNs(1,1,10,1000000,1000000000,60,0,false));
+			Assert::AreEqual<int64_t>(1016667000,clock.DeadlineNs(1,1,16677,1000000,1020000000,60,0,false));
+			Assert::AreEqual<int64_t>(1030000000,clock.DeadlineNs(2,1,33343,1000000,1030000000,60,0,false));
+			Assert::AreEqual<int64_t>(1050000000,clock.DeadlineNs(2,2,50010,1000000,1050000000,60,0,false));
+			Assert::AreEqual<int64_t>(1070000000,clock.DeadlineNs(2,2,66677,1000000,1070000000,60,0,true));
+			Assert::AreEqual<int64_t>(0,clock.DeadlineNs(2,2,66677,0,1070000000,60,0,false));
+		}
+
+		TEST_METHOD(StartupStocksBothStagesOnceWithinHardCapacity)
+		{
+			using namespace AlphaQueuePolicy;
+			Assert::AreEqual<size_t>(8, StartupStock(4,4,4,8));
+			Assert::AreEqual<size_t>(8, StartupStock(4,2,4,16));
+			Assert::AreEqual<size_t>(10, StartupStock(4,6,4,16));
+			Assert::AreEqual<size_t>(4, StartupStock(4,4,4,4));
+			Assert::AreEqual<size_t>(4, StartupStock(4,6,0,16));
+			Assert::AreEqual<size_t>(1, StartupStock(4,4,4,1));
+			for (size_t depth=1; depth<=8; ++depth) {
+				const auto stock = StartupStock(4,4,depth,16);
+				Assert::IsFalse(CanDequeuePrepared(stock-1,stock,true,true,true,false,true));
+				Assert::IsFalse(CanDequeuePrepared(stock,stock,true,true,false,false,true));
+				Assert::IsTrue(CanDequeuePrepared(stock,stock,true,true,true,false,true));
+				for (size_t left=stock-1;left>=4;--left) {
+					const auto keep = TransferTarget(4,left,16);
+					Assert::IsFalse(ShouldRecoverBacklog(left,keep,1000.0,5.0,59.94));
+				}
+				Assert::IsTrue(ShouldRecoverBacklog(7,TransferTarget(4,0,16),120.0,5.0,59.94));
+				Assert::IsTrue(CanDequeuePrepared(1,4,false,true,true,false,true));
+			}
+		}
+
+		TEST_METHOD(FourHoursWithMatchedClocksAndBurstyCallbacksPreserveSourceOrder)
+		{
+			using namespace AlphaQueuePolicy;
+			// Deterministic FIFO model. DXGI retires one frame per display
+			// tick. Inject a delayed pair of HDMI callbacks and a delayed
+			// renderer independently, then let each stage spend its reserve.
+			for (int ppm : {-2, 0, 2}) {
+				const size_t stock = StartupStock(4,4,4,8);
+				std::deque<uint64_t> input, flips;
+				uint64_t captured=0, shown=0;
+				for (size_t n=0;n<stock;++n) input.push_back(++captured);
+				int phase=0;
+				for (int tick=0; tick<=864000; ++tick) {
+					if (tick) {
+						if (flips.empty() || flips.front()!=++shown) Assert::Fail(L"Display underflow or reordered source");
+						flips.pop_front();
+						int arrivals = tick%6300==50 ? 0 : tick%6300==51 ? 2 : 1;
+						phase+=ppm;
+						if (phase>=1000000) { ++arrivals; phase-=1000000; }
+						if (phase<=-1000000) { --arrivals; phase+=1000000; }
+						while (arrivals-->0) input.push_back(++captured);
+					}
+					if (input.size()>8) Assert::Fail(L"Input capacity exceeded");
+					if (tick%997==20) continue;
+					while (flips.size()<4 && CanDequeuePrepared(input.size(),tick?4:stock,
+						!tick && flips.empty(),true,true,false,true)) {
+						flips.push_back(input.front());
+						input.pop_front();
+					}
+					if (!tick) Assert::AreEqual<size_t>(4,input.size());
+				}
+				Assert::AreEqual<uint64_t>(864000,shown);
+				Assert::AreEqual<uint64_t>(captured,shown+input.size()+flips.size());
+			}
+		}
+
+		TEST_METHOD(IndependentFlipSlotsCoverBurstyCaptureAndResetWithoutSourceReuse)
+		{
+			using AlphaQueuePolicy::CanDequeuePrepared;
+			for (size_t capacity : {1u, 2u, 3u, 8u})
+			{
+				std::deque<int> input, output;
+				int captured=0, shown=0;
+				for (int i=0;i<9;++i) input.push_back(++captured);
+				bool startup=true;
+				for (int tick=0;tick<1200;++tick)
+				{
+					if (tick) {
+						Assert::IsFalse(output.empty());
+						Assert::AreEqual(++shown,output.front());
+						output.pop_front();
+						// A delayed callback followed by a pair leaves the mean rate intact.
+						const int count=tick%20==4?0:tick%20==5?2:1;
+						for (int i=0;i<count;++i) input.push_back(++captured);
+					}
+					while (output.size()<capacity &&
+						CanDequeuePrepared(input.size(),9,startup,true,true,false,true)) {
+						output.push_back(input.front()); input.pop_front(); startup=false;
+					}
+					Assert::IsTrue(output.size()<=capacity);
+					Assert::AreEqual(9u-(tick%20==4?1u:0u),static_cast<unsigned>(input.size()+output.size()));
+				}
+				Assert::IsFalse(CanDequeuePrepared(input.size(),9,true,true,true,false,true));
+			}
+		}
+
 		TEST_METHOD(ConversionWorkerPreparesOnlyThePresentationWindow)
 		{
 			Assert::AreEqual<size_t>(0,
@@ -276,6 +462,254 @@ namespace Tests
 				AlphaQueuePolicy::RenderStallThresholdMs(59.94), 0.01);
 			Assert::AreEqual(83.42,
 				AlphaQueuePolicy::RenderStallThresholdMs(23.976), 0.01);
+		}
+
+		TEST_METHOD(AgeRecoveryRechecksEachHeadAtThe092836Incident)
+		{
+			struct Item { double age; bool cadenceRepeat = false; };
+			// Logged endpoints, intermediate ages reconstructed at regular cadence.
+			std::deque<Item> q{{100.428},{83.745},{67.062},{50.588},{33.7},{17.0},{0.3}};
+			auto age = [](const Item& item){ return item.age; };
+			auto retire = [&] { return AlphaQueuePolicy::RecoveryDropCount(q,4,7.390,59.941137,age); };
+			Assert::AreEqual<size_t>(1,retire());
+			q[0].age = 99.999;
+			Assert::AreEqual<size_t>(0,retire());
+			q[0].age = 100.0;
+			Assert::AreEqual<size_t>(1,retire());
+			q[0].age = 118;
+			q[1].age = 101;
+			Assert::AreEqual<size_t>(2,retire());
+			q[1].cadenceRepeat = true;
+			Assert::AreEqual<size_t>(1,retire());
+			q[0].cadenceRepeat = true;
+			Assert::AreEqual<size_t>(0,retire());
+			Assert::AreEqual<size_t>(3,AlphaQueuePolicy::RecoveryDropCount(q,4,50.0,59.941137,age));
+			Assert::AreEqual<size_t>(0,AlphaQueuePolicy::RecoveryDropCount(q,7,500.0,59.941137,age));
+		}
+
+		TEST_METHOD(AgeRecoveryRespectsRateAndStartupReserve)
+		{
+			using namespace AlphaQueuePolicy;
+			struct Item { double age; bool cadenceRepeat = false; };
+			for (double hz : {23.976,24.0,25.0,29.97,30.0,50.0,59.94,60.0,120.0,144.0}) {
+				const auto limit = StaleBacklogAgeThresholdMs(hz,4);
+				std::deque<Item> q{{limit+0.1},{limit-0.1},{10},{9},{8},{7},{6}};
+				auto age = [](const Item& item){return item.age;};
+				Assert::AreEqual<size_t>(1,RecoveryDropCount(q,4,5,hz,age));
+				Assert::AreEqual<size_t>(0,RecoveryDropCount(q,TransferTarget(4,7,8),1000,hz,age));
+				Assert::AreEqual<size_t>(3,RecoveryDropCount(q,4,RenderStallThresholdMs(hz),hz,age));
+				for (auto& item:q) item.age=limit;
+				Assert::AreEqual<size_t>(3,RecoveryDropCount(q,4,5,hz,age));
+			}
+		}
+
+        TEST_METHOD(CoveredSlotTimeoutKeeps75882AndCatchesUpWithoutWaiting)
+        {
+            // 16:03:39. Seven known observations only; the following four
+            // submission times are used solely to test the counterfactual.
+            using namespace AlphaQueuePolicy;
+            const double p=16.683;
+            const double gaps[]={16.884,16.859,16.925,15.918,17.203,17.217,41.935};
+            const double ages[]={68.348,68.536,68.440,68.393,68.331,68.331,95.193};
+            AlphaRecoveryHistory h;
+            AlphaRecoveryHistory::Row r{};
+            r.generation=1; r.epoch=3; r.stats=true;
+            auto emit=[](const AlphaRecoveryHistory::Row&){};
+            for (unsigned i=0;i<7;++i) {
+                r.serial=r.source=75875+i; r.gap=gaps[i]; r.oldest=ages[i];
+                r.depth=i==6?6:5; r.displayed=75871+i+(i==6);
+                r.sync=r.refresh=3341758+i+(i==6);
+                r.slotTimeout=r.bypass=i==6; r.credit=i==6?20.544:10.0; r.swap=0.133;
+                h.Push(r,emit);
+            }
+            struct Item { uint64_t source; double arrival; bool cadenceRepeat=false; };
+            std::deque<Item> q;
+            for (unsigned i=0;i<6;++i) q.push_back({75882+i,-100.091+i*p});
+            double now=0;
+            auto age=[&](const Item& item){return now-item.arrival;};
+            const double hz=1000.0/p;
+            Assert::AreEqual<size_t>(1,RecoveryDropCount(q,4,4.896,hz,age));
+            Assert::IsFalse(h.CanKeepReadyHead(1,3,75881,75882,6,4,8,100.091,p,4.896));
+            Assert::IsTrue(h.CanKeepAfterCoveredGap(1,3,r.serial,q.front().source,q.size(),4,8,
+                age(q.front()),StaleBacklogAgeThresholdMs(hz,4),p,4.896));
+            // A sixth period elapsed just before the sample. Model the next
+            // arrival immediately and then at the source rate, never delaying a dequeue.
+            unsigned arrived=0;
+            const double dt[]={4.928,8.782,9.761,16.976};
+            for (unsigned i=0;i<4;++i) {
+                now+=dt[i];
+                while (arrived*p<=now) {
+                    q.push_back({75888+arrived,arrived*p}); ++arrived;
+                    Assert::IsTrue(q.size()<8);
+                }
+                Assert::AreEqual<uint64_t>(75882+i,q.front().source);
+                q.pop_front();
+                Assert::AreEqual<size_t>(0,RecoveryDropCount(q,4,5.0,hz,age));
+            }
+            Assert::AreEqual<size_t>(5,q.size());
+            Assert::AreEqual(40.447,now,0.001);
+            Assert::AreEqual(73.806,age(q.front()),0.005);
+            ++r.serial; ++r.source; r.displayed+=2; r.refresh+=2; r.sync+=2;
+            h.Push(r,emit);
+            Assert::IsFalse(h.CanKeepAfterCoveredGap(1,3,r.serial,r.source+1,6,4,8,100.091,100,p,4.896));
+        }
+
+        TEST_METHOD(CoveredSlotTimeoutRejectsUnsafeRecovery)
+        {
+            for (double hz:{23.976,24.0,25.0,29.97,30.0,50.0,59.94,60.0,120.0,144.0}) {
+                const double p=1000.0/hz;
+                const double limit=AlphaQueuePolicy::StaleBacklogAgeThresholdMs(hz,4);
+                for (int fault=0;fault<18;++fault) {
+                    AlphaRecoveryHistory h;
+                    for(unsigned i=0;i<7;++i){
+                        AlphaRecoveryHistory::Row r{};
+                        r.generation=1; r.epoch=3; r.stats=true; r.serial=r.source=100+i;
+                        r.displayed=r.sync=r.refresh=80+i+(i==6);
+                        r.credit=p; r.swap=0.1; r.depth=i==6?6:5;
+                        r.oldest=i==6?limit-0.25*p:4*p;
+                        r.gap=i==6?2.5*p:p; r.bypass=r.slotTimeout=i==6;
+                        if(i==6) {
+                            if(fault==1) r.stats=false;
+                            if(fault==2) --r.displayed;
+                            if(fault==3) ++r.sync;
+                            if(fault==4) r.slotTimeout=false;
+                            if(fault==5) r.gap=3.1*p;
+                            if(fault==6) r.disjoint=true;
+                            if(fault==7) r.swap=2*p;
+                            if(fault==8) r.repeat=true;
+                        }
+                        if(fault==9 && i==3) r.bypass=true;
+                        if(fault==10 && i==5) r.oldest=4.5*p;
+                        if(fault==11 && i==2) r.source++;
+                        h.Push(r,[](const AlphaRecoveryHistory::Row&){});
+                    }
+                    const bool keep=h.CanKeepAfterCoveredGap(fault==12?2:1,fault==13?4:3,
+                        106,fault==14?108:107,6,4,fault==15?7:8,
+                        limit+(fault==16?0.5:0.005)*p,limit,p,fault==17?3*p:0.3*p);
+                    Assert::AreEqual(fault==0 && limit+0.005*p<=6.125*p,keep);
+                }
+            }
+        }
+
+        TEST_METHOD(ReadyHeadSurvivesLiveTv134430WithoutDelayingSubmissions)
+        {
+            using namespace AlphaQueuePolicy;
+            const double period = 1000.0 / 59.941124;
+            const double gaps[] = {16.187,17.300,16.542,16.522,16.891,15.958,17.075};
+            const double ages[] = {82.758,83.395,82.380,82.646,82.894,82.101,83.027};
+            const size_t depths[] = {5,6,5,5,6,5,5};
+            AlphaRecoveryHistory history;
+            auto emit = [](const AlphaRecoveryHistory::Row&){};
+            AlphaRecoveryHistory::Row row{};
+            row.generation=1; row.epoch=3; row.stats=true;
+            for (size_t i=0; i<7; ++i) {
+                row.serial=243886+i; row.source=244293+i; row.depth=depths[i];
+                row.oldest=ages[i]; row.gap=gaps[i];
+                row.displayed=243880+static_cast<uint32_t>(i);
+                row.refresh=2841332+static_cast<uint32_t>(i);
+                history.Push(row,emit);
+            }
+            struct Item { double age; bool cadenceRepeat=false; };
+            std::deque<Item> queue{{100.106},{83.282},{66.6},{50},{33},{16},{0}};
+            auto age=[](const Item& item){return item.age;};
+            Assert::AreEqual<size_t>(1,RecoveryDropCount(queue,4,17.076,59.941124,age));
+            auto keep=[&](size_t depth,double oldest,double cycle) {
+                return history.CanKeepReadyHead(1,3,row.serial,row.source+1,depth,4,8,oldest,period,cycle);
+            };
+            Assert::IsTrue(keep(7,100.106,17.076));
+            Assert::IsFalse(keep(8,100.106,17.076));
+            Assert::IsFalse(keep(7,110,17.076));
+            Assert::IsFalse(keep(7,100.106,105.400));
+            Assert::IsFalse(history.CanKeepReadyHead(1,4,row.serial,244300,7,4,8,100.106,period,17.076));
+            queue.push_back({0});
+            Assert::AreEqual<size_t>(4,RecoveryDropCount(queue,4,105.400,59.941124,age));
+            // Counterfactual steady continuation, one arrival and dequeue each period.
+            for (size_t i=0; i<600; ++i) {
+                ++row.source; ++row.serial; ++row.displayed; ++row.refresh;
+                row.depth=6; row.oldest=5*period; row.gap=period;
+                history.Push(row,emit);
+                Assert::IsTrue(keep(7,6*period,period));
+            }
+            ++row.source; ++row.serial; ++row.displayed; row.refresh+=2;
+            history.Push(row,emit);
+            Assert::IsFalse(keep(7,6*period,period));
+        }
+
+        TEST_METHOD(ReadyHeadNeedsStableProgressAtEveryRate)
+        {
+            for (double hz : {23.976,24.0,25.0,29.97,30.0,50.0,59.94,60.0,120.0,144.0,240.0}) {
+                const double p=1000.0/hz;
+                for (int fault=0; fault<8; ++fault) {
+                    AlphaRecoveryHistory h;
+                    for (int i=0;i<7;++i) {
+                        AlphaRecoveryHistory::Row r{};
+                        r.serial=10+i; r.source=100+i; r.generation=1; r.epoch=4;
+                        r.depth=5; r.oldest=5*p; r.gap=p;
+                        if (fault==1 && i==3) r.repeat=true;
+                        if (fault==2 && i==2) r.bypass=true;
+                        if (fault==3 && i==4) r.disjoint=true;
+                        if (fault==4 && i==5) r.gap=2*p;
+                        if (fault==5 && i==0) r.oldest=4*p;
+                        if (fault==6 && i==1) r.source--;
+                        if (fault==7) r.gap*=1.08;
+                        h.Push(r,[](const AlphaRecoveryHistory::Row&){});
+                    }
+                    Assert::AreEqual(fault==0,h.CanKeepReadyHead(1,4,16,107,7,4,8,6*p,p,p));
+                }
+            }
+        }
+
+		TEST_METHOD(RecoveryHistoryEmitsBoundedContextAndOnlyMatchingGpuResults)
+		{
+			AlphaRecoveryHistory history;
+			std::vector<AlphaRecoveryHistory::Row> log;
+			auto emit = [&](const auto& row){log.push_back(row);};
+			for (uint64_t n=1; n<=40; ++n) {
+				AlphaRecoveryHistory::Row r{};
+				r.generation=7; r.epoch=3; r.serial=n; r.source=n+50;
+				history.Push(r,emit);
+				if (n==18) {
+					Assert::IsTrue(history.Mark(7,n,100,"gap",false));
+					Assert::IsTrue(history.Mark(7,n,100,"stale_age",true));
+				}
+				if (n==19) Assert::IsFalse(history.Mark(7,n,120,"stale_age",true));
+				if (n==22) {
+					history.Resolve(7,68,18,2.5,1.5);
+					history.Resolve(6,69,19,8,8);
+					history.Resolve(7,90,20,8,8);
+					history.Resolve(7,71,5,8,8);
+				}
+			}
+			history.Flush(emit);
+			Assert::AreEqual<size_t>(11,log.size());
+			for (size_t i=0;i<log.size();++i) {
+				Assert::AreEqual<uint64_t>(12+i,log[i].serial);
+				Assert::AreEqual<uint64_t>(18,log[i].trigger);
+				Assert::IsTrue(std::string(log[i].reason)=="stale_age");
+				Assert::AreEqual(i==6?2.5:-1.0,log[i].gpu,0.001);
+			}
+		}
+
+		TEST_METHOD(RecoveryHistoryIsolatesGenerationOutputAndSubmissionGaps)
+		{
+			AlphaRecoveryHistory history;
+			std::vector<AlphaRecoveryHistory::Row> log;
+			auto emit = [&](const auto& row){log.push_back(row);};
+			AlphaRecoveryHistory::Row r{};
+			r.generation=1; r.epoch=1; r.serial=1;
+			for (int i=0; i<3; ++i) {
+				history.Push(r,emit);
+				Assert::IsTrue(history.Mark(r.generation,r.serial,0,"gap",false));
+				++r.serial;
+				if (i==0) ++r.generation;
+				if (i==1) ++r.epoch;
+				if (i==2) ++r.serial;
+			}
+			history.Push(r,emit);
+			Assert::IsFalse(history.Mark(1,r.serial,3000,"old",true));
+			history.Flush(emit);
+			Assert::AreEqual<size_t>(3,log.size());
+			for (const auto& entry:log) Assert::AreEqual(entry.serial,entry.trigger);
 		}
 
 		TEST_METHOD(BacklogRecoveryRequiresExcessDepthAndBoundedStaleness)

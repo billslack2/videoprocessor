@@ -1456,6 +1456,9 @@ void testEveryPageRoundTrips()
     require(renderedCaptureShortcut->text() == QStringLiteral("Ctrl+Alt+S"),
         "Rendered-output capture did not default to Ctrl+Alt+S");
     renderedCaptureShortcut->setText(QStringLiteral("Ctrl+Alt+C"));
+    auto* resetStats = requireControl<QLineEdit>(window, QStringLiteral("config.shortcuts.reset_stats"));
+    require(resetStats->text() == QStringLiteral("F12"), "Stats reset did not default to F12");
+    resetStats->setText(QStringLiteral("Ctrl+F12"));
     QLineEdit* reapplyRulesShortcut = requireControl<QLineEdit>(window,
         QStringLiteral("config.shortcuts.reapply_rules"));
     require(reapplyRulesShortcut->text().isEmpty(),
@@ -1756,7 +1759,7 @@ void testEveryPageRoundTrips()
         "container_colorspace: REC709", "max_cll: 1200", "max_fall: 450",
         "fullscreen_toggle: Ctrl+F", "config_editor: Ctrl+E",
         "capture_rendered_output: Ctrl+Alt+C", "toggle_noui: Alt+U",
-        "reapply_rules: Ctrl+Alt+R",
+        "reset_stats: Ctrl+F12", "reapply_rules: Ctrl+Alt+R",
         "foreground_only: true",
         "renderer: *", "run: C:\\Tools\\verified-action.cmd 42",
         "enabled: false", "debug: false", "debug_log_retention: 25",

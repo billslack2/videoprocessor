@@ -42,11 +42,16 @@
 #include <RendererPostStallResetAdvisor.h>
 #include <UnifiedProfileRuntime.h>
 #include <DebugLog.h>
+#include <avrt.h>
+#pragma comment(lib, "avrt.lib")
 #include <AnalysisDiagnosticHooks.h>
 #include <DisplayRuleExpression.h>
 #include <microsoft_directshow/MadVRShaderLoader.h>
 #include <vprenderer/AlphaCadenceCorrectionPolicy.h>
 #include <vprenderer/AlphaQueuePolicy.h>
+#include <vprenderer/AlphaRecoveryHistory.h>
+#include <vprenderer/VpGeometryWarmup.h>
+#include "DxgiFlipQueue.h"
 #include <vprenderer/LibplaceboDisplayLut.h>
 #include <vprenderer/LibplaceboCalibrationLutPolicy.h>
 #include <vprenderer/AlphaPresentationTelemetry.h>
@@ -142,6 +147,46 @@
 
 namespace
 {
+    // MMCSS registration and reversion must run on the same thread. The
+    // driver owns ingress threads, so never retain their registration beyond
+    // a callback. Failure is diagnostic only and never blocks playback.
+    class ScopedVpMmcss
+    {
+        HANDLE handle = nullptr;
+    public:
+        ScopedVpMmcss() = default;
+        ScopedVpMmcss(const ScopedVpMmcss&) = delete;
+        ScopedVpMmcss& operator=(const ScopedVpMmcss&) = delete;
+        void Start(bool capture, int level, bool report)
+        {
+            DWORD index = 0, error = 0;
+            bool prioritySet = false;
+            if (level) {
+                handle = AvSetMmThreadCharacteristicsW(capture ? L"Capture" : L"Playback", &index);
+                if (!handle) error = GetLastError();
+                else {
+                    prioritySet = AvSetMmThreadPriority(handle,
+                        level == 2 ? AVRT_PRIORITY_HIGH : AVRT_PRIORITY_NORMAL) != FALSE;
+                    if (!prioritySet) error = GetLastError();
+                }
+            }
+            if (report)
+                DebugLog::Log("VP scheduling: thread=%s tid=%lu requested=%d mmcss_registered=%d relative_priority_set=%d win32_error=%lu",
+                    capture ? "capture_callback" : "playback", GetCurrentThreadId(),
+                    level, int(handle != nullptr), int(prioritySet), error);
+        }
+        ~ScopedVpMmcss()
+        {
+            if (handle && !AvRevertMmThreadCharacteristics(handle)) {
+                const DWORD error = GetLastError();
+                static std::atomic_bool reported{false};
+                if (!reported.exchange(true))
+                    DebugLog::Log("VP scheduling: MMCSS revert failed tid=%lu win32_error=%lu",
+                        GetCurrentThreadId(),error);
+            }
+        }
+    };
+
     using LookaheadPerf = LookaheadPerformanceWindow;
     using PictureKind = PreparedPictureEvidenceKind;
 
@@ -710,6 +755,40 @@ namespace
 		return *value;
 	}
 
+    // Synchronous libplacebo diagnostics scoped to the calling render thread.
+    // Do not forward debug shader source, or change the normal logging level.
+    struct ProgramSample {
+        unsigned translations=0,hits=0;
+        double compileMs=0;
+        static thread_local ProgramSample* current;
+        pl_log context;
+        pl_log_level previous;
+        ProgramSample* parent;
+        explicit ProgramSample(pl_log ctx): context(ctx),previous(PL_LOG_NONE),parent(current) {
+            if(context) {
+                current=this;
+                previous=pl_log_level_update(context,PL_LOG_DEBUG);
+            }
+        }
+        ~ProgramSample() { Finish(); }
+        void Finish() {
+            if(context) {
+                pl_log_level_update(context,previous);
+                current=parent;
+                context=nullptr;
+            }
+        }
+        void Observe(const char* msg) {
+            if(strstr(msg,"Using cached DXBC")) ++hits;
+            if(strncmp(msg,"Spent ",6)==0 && strstr(msg," translating ")) {
+                compileMs+=std::strtod(msg+6,nullptr);
+                if(strstr(msg,"GLSL to SPIR-V")) ++translations;
+            }
+        }
+    };
+
+    thread_local ProgramSample* ProgramSample::current=nullptr;
+
 	void LibplaceboLog(void* privateContext, enum pl_log_level level,
 		const char* message)
 	{
@@ -717,6 +796,11 @@ namespace
 		if (!message)
 			return;
 
+        if(ProgramSample::current) {
+            ProgramSample::current->Observe(message);
+            if(level>=PL_LOG_INFO) return;
+        }
+        if(level>=PL_LOG_DEBUG) return;
 		const char* label = "info";
 		switch (level)
 		{
@@ -980,6 +1064,7 @@ namespace
 		bool switchRefreshRate = true;
         bool presentEveryVsync = false;
         int presentationQueueDepth = PresentationConfig::DefaultDepth;
+        PresentationConfig::Scheduling scheduling;
 		RefreshRateSwitchMode refreshRateSwitchMode =
 			RefreshRateSwitchMode::FullscreenOnly;
 		bool outputDisplayAdvanced = false;
@@ -1136,7 +1221,10 @@ namespace
 			<< settings.configurationIdentity << '|' << settings.configurationPath << '|'
             << settings.sdrTargetNits << '|' << settings.sdrBlackNits << '|'
 			<< static_cast<int>(settings.refreshRateSwitchMode) << '|'
-			<< settings.presentEveryVsync << '|' << settings.presentationQueueDepth << '|' << settings.outputDisplayAdvanced << '|'
+			<< settings.presentEveryVsync << '|' << settings.presentationQueueDepth << '|'
+            << settings.scheduling.playback << '|' << settings.scheduling.gpu << '|'
+            << settings.scheduling.capture << '|' << settings.scheduling.conversion << '|'
+            << settings.outputDisplayAdvanced << '|'
 			<< settings.restorePreviousDisplayMode << '|' << settings.outputDisplayMonitor << '|';
 		for (const DisplayOutputMode& mode : settings.allowedDisplayModes)
 			stream << mode.width << 'x' << mode.height << 'p'
@@ -2364,6 +2452,7 @@ namespace
 		config.TryGetBool("general", "scale_osd", settings.scaleOsd);
         config.TryGetBool("general", "present_every_vsync", settings.presentEveryVsync);
         settings.presentationQueueDepth = PresentationConfig::Depth(config);
+        settings.scheduling = PresentationConfig::ReadScheduling(config);
         settings.statsOsdSizePercent = StatsOsdSettings::ReadSizePercent(&config);
         TryGetDisplayBool(config, "subtitle_bbox_test", settings.subtitleBoxTest);
         TryGetDisplayBool(config, "subtitle_cut_paste_test", settings.subtitleCutPasteTest);
@@ -4519,6 +4608,243 @@ struct LibplaceboVideoRenderer::Impl
 	pl_d3d11 d3d11 = nullptr;
 	pl_cache cache = nullptr;
 	pl_swapchain swapchain = nullptr;
+    DxgiFlipQueue flipQueue;
+    bool requestFlipQueue = false;
+    CaptureDeliveryClock captureClock;
+    bool capturePacedSlot = false;
+    // Only the render thread uses this timer. Its lifetime spans unlocked
+    // waits, including a concurrent output replacement.
+    struct PaceTimer {
+        HANDLE handle = CreateWaitableTimerExW(nullptr, nullptr, 0x2 /* high resolution */, TIMER_ALL_ACCESS);
+        ~PaceTimer() { if (handle) CloseHandle(handle); }
+        void Wait(int64_t ns)
+        {
+            LARGE_INTEGER due{};
+            due.QuadPart = -((ns + 99) / 100);
+            if (handle && SetWaitableTimer(handle, &due, 0, nullptr, nullptr, FALSE))
+                WaitForSingleObject(handle, 5);
+            else
+                std::this_thread::sleep_for(std::chrono::nanoseconds(ns));
+        }
+    } paceTimer;
+    // Lifetime counters are sampled without taking the render lock. An OSD
+    // reset changes only the host's baseline, never these or the log windows.
+    std::atomic<uint64_t> longSubmissions{0}, twoRefresh{0}, repeatPresents{0};
+    std::atomic<bool> flipReporting{false}, flipStatsAvailable{false};
+    struct FlipWindow {
+        uint64_t generation=0, epoch=0, start=0, lastSource=0;
+        uint64_t sources=0, repeats=0, skipped=0, nonadvancing=0, refreshGaps=0;
+        int64_t previousSubmit=0, previousSourceSubmit=0;
+        uint32_t previousPresent=0, previousRefresh=0;
+        uint32_t firstSyncRefresh=0, lastSyncRefresh=0;
+        int64_t firstSync=0, lastSync=0, firstCallback=0, lastCallback=0;
+        uint64_t firstSequence=0, lastSequence=0;
+        unsigned pendingMin=UINT_MAX, pendingMax=0;
+        bool validStats=false;
+        size_t low=SIZE_MAX, high=0;
+        double maxSlotWait=0, maxPresent=0, maxWork=0, maxAge=0, maxGap=0, maxSourceGap=0;
+        uint64_t overBudget=0, softwareWaits=0, avoidedWaits=0;
+        uint64_t captureHolds=0;
+        double captureHoldPeak=0;
+        double maxSoftwareWait=0, maxAvoidedWait=0;
+    } flipWindow;
+    std::array<float,8> lastProgramGeometry{};
+    bool traceGeometryReuse=false;
+    uint64_t nextGeometryTraceTick=0;
+    unsigned geometryTraceBurst=0;
+    AlphaRecoveryHistory recoveryHistory;
+    uint64_t nextKeptHeadLogMs = 0;
+
+    static void LogRecoveryRow(const AlphaRecoveryHistory::Row& r)
+    {
+        DebugLog::Log("VP recovery history: generation=%llu epoch=%llu trigger_serial=%llu reason=%s serial=%llu source=%llu frame=%llu repeat=%d timestamp=%lld submit_qpc=%lld gap_ms=%.3f credit_wait_ms=%.3f pacing_ms=%.3f max_lead_ms=%.3f bypass=%d work_ms=%.3f present_ms=%.3f gpu_ms=%.3f gpu_core_ms=%.3f fifo_after=%zu oldest_at_dequeue_ms=%.3f callback_age_ms=%.3f enqueue_age_ms=%.3f present_id=%u stats_valid=%d disjoint=%d displayed=%u sync_refresh=%u present_refresh=%u slot_timeout=%d software_wait_ms=%.3f",
+            r.generation,r.epoch,r.trigger,r.reason,r.serial,r.source,r.frame,int(r.repeat),
+            r.timestamp,r.submitQpc,r.gap,r.credit,r.pacing,r.requestedHold,int(r.bypass),
+            r.work,r.swap,r.gpu,r.core,r.depth,r.oldest,r.callbackAge,r.enqueueAge,
+            r.present,int(r.stats),int(r.disjoint),r.displayed,r.sync,r.refresh,int(r.slotTimeout),r.softwareMs);
+    }
+
+    // Keep raw input identity separate from repeated outputs. The slot wait is
+    // backpressure; report work after admission and callback-to-submit age too.
+    void ObserveFlip(const AlphaPresentationRecord& record, const AlphaDxgiPresentationSample& sample)
+    {
+        flipReporting.store(flipQueue.Active(), std::memory_order_relaxed);
+        flipStatsAvailable.store(sample.available, std::memory_order_relaxed);
+        const auto now = GetTickCount64();
+        auto& w = flipWindow;
+        if (!w.start || w.generation != record.generation || w.epoch != displayCadenceOutputEpoch)
+        {
+            w = {};
+            w.start = now;
+            w.generation = record.generation;
+            w.epoch = displayCadenceOutputEpoch;
+        }
+        const auto elapsed = [&](int64_t from) {
+            return from > 0 && record.submitQpc > from ? DxgiFlipQueue::Ms(record.submitQpc-from) : 0.0;
+        };
+        // Measure the two clocks independently over the same uninterrupted
+        // epoch. Re-anchor after DXGI counter changes instead of treating a
+        // reset as millions of missing vblanks. Pending is an estimate only.
+        bool syncBreak = sample.disjoint;
+        if (sample.available && sample.syncQpc > 0 && sample.qpcFrequency > 0) {
+            const uint32_t pending = record.presentId - sample.presentCount;
+            if (record.presentId && sample.presentCount && pending <= appliedPresentationDepth + 1) {
+                w.pendingMin = (std::min)(w.pendingMin, pending);
+                w.pendingMax = (std::max)(w.pendingMax, pending);
+            }
+            if (sample.syncQpc != w.lastSync || sample.syncRefreshCount != w.lastSyncRefresh) {
+                const uint32_t steps = sample.syncRefreshCount - w.lastSyncRefresh;
+                if (!w.lastSync || !steps || steps > 8 || sample.syncQpc <= w.lastSync ||
+                    sample.syncQpc - w.lastSync > sample.qpcFrequency / 4) {
+                    syncBreak = syncBreak || w.lastSync != 0;
+                    w.firstSync = sample.syncQpc;
+                    w.firstSyncRefresh = sample.syncRefreshCount;
+                    w.firstCallback = 0;
+                }
+                w.lastSync = sample.syncQpc;
+                w.lastSyncRefresh = sample.syncRefreshCount;
+            }
+        } else {
+            w.firstSync = w.lastSync = w.firstCallback = 0;
+        }
+        if (!record.cadenceRepeat && record.callbackQpc > 0) {
+            if (!w.firstCallback || record.sourceSequence <= w.lastSequence ||
+                record.callbackQpc <= w.lastCallback) {
+                w.firstCallback = record.callbackQpc;
+                w.firstSequence = record.sourceSequence;
+            }
+            w.lastCallback = record.callbackQpc;
+            w.lastSequence = record.sourceSequence;
+        }
+        const double gap = elapsed(w.previousSubmit);
+        const bool flipActive = flipQueue.Active();
+        const double work = flipActive && flipQueue.ReadyAt() ?
+            elapsed(flipQueue.ReadyAt()) + record.swapBlockMs : -1.0;
+        AlphaRecoveryHistory::Row row{};
+        row.generation = record.generation;
+        row.epoch = displayCadenceOutputEpoch;
+        row.serial = renderLoadSubmissionSerial;
+        row.source = record.sourceSequence;
+        row.frame = record.sourceFrameNumber;
+        row.repeat = record.cadenceRepeat;
+        row.timestamp = record.captureTimestamp;
+        row.submitQpc = record.submitQpc;
+        row.gap = gap;
+        row.credit = flipActive ? flipQueue.CreditWaitMs() : -1.0;
+        row.pacing = flipActive ? flipQueue.PacingMs() : -1.0;
+        row.requestedHold = flipActive ? flipQueue.MaxLeadMs() : -1.0;
+        row.bypass = flipActive && flipQueue.Bypassed();
+        row.slotTimeout = flipActive && flipQueue.TimedOut();
+        row.softwareMs = flipActive ? flipQueue.SoftwareWaitMs() : 0;
+        row.work = work;
+        row.swap = record.swapBlockMs;
+        row.depth = row.repeat ? 0 : record.queueDepthAfterDequeue;
+        row.oldest = row.repeat ? -1.0 : record.oldestQueuedAgeMs;
+        row.callbackAge = row.repeat ? -1.0 : elapsed(record.callbackQpc);
+        row.enqueueAge = row.repeat ? -1.0 : elapsed(record.enqueueQpc);
+        row.present = record.presentId;
+        row.stats = sample.available;
+        row.disjoint = sample.disjoint;
+        row.displayed = sample.presentCount;
+        row.sync = sample.syncRefreshCount;
+        row.refresh = sample.presentRefreshCount;
+        recoveryHistory.Push(row, LogRecoveryRow);
+        const double budget = sample.expectedDisplayHz > 0 ? 1000.0/sample.expectedDisplayHz : 0;
+        const bool skippedSource = !row.repeat && w.lastSource && row.source > w.lastSource + 1;
+        const char* trigger = syncBreak ? "sync_break" : row.bypass ? "slot_bypass" :
+            skippedSource ? "source_gap" : budget > 0 && work > budget ? "over_budget" :
+            budget > 0 && activeSettings.presentEveryVsync && gap > 1.5*budget ? "submit_gap" : nullptr;
+        if (trigger) recoveryHistory.Mark(row.generation,row.serial,now,trigger,false);
+        if (!flipActive) {
+            w.previousSubmit = record.submitQpc;
+            if (!row.repeat) w.lastSource = row.source;
+            return;
+        }
+        w.maxGap = (std::max)(w.maxGap,gap);
+        w.previousSubmit = record.submitQpc;
+        w.maxSlotWait = (std::max)(w.maxSlotWait,flipQueue.LastWaitMs());
+        w.maxPresent = (std::max)(w.maxPresent,record.swapBlockMs);
+        w.maxWork = (std::max)(w.maxWork,work);
+        if (sample.expectedDisplayHz > 0 && work > 1000.0/sample.expectedDisplayHz) ++w.overBudget;
+        if (record.cadenceRepeat) {
+            ++w.repeats;
+            repeatPresents.fetch_add(1, std::memory_order_relaxed);
+        }
+        else
+        {
+            ++w.sources;
+            if (w.lastSource && record.sourceSequence > w.lastSource+1)
+                w.skipped += record.sourceSequence - w.lastSource - 1;
+            if (w.lastSource && record.sourceSequence <= w.lastSource) ++w.nonadvancing;
+            w.lastSource = record.sourceSequence;
+            w.maxSourceGap = (std::max)(w.maxSourceGap,elapsed(w.previousSourceSubmit));
+            w.previousSourceSubmit = record.submitQpc;
+            w.maxAge = (std::max)(w.maxAge,elapsed(record.callbackQpc));
+            w.low = (std::min)(w.low,record.queueDepthAfterDequeue);
+            w.high = (std::max)(w.high,record.queueDepthAfterDequeue);
+        }
+        if (sample.available && w.validStats && sample.presentCount-w.previousPresent==1 &&
+            sample.presentRefreshCount-w.previousRefresh==2) {
+            ++w.refreshGaps;
+            twoRefresh.fetch_add(1, std::memory_order_relaxed);
+        }
+        w.validStats = sample.available;
+        w.previousPresent = sample.presentCount;
+        w.previousRefresh = sample.presentRefreshCount;
+        if (now-w.start < 5000) return;
+        const double syncHz = w.firstSync && w.lastSync > w.firstSync ?
+            (w.lastSyncRefresh - w.firstSyncRefresh) * static_cast<double>(sample.qpcFrequency) /
+            (w.lastSync - w.firstSync) : 0.0;
+        const double inputHz = w.firstCallback && w.lastCallback > w.firstCallback ?
+            (w.lastSequence - w.firstSequence) * static_cast<double>(sample.qpcFrequency) /
+            (w.lastCallback - w.firstCallback) : 0.0;
+        DebugLog::Log("VP async flip window: generation=%llu epoch=%llu window_ms=%llu source=%llu sources=%llu repeats=%llu skipped=%llu nonadvancing=%llu fifo_after=%zu..%zu slot_wait_peak_ms=%.3f slot_to_submit_end_peak_ms=%.3f over_budget=%llu swap_peak_ms=%.3f callback_to_submit_peak_ms=%.3f submit_gap_peak_ms=%.3f source_gap_peak_ms=%.3f two_refresh=%llu slot_failures_total=%llu busy_retries_total=%llu software_sleeps=%llu sleep_peak_ms=%.3f avoided_sleeps=%llu avoided_peak_ms=%.3f pending_est=%d..%d sync_hz=%.6f source_hz=%.6f sync_span_s=%.2f capture_holds=%llu capture_peak_ms=%.3f",
+            w.generation,w.epoch,now-w.start,w.lastSource,w.sources,w.repeats,w.skipped,w.nonadvancing,
+            w.sources?w.low:0,w.high,w.maxSlotWait,w.maxWork,w.overBudget,w.maxPresent,w.maxAge,w.maxGap,
+            w.maxSourceGap,w.refreshGaps,flipQueue.waitFailures,flipQueue.busyRetries,
+            w.softwareWaits,w.maxSoftwareWait,w.avoidedWaits,w.maxAvoidedWait,
+            w.pendingMin==UINT_MAX?-1:static_cast<int>(w.pendingMin),
+            w.pendingMin==UINT_MAX?-1:static_cast<int>(w.pendingMax),syncHz,inputHz,
+            w.firstSync ? DxgiFlipQueue::Ms(w.lastSync-w.firstSync)/1000.0 : 0.0,
+            w.captureHolds,w.captureHoldPeak);
+        w.captureHolds=0; w.captureHoldPeak=0;
+        w.pendingMin=UINT_MAX; w.pendingMax=0;
+        w.start=now;
+        w.sources=w.repeats=w.skipped=w.nonadvancing=w.refreshGaps=w.overBudget=0;
+        w.softwareWaits=w.avoidedWaits=0;
+        w.maxSoftwareWait=w.maxAvoidedWait=0;
+        w.low=SIZE_MAX; w.high=0;
+        w.maxSlotWait=w.maxPresent=w.maxWork=w.maxAge=w.maxGap=w.maxSourceGap=0;
+    }
+    bool CreatePresentationChain(pl_d3d11_swapchain_params& params)
+    {
+        recoveryHistory.Flush(LogRecoveryRow);
+        flipQueue.Reset();
+        flipWindow = {};
+        captureClock.Reset();
+        capturePacedSlot = false;
+        if (requestFlipQueue && !params.blit && !params.swapchain)
+        {
+            params.flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+            swapchain = pl_d3d11_create_swapchain(d3d11, &params);
+            if (swapchain)
+            {
+                CComPtr<IDXGISwapChain> native;
+                native.Attach(pl_d3d11_swapchain_unwrap(swapchain));
+                if (flipQueue.Attach(native, appliedPresentationDepth))
+                {
+                    DebugLog::Log("VP async flip: enabled=1 chain_depth=%u admission=waitable present=interval1_nonblocking", appliedPresentationDepth);
+                    return true;
+                }
+                native.Release();
+                pl_swapchain_destroy(&swapchain);
+            }
+            params.flags &= ~DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+            DebugLog::Log("VP async flip: enabled=0 reason=unsupported using conventional presentation");
+        }
+        swapchain = pl_d3d11_create_swapchain(d3d11, &params);
+        return swapchain != nullptr;
+    }
     DisplayVsyncClock displayVsyncClock;
     DisplaySourceClock displaySourceClock;
     DisplayCadenceHealth displayCadenceHealth;
@@ -4588,6 +4914,9 @@ struct LibplaceboVideoRenderer::Impl
 	SubtitleMeasurementWorker subtitleMeasurementWorker;
     bool autoRasterIncidentActive = false;
     uint64_t lookaheadProofCancellations=0,lookaheadDiagnosticSkips=0;
+    SubtitleBarWorker barWorker;
+    bool barWorkerStarted = false;
+    uint64_t barRequests = 0, barMisses = 0, barSideMisses = 0, barLogTick = 0;
     PreparedPictureEvidenceWorker pictureProofWorker;
     LookaheadPerformanceWindow lookaheadPerformance;
     PreparedPictureEvidenceWorker::Metrics previousPictureProofMetrics;
@@ -5784,6 +6113,7 @@ struct LibplaceboVideoRenderer::Impl
 		{
             nlsPreparation.Stop();
             subtitlePipelinePreparation.Stop();
+            barWorker.Stop();
             pictureProofWorker.Stop();
             lookaheadMeasurementWorker.Stop();
             outwardWindowWorker.Stop();
@@ -5817,6 +6147,7 @@ struct LibplaceboVideoRenderer::Impl
 				for (pl_tex& texture : textures)
 					pl_tex_destroy(d3d11->gpu, &texture);
 			}
+			flipQueue.Reset();
 			pl_swapchain_destroy(&swapchain);
 			vpOwnedSwapchain.Release();
 			gpuFrameTimer.ReleaseResources();
@@ -6002,6 +6333,7 @@ struct LibplaceboVideoRenderer::Impl
         FlushActiveOverrun();
         if (outputTraceEnabled) outputCorrelationTrace.Flush();
         if (incidentTraceEnabled) outputIncidentTrace.Flush();
+        recoveryHistory.Flush(LogRecoveryRow);
 		if (!externalStateAbandonedForShutdown && !RetireOutput())
 			DebugLog::Log(
 				"VP Renderer retirement: final external-state restoration "
@@ -6064,6 +6396,7 @@ struct LibplaceboVideoRenderer::Impl
 			return presented;
 		}
 
+		flipQueue.EnsureSlot();
 		struct pl_swapchain_frame swapchainFrame{};
 		if (!pl_swapchain_start_frame(swapchain, &swapchainFrame))
 			return false;
@@ -6075,6 +6408,12 @@ struct LibplaceboVideoRenderer::Impl
 		if (!pl_swapchain_submit_frame(swapchain))
 			return false;
 
+		if (flipQueue.Active())
+		{
+			CComPtr<IDXGISwapChain> native;
+			native.Attach(pl_d3d11_swapchain_unwrap(swapchain));
+			return flipQueue.Present(native) == S_OK;
+		}
 		pl_swapchain_swap_buffers(swapchain);
 		return true;
 	}
@@ -7038,6 +7377,7 @@ struct LibplaceboVideoRenderer::Impl
 		const ActivePictureBounds* barAuthority,
 		uint64_t sourceSequence,
         ActivePictureMeasurementCache& pixelMeasurements,
+        const std::shared_ptr<SubtitleBarWorker::Slot>& barSlot,
 		bool forceAnalysis = false,
 		bool heldBarAnalysisAuthority = false,
 		bool* analysisScheduled = nullptr,
@@ -7150,59 +7490,29 @@ struct LibplaceboVideoRenderer::Impl
         scopeSubtitleAnalysisBounds={scopeSubtitlePictureLeft,scopeSubtitlePictureTop,
             scopeSubtitlePictureRight,scopeSubtitlePictureBottom,width,height,0.0,
             ActivePictureBounds::BarAxes::TOP_BOTTOM};
-		// This inexpensive pass deliberately avoids OCR and models. Shared crop
-		// authority supplies the bar edges; this code only finds meaningful
-		// non-black content inside those already-proven encoded bars.
-		// Sampling every third rendered frame keeps the 4K CPU cost negligible
-		// while still reacting in roughly 50-125 ms.
-		const bool subtitleAnalysisScheduled = authorityIsCurrentBars &&
-			++scopeSubtitleAnalysisFrame % 3 == 0;
-		const bool subtitleAnalysisEvaluated = authorityIsCurrentBars &&
-			(forceAnalysis || subtitleAnalysisScheduled);
-		if (analysisScheduled)
-			*analysisScheduled = subtitleAnalysisEvaluated;
-		if (subtitleAnalysisEvaluated)
-		{
-			if (forceAnalysis && !subtitleAnalysisScheduled)
-			{
-				DebugLog::Log(
-					"libplacebo scope subtitle fit: forcing immediate bar scan after retained crop became pixel-unsafe");
-			}
-			// This is intentionally fixed-capacity: no full-frame surface and no
-			// recurring heap allocation is needed to establish the black floor.
-			std::array<uint16_t, 8192> blackSamples{};
-			size_t blackSampleCount = 0;
-			auto lumaCode = [source](int x, int y)
-			{
-				AnalysisLumaSample sample;
-				return source->Sample(x, y, sample) ?
-					static_cast<int>(sample.luma) : 0;
-			};
-			auto appendBlackSample = [&blackSamples, &blackSampleCount](int value)
-			{
-				if (blackSampleCount < blackSamples.size())
-					blackSamples[blackSampleCount++] = static_cast<uint16_t>(value);
-			};
-			const int sampleStep = std::max(2, width / 256);
-			const int edgeWidth = std::max(16, width / 5);
-			const int edgeRows = std::max(3, std::min(10, height / 60));
-			for (int y = height - edgeRows; y < height; ++y)
-			{
-				for (int x = 0; x < edgeWidth; x += sampleStep)
-					appendBlackSample(lumaCode(x, y));
-				for (int x = width - edgeWidth; x < width; x += sampleStep)
-					appendBlackSample(lumaCode(x, y));
-			}
-
-			if (blackSampleCount == 0)
-				return 0.0f;
-			const size_t median = blackSampleCount / 2;
-			std::nth_element(
-				blackSamples.begin(),
-				blackSamples.begin() + median,
-				blackSamples.begin() + blackSampleCount);
-			const int blackCode = blackSamples[median];
-
+        // A missed deadline is unknown. Never retry a pixel scan on the presenter.
+        const bool due = authorityIsCurrentBars && ++scopeSubtitleAnalysisFrame % 3 == 0;
+        const bool requested = authorityIsCurrentBars && (forceAnalysis || due);
+        const auto bars = requested ? SubtitleBarWorker::Ready(barSlot) : nullptr;
+        const bool subtitleAnalysisEvaluated = bars && bars->Matches(pixelMeasurements, scopeSubtitleAnalysisBounds);
+        if (analysisScheduled) *analysisScheduled = requested;
+        if (requested)
+        {
+            ++barRequests;
+            if (!subtitleAnalysisEvaluated) ++barMisses;
+            if (due && automaticSourceCrop && (scopeSubtitlePictureLeft || scopeSubtitlePictureRight < width) &&
+                (!subtitleAnalysisEvaluated || !bars->sidesScanned)) ++barSideMisses;
+            if (now - barLogTick >= 5000)
+            {
+                barLogTick = now;
+                const auto m = barWorker.Snapshot();
+                DebugLog::Log("VP bar worker: sequence=%llu requests=%llu unavailable=%llu side_misses=%llu completed=%llu failed=%llu cancelled=%llu queued=%llu peak_ms=%.3f queue_peak_ms=%.3f",
+                    sourceSequence, barRequests, barMisses, barSideMisses, m.completed, m.failed,
+                    m.cancelled, m.queued, m.wallPeakUs / 1000.0, m.queuePeakUs / 1000.0);
+            }
+        }
+        if (subtitleAnalysisEvaluated)
+        {
 			// Subtitle fitting deliberately uses a simple, renderer-local rule:
 			// meaningful non-black content inside a confirmed encoded black bar
 			// must remain visible. It does not try to recognize glyphs, language,
@@ -7215,8 +7525,7 @@ struct LibplaceboVideoRenderer::Impl
                 const int x1 = width - x0;
                 const int xStep = std::max(1, width / 1920);
                 const int sampledColumns = std::max(1, (x1 - x0) / xStep);
-                const auto content = pixelMeasurements.SubtitleContent(
-                    scopeSubtitleAnalysisBounds, blackCode);
+                const auto& content = bars->vertical;
                 const bool upperContent = content.upper, lowerContent = content.lower;
                 const int upperContentTop = content.upperTop, upperContentBottom = content.upperBottom;
                 const int lowerContentTop = content.lowerTop, lowerContentBottom = content.lowerBottom;
@@ -7465,70 +7774,8 @@ struct LibplaceboVideoRenderer::Impl
 				(scopeSubtitlePictureLeft > 0 ||
 				 scopeSubtitlePictureRight < width))
 			{
-				const int y0 = height / 32;
-				const int y1 = height - y0;
-				const int yStep = std::max(1, height / 1080);
-				const int columnStep = std::max(1, width / 1920);
-				const int contentLimit = std::min(1023, blackCode + 32);
-				const int sampledRows = std::max(1, (y1 - y0) / yStep);
-				const int minimumContentSamples =
-					std::max(8, sampledRows / 192);
-				const int minimumContentSpan = std::max(16, height / 48);
-				const int minimumContentColumns = 2;
-				const int barInset = std::max(1, columnStep);
-
-				auto findSideContent =
-					[&](int searchLeft, int searchRight,
-						int& detectedLeft, int& detectedRight)
-					{
-						detectedLeft = width;
-						detectedRight = 0;
-						int contentColumns = 0;
-						for (int x = searchLeft; x < searchRight;
-							x += columnStep)
-						{
-							int contentSamples = 0;
-							int top = height;
-							int bottom = 0;
-							for (int y = y0; y < y1; y += yStep)
-							{
-								if (lumaCode(x, y) <= contentLimit)
-									continue;
-								++contentSamples;
-								top = std::min(top, y);
-								bottom = std::max(bottom, y);
-							}
-							if (contentSamples < minimumContentSamples ||
-								bottom - top < minimumContentSpan)
-								continue;
-							++contentColumns;
-							detectedLeft = std::min(detectedLeft, x);
-							detectedRight =
-								std::max(detectedRight, x + columnStep);
-						}
-						if (contentColumns < minimumContentColumns)
-						{
-							detectedLeft = 0;
-							detectedRight = 0;
-							return false;
-						}
-						return true;
-					};
-
-				int leftContentLeft = 0;
-				int leftContentRight = 0;
-				int rightContentLeft = 0;
-				int rightContentRight = 0;
-				const bool leftContent =
-					scopeSubtitlePictureLeft > barInset * 2 &&
-					findSideContent(barInset,
-						scopeSubtitlePictureLeft - barInset,
-						leftContentLeft, leftContentRight);
-				const bool rightContent =
-					scopeSubtitlePictureRight + barInset * 2 < width &&
-					findSideContent(scopeSubtitlePictureRight + barInset,
-						width - barInset,
-						rightContentLeft, rightContentRight);
+                const bool leftContent = bars->left, rightContent = bars->right;
+                const int leftContentLeft = bars->leftEdge, rightContentRight = bars->rightEdge;
 				if (leftContent)
 				{
 					scopeSubtitleDetectedLeft = leftContentLeft;
@@ -8386,12 +8633,14 @@ struct LibplaceboVideoRenderer::Impl
 		osdTelemetry.InvalidateOutput();
         displayRefreshRate.ForgetDrawnRaster();
 		temporalRenderer.Clear();
+        flipQueue.Reset();
         pl_swapchain_destroy(&swapchain);
 		ReleaseVpOwnedSwapchain();
 		swapchainBlit = blit;
 		suppressLimitedNegotiation = suppressLimited;
 		auto markUnavailable = [&](const char* reason)
 		{
+			flipQueue.Reset();
 			pl_swapchain_destroy(&swapchain);
 			actualOutput = {};
 			actualOutput.safeToRender = false;
@@ -8432,8 +8681,7 @@ struct LibplaceboVideoRenderer::Impl
 			swapchainParams.window = videoHwnd;
 			swapchainParams.blit = blit;
 		}
-		swapchain = pl_d3d11_create_swapchain(d3d11, &swapchainParams);
-		if (!swapchain)
+		if (!CreatePresentationChain(swapchainParams))
 		{
 			markUnavailable("failed to recreate the DXGI swapchain");
 			DebugLog::Log(
@@ -8732,11 +8980,94 @@ struct LibplaceboVideoRenderer::Impl
 		}
 	}
 
+    // Called only while the renderer is initializing, before it accepts
+    // capture callbacks. Never put prewarming on a live geometry change.
+    void PrepareGeometryPrograms(const VideoState& state, VideoConversionOverride conversion)
+    {
+        char disabled[2]{};
+        if (!shaderCacheEnabled || !cache || !state.displayMode || state.dolbyVisionTunnel ||
+            (GetEnvironmentVariableA("VP_DISABLE_GEOMETRY_WARMUP",disabled,sizeof(disabled))==1 && disabled[0]=='1'))
+            return;
+        const auto enc=state.videoFrameEncoding;
+        const bool planar=IsNativePlanarUpload(enc,conversion,false);
+        const bool p210=(planar && enc==VideoFrameEncoding::P210) ||
+            ((enc==VideoFrameEncoding::V210 || enc==VideoFrameEncoding::UYVY ||
+                enc==VideoFrameEncoding::HDYC) && conversion==VideoConversionOverride::VIDEOCONVERSION_NONE);
+        if (!planar && !p210) return;
+        CComPtr<IDXGISwapChain> native;
+        native.Attach(pl_d3d11_swapchain_unwrap(swapchain));
+        DXGI_SWAP_CHAIN_DESC desc{};
+        if (!native || FAILED(native->GetDesc(&desc))) return;
+        const bool ten=desc.BufferDesc.Format==DXGI_FORMAT_R10G10B10A2_UNORM;
+        if (!ten && desc.BufferDesc.Format!=DXGI_FORMAT_R8G8B8A8_UNORM) return;
+        const int w=int(state.displayMode->FrameWidth()), h=int(state.displayMode->FrameHeight());
+        const int ow=int(desc.BufferDesc.Width), oh=int(desc.BufferDesc.Height);
+        if (!ow || !oh) return;
+        const auto plan=VpGeometryWarmup::Build(w,h,ow,oh,
+            configuredScreenTarget ? configuredScreenAspect : double(ow)/oh);
+        if (!plan.count) return;
+        pl_frame src{},dst{};
+        src.repr.sys=TranslateSystem(state.colorspace);
+        src.repr.alpha=PL_ALPHA_NONE;
+        src.repr.levels=PL_COLOR_LEVELS_LIMITED;
+        src.repr.bits.sample_depth=16;
+        src.repr.bits.color_depth=10;
+        src.repr.bits.bit_shift=6;
+        src.color=TranslateColorSpace(state);
+        const bool sdr=state.eotf==EOTF::SDR;
+        if(sdr && sdrInputTransfer!=PL_COLOR_TRC_UNKNOWN) src.color.transfer=sdrInputTransfer;
+        const auto transfers=LibplaceboOutput::ResolveCalibrationTransfers(sdr,actualOutput.safeToRender,
+            displayLutParsed && displayLut,sdrAdjustGamma,LibplaceboOutput::ParseGamma(activeSettings.outputGamma),
+            LibplaceboOutput::ParseGamma(activeSettings.hdrToneMapTargetGamma),ToSdrTransfer(src.color.transfer),
+            ToSdrTransfer(ResolvedPixelTransfer(actualOutput.encoding,actualOutput.targetTransfer)),
+            LibplaceboOutput::ParseGamma(activeSettings.sdrLutInputGamma));
+        const auto effective=FromSdrTransfer(transfers.sdr.effectiveSource);
+        if (transfers.sdr.action==LibplaceboOutput::SdrGammaAction::SUPPRESS &&
+            effective!=PL_COLOR_TRC_UNKNOWN) src.color.transfer=effective;
+        LibplaceboRenderParameters::ApplySourceLuminance(sdr,src.color);
+        dst.repr.sys=PL_COLOR_SYSTEM_RGB;
+        dst.repr.levels=EncodingLevels(actualOutput.encoding);
+        dst.repr.bits.sample_depth=dst.repr.bits.color_depth=ten?10:8;
+        LibplaceboRenderParameters::ApplyDisplayBitDepth(activeSettings.displayBitDepth,dst.repr);
+        dst.color=configuredOutputColor;
+        dst.color.primaries=TargetPlPrimaries();
+        const auto transfer=FromSdrTransfer(transfers.targetTransfer);
+        if(transfer!=PL_COLOR_TRC_UNKNOWN) dst.color.transfer=transfer;
+        LibplaceboRenderParameters::ApplyTargetLuminance(sdr,float(sdrTargetNits),float(sdrBlackNits),dst.color);
+        if(displayLutParsed && displayLut) {dst.lut=displayLut;dst.lut_type=PL_LUT_NORMALIZED;}
+        const auto begin=SteadyClock::now();
+        const int initial=pl_cache_objects(cache);
+        bool warmed=false;
+        {
+            ProgramSample sample(log);
+            warmed=VpGeometryWarmup::Run(d3d11->gpu,log,cache,plan,w,h,ow,oh,!p210,
+                ten?"rgb10a2":"rgba8",src,dst,renderParams,
+                [&](const char* name,bool ok,double ms,int added,double allocation){
+                    DebugLog::Log("VP geometry warmup: case=%s ok=%d draw_ms=%.3f texture_setup_ms=%.3f cache_delta=%d translates=%u compile_ms=%.3f dxbc_hits=%u",
+                        name,int(ok),ms,allocation,added,sample.translations,sample.compileMs,sample.hits);
+                    sample.translations=sample.hits=0;sample.compileMs=0;
+                });
+        }
+        // Drain synthetic draws before admitting the first capture callback.
+        // This initialization-only fence never executes on a live AR change.
+        const auto drain=SteadyClock::now();
+        pl_gpu_finish(d3d11->gpu);
+        DebugLog::Log("VP geometry prepared: ok=%d input=%dx%d output=%dx%d elapsed_ms=%.3f new_objects=%d startup_drain_ms=%.3f",
+            int(warmed),w,h,ow,oh,VpGeometryWarmup::Ms(begin),pl_cache_objects(cache)-initial,
+            VpGeometryWarmup::Ms(drain));
+    }
+
 	void Initialize(const ConfigFile& config, HWND videoHwnd, VideoStateComPtr& state, const std::string& manualRule,
 		const std::map<std::string, std::string>& manualUnifiedProfiles,
 		VideoConversionOverride videoConversionOverride)
 	{
 		this->videoHwnd = videoHwnd;
+        char disableAsync[8]{};
+        const bool disabled = GetEnvironmentVariableA("VP_DISABLE_ASYNC_FLIP", disableAsync,
+            sizeof(disableAsync)) == 1 && disableAsync[0] == '1';
+        requestFlipQueue = !disabled && state && state->displayMode &&
+            AlphaQueuePolicy::CaptureFlipSource(!state->displayMode->IsInterlaced(),
+                state->displayMode->RefreshRateHz());
         WindowsDisplayDiagnostics::Log(videoHwnd, "vp-before-initialize", L"VP Renderer", this);
 		const RendererSettings settings = LoadRendererSettings(
 			config, *state, activeDisplayRule, manualRule, manualUnifiedProfiles);
@@ -8777,6 +9108,15 @@ struct LibplaceboVideoRenderer::Impl
             FAILED(latencyDevice->GetMaximumFrameLatency(&appliedPresentationDepth)) ||
             appliedPresentationDepth != static_cast<UINT>(settings.presentationQueueDepth))
             throw std::runtime_error("D3D11 could not apply the presentation queue depth");
+        // Relative DXGI priority on VP's device only. A zero request leaves
+        // the freshly created device untouched. Read back even after rejection.
+        INT gpuPriority = 0;
+        const HRESULT setGpu = settings.scheduling.gpu ?
+            latencyDevice->SetGPUThreadPriority(settings.scheduling.gpu) : S_FALSE;
+        const HRESULT readGpu = latencyDevice->GetGPUThreadPriority(&gpuPriority);
+        DebugLog::Log("VP scheduling: gpu_requested=%d gpu_readback=%d readback_valid=%d set_hr=0x%08lX read_hr=0x%08lX",
+            settings.scheduling.gpu, gpuPriority, int(SUCCEEDED(readGpu)),
+            static_cast<unsigned long>(setGpu), static_cast<unsigned long>(readGpu));
         DebugLog::Log("VP presentation queue: requested=%d applied_device_limit=%u scope=device occupancy=unknown flip_buffers_if_flip_model=%u pacing=dxgi_sync_interval_1",
             settings.presentationQueueDepth, appliedPresentationDepth,
             PresentationConfig::BufferCount(appliedPresentationDepth, false));
@@ -8925,8 +9265,7 @@ struct LibplaceboVideoRenderer::Impl
 			swapchainParams.window = videoHwnd;
 			swapchainParams.blit = outputPlan.useBlit;
 		}
-		swapchain = pl_d3d11_create_swapchain(d3d11, &swapchainParams);
-		if (!swapchain)
+		if (!CreatePresentationChain(swapchainParams))
 			throw std::runtime_error("Failed to create libplacebo D3D11 swapchain");
 
 		sdrTargetNits = settings.sdrTargetNits;
@@ -9030,6 +9369,8 @@ struct LibplaceboVideoRenderer::Impl
 		}
 		LoadDisplayLut(settings);
 		ConfigureRenderParams(settings, "renderer initialization");
+        try { PrepareGeometryPrograms(*state,videoConversionOverride); }
+        catch (...) { DebugLog::Log("VP geometry warmup unavailable; continuing normal initialization"); }
 
 		DebugLog::Log(
 			"libplacebo initialized: D3D11, %s upload, SDR target request=%s %.1f nits",
@@ -14265,7 +14606,8 @@ struct LibplaceboVideoRenderer::Impl
         const float subtitleShiftSourcePixels = inwardCaptionProtected ? 0.0f :
             UpdateScopeSubtitleShift(&analysisSource,
                 width, height, configuredScreenActive, subtitleBarAuthority,
-                sourceSequence, pixelMeasurements, forceSubtitleBarAnalysis,
+                sourceSequence, pixelMeasurements, analysisCache ? analysisCache->bars : nullptr,
+                forceSubtitleBarAnalysis,
                 heldBarAnalysisAuthority, &subtitleBarAnalysisScheduled,
                 &subtitleBarAnalysisCompleted, retiringTranslationFitInspection);
         subtitleSharedPicture.required=true;
@@ -14367,6 +14709,8 @@ struct LibplaceboVideoRenderer::Impl
 				if (resolveResult ==
 					AlphaD3D11FrameGpuTimer::ResolveResult::Resolved)
 				{
+                    recoveryHistory.Resolve(gpuSample.generation, gpuSample.sourceSequence,
+                        gpuSample.submissionSerial, gpuSample.milliseconds, gpuSample.coreRenderMilliseconds);
                     if (legacyActiveWorkTrace) RecordActiveOverrunGpu(gpuSample);
                     if (smActiveTraceEnabled) {
                         SmActiveWorkTrace::GpuSample observed{};
@@ -16279,6 +16623,7 @@ struct LibplaceboVideoRenderer::Impl
 		struct pl_frame baseTarget{};
 		const float black[] = { 0.0f, 0.0f, 0.0f };
 		auto acquireTarget=[&]() -> bool {
+		flipQueue.EnsureSlot();
 		if (vpOwnedSwapchain)
 		{
 			const HRESULT getBufferResult = vpOwnedSwapchain->GetBuffer(
@@ -20413,6 +20758,22 @@ releaseDriftBaseRetention =
         nlsPreparationFailed.store(false, std::memory_order_release);
 		}
 		criticalPath.Mark();
+        const std::array<float,8> programGeometry{renderImage.crop.x0,renderImage.crop.y0,
+            renderImage.crop.x1,renderImage.crop.y1,target.crop.x0,target.crop.y0,target.crop.x1,target.crop.y1};
+        const bool geometryChanged=programGeometry!=lastProgramGeometry;
+        const bool traceGeometry=(geometryChanged || traceGeometryReuse) && shaderCacheEnabled && cache &&
+            (geometryTraceBurst<6 || GetTickCount64()>=nextGeometryTraceTick);
+        lastProgramGeometry=programGeometry;
+        traceGeometryReuse=geometryChanged;
+        const int objectsBefore=traceGeometry?pl_cache_objects(cache):0;
+        ProgramSample programSample(traceGeometry?log:nullptr);
+        const auto threadCpu=[]() -> uint64_t {
+            FILETIME created{},exited{},kernel{},user{};
+            if(!GetThreadTimes(GetCurrentThread(),&created,&exited,&kernel,&user)) return 0;
+            return (uint64_t(kernel.dwHighDateTime)<<32)+kernel.dwLowDateTime+
+                   (uint64_t(user.dwHighDateTime)<<32)+user.dwLowDateTime;
+        };
+        const auto cpuBefore=traceGeometry?threadCpu():0;
 		const SteadyClock::time_point renderStart = SteadyClock::now();
         const auto directHdrSource=FrameHdrStatus::Source(renderImage,sourceSequence,frameDvLuminance);
 		const bool targetLutApplied =
@@ -20477,7 +20838,7 @@ releaseDriftBaseRetention =
                 SetShaderStatus("NLS: Safe fit (hook failure)");
                 assembleOverlays();
             }, [&](const pl_frame& source, const pl_frame& destination, pl_render_params& parameters) {
-                const auto drawStart=traceActiveOverrun?SteadyClock::now():SteadyClock::time_point{};
+                const auto drawStart=(traceActiveOverrun || traceGeometry)?SteadyClock::now():SteadyClock::time_point{};
                 bool drawn=false;
                 if (!outputTraceEnabled && !incidentTraceEnabled && !smCaptureDispatch && peakSweepPhase<0) {
                     drawn=temporalRenderer.Render(renderer,source,destination,parameters,pictureProcessingEpoch);
@@ -20500,7 +20861,7 @@ releaseDriftBaseRetention =
                     drawn=temporalRenderer.Render(renderer,source,destination,drawParams,pictureProcessingEpoch,
                         (outputTraceEnabled || incidentTraceEnabled || smCaptureDispatch)?&dispatchTrace:nullptr);
                 }
-                if (traceActiveOverrun)
+                if (traceActiveOverrun || traceGeometry)
                 {
                     ++drawCalls;
                     drawWallMs+=std::chrono::duration<double,std::milli>(SteadyClock::now()-drawStart).count();
@@ -20578,6 +20939,23 @@ releaseDriftBaseRetention =
 		const auto renderEnd = SteadyClock::now();
 		const double renderMs = std::chrono::duration<double, std::milli>(
 			renderEnd - renderStart).count();
+        if(traceGeometry) {
+            const auto cpuAfter=threadCpu();
+            const auto sampleMs=programSample.compileMs;
+            const auto translates=programSample.translations, hits=programSample.hits;
+            programSample.Finish();
+            const auto now=GetTickCount64();
+            {
+                if(now>=nextGeometryTraceTick) {geometryTraceBurst=0;nextGeometryTraceTick=now+1000;}
+                ++geometryTraceBurst;
+                DebugLog::Log("VP geometry draw: source=%llu phase=%s rendered=%d render_ms=%.3f cpu_ms=%.3f draw_ms=%.3f cache_delta=%d translates=%u compile_ms=%.3f dxbc_hits=%u src=%.1fx%.1f dst=%.1fx%.1f",
+                    sourceSequence,geometryChanged?"change":"reuse",int(rendered),renderMs,
+                    cpuBefore && cpuAfter>=cpuBefore ? double(cpuAfter-cpuBefore)/10000.0 : -1.0,
+                    drawWallMs,pl_cache_objects(cache)-objectsBefore,translates,sampleMs,hits,
+                    renderImage.crop.x1-renderImage.crop.x0,renderImage.crop.y1-renderImage.crop.y0,
+                    target.crop.x1-target.crop.x0,target.crop.y1-target.crop.y0);
+            }
+        }
         criticalPath.Mark();
         if (!rendered && targetLutApplied)
             RejectDisplayLutAfterRenderFailure();
@@ -21659,6 +22037,7 @@ releaseDriftBaseRetention =
 			const bool displayRefreshGap =
 				expectedMaximumRefreshes > 0 && statsPresentDelta == 1 &&
 				statsRefreshDelta > expectedMaximumRefreshes;
+			if (submitGap) longSubmissions.fetch_add(1, std::memory_order_relaxed);
 			const uint64_t pacingTraceTick = GetTickCount64();
 			if ((submitGap || displayRefreshGap) &&
 				pacingTraceTick >= nextFramePacingTraceTick)
@@ -22177,6 +22556,7 @@ releaseDriftBaseRetention =
             sample.presentRefreshCount;
         record.observedSyncRefreshCount = sample.syncRefreshCount;
         record.observedSyncQpc = sample.syncQpc;
+        ObserveFlip(record, sample);
         presentationTelemetry.RecordSubmission(record);
         presentationTelemetry.Observe(sample);
 
@@ -22234,7 +22614,7 @@ releaseDriftBaseRetention =
     uint64_t lastUnavailablePresentLogTick=0;
     bool PresentNativeChecked(IDXGISwapChain* chain)
     {
-        const HRESULT result = chain ? chain->Present(1, 0) : E_POINTER;
+        const HRESULT result = flipQueue.Present(chain);
         presentationAttempt.Presented(result == DXGI_STATUS_OCCLUDED);
         if (result == S_OK) return true;
         displayRepeatValid = false;
@@ -22321,6 +22701,7 @@ releaseDriftBaseRetention =
         auto failed = [&]() {
             displayRepeatValid = false; displayVsyncClock.Reset(); return false;
         };
+        flipQueue.EnsureSlot();
         pl_swapchain_frame acquired{};
         pl_tex wrapped = nullptr;
         CComPtr<ID3D11Texture2D> backbuffer;
@@ -22384,10 +22765,10 @@ releaseDriftBaseRetention =
         record.swapBlockMs = frequency.QuadPart > 0 ?
             (PerformanceCounterNow() - started) * 1000.0 / frequency.QuadPart : 0.0;
         displayVsyncClock.Submitted();
+        ++renderLoadSubmissionSerial;
         ObservePresent(record);
         LogFrameStamp(stamp,record);
         ++successfulPresentCount;
-        ++renderLoadSubmissionSerial;
         if(smActiveTraceEnabled) {
             smActiveTrace.ObserveCachedSubmit(record.generation,record.presentationEpoch,
                 renderLoadSubmissionSerial,record.submitQpc,frequency.QuadPart,GetTickCount64());
@@ -22695,6 +23076,9 @@ void LibplaceboVideoRenderer::OnVideoFrame(VideoFrame& videoFrame)
 	const int64_t callbackQpc = PerformanceCounterNow();
 	if (m_state.load(std::memory_order_acquire) != RendererState::RENDERSTATE_RENDERING)
 		return;
+    ScopedVpMmcss callbackPriority;
+    if (m_captureMmcss.load(std::memory_order_relaxed))
+        callbackPriority.Start(true, 1, !m_captureMmcssLogged.exchange(true));
 
 	uint64_t enqueueGeneration = 0;
 	{
@@ -22988,6 +23372,7 @@ void LibplaceboVideoRenderer::Build()
 	// driver for seconds. Build only captures an immutable construction request;
 	// RenderLoop performs the actual initialization on its own thread.
 	m_impl.reset(new Impl());
+    m_impl->barWorkerStarted = m_impl->barWorker.StartBeforePlayback();
     m_impl->startupRendererGeneration=m_callbackGeneration;
 	m_impl->displayRefreshRate.SetEventSink(
 		[this](const std::string& event, double actualRefreshRate,
@@ -23986,16 +24371,14 @@ void LibplaceboVideoRenderer::SetFrameQueueMaxSize(size_t size)
 }
 
 void LibplaceboVideoRenderer::SetQueueFramePolicy(
-	size_t, size_t steadyReserveFrames, bool hasSteadyReserveFrames)
+	size_t startupPrerollFrames, size_t steadyReserveFrames, bool hasSteadyReserveFrames)
 {
 	if (!hasSteadyReserveFrames)
 		return;
 
 	{
 		std::lock_guard<std::mutex> guard(m_queueMutex);
-		// Alpha has one VP-owned FIFO.  target_frames selects the
-		// live/prefill target; queue_size remains the independently configured
-		// hard capacity used for bursts and overflow protection.
+		m_sourcePreroll = startupPrerollFrames;
 		m_frameQueueDesiredDepth = AlphaQueuePolicy::ClampDesiredDepthToCapacity(
 			steadyReserveFrames, m_frameQueueMaxSize);
 		ObservePreviewEligibilityLocked("target-change");
@@ -24504,6 +24887,19 @@ bool LibplaceboVideoRenderer::GetRenderLoad(RendererRenderLoad& load) const
 }
 
 
+bool LibplaceboVideoRenderer::GetPlaybackCounters(PlaybackCountersV1& counts) const
+{
+    if (!m_impl) return false;
+    counts.overflowDrops = m_queueCapacityDrops.load(std::memory_order_relaxed);
+    counts.recoveryDrops = m_recoveryDrops.load(std::memory_order_relaxed);
+    counts.longSubmissions = m_impl->longSubmissions.load(std::memory_order_relaxed);
+    counts.twoRefresh = m_impl->twoRefresh.load(std::memory_order_relaxed);
+    counts.repeatPresents = m_impl->repeatPresents.load(std::memory_order_relaxed);
+    counts.flipActive = m_impl->flipReporting.load(std::memory_order_relaxed);
+    counts.statsAvailable = m_impl->flipStatsAvailable.load(std::memory_order_relaxed);
+    return true;
+}
+
 bool LibplaceboVideoRenderer::GetHdrStatus(RendererHdrStatus& status) const
 {
 	status = {};
@@ -24942,9 +25338,12 @@ void LibplaceboVideoRenderer::PrimeBufferedOutwardWindow(
 }
 
 void LibplaceboVideoRenderer::PrimeActivePictureMeasurements(
-    const std::vector<QueuedFrame>& frames, uint64_t policy, uint64_t continuity)
+    const std::vector<QueuedFrame>& frames, uint64_t policy, uint64_t continuity, uint64_t headSequence)
 {
     if (frames.empty()) return;
+    ActivePictureBounds prior{};
+    uint64_t phase = 0;
+    bool scanBars = false, scanSides = false;
     {
         std::unique_lock<std::mutex> guard(m_impl->renderMutex,std::try_to_lock);
         if (!guard.owns_lock() ||
@@ -24952,6 +25351,11 @@ void LibplaceboVideoRenderer::PrimeActivePictureMeasurements(
             continuity != m_impl->localBoundaryContinuityGeneration ||
             frames.front().activePictureIdentity.viewportGeneration !=
                 m_impl->renderViewportRequestSerial) return;
+        scanBars = m_impl->barWorkerStarted && m_impl->renderConfiguredScreenActive &&
+            (m_impl->automaticSourceCrop || m_impl->scopeSubtitleFit);
+        scanSides = m_impl->automaticSourceCrop;
+        prior = m_impl->scopeSubtitleAnalysisBounds;
+        phase = m_impl->scopeSubtitleAnalysisFrame;
     }
     const auto minimumSequence=frames.front().activePictureIdentity.acceptedSequence;
     const size_t limit=(std::min)(frames.size(),
@@ -24971,6 +25375,28 @@ void LibplaceboVideoRenderer::PrimeActivePictureMeasurements(
         if(!prepared.IsValid()) continue;
         const auto& slot=queued.analysis->lookahead;
         const auto ready=QueuedFrame::LookaheadWorker::Ready(slot);
+        // Prime only buffered future sources. Preserve every-third side scans,
+        // and prepare horizontal evidence for unscheduled caption onsets too.
+        const auto& barSlot = queued.analysis->bars;
+        if (scanBars && queued.activePictureIdentity.acceptedSequence > headSequence && !barSlot->pending.load(std::memory_order_acquire) &&
+            !SubtitleBarWorker::Ready(barSlot)) {
+            auto id = queued.activePictureIdentity;
+            id.analysisDomainKey = prepared.domainKey;
+            auto box = prior;
+            const auto pixels = prepared.source;
+            if (!PreparedSubtitleBars::Eligible(box, pixels.width, pixels.height) &&
+                CurrentLookaheadMeasurement(prepared, id, ready))
+                box = ready->evidence.trustedBounds;
+            const size_t advance = i + (minimumSequence == headSequence ? 1 : 2);
+            const bool sides = scanSides && (phase + advance) % 3 == 0;
+            if (PreparedSubtitleBars::Eligible(box, pixels.width, pixels.height) &&
+                ((box.top > 0 && box.bottom < pixels.height) || sides)) {
+                m_impl->barWorker.Submit(barSlot, id.transportGeneration, id.acceptedSequence,
+                    minimumSequence, [pixels,id,box,policy,continuity,sides] {
+                        return PreparedSubtitleBars::Measure(pixels,id,box,policy,continuity,sides);
+                    });
+            }
+        }
         if((ready && ready->domainKey==prepared.domainKey) ||
             slot->pending.load(std::memory_order_acquire)) continue;
         const auto identity=queued.activePictureIdentity;
@@ -26477,6 +26903,91 @@ bool LibplaceboVideoRenderer::WaitForDisplaySlot(
             if (m_stopRequested || (sourceGeneration && sourceGeneration != m_queueGeneration))
                 return false;
             m_impl->SyncDisplayWorkaheadScope(m_queueGeneration);
+        }
+        auto& queue = m_impl->flipQueue;
+        if (auto pending = queue.Pending())
+        {
+            queue.BeginWait();
+            renderGuard.unlock();
+            const DWORD result = DxgiFlipQueue::Wait(pending, 4);
+            renderGuard.lock();
+            queue.Complete(pending, result);
+            // Recheck shutdown, generation, and replacement even on success.
+            continue;
+        }
+        // Reserve credit first. Only the pre-dequeue call may inspect the
+        // head. The second call belongs to the frame already being rendered.
+        int64_t lead = 0;
+        {
+            std::lock_guard<std::mutex> queueGuard(m_queueMutex);
+            if (m_stopRequested || (sourceGeneration && sourceGeneration != m_queueGeneration))
+                return false;
+            if (!sourceGeneration) m_impl->capturePacedSlot = false;
+            if (sourceGeneration && queue.HasCredit() && m_impl->capturePacedSlot) return true;
+            if (!sourceGeneration && queue.HasCredit() && m_useFrameQueue && !m_frameQueue.empty() &&
+                !m_impl->temporalRenderer.Mixing() && !m_impl->displayCadenceRecovery.Pending() &&
+                !m_impl->displayCadenceRecovery.Fallback() && !m_impl->resizePending.load() &&
+                !m_impl->outputRenegotiationPending.load() && m_timingClock)
+            {
+                const auto& head = m_frameQueue.front();
+                const double display = m_impl->renderLoadDisplayRefreshHz.load();
+                if (head.state && head.state->displayMode && head.generation == m_queueGeneration &&
+                    !head.cadenceRepeat && head.callbackQpc > 0 &&
+                    AlphaQueuePolicy::CaptureFlipSource(!head.state->displayMode->IsInterlaced(),
+                        head.state->displayMode->RefreshRateHz()))
+                {
+                    const auto qpcNs = [](int64_t ticks) -> int64_t {
+                        return std::llround(DxgiFlipQueue::Ms(ticks)*1.0e6);
+                    };
+                    const size_t depth = queue.Depth();
+                    const auto reserve = (std::min)(PrefillTargetLocked(),
+                        m_frameQueueMaxSize > depth ? m_frameQueueMaxSize-depth : size_t(0));
+                    const auto deadline = m_impl->captureClock.DeadlineNs(m_queueGeneration,
+                        m_impl->displayCadenceOutputEpoch, head.frame.GetTimingTimestamp(),
+                        m_timingClock->TimingClockTicksPerSecond(), qpcNs(head.callbackQpc),
+                        head.state->displayMode->RefreshRateHz(), reserve, head.frame.IsSourceDiscontinuity());
+                    // When every-refresh conversion is requested, its existing
+                    // slot selector compares capture PTS with the output timeline.
+                    // Waiting for the next source here would starve intervening
+                    // repeats (e.g. 24 -> 120) or prevent retirement (60 -> 50).
+                    const bool conversion = m_impl->activeSettings.presentEveryVsync &&
+                        !AlphaQueuePolicy::MatchedFlipSlot(true, true,
+                            head.state->displayMode->RefreshRateHz(), display);
+                    if (deadline) {
+                        auto& clock = m_impl->displayVsyncClock;
+                        double pts = 0;
+                        if (conversion && clock.Matches(m_queueGeneration, display) &&
+                            m_impl->displayRepeatValid && !head.frame.IsSourceDiscontinuity()) {
+                            clock.SkipMissed(SteadyClockNowNs());
+                            pts = m_impl->displaySourceClock.Preview(
+                                double(head.frame.GetTimingTimestamp()) / m_timingClock->TimingClockTicksPerSecond(),
+                                head.sourceSequence, m_measuredFrameRate.load(), m_queueGeneration);
+                        }
+                        lead = clock.CaptureWaitNs(deadline, qpcNs(DxgiFlipQueue::Now()), conversion, pts);
+                        // Conversion must still run the normal repeat/retirement checks.
+                        m_impl->capturePacedSlot = !conversion;
+                        if (!conversion && lead <= 0) return true;
+                    }
+                }
+            }
+        }
+        if (lead > 0) {
+            auto lease = queue.CurrentSignal();
+            renderGuard.unlock();
+            m_impl->paceTimer.Wait((std::min)(lead, int64_t(4000000)));
+            renderGuard.lock();
+            if (queue.Same(lease)) {
+                queue.FinishPacing(lead / 1.0e6);
+                auto& w = m_impl->flipWindow;
+                ++w.captureHolds;
+                w.captureHoldPeak = (std::max)(w.captureHoldPeak, lead / 1.0e6);
+            }
+            continue;
+        }
+        {
+            std::lock_guard<std::mutex> queueGuard(m_queueMutex);
+            if (m_stopRequested || (sourceGeneration && sourceGeneration != m_queueGeneration))
+                return false;
             if (!m_impl->displayVsyncClock.Matches(m_queueGeneration,
                     m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire)))
                 return true;
@@ -26492,7 +27003,21 @@ bool LibplaceboVideoRenderer::WaitForDisplaySlot(
         const int64_t waitNs = m_impl->displayVsyncClock.SubmissionWaitNs(
             nowNs, m_impl->appliedPresentationDepth);
         if (waitNs <= 0) return true;
+        // The waitable chain covers progressive capture rates. Retain
+        // the source clock's PTS decisions and the runaway compositor guard.
+        if (AlphaQueuePolicy::HardwarePacesFlip(queue.HasCredit(),
+                m_impl->displayCadenceHealth.Get().state == DisplayCadenceHealth::State::Healthy,
+                m_impl->temporalRenderer.Mixing(), m_measuredFrameRate.load(std::memory_order_relaxed),
+                m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire),
+                static_cast<double>(waitNs)))
+        {
+            auto& window = m_impl->flipWindow;
+            ++window.avoidedWaits;
+            window.maxAvoidedWait = (std::max)(window.maxAvoidedWait, waitNs / 1.0e6);
+            return true;
+        }
         // Count each successful submission once, rather than each CV wake.
+        const auto waitLease=queue.CurrentSignal();
         m_impl->displayCadenceRecovery.RecordWorkahead(nowNs,
             m_impl->renderLoadSubmissionSerial, waitNs);
         renderGuard.unlock();
@@ -26502,11 +27027,19 @@ bool LibplaceboVideoRenderer::WaitForDisplaySlot(
                 std::chrono::nanoseconds((std::min)(waitNs, int64_t(10000000))));
         }
         renderGuard.lock();
+        if (queue.Same(waitLease)) {
+            queue.AddSoftwareWait((SteadyClockNowNs()-nowNs)/1.0e6);
+            auto& window = m_impl->flipWindow;
+            ++window.softwareWaits;
+            window.maxSoftwareWait = (std::max)(window.maxSoftwareWait, (SteadyClockNowNs()-nowNs) / 1.0e6);
+        }
     }
 }
 
 void LibplaceboVideoRenderer::RenderLoop()
 {
+    ScopedVpMmcss playbackPriority;
+    PresentationConfig::Scheduling scheduling;
 	unsigned int consecutiveFailures = 0;
     bool presentationPauseLogged=false;
 	try
@@ -26529,19 +27062,30 @@ void LibplaceboVideoRenderer::RenderLoop()
 				m_implInitialized.store(true, std::memory_order_release);
                 RefreshOsdCacheLocked();
 			}
+            scheduling = m_impl->activeSettings.scheduling;
 			// A graph stop/run may follow an HDMI re-sync while retaining this
 			// renderer instance. Emit libplacebo's resolved view at the real render-
 			// thread initialization boundary.
 			m_impl->LogResolvedRenderOptions(
 				"renderer start/restart (including HDMI re-sync)");
 		}
+        playbackPriority.Start(false, scheduling.playback, true);
+        m_captureMmcssLogged.store(false);
+        m_captureMmcss.store(scheduling.capture);
+        DebugLog::Log("VP scheduling: capture_mmcss=%d conversion_above_normal=%d conversion_worker_needed=%d",
+            int(scheduling.capture), int(scheduling.conversion), int(m_impl->formatter != nullptr));
 		{
 			std::lock_guard<std::mutex> queueGuard(m_queueMutex);
 			if (m_stopRequested)
 				return;
 			if (m_impl->formatter && !m_conversionThread.joinable())
-				m_conversionThread = std::thread(
-					&LibplaceboVideoRenderer::ConversionLoop, this);
+				m_conversionThread = std::thread([this, elevate=scheduling.conversion]() {
+                    const BOOL ok = !elevate || SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                    const DWORD error = ok ? 0 : GetLastError();
+                    DebugLog::Log("VP scheduling: thread=conversion tid=%lu above_normal_requested=%d relative_readback=%d win32_error=%lu",
+                        GetCurrentThreadId(), int(elevate), GetThreadPriority(GetCurrentThread()), error);
+                    ConversionLoop();
+                });
 			SetState(RendererState::RENDERSTATE_RENDERING);
 		}
 	}
@@ -26581,6 +27125,9 @@ void LibplaceboVideoRenderer::RenderLoop()
             if (!WaitForDisplaySlot(renderGuard, 0)) break;
             auto& output = *m_impl;
             output.RecoverDisplayCadenceLocked();
+            output.flipQueue.AllowElastic(!output.temporalRenderer.Mixing() &&
+                !output.displayCadenceRecovery.Fallback() && !output.displayCadenceRecovery.Pending() &&
+                !output.resizePending.load() && !output.outputRenegotiationPending.load());
             auto pendingOutput = [&]() {
                 bool pendingShader = false;
                 {
@@ -26641,7 +27188,7 @@ void LibplaceboVideoRenderer::RenderLoop()
                     output.displayVsyncClock.SkipMissed(SteadyClockNowNs());
                     // Select the newest due source without consuming configured
                     // lookahead. Faster input and clock drift cannot grow latency.
-                    while (m_frameQueue.size() > (std::max)(size_t(1), PrefillTargetLocked()) &&
+                    while (!output.capturePacedSlot && m_frameQueue.size() > (std::max)(size_t(1), PrefillTargetLocked()) &&
                         m_frameQueue.size() >= 2 && CanDequeueLocked() &&
                         !m_frameQueue[0].cadenceRepeat && !m_frameQueue[1].cadenceRepeat &&
                         !m_frameQueue[1].frame.IsSourceDiscontinuity() &&
@@ -26661,7 +27208,7 @@ void LibplaceboVideoRenderer::RenderLoop()
                             (m_frameQueue.front().cadenceRepeat ||
                              output.displayVsyncClock.SourceDue(pts(m_frameQueue.front())));
                     };
-                    if (!sourceDue())
+                    if (!output.capturePacedSlot && !sourceDue())
                     {
                         queueGuard.unlock();
                         output.displayVsyncClock.SkipMissed(SteadyClockNowNs());
@@ -26770,10 +27317,10 @@ void LibplaceboVideoRenderer::RenderLoop()
 			const auto queueState = [this]() {
 				AlphaPreviewQueueState state;
 				state.depth = m_frameQueue.size();
-				state.target = PrefillTargetLocked();
+				state.target = StartupStockLocked();
 				state.startupPrefill = m_startupPrefillPending;
 				state.depthGate = AlphaQueuePolicy::CanDequeue(
-					state.depth, state.target, state.startupPrefill) ? "ready" :
+					state.depth, state.target, state.startupPrefill, MatchedFlipSlotLocked()) ? "ready" :
 					state.depth == 0 ? "empty" :
 					state.startupPrefill ? "startup-prefill" : "steady-low-water";
 				if (!m_frameQueue.empty())
@@ -26852,7 +27399,8 @@ void LibplaceboVideoRenderer::RenderLoop()
 		const auto preRenderActiveStart = SteadyClock::now();
         try {
             PrimeActivePictureMeasurements(pictureMeasurementFrames,
-                activePictureLookaheadPolicyGeneration,activePictureContinuityGeneration);
+                activePictureLookaheadPolicyGeneration,activePictureContinuityGeneration,
+                outwardPrimeHead.acceptedSequence);
         } catch(const std::exception& error) {
             DebugLog::Log("Alpha look-ahead prime: failed=%s action=continue-current-source",error.what());
         } catch(...) {
@@ -27028,10 +27576,11 @@ void LibplaceboVideoRenderer::RenderLoop()
 				SteadyClock::now() - waitStarted).count();
 			if (m_startupPrefillPending)
 			{
+				prefillTarget = StartupStockLocked();
+				m_transferStock = prefillTarget;
 				m_startupPrefillPending = false;
 				prefillReleased = true;
 				prefillDepth = m_frameQueue.size();
-				prefillTarget = PrefillTargetLocked();
 			}
 			frame = m_frameQueue.front().frame;
 			state = m_frameQueue.front().state;
@@ -27145,6 +27694,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 
 			const size_t remainingDepth = m_frameQueue.size();
 			queueDepthAfterDequeue = remainingDepth;
+			if (m_transferStock) --m_transferStock;
 			desiredQueueDepth = PrefillTargetLocked();
 			dequeueQpc = PerformanceCounterNow();
 			LARGE_INTEGER qpcFrequency{};
@@ -27215,10 +27765,10 @@ void LibplaceboVideoRenderer::RenderLoop()
 		if (prefillReleased)
 		{
 			DebugLog::Log(
-				"Alpha queue startup prefill released: generation=%llu depth=%zu target=%zu",
+				"Alpha queue startup prefill released: generation=%llu depth=%zu target=%zu source_target=%zu verified_flip_depth=%u",
 				static_cast<unsigned long long>(frameGeneration),
 				prefillDepth,
-				prefillTarget);
+				prefillTarget, desiredQueueDepth, m_impl->flipQueue.Depth());
 		}
 		if (depthSummaryReady)
 		{
@@ -27643,10 +28193,17 @@ void LibplaceboVideoRenderer::RenderLoop()
 					double oldestBeforeMs = 0.0;
 					double oldestAfterMs = 0.0;
 					bool recoveredBacklog = false;
+					uint64_t firstRemoved = 0, lastRemoved = 0, retainedSource = 0;
+					double lastRemovedMs = 0.0;
+					uint64_t keptHead = 0;
+					bool coveredGap = false;
+					struct Removed { uint64_t source; double age; bool repeat; };
+					std::array<Removed, 8> removed;
 					{
 						std::lock_guard<std::mutex> queueGuard(m_queueMutex);
 						queueBefore = m_frameQueue.size();
-						recoveryTarget = PrefillTargetLocked();
+						recoveryTarget = AlphaQueuePolicy::TransferTarget(
+							PrefillTargetLocked(), m_transferStock, m_frameQueueMaxSize);
 						LARGE_INTEGER qpcFrequency{};
 						const int64_t nowQpc = PerformanceCounterNow();
 						const bool qpcAvailable =
@@ -27661,16 +28218,53 @@ void LibplaceboVideoRenderer::RenderLoop()
 						};
 						if (!m_frameQueue.empty())
 							oldestBeforeMs = queuedAgeMs(m_frameQueue.front());
-						recoveredBacklog = AlphaQueuePolicy::ShouldRecoverBacklog(
-							queueBefore,
-							recoveryTarget,
-							oldestBeforeMs,
-							renderCycleMs,
-							captureRateHz);
+						// A reset while rendering cannot evict entries of the new generation.
+						size_t retire = !m_stopRequested && m_queueGeneration == frameGeneration ?
+							AlphaQueuePolicy::RecoveryDropCount(m_frameQueue, recoveryTarget,
+								renderCycleMs, captureRateHz, queuedAgeMs) : 0;
+						if (retire == 1 && actuallySubmitted && motionDraws == 1 &&
+						    !cadenceRepeat && !m_startupPrefillPending && m_impl->flipQueue.Active() &&
+						    captureRateHz >= 10 && captureRateHz <= 240 &&
+						    renderCycleMs < AlphaQueuePolicy::RenderStallThresholdMs(captureRateHz) &&
+						    !m_frameQueue.front().cadenceRepeat && !m_frameQueue.front().conversionFailed &&
+						    m_frameQueue.front().sourceSequence == sourceSequence + 1 && CanDequeueLocked())
+						{
+							const auto& head=m_frameQueue.front();
+							const auto period=1000.0/captureRateHz;
+							const auto& history=m_impl->recoveryHistory;
+							const auto epoch=m_impl->displayCadenceOutputEpoch;
+							const auto serial=m_impl->renderLoadSubmissionSerial;
+							const bool steady=history.CanKeepReadyHead(frameGeneration,epoch,serial,
+								head.sourceSequence,queueBefore,recoveryTarget,m_frameQueueMaxSize,
+								oldestBeforeMs,period,renderCycleMs);
+							coveredGap=!steady && m_impl->flipQueue.TimedOut() &&
+								head.generation==frameGeneration && !head.frame.IsSourceDiscontinuity() &&
+								!frame.IsSourceDiscontinuity() && !m_impl->temporalRenderer.Mixing() &&
+								!m_impl->displayCadenceRecovery.Pending() && !m_impl->displayCadenceRecovery.Fallback() &&
+								!m_impl->resizePending.load() && !m_impl->outputRenegotiationPending.load() &&
+								head.state && head.state->displayMode &&
+								AlphaQueuePolicy::MatchedFlipSlot(true,!head.state->displayMode->IsInterlaced(),
+									captureRateHz,m_impl->renderLoadDisplayRefreshHz.load()) &&
+								history.CanKeepAfterCoveredGap(frameGeneration,epoch,serial,
+									head.sourceSequence,queueBefore,recoveryTarget,m_frameQueueMaxSize,oldestBeforeMs,
+									AlphaQueuePolicy::StaleBacklogAgeThresholdMs(captureRateHz,recoveryTarget),
+									period,renderCycleMs);
+							if (steady || coveredGap) {
+								keptHead=head.sourceSequence;
+								retire=0;
+							}
+						}
+						recoveredBacklog = retire != 0;
 						if (recoveredBacklog)
 						{
-							while (m_frameQueue.size() > recoveryTarget)
+							while (droppedFrames < retire)
 							{
+								const auto& head = m_frameQueue.front();
+								lastRemoved = head.sourceSequence;
+								lastRemovedMs = queuedAgeMs(head);
+								if (!droppedFrames) firstRemoved = lastRemoved;
+								if (droppedFrames < removed.size())
+									removed[droppedFrames] = {lastRemoved, lastRemovedMs, head.cadenceRepeat};
 								if (m_frameQueue.front().cadenceRepeat)
 									++canceledRepeats;
 								m_activePictureTimeline.MarkDiscarded(
@@ -27682,20 +28276,34 @@ void LibplaceboVideoRenderer::RenderLoop()
 								++droppedFrames;
 							}
 							queueAfter = m_frameQueue.size();
-							if (!m_frameQueue.empty())
+							if (!m_frameQueue.empty()) {
 								oldestAfterMs = queuedAgeMs(m_frameQueue.front());
+								retainedSource = m_frameQueue.front().sourceSequence;
+							}
 							m_queueDepthWindowStartNs = SteadyClockNowNs();
 							m_queueDepthWindowDequeues = 0;
 							m_queueDepthWindowHasSamples = false;
 						}
 					}
 
+					if (keptHead && (coveredGap || GetTickCount64() >= m_impl->nextKeptHeadLogMs))
+					{
+					    m_impl->nextKeptHeadLogMs = GetTickCount64() + 5000;
+					    DebugLog::Log("VP recovery keep: source=%llu next=%llu depth=%zu target=%zu age_ms=%.3f period_ms=%.3f cycle_ms=%.3f reason=%s software_wait_ms=%.3f",
+					        sourceSequence, keptHead, queueBefore, recoveryTarget,
+					        oldestBeforeMs, 1000.0 / captureRateHz, renderCycleMs,
+                            coveredGap?"covered_slot_timeout":"steady_progress",m_impl->flipQueue.SoftwareWaitMs());
+                        if (coveredGap)
+                            m_impl->recoveryHistory.Mark(frameGeneration,m_impl->renderLoadSubmissionSerial,
+                                GetTickCount64(),"covered_slot_timeout",true);
+					}
 					if (recoveredBacklog)
 					{
 						const uint64_t droppedTotal =
 							m_droppedFrames.fetch_add(
 								droppedFrames, std::memory_order_relaxed) +
 							droppedFrames;
+						m_recoveryDrops.fetch_add(droppedFrames, std::memory_order_relaxed);
 						m_impl->ResetTimingAfterBacklogRecovery(frameGeneration);
 						m_presentationTargetTimingKnown.store(
 							false, std::memory_order_release);
@@ -27707,7 +28315,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 							m_impl->activeNlsShaderPath.empty() ? "none" :
 							FileNameFromPath(m_impl->activeNlsShaderPath);
 						DebugLog::Log(
-							"Alpha backlog recovery: generation=%llu source=%llu trigger=%s render_cycle_ms=%.3f threshold_ms=%.3f stale_age_threshold_ms=%.3f output_draws=%d source_period_ms=%.3f queue_before=%zu target=%zu oldest_before_ms=%.3f dropped=%zu dropped_total=%llu canceled_repeats=%zu queue_after=%zu oldest_after_ms=%.3f shader=%s mapping=%s decision=flush_to_target",
+							"Alpha backlog recovery: generation=%llu source=%llu trigger=%s render_cycle_ms=%.3f threshold_ms=%.3f stale_age_threshold_ms=%.3f output_draws=%d source_period_ms=%.3f queue_before=%zu target=%zu oldest_before_ms=%.3f dropped=%zu dropped_total=%llu canceled_repeats=%zu queue_after=%zu oldest_after_ms=%.3f shader=%s mapping=%s decision=%s serial=%llu first_removed=%llu last_removed=%llu last_removed_age_ms=%.3f first_retained=%llu",
 							static_cast<unsigned long long>(frameGeneration),
 							static_cast<unsigned long long>(sourceSequence),
 							renderStall ? "render_stall" : "stale_age",
@@ -27725,7 +28333,20 @@ void LibplaceboVideoRenderer::RenderLoop()
 							queueAfter,
 							oldestAfterMs,
 							shaderName.c_str(),
-							NlsMappingModeName(m_impl->nlsDecision.mode));
+							NlsMappingModeName(m_impl->nlsDecision.mode),
+							renderStall ? "flush_to_target" : "trim_expired",
+							m_impl->renderLoadSubmissionSerial, firstRemoved, lastRemoved,
+							lastRemovedMs, retainedSource);
+						if (actuallySubmitted && m_impl->recoveryHistory.Mark(frameGeneration,
+							m_impl->renderLoadSubmissionSerial, GetTickCount64(),
+							renderStall ? "render_stall" : "stale_age", true))
+						{
+							const size_t logged = (std::min)(droppedFrames, removed.size());
+							for (size_t i = 0; i < logged; ++i)
+								DebugLog::Log("VP recovery removal: generation=%llu serial=%llu index=%zu logged=%zu dropped=%zu source=%llu age_ms=%.3f repeat=%d",
+									frameGeneration, m_impl->renderLoadSubmissionSerial, i, logged, droppedFrames,
+									removed[i].source, removed[i].age, int(removed[i].repeat));
+						}
 						m_queueChanged.notify_all();
 					}
 				}
@@ -28184,6 +28805,7 @@ void LibplaceboVideoRenderer::BeginQueueGeneration(
 		m_activePictureTimeline.Reset(m_queueGeneration);
 		m_overflowLoggedGeneration = 0;
 		m_startupPrefillPending = true;
+		m_transferStock = 0;
 		m_queueDepthWindowStartNs = SteadyClockNowNs();
 		m_queueDepthWindowDequeues = 0;
 		m_queueDepthWindowHasSamples = false;
@@ -28287,15 +28909,49 @@ void LibplaceboVideoRenderer::ObservePreviewEligibilityLocked(const char* event)
 	}
 }
 
+bool LibplaceboVideoRenderer::MatchedFlipSlotLocked() const
+{
+	if (!m_impl || !m_impl->flipQueue.Elastic() || m_frameQueue.empty()) return false;
+	const auto& head = m_frameQueue.front();
+	if (!head.state || !head.state->displayMode || head.generation != m_queueGeneration ||
+		head.frame.IsSourceDiscontinuity() || head.cadenceRepeat) return false;
+	return AlphaQueuePolicy::MatchedFlipSlot(true, !head.state->displayMode->IsInterlaced(),
+		head.state->displayMode->RefreshRateHz(),
+		m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire));
+}
+
+size_t LibplaceboVideoRenderer::StartupStockLocked() const
+{
+	const size_t steady = PrefillTargetLocked();
+	if (!m_startupPrefillPending || !m_useFrameQueue || !m_impl || m_frameQueue.empty())
+		return steady;
+	const auto& head = m_frameQueue.front();
+	if (!head.state || !head.state->displayMode || head.generation != m_queueGeneration ||
+		head.cadenceRepeat || !m_impl->flipQueue.Depth())
+		return steady;
+	const auto& mode = head.state->displayMode;
+	double display = m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire);
+	// The first dequeue can precede the first render-load sample.
+	if (!(display > 0)) {
+		const auto raster = m_impl->displayRefreshRate.OutputRaster();
+		if (raster.hasMode) display = DisplayRefreshRateHz(raster.mode.refreshRate);
+	}
+	if (!AlphaQueuePolicy::MatchedFlipSlot(true, !mode->IsInterlaced(), mode->RefreshRateHz(), display))
+		return steady;
+	return AlphaQueuePolicy::StartupStock(steady, m_sourcePreroll,
+		m_impl->flipQueue.Depth(), m_frameQueueMaxSize);
+}
+
 bool LibplaceboVideoRenderer::CanDequeueLocked() const
 {
 	return AlphaQueuePolicy::CanDequeuePrepared(
 		m_frameQueue.size(),
-		PrefillTargetLocked(),
+		StartupStockLocked(),
 		m_startupPrefillPending,
 		m_impl && m_impl->formatter != nullptr,
 		!m_frameQueue.empty() && m_frameQueue.front().converted != nullptr,
-		!m_frameQueue.empty() && m_frameQueue.front().conversionFailed);
+		!m_frameQueue.empty() && m_frameQueue.front().conversionFailed,
+		MatchedFlipSlotLocked());
 }
 
 

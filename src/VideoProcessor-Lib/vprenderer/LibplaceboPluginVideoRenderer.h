@@ -1,4 +1,5 @@
 #pragma once
+#include <PlaybackCounters.h>
 
 #include <IRenderer.h>
 #include <StartupPresentationReadiness.h>
@@ -113,9 +114,11 @@ public:
 
 	// HDR luminance for the stats OSD, through the plugin's optional export.
 	// False when the plugin lacks it or has not rendered a frame yet.
+	bool GetPlaybackCounters(PlaybackCountersV1& counts) const;
 	bool GetHdrStatus(RendererHdrStatus& status) const;
 
 private:
+	bool (__cdecl *m_getPlaybackCounters)(const IVideoRenderer*, PlaybackCountersV1*) = nullptr;
 	IVideoRenderer* m_renderer = nullptr;
 	void (__cdecl *m_destroyRenderer)(IVideoRenderer*) = nullptr;
 	uint32_t (__cdecl *m_startupReadiness)(IVideoRenderer*, StartupPresentation::SnapshotV1*) = nullptr;

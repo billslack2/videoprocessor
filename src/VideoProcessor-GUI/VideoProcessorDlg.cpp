@@ -578,6 +578,7 @@ const ShortcutDefinition SHORTCUT_DEFINITIONS[] =
 	{ "fullscreen_toggle",     ID_COMMAND_FULLSCREEN_TOGGLE,
 		ConfigurationLiveApply::ViewToggleDefaultKey,
 		ConfigurationLiveApply::ViewToggleDefaultModifiers },
+	{ "reset_stats",           ID_COMMAND_RESET_STATS,            VK_F12,    0 },
 	{ "toggle_stats_overlay",  ID_COMMAND_TOGGLE_STATS_OVERLAY,   'I',       FCONTROL },
 	{ "capture_rendered_output", ID_COMMAND_CAPTURE_RENDERED_OUTPUT, 'S',     FCONTROL | FALT },
 	{ "reapply_rules",         ID_COMMAND_REAPPLY_RULES,            0,         0 },
@@ -2096,6 +2097,7 @@ BEGIN_MESSAGE_MAP(CVideoProcessorDlg, CDialog)
 
 	ON_COMMAND(ID_COMMAND_VC_NONE, &CVideoProcessorDlg::SetVideoConversionOff)
 	ON_COMMAND(ID_COMMAND_VC_P010, &CVideoProcessorDlg::SetVideoConversionP010)
+	ON_COMMAND(ID_COMMAND_RESET_STATS, &CVideoProcessorDlg::OnCommandResetStats)
 	ON_COMMAND(ID_COMMAND_TOGGLE_STATS_OVERLAY, &CVideoProcessorDlg::OnCommandToggleStatsOverlay)
 	ON_COMMAND(ID_COMMAND_CAPTURE_RENDERED_OUTPUT, &CVideoProcessorDlg::OnCommandCaptureRenderedOutput)
 	ON_COMMAND(ID_COMMAND_DISPLAY_RULE_AUTO, &CVideoProcessorDlg::OnCommandDisplayRuleAuto)
@@ -6614,6 +6616,9 @@ LRESULT CVideoProcessorDlg::OnMessageRendererStateChange(WPARAM wParam, LPARAM l
 			m_rendererStartCapturedFrameCount = 0;
 			m_rendererFrameBaselineValid = false;
 		}
+		m_statsBaseline = {};
+		m_statsBaseline.capturedDroppedFrames = m_captureDevice ? m_captureDevice->VideoFrameMissedCount() : 0;
+		m_statsStarted = GetTickCount64();
 		ResumeRendererIngress();
 		enableButtons = true;
 		m_rendererTransitionWindow.KeepOnTop();
@@ -8079,6 +8084,12 @@ void CVideoProcessorDlg::StartConfigurationEditorInTray()
 		DEBUGLOG("Configuration editor warm start failed result=%p", result);
 	else
 		DEBUGLOG("Configuration editor warm start requested");
+}
+
+void CVideoProcessorDlg::OnCommandResetStats()
+{
+    if (m_videoRenderer && m_rendererState == RendererState::RENDERSTATE_RENDERING)
+        UpdateStatsOverlay(true);
 }
 
 void CVideoProcessorDlg::OnCommandToggleStatsOverlay()
@@ -15889,7 +15900,7 @@ void CVideoProcessorDlg::PollAspectRatioOsd()
 			pixels.data(), pixels.size(), width, height, stride);
 }
 
-void CVideoProcessorDlg::UpdateStatsOverlay()
+void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 {
 	HWND displayWindow = nullptr;
 	if (m_fullScreenVideoWindow && IsWindow(m_fullScreenVideoWindow->GetHWND()))
@@ -16794,7 +16805,7 @@ void CVideoProcessorDlg::UpdateStatsOverlay()
 	}
 	// Preserve the requested visibility through renderer handoff. The next
 	// refresh submits to the native API once ready; never create a desktop OSD.
-	if (!m_statsOverlay || (!nativeOverlay && !nativeSweepBanner) || !m_lastStatsData)
+	if (!m_statsOverlay || (!nativeOverlay && !nativeSweepBanner && !resetCounters) || !m_lastStatsData)
 		return;
 
 	StatsData stats;
@@ -17003,6 +17014,7 @@ void CVideoProcessorDlg::UpdateStatsOverlay()
 		RendererHdrStatus hdrStatus;
 		const auto* libplaceboRenderer =
 			dynamic_cast<const LibplaceboPluginVideoRenderer*>(m_videoRenderer.get());
+		stats.hasPlaybackCounters = libplaceboRenderer && libplaceboRenderer->GetPlaybackCounters(stats);
 		if (libplaceboRenderer && libplaceboRenderer->GetHdrStatus(hdrStatus))
 		{
             stats.hdr10 = HdrOsdFormatting::Static(hdrStatus);
@@ -17188,7 +17200,20 @@ void CVideoProcessorDlg::UpdateStatsOverlay()
 	LogDroppedCounterChanges(stats);
 
 	// Update overlay
-	m_statsOverlay->UpdateStats(stats);
+	const auto now = GetTickCount64();
+	if (resetCounters)
+	{
+		m_statsBaseline = stats;
+		m_statsStarted = now;
+		DebugLog::Log("OSD playback statistics reset: capture_missed=%llu renderer_dropped=%llu overflow=%llu recovery=%llu submit_gaps=%llu two_refresh=%llu repeats=%llu",
+			stats.capturedDroppedFrames, stats.queueDroppedFrames, stats.overflowDrops,
+			stats.recoveryDrops, stats.longSubmissions, stats.twoRefresh, stats.repeatPresents);
+	}
+	// Preserve raw data for monitoring and diagnostics, including while hidden.
+	StatsData displayed = stats;
+	displayed.Subtract(m_statsBaseline);
+	displayed.playbackSeconds = m_statsStarted ? (now - m_statsStarted) / 1000 : 0;
+	m_statsOverlay->UpdateStats(displayed);
 	if (nativeOverlay)
 	{
 		std::vector<uint8_t> pixels;

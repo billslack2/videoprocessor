@@ -447,6 +447,9 @@
 	<ClInclude Include="AnalysisLumaSource.h">
 	  <Filter>Header Files</Filter>
 	</ClInclude>
+	<ClInclude Include="AnalysisRow.h">
+	  <Filter>Header Files</Filter>
+	</ClInclude>
     <ClInclude Include="MainConfigSchema.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -535,6 +538,9 @@
     </ClCompile>
 	<ClCompile Include="AnalysisFrame.cpp" />
 	<ClCompile Include="AnalysisLumaSource.cpp">
+	  <Filter>Source Files</Filter>
+	</ClCompile>
+	<ClCompile Include="AnalysisRow.AVX2.cpp">
 	  <Filter>Source Files</Filter>
 	</ClCompile>
     <ClCompile Include="ACaptureDeviceDiscoverer.cpp">

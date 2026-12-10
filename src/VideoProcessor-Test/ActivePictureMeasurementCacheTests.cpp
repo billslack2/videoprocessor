@@ -1,4 +1,7 @@
 #include "pch.h"
+#include <vprenderer/PreparedSubtitleBars.h>
+#include <future>
+#include <cstring>
 #include <vprenderer/ActivePictureMeasurementCache.h>
 #include <vprenderer/AlphaSourceCropPolicy.h>
 #include "CppUnitTest.h"
@@ -273,6 +276,43 @@ namespace VideoProcessorTest
             { return { 0, Top, Width, Bottom, Width, Height, double(Width) / (Bottom - Top), ActivePictureBounds::BarAxes::TOP_BOTTOM }; }
         };
 
+        // Independent column walk from the deployed 8630e1c6 worker.
+        PreparedSubtitleBars::SideContent ReferenceSide(const AnalysisLumaSource& source,
+            int begin, int end, int limit)
+        {
+            const int y0 = source.height / 32, y1 = source.height - y0;
+            const int dx = (std::max)(1, source.width / 1920);
+            const int dy = (std::max)(1, source.height / 1080);
+            int first = source.width, last = 0, columns = 0;
+            for (int x = begin; x < end; x += dx)
+            {
+                int top = source.height, bottom = 0, count = 0;
+                for (int y = y0; y < y1; y += dy)
+                {
+                    AnalysisLumaSample pixel;
+                    if (!source.Sample(x, y, pixel)) throw std::runtime_error("Invalid reference sample");
+                    if (pixel.luma <= limit) continue;
+                    ++count;
+                    top = (std::min)(top, y);
+                    bottom = (std::max)(bottom, y);
+                }
+                if (count < (std::max)(8, (y1 - y0) / dy / 192) ||
+                    bottom - top < (std::max)(16, source.height / 48)) continue;
+                ++columns;
+                first = (std::min)(first, x);
+                last = (std::max)(last, x + dx);
+            }
+            if (columns < 2) return {};
+            return { first, last, true };
+        }
+
+        void SameSide(const PreparedSubtitleBars::SideContent& oldSide,
+            const PreparedSubtitleBars::SideContent& newSide)
+        {
+            Assert::IsTrue(oldSide.present == newSide.present &&
+                oldSide.first == newSide.first && oldSide.end == newSide.end);
+        }
+
         struct MeasurementRun
         {
             ActivePictureGlobalNearBlackEvidence global;
@@ -332,6 +372,183 @@ namespace VideoProcessorTest
     TEST_CLASS(ActivePictureMeasurementCacheTests)
     {
     public:
+        TEST_METHOD(BarRowBatchesKeepColumnRulesAcrossBoundaries)
+        {
+            // Two columns straddling the 512-sample batch boundary. Independent
+            // threshold, span, count and chroma-only controls with padded pitch.
+            const int w = 1400, h = 180, pitch = 2 * w + 24;
+            for (int variant = 0; variant < 6; ++variant)
+            {
+                auto data = std::make_shared<std::vector<uint8_t>>(pitch * h * 2, 0);
+                for (int y = 0; y < h; ++y)
+                    for (int x = 0; x < w; ++x)
+                    {
+                        const bool line = x == 512 || x == 513;
+                        const bool hit = line && ((y >= 10 && y < 17) || y == 26);
+                        const bool exclude = x == 513 && ((variant == 1 && y == 26) ||
+                            (variant == 2 && y == 14) || variant == 3);
+                        const int code = hit && !exclude && variant != 4 ? 97 : 96;
+                        OwnedMeasurementFrame::Write(*data, y * pitch + 2 * x,
+                            variant == 1 && x == 513 && y == 25 ? 97 : code);
+                        OwnedMeasurementFrame::Write(*data, (y + h) * pitch + 2 * x,
+                            line && variant != 5 ? (x % 2 ? 920 : 100) : 512);
+                    }
+                AnalysisLumaSource src{ data->data(), data->size(), w, h, pitch, pitch,
+                    AnalysisLumaFormat::P210, VideoFrameEncoding::P210, ColorSpace::BT_2020, 1 };
+                src.backingOwner = data;
+                for (int end : { 1, 2, 513, 514, 1032, w - 1 })
+                {
+                    auto side = PreparedSubtitleBars::MeasureSide(src, 1, end, 96);
+                    SameSide(ReferenceSide(src, 1, end, 96), side);
+                    Assert::IsTrue(side.present == ((variant == 0 || variant == 5) && end >= 514));
+                    if (side.present) Assert::IsTrue(side.first == 512 && side.end == 514);
+                }
+            }
+        }
+
+        TEST_METHOD(BarRowsPreserveNativeV210ColorAndFourKSideTiming)
+        {
+            // Synthetic geometry from the live incident, not a captured replay.
+            const int w = 3840, h = 2160, pitch = w / 6 * 16 + 32;
+            auto data = std::make_shared<std::vector<uint8_t>>(pitch * h, 0);
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; x += 6)
+                {
+                    const bool inside = x >= 624 && x < 3216 && y >= 108 && y < 2058;
+                    const bool line = (x == 120 || x == 3534) && y >= 210 && y < 1800;
+                    const uint32_t luma = inside ? 480 : line ? 97 : 64;
+                    const uint32_t u = (x / 6 + y) % 2 ? 400 : 640;
+                    const uint32_t v = (x / 6 + y) % 2 ? 700 : 390;
+                    const uint32_t words[] = { u | luma << 10 | v << 20, luma | u << 10 | luma << 20,
+                        v | luma << 10 | u << 20, luma | v << 10 | luma << 20 };
+                    std::memcpy(data->data() + y * pitch + x / 6 * 16, words, sizeof(words));
+                }
+            AnalysisLumaSource src{ data->data(), data->size(), w, h, pitch, 0,
+                AnalysisLumaFormat::NativeYuv422, VideoFrameEncoding::V210, ColorSpace::BT_2020, 2 };
+            src.backingOwner = data;
+            for (int step : { 1, 2, 3, 4 })
+            {
+                std::array<AnalysisLumaSample, 512> row;
+                Assert::IsTrue(src.SampleRow(223, 3, step, row.data(), row.size()));
+                for (int i = 0; i < 512; ++i)
+                {
+                    AnalysisLumaSample single;
+                    Assert::IsTrue(src.Sample(3 + i * step, 223, single));
+                    Assert::IsTrue(row[i].luma == single.luma && row[i].chromaU == single.chromaU &&
+                        row[i].chromaV == single.chromaV);
+                }
+            }
+            const ActivePictureBounds box{ 624, 108, 3216, 2058, w, h, 0.0,
+                ActivePictureBounds::BarAxes::TOP_BOTTOM };
+            const auto bars = PreparedSubtitleBars::Measure(src, Identity(), box, 1, 1, true);
+            Assert::IsTrue(bars.complete && bars.left && bars.right &&
+                bars.leftEdge == 120 && bars.rightEdge == 3540);
+            for (int limit : { 63, 64, 96, 97, 1023 })
+                for (int start : { 1, 2, 3, 3217, 3218 })
+                {
+                    const int end = start < 624 ? 621 : 3838;
+                    SameSide(ReferenceSide(src, start, end, limit),
+                        PreparedSubtitleBars::MeasureSide(src, start, end, limit));
+                }
+            using Pair = std::array<PreparedSubtitleBars::SideContent, 2>;
+            Pair oldResult{}, newResult{};
+            const auto timed = [&](bool old) {
+                auto& result = old ? oldResult : newResult;
+                auto scan = old ? ReferenceSide : PreparedSubtitleBars::MeasureSide;
+                const auto begin = std::chrono::steady_clock::now();
+                result[0] = scan(src, 2, 622, 96);
+                result[1] = scan(src, 3218, 3838, 96);
+                return std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - begin).count();
+            };
+            std::vector<double> before, after;
+            for (int n = 0; n < 21; ++n)
+            {
+                if (n % 2) { before.push_back(timed(true)); after.push_back(timed(false)); }
+                else { after.push_back(timed(false)); before.push_back(timed(true)); }
+                SameSide(oldResult[0], newResult[0]);
+                SameSide(oldResult[1], newResult[1]);
+            }
+            std::ostringstream report;
+            report << "V210 both sides 4K pairs=21 old_median_ms=" << Percentile(before, .5)
+                << " row_median_ms=" << Percentile(after, .5)
+                << " old_p95_ms=" << Percentile(before, .95) << " row_p95_ms=" << Percentile(after, .95)
+                << " old_peak_ms=" << Percentile(before, 1) << " row_peak_ms=" << Percentile(after, 1);
+            Logger::WriteMessage(report.str().c_str());
+        }
+
+        TEST_METHOD(BarWorkerRejectsLateOrReinterpretedEvidence)
+        {
+            OwnedMeasurementFrame frame;
+            auto queued = frame.Source();
+            auto id = Identity();
+            queued.generation = id.sourceFormatGeneration;
+            auto live = queued;
+            live.generation = id.transportGeneration;
+            ActivePictureMeasurementCache cache;
+            cache.Begin(live, id, 11, 12);
+            SubtitleBarWorker worker;
+            Assert::IsTrue(worker.StartBeforePlayback());
+            auto slot = std::make_shared<SubtitleBarWorker::Slot>();
+            std::promise<void> release;
+            auto gate = release.get_future().share();
+            Assert::IsTrue(worker.Submit(slot, id.transportGeneration, id.acceptedSequence,
+                id.acceptedSequence, [gate, queued, id] {
+                    gate.wait();
+                    return PreparedSubtitleBars::Measure(queued, id, Scope(), 11, 12, true);
+                }));
+            const auto pending = SubtitleBarWorker::Ready(slot);
+            release.set_value();
+            Assert::IsFalse(bool(pending));
+            for (int i = 0; i < 1000 && !SubtitleBarWorker::Ready(slot); ++i) Sleep(1);
+            auto result = SubtitleBarWorker::Ready(slot);
+            Assert::IsTrue(result && result->Matches(cache, Scope()));
+            auto box = Scope();
+            ++box.top;
+            Assert::IsFalse(result->Matches(cache, box));
+            cache.Begin(live, id, 11, 13);
+            Assert::IsFalse(result->Matches(cache, Scope()));
+            cache.Begin(live, id, 12, 12);
+            Assert::IsFalse(result->Matches(cache, Scope()));
+            auto next = id;
+            ++next.acceptedSequence;
+            cache.Begin(live, next, 11, 12);
+            Assert::IsFalse(result->Matches(cache, Scope()));
+            live.backingOwner = OwnedMeasurementFrame(1).pixels;
+            cache.Begin(live, id, 11, 12);
+            Assert::IsFalse(result->Matches(cache, Scope()));
+        }
+
+        TEST_METHOD(BarWorkerTracksChangingVolumeAndSideOverlays)
+        {
+            OwnedMeasurementFrame frame(1);
+            auto source = frame.Source();
+            auto id = Identity();
+            source.generation = id.sourceFormatGeneration;
+            auto box = Scope();
+            box.left = 40;
+            box.right = 280;
+            auto blank = PreparedSubtitleBars::Measure(source, id, box, 11, 12, true);
+            Assert::IsTrue(blank.complete && !blank.left && !blank.right && !blank.vertical.upper);
+            auto pixels = std::make_shared<std::vector<uint8_t>>(*frame.pixels);
+            for (int y = 8; y < 14; ++y)
+                for (int x = 80; x < 220; ++x)
+                    frame.Write(*pixels, y * frame.pitch + 2 * x, 940);
+            for (int y = 40; y < 100; ++y)
+                for (int x : { 8, 9, 307, 308 })
+                    frame.Write(*pixels, y * frame.pitch + 2 * x, 940);
+            ++id.acceptedSequence;
+            source.data = pixels->data();
+            source.backingOwner = pixels;
+            auto overlay = PreparedSubtitleBars::Measure(source, id, box, 11, 12, true);
+            Assert::IsTrue(overlay.complete && overlay.vertical.upper && !overlay.vertical.lower);
+            Assert::IsTrue(overlay.left && overlay.right && overlay.leftEdge == 8 && overlay.rightEdge == 309);
+            auto vertical = PreparedSubtitleBars::Measure(source, id, box, 11, 12, false);
+            Assert::IsTrue(vertical.complete && vertical.vertical.upper && !vertical.sidesScanned);
+            source.backingOwner.reset();
+            Assert::IsFalse(PreparedSubtitleBars::Measure(source, id, box, 11, 12, true).complete);
+        }
+
         TEST_METHOD(SingleOutputReusesRawGlobalAndArAcrossCurrentRetentionBases)
         {
             const OwnedMeasurementFrame frame;

@@ -1,6 +1,9 @@
 #include "pch.h"
 
 #include "AnalysisLumaSource.h"
+#include "AnalysisRow.h"
+#include "CpuFeatures.h"
+#include <array>
 #include <DolbyVisionTunnelInput.h>
 
 #include <algorithm>
@@ -109,43 +112,13 @@ namespace
 
 	AnalysisLumaSample SampleFullRgb10(uint16_t red, uint16_t green, uint16_t blue, bool bt2020)
 	{
-		const int yRed = bt2020 ? 17218 : 13933;
-		const int yGreen = bt2020 ? 44444 : 46871;
-		const int yBlue = bt2020 ? 3886 : 4732;
-		const int cbRed = bt2020 ? -9147 : -7508;
-		const int cbGreen = bt2020 ? -23621 : -25259;
-		const int crGreen = bt2020 ? -30134 : -29763;
-		const int crBlue = bt2020 ? -2634 : -3005;
+        const auto& c = bt2020 ? AnalysisRow::BT2020_FULL : AnalysisRow::BT709_FULL;
 		return {
-			Clamp10((yRed * red + yGreen * green + yBlue * blue + 32768) >> 16),
-			Clamp10(((cbRed * red + cbGreen * green + 32768 * blue + 32768) >> 16) + 512),
-			Clamp10(((32768 * red + crGreen * green + crBlue * blue + 32768) >> 16) + 512),
+			Clamp10((c.yR * red + c.yG * green + c.yB * blue + 32768) >> 16),
+			Clamp10(((c.cbR * red + c.cbG * green + c.cbB * blue + 32768) >> 16) + 512),
+			Clamp10(((c.crR * red + c.crG * green + c.crB * blue + 32768) >> 16) + 512),
 		};
 	}
-
-	struct LimitedRgbCoefficients
-	{
-		int32_t yR, yG, yB;
-		int32_t cbR, cbG, cbB;
-		int32_t crR, crG, crB;
-	};
-
-	constexpr LimitedRgbCoefficients BT709_R10 = {
-		222927, 749942, 75707, -122880, -413378, 536258,
-		536258, -487086, -49172
-	};
-	constexpr LimitedRgbCoefficients BT709_R210 = {
-		217951, 733202, 74017, -120138, -404150, 524288,
-		524288, -476214, -48074
-	};
-	constexpr LimitedRgbCoefficients BT2020_R10 = {
-		275461, 710935, 62181, -149755, -386503, 536258,
-		536258, -493128, -43130
-	};
-	constexpr LimitedRgbCoefficients BT2020_R210 = {
-		269312, 695065, 60793, -146413, -377875, 524288,
-		524288, -482120, -42168
-	};
 
 	int RoundQ20(int64_t value)
 	{
@@ -363,6 +336,18 @@ bool AnalysisLumaSource::MeasureLumaRowContent(int y, int x0, int x1, int step,
             if (step >= x1 - x) break;
             x += step;
         }
+    } else if (step == 2 && x1 - x0 >= 15 && CpuFeatures::SupportsAvx2Kernels()) {
+        // A bounded batch keeps the exact phase and inclusive last hit even for odd crops.
+        std::array<AnalysisLumaSample, 512> row;
+        int x = x0;
+        int remaining = 1 + (x1 - 1 - x0) / step;
+        while (remaining > 0) {
+            const int count = (std::min)(remaining, static_cast<int>(row.size()));
+            if (!SampleRow(y, x, step, row.data(), count)) return false;
+            for (int i = 0; i < count; ++i) record(x + i * step, row[i].luma);
+            remaining -= count;
+            if (remaining) x += count * step;
+        }
     } else {
         for (int x = x0; x < x1; ) {
             AnalysisLumaSample sample;
@@ -442,6 +427,17 @@ bool AnalysisLumaSource::SampleRow(int y, int x, int step, AnalysisLumaSample* s
 		count - 1 > static_cast<size_t>((width - 1 - x) / step) || !IsValid())
 		return false;
 
+    // The validated row bounds imply count fits int at step two. Keep
+    // dispatch in the baseline object and finish partial groups here.
+    if (step == 2 && count >= 8 && CpuFeatures::SupportsAvx2Kernels())
+    {
+        const int done = AnalysisRow::SamplePairsAvx2(*this, y, x, samples, static_cast<int>(count));
+        if (done < 0) return false;
+        for (size_t i = static_cast<size_t>(done); i < count; ++i)
+            if (!SampleValidated(x + static_cast<int>(i) * step, y, samples[i])) return false;
+        return true;
+    }
+
 	if (format == AnalysisLumaFormat::NativeRgb &&
 		(encoding == VideoFrameEncoding::BGRA_8BIT || encoding == VideoFrameEncoding::ARGB_8BIT))
 	{
@@ -518,9 +514,9 @@ bool AnalysisLumaSource::SampleValidated(int x, int y, AnalysisLumaSample& resul
         // to ordinary ten-bit capture, not this eight-bit carrier.
         const bool nativeR210Range = format != AnalysisLumaFormat::SdrTunnelRgb &&
             encoding == VideoFrameEncoding::R210;
-		const LimitedRgbCoefficients& coefficients = bt2020 ?
-			(nativeR210Range ? BT2020_R210 : BT2020_R10) :
-			(nativeR210Range ? BT709_R210 : BT709_R10);
+		const AnalysisRow::RgbCoefficients& coefficients = bt2020 ?
+			(nativeR210Range ? AnalysisRow::BT2020_R210 : AnalysisRow::BT2020_R10) :
+			(nativeR210Range ? AnalysisRow::BT709_R210 : AnalysisRow::BT709_R10);
 		const int r = static_cast<int>(red) - 64;
 		const int g = static_cast<int>(green) - 64;
 		const int b = static_cast<int>(blue) - 64;

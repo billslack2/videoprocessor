@@ -38,6 +38,13 @@ public:
         m.activeAgeUs=start && now>=start ? now-start : 0;
         return m;
     }
+    // Call only during owner construction, before any producers are published.
+    bool StartBeforePlayback() noexcept {
+        try {
+            if (!worker.joinable()) worker = std::thread([this] { Run(); });
+            return true;
+        } catch (...) { return false; }
+    }
     ~OptionalAnalysisWorker() { Stop(); }
     enum class Admission { Regular, SpareQueue };
     bool Submit(const std::shared_ptr<Slot>& slot, uint64_t generation,

@@ -79,6 +79,13 @@ VideoProcessorLibplaceboDestroyRenderer(IVideoRenderer* renderer)
 	delete renderer;
 }
 
+extern "C" __declspec(dllexport) bool __cdecl
+VideoProcessorGetPlaybackCountersV1(const IVideoRenderer* renderer, PlaybackCountersV1* counts)
+{
+    return renderer && counts &&
+        static_cast<const LibplaceboVideoRenderer*>(renderer)->GetPlaybackCounters(*counts);
+}
+
 // Every renderer this plugin creates is a LibplaceboVideoRenderer.
 extern "C" __declspec(dllexport) bool __cdecl
 VideoProcessorLibplaceboGetHdrStatus(

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ConfigSchema.h"
+#include "PresentationConfig.h"
 #include "QueueConfiguration.h"
 
 #include <algorithm>
@@ -124,7 +125,11 @@ namespace MainConfigSchema
             ConfigSchema::Number("stats_osd_size_percent", 37.5, 375.0),
             // Append startup fields: backend input rules below reuse fixed indices.
             ConfigSchema::Boolean("present_every_vsync"),
-            ConfigSchema::Integer("presentation_queue_depth", 1, 8)
+            ConfigSchema::Integer("presentation_queue_depth", 1, 8),
+            ConfigSchema::Integer("vp_render_mmcss", 0, 2),
+            PresentationConfig::SchedulingSwitch("vp_capture_mmcss"),
+            PresentationConfig::SchedulingSwitch("vp_conversion_above_normal"),
+            ConfigSchema::Integer("vp_gpu_priority", 0, 2)
 		};
 		if (!ConfigSchema::ValidateSection(
 			config, "command_line", commandLineRules, error))

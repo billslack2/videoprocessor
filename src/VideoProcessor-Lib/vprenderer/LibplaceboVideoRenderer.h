@@ -1,5 +1,6 @@
 struct AnalysisDiagnosticRecordV1;
 #pragma once
+#include <PlaybackCounters.h>
 #include "PreparedPictureEvidence.h"
 #include "PreparedOutwardWindow.h"
 
@@ -7,6 +8,7 @@ struct AnalysisDiagnosticRecordV1;
 #include <StartupPresentationReadiness.h>
 #include <AnalysisFrame.h>
 #include <vprenderer/OptionalAnalysisWorker.h>
+#include <vprenderer/PreparedSubtitleBars.h>
 #include <ITimingClock.h>
 #include <VideoConversionOverride.h>
 #include <ActivePictureDecisionTimeline.h>
@@ -134,6 +136,7 @@ public:
 	bool GetPresentationTimingStatus(CString& status) const override;
 	bool GetRenderLoad(RendererRenderLoad& load) const override;
 	// Reached through the plugin's HDR status export, not IRenderer.
+	bool GetPlaybackCounters(PlaybackCountersV1& counts) const;
 	bool GetHdrStatus(RendererHdrStatus& status) const;
 	void SetRenderLoadDisplayRefreshRate(double refreshRateHz) override;
 	bool SupportsNativeStatsOverlay() const override { return true; }
@@ -170,6 +173,7 @@ private:
         using OutwardWindowWorker = OptionalAnalysisWorker<OutwardWindowResult, 4>;
         struct AnalysisPayload
         {
+            std::shared_ptr<SubtitleBarWorker::Slot> bars = std::make_shared<SubtitleBarWorker::Slot>();
             std::shared_ptr<LookaheadWorker::Slot> lookahead = std::make_shared<LookaheadWorker::Slot>();
             std::shared_ptr<OutwardWindowWorker::Slot> outwardWindow;
             AlphaSourceCrop::AsyncOutwardWindowContext outwardContext;
@@ -225,7 +229,7 @@ private:
     void PrimePictureProofMeasurements(const std::vector<QueuedFrame>& frames,
         uint64_t policyGeneration, uint64_t continuityGeneration);
     void PrimeActivePictureMeasurements(const std::vector<QueuedFrame>& frames,
-        uint64_t policyGeneration, uint64_t continuityGeneration);
+        uint64_t policyGeneration, uint64_t continuityGeneration, uint64_t headSequence);
     void PrimeBufferedOutwardWindow(const std::vector<QueuedFrame>& futureFrames,
         uint64_t policyGeneration, uint64_t continuityGeneration,
         size_t& gateIndex, size_t& gateContributor, AnalysisDiagnosticRecordV1& gateTrace);
@@ -238,6 +242,8 @@ private:
 	void BeginQueueGeneration(const char* reason, bool clearStopRequest = false);
 	void ClearQueueLocked(const char* reason);
 	size_t PrefillTargetLocked() const;
+	size_t StartupStockLocked() const;
+	bool MatchedFlipSlotLocked() const;
 	bool CanDequeueLocked() const;
 	void ObservePreviewEligibilityLocked(const char* event);
 	// Only armed while the render thread is waiting. Protected by m_queueMutex.
@@ -278,6 +284,8 @@ private:
 	std::deque<QueuedFrame> m_frameQueue;
 	ActivePictureDecisionTimeline m_activePictureTimeline;
 	size_t m_frameQueueDesiredDepth = 1;
+	size_t m_sourcePreroll = 0;
+	size_t m_transferStock = 0;
 	size_t m_frameQueueMaxSize = 1;
 	uint64_t m_queueGeneration = 0;
 	uint64_t m_overflowLoggedGeneration = 0;
@@ -288,6 +296,8 @@ private:
 	uint64_t m_queueDepthWindowDequeues = 0;
 	bool m_queueDepthWindowHasSamples = false;
 	bool m_stopRequested = false;
+    std::atomic_bool m_captureMmcss{false};
+    std::atomic_bool m_captureMmcssLogged{false};
 	std::thread m_renderThread;
 	std::thread m_conversionThread;
 	std::mutex m_conversionPoolMutex;
@@ -312,6 +322,7 @@ private:
 	std::atomic<double> m_captureToPresentationTargetMs{0.0};
 	std::atomic<uint64_t> m_droppedFrames{0};
 	std::atomic<uint64_t> m_queueCapacityDrops{0};
+	std::atomic<uint64_t> m_recoveryDrops{0};
 	std::atomic<uint64_t> m_conversionFailures{0};
 	std::atomic<size_t> m_activePictureLookaheadFrames{0};
 	uint64_t m_activePictureLookaheadLoggedGeneration = 0;

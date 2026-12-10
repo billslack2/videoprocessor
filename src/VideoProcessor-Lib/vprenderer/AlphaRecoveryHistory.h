@@ -1,0 +1,178 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <cstddef>
+
+// Render-thread only. Retain metadata, never surfaces. Emit at most one history
+// row per submission in normal operation, delayed to collect async GPU samples.
+// Generation and output transitions drain marked rows without waiting for GPU.
+class AlphaRecoveryHistory
+{
+public:
+    static constexpr size_t Capacity = 16;
+    static constexpr size_t Before = 6, After = 4;
+    struct Row {
+        uint64_t generation = 0, epoch = 0, serial = 0, source = 0, frame = 0;
+        uint64_t trigger = 0;
+        const char* reason = nullptr;
+        int64_t submitQpc = 0, timestamp = 0;
+        uint32_t present = 0, displayed = 0, sync = 0, refresh = 0;
+        bool repeat = false, stats = false, disjoint = false, bypass = false;
+        size_t depth = 0;
+        double oldest = 0, callbackAge = 0, enqueueAge = 0, gap = 0;
+        double credit = 0, pacing = 0, requestedHold = 0, work = 0, swap = 0;
+        double gpu = -1, core = -1;
+        bool slotTimeout = false;
+        double softwareMs = 0;
+    };
+
+    template<class Emit>
+    void Push(const Row& row, Emit emit)
+    {
+        if (count && (row.generation != generation || row.epoch != epoch ||
+            row.serial != last + 1))
+            Flush(emit);
+        generation = row.generation;
+        epoch = row.epoch;
+        last = row.serial;
+        auto& slot = rows[last % Capacity];
+        if (slot.reason) emit(slot);
+        slot = row;
+        if (following) {
+            slot.trigger = trigger;
+            slot.reason = reason;
+            --following;
+        }
+        if (count < Capacity) ++count;
+    }
+
+    // Only override a single age-based removal. The check runs at render
+    // completion, when a new arrival can add a frame to the dequeue sample.
+    // No wait, timer, or dependency on optional DXGI statistics.
+    bool CanKeepReadyHead(uint64_t gen, uint64_t outputEpoch, uint64_t serial,
+        uint64_t head, size_t depth, size_t target, size_t capacity,
+        double ageMs, double periodMs, double cycleMs) const
+    {
+        if (gen != generation || outputEpoch != epoch || serial != last ||
+            count < Before + 1 || depth <= target || depth >= capacity ||
+            depth - target > 3 || !(periodMs > 0) ||
+            !(cycleMs > 0 && cycleMs < 1.5 * periodMs) ||
+            !(ageMs > 0 && ageMs <= (depth - 1 + 0.125) * periodMs))
+            return false;
+        const auto& current = rows[last % Capacity];
+        if (current.source + 1 != head || current.depth + 2 < depth ||
+            current.depth > depth || !(current.oldest > 0)) return false;
+        const auto& first = rows[(last - Before) % Capacity];
+        // Reject a growing backlog even when each individual gap is small.
+        if (current.oldest > first.oldest + 0.25 * periodMs ||
+            current.depth > first.depth + 1) return false;
+        double elapsed = 0;
+        for (size_t i = 0; i <= Before; ++i) {
+            const auto& row = rows[(last - i) % Capacity];
+            if (row.repeat || row.disjoint || row.bypass ||
+                row.source + i != current.source || !(row.oldest > 0) ||
+                row.depth > target + 2 || row.depth + 2 < depth) return false;
+            if (i == Before) break;
+            const auto& prev = rows[(last - i - 1) % Capacity];
+            if (!(row.gap > 0 && row.gap < 1.5 * periodMs)) return false;
+            if (row.stats && prev.stats &&
+                (row.refresh - prev.refresh != 1 || row.displayed - prev.displayed != 1))
+                return false;
+            elapsed += row.gap;
+        }
+        return elapsed >= (Before - 0.25) * periodMs &&
+               elapsed <= (Before + 0.25) * periodMs;
+    }
+
+    // One isolated slot timeout after steady one-to-one delivery. The
+    // existing steady-progress exception deliberately rejects any bypass.
+    // Here, only positive, paired display evidence can excuse the long gap.
+    // No future sample, retry, or deadline extension is needed. The bypass
+    // stays in history, so the very next decision cannot reuse this exception.
+    bool CanKeepAfterCoveredGap(uint64_t gen, uint64_t outputEpoch, uint64_t serial,
+        uint64_t head, size_t depth, size_t target, size_t capacity,
+        double ageMs, double thresholdMs, double periodMs, double cycleMs) const
+    {
+        if (gen != generation || outputEpoch != epoch || last != serial ||
+            count < Before + 1 || depth <= target || depth - target > 2 ||
+            capacity <= depth || capacity - depth < 2 ||
+            !(periodMs > 0 && cycleMs > 0 && cycleMs < periodMs) ||
+            !(ageMs >= thresholdMs && ageMs <= thresholdMs + periodMs / 8 &&
+              ageMs <= (depth + 0.125) * periodMs)) return false;
+        const auto& current = rows[last % Capacity];
+        if (!current.bypass || !current.slotTimeout || current.source + 1 != head ||
+            current.depth != depth || !(current.credit > 0) ||
+            !(current.gap >= 1.5 * periodMs && current.gap <= 3 * periodMs) ||
+            !(current.swap >= 0 && current.swap < periodMs) ||
+            !(current.oldest > 0 && current.oldest <= ageMs)) return false;
+        double priorElapsed = 0;
+        for (size_t i=0; i<=Before; ++i) {
+            const auto& r=rows[(last-i)%Capacity];
+            if (!r.stats || r.disjoint || r.repeat || r.source+i != current.source)
+                return false;
+            if (i && (r.bypass || r.depth > target+1 ||
+                !(r.oldest > 0 && r.oldest < thresholdMs))) return false;
+            if (i==Before) break;
+            const auto& prev=rows[(last-i-1)%Capacity];
+            const uint32_t advances=r.displayed-prev.displayed;
+            if (advances != r.refresh-prev.refresh || advances != r.sync-prev.sync ||
+                (i ? advances != 1 : (advances < 2 || advances > 3))) return false;
+            if (i) {
+                if (!(r.gap > 0 && r.gap < 1.5 * periodMs)) return false;
+                priorElapsed+=r.gap;
+            }
+        }
+        const auto& prior=rows[(last-1)%Capacity];
+        const auto& first=rows[(last-Before)%Capacity];
+        return prior.depth <= first.depth && prior.oldest <= first.oldest + 0.25 * periodMs &&
+            priorElapsed >= (Before-1.25)*periodMs && priorElapsed <= (Before-0.75)*periodMs;
+    }
+
+    void Resolve(uint64_t gen, uint64_t source, uint64_t serial, double total, double core)
+    {
+        auto& row = rows[serial % Capacity];
+        if (serial && row.generation == gen && row.source == source && row.serial == serial) {
+            row.gpu = total;
+            row.core = core;
+        }
+    }
+
+    // The ordinary gap throttle must never hide a subsequent recovery.
+    bool Mark(uint64_t gen, uint64_t serial, uint64_t nowMs, const char* cause, bool recovery)
+    {
+        if (!count || generation != gen || serial != last) return false;
+        auto& next = recovery ? nextRecovery : nextGap;
+        if (nowMs < next) return false;
+        next = nowMs + 2000;
+        if (!recovery && following) return false;
+        reason = cause;
+        trigger = last;
+        following = After;
+        for (size_t i = 0; i < count && i <= Before; ++i) {
+            auto& row = rows[(last - i) % Capacity];
+            if (!row.reason || recovery) {
+                row.trigger = last;
+                row.reason = cause;
+            }
+        }
+        return true;
+    }
+
+    template<class Emit>
+    void Flush(Emit emit)
+    {
+        for (size_t i = count; i > 0; --i) {
+            const auto& row = rows[(last - (i - 1)) % Capacity];
+            if (row.reason) emit(row);
+        }
+        *this = {};
+    }
+
+private:
+    std::array<Row, Capacity> rows{};
+    size_t count = 0, following = 0;
+    uint64_t last = 0, generation = 0, epoch = 0, trigger = 0;
+    uint64_t nextGap = 0, nextRecovery = 0;
+    const char* reason = nullptr;
+};

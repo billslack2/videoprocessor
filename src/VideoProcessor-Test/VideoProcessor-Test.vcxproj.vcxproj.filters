@@ -175,6 +175,7 @@
   <ItemGroup><ClCompile Include="LocalBoundaryRefinementTests.cpp"><Filter>Source Files</Filter></ClCompile></ItemGroup>
   <ItemGroup><ClCompile Include="SparseEntryEpisodeRecoveryTests.cpp"><Filter>Source Files</Filter></ClCompile></ItemGroup>
   <ItemGroup><ClCompile Include="ActivePictureMeasurementCacheTests.cpp"><Filter>Source Files</Filter></ClCompile></ItemGroup>
+  <ItemGroup><ClCompile Include="AnalysisRowTests.cpp"><Filter>Source Files</Filter></ClCompile></ItemGroup>
   <ItemGroup>
     <ClCompile Include="OutputOsdTelemetryCacheTests.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="HdrStatusTests.cpp"><Filter>Source Files</Filter></ClCompile>

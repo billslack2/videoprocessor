@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstddef>
 #include <cstdlib>
 #include <limits>
@@ -105,8 +106,53 @@ namespace AlphaQueuePolicy
 		return desired;
 	}
 
+	// Capture timing is independent of the chosen output mode.
+	inline bool CaptureFlipSource(bool progressive, double hz)
+	{
+		return progressive && std::isfinite(hz) && hz >= 1.0;
+	}
+
+	// A matched progressive stream can spend its reserve when the hardware
+	// presenter has space. Startup still primes the entire configured target.
+	// The display clock separately decides whether a source timestamp is due.
+	inline bool MatchedFlipSlot(bool slot, bool progressive, double sourceHz, double displayHz)
+	{
+		// Preserve the previous 0.12 Hz at 60 Hz as a relative margin.
+		// This only selects one-to-one vs conversion, never the source rate.
+		return slot && CaptureFlipSource(progressive, sourceHz) &&
+			std::isfinite(displayHz) && std::abs(displayHz-sourceHz) <= sourceHz * 0.002;
+	}
+
+	// Only startup must stock both stages. The capacity is a hard user
+	// limit even if it leaves less room than the requested combined prime.
+	inline size_t StartupStock(size_t steady, size_t preroll, size_t flipDepth, size_t capacity)
+	{
+		const size_t target = ClampDesiredDepthToCapacity(steady, capacity);
+		if (!flipDepth) return target;
+		const size_t reserve = ClampDesiredDepthToCapacity(std::max(steady, preroll), capacity);
+		return reserve + std::min(flipDepth, HardCapacity(capacity) - reserve);
+	}
+
+	// The first few source dequeues transfer the extra stock into DXGI.
+	// Do not mistake those same sources for stale backlog during that transfer.
+	inline size_t TransferTarget(size_t steady, size_t stock, size_t capacity)
+	{
+		return ClampDesiredDepthToCapacity(std::max(steady, stock), capacity);
+	}
+
+	// A verified slot on a healthy, rate-matched flip chain already accounts
+	// for the queued presents. The estimated tail also includes refresh phase,
+	// so waiting on its fractional lead a second time starves that same FIFO.
+	// Keep the software clamp for a full extra interval of unverified lead.
+	inline bool HardwarePacesFlip(bool credit, bool healthy, bool mixing,
+		double sourceHz, double displayHz, double leadNs)
+	{
+		return healthy && !mixing && MatchedFlipSlot(credit, true, sourceHz, displayHz) &&
+			leadNs >= 0.0 && leadNs < 1.0e9 / displayHz;
+	}
+
 	inline bool CanDequeue(size_t queueDepth, size_t desiredDepth,
-		bool startupPrefillPending)
+		bool startupPrefillPending, bool flipSlot = false)
 	{
 		if (queueDepth == 0)
 			return false;
@@ -114,7 +160,7 @@ namespace AlphaQueuePolicy
 		const size_t desired = NormalizeDesiredDepth(desiredDepth);
 		return startupPrefillPending ?
 			queueDepth >= desired :
-			queueDepth > HealthyLowWater(desired);
+			flipSlot || queueDepth > HealthyLowWater(desired);
 	}
 
 	inline size_t ConversionPreparationDepth(size_t queueDepth,
@@ -125,9 +171,9 @@ namespace AlphaQueuePolicy
 
 	inline bool CanDequeuePrepared(size_t queueDepth, size_t desiredDepth,
 		bool startupPrefillPending, bool requiresConversion,
-		bool converted, bool conversionFailed)
+		bool converted, bool conversionFailed, bool flipSlot = false)
 	{
-		return CanDequeue(queueDepth, desiredDepth, startupPrefillPending) &&
+		return CanDequeue(queueDepth, desiredDepth, startupPrefillPending, flipSlot) &&
 			(!requiresConversion || converted || conversionFailed);
 	}
 
@@ -165,6 +211,24 @@ namespace AlphaQueuePolicy
 			return false;
 		return renderCycleMs >= RenderStallThresholdMs(frameRateHz) ||
 			oldestQueuedAgeMs >= StaleBacklogAgeThresholdMs(frameRateHz, desiredDepth);
+	}
+
+	// Inspect all heads at one fixed observation time. A single old entry
+	// cannot authorize discarding newer ones. True stalls retain the full
+	// flush, including the existing cancellation of pending repeats.
+	template<class Queue, class AgeMs>
+	size_t RecoveryDropCount(const Queue& queue, size_t target,
+		double cycleMs, double hz, AgeMs ageMs)
+	{
+		target = NormalizeDesiredDepth(target);
+		if (queue.size() <= target) return 0;
+		const size_t excess = queue.size() - target;
+		if (cycleMs >= RenderStallThresholdMs(hz)) return excess;
+		size_t n = 0;
+		while (n < excess && !queue[n].cadenceRepeat &&
+			ShouldRecoverBacklog(queue.size() - n, target, ageMs(queue[n]), cycleMs, hz))
+			++n;
+		return n;
 	}
 
 	inline bool TryParsePositiveSize(const std::string& value, size_t& parsedValue)

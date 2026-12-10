@@ -38,6 +38,22 @@ namespace Tests
             Assert::IsTrue(clock.ScheduleSerial() > newRate);
         }
 
+        TEST_METHOD(CaptureGateKeepsRepeatSlotsAndAllowsLateSourceRetirement)
+        {
+            DisplayVsyncClock clock;
+            clock.BeginSource(0,0,1,60,true);
+            clock.Submitted();
+            Assert::AreEqual<int64_t>(0,clock.CaptureWaitNs(500,100,true,1.0/24));
+            Assert::AreEqual<int64_t>(400,clock.CaptureWaitNs(500,100,false,1.0/24));
+            clock.Submitted();
+            clock.Submitted();
+            Assert::AreEqual<int64_t>(400,clock.CaptureWaitNs(500,100,true,1.0/24));
+            clock.BeginSource(0,0,2,50,true);
+            for (int i=0;i<6;++i) clock.Submitted();
+            Assert::AreEqual<int64_t>(0,clock.CaptureWaitNs(100,500,true,5.0/60));
+            Assert::IsTrue(clock.CanRetireBefore(6.0/60));
+        }
+
         TEST_METHOD(FilmOn120HzRepeatsFourTimesBetweenSources)
         {
             DisplayVsyncClock clock;

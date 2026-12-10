@@ -2,6 +2,8 @@
 
 #include <ConfigEditorCore.h>
 #include <ConfigFile.h>
+#include <PresentationConfig.h>
+#include <MainConfigSchema.h>
 #include <ConfigurationIdentity.h>
 #include <ConfigurationApplyPolicy.h>
 #include <ConfigurationRpcProtocol.h>
@@ -72,6 +74,58 @@ namespace VideoProcessorTest
                 static_cast<int>(ConfigurationApplyPolicy::ClassifyChange({"general", "present_every_vsync"}, false)));
             Assert::AreEqual(static_cast<int>(Action::SaveOnly),
                 static_cast<int>(ConfigurationApplyPolicy::ClassifyChange({"general", "present_every_vsync"}, true)));
+            DeleteFileW(path.c_str());
+        }
+
+        TEST_METHOD(VpSchedulingFileOnlyBoundsAndRestart)
+        {
+            const auto path=MakeTemporaryConfigPath(L"vps");
+            WriteBytes(path,"[general]\nrenderer: VP Renderer\n# scheduling test\n"
+                "[vprenderer.primary]\nquality: high\n[queue.Normal]\nqueue_size: 8\ntarget_frames: 4\n");
+            std::wstring error;
+            ConfigEditorCore::ConfigDocument doc;
+            Assert::IsTrue(doc.Load(path,error));
+            using ConfigurationApplyPolicy::Action;
+            for(const auto* key:{"vp_render_mmcss","vp_gpu_priority","vp_conversion_above_normal","vp_capture_mmcss"}) {
+                Assert::AreEqual(int(Action::RestartRenderer),int(ConfigurationApplyPolicy::ClassifyChange({"general",key},false)));
+                Assert::AreEqual(int(Action::SaveOnly),int(ConfigurationApplyPolicy::ClassifyChange({"general",key},true)));
+                const bool flag=std::string(key)=="vp_conversion_above_normal" || std::string(key)=="vp_capture_mmcss";
+                for(const auto* invalid:{"3","-1","/1","1.5","bad"}) {
+                    doc.SetKnown("general",key,invalid);
+                    const std::string why=std::string("Unexpectedly accepted ")+key+"="+invalid;
+                    Assert::IsFalse(ConfigEditorCore::ValidateCandidate(doc,error),
+                        std::wstring(why.begin(),why.end()).c_str());
+                }
+                doc.SetKnown("general",key,flag?"true":"2");
+                Assert::IsTrue(ConfigEditorCore::ValidateCandidate(doc,error),error.c_str());
+            }
+            ConfigEditorCore::SaveResult saved;
+            Assert::IsTrue(ConfigEditorCore::SaveSafely(doc,saved,error),error.c_str());
+            Assert::IsTrue(ReadBytes(path).find("# scheduling test")!=std::string::npos);
+            DeleteFileW(path.c_str());
+        }
+
+        TEST_METHOD(VpSchedulingReadsIndependentSettingsAndDefaultsOff)
+        {
+            ConfigFile cfg;
+            auto s=PresentationConfig::ReadScheduling(cfg);
+            Assert::IsTrue(!s.playback && !s.gpu && !s.capture && !s.conversion);
+            const auto path=MakeTemporaryConfigPath(L"vps");
+            const int n=WideCharToMultiByte(CP_ACP,0,path.c_str(),int(path.size()),nullptr,0,nullptr,nullptr);
+            Assert::IsTrue(n>0);
+            std::string file(n,'\0');
+            WideCharToMultiByte(CP_ACP,0,path.c_str(),int(path.size()),&file[0],n,nullptr,nullptr);
+            for(int level=0;level<=2;++level) {
+                WriteBytes(path,std::string("[general]\nrenderer: VP Renderer\nvp_render_mmcss: ")+std::to_string(level)+
+                    "\nvp_gpu_priority: "+std::to_string(2-level)+"\nvp_capture_mmcss: false\nvp_conversion_above_normal: true\n"
+                    "[vprenderer.primary]\nquality: high\n[queue.Normal]\nqueue_size: 8\ntarget_frames: 4\n");
+                Assert::IsTrue(cfg.Load(file,ConfigFile::ReadPolicy::Fresh));
+                std::string error;
+                Assert::IsTrue(MainConfigSchema::Validate(cfg,error));
+                Assert::IsTrue(PresentationConfig::Validate(cfg,error));
+                s=PresentationConfig::ReadScheduling(cfg);
+                Assert::IsTrue(s.playback==level && s.gpu==2-level && !s.capture && s.conversion);
+            }
             DeleteFileW(path.c_str());
         }
 

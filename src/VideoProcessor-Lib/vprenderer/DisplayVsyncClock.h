@@ -5,6 +5,38 @@
 #include <cstdint>
 #include <limits>
 
+// Map the hardware timestamp timeline to QPC once per continuous source.
+// Arrival jitter and swapchain credits never change the timeline's slope.
+class CaptureDeliveryClock
+{
+public:
+    void Reset() { *this = {}; }
+    int64_t DeadlineNs(uint64_t generation, uint64_t epoch, int64_t pts,
+        int64_t frequency, int64_t callbackNs, double hz, size_t reserve, bool discontinuity)
+    {
+        if (frequency <= 0 || callbackNs <= 0 || pts < 0 || !std::isfinite(hz) || hz < 1.0) {
+            Reset();
+            return 0;
+        }
+        const double elapsed = (double(pts) - double(originPts)) * 1.0e9 / frequency;
+        if (!originNs || generation != source || epoch != output || discontinuity ||
+            frequency != scale || pts < previous || std::abs(elapsed - (callbackNs-originNs)) > 5.0e8)
+        {
+            source = generation;
+            output = epoch;
+            originPts = pts;
+            scale = frequency;
+            originNs = callbackNs;
+        }
+        previous = pts;
+        return originNs + std::llround((double(pts)-double(originPts))*1.0e9/frequency +
+            reserve * 1.0e9 / hz);
+    }
+private:
+    uint64_t source = 0, output = 0;
+    int64_t originPts = 0, previous = 0, originNs = 0, scale = 0;
+};
+
 // Render-thread-only next-unsubmitted-slot estimate, not scanout confirmation.
 // Present(1) supplies bounded FIFO backpressure; this class never sleeps.
 // Elapsed time only retires overdue slots after a stall. Source speed is unchanged.
@@ -91,6 +123,13 @@ public:
     bool SourceDue(double pts) const
     {
         return !Active() || (std::isfinite(pts) && pts <= SourcePts() + DecisionBandSeconds());
+    }
+    // A conversion slot before the next source PTS must remain available
+    // for a repeat. Only wait on capture time for a source-bearing slot.
+    int64_t CaptureWaitNs(int64_t deadline, int64_t now, bool conversion, double pts) const
+    {
+        if (deadline <= now || (conversion && !SourceDue(pts))) return 0;
+        return deadline - now;
     }
     bool CanRetireBefore(double nextPts) const
     {

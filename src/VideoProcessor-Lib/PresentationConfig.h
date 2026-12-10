@@ -7,11 +7,26 @@ namespace PresentationConfig
 {
     constexpr int DefaultDepth = 2;
     constexpr int MaximumDepth = 8;
+    // NormalizeName also strips command-line prefixes. A file value like
+    // -1 must never silently opt a driver callback into priority changes.
+    inline ConfigSchema::KeyRule SchedulingSwitch(const char* key)
+    {
+        auto rule = ConfigSchema::Boolean(key);
+        rule.validator = [valid=rule.validator](const std::string& text) {
+            const auto value = ConfigFile::Trim(text);
+            return !value.empty() && value[0] != '-' && value[0] != '/' && valid(value);
+        };
+        return rule;
+    }
     inline bool Validate(const ConfigFile& config, std::string& error)
     {
         const std::vector<ConfigSchema::KeyRule> rules = {
             ConfigSchema::Boolean("present_every_vsync"),
-            ConfigSchema::Integer("presentation_queue_depth", 1, MaximumDepth)
+            ConfigSchema::Integer("presentation_queue_depth", 1, MaximumDepth),
+            ConfigSchema::Integer("vp_render_mmcss", 0, 2),
+            PresentationConfig::SchedulingSwitch("vp_capture_mmcss"),
+            PresentationConfig::SchedulingSwitch("vp_conversion_above_normal"),
+            ConfigSchema::Integer("vp_gpu_priority", 0, 2)
         };
         // Validate only owned fields here; other owners validate their fields.
         for (const auto& rule : rules) {
@@ -22,6 +37,31 @@ namespace PresentationConfig
             }
         }
         return true;
+    }
+    // File-only trial settings. Absent keys preserve the existing scheduling.
+    struct Scheduling {
+        int playback = 0, gpu = 0;
+        bool capture = false, conversion = false;
+    };
+    inline Scheduling ReadScheduling(const ConfigFile& config)
+    {
+        Scheduling s;
+        const auto level = [&](const char* key) {
+            std::string text;
+            return config.TryGetString("general", key, text) &&
+                ConfigSchema::Integer(key, 0, 2).validator(text) ? std::stoi(text) : 0;
+        };
+        s.playback = level("vp_render_mmcss");
+        s.gpu = level("vp_gpu_priority");
+        const auto enabled = [&](const char* key) {
+            std::string text;
+            bool value = false;
+            return config.TryGetString("general",key,text) && SchedulingSwitch(key).validator(text) &&
+                config.TryGetBool("general",key,value) && value;
+        };
+        s.capture = enabled("vp_capture_mmcss");
+        s.conversion = enabled("vp_conversion_above_normal");
+        return s;
     }
     inline int Depth(const ConfigFile& config)
     {
