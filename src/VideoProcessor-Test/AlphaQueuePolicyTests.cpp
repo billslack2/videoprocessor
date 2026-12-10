@@ -591,6 +591,40 @@ namespace Tests
             }
         }
 
+        TEST_METHOD(OneVerifiedRepeatProtects383876OnlyOnceAtTheAgeBoundary)
+        {
+            const double period=16.683;
+            const double gaps[]={15.618,17.963,16.067,18.280,10.912,16.644,21.582};
+            const double ages[]={87.135,86.857,87.146,78.805,-1,78.573,95.380};
+            for(int fault=0;fault<=10;++fault) {
+                AlphaRecoveryHistory h;
+                for(unsigned i=0;i<7;++i) {
+                    AlphaRecoveryHistory::Row r{};
+                    r.generation=1; r.epoch=4; r.serial=383870+i;
+                    r.source=r.serial-(i>=4 ? 1 : 0); r.repeat=i==4;
+                    r.depth=r.repeat ? 0 : i==6 ? 6 : 5;
+                    r.gap=gaps[i]; r.oldest=ages[i]; r.stats=true;
+                    r.displayed=383867+i; r.refresh=4925678+i;
+                    if(i==3) {
+                        if(fault==1) r.stats=false;
+                        if(fault==2) r.disjoint=true;
+                        if(fault==3) ++r.refresh;
+                        if(fault==4) r.repeat=true;
+                        if(fault==5) r.slotTimeout=true;
+                        if(fault==6) ++r.source;
+                    }
+                    h.Push(r,[](const AlphaRecoveryHistory::Row&){});
+                }
+                const auto attempt=[&] {
+                    return h.KeepAfterRepeat(1,fault==7 ? 5 : 4,383876,383876,7,4,
+                        fault==8 ? 7 : 8,fault==9 ? 103.0 : 100.403,100,period,
+                        fault==10 ? 50.0 : 5.021);
+                };
+                Assert::AreEqual(fault==0,attempt());
+                Assert::IsFalse(attempt());
+            }
+        }
+
         TEST_METHOD(ReadyHeadSurvivesLiveTv134430WithoutDelayingSubmissions)
         {
             using namespace AlphaQueuePolicy;

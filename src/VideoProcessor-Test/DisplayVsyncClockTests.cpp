@@ -11,6 +11,163 @@ namespace Tests
     TEST_CLASS(DisplayVsyncClockTests)
     {
     public:
+        TEST_METHOD(HealthyMatchedRatesUseOneSlotDespiteCaptureJitter)
+        {
+            for (double hz : { 24000.0/1001, 24.0, 25.0, 30.0, 50.0, 60000.0/1001, 60.0, 120.0, 144.0, 240.0 }) {
+                DisplayVsyncClock clock;
+                clock.BeginSource(100,0,1,hz,false,1e-6,1,hz);
+                Assert::IsTrue(clock.Cadence().Kind()==ProgressiveCadence::Mode::Matched);
+                clock.Submitted();
+                for (uint64_t n=1; n<1000; ++n) {
+                    const double jitter = n%11 == 1 ? (std::min)(0.003312645,0.8/hz) :
+                                          n%11 == 5 ? 0.51/hz : 0;
+                    const double pts=100+n/hz+jitter;
+                    Assert::IsTrue(clock.SourceDue(pts,n+1));
+                    Assert::IsFalse(ShouldPresentDisplayRepeat(clock,true,false,pts,n+1));
+                    Assert::IsFalse(clock.CanRetireBefore(100+(n+1)/hz,n+2));
+                    clock.BeginSource(pts,clock.DeadlineNs(),1,hz,false,1e-6,n+1,hz);
+                    Assert::IsTrue(clock.SourceDue(pts,n+1));
+                    clock.Submitted();
+                }
+            }
+        }
+
+        TEST_METHOD(ProgressiveSlotsDistributeFractionalCadenceAndReuseIntegerOutputs)
+        {
+            for (const auto rates : {std::make_pair(24000./1001,120000./1001),
+                     std::make_pair(25.,50.),std::make_pair(30.,120.),
+                     std::make_pair(24000./1001,60000./1001),std::make_pair(24.,60.),
+                     std::make_pair(25.,60.),std::make_pair(24000./1001,60.)}) {
+                const double input=rates.first, output=rates.second;
+                DisplayVsyncClock clock;
+                clock.BeginSource(0,0,3,output,false,0,1,input);
+                Assert::IsTrue(clock.Cadence().Kind()==(std::abs(output/input-std::round(output/input))<1e-6 ?
+                    ProgressiveCadence::Mode::Integer : ProgressiveCadence::Mode::Fractional));
+                uint64_t slot=0;
+                for (uint64_t n=1;n<=2400;++n) {
+                    clock.Submitted(); ++slot;
+                    const double pts=n/input+(n%2 ? 0.0002 : -0.0002);
+                    const uint64_t wanted=static_cast<uint64_t>(std::floor(n*output/input+0.5000001));
+                    while (slot<wanted) {
+                        Assert::IsFalse(clock.SourceDue(pts,n+1));
+                        Assert::IsTrue(ShouldPresentDisplayRepeat(clock,true,false,pts,n+1));
+                        Assert::AreEqual<int64_t>(0,clock.CaptureWaitNs(900,100,true,pts,n+1));
+                        clock.Submitted(); ++slot;
+                    }
+                    Assert::IsTrue(clock.SourceDue(pts,n+1));
+                    clock.BeginSource(pts,clock.DeadlineNs(),3,output,false,0,n+1,input);
+                    Assert::IsTrue(clock.SourceDue(pts,n+1));
+                }
+            }
+        }
+
+        TEST_METHOD(FasterSourceOnlyRetiresWhenSuccessorOwnsTheSlot)
+        {
+            for (const double display : {24., 50.}) {
+                DisplayVsyncClock clock;
+                clock.BeginSource(0,0,7,display,false,0,1,60.);
+                clock.Submitted();
+                uint64_t n=1;
+                for (uint64_t slot=1;slot<=600;++slot) {
+                    while (clock.CanRetireBefore((n+1)/60.,n+2)) ++n;
+                    Assert::IsTrue(clock.SourceDue(n/60.,n+1));
+                    Assert::AreEqual<uint64_t>(slot,static_cast<uint64_t>(std::floor(n*display/60.+0.5000001)));
+                    clock.BeginSource(n/60.,clock.DeadlineNs(),7,display,false,0,n+1,60.);
+                    clock.Submitted(); ++n;
+                }
+                Assert::IsTrue(n>600);
+            }
+        }
+
+        TEST_METHOD(SustainedDriftCorrectsBothWaysWithoutReplayingTimingQueries)
+        {
+            for (double input : {59.94,60.06}) {
+                DisplayVsyncClock clock;
+                clock.BeginSource(0,0,1,60.,false,0,1,60.);
+                clock.Submitted();
+                uint64_t n=1;
+                int repeats=0, drops=0;
+                for (int slot=1;slot<=60000;++slot) {
+                    if (clock.CanRetireBefore((n+1)/input,n+2)) { ++drops; ++n; }
+                    const bool due=clock.SourceDue(n/input,n+1);
+                    if (due) {
+                        clock.BeginSource(n/input,clock.DeadlineNs(),1,60.,false,0,n+1,60.);
+                        if (!clock.SourceDue(n/input,n+1)) Assert::Fail(L"Admission changed on dequeue");
+                        ++n;
+                    } else ++repeats;
+                    clock.Submitted();
+                }
+                Assert::AreEqual(input<60 ? 60 : 0,repeats);
+                Assert::AreEqual(input>60 ? 60 : 0,drops);
+            }
+        }
+
+        TEST_METHOD(FourHoursUseQualifiedMonitorRateWithoutAccumulatingStartupError)
+        {
+            constexpr double nominal = 60000.0/1001, display = 59.941000;
+            for (const double input : { display, 59.941221, 59.940779 }) {
+                DisplayVsyncClock clock;
+                clock.BeginSource(0,0,1,nominal,false,0,1,nominal);
+                const auto serial = clock.ScheduleSerial();
+                clock.Submitted();
+                uint64_t n = 1;
+                int repeats = 0, drops = 0;
+                const auto pts = [input](uint64_t i) {
+                    return i/input + (i%101 == 4 ? 0.003312645 : i%101 == 37 ? 0.008287 : 0.0);
+                };
+                for (int slot=1;slot<=int(4*3600*display);++slot) {
+                    if (clock.CanRetireBefore(pts(n+1),n+2)) { ++drops; ++n; }
+                    if (clock.SourceDue(pts(n),n+1)) {
+                        const double hz = slot < 1800 ? nominal : display;
+                        const auto deadline = clock.DeadlineNs();
+                        clock.BeginSource(pts(n),deadline,1,hz,false,0,n+1,nominal);
+                        if (clock.DeadlineNs()!=deadline || !clock.SourceDue(pts(n),n+1))
+                            Assert::Fail(L"Rate refinement changed the current slot");
+                        ++n;
+                    } else ++repeats;
+                    clock.Submitted();
+                }
+                Assert::AreEqual(serial,clock.ScheduleSerial());
+                Assert::AreEqual(input<display ? 3 : 0,repeats);
+                Assert::AreEqual(input>display ? 3 : 0,drops);
+            }
+        }
+
+        TEST_METHOD(MatchedQueueTrimCannotForceAnImmediateCompensatingRepeat)
+        {
+            DisplayVsyncClock clock;
+            clock.BeginSource(0,0,1,60,false,0,1,60);
+            clock.Submitted();
+            const auto serial = clock.ScheduleSerial();
+            Assert::IsFalse(ShouldPresentDisplayRepeat(clock,true,false,2./60,3));
+            clock.BeginSource(2./60,clock.DeadlineNs(),1,60,false,0,3,60);
+            Assert::IsTrue(clock.ScheduleSerial()>serial);
+            clock.Submitted();
+            Assert::IsTrue(clock.SourceDue(3./60,4));
+        }
+
+        TEST_METHOD(ProgressiveCadenceResetsAndDoesNotReplaceTemporalTiming)
+        {
+            DisplayVsyncClock c;
+            c.BeginSource(0,0,1,120.,false,0,1,24.);
+            c.Submitted();
+            Assert::IsFalse(c.SourceDue(1./24,2));
+            Assert::IsTrue(ShouldPresentDisplayRepeat(c,false,false,NAN));
+            Assert::IsFalse(c.SourceDue(NAN,2));
+            c.BeginSource(2,10000,2,50.,true,0,100,50.);
+            Assert::IsTrue(c.SourceDue(2.,100));
+            Assert::IsTrue(c.Cadence().Kind()==ProgressiveCadence::Mode::Matched);
+            c.Submitted();
+            c.SkipMissed(210000000);
+            Assert::IsFalse(c.CanRetireBefore(2.04,102));
+            c.BeginSource(2.02,210000000,2,50.,false);
+            Assert::IsFalse(c.Cadence().Active());
+            Assert::IsFalse(c.SourceDue(2.04));
+            c.Reset();
+            Assert::IsFalse(c.Active());
+            Assert::IsFalse(c.Cadence().Active());
+        }
+
         TEST_METHOD(ScheduleIdentityChangesOnlyWhenTimingIsReanchored)
         {
             DisplayVsyncClock clock;

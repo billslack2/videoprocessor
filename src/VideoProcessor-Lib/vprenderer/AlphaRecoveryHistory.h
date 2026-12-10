@@ -85,6 +85,46 @@ public:
                elapsed <= (Before + 0.25) * periodMs;
     }
 
+    // A single repeat spends a refresh without draining the capture queue.
+    // Protect at most one borderline head once distinct frames are advancing
+    // again. Never carry this allowance across a reset, a stall or a full FIFO.
+    bool KeepAfterRepeat(uint64_t gen, uint64_t outputEpoch, uint64_t serial,
+        uint64_t head, size_t depth, size_t target, size_t capacity,
+        double ageMs, double thresholdMs, double periodMs, double cycleMs)
+    {
+        if (gen != generation || outputEpoch != epoch || last != serial ||
+            count < Before + 1 || depth <= target || depth >= capacity ||
+            depth - target > 3 || !(cycleMs > 0 && cycleMs < periodMs) ||
+            !(ageMs >= thresholdMs && ageMs <= thresholdMs + periodMs / 8 &&
+              ageMs <= (depth - 1 + 0.125) * periodMs)) return false;
+        const auto& current = rows[last % Capacity];
+        const auto& first = rows[(last - Before) % Capacity];
+        if (current.source + 1 != head || first.repeat || current.depth > first.depth + 1 ||
+            current.depth > depth || current.depth + 1 < depth ||
+            current.oldest > first.oldest + 1.125 * periodMs) return false;
+        uint64_t repeated = 0;
+        double elapsed = 0;
+        for (size_t i = 0; i <= Before; ++i) {
+            const auto& row = rows[(last - i) % Capacity];
+            if (!row.stats || row.disjoint || row.bypass || row.slotTimeout) return false;
+            if (row.repeat) {
+                if (i < 2 || repeated || row.serial == protectedRepeat) return false;
+                repeated = row.serial;
+            } else if (!(row.oldest > 0 && row.oldest < thresholdMs) ||
+                       row.depth > target + 2 || row.depth + 2 < depth) return false;
+            if (i == Before) break;
+            const auto& prev = rows[(last - i - 1) % Capacity];
+            if (row.source != prev.source + (row.repeat ? 0 : 1) ||
+                row.refresh - prev.refresh != 1 || row.displayed - prev.displayed != 1 ||
+                !(row.gap > 0 && row.gap < 1.5 * periodMs)) return false;
+            elapsed += row.gap;
+        }
+        if (!repeated || elapsed < (Before - 0.25) * periodMs ||
+            elapsed > (Before + 0.25) * periodMs) return false;
+        protectedRepeat = repeated;
+        return true;
+    }
+
     // One isolated slot timeout after steady one-to-one delivery. The
     // existing steady-progress exception deliberately rejects any bypass.
     // Here, only positive, paired display evidence can excuse the long gap.
@@ -173,6 +213,6 @@ private:
     std::array<Row, Capacity> rows{};
     size_t count = 0, following = 0;
     uint64_t last = 0, generation = 0, epoch = 0, trigger = 0;
-    uint64_t nextGap = 0, nextRecovery = 0;
+    uint64_t nextGap = 0, nextRecovery = 0, protectedRepeat = 0;
     const char* reason = nullptr;
 };
