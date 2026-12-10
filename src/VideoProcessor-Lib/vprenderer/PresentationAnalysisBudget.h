@@ -3,9 +3,8 @@
 #include <cmath>
 #include <cstdint>
 
-// Uses observed display phase only to admit optional analysis. Never waits,
-// changes source PTS, or advances a crop decision. A ticket has a fixed deadline:
-// missing it cannot roll work forward into another display interval.
+// Bound optional lookahead against the previous local submission and measured
+// mandatory work. A ticket never delays video or changes media timestamps.
 class PresentationAnalysisBudget {
 public:
     struct Ticket {
@@ -18,6 +17,17 @@ public:
         bool phaseKnown=false;
         bool skippedBoundary=false;
     };
+    void ObserveSubmission(uint64_t generation, int64_t submit, int64_t completed,
+        int64_t frequency, double captureHz, double targetHz, double mandatoryWorkMs)
+    {
+        // A blocked Present spends the same slot budget as the draw. Do not
+        // turn a missed deadline into an extra frame of optional analysis.
+        const double hz = std::isfinite(captureHz) && captureHz > targetHz ? captureHz : targetHz;
+        const bool valid = frequency > 0 && submit > 0 && completed >= submit &&
+            std::isfinite(targetHz) && targetHz >= 10 && targetHz <= 360;
+        const double spent = valid ? double(completed-submit)*1000.0/frequency : 0;
+        Observe(generation, submit, completed, frequency, hz, valid, mandatoryWorkMs+spent);
+    }
     void Observe(uint64_t generation, int64_t sync, int64_t now, int64_t frequency,
         double hz, bool stable, double presentationWorkMs) {
         if (generation != epoch) { reserveMs=2.0; mandatoryMs=0.0; epoch=generation; }
@@ -26,7 +36,7 @@ public:
             reserveMs=(std::max)(2.0,(std::max)(presentationWorkMs*1.25,reserveMs*0.95));
         }
         syncQpc=0;
-        if (!stable || frequency<=0 || sync<=0 || sync>now || !std::isfinite(hz) || hz<10 || hz>240) return;
+        if (!stable || frequency<=0 || sync<=0 || sync>now || !std::isfinite(hz) || hz<10 || hz>360) return;
         const double period=double(frequency)/hz;
         if (double(now-sync)>period*4) return;
         syncQpc=sync; frequencyQpc=frequency; periodQpc=period;
@@ -45,7 +55,7 @@ public:
             ticket.nextBoundaryLeadMs=(periodQpc-std::fmod(elapsed,periodQpc))*1000.0/frequency;
             ticket.targetLeadMs=ticket.nextBoundaryLeadMs;
             // If measured mandatory preparation/rendering cannot reach the
-            // immediate vblank even without optional work, the following
+            // immediate budget boundary even without optional work, the following
             // boundary is the earliest attainable target. A safety reserve
             // alone never moves a presentation to another boundary.
             if (mandatoryMs>=periodMs) {

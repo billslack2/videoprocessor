@@ -114,7 +114,7 @@ public:
         shown.Subtract(baseline);
         const auto rows = StatsOverlayWindow::BuildStatsRows(shown);
         for (auto label : {L"Input frames:", L"Render dropped:", L"Capture missed:",
-            L"- Overflow:", L"- Recovery:", L"Submit gaps:", L"2-refresh gaps:", L"Frame repeats:"})
+            L"- Overflow:", L"- Recovery:", L"Submit gaps:", L"Frame repeats:"})
             Assert::AreEqual(L"0", Find(rows, label).value.c_str());
         Assert::AreEqual(uint64_t(0), shown.sceneDetectCorrectionRepeats);
         Assert::AreEqual(uint64_t(34), raw.queueDroppedFrames);
@@ -143,7 +143,26 @@ public:
         }));
         stats.flipActive = true;
         rows = StatsOverlayWindow::BuildStatsRows(stats);
-        Assert::AreEqual(L"2 (DXGI unavailable)", Find(rows, L"2-refresh gaps:").value.c_str());
+        for (bool available : {false,true}) {
+            stats.statsAvailable = available;
+            rows = StatsOverlayWindow::BuildStatsRows(stats);
+            Assert::IsTrue(std::none_of(rows.begin(),rows.end(),[](const auto& row) {
+                return row.label == L"2-refresh gaps:";
+            }));
+            Assert::AreEqual(L"0", Find(rows, L"Frame repeats:").value.c_str());
+        }
+        VerifyNative(stats);
+    }
+    TEST_METHOD(SwapchainLatencyIsExplicitlyAnEstimate)
+    {
+        auto stats=Example(true);
+        stats.isAlphaRenderer=true;
+        stats.presentationTargetTimingKnown=true;
+        stats.captureToPresentationTargetMs=75;
+        stats.presentationTargetLeadMs=6;
+        const auto rows=StatsOverlayWindow::BuildStatsRows(stats);
+        Assert::AreEqual(L"~75 ms (DXGI)",Find(rows,L"Delay:").value.c_str());
+        Assert::AreEqual(L"~6 ms (DXGI)",Find(rows,L"- Present:").value.c_str());
         VerifyNative(stats);
     }
     TEST_METHOD(CaptureUnderDeliveryIsVisibleSeparatelyFromRendererDrops)

@@ -70,15 +70,11 @@ public:
         double elapsed = 0;
         for (size_t i = 0; i <= Before; ++i) {
             const auto& row = rows[(last - i) % Capacity];
-            if (row.repeat || row.disjoint || row.bypass ||
+            if (row.repeat || row.slotTimeout || row.bypass ||
                 row.source + i != current.source || !(row.oldest > 0) ||
                 row.depth > target + 2 || row.depth + 2 < depth) return false;
             if (i == Before) break;
-            const auto& prev = rows[(last - i - 1) % Capacity];
             if (!(row.gap > 0 && row.gap < 1.5 * periodMs)) return false;
-            if (row.stats && prev.stats &&
-                (row.refresh - prev.refresh != 1 || row.displayed - prev.displayed != 1))
-                return false;
             elapsed += row.gap;
         }
         return elapsed >= (Before - 0.25) * periodMs &&
@@ -106,7 +102,7 @@ public:
         double elapsed = 0;
         for (size_t i = 0; i <= Before; ++i) {
             const auto& row = rows[(last - i) % Capacity];
-            if (!row.stats || row.disjoint || row.bypass || row.slotTimeout) return false;
+            if (row.bypass || row.slotTimeout || !(row.swap >= 0 && row.swap < periodMs)) return false;
             if (row.repeat) {
                 if (i < 2 || repeated || row.serial == protectedRepeat) return false;
                 repeated = row.serial;
@@ -115,7 +111,6 @@ public:
             if (i == Before) break;
             const auto& prev = rows[(last - i - 1) % Capacity];
             if (row.source != prev.source + (row.repeat ? 0 : 1) ||
-                row.refresh - prev.refresh != 1 || row.displayed - prev.displayed != 1 ||
                 !(row.gap > 0 && row.gap < 1.5 * periodMs)) return false;
             elapsed += row.gap;
         }
@@ -127,7 +122,8 @@ public:
 
     // One isolated slot timeout after steady one-to-one delivery. The
     // existing steady-progress exception deliberately rejects any bypass.
-    // Here, only positive, paired display evidence can excuse the long gap.
+    // A local credit wait must account for the long gap, and the submitted
+    // frame must be inexpensive. Flip statistics may belong to another output.
     // No future sample, retry, or deadline extension is needed. The bypass
     // stays in history, so the very next decision cannot reuse this exception.
     bool CanKeepAfterCoveredGap(uint64_t gen, uint64_t outputEpoch, uint64_t serial,
@@ -144,20 +140,16 @@ public:
         if (!current.bypass || !current.slotTimeout || current.source + 1 != head ||
             current.depth != depth || !(current.credit > 0) ||
             !(current.gap >= 1.5 * periodMs && current.gap <= 3 * periodMs) ||
-            !(current.swap >= 0 && current.swap < periodMs) ||
+            !(current.credit <= current.gap && current.gap - current.credit < 1.5 * periodMs) ||
             !(current.oldest > 0 && current.oldest <= ageMs)) return false;
         double priorElapsed = 0;
         for (size_t i=0; i<=Before; ++i) {
             const auto& r=rows[(last-i)%Capacity];
-            if (!r.stats || r.disjoint || r.repeat || r.source+i != current.source)
+            if (r.repeat || r.source+i != current.source || !(r.swap >= 0 && r.swap < periodMs))
                 return false;
-            if (i && (r.bypass || r.depth > target+1 ||
+            if (i && (r.bypass || r.slotTimeout || r.depth > target+1 ||
                 !(r.oldest > 0 && r.oldest < thresholdMs))) return false;
             if (i==Before) break;
-            const auto& prev=rows[(last-i-1)%Capacity];
-            const uint32_t advances=r.displayed-prev.displayed;
-            if (advances != r.refresh-prev.refresh || advances != r.sync-prev.sync ||
-                (i ? advances != 1 : (advances < 2 || advances > 3))) return false;
             if (i) {
                 if (!(r.gap > 0 && r.gap < 1.5 * periodMs)) return false;
                 priorElapsed+=r.gap;

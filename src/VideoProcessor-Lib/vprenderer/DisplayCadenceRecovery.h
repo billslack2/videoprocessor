@@ -5,10 +5,8 @@
 #include <cmath>
 #include <cstdint>
 
-// Bounded renderer-side response to a persistent mismatch between the
-// selected monitor refresh and the observed presentation cadence. This class
-// owns policy only; callers perform swapchain work at a render-thread safe
-// point and report later health observations here.
+// Only local submissions and the configured output schedule can request a
+// recovery. Swapchain refresh statistics may measure a different monitor.
 class DisplayCadenceRecovery
 {
 public:
@@ -30,8 +28,7 @@ public:
         if (monitorIdentity == 0 || !ValidRate(refreshHz))
         {
             m_targetAvailable = false;
-            m_healthySinceNs = kNoTime;
-            ClearWorkahead();
+            OutputChanged();
             return;
         }
 
@@ -50,12 +47,12 @@ public:
         m_targetAvailable = true;
     }
 
-    // Workahead is independent corroboration for a rebuild, not a substitute
-    // for the DXGI cadence classifier. waitNs is the guard's required wait,
+    // Workahead is independent corroboration for a rebuild.
+    // waitNs is the guard's required wait,
     // derived from the local queue-depth schedule before any CV wait occurs.
     // Repeated observations of one serial (for example, CV wakeups) count once.
     // This indicates local scheduler pressure only; it proves neither actual
-    // blocking nor physical scanout timing, and does not validate DXGI statistics.
+    // blocking nor physical scanout timing.
     bool RecordWorkahead(int64_t nowNs, uint64_t submissionSerial,
         int64_t waitNs)
     {
@@ -103,8 +100,43 @@ public:
     // changes; only fresh target selection or sustained health may reset those.
     void OutputChanged()
     {
+        m_spanSerial = 0;
         ClearWorkahead();
         m_healthySinceNs = kNoTime;
+    }
+
+    // Measure successful submissions across a complete burst. A legal FIFO
+    // fill can get ahead by the whole configured depth. Do not count it as a
+    // runaway, or use an isolated late frame as an excuse for a rebuild.
+    void ObserveSubmission(uint64_t serial, int64_t nowNs, unsigned depth, bool scheduled)
+    {
+        if (!m_targetAvailable || !serial || nowNs <= 0 || !depth ||
+            (!scheduled && !m_fallback)) {
+            OutputChanged();
+            return;
+        }
+        // Validation cannot bridge a skipped submission, clock discontinuity,
+        // prolonged pause or queue-depth change. Clearing old clamp evidence
+        // after a healthy span, however, must preserve the validation timer.
+        if (!m_spanSerial || nowNs <= m_lastSubmitNs ||
+            nowNs - m_lastSubmitNs > kWorkaheadFreshnessNs ||
+            serial != m_spanLastSerial + 1 || depth != m_spanDepth) {
+            OutputChanged();
+            m_spanStartNs = m_lastSubmitNs = nowNs;
+            m_spanSerial = m_spanLastSerial = serial;
+            m_spanDepth = depth;
+            return;
+        }
+        m_lastSubmitNs = nowNs;
+        m_spanLastSerial = serial;
+        const auto intervals = serial - m_spanSerial;
+        if (intervals < 12) return;
+        const double elapsedSlots = double(nowNs - m_spanStartNs) * m_targetHz / 1e9;
+        const bool tooFast = double(intervals) > elapsedSlots + depth + 1;
+        m_spanStartNs = nowNs;
+        m_spanSerial = serial;
+        const bool proven = tooFast && scheduled && HasFreshWorkahead(nowNs);
+        Observe(proven, !tooFast, nowNs);
     }
 
     void Observe(bool mismatch, bool healthy, int64_t nowNs)
@@ -113,9 +145,8 @@ public:
 
         if (mismatch)
         {
-            // Fallback is the immediate bounded response. A swapchain rebuild
-            // additionally requires recent required-wait evidence from the
-            // local slot schedule; DXGI mismatch alone is not enough.
+            // Preserve the current output until a verified recovery request
+            // can run at a render-thread safe point.
             m_fallback = true;
             m_healthySinceNs = kNoTime;
             if (!validTime)
@@ -140,9 +171,7 @@ public:
 
         if (!healthy)
         {
-            // Warming/temporarily unavailable feedback cancels queued work,
-            // but does not erase independently scoped clamp evidence collected
-            // while the cadence classifier builds its observation window.
+            // An incomplete span cannot authorize recovery.
             m_healthySinceNs = kNoTime;
             return;
         }
@@ -260,9 +289,12 @@ private:
         m_fallback = false;
         m_healthySinceNs = kNoTime;
         m_hasLastAttempt = false;
-        ClearWorkahead();
+        OutputChanged();
     }
 
+    uint64_t m_spanSerial = 0, m_spanLastSerial = 0;
+    int64_t m_spanStartNs = 0, m_lastSubmitNs = 0;
+    unsigned m_spanDepth = 0;
     uint64_t m_monitorIdentity = 0;
     double m_targetHz = 0.0;
     int64_t m_healthySinceNs = kNoTime;
