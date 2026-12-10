@@ -5510,6 +5510,7 @@ struct LibplaceboVideoRenderer::Impl
 	// A nearer measurement cannot renew an older, farther-out boundary.
 	AlphaSourceCrop::PresentationEnvelopeExtentState scopePresentationHistory;
 	AlphaSourceCrop::ApprovedGenericFitHoldState scopeGenericFitHold;
+    AlphaSourceCrop::OffBarFitState offBarFitState;
 	ActivePictureBounds scopePresentationCurrentBounds;
 	uint64_t scopePresentationCurrentSourceGeneration = 0;
 	uint64_t scopePresentationCurrentSourceSequence = 0;
@@ -7345,6 +7346,7 @@ struct LibplaceboVideoRenderer::Impl
 	void ClearScopePresentationEvidence()
 	{
 		scopePresentationHistory = {};
+        offBarFitState = {};
 		scopeGenericFitHold = {};
 		scopePresentationCurrentBounds = {};
 		scopePresentationCurrentSourceGeneration = 0;
@@ -18849,8 +18851,14 @@ releaseDriftBaseRetention =
                 verticalFailOpen || outwardExpansionInvalid ||
                 movingPictureTransition.active || movingPictureTransition.awaitingPublication ||
                 pictureTransitionHandoff.active;
-            AlphaSourceCrop::AspectLimitFillDecision aspectLimitFill =
-                AlphaSourceCrop::EvaluateFinalAspectLimitFill(finalFillInput);
+            // Off fits unprocessed pixels in place. The accepted movie base
+            // stays independent for native aspect, HDR and subsequent frames.
+            // No profile is also Off. Classic shares the None preview mode,
+            // and a missing prepared overlay can temporarily do so as well.
+            const bool offMode = !scopeSubtitleFit && subtitlePreviewMode == SubtitlePreviewMode::None;
+            const auto aspectLimitFill = AlphaSourceCrop::EvaluateFinalAspectLimitFill(
+                finalFillInput, offBarFitState, offMode && !nlsRequested, scopeSubtitleHoldMs);
+            const bool offBarFitActive = offBarFitState.extents.available;
             const bool captionPresentationHeld = false;
             renderedCaptionHoldCandidate = {};
             const bool captionLayoutAttempted = scopeSubtitleFit || requestedSubtitleTranslation ||
@@ -18893,7 +18901,7 @@ releaseDriftBaseRetention =
             cropPresentationAdmission.optionalFillSourceSequence = sourceSequence;
             cropPresentationAdmission.optionalFillScreenAspect = configuredScreenAspect;
 			const ActivePictureBounds& presentationCropBounds =
-				aspectLimitFill.applied ? aspectLimitFill.sourceBounds :
+				(offBarFitActive || aspectLimitFill.applied) ? aspectLimitFill.sourceBounds :
 				cropDecision.sourceBounds;
             const bool captionAnchorEligible = !unknownCaptionHold.retained &&
                 (captionPresentationHeld ||
@@ -18902,7 +18910,7 @@ releaseDriftBaseRetention =
                   !fixedCropAspectConfigured && !nlsRequested && !cropInput.movingPictureTransition &&
                   !cropInput.presentationFailOpen && !cropInput.nearBlackEpisodeFullRaster &&
                   !cropInput.nearBlackEpisodeRetainCrop && verticalTranslationPixels == 0));
-            if (captionAnchorEligible)
+            if (captionAnchorEligible && !offBarFitActive)
             {
                 renderedCaptionCandidate.available = true;
                 renderedCaptionCandidate.bounds = presentationCropBounds;
@@ -18916,7 +18924,8 @@ releaseDriftBaseRetention =
             {
                 auto id=activePictureIdentity;id.transportGeneration=frameGeneration;id.rendererGeneration=frameGeneration;
                 id.analysisDomainKey=queuedAnalysisDomainKey;id.viewportGeneration=viewportRequestSerial;
-                auto trace=AnalysisTraceRecord(id,this,"presentation",cropDecision.reason.c_str());
+                auto trace=AnalysisTraceRecord(id,this,"presentation",offBarFitActive ?
+                    aspectLimitFill.reason.c_str() : cropDecision.reason.c_str());
                 AnalysisTraceRect(trace.previous,cropDiagnosticPreviousBounds);AnalysisTraceRect(trace.measured,latestActivePictureEvidenceBounds);
                 AnalysisTraceRect(trace.published,effectiveGeometry);AnalysisTraceRect(trace.displayed,presentationCropBounds);
                 trace.cadenceRepeat=cadenceRepeat;trace.resultCode=static_cast<int32_t>(cropDecision.owner);
@@ -19503,9 +19512,9 @@ releaseDriftBaseRetention =
                 effectiveGeometry.right > effectiveGeometry.left && effectiveGeometry.bottom > effectiveGeometry.top;
             alignmentPicture.bounds = { double(effectiveGeometry.left), double(effectiveGeometry.top),
                 double(effectiveGeometry.right), double(effectiveGeometry.bottom) };
-            alignmentPicture.protectEnvelope = scopeSubtitleFit &&
+            alignmentPicture.protectEnvelope = offBarFitActive || (scopeSubtitleFit &&
                 (cropDecision.outwardExpanded || cropDecision.verticallyTranslated ||
-                 captionPresentationHeld || unknownCaptionHold.retained);
+                 captionPresentationHeld || unknownCaptionHold.retained));
 			const double finalSourceAspect =
 				presentationSourceGeometry.aspect;
 			const bool finalBoundsAuthoritative = !nlsPresentationFailOpen &&

@@ -5971,6 +5971,76 @@ namespace AlphaSourceCrop
         return EvaluateFinalAspectLimitFillCandidate(input);
     }
 
+    static OffBarFitState ResolveOffBarFit(const OffBarFitState& previous,
+        const FinalAspectLimitFillInput& input, bool enabled, uint64_t holdMs)
+    {
+        const auto& crop = input.crop;
+        const auto& movie = input.presentation;
+        const auto& evidence = input.evidence;
+        if (!enabled || !crop.automaticCropEnabled || !movie.applyCrop ||
+            input.fixedCropAspectConfigured || input.nlsOwnsPresentationGeometry ||
+            input.nlsPresentationFailOpen || movie.verticallyTranslated ||
+            crop.movingPictureTransition || HasCurrentPictureTransitionHandoff(crop) ||
+            crop.framePresentationEpoch != evidence.presentationEpoch)
+            return {};
+
+        const auto& base = movie.sourceBounds;
+        const bool published = HasCurrentPublishedMovieGeometry(crop, evidence.presentationEpoch) &&
+            SameTrustedCropContract(base, crop.geometry);
+        const bool retained = !published && IsCurrentSubmittedNativeScopeAnchor(
+            evidence.submittedScopeAnchor, crop.frameSourceGeneration, crop.frameSourceSequence,
+            evidence.presentationEpoch, crop.rasterWidth, crop.rasterHeight) &&
+            SameTrustedCropContract(base, evidence.submittedScopeAnchor.crop);
+        if (!published && !retained) return {};
+
+        // Use the bounded bar scan for this exact frame, never a raw aspect
+        // proposal, a glyph box, or an older frame's pixels. The scan already
+        // includes a margin. Round outwards for subsampled sources.
+        auto current = base;
+        const auto& visible = crop.currentVisibleBounds;
+        if (crop.currentVisibleBoundsAvailable &&
+            crop.currentVisibleSourceGeneration == crop.frameSourceGeneration &&
+            crop.currentVisibleSourceSequence == crop.frameSourceSequence &&
+            SameTrustedCropContract(crop.currentVisibleBase, base) &&
+            ValidBounds(visible, crop.rasterWidth, crop.rasterHeight) &&
+            ContainedBounds(visible, base))
+        {
+            current.left = visible.left & ~1;
+            current.top = visible.top & ~1;
+            current.right = std::min(crop.rasterWidth, (visible.right + 1) & ~1);
+            current.bottom = std::min(crop.rasterHeight, (visible.bottom + 1) & ~1);
+        }
+
+        // Each edge expires from its last direct observation. Missing evidence
+        // can use the remaining hold but can neither create nor renew it.
+        OffBarFitState result;
+        result.presentationEpoch = evidence.presentationEpoch;
+        result.extents = UpdatePresentationEnvelopeExtents(
+            previous.presentationEpoch == result.presentationEpoch
+                ? previous.extents : PresentationEnvelopeExtentState{},
+            base, current, crop.frameSourceGeneration, crop.frameSourceSequence,
+            evidence.currentTick, holdMs);
+        return result;
+    }
+
+    AspectLimitFillDecision EvaluateFinalAspectLimitFill(const FinalAspectLimitFillInput& input,
+        OffBarFitState& offFit, bool offEnabled, uint64_t holdMs)
+    {
+        offFit = ResolveOffBarFit(offFit, input, offEnabled, holdMs);
+        if (!offFit.extents.available)
+            return EvaluateFinalAspectLimitFill(input);
+
+        // Preserve the whole measured rectangle. Reapplying ordinary side or
+        // vertical fill here could clip the very pixels we are fitting.
+        AspectLimitFillDecision result;
+        result.sourceBounds = offFit.extents.bounds;
+        result.contentAspect = result.sourceBounds.aspectRatio;
+        result.referenceAspect = input.presentation.sourceBounds.aspectRatio;
+        result.reason = offFit.extents.sourceSequence == input.crop.frameSourceSequence
+            ? "Off fits visible bar content" : "Off fit hold";
+        return result;
+    }
+
 	Decision Evaluate(const Input& input)
 	{
 		Decision decision;
