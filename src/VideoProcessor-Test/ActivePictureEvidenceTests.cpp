@@ -6686,6 +6686,51 @@ namespace VideoProcessorTest
 				evidence.trustedBounds.aspectRatio < 2.45);
 		}
 
+		TEST_METHOD(ContinuousDarkRampSupportsFullExtentOnEachRasterEdge)
+		{
+			for (bool row : { true, false })
+			for (bool leading : { true, false })
+			{
+				P010Frame frame(960, 540);
+				const int extent = row ? frame.height : frame.width;
+				for (int depth = 0; depth < 135; ++depth)
+				{
+					const int line = leading ? depth : extent - 1 - depth;
+					const int level = 80 + depth / 5;
+					if (row) frame.FillRectangle(0, line, frame.width, line + 1, level);
+					else frame.FillRectangle(line, 0, line + 1, frame.height, level);
+				}
+				auto source = frame.P010Source();
+				source.range = AnalysisLumaRange::Limited;
+				const auto evidence = ExtractActivePictureEvidence(source);
+				Assert::IsTrue(evidence.classification == ActivePictureClassification::FULL_RASTER_TRUSTED);
+				Assert::AreEqual(0, evidence.trustedBounds.left);
+				Assert::AreEqual(0, evidence.trustedBounds.top);
+				Assert::AreEqual(frame.width, evidence.trustedBounds.right);
+				Assert::AreEqual(frame.height, evidence.trustedBounds.bottom);
+				Assert::IsTrue(evidence.lumaSamples < 5000);
+			}
+		}
+
+		TEST_METHOD(IsolatedRaisedMatteAndDiscontinuousRampCannotProveFullExtent)
+		{
+			for (bool ramp : { false, true })
+			{
+				P010Frame frame(960, 540);
+				for (int depth = 0; depth < 64; ++depth)
+				{
+					const int y = frame.height - 1 - depth;
+					frame.FillRectangle(0, y, frame.width, y + 1, 80 + (ramp ? depth / 6 : 0));
+				}
+				// A narrow mark cannot establish distributed picture across the matte.
+				frame.FillRectangle(466, 482, 490, 514, 500);
+				auto source = frame.P010Source();
+				source.range = AnalysisLumaRange::Limited;
+				const auto evidence = ExtractActivePictureEvidence(source);
+				Assert::IsTrue(evidence.classification == ActivePictureClassification::PROVISIONAL);
+			}
+		}
+
 		TEST_METHOD(SmoothDarkGradientCannotUseMatteRelativeContrastAsABar)
 		{
 			P010Frame frame(960, 540);

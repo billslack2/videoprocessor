@@ -372,6 +372,64 @@ bool ScanBlackLine(SampleContext& samples, bool row, int coordinate, int thresho
     return !colorField && black >= 44;
 }
 
+// A dark ramp can cross the black-line threshold without a picture boundary.
+// Require distributed signal from the raster edge through the proposed boundary.
+// Seven lines maximum, independent of the band depth. No history or target AR.
+bool ContinuousPictureRamp(SampleContext& samples, bool row, bool leading, int depth)
+{
+	const int extent = row ? samples.source.height : samples.source.width;
+	const int span = row ? samples.source.width : samples.source.height;
+	if (depth < 16 || depth > extent / 3)
+		return false;
+
+	// Trim each quarter independently so a small logo or text cannot supply
+	// the gradient. Work in 10-bit limited-range luma codes throughout.
+	constexpr int quarter = kLineSamples / 4;
+	constexpr int trim = 2;
+	std::array<double, 4> outer{}, previous{};
+	double outerMean = 0, middleMean = 0;
+	const int depths[] = { 0, depth / 4, depth / 2, 3 * depth / 4,
+		depth - 1, depth, depth + std::min(8, depth / 4) };
+	for (const int offset : depths)
+	{
+		const int line = leading ? offset : extent - 1 - offset;
+		double mean = 0;
+		for (int region = 0; region < 4; ++region)
+		{
+			std::array<int, quarter> values{};
+			for (int i = 0; i < quarter; ++i)
+			{
+				const int pos = (2 * (region * quarter + i) + 1) * span / (2 * kLineSamples);
+				values[i] = row ? samples.Luma(pos, line) : samples.Luma(line, pos);
+			}
+			std::sort(values.begin(), values.end());
+			const double level = std::accumulate(values.begin() + trim, values.end() - trim, 0.0) /
+				(quarter - 2 * trim);
+			if (samples.sampleFailed || level < 64 + 8)
+				return false;
+			if (offset == 0)
+				outer[region] = level;
+			else
+			{
+				// Reject steps in either direction, especially at a raised matte's seam.
+				const double limit = offset >= depth ? 4.0 : 6.0;
+				if (std::abs(level - previous[region]) > limit)
+					return false;
+				if (offset >= depth - 1 && level - outer[region] < 3)
+					return false;
+			}
+			previous[region] = level;
+			mean += level / 4;
+		}
+		if (offset == 0) outerMean = mean;
+		if (offset == depth / 2) middleMean = mean;
+		if (offset == depth - 1 && (middleMean - outerMean < 2 ||
+			mean - middleMean < 2 || mean - outerMean < 5))
+			return false;
+	}
+	return true;
+}
+
 // An edge is positive picture evidence only when support is distributed over
 // the verified picture height and continues into the image. This rejects a
 // corner logo, sparse stars/credits, or a thin bright border at the raster edge.
@@ -1520,6 +1578,32 @@ ActivePictureEvidence ExtractActivePictureEvidence(
 		result.lumaSamples = samples.lumaSamples;
 		result.chromaSamples = samples.chromaSamples;
 		return result;
+	}
+
+	// Only resolve an isolated ambiguous edge. Paired bars, inset pictures,
+	// incomplete scans and uncertain black levels keep their existing policy.
+	if (source.range == AnalysisLumaRange::Limited && topScan.complete && bottomScan.complete &&
+		leftScan.complete && rightScan.complete && !samples.sampleFailed)
+	{
+		auto resolveRamp = [&](bool row, int& first, int& last, int extent,
+			EdgeScan& firstScan, EdgeScan& lastScan) {
+			if (first > 0 && last == extent && lastScan.outerContentSupported &&
+				ContinuousPictureRamp(samples, row, true, first))
+			{
+				first = 0;
+				firstScan.outerContentSupported = true;
+			}
+			else if (first == 0 && last < extent && firstScan.outerContentSupported &&
+				ContinuousPictureRamp(samples, row, false, extent - last))
+			{
+				last = extent;
+				lastScan.outerContentSupported = true;
+			}
+		};
+		if (left == 0 && right == source.width)
+			resolveRamp(true, top, bottom, source.height, topScan, bottomScan);
+		else if (top == 0 && bottom == source.height)
+			resolveRamp(false, left, right, source.width, leftScan, rightScan);
 	}
 
 	auto measuredAxis = [](const EdgeScan& first, const EdgeScan& last, int before, int after, int step) {
