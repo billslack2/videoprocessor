@@ -65,6 +65,11 @@ struct MadVRShaderRuntimeSnapshot
 };
 
 
+// Shader reuse only; raw madVR geometry and native detection remain unchanged.
+// Compare against the successfully installed mapping, never the last observation.
+bool CanReuseMadVRNlsShaderGeometry(const MadVRActivePictureGeometry& installed,
+	const MadVRActivePictureGeometry& observed);
+
 bool ResolveMadVRNlsOutputAspect(double targetAspect,
 	unsigned long& aspectX, unsigned long& aspectY);
 MadVRNlsPresentationPlan ResolveMadVRNlsPresentationPlan(

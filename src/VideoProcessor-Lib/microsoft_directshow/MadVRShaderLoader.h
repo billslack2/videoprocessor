@@ -36,6 +36,8 @@ struct MadVRShaderSelection
 	std::vector<ActiveMadVRShader> activeShaders;
 	std::vector<std::string> activeSections;
 	bool activeSectionsAvailable = false;
+	// A requested mapping can fail preflight or be rejected by madVR.
+	bool nativeFitNlsApplied = false;
 	unsigned long outputAspectRatioX = 0;
 	unsigned long outputAspectRatioY = 0;
 };
@@ -121,7 +123,7 @@ public:
 	static bool PrepareNlsOutputContractRendererReplacement();
 	static bool GetRuleActivationInfo(const std::string& ruleName,
 		std::string& label, std::string& inactiveRule, bool& nlsMapping,
-		ShaderRendererBackend backend = ShaderRendererBackend::MADVR);
+		bool& nativeFit, ShaderRendererBackend backend = ShaderRendererBackend::MADVR);
 	// Resolves the members of one same-shortcut selector that apply to a
 	// renderer. Known incompatible source formats are not opened or compiled.
 	static bool GetConfiguredRuleSelection(const std::string& ruleName,

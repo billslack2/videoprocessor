@@ -5321,7 +5321,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(config.TryGetString(
 				"shader.nls.standard", "stage", value));
 			Assert::AreEqual("pre_resize", value.c_str(),
-				L"Bundled madVR NLS must run before madVR enlarges the presentation surface");
+				L"The shared profile keeps its default stage. madVR resolves the built-in HLSL separately.");
 			Assert::IsTrue(config.TryGetString(
 				"shader.nls.standard", "order", value));
 			Assert::AreEqual("10", value.c_str());
@@ -5345,6 +5345,19 @@ namespace VideoProcessorTest
 			std::string shaderError;
 			Assert::IsTrue(ShaderConfigValidation::Validate(config, shaderError),
 				std::wstring(shaderError.begin(), shaderError.end()).c_str());
+			for (const auto selector : { "@shader-profiles:nls.standard", "@shader-profiles:nls.protected" })
+			{
+				for (const auto backend : { ShaderRendererBackend::MADVR, ShaderRendererBackend::LIBPLACEBO })
+				{
+					std::vector<ConfiguredShaderRule> selected;
+					Assert::IsTrue(MadVRShaderLoader::ResolveConfiguredRuleSelection(
+						config, selector, backend, selected, shaderError));
+					Assert::AreEqual(static_cast<size_t>(1), selected.size());
+					Assert::IsTrue(selected.front().nls);
+					Assert::AreEqual(backend == ShaderRendererBackend::MADVR ?
+						"NLS-post.hlsl" : "NLS.glsl", selected.front().filename.c_str());
+				}
+			}
 			std::vector<ConfiguredShaderRule> configuredShaders;
 			Assert::IsTrue(MadVRShaderLoader::ResolveConfiguredRuleSelection(
 				config, "@shader-key:", ShaderRendererBackend::MADVR,

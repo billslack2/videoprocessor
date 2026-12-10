@@ -17,6 +17,7 @@
 #include <AspectRatio.h>
 #include <ActivePictureTransitionModel.h>
 #include <microsoft_directshow/MadVRExternalPixelShaders.h>
+#include <microsoft_directshow/video_renderers/MadVROsdRefresh.h>
 
 #include <d3dcompiler.h>
 #include <d3d9.h>
@@ -279,6 +280,7 @@ struct ShaderEntry
 	std::string displayName;
 	std::map<std::string, std::string> parameters;
 	bool nlsRuntimeParameters = false;
+	bool nativeFitNls = false;
 	unsigned int profileSelectionOrder = UINT_MAX;
 };
 
@@ -295,6 +297,7 @@ struct PreparedShaderEntry
 
 struct PreparedShaderStage
 {
+	bool nativeFitNls = false;
 	uint64_t fingerprint = 1469598103934665603ull;
 	std::vector<PreparedShaderEntry> entries;
 	std::vector<ActiveMadVRShader> activeShaders;
@@ -317,6 +320,8 @@ struct InstalledShaderChain
 
 struct ShaderRule
 {
+	bool UsesNativeFit() const { return nls && filename == "NLS-post.hlsl"; }
+
 	std::string name;
 	std::string label;
 	bool nls = false;
@@ -1120,6 +1125,21 @@ bool RuleMatches(const ShaderRule& rule, EOTF eotf, int nominalRate)
 }
 
 
+// Both legacy file: rules and unified hlsl_file: profiles can name the
+// original built-in shader. Its replacement samples madVR's resized surface.
+void ResolveBundledNls(ShaderRule& rule, std::string& stage)
+{
+	if (!rule.nls)
+		return;
+	if (_stricmp(rule.filename.c_str(), "NLS.hlsl") == 0 ||
+		_stricmp(rule.filename.c_str(), "NLS-post.hlsl") == 0)
+	{
+		rule.filename = "NLS-post.hlsl";
+		stage = "post_resize";
+	}
+}
+
+
 ShaderRule LoadRule(const ConfigFile& config, const std::string& configuredName)
 {
 	ShaderRule rule;
@@ -1334,8 +1354,8 @@ ShaderRule LoadRule(const ConfigFile& config, const std::string& configuredName)
 		std::string stage = "pre_resize";
 		config.TryGetString(section, "stage", stage);
 		stage = ConfigFile::NormalizeName(stage);
-		const std::filesystem::path path =
-			ResolveShaderPath(filename);
+		ResolveBundledNls(rule, stage);
+		const std::filesystem::path path = ResolveShaderPath(rule.filename);
 		if (path.empty())
 			rule.valid = false;
 		else if (stage == "pre_resize" || stage == "pre")
@@ -1464,6 +1484,8 @@ ShaderRule LoadTargetRule(const ConfigFile& config, const std::string& name,
 		return rule;
 	}
 	rule.filename = ConfigFile::Trim(filename);
+	if (backend == ShaderRendererBackend::MADVR)
+		ResolveBundledNls(rule, stage);
 	rule.sourceBackend = backend == ShaderRendererBackend::MADVR ?
 		ShaderSourceBackend::MADVR : ShaderSourceBackend::LIBPLACEBO;
 	const std::filesystem::path path = ResolveShaderPath(rule.filename);
@@ -1860,6 +1882,8 @@ bool PrepareStage(const std::vector<ShaderEntry>& entries,
 		if (!entry.displayName.empty())
 			displayName = entry.displayName + " (" + displayName + ")";
 		prepared.activeShaders.push_back({ displayName, postResize });
+		if (postResize && entry.nativeFitNls)
+			prepared.nativeFitNls = true;
 		prepared.entries.push_back(std::move(shader));
 		DebugLog::Log(
 			"Shaders: %s shader #%u preparation timing read=%.3fms expand=%.3fms preflight=%.3fms total=%.3fms",
@@ -1961,6 +1985,7 @@ void AppendRuleEntries(const ShaderRule& rule,
 			entry.displayName = rule.label;
 			entry.parameters = rule.parameters;
 			entry.nlsRuntimeParameters = rule.nls;
+			entry.nativeFitNls = rule.UsesNativeFit();
 			target.push_back(std::move(entry));
 		}
 	};
@@ -1976,13 +2001,13 @@ bool ResolveNlsRuleForFrame(ShaderRule& rule,
 {
 	waiting = false;
 	const double targetAspect = GetNlsTargetAspect(rule);
-	if (!rule.nls || targetAspect <= 0.0)
+	if (!rule.nls || (targetAspect <= 0.0 && !rule.UsesNativeFit()))
 		return true;
 
 	const double activeAspect = runtime.activeGeometry.aspectRatio;
 	const bool currentGeometry =
 		MadVRNlsOutputContractIsPrepared(runtime);
-	if (runtime.nlsMode == MadVRNlsMappingMode::WAITING ||
+	if (targetAspect <= 0.0 || runtime.nlsMode == MadVRNlsMappingMode::WAITING ||
 		!currentGeometry)
 	{
 		outputAspectX = 0;
@@ -2026,8 +2051,8 @@ bool ResolveNlsRuleForFrame(ShaderRule& rule,
 			static_cast<unsigned long long>(runtime.rendererGeneration));
 		return true;
 	}
-	outputAspectX = plan.aspectX;
-	outputAspectY = plan.aspectY;
+	outputAspectX = rule.UsesNativeFit() ? 0 : plan.aspectX;
+	outputAspectY = rule.UsesNativeFit() ? 0 : plan.aspectY;
 	if (activeAspect <= 0.0 || !videoState.displayMode)
 		return true;
 
@@ -2164,6 +2189,7 @@ void ApplyShaderEntries(IBaseFilter* renderer, const std::vector<ShaderEntry>& p
 	}
 	else
 	{
+		selection.nativeFitNlsApplied = desiredPost.nativeFitNls;
 		g_installedShaderChain.preScale.known = true;
 		g_installedShaderChain.preScale.prepared = desiredPre;
 		g_installedShaderChain.postScale.known = true;
@@ -2171,6 +2197,20 @@ void ApplyShaderEntries(IBaseFilter* renderer, const std::vector<ShaderEntry>& p
 		selection.activeShaders = desiredPre.activeShaders;
 		selection.activeShaders.insert(selection.activeShaders.end(),
 			desiredPost.activeShaders.begin(), desiredPost.activeShaders.end());
+	}
+	// Only change madVR zoom when the bundled NLS stage takes or releases
+	// control. A rejected install leaves the previous presentation in place.
+	if (succeeded && plan.postScale &&
+		(desiredPost.nativeFitNls || previous.postScale.prepared.nativeFitNls))
+	{
+		CComQIPtr<IMadVRCommand> command(renderer);
+		wchar_t mode[16]{};
+		wcscpy_s(mode, desiredPost.nativeFitNls ? L"stretch" : L"touchInside");
+		const HRESULT modeHr = command ? command->SendCommandString("setZoomMode", mode) : E_NOINTERFACE;
+		const HRESULT xHr = command ? command->SendCommandDouble("setZoomFactorX", 1.0) : E_NOINTERFACE;
+		const HRESULT yHr = command ? command->SendCommandDouble("setZoomFactorY", 1.0) : E_NOINTERFACE;
+		DebugLog::Log("Shaders: madVR NLS active=%d mode=%ls results=%08lx/%08lx/%08lx",
+			desiredPost.nativeFitNls, mode, modeHr, xHr, yHr);
 	}
 	const auto transitionFinished = std::chrono::steady_clock::now();
 	DebugLog::Log(
@@ -2634,6 +2674,8 @@ bool MadVRShaderLoader::GetRuntimeOutputAspectRatio(unsigned long& aspectX,
 		unsigned long ruleY = rule.outputAspectRatioY;
 		const bool currentNlsGeometry =
 			MadVRNlsOutputContractIsPrepared(runtime);
+		if (rule.UsesNativeFit())
+			continue; // This profile never overrides the media type's native DAR.
 		if (rule.nls && GetNlsTargetAspect(rule) > 0.0)
 		{
 			if (currentNlsGeometry)
@@ -2823,7 +2865,9 @@ bool MadVRShaderLoader::EvaluateNlsMapping(const std::string& ruleName,
 	}
 	const ShaderRule& rule = *selected;
 	const double target = GetNlsTargetAspect(rule);
-	if (!rule.nls || target <= 0.0)
+	// Bundled NLS can acquire its target from madVR after startup. The
+	// shared evaluator reports Waiting until that rectangle is available.
+	if (!rule.nls || (target <= 0.0 && !rule.UsesNativeFit()))
 	{
 		decision.reason = rule.nls ?
 			"madVR NLS requires an explicit viewport screen_aspect" :
@@ -2887,11 +2931,12 @@ bool MadVRShaderLoader::PrepareNlsOutputContractRendererReplacement()
 
 bool MadVRShaderLoader::GetRuleActivationInfo(const std::string& ruleName,
 	std::string& label, std::string& inactiveRule, bool& nlsMapping,
-	ShaderRendererBackend backend)
+	bool& nativeFit, ShaderRendererBackend backend)
 {
 	label.clear();
 	inactiveRule.clear();
 	nlsMapping = false;
+	nativeFit = false;
 	ConfigFile config;
 	if (!config.Load())
 		return false;
@@ -2912,7 +2957,8 @@ bool MadVRShaderLoader::GetRuleActivationInfo(const std::string& ruleName,
 		if (rule.nls)
 		{
 			inactiveRule = rule.inactiveRule;
-			nlsMapping = GetNlsTargetAspect(rule) > 0.0;
+			nativeFit = rule.UsesNativeFit();
+			nlsMapping = nativeFit || GetNlsTargetAspect(rule) > 0.0;
 		}
 	}
 	return true;

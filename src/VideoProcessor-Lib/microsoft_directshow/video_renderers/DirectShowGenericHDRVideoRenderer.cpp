@@ -628,6 +628,7 @@ void DirectShowGenericHDRVideoRenderer::RendererConnect()
 void DirectShowGenericHDRVideoRenderer::UpdateActiveShaderSelection(
 	const MadVRShaderSelection& shaderSelection)
 {
+	m_nativeFitNlsApplied = shaderSelection.nativeFitNlsApplied;
 	m_activeShaders.clear();
 	m_activeShaderSections.clear();
 	m_activeShaderSectionsAvailable =
@@ -665,7 +666,7 @@ void DirectShowGenericHDRVideoRenderer::RestoreRuntimeShaderRequest()
 	std::string label;
 	std::string inactiveRule;
 	if (!MadVRShaderLoader::GetRuleActivationInfo(runtime.requestedRule,
-		label, inactiveRule, m_requestedRuleUsesNlsMapping))
+		label, inactiveRule, m_requestedRuleUsesNlsMapping, m_nativeFitNls))
 	{
 		m_requestedShaderRule.Empty();
 		m_nlsMappingMode = MadVRNlsMappingMode::OFF;
@@ -688,7 +689,8 @@ void DirectShowGenericHDRVideoRenderer::UpdateNlsOsdMode(
 	switch (mode)
 	{
 	case MadVRNlsMappingMode::ACTIVE:
-		m_activeShaderRule = TEXT("NLS: Active");
+		m_activeShaderRule = m_nativeFitNls && !m_nativeFitNlsApplied ?
+			TEXT("NLS: Not applied") : TEXT("NLS: Active");
 		break;
 	case MadVRNlsMappingMode::LINEAR_PASSTHROUGH:
 		m_activeShaderRule = TEXT("NLS: Passthrough");
@@ -831,9 +833,32 @@ bool DirectShowGenericHDRVideoRenderer::ResolveNlsSourceRectangle(
 		m_videoState->displayMode->FrameWidth() : 0;
 	const int height = m_videoState && m_videoState->displayMode ?
 		m_videoState->displayMode->FrameHeight() : 0;
-	const NlsSourceGeometry geometry =
-		ReadMadVRNlsSourceGeometry(info, width, height);
-	const uint64_t generation = m_madVRNlsGeometry.Update(geometry);
+	if (m_nativeFitNls && info)
+	{
+		RECT visible{};
+		if (info->GetRect("fullscreenRect", &visible) == S_OK &&
+			visible.right > visible.left && visible.bottom > visible.top)
+		{
+			const double target = double(visible.right - visible.left) / (visible.bottom - visible.top);
+			if (std::abs(target - m_nlsTargetAspect) > 0.0001)
+			{
+				m_nlsTargetAspect = target;
+				MadVRShaderLoader::SetRuntimeNlsTargetAspect(target);
+				m_shaderRuleApplicationPending = true;
+			}
+		}
+	}
+	const NlsSourceGeometry observed =
+		ReadMadVRNlsSourceGeometry(info, width, height, m_nativeFitNls);
+	const bool wasUsingLastKnown = m_madVRNlsGeometry.UsingLastKnown();
+	const uint64_t generation = m_madVRNlsGeometry.Update(observed, width, height);
+	const NlsSourceGeometry& geometry = m_madVRNlsGeometry.Geometry();
+	if (wasUsingLastKnown != m_madVRNlsGeometry.UsingLastKnown())
+		DebugLog::Log("Shaders: NLS madVR feedback using_last_known=%d "
+			"available=%d raster=%dx%d active_generation=%llu",
+			m_madVRNlsGeometry.UsingLastKnown() ? 1 : 0,
+			observed.valid ? 1 : 0, width, height,
+			static_cast<unsigned long long>(generation));
 	if (!geometry.valid)
 		return false;
 	rectangle = { geometry.left, geometry.top, geometry.right,
@@ -872,8 +897,9 @@ bool DirectShowGenericHDRVideoRenderer::SelectShaderRule(const CString& ruleName
 	std::string label;
 	std::string inactiveRule;
 	bool nlsMapping = false;
+	bool nativeFit = false;
 	if (!MadVRShaderLoader::GetRuleActivationInfo(std::string(ruleUtf8),
-		label, inactiveRule, nlsMapping))
+		label, inactiveRule, nlsMapping, nativeFit))
 		return false;
 	CT2A requestedUtf8(m_requestedShaderRule, CP_UTF8);
 	if (ShouldCoalesceMadVRShaderRequest(
@@ -893,6 +919,7 @@ bool DirectShowGenericHDRVideoRenderer::SelectShaderRule(const CString& ruleName
 	m_requestedShaderLabel.Format(TEXT("%S"), label.c_str());
 	m_inactiveShaderRule.Format(TEXT("%S"), inactiveRule.c_str());
 	m_requestedRuleUsesNlsMapping = nlsMapping;
+	m_nativeFitNls = nativeFit;
 	ApplyVideoWindowPlacement();
 
 	ActivePictureRectangle activeRectangle;
@@ -947,6 +974,7 @@ bool DirectShowGenericHDRVideoRenderer::SelectShaderRule(const CString& ruleName
 			m_requestedShaderApplied ? activeAspectRatio : 0.0;
 		m_appliedActivePictureGeneration =
 			m_requestedShaderApplied ? activeRectangle.generation : 0;
+		m_appliedNlsGeometry = m_requestedShaderApplied ? geometry : MadVRActivePictureGeometry{};
 		m_appliedViewportGeneration = m_viewportGeneration;
 		activeRule = m_activeShaderRule;
 		rendererRestartRequired = DoesOutputAspectRequireRestart(
@@ -1131,9 +1159,9 @@ bool DirectShowGenericHDRVideoRenderer::RefreshShaderRule(CString& activeRule,
 		decision = ConstrainMadVRNlsMappingToGeometry(decision, geometry);
 		if (!aspectAvailable)
 			decision.reason = "madVR source crop feedback is unavailable or invalid";
-		MadVRShaderLoader::SetRuntimeNlsDecision(decision);
 		if (decision.mode == MadVRNlsMappingMode::WAITING)
 		{
+			MadVRShaderLoader::SetRuntimeNlsDecision(decision);
 			if (!m_shaderRuleApplicationPending &&
 				m_nlsMappingMode == MadVRNlsMappingMode::WAITING)
 			{
@@ -1141,10 +1169,9 @@ bool DirectShowGenericHDRVideoRenderer::RefreshShaderRule(CString& activeRule,
 				return false;
 			}
 
-			// A clear high-confidence transition withdraws stale geometry before
-			// the replacement rectangle is confirmed. Keep the armed output
-			// contract, but temporarily remove the NLS shader so stale crop/
-			// stretch parameters cannot visibly damage the new scene.
+			// No source geometry has been acquired in this graph/input context.
+			// Keep NLS armed with native output until madVR provides it. Once
+			// acquired, temporary query gaps retain the last valid rectangle.
 			MadVRShaderLoader::SetRuntimeShaderSelection(
 				std::string(requestedUtf8), std::string(requestedUtf8),
 				MadVRNlsMappingMode::WAITING);
@@ -1184,12 +1211,17 @@ bool DirectShowGenericHDRVideoRenderer::RefreshShaderRule(CString& activeRule,
 		const bool mappingChanged = m_shaderRuleApplicationPending ||
 			decision.mode != m_nlsMappingMode ||
 			!m_requestedShaderApplied ||
-			std::abs(activeAspectRatio - m_appliedShaderAspectRatio) > 0.01 ||
-			activeRectangle.generation != m_appliedActivePictureGeneration ||
+			!CanReuseMadVRNlsShaderGeometry(m_appliedNlsGeometry, geometry) ||
 			m_viewportGeneration != m_appliedViewportGeneration;
 		if (!mappingChanged)
+		{
+			// This observation has been evaluated. Keep the installed geometry
+			// as the reuse reference so successive small changes cannot drift.
+			m_appliedActivePictureGeneration = activeRectangle.generation;
 			return false;
+		}
 
+		MadVRShaderLoader::SetRuntimeNlsDecision(decision);
 		if (!MadVRShaderLoader::SetRuntimeActivePictureGeometry(geometry))
 		{
 			DebugLog::Log(
@@ -1221,6 +1253,7 @@ bool DirectShowGenericHDRVideoRenderer::RefreshShaderRule(CString& activeRule,
 		m_requestedShaderApplied = true;
 		m_appliedShaderAspectRatio = activeAspectRatio;
 		m_appliedActivePictureGeneration = activeRectangle.generation;
+		m_appliedNlsGeometry = geometry;
 		m_appliedViewportGeneration = m_viewportGeneration;
 		activeRule = m_activeShaderRule;
 		rendererRestartRequired = DoesOutputAspectRequireRestart(
@@ -1367,9 +1400,8 @@ bool DirectShowGenericHDRVideoRenderer::ApplyApplicationState(
 	// Do not apply only half of that transform to an otherwise native madVR OSD.
 	m_osdAnamorphicUnsupported = !std::isfinite(viewport.anamorphicScale.value) ||
 		std::fabs(viewport.anamorphicScale.value - 1.0) > 0.0001;
-	// madVR owns the physical display and exposes no reliable panel geometry to
-	// VP. An explicit application viewport is therefore required; absence means
-	// native geometry rather than the former hard-coded 16:9 assumption.
+	// Seed the fallback from the selected viewport. The bundled madVR NLS
+	// profile uses the renderer's fullscreen rectangle when available.
 	m_nlsTargetAspect = viewport.hasScreenAspect ?
 		viewport.screenAspect.value : 0.0;
 	MadVRShaderLoader::SetRuntimeNlsTargetAspect(m_nlsTargetAspect);
@@ -1380,14 +1412,11 @@ bool DirectShowGenericHDRVideoRenderer::ApplyApplicationState(
 		CString activeRule = m_activeShaderRule;
 		bool mappingRestartRequired = false;
 		RefreshShaderRule(activeRule, mappingRestartRequired);
-		unsigned long desiredAspectX = 0;
-		unsigned long desiredAspectY = 0;
-		rendererRestartRequired = mappingRestartRequired ||
-			(m_requestedRuleUsesNlsMapping &&
-				MadVRShaderLoader::GetRuntimeOutputAspectRatio(
-					desiredAspectX, desiredAspectY) &&
-				DoesOutputAspectRequireRestart(
-					desiredAspectX, desiredAspectY));
+		// RefreshShaderRule owns dynamic DAR negotiation and explicitly requests
+		// replacement only when the live update is rejected. An unapplied or
+		// deferred mapping can differ from the current contract while delivery
+		// continues; that mismatch alone must not tear down madVR and its queues.
+		rendererRestartRequired = mappingRestartRequired;
 	}
 	activeState.Format(TEXT("Viewport: %S (%S, alignment %S%s)"),
 		viewport.profile.c_str(),
@@ -1437,7 +1466,7 @@ void DirectShowGenericHDRVideoRenderer::ResolveVideoWindowPlacement(
 {
 	const DirectShowViewportPlacement placement =
 		ResolveDirectShowViewportPlacement(hostWidth, hostHeight, fullscreen,
-			m_requestedRuleUsesNlsMapping, m_nlsTargetAspect);
+			m_requestedRuleUsesNlsMapping && !m_nativeFitNls, m_nlsTargetAspect);
 	x = placement.x;
 	y = placement.y;
 	width = placement.width;

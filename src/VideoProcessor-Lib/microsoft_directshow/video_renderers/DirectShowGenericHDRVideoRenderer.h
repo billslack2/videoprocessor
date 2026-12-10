@@ -129,6 +129,8 @@ private:
 	CString m_requestedShaderLabel;
 	CString m_inactiveShaderRule;
 	bool m_requestedRuleUsesNlsMapping = false;
+	bool m_nativeFitNls = false;
+	bool m_nativeFitNlsApplied = false;
 	// Desired intent is latched before madVR accepts the coherent chain. Keep a
 	// distinct pending bit so a bounded delivery-gate deferral is retried by the
 	// 25 ms refresh timer instead of being mistaken for an applied duplicate.
@@ -138,6 +140,7 @@ private:
 	bool m_requestedShaderApplied = false;
 	double m_appliedShaderAspectRatio = 0.0;
 	uint64_t m_appliedActivePictureGeneration = 0;
+	MadVRActivePictureGeometry m_appliedNlsGeometry;
 	MadVRNlsSourceGeometryState m_madVRNlsGeometry;
 	uint64_t m_rendererGeneration = 0;
 	uint64_t m_viewportGeneration = 0;

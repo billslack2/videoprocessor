@@ -557,6 +557,10 @@
       <Link>shaders\NLS.hlsl</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <None Include="..\..\shaders\NLS-post.hlsl">
+      <Link>shaders\NLS-post.hlsl</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
     <None Include="..\..\shaders\NLS.glsl">
       <Link>shaders\NLS.glsl</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
