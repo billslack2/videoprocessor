@@ -31,6 +31,59 @@ struct PreparedSubtitleBars
             live.MatchesQueued(pixels, identity, policy, continuity);
     }
 
+    struct SideContent
+    {
+        int first = 0, end = 0;
+        bool present = false;
+    };
+
+    // Preserve the column test, including its original sample phase and exclusive
+    // right edge. Only change traversal order. SampleRow returns full Y/U/V codes.
+    static SideContent MeasureSide(const AnalysisLumaSource& input, int begin, int end, int limit)
+    {
+        if (begin >= end) return {};
+        const int y0 = input.height / 32, y1 = input.height - y0;
+        const int dy = (std::max)(1, input.height / 1080);
+        const int dx = (std::max)(1, input.width / 1920);
+        const int minSamples = (std::max)(8, ((y1 - y0) / dy) / 192);
+        const int minSpan = (std::max)(16, input.height / 48);
+
+        // Bound scratch space even for very wide mattes and avoid allocations.
+        struct Column { int count, top, bottom; };
+        constexpr int batch = 512;
+        std::array<AnalysisLumaSample, batch> row;
+        int first = 0, last = 0, columns = 0;
+        for (int x = begin; x < end; )
+        {
+            const int n = (std::min)(batch, 1 + (end - 1 - x) / dx);
+            std::array<Column, batch> stats{};
+            for (int y = y0; y < y1; y += dy)
+            {
+                if (!input.SampleRow(y, x, dx, row.data(), n))
+                    throw std::runtime_error("Invalid bar row");
+                for (int i = 0; i < n; ++i)
+                {
+                    if (row[i].luma <= limit) continue;
+                    auto& c = stats[i];
+                    if (!c.count) c.top = y;
+                    ++c.count;
+                    c.bottom = y;
+                }
+            }
+            for (int i = 0; i < n; ++i)
+            {
+                const auto& c = stats[i];
+                if (c.count < minSamples || c.bottom - c.top < minSpan) continue;
+                if (!columns) first = x + i * dx;
+                last = x + (i + 1) * dx;
+                ++columns;
+            }
+            x += n * dx;
+        }
+        if (columns < 2) return {};
+        return { first, last, true };
+    }
+
     static PreparedSubtitleBars Measure(const AnalysisLumaSource& input,
         ActivePictureFrameIdentity id, ActivePictureBounds box,
         uint64_t policy, uint64_t continuity, bool scanSides)
@@ -77,7 +130,6 @@ struct PreparedSubtitleBars
             blackSamples.begin() + blackSampleCount);
         const int blackCode = blackSamples[median];
 
-
         if (box.top > 0 && box.bottom < height)
         {
             ActivePictureMeasurementCache local;
@@ -87,74 +139,14 @@ struct PreparedSubtitleBars
         }
         if (scanSides && (box.left > 0 || box.right < width))
         {
-            const int y0 = height / 32;
-            const int y1 = height - y0;
-            const int yStep = (std::max)(1, height / 1080);
-            const int columnStep = (std::max)(1, width / 1920);
-            const int contentLimit = (std::min)(1023, blackCode + 32);
-            const int sampledRows = (std::max)(1, (y1 - y0) / yStep);
-            const int minimumContentSamples =
-                (std::max)(8, sampledRows / 192);
-            const int minimumContentSpan = (std::max)(16, height / 48);
-            const int minimumContentColumns = 2;
-            const int barInset = (std::max)(1, columnStep);
-
-            auto findSideContent =
-                [&](int searchLeft, int searchRight,
-                    int& detectedLeft, int& detectedRight)
-                {
-                    detectedLeft = width;
-                    detectedRight = 0;
-                    int contentColumns = 0;
-                    for (int x = searchLeft; x < searchRight;
-                        x += columnStep)
-                    {
-                        int contentSamples = 0;
-                        int top = height;
-                        int bottom = 0;
-                        for (int y = y0; y < y1; y += yStep)
-                        {
-                            if (lumaCode(x, y) <= contentLimit)
-                                continue;
-                            ++contentSamples;
-                            top = (std::min)(top, y);
-                            bottom = (std::max)(bottom, y);
-                        }
-                        if (contentSamples < minimumContentSamples ||
-                            bottom - top < minimumContentSpan)
-                            continue;
-                        ++contentColumns;
-                        detectedLeft = (std::min)(detectedLeft, x);
-                        detectedRight =
-                            (std::max)(detectedRight, x + columnStep);
-                    }
-                    if (contentColumns < minimumContentColumns)
-                    {
-                        detectedLeft = 0;
-                        detectedRight = 0;
-                        return false;
-                    }
-                    return true;
-                };
-
-            int leftContentLeft = 0;
-            int leftContentRight = 0;
-            int rightContentLeft = 0;
-            int rightContentRight = 0;
-            const bool leftContent =
-                box.left > barInset * 2 &&
-                findSideContent(barInset,
-                    box.left - barInset,
-                    leftContentLeft, leftContentRight);
-            const bool rightContent =
-                box.right + barInset * 2 < width &&
-                findSideContent(box.right + barInset,
-                    width - barInset,
-                    rightContentLeft, rightContentRight);
-            result.left = leftContent;
-            result.right = rightContent;
-            result.leftEdge = leftContentLeft;
-            result.rightEdge = rightContentRight;
+            const int inset = (std::max)(1, width / 1920);
+            const int limit = (std::min)(1023, blackCode + 32);
+            const auto lhs = MeasureSide(input, inset, box.left - inset, limit);
+            const auto rhs = MeasureSide(input, box.right + inset, width - inset, limit);
+            result.left = lhs.present;
+            result.right = rhs.present;
+            result.leftEdge = lhs.first;
+            result.rightEdge = rhs.end;
             result.sidesScanned = true;
         }
         result.complete = true;
