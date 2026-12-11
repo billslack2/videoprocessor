@@ -76,7 +76,8 @@ void AlphaOsdDelayEstimate::Submitted(const AlphaPresentationRecord& record,
 		// Each submitted buffer consumes a refresh. Elapsed time drains the
 		// modeled queue, and the negotiated queue capacity bounds its lead.
 		const double elapsedMs = (record.swapEndQpc - submission.swapEndQpc) * 1000.0 / frequency;
-		leadMs = std::clamp(presentMs + periodMs - elapsedMs, leadMs, capacity * periodMs);
+		const double queuedMs = (std::min)(presentMs + periodMs - elapsedMs, capacity * periodMs);
+		leadMs = (std::max)(leadMs, queuedMs);
 	}
 	// Reuse the clock-pair conversion at the measured end of Present. Add
 	// the unobserved wait separately so a prediction is never a DXGI timestamp.
