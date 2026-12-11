@@ -16996,12 +16996,21 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 				m_videoRenderer->ExitLatencyMs() -
 				m_videoRenderer->EntryLatencyMs());
 		}
+		const auto* libplaceboRenderer =
+			dynamic_cast<const LibplaceboPluginVideoRenderer*>(m_videoRenderer.get());
 		if (stats.isAlphaRenderer)
 		{
 			stats.presentationTargetTimingKnown =
 				m_videoRenderer->GetPresentationTargetTiming(
 					stats.presentationTargetLeadMs,
 					stats.captureToPresentationTargetMs);
+			if (!stats.presentationTargetTimingKnown && libplaceboRenderer &&
+				libplaceboRenderer->GetEstimatedPresentationDelay(stats.presentationTargetLeadMs,
+					stats.captureToPresentationTargetMs))
+			{
+				stats.presentationTargetTimingKnown = true;
+				stats.presentationTargetTimingEstimated = true;
+			}
 			if (!stats.presentationTargetTimingKnown)
 				m_videoRenderer->GetPresentationTimingStatus(stats.presentationTimingStatus);
 		}
@@ -17010,8 +17019,6 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 		// (L1) are appended to libplacebo's own detection, which may still
 		// run beside them.
 		RendererHdrStatus hdrStatus;
-		const auto* libplaceboRenderer =
-			dynamic_cast<const LibplaceboPluginVideoRenderer*>(m_videoRenderer.get());
 		stats.hasPlaybackCounters = libplaceboRenderer && libplaceboRenderer->GetPlaybackCounters(stats);
 		if (libplaceboRenderer && libplaceboRenderer->GetHdrStatus(hdrStatus))
 		{

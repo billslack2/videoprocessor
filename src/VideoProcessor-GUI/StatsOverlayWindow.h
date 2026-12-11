@@ -111,6 +111,7 @@ struct StatsData : OsdCounters
 	double dsScheduleLeadMs = 0.0;
 	double scheduledLatencyMs = 0.0;
 	bool presentationTargetTimingKnown = false;
+	bool presentationTargetTimingEstimated = false;
 	CString presentationTimingStatus;
 	double presentationTargetLeadMs = 0.0;
 	double captureToPresentationTargetMs = 0.0;

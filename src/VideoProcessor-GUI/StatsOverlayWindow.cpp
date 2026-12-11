@@ -640,7 +640,8 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
     }
     gap = StatsOverlayLayout::SectionGap;
     const bool delayKnown = stats.isAlphaRenderer ? stats.presentationTargetTimingKnown : stats.scheduledLatencyKnown;
-    const auto delayFormat = stats.isAlphaRenderer ? L"~%.0f ms (DXGI)" : L"%.0f ms";
+    const auto delayFormat = !stats.isAlphaRenderer ? L"%.0f ms" :
+        stats.presentationTargetTimingEstimated ? L"~%.0f ms (est.)" : L"~%.0f ms (DXGI)";
     add(L"Delay:", delayKnown ? format(delayFormat, stats.isAlphaRenderer
         ? stats.captureToPresentationTargetMs : stats.scheduledLatencyMs) : CString(L"---"));
     const bool matchedDelay = stats.isAlphaRenderer && delayKnown;

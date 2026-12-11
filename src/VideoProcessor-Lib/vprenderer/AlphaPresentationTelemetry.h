@@ -136,6 +136,23 @@ struct AlphaDisplayedFrame
 	int64_t ValidUntilQpc() const;
 };
 
+// OSD-only model of successful submissions to one output. No displayed-frame
+// counters or display-clock evidence are inferred from this estimate.
+struct AlphaOsdDelayEstimate
+{
+	AlphaDisplayedFrame submission;
+	uint64_t generation = 0, outputRevision = 0;
+	uintptr_t monitor = 0;
+	double refreshHz = 0.0, presentMs = 0.0;
+	unsigned depth = 0;
+
+	void Submitted(const AlphaPresentationRecord& record, int64_t frequency,
+		double targetHz, unsigned queueDepth, uint64_t revision, uintptr_t targetMonitor);
+	bool DelayAt(int64_t hardwareNow, int64_t hardwareFrequency,
+		int64_t beforeClockReadQpc, int64_t afterClockReadQpc,
+		double& leadMs, double& totalMs) const;
+};
+
 struct AlphaPresentationSnapshot
 {
 	AlphaPresentationEvidence evidence = AlphaPresentationEvidence::Unavailable;

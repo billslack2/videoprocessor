@@ -204,6 +204,13 @@ public:
         Assert::AreEqual(L"69 ms",Find(rows,L"- Renderer:").value.c_str());
         Assert::AreEqual(L"~6 ms (DXGI)",Find(rows,L"- Present:").value.c_str());
         VerifyNative(stats);
+
+        stats.presentationTargetTimingEstimated = true;
+        const auto estimated = StatsOverlayWindow::BuildStatsRows(stats);
+        Assert::AreEqual(L"~75 ms (est.)", Find(estimated, L"Delay:").value.c_str());
+        Assert::AreEqual(L"69 ms", Find(estimated, L"- Renderer:").value.c_str());
+        Assert::AreEqual(L"~6 ms (est.)", Find(estimated, L"- Present:").value.c_str());
+        VerifyNative(stats);
     }
     TEST_METHOD(CaptureUnderDeliveryIsVisibleSeparatelyFromRendererDrops)
     {

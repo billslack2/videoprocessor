@@ -33,6 +33,7 @@ namespace
 		VideoProcessorLibplaceboCreateRendererFn createRenderer = nullptr;
 		VideoProcessorLibplaceboDestroyRendererFn destroyRenderer = nullptr;
 		VideoProcessorLibplaceboGetStartupReadinessFn startupReadiness = nullptr;
+		GetEstimatedDelayFn getEstimatedDelay = nullptr;
 		GetPlaybackCountersFn getPlaybackCounters = nullptr;
 		VideoProcessorLibplaceboGetHdrStatusFn getHdrStatus = nullptr; // optional
 	};
@@ -144,6 +145,8 @@ namespace
 			FreeLibrary(result.module);
 			return PluginExports{};
 		}
+		result.getEstimatedDelay = reinterpret_cast<GetEstimatedDelayFn>(
+			GetProcAddress(result.module, VP_ESTIMATED_DELAY_EXPORT));
 		result.getPlaybackCounters = reinterpret_cast<GetPlaybackCountersFn>(
 			GetProcAddress(result.module, VP_PLAYBACK_COUNTERS_EXPORT));
 		result.getHdrStatus = reinterpret_cast<VideoProcessorLibplaceboGetHdrStatusFn>(
@@ -237,6 +240,7 @@ LibplaceboPluginVideoRenderer::LibplaceboPluginVideoRenderer(
 		throw std::runtime_error("optional libplacebo renderer plugin failed to create a renderer");
 	m_destroyRenderer = plugin.destroyRenderer;
 	m_startupReadiness = plugin.startupReadiness;
+	m_getEstimatedDelay = plugin.getEstimatedDelay;
 	m_getPlaybackCounters = plugin.getPlaybackCounters;
 	m_getHdrStatus = plugin.getHdrStatus;
     activeDiagnosticProducers.fetch_add(1, std::memory_order_relaxed);
@@ -605,6 +609,11 @@ bool LibplaceboPluginVideoRenderer::GetRenderLoad(RendererRenderLoad& load) cons
 	return m_renderer->GetRenderLoad(load);
 }
 
+
+bool LibplaceboPluginVideoRenderer::GetEstimatedPresentationDelay(double& leadMs, double& totalMs) const
+{
+	return m_getEstimatedDelay && m_getEstimatedDelay(m_renderer, &leadMs, &totalMs);
+}
 
 bool LibplaceboPluginVideoRenderer::GetPlaybackCounters(PlaybackCountersV1& counts) const
 {

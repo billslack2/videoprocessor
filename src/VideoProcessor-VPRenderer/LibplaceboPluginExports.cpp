@@ -80,6 +80,13 @@ VideoProcessorLibplaceboDestroyRenderer(IVideoRenderer* renderer)
 }
 
 extern "C" __declspec(dllexport) bool __cdecl
+VideoProcessorGetEstimatedDelayV1(const IVideoRenderer* renderer, double* leadMs, double* totalMs)
+{
+	return renderer && leadMs && totalMs &&
+		static_cast<const LibplaceboVideoRenderer*>(renderer)->GetEstimatedPresentationDelay(*leadMs, *totalMs);
+}
+
+extern "C" __declspec(dllexport) bool __cdecl
 VideoProcessorGetPlaybackCountersV1(const IVideoRenderer* renderer, PlaybackCountersV1* counts)
 {
     return renderer && counts &&

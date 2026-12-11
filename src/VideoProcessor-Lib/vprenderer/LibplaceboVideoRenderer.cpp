@@ -4628,6 +4628,8 @@ struct LibplaceboVideoRenderer::Impl
 	SceneDetector sceneDetector;
 	AlphaCadenceCorrectionPolicy cadenceCorrectionPolicy;
 	AlphaPresentationTelemetry presentationTelemetry;
+	std::mutex osdDelayMutex;
+	AlphaOsdDelayEstimate osdDelayEstimate;
 	uint64_t lastFramePacingGeneration = 0;
 	int64_t lastFramePacingSubmitQpc = 0;
 	int64_t lastFramePacingCallbackQpc = 0;
@@ -22628,6 +22630,14 @@ releaseDriftBaseRetention =
         ObserveFlip(record, sample);
         presentationTelemetry.RecordSubmission(record);
         presentationTelemetry.Observe(sample);
+        {
+            // Optional telemetry must never hold up a live submission.
+            std::unique_lock<std::mutex> guard(osdDelayMutex, std::try_to_lock);
+            if (guard.owns_lock())
+                osdDelayEstimate.Submitted(record, sample.qpcFrequency, sample.expectedDisplayHz,
+                    flipQueue.Depth(), startupReadinessRevision.load(std::memory_order_acquire),
+                    reinterpret_cast<uintptr_t>(negotiatedMonitor));
+        }
 
         if (displayCadenceSourceGeneration != record.generation)
             displayCadenceRecovery.OutputChanged();
@@ -24981,6 +24991,32 @@ void LibplaceboVideoRenderer::SetRenderLoadDisplayRefreshRate(
 		validated, std::memory_order_release);
 }
 
+
+bool LibplaceboVideoRenderer::GetEstimatedPresentationDelay(double& leadMs, double& totalMs) const
+{
+	if (!m_impl || !m_timingClock)
+		return false;
+	AlphaOsdDelayEstimate estimate;
+	{
+		std::lock_guard<std::mutex> guard(m_impl->osdDelayMutex);
+		estimate = m_impl->osdDelayEstimate;
+	}
+	if (!estimate.monitor || PerformanceCounterNow() > estimate.submission.ValidUntilQpc())
+		return false;
+	const auto frequency = m_timingClock->TimingClockTicksPerSecond();
+	const auto before = PerformanceCounterNow();
+	const auto hardwareNow = m_timingClock->TimingClockNow();
+	const auto after = PerformanceCounterNow();
+	const auto monitor = MonitorFromWindow(m_videoHwnd, MONITOR_DEFAULTTONULL);
+	const auto targetHz = m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire);
+	std::lock_guard<std::mutex> guard(m_queueMutex);
+	return !m_stopRequested && estimate.generation == m_queueGeneration &&
+		estimate.monitor == reinterpret_cast<uintptr_t>(monitor) &&
+		estimate.outputRevision == m_impl->startupReadinessRevision.load(std::memory_order_acquire) &&
+		!m_impl->resizePending.load() && !m_impl->outputRenegotiationPending.load() &&
+		std::abs(targetHz - estimate.refreshHz) <= targetHz * 0.001 &&
+		estimate.DelayAt(hardwareNow, frequency, before, after, leadMs, totalMs);
+}
 
 bool LibplaceboVideoRenderer::GetPresentationTargetTiming(
 	double& leadMs, double& captureToTargetMs) const

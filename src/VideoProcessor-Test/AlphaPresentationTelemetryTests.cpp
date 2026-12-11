@@ -36,6 +36,75 @@ namespace Tests
 			return sample;
 		}
 
+        TEST_METHOD(DelayEstimateUsesCaptureOfSelectedPixelsAndTargetPeriod)
+        {
+            AlphaOsdDelayEstimate estimate;
+            auto record = Record(7);
+            record.captureTimestamp = 2040000; // Incoming PTS differs from the selected picture.
+            record.selectedCaptureTimestamp = 2000000;
+            record.swapEndQpc = 10000000;
+            estimate.Submitted(record, 1000000, 59.94, 3, 1, 2);
+            double lead = 0.0, total = 0.0;
+            Assert::IsTrue(estimate.DelayAt(2080000, 1000000, 10010000, 10010000, lead, total));
+            Assert::AreEqual(500.0 / 59.94, lead, 0.001);
+            Assert::AreEqual(70.0 + lead, total, 0.001);
+
+            // Repeat the exact same captured picture one refresh later on a 120 Hz output.
+            record.cadenceRepeat = true;
+            record.swapEndQpc += 16683;
+            estimate.Submitted(record, 1000000, 120.0, 3, 2, 3);
+            Assert::IsTrue(estimate.DelayAt(2096683, 1000000, 10026683, 10026683, lead, total));
+            Assert::AreEqual(500.0 / 120.0, lead, 0.001);
+            Assert::AreEqual(86.683 + lead, total, 0.001);
+        }
+
+        TEST_METHOD(DelayEstimateGrowsOnBurstsDrainsAndResetsOnOutputOrSourceChange)
+        {
+            AlphaOsdDelayEstimate estimate;
+            auto record = Record(1);
+            record.selectedCaptureTimestamp = 1;
+            record.swapEndQpc = 1000000;
+            auto submit = [&](int ticks, uint64_t revision, uintptr_t monitor, double hz = 50.0) {
+                record.swapEndQpc += ticks;
+                estimate.Submitted(record, 1000000, hz, 3, revision, monitor);
+                return estimate.presentMs;
+            };
+            Assert::AreEqual(10.0, submit(0, 1, 2));
+            Assert::AreEqual(29.0, submit(1000, 1, 2));
+            Assert::AreEqual(48.0, submit(1000, 1, 2));
+            Assert::AreEqual(60.0, submit(1000, 1, 2));
+            Assert::AreEqual(60.0, submit(20000, 1, 2));
+            Assert::AreEqual(10.0, submit(90000, 1, 2));
+            Assert::AreEqual(29.0, submit(1000, 1, 2));
+            ++record.generation;
+            Assert::AreEqual(10.0, submit(1000, 1, 2));
+            Assert::AreEqual(10.0, submit(1000, 1, 3));
+            Assert::AreEqual(10.0, submit(1000, 2, 3));
+            Assert::AreEqual(5.0, submit(1000, 2, 3, 100.0));
+        }
+
+        TEST_METHOD(DelayEstimateRequiresFreshSubmissionSelectedCaptureAndTarget)
+        {
+            AlphaOsdDelayEstimate estimate;
+            auto record = Record(1);
+            record.selectedCaptureTimestamp = 5000;
+            record.swapEndQpc = 1000000;
+            double lead = 0, total = 0;
+            estimate.Submitted(record, 1000000, 60, 3, 1, 2);
+            Assert::IsFalse(estimate.DelayAt(6000, 1000000, 1250001, 1250001, lead, total));
+            Assert::IsFalse(estimate.DelayAt(6000, 1000000, 1000000, 1002001, lead, total));
+            Assert::IsFalse(estimate.DelayAt(4000, 1000000, 1000000, 1000000, lead, total));
+            for (const double hz : {0.0, 501.0}) {
+                estimate.Submitted(record, 1000000, hz, 3, 1, 2);
+                Assert::IsFalse(estimate.DelayAt(6000, 1000000, 1000000, 1000000, lead, total));
+            }
+            estimate.Submitted(record, 1000000, 60, 3, 1, 0);
+            Assert::IsFalse(estimate.DelayAt(6000, 1000000, 1000000, 1000000, lead, total));
+            record.selectedCaptureTimestamp = -1;
+            estimate.Submitted(record, 1000000, 60, 3, 1, 2);
+            Assert::IsFalse(estimate.DelayAt(6000, 1000000, 1000000, 1000000, lead, total));
+        }
+
         TEST_METHOD(WindowedStatisticsRequireOneIdentifiedActiveTarget)
         {
             using namespace SwapchainOutputProbe;

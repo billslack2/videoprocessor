@@ -53,6 +53,54 @@ bool AlphaDisplayedFrame::DelayAt(int64_t hardwareNow, int64_t hardwareFrequency
 	return totalMs >= presentMs;
 }
 
+void AlphaOsdDelayEstimate::Submitted(const AlphaPresentationRecord& record,
+	int64_t frequency, double targetHz, unsigned queueDepth, uint64_t revision,
+	uintptr_t targetMonitor)
+{
+	if (!targetMonitor || !std::isfinite(targetHz) || targetHz < 10.0 || targetHz > 500.0 ||
+		record.selectedCaptureTimestamp < 0 || record.swapEndQpc <= 0 || frequency <= 0)
+	{
+		*this = {};
+		return;
+	}
+
+	const double periodMs = 1000.0 / targetHz;
+	const unsigned capacity = (std::max)(1u, queueDepth);
+	// Without display phase the average wait to the next refresh is half a period.
+	double leadMs = 0.5 * periodMs;
+	if (monitor == targetMonitor && generation == record.generation && outputRevision == revision &&
+		submission.qpcFrequency == frequency && depth == capacity &&
+		std::abs(targetHz - refreshHz) <= targetHz * 0.001 &&
+		record.swapEndQpc >= submission.swapEndQpc && record.swapEndQpc <= submission.ValidUntilQpc())
+	{
+		// Each submitted buffer consumes a refresh. Elapsed time drains the
+		// modeled queue, and the negotiated queue capacity bounds its lead.
+		const double elapsedMs = (record.swapEndQpc - submission.swapEndQpc) * 1000.0 / frequency;
+		leadMs = std::clamp(presentMs + periodMs - elapsedMs, leadMs, capacity * periodMs);
+	}
+	// Reuse the clock-pair conversion at the measured end of Present. Add
+	// the unobserved wait separately so a prediction is never a DXGI timestamp.
+	submission = {record.selectedCaptureTimestamp, record.swapEndQpc, record.swapEndQpc, frequency};
+	generation = record.generation;
+	outputRevision = revision;
+	monitor = targetMonitor;
+	refreshHz = targetHz;
+	depth = capacity;
+	presentMs = leadMs;
+}
+
+bool AlphaOsdDelayEstimate::DelayAt(int64_t hardwareNow, int64_t hardwareFrequency,
+	int64_t beforeClockReadQpc, int64_t afterClockReadQpc, double& leadMs, double& totalMs) const
+{
+	double unused = 0.0, captureToSubmitMs = 0.0;
+	if (!submission.DelayAt(hardwareNow, hardwareFrequency, beforeClockReadQpc,
+		afterClockReadQpc, unused, captureToSubmitMs))
+		return false;
+	leadMs = presentMs;
+	totalMs = captureToSubmitMs + leadMs;
+	return true;
+}
+
 AlphaPresentationTelemetry::AlphaPresentationTelemetry(size_t capacity)
 	: m_capacity(std::max<size_t>(1, capacity))
 {
