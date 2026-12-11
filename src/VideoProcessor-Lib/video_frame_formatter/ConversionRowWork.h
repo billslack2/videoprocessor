@@ -26,6 +26,8 @@ public:
             CloseThreadpoolWork(jobs[i].work);
     }
 
+    uint32_t HelperCount() const noexcept { return available; }
+
     template<typename Convert>
     void Run(uint32_t groups, bool parallel, const Convert& convert)
     {

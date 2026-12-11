@@ -300,7 +300,7 @@ void CRGBDolbyVisionTunnelFormatter::OnVideoState(VideoStateComPtr& state)
 	m_endOfStreamAfterCounter = 0;
 	m_hasEndOfStream = false;
 	DebugLog::Log("Dolby Vision RGB tunnel unpack: %s, row workers=%u",
-		m_hasAVX2 ? "AVX2" : "scalar", m_workerCount);
+		m_hasAVX2 ? "AVX2" : "scalar", m_rowWork.HelperCount());
 }
 
 bool CRGBDolbyVisionTunnelFormatter::FormatVideoFrame(
