@@ -39,6 +39,7 @@ void CV210toP210VideoFrameFormatter::ConvertAVX2(
 	const uint8_t* sourceFrame, uint16_t* destinationY,
 	uint16_t* destinationUV, uint32_t firstLine, uint32_t endLine) const
 {
+	const uint32_t vectorWidth = m_width - (m_width % 12U);
 	for (uint32_t line = firstLine; line < endLine; ++line)
 	{
 		const uint8_t* source = sourceFrame + static_cast<size_t>(line) * m_sourceStride;
