@@ -15742,9 +15742,6 @@ void CVideoProcessorDlg::OnTimer(UINT_PTR nIDEvent)
 						alphaPresentationLeadMs, alphaCaptureToPresentationMs);
 				if (alphaPresentationKnown)
 				{
-					// Match the Alpha OSD: DirectShow scheduling is not the
-					// presentation authority for this renderer, but its DXGI timing
-					// forecast is meaningful and available in normal playback.
 					cstring.Format(_T("%.01f"), alphaPresentationLeadMs);
 					m_rendererLatencyDsLeadText.SetWindowText(cstring);
 					cstring.Format(_T("%.01f"), alphaCaptureToPresentationMs);
@@ -17005,8 +17002,8 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 				m_videoRenderer->GetPresentationTargetTiming(
 					stats.presentationTargetLeadMs,
 					stats.captureToPresentationTargetMs);
-			m_videoRenderer->GetPresentationTimingStatus(
-				stats.presentationTimingStatus);
+			if (!stats.presentationTargetTimingKnown)
+				m_videoRenderer->GetPresentationTimingStatus(stats.presentationTimingStatus);
 		}
 		// HDR10 and Measured from the frame libplacebo last tone mapped. A
 		// frame with Dolby Vision metadata has no CLL/FALL; its scene values

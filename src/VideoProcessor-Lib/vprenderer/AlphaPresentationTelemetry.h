@@ -73,6 +73,10 @@ struct AlphaPresentationRecord
     double selectedSourcePts = 0.0, outputPts = 0.0;
     bool temporalActive = false;
 	int64_t captureTimestamp = 0;
+	// Raw hardware timestamp of the packet selected for this output.
+	int64_t selectedCaptureTimestamp = -1;
+	uint64_t timingEpoch = 0;
+	int64_t swapEndQpc = 0;
 	int64_t callbackQpc = 0;
 	int64_t enqueueQpc = 0;
 	int64_t dequeueQpc = 0;
@@ -118,6 +122,19 @@ struct AlphaDxgiPresentationSample
 	double expectedDisplayHz = 0.0;
 };
 
+struct AlphaDisplayedFrame
+{
+	int64_t captureTimestamp = -1;
+	int64_t swapEndQpc = 0;
+	int64_t displayQpc = 0;
+	int64_t qpcFrequency = 0;
+
+	bool DelayAt(int64_t hardwareNow, int64_t hardwareFrequency,
+		int64_t beforeClockReadQpc, int64_t afterClockReadQpc,
+		double& presentMs, double& totalMs) const;
+	int64_t ValidUntilQpc() const;
+};
+
 struct AlphaPresentationSnapshot
 {
 	AlphaPresentationEvidence evidence = AlphaPresentationEvidence::Unavailable;
@@ -146,6 +163,7 @@ public:
 	void RecordSubmission(const AlphaPresentationRecord& record);
 	void Observe(const AlphaDxgiPresentationSample& sample);
 	AlphaPresentationSnapshot Snapshot() const;
+	const AlphaDisplayedFrame& DisplayedFrame() const { return m_displayedFrame; }
 	const std::deque<AlphaPresentationRecord>& RecentRecords() const
 	{
 		return m_records;
@@ -158,6 +176,8 @@ public:
 private:
 	void ResetCadence(AlphaPresentationEvidence evidence);
 
+	AlphaDisplayedFrame m_displayedFrame;
+	uint64_t m_timingEpoch = 0;
 	size_t m_capacity;
 	uint64_t m_generation = 0;
 	std::deque<AlphaPresentationRecord> m_records;

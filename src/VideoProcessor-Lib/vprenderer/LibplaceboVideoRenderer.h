@@ -317,9 +317,10 @@ private:
 	std::atomic_bool m_implInitialized{false};
 	std::atomic<double> m_entryLatencyMs{0.0};
 	std::atomic<double> m_exitLatencyMs{0.0};
-	std::atomic_bool m_presentationTargetTimingKnown{false};
-	std::atomic<double> m_presentationTargetLeadMs{0.0};
-	std::atomic<double> m_captureToPresentationTargetMs{0.0};
+	// Published together under m_queueMutex for the current source generation.
+	int64_t m_presentationTimingValidUntilQpc = 0;
+	double m_presentationTargetLeadMs = 0.0;
+	double m_captureToPresentationTargetMs = 0.0;
 	std::atomic<uint64_t> m_droppedFrames{0};
 	std::atomic<uint64_t> m_queueCapacityDrops{0};
 	std::atomic<uint64_t> m_recoveryDrops{0};

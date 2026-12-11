@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace
 {
@@ -21,6 +22,35 @@ namespace
 			std::abs(observed - expected) / expected <=
 				MAX_EXPECTED_RATE_RELATIVE_ERROR;
 	}
+}
+
+int64_t AlphaDisplayedFrame::ValidUntilQpc() const
+{
+	// The OSD shows a recent flip, including between source submissions.
+	return displayQpc > 0 && qpcFrequency > 0 &&
+		displayQpc <= (std::numeric_limits<int64_t>::max)() - qpcFrequency / 4
+		? displayQpc + qpcFrequency / 4 : 0;
+}
+
+bool AlphaDisplayedFrame::DelayAt(int64_t hardwareNow, int64_t hardwareFrequency,
+	int64_t beforeClockReadQpc, int64_t afterClockReadQpc,
+	double& presentMs, double& totalMs) const
+{
+	if (captureTimestamp < 0 || hardwareNow < captureTimestamp || hardwareFrequency <= 0 ||
+		swapEndQpc <= 0 || displayQpc <= 0 || qpcFrequency <= 0 ||
+		beforeClockReadQpc < displayQpc || beforeClockReadQpc < swapEndQpc ||
+		afterClockReadQpc < beforeClockReadQpc ||
+		afterClockReadQpc > ValidUntilQpc() ||
+		afterClockReadQpc - beforeClockReadQpc > qpcFrequency / 500)
+		return false;
+
+	// The capture clock can have a different origin and frequency from QPC.
+	// Bound clock-pair uncertainty to 1 ms either side of the midpoint.
+	const int64_t midpoint = beforeClockReadQpc + (afterClockReadQpc - beforeClockReadQpc) / 2;
+	const double captureAgeMs = (hardwareNow - captureTimestamp) * 1000.0 / hardwareFrequency;
+	totalMs = captureAgeMs - (midpoint - displayQpc) * 1000.0 / qpcFrequency;
+	presentMs = (std::max)(int64_t{0}, displayQpc - swapEndQpc) * 1000.0 / qpcFrequency;
+	return totalMs >= presentMs;
 }
 
 AlphaPresentationTelemetry::AlphaPresentationTelemetry(size_t capacity)
@@ -50,6 +80,7 @@ void AlphaPresentationTelemetry::RecordSubmission(
 		Reset(record.generation);
 
 	m_records.push_back(record);
+	m_records.back().timingEpoch = m_timingEpoch;
 	while (m_records.size() > m_capacity)
 		m_records.pop_front();
 	m_lastSubmittedSequence = record.sourceSequence;
@@ -129,8 +160,15 @@ void AlphaPresentationTelemetry::Observe(
 		}
 	}
 
+	const AlphaPresentationRecord* exact = nullptr;
+	bool ambiguousId = false;
 	for (AlphaPresentationRecord& record : m_records)
 	{
+		if (sample.presentCount != 0 && record.presentId == sample.presentCount)
+		{
+			ambiguousId = exact != nullptr;
+			exact = &record;
+		}
 		if (!record.presented && record.presentId != 0 &&
 			record.presentId <= sample.presentCount)
 		{
@@ -174,6 +212,29 @@ void AlphaPresentationTelemetry::Observe(
 			m_hasLastObservation = false;
 		}
 	}
+	// DXGI names only the last displayed present. Earlier IDs crossed by its
+	// high-water mark have no individual display timestamp.
+	m_displayedFrame = {};
+	if (exact && !ambiguousId && m_evidence == AlphaPresentationEvidence::Stable &&
+		exact->timingEpoch == m_timingEpoch && exact->selectedCaptureTimestamp >= 0 && exact->submitQpc > 0 &&
+		exact->swapEndQpc >= exact->submitQpc && m_qpcFrequency == sample.qpcFrequency &&
+		m_measuredDisplayHz >= 10.0 && m_measuredDisplayHz <= 500.0)
+	{
+		const int64_t refreshDelta = static_cast<int64_t>(sample.presentRefreshCount) - sample.syncRefreshCount;
+		const double offsetSeconds = refreshDelta / m_measuredDisplayHz;
+		if (std::abs(offsetSeconds) <= 0.25)
+		{
+			const int64_t offset = std::llround(offsetSeconds * m_qpcFrequency);
+			if (offset <= 0 || sample.syncQpc <= (std::numeric_limits<int64_t>::max)() - offset)
+			{
+				const int64_t displayQpc = sample.syncQpc + offset;
+				if (displayQpc >= exact->submitQpc)
+					m_displayedFrame = {exact->selectedCaptureTimestamp, exact->swapEndQpc,
+						displayQpc, m_qpcFrequency};
+			}
+		}
+	}
+
 	if (m_evidence != AlphaPresentationEvidence::Disjoint)
 	{
 		m_lastObservedSample = sample;
@@ -212,6 +273,8 @@ AlphaPresentationSnapshot AlphaPresentationTelemetry::Snapshot() const
 void AlphaPresentationTelemetry::ResetCadence(
 	AlphaPresentationEvidence evidence)
 {
+	++m_timingEpoch;
+	m_displayedFrame = {};
 	m_evidence = evidence;
 	m_cadenceSamples = 0;
 	m_firstSyncRefresh = 0;

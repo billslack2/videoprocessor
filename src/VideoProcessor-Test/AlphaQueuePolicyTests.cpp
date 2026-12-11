@@ -37,6 +37,39 @@ namespace Tests
 			Assert::IsFalse(timing.Snapshot(12001, latest, average, peak));
 		}
 
+		TEST_METHOD(FootballRecoveryDropsExactlyTheExpiredHead)
+		{
+			// December 10, 21:23:18. These are the seven submissions available
+			// to the recovery decision. Later submissions cannot authorize a keep.
+			struct Sample { double gap, credit, work, swap, oldest; };
+			const Sample samples[] = {
+				{15.852,5.947,9.812,0.146,72.704}, {17.951,6.701,11.055,0.109,70.485},
+				{17.964,5.495,12.322,0.120,70.484}, {14.293,4.154,9.934,0.080,72.440},
+				{16.473,6.609,9.724,0.092,70.389}, {18.406,6.761,11.520,0.113,70.335},
+				{18.875,5.075,30.124,16.600,70.502}
+			};
+			AlphaRecoveryHistory history;
+			uint64_t serial = 240174, source = 240185;
+			for (const auto& s : samples) {
+				AlphaRecoveryHistory::Row row{};
+				row.generation=2; row.epoch=3; row.serial=serial++; row.source=source++;
+				row.depth=5; row.gap=s.gap; row.credit=s.credit; row.work=s.work;
+				row.swap=s.swap; row.oldest=s.oldest;
+				history.Push(row, [](const auto&) {});
+			}
+			const double period = 16.683, hz = 1000.0/period, cycle = 29.541;
+			const double threshold = AlphaQueuePolicy::StaleBacklogAgeThresholdMs(hz,4);
+			Assert::AreEqual(100.0,threshold,0.001);
+			struct Frame { bool cadenceRepeat = false; double age = 0; };
+			std::deque<Frame> queue(6);
+			queue[0].age=100.046; queue[1].age=83.338;
+			Assert::AreEqual<size_t>(1,AlphaQueuePolicy::RecoveryDropCount(queue,4,cycle,hz,
+				[](const Frame& f) { return f.age; }));
+			Assert::IsFalse(history.CanKeepReadyHead(2,3,240180,240192,6,4,8,100.046,period,cycle));
+			Assert::IsFalse(history.KeepAfterRepeat(2,3,240180,240192,6,4,8,100.046,threshold,period,cycle));
+			Assert::IsFalse(history.CanKeepAfterCoveredGap(2,3,240180,240192,6,4,8,100.046,threshold,period,cycle));
+		}
+
 		TEST_METHOD(PreviewReportsPhysicalAvailabilityBeyondConfiguredBudget)
 		{
 			struct Frame { bool cadenceRepeat = false; };

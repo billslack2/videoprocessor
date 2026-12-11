@@ -643,7 +643,11 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
     const auto delayFormat = stats.isAlphaRenderer ? L"~%.0f ms (DXGI)" : L"%.0f ms";
     add(L"Delay:", delayKnown ? format(delayFormat, stats.isAlphaRenderer
         ? stats.captureToPresentationTargetMs : stats.scheduledLatencyMs) : CString(L"---"));
-    add(L"- Renderer:", stats.vpInternalLatencyKnown ? format(L"%.0f ms", stats.vpInternalLatencyMs) : CString(L"---"));
+    const bool matchedDelay = stats.isAlphaRenderer && delayKnown;
+    const double rendererMs = matchedDelay
+        ? stats.captureToPresentationTargetMs - stats.presentationTargetLeadMs : stats.vpInternalLatencyMs;
+    add(L"- Renderer:", matchedDelay || stats.vpInternalLatencyKnown
+        ? format(L"%.0f ms", rendererMs) : CString(L"---"));
     CString presentDelay(L"---");
     if (delayKnown) presentDelay = format(delayFormat, stats.isAlphaRenderer
         ? stats.presentationTargetLeadMs : stats.dsScheduleLeadMs);

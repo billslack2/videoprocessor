@@ -201,6 +201,7 @@ public:
         stats.presentationTargetLeadMs=6;
         const auto rows=StatsOverlayWindow::BuildStatsRows(stats);
         Assert::AreEqual(L"~75 ms (DXGI)",Find(rows,L"Delay:").value.c_str());
+        Assert::AreEqual(L"69 ms",Find(rows,L"- Renderer:").value.c_str());
         Assert::AreEqual(L"~6 ms (DXGI)",Find(rows,L"- Present:").value.c_str());
         VerifyNative(stats);
     }

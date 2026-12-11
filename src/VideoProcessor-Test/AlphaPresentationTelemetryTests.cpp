@@ -48,6 +48,137 @@ namespace Tests
 			telemetry.Observe(disjoint);
 			Assert::AreEqual(0.0, telemetry.Snapshot().observedDisplayHz);
 		}
+		static AlphaDxgiPresentationSample Flip(uint32_t id, uint32_t refresh, int64_t qpc)
+		{
+			auto sample = Sample(id, qpc);
+			sample.qpcFrequency = 10000000;
+			sample.syncRefreshCount = sample.presentRefreshCount = refresh;
+			sample.expectedDisplayHz = 60.0;
+			return sample;
+		}
+
+		static void Warm(AlphaPresentationTelemetry& telemetry, const AlphaDxgiPresentationSample& last)
+		{
+			for (uint32_t back = 19; back > 0; --back)
+				telemetry.Observe(Flip(last.presentCount - back, last.syncRefreshCount - back,
+					last.syncQpc - 166667LL * back));
+			telemetry.Observe(last);
+		}
+
+		TEST_METHOD(ExactFootballFlipsIncludeAllQueuedRefreshes)
+		{
+			// Actual VP callback, Present return and DXGI samples from the 59.94 Hz game.
+			struct Case { uint32_t id, refresh; int64_t sync, callback, end, displayed; double expected; };
+			for (const auto& c : {
+				Case{21912,10862358,2811644163952,2811643249420,2811644300868,2811644664006,141.459},
+				Case{34835,10875281,2813800117637,2813799202212,2813800186666,2813800618337,141.613}})
+			{
+				AlphaPresentationTelemetry telemetry;
+				Warm(telemetry, Flip(c.id-3, c.refresh, c.sync));
+				auto frame = Record(c.id);
+				frame.submitQpc = c.end - 1000;
+				frame.swapEndQpc = c.end;
+				// Independent synthetic hardware clock anchored at the recorded callback.
+				frame.selectedCaptureTimestamp = 25000;
+				telemetry.RecordSubmission(frame);
+				Assert::AreEqual<int64_t>(0, telemetry.DisplayedFrame().displayQpc);
+				telemetry.Observe(Flip(c.id, c.refresh+3, c.displayed));
+				const auto matched = telemetry.DisplayedFrame();
+				Assert::AreEqual(c.displayed, matched.displayQpc);
+				double present = 0, total = 0;
+				const int64_t now = c.displayed + 100000;
+				Assert::IsTrue(matched.DelayAt(25000 + (now - c.callback)/10, 1000000,
+					now-100, now+100, present, total));
+				Assert::AreEqual(c.expected, total, 0.002);
+				Assert::AreEqual((c.displayed-c.end)/10000.0, present, 0.001);
+			}
+		}
+
+		TEST_METHOD(ExactFlipUsesSignedRefreshOffsetAndRejectsMissingOrStaleEvidence)
+		{
+			AlphaPresentationTelemetry telemetry;
+			Warm(telemetry, Flip(40, 100, 10000000));
+			auto first = Record(41);
+			first.submitQpc = 10005000;
+			first.swapEndQpc = 10010000;
+			first.selectedCaptureTimestamp = 20000;
+			telemetry.RecordSubmission(first);
+			auto sample = Flip(41, 103, 10500000);
+			sample.presentRefreshCount = 101;
+			telemetry.Observe(sample);
+			const auto shown = telemetry.DisplayedFrame();
+			Assert::AreEqual(10166667.0, double(shown.displayQpc), 3.0);
+			double lead = 0, total = 0;
+			Assert::IsFalse(shown.DelayAt(15000, 1000000, 10600000, 10600000, lead, total));
+			Assert::IsFalse(shown.DelayAt(80000, 1000000, 10600000, 10630000, lead, total));
+			Assert::IsFalse(shown.DelayAt(800000, 1000000, 15000000, 15000000, lead, total));
+			telemetry.Observe(Flip(43,104,10666667));
+			Assert::AreEqual<int64_t>(0, telemetry.DisplayedFrame().displayQpc);
+			auto second = Record(44);
+			second.submitQpc = 10666667;
+			second.swapEndQpc = 11050000;
+			second.selectedCaptureTimestamp = 30000;
+			telemetry.RecordSubmission(second);
+			sample = Flip(44, 105, 10833334);
+			sample.presentRefreshCount = 106;
+			telemetry.Observe(sample);
+			const auto duringPresent = telemetry.DisplayedFrame();
+			Assert::AreEqual(11000000.0, double(duringPresent.displayQpc), 3.0);
+			Assert::IsTrue(duringPresent.DelayAt(100000,1000000,11100000,11100000,lead,total));
+			Assert::AreEqual(0.0,lead);
+			sample.disjoint = true;
+			telemetry.Observe(sample);
+			Assert::AreEqual<int64_t>(0, telemetry.DisplayedFrame().displayQpc);
+			telemetry.Reset(2);
+			Assert::AreEqual<int64_t>(0, telemetry.DisplayedFrame().displayQpc);
+		}
+
+		TEST_METHOD(CachedRepeatUsesTheSelectedCaptureAndRejectsAmbiguousPresentIds)
+		{
+			AlphaPresentationTelemetry telemetry;
+			Warm(telemetry, Flip(40, 100, 10000000));
+			auto repeat = Record(91);
+			repeat.presentId = 41;
+			repeat.temporalActive = true;
+			repeat.cadenceRepeat = true;
+			repeat.selectedSourceSequence = 88;
+			repeat.captureTimestamp = 98000;
+			repeat.selectedCaptureTimestamp = 44000;
+			repeat.submitQpc = 10001000;
+			repeat.swapEndQpc = 10002000;
+			telemetry.RecordSubmission(repeat);
+			telemetry.Observe(Flip(41,101,10166667));
+			Assert::AreEqual<int64_t>(44000,telemetry.DisplayedFrame().captureTimestamp);
+
+			repeat.presentId = 42;
+			telemetry.RecordSubmission(repeat);
+			telemetry.RecordSubmission(repeat);
+			telemetry.Observe(Flip(42,102,10333334));
+			Assert::AreEqual<int64_t>(0,telemetry.DisplayedFrame().displayQpc);
+			repeat.presentId = 43;
+			repeat.selectedCaptureTimestamp = -1;
+			telemetry.RecordSubmission(repeat);
+			telemetry.Observe(Flip(43,103,10500001));
+			Assert::AreEqual<int64_t>(0,telemetry.DisplayedFrame().displayQpc);
+		}
+
+		TEST_METHOD(DisjointIntervalCannotReviveAnOldQueuedPresentAfterRewarming)
+		{
+			AlphaPresentationTelemetry telemetry;
+			Warm(telemetry, Flip(40, 100, 10000000));
+			auto queued = Record(100);
+			queued.selectedCaptureTimestamp = 11000;
+			queued.submitQpc = 10100000;
+			queued.swapEndQpc = 10101000;
+			telemetry.RecordSubmission(queued);
+			auto disjoint = Flip(41, 101, 10166667);
+			disjoint.disjoint = true;
+			telemetry.Observe(disjoint);
+			Warm(telemetry, Flip(100, 121, 13500007));
+			Assert::IsTrue(telemetry.Snapshot().evidence == AlphaPresentationEvidence::Stable);
+			Assert::AreEqual<int64_t>(0,telemetry.DisplayedFrame().displayQpc);
+		}
+
 		TEST_METHOD(BoundsRetainedCorrelationRecords)
 		{
 			AlphaPresentationTelemetry telemetry(3);
