@@ -19,7 +19,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <immintrin.h>
+#include "DeckLinkR12Avx2.h"
 #include "CDeckLinkRGBToP010VideoFrameFormatter.h"
 #include "CDeckLinkRGBToP010VideoFrameFormatter.Common.h"
 using namespace DeckLinkP010Detail;
@@ -30,48 +30,38 @@ using namespace DeckLinkP010Detail;
 
 namespace
 {
-	inline void DecodeR12BlockAVX2(const uint8_t* source, bool bigEndian,
-		int32_t* red, int32_t* green, int32_t* blue) noexcept
-	{
-		// Both DeckLink R12 layouts carry the SMPTE 268M C4 byte stream.
-		// R12B reverses each 32-bit word. Normalize a complete eight-pixel
-		// block once instead of reconstructing four independently crossed
-		// pixel pairs through ReadPixelPair.
-		alignas(32) uint8_t logicalBytes[36];
-		const uint8_t* bytes = source;
-		if (bigEndian)
-		{
-			const __m256i reverseEachWord = _mm256_setr_epi8(
-				3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
-				3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
-			_mm256_store_si256(reinterpret_cast<__m256i*>(logicalBytes),
-				_mm256_shuffle_epi8(
-					_mm256_loadu_si256(reinterpret_cast<const __m256i*>(source)),
-					reverseEachWord));
-			logicalBytes[32] = source[35];
-			logicalBytes[33] = source[34];
-			logicalBytes[34] = source[33];
-			logicalBytes[35] = source[32];
-			bytes = logicalBytes;
-		}
+	struct RgbChannels {
+		__m256i red, green, blue;
+	};
 
-		for (uint32_t pair = 0; pair < 4; ++pair)
-		{
-			const uint8_t* packed = bytes + pair * 9U;
-			const uint32_t index = pair * 2U;
-			red[index] = Scale12To10(static_cast<uint16_t>(
-				packed[0] | ((packed[1] & 0x0F) << 8)));
-			green[index] = Scale12To10(static_cast<uint16_t>(
-				(packed[1] >> 4) | (packed[2] << 4)));
-			blue[index] = Scale12To10(static_cast<uint16_t>(
-				packed[3] | ((packed[4] & 0x0F) << 8)));
-			red[index + 1] = Scale12To10(static_cast<uint16_t>(
-				(packed[4] >> 4) | (packed[5] << 4)));
-			green[index + 1] = Scale12To10(static_cast<uint16_t>(
-				packed[6] | ((packed[7] & 0x0F) << 8)));
-			blue[index + 1] = Scale12To10(static_cast<uint16_t>(
-				(packed[7] >> 4) | (packed[8] << 4)));
-		}
+	inline RgbChannels DecodeR12BlockAVX2(const uint8_t* source, bool bigEndian) noexcept
+	{
+		// Each block has exactly 36 bytes. The last load overlaps the middle
+		// one so even the final pixel of an unpadded row needs no overread.
+		auto loadWords = [&](uint32_t offset) {
+			const __m128i words = _mm_loadu_si128(reinterpret_cast<const __m128i*>(source + offset));
+			const __m128i reverseWords = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+			return bigEndian ? _mm_shuffle_epi8(words, reverseWords) : words;
+		};
+		// For all 4096 input codes this rounded Q15 multiply equals
+		// (code * 1023 + 2047) / 4095. The scalar converter uses the exact table.
+		auto normalized = [](__m128i packed) {
+			return _mm_mulhrs_epi16(DeckLinkR12Avx2::UnpackEight(packed), _mm_set1_epi16(8186));
+		};
+		const __m128i a = normalized(loadWords(0));                   // RGBRGBRG
+		const __m128i b = normalized(loadWords(12));                  // BRGBRGBR
+		const __m128i c = normalized(_mm_srli_si128(loadWords(20), 4)); // GBRGBRGB
+
+		// Select one channel in each lane across the three groups. Shuffle those
+		// eight words into pixel order before the 32-bit color-matrix operations.
+		const __m128i red = _mm_blend_epi16(_mm_blend_epi16(a, b, 0x92), c, 0x24);
+		const __m128i green = _mm_blend_epi16(_mm_blend_epi16(a, b, 0x24), c, 0x49);
+		const __m128i blue = _mm_blend_epi16(_mm_blend_epi16(a, b, 0x49), c, 0x92);
+		return {
+			_mm256_cvtepu16_epi32(_mm_shuffle_epi8(red,   _mm_setr_epi8(0,1, 6,7, 12,13, 2,3, 8,9, 14,15, 4,5, 10,11))),
+			_mm256_cvtepu16_epi32(_mm_shuffle_epi8(green, _mm_setr_epi8(2,3, 8,9, 14,15, 4,5, 10,11, 0,1, 6,7, 12,13))),
+			_mm256_cvtepu16_epi32(_mm_shuffle_epi8(blue,  _mm_setr_epi8(4,5, 10,11, 0,1, 6,7, 12,13, 2,3, 8,9, 14,15)))
+		};
 	}
 
 	inline __m256i RoundQ20AVX2(__m256i value) noexcept
@@ -302,23 +292,12 @@ void CDeckLinkRGBToP010VideoFrameFormatter::ConvertR12RowPairsAVX2(
 
 		for (uint32_t x = 0; x < m_width; x += 8)
 		{
-			alignas(32) int32_t red0[8], green0[8], blue0[8];
-			alignas(32) int32_t red1[8], green1[8], blue1[8];
 			const size_t blockOffset = static_cast<size_t>(x / 8U) * 36U;
-			DecodeR12BlockAVX2(source0 + blockOffset, bigEndian,
-				red0, green0, blue0);
-			DecodeR12BlockAVX2(source1 + blockOffset, bigEndian,
-				red1, green1, blue1);
-
-			const __m256i r0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(red0));
-			const __m256i g0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(green0));
-			const __m256i b0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(blue0));
-			const __m256i r1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(red1));
-			const __m256i g1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(green1));
-			const __m256i b1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(blue1));
-			StoreEightP010Samples(y0 + x, FullRangeMatrixAVX2(r0, g0, b0,
+			const auto first = DecodeR12BlockAVX2(source0 + blockOffset, bigEndian);
+			const auto second = DecodeR12BlockAVX2(source1 + blockOffset, bigEndian);
+			StoreEightP010Samples(y0 + x, FullRangeMatrixAVX2(first.red, first.green, first.blue,
 				coefficients.yR, coefficients.yG, coefficients.yB, 0));
-			StoreEightP010Samples(y1 + x, FullRangeMatrixAVX2(r1, g1, b1,
+			StoreEightP010Samples(y1 + x, FullRangeMatrixAVX2(second.red, second.green, second.blue,
 				coefficients.yR, coefficients.yG, coefficients.yB, 0));
 
 			auto averageTwoByTwo = [&swapAdjacent](__m256i evenRow,
@@ -332,9 +311,9 @@ void CDeckLinkRGBToP010VideoFrameFormatter::ConvertR12RowPairsAVX2(
 				return _mm256_srli_epi32(
 					_mm256_add_epi32(sum, _mm256_set1_epi32(2)), 2);
 			};
-			const __m256i averageR = averageTwoByTwo(r0, r1);
-			const __m256i averageG = averageTwoByTwo(g0, g1);
-			const __m256i averageB = averageTwoByTwo(b0, b1);
+			const __m256i averageR = averageTwoByTwo(first.red, second.red);
+			const __m256i averageG = averageTwoByTwo(first.green, second.green);
+			const __m256i averageB = averageTwoByTwo(first.blue, second.blue);
 			const __m256i cb = _mm256_permutevar8x32_epi32(
 				FullRangeMatrixAVX2(averageR, averageG, averageB,
 					coefficients.cbR, coefficients.cbG, coefficients.cbB, 512),

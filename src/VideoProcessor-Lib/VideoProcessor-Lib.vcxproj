@@ -618,6 +618,7 @@
     </ClCompile>
     <ClInclude Include="video_frame_formatter\CV210toP010VideoFrameFormatter.Common.h" />
     <ClInclude Include="video_frame_formatter\ConversionRowWork.h" />
+    <ClInclude Include="video_frame_formatter\DeckLinkR12Avx2.h" />
     <ClInclude Include="video_frame_formatter\UyvyAvx2.h" />
     <ClInclude Include="video_frame_formatter\V210Avx2.h" />
     <ClInclude Include="video_frame_formatter\V210RowWorkers.h" />

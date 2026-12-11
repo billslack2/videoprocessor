@@ -4144,7 +4144,7 @@ namespace Tests
 			VideoStateComPtr state = new VideoState();
 			state->valid = true;
 			state->displayMode = std::make_shared<DisplayMode>(
-				104, 100, false, 24000, 1000);
+				512, 64, false, 24000, 1000);
 			state->videoFrameEncoding = VideoFrameEncoding::R12B;
 			state->colorspace = ColorSpace::REC_709;
 			formatter.OnVideoState(state);
@@ -4152,20 +4152,21 @@ namespace Tests
 			std::vector<BYTE> input(state->BytesPerFrame(), 0);
 			std::vector<BYTE> output(formatter.GetOutFrameSize(), 0);
 			VideoFrame frame(input.data(), 1, 0, nullptr);
-			const uint16_t referenceCodes[] = {
-				0x000, 0x001, 0x002, 0x089, 0x100, 0x800, 0xEB0, 0xFFE, 0xFFF
-			};
-
-			for (const uint16_t code : referenceCodes)
+			// 64 blocks across and 64 rows cover every 12-bit value. Use the
+			// capture stride and validate every lane, including the last row.
+			for (uint32_t code = 0; code < 4096; ++code)
 			{
-				WriteR12BBlock(input.data(), code, code, code);
-				Assert::IsTrue(formatter.FormatVideoFrame(frame, output.data()));
-				const auto* samples =
-					reinterpret_cast<const uint16_t*>(output.data());
-				const uint16_t expected10 = static_cast<uint16_t>(
-					(static_cast<uint32_t>(code) * 1023U + 2047U) / 4095U);
-				Assert::AreEqual(static_cast<unsigned int>(expected10 << 6),
-					static_cast<unsigned int>(samples[0]));
+				auto* row = input.data() + (code / 64) * state->BytesPerRow();
+				WriteR12BBlock(row + (code % 64) * 36, static_cast<uint16_t>(code),
+					static_cast<uint16_t>(code), static_cast<uint16_t>(code));
+			}
+			Assert::IsTrue(formatter.FormatVideoFrame(frame, output.data()));
+			const auto* samples = reinterpret_cast<const uint16_t*>(output.data());
+			for (uint32_t pixel = 0; pixel < 512 * 64; ++pixel)
+			{
+				const uint32_t code = pixel / 8;
+				const uint32_t expected = ((code * 1023 + 2047) / 4095) << 6;
+				Assert::AreEqual(expected, static_cast<uint32_t>(samples[pixel]));
 			}
 		}
 
