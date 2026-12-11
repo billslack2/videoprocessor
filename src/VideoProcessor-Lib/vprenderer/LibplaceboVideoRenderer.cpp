@@ -26897,9 +26897,6 @@ void LibplaceboVideoRenderer::ConversionLoop()
 }
 
 
-// A correct Present(1) normally supplies the pacing. Bound CPU workahead even
-// when it instead follows a stale/faster compositor. Wait without either mutex
-// held, and recheck stop, queue generation, output changes and the clock.
 // Called only by the render thread between source batches. Hold the FIFO lock
 // just long enough to retain one input. Conversion is never started or awaited here.
 bool LibplaceboVideoRenderer::PrepareEarlyPlanarUpload(double remainingMs)
@@ -26978,6 +26975,9 @@ bool LibplaceboVideoRenderer::PrepareEarlyPlanarUpload(double remainingMs)
     return true;
 }
 
+// A correct Present(1) normally supplies the pacing. Bound CPU workahead even
+// when it instead follows a stale/faster compositor. Wait without either mutex
+// held, and recheck stop, queue generation, output changes and the clock.
 bool LibplaceboVideoRenderer::WaitForDisplaySlot(
     std::unique_lock<std::mutex>& renderGuard, uint64_t sourceGeneration)
 {
@@ -27073,6 +27073,13 @@ bool LibplaceboVideoRenderer::WaitForDisplaySlot(
             }
         }
         if (lead > 0) {
+            // The swapchain can grant credit well before the source PTS is due.
+            // CaptureWaitNs already accounts for any intervening display repeat.
+            if (!sourceGeneration && m_impl->earlyDepth && lead >= 4000000 &&
+                PrepareEarlyPlanarUpload(lead / 1.0e6)) {
+                queue.FinishPacing(lead / 1.0e6);
+                continue;
+            }
             auto lease = queue.CurrentSignal();
             renderGuard.unlock();
             m_impl->paceTimer.Wait((std::min)(lead, int64_t(4000000)));
@@ -27117,6 +27124,11 @@ bool LibplaceboVideoRenderer::WaitForDisplaySlot(
             return true;
         }
         // Count each successful submission once, rather than each CV wake.
+        if (!sourceGeneration && m_impl->earlyDepth && waitNs >= 4000000 &&
+            PrepareEarlyPlanarUpload(waitNs / 1.0e6)) {
+            queue.AddSoftwareWait((SteadyClockNowNs() - nowNs) / 1.0e6);
+            continue;
+        }
         const auto waitLease=queue.CurrentSignal();
         m_impl->displayCadenceRecovery.RecordWorkahead(nowNs,
             m_impl->renderLoadSubmissionSerial, waitNs);
