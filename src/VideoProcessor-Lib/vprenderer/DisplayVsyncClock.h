@@ -260,6 +260,11 @@ public:
         if (deadline <= now || (conversion && !SourceDue(pts, sequence))) return 0;
         return deadline - now;
     }
+    bool CanRenderAhead(int64_t leadNs, double pts, uint64_t sequence) const
+    {
+        return cadence.Kind() == ProgressiveCadence::Mode::Matched && leadNs > 0 &&
+            leadNs < periodNs && SourceDue(pts, sequence);
+    }
     bool CanRetireBefore(double nextPts, uint64_t sequence = 0) const
     {
         if (sequence && cadence.Active()) return cadence.MayRetire(sequence, nextPts, tick);

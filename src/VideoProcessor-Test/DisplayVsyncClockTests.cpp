@@ -15,6 +15,18 @@ namespace Tests
     TEST_CLASS(DisplayVsyncClockTests)
     {
     public:
+        TEST_METHOD(RenderAheadRequiresAnEligibleMatchedSlotWithinOneRefresh)
+        {
+            DisplayVsyncClock clock;
+            Assert::IsFalse(clock.CanRenderAhead(1000000, 0, 1));
+            clock.BeginSource(0, 0, 1, 60, false, 1e-6, 1, 60);
+            Assert::IsTrue(clock.CanRenderAhead(15000000, 0, 1));
+            Assert::IsFalse(clock.CanRenderAhead(0, 0, 1));
+            Assert::IsFalse(clock.CanRenderAhead(17000000, 0, 1));
+            Assert::IsFalse(clock.CanRenderAhead(1000000, 1.0/60, 2));
+            clock.BeginSource(0, 0, 2, 60, true, 1e-6, 1, 24);
+            Assert::IsFalse(clock.CanRenderAhead(1000000, 0, 1));
+        }
         TEST_METHOD(HealthyMatchedRatesUseOneSlotDespiteCaptureJitter)
         {
             for (double hz : { 24000.0/1001, 24.0, 25.0, 30.0, 50.0, 60000.0/1001, 60.0, 120.0, 144.0, 240.0 }) {

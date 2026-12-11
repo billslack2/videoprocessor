@@ -92,6 +92,14 @@ public:
             owner.lastSource=source; budget=hz>0?1000.0/hz:0;
         }
         void Mark() { if(owner.enabled&&marked<4)stamps[++marked]=Read(); }
+        // Keep progression aligned with the actual swap boundary. The wall
+        // partition before_swap includes any intentional pre-present wait.
+        void HandoffCompleted(int64_t submitQpc) {
+            if (owner.enabled && marked == 3) {
+                stamps[3] = Read();
+                stamps[3].wall = submitQpc;
+            }
+        }
         void Submitted(bool value) { success=value; }
         DetailScope Detail(DetailStage stage) {return DetailScope(owner,stage);}
         ~Scope() { if(!owner.enabled)return; const auto end=Read(); ++owner.attempts;

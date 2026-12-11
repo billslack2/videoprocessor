@@ -92,6 +92,7 @@ struct AlphaPresentationRecord
 	double sourceUploadCpuMs = 0.0;
 	bool nativeRgbUpload = false;
 	double swapBlockMs = 0.0;
+    double handoffWaitMs = 0.0;
 	AlphaPreRenderTimings preRender;
 	bool cadenceRepeat = false;
 	bool frameStatsAvailable = false;

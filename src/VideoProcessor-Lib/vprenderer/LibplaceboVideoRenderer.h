@@ -221,7 +221,12 @@ private:
 
 	void RenderLoop();
     bool PrepareEarlyPlanarUpload(double remainingMs);
-    bool WaitForDisplaySlot(std::unique_lock<std::mutex>& renderGuard, uint64_t sourceGeneration);
+    struct CaptureHandoff {
+        uint64_t generation = 0, epoch = 0;
+        size_t reserve = 0;
+    };
+    bool WaitForDisplaySlot(std::unique_lock<std::mutex>& renderGuard, uint64_t sourceGeneration,
+        CaptureHandoff* handoff = nullptr);
 	void ConversionLoop();
 	bool HasConversionWorkLocked() const;
 	std::shared_ptr<QueuedFrame::ConvertedPayload> AcquireConversionPayload();
