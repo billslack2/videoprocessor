@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ConversionRowWork.h"
+
 #include <video_frame_formatter/IVideoFrameFormatter.h>
 #include <Windows.h>
 #include <VideoFrameEncoding.h>
@@ -15,7 +17,7 @@ public:
 	enum class ConversionMethod { AUTO, SCALAR, AVX2 };
 	void SetConversionMethod(ConversionMethod method) { m_conversionMethod = method; }
 	CRGBDolbyVisionTunnelFormatter();
-	~CRGBDolbyVisionTunnelFormatter() override;
+	~CRGBDolbyVisionTunnelFormatter() override = default;
 	CRGBDolbyVisionTunnelFormatter(const CRGBDolbyVisionTunnelFormatter&) = delete;
 	CRGBDolbyVisionTunnelFormatter& operator=(const CRGBDolbyVisionTunnelFormatter&) = delete;
 	void OnVideoState(VideoStateComPtr& state) override;
@@ -43,8 +45,6 @@ private:
 		uint32_t firstRow, uint32_t rowCount, bool leftAligned) const;
 	void ConvertRowsAVX2(const uint8_t* source, uint16_t* output,
 		uint32_t firstRow, uint32_t rowCount, bool leftAligned) const;
-	static void CALLBACK ConversionWorkCallback(
-		PTP_CALLBACK_INSTANCE instance, PVOID context, PTP_WORK work);
 	TunnelSdrRgbRange m_sdrRange = TunnelSdrRgbRange::Full;
 	VideoFrameEncoding m_encoding = VideoFrameEncoding::UNKNOWN;
 	uint32_t m_width = 0;
@@ -80,11 +80,5 @@ private:
 	bool m_hasEndOfStream = false;
 	bool m_hasAVX2 = false;
 	ConversionMethod m_conversionMethod = ConversionMethod::AUTO;
-	PTP_WORK m_conversionWork[MAX_WORKERS] = {};
-	uint32_t m_workerCount = 0;
-	const uint8_t* m_workerSource = nullptr;
-	uint16_t* m_workerOutput = nullptr;
-	bool m_workerLeftAligned = false;
-	uint32_t m_workerFirstRow[MAX_WORKERS] = {};
-	uint32_t m_workerRowCount[MAX_WORKERS] = {};
+	ConversionRowWork<MAX_WORKERS> m_rowWork;
 };

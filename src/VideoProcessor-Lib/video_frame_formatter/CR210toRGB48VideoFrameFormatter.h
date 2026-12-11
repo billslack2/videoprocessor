@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include "ConversionRowWork.h"
+
 #include <Windows.h>
 
 #include <video_frame_formatter/IVideoFrameFormatter.h>
@@ -24,7 +26,7 @@ public:
 	};
 
 	CR210toRGB48VideoFrameFormatter();
-	~CR210toRGB48VideoFrameFormatter() override;
+	~CR210toRGB48VideoFrameFormatter() override = default;
 
 	CR210toRGB48VideoFrameFormatter(const CR210toRGB48VideoFrameFormatter&) = delete;
 	CR210toRGB48VideoFrameFormatter& operator=(const CR210toRGB48VideoFrameFormatter&) = delete;
@@ -59,16 +61,9 @@ private:
 	size_t m_conversionTimeCount = 0;
 	double m_lastConversionTimeUs = 0.0;
 
-	PTP_WORK m_conversionWork[MAX_WORKERS] = {};
-	uint32_t m_workerCount = 0;
-	const uint8_t* m_workerSourceFrame = nullptr;
-	uint16_t* m_workerDestinationFrame = nullptr;
-	uint32_t m_workerFirstLine[MAX_WORKERS] = {};
-	uint32_t m_workerLineCount[MAX_WORKERS] = {};
+	ConversionRowWork<MAX_WORKERS> m_rowWork;
 
 	void AddPerformanceSample(double timeUs);
 	void ConvertRows(const uint8_t* sourceFrame, uint16_t* destinationFrame,
 		uint32_t firstLine, uint32_t lineCount) const;
-	static void CALLBACK ConversionWorkCallback(
-		PTP_CALLBACK_INSTANCE instance, PVOID context, PTP_WORK work);
 };

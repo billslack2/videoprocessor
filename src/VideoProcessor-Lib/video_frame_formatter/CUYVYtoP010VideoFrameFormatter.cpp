@@ -16,11 +16,6 @@
 // Each macropixel (4 bytes) contains 2 pixels worth of Y and 1 shared U/V pair
 // P010 format: Planar 4:2:0, 10-bit in 16-bit words (data in high 10 bits)
 //
-// AVX2 optimization strategy:
-// - Process 32 pixels (64 UYVY bytes) per iteration
-// - Use shuffle/permute to separate Y from UV
-// - Use _mm256_cvtepu8_epi16 for 8-bit to 16-bit expansion
-// - SIMD averaging for vertical chroma subsampling
 
 CUYVYtoP010VideoFrameFormatter::CUYVYtoP010VideoFrameFormatter()
 {

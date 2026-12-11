@@ -38,23 +38,6 @@ const std::array<uint16_t, 4096> SCALE_12_TO_10 =
 CDeckLinkRGBToP010VideoFrameFormatter::CDeckLinkRGBToP010VideoFrameFormatter()
 {
 	m_hasAVX2 = CpuFeatures::SupportsAvx2Kernels();
-	for (uint32_t i = 0; i < MAX_WORKERS; ++i)
-	{
-		m_conversionWork[i] = CreateThreadpoolWork(ConversionWorkCallback, this, nullptr);
-		if (!m_conversionWork[i])
-			break;
-		++m_workerCount;
-	}
-}
-
-
-CDeckLinkRGBToP010VideoFrameFormatter::~CDeckLinkRGBToP010VideoFrameFormatter()
-{
-	for (uint32_t i = 0; i < m_workerCount; ++i)
-	{
-		WaitForThreadpoolWorkCallbacks(m_conversionWork[i], TRUE);
-		CloseThreadpoolWork(m_conversionWork[i]);
-	}
 }
 
 
@@ -124,28 +107,10 @@ bool CDeckLinkRGBToP010VideoFrameFormatter::FormatVideoFrame(
 	auto* destinationUV = destinationY + static_cast<size_t>(m_width) * m_height;
 	const uint32_t totalPairs = m_height / 2;
 
-	if (m_workerCount > 0 && static_cast<uint64_t>(m_width) * m_height >= 1920ULL * 1080ULL)
-	{
-		m_workerSourceFrame = sourceFrame;
-		m_workerDestinationY = destinationY;
-		m_workerDestinationUV = destinationUV;
-		const uint32_t pairsPerSegment = totalPairs / (m_workerCount + 1);
-		uint32_t firstPair = 0;
-		for (uint32_t i = 0; i < m_workerCount; ++i)
-		{
-			m_workerFirstPair[i] = firstPair;
-			m_workerPairCount[i] = pairsPerSegment;
-			firstPair += pairsPerSegment;
-			SubmitThreadpoolWork(m_conversionWork[i]);
-		}
-
-		ConvertRowPairs(sourceFrame, destinationY, destinationUV,
-			firstPair, totalPairs - firstPair);
-		for (uint32_t i = 0; i < m_workerCount; ++i)
-			WaitForThreadpoolWorkCallbacks(m_conversionWork[i], FALSE);
-	}
-	else
-		ConvertRowPairs(sourceFrame, destinationY, destinationUV, 0, totalPairs);
+	m_rowWork.Run(totalPairs, static_cast<uint64_t>(m_width) * m_height >= 1920ULL * 1080ULL,
+		[&](uint32_t first, uint32_t count) {
+			ConvertRowPairs(sourceFrame, destinationY, destinationUV, first, count);
+		});
 
 	AddPerformanceSample(static_cast<double>((GetWallClockTime() - startTime) / 10));
 	return true;
@@ -350,25 +315,6 @@ void CDeckLinkRGBToP010VideoFrameFormatter::ConvertRowPairs(
 			uv += 2;
 		}
 	}
-}
-
-
-void CALLBACK CDeckLinkRGBToP010VideoFrameFormatter::ConversionWorkCallback(
-	PTP_CALLBACK_INSTANCE, PVOID context, PTP_WORK work)
-{
-	auto* formatter = static_cast<CDeckLinkRGBToP010VideoFrameFormatter*>(context);
-	uint32_t workerIndex = 0;
-	while (workerIndex < formatter->m_workerCount && formatter->m_conversionWork[workerIndex] != work)
-		++workerIndex;
-	if (workerIndex == formatter->m_workerCount)
-		return;
-
-	formatter->ConvertRowPairs(
-		formatter->m_workerSourceFrame,
-		formatter->m_workerDestinationY,
-		formatter->m_workerDestinationUV,
-		formatter->m_workerFirstPair[workerIndex],
-		formatter->m_workerPairCount[workerIndex]);
 }
 
 

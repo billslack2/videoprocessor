@@ -46,23 +46,6 @@ namespace
 CARGBtoP010VideoFrameFormatter::CARGBtoP010VideoFrameFormatter() :
 	m_hasAVX2(CpuFeatures::SupportsAvx2Kernels())
 {
-	for (uint32_t i = 0; i < MAX_WORKERS; ++i)
-	{
-		m_conversionWork[i] = CreateThreadpoolWork(
-			ConversionWorkCallback, this, nullptr);
-		if (!m_conversionWork[i])
-			break;
-		++m_workerCount;
-	}
-}
-
-CARGBtoP010VideoFrameFormatter::~CARGBtoP010VideoFrameFormatter()
-{
-	for (uint32_t i = 0; i < m_workerCount; ++i)
-	{
-		WaitForThreadpoolWorkCallbacks(m_conversionWork[i], TRUE);
-		CloseThreadpoolWork(m_conversionWork[i]);
-	}
 }
 
 void CARGBtoP010VideoFrameFormatter::OnVideoState(VideoStateComPtr& videoState)
@@ -103,28 +86,10 @@ bool CARGBtoP010VideoFrameFormatter::FormatVideoFrame(
 	uint16_t* dstUV = reinterpret_cast<uint16_t*>(outBuffer + m_width * m_height * sizeof(uint16_t));
 
 	const uint32_t totalPairs = m_height / 2;
-	if (m_workerCount > 0 &&
-		static_cast<uint64_t>(m_width) * m_height >= 1920ULL * 1080ULL)
-	{
-		m_workerSource = src;
-		m_workerDestinationY = dstY;
-		m_workerDestinationUV = dstUV;
-		const uint32_t pairsPerSegment = totalPairs / (m_workerCount + 1);
-		uint32_t firstPair = 0;
-		for (uint32_t i = 0; i < m_workerCount; ++i)
-		{
-			m_workerFirstPair[i] = firstPair;
-			m_workerPairCount[i] = pairsPerSegment;
-			firstPair += pairsPerSegment;
-			SubmitThreadpoolWork(m_conversionWork[i]);
-		}
-		ConvertRowPairs(src, dstY, dstUV,
-			firstPair, totalPairs - firstPair);
-		for (uint32_t i = 0; i < m_workerCount; ++i)
-			WaitForThreadpoolWorkCallbacks(m_conversionWork[i], FALSE);
-	}
-	else
-		ConvertRowPairs(src, dstY, dstUV, 0, totalPairs);
+	m_rowWork.Run(totalPairs, static_cast<uint64_t>(m_width) * m_height >= 1920ULL * 1080ULL,
+		[&](uint32_t first, uint32_t count) {
+			ConvertRowPairs(src, dstY, dstUV, first, count);
+		});
 
 	// Track performance
 	const auto endTime = GetWallClockTime();
@@ -217,25 +182,6 @@ void CARGBtoP010VideoFrameFormatter::ConvertScalar(
 	}
 }
 
-
-void CALLBACK CARGBtoP010VideoFrameFormatter::ConversionWorkCallback(
-	PTP_CALLBACK_INSTANCE, PVOID context, PTP_WORK work)
-{
-	auto* formatter = static_cast<CARGBtoP010VideoFrameFormatter*>(context);
-	uint32_t workerIndex = 0;
-	while (workerIndex < formatter->m_workerCount &&
-		formatter->m_conversionWork[workerIndex] != work)
-		++workerIndex;
-	if (workerIndex == formatter->m_workerCount)
-		return;
-
-	formatter->ConvertRowPairs(
-		formatter->m_workerSource,
-		formatter->m_workerDestinationY,
-		formatter->m_workerDestinationUV,
-		formatter->m_workerFirstPair[workerIndex],
-		formatter->m_workerPairCount[workerIndex]);
-}
 
 LONG CARGBtoP010VideoFrameFormatter::GetOutFrameSize() const
 {

@@ -248,22 +248,6 @@ namespace
 CRGBDolbyVisionTunnelFormatter::CRGBDolbyVisionTunnelFormatter()
 {
 	m_hasAVX2 = CpuFeatures::SupportsAvx2Kernels();
-	for (uint32_t i = 0; i < MAX_WORKERS; ++i)
-	{
-		m_conversionWork[i] = CreateThreadpoolWork(ConversionWorkCallback, this, nullptr);
-		if (!m_conversionWork[i])
-			break;
-		++m_workerCount;
-	}
-}
-
-CRGBDolbyVisionTunnelFormatter::~CRGBDolbyVisionTunnelFormatter()
-{
-	for (uint32_t i = 0; i < m_workerCount; ++i)
-	{
-		WaitForThreadpoolWorkCallbacks(m_conversionWork[i], TRUE);
-		CloseThreadpoolWork(m_conversionWork[i]);
-	}
 }
 
 void CRGBDolbyVisionTunnelFormatter::OnVideoState(VideoStateComPtr& state)
@@ -654,27 +638,10 @@ bool CRGBDolbyVisionTunnelFormatter::FormatVideoFrame(
 	// P216-style semiplanar output, with exact 12-bit I/C codes.
 	const bool leftAligned = m_alignment == ByteAlignment::LEFT;
 	auto* outputWords = reinterpret_cast<uint16_t*>(output);
-	if (m_workerCount > 0 &&
-		static_cast<uint64_t>(m_width) * m_height >= 1920ULL * 1080ULL)
-	{
-		m_workerSource = source;
-		m_workerOutput = outputWords;
-		m_workerLeftAligned = leftAligned;
-		const uint32_t rowsPerSegment = m_height / (m_workerCount + 1);
-		uint32_t firstRow = 0;
-		for (uint32_t i = 0; i < m_workerCount; ++i)
-		{
-			m_workerFirstRow[i] = firstRow;
-			m_workerRowCount[i] = rowsPerSegment;
-			firstRow += rowsPerSegment;
-			SubmitThreadpoolWork(m_conversionWork[i]);
-		}
-		ConvertRows(source, outputWords, firstRow, m_height - firstRow, leftAligned);
-		for (uint32_t i = 0; i < m_workerCount; ++i)
-			WaitForThreadpoolWorkCallbacks(m_conversionWork[i], FALSE);
-	}
-	else
-		ConvertRows(source, outputWords, 0, m_height, leftAligned);
+	m_rowWork.Run(m_height, static_cast<uint64_t>(m_width) * m_height >= 1920ULL * 1080ULL,
+		[&](uint32_t first, uint32_t count) {
+			ConvertRows(source, outputWords, first, count, leftAligned);
+		});
 	return true;
 }
 
@@ -699,19 +666,4 @@ void CRGBDolbyVisionTunnelFormatter::ConvertRows(
 	else
 		ConvertRowsScalar<0>(source, output, m_width, m_height, m_stride,
 			firstRow, rowCount);
-}
-
-void CALLBACK CRGBDolbyVisionTunnelFormatter::ConversionWorkCallback(
-	PTP_CALLBACK_INSTANCE, PVOID context, PTP_WORK work)
-{
-	auto* formatter = static_cast<CRGBDolbyVisionTunnelFormatter*>(context);
-	uint32_t index = 0;
-	while (index < formatter->m_workerCount &&
-		formatter->m_conversionWork[index] != work)
-		++index;
-	if (index == formatter->m_workerCount)
-		return;
-	formatter->ConvertRows(formatter->m_workerSource, formatter->m_workerOutput,
-		formatter->m_workerFirstRow[index], formatter->m_workerRowCount[index],
-		formatter->m_workerLeftAligned);
 }
