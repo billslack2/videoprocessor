@@ -225,6 +225,8 @@ private:
         uint64_t generation = 0, epoch = 0;
         size_t reserve = 0;
     };
+    bool WaitForRenderedHandoff(std::unique_lock<std::mutex>& renderGuard, int64_t deadline,
+        uint64_t generation, uint64_t epoch, uint64_t revision);
     bool WaitForDisplaySlot(std::unique_lock<std::mutex>& renderGuard, uint64_t sourceGeneration,
         CaptureHandoff* handoff = nullptr);
 	void ConversionLoop();

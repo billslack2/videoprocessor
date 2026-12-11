@@ -130,7 +130,6 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <functional>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -13610,6 +13609,7 @@ struct LibplaceboVideoRenderer::Impl
 	// The caller holds renderMutex. Queue-generation validation and rendering
 	// share that lock so a frame removed before a reset cannot cross the reset
 	// boundary while waiting to enter libplacebo.
+    template<class WaitForHandoff>
 	bool RenderLocked(
 		const VideoFrame& videoFrame,
 		VideoStateComPtr& statePtr,
@@ -13647,7 +13647,7 @@ struct LibplaceboVideoRenderer::Impl
         const ActivePictureFrameIdentity& backlogTemplateIdentity,
         SourceUploadBatch& sourceUploadBatch,
         ActivePictureMeasurementCache& pixelMeasurements,
-        const std::function<bool()>& waitForHandoff)
+        int64_t handoffDeadline, const WaitForHandoff& waitForHandoff)
     {
         FrameCriticalPathProbe::Scope criticalPath(criticalPathProbe,frameGeneration,sourceSequence,captureRateHz,callbackQpc);
         const auto requestedLogLevel = DebugLog::IsEnhancedLoggingEnabled() ? PL_LOG_INFO : PL_LOG_WARN;
@@ -21129,9 +21129,10 @@ releaseDriftBaseRetention =
                 DebugLog::Log("VP anamorphic render failure: schema=1 sequence=%llu generation=%llu recovery=%d present_policy=black_clear consume_acquired_frame=1",
                     sourceSequence, frameGeneration, hookRender.retried ? 1 : 0);
             }
-            if (waitForHandoff && rendered) {
-                // Finish the GPU submission and release libplacebo's frame lock
-                // before yielding the renderer mutex to analysis and control.
+            if (handoffDeadline > 0 && rendered) {
+                // API 388's D3D11 submit releases the backbuffer. Flush the
+                // command buffer so the GPU can draw while VP waits for its PTS.
+                if (DxgiFlipQueue::NowNs() < handoffDeadline) pl_gpu_flush(d3d11->gpu);
                 if (!pl_swapchain_submit_frame(swapchain)) return false;
                 const auto waitStarted = PerformanceCounterNow();
                 if (!waitForHandoff()) {
@@ -27096,6 +27097,33 @@ bool LibplaceboVideoRenderer::PrepareEarlyPlanarUpload(double remainingMs)
     return true;
 }
 
+bool LibplaceboVideoRenderer::WaitForRenderedHandoff(std::unique_lock<std::mutex>& renderGuard,
+    int64_t deadline, uint64_t generation, uint64_t epoch, uint64_t revision)
+{
+    auto& output = *m_impl;
+    const auto lease = output.flipQueue.CurrentSignal();
+    const int64_t ready = DxgiFlipQueue::NowNs();
+    for (;;) {
+        {
+            std::lock_guard<std::mutex> guard(m_queueMutex);
+            if (m_stopRequested || generation != m_queueGeneration ||
+                epoch != output.displayCadenceOutputEpoch || revision != output.startupReadinessRevision.load() ||
+                output.resizePending.load() || output.outputRenegotiationPending.load() ||
+                output.displayCadenceRecovery.Pending() || !output.flipQueue.Same(lease)) return false;
+        }
+        const int64_t now = DxgiFlipQueue::NowNs();
+        if (now >= deadline) {
+            ++output.renderAheadFrames;
+            output.handoffWaitPeakMs = (std::max)(output.handoffWaitPeakMs, (now-ready)/1.0e6);
+            output.handoffLatePeakMs = (std::max)(output.handoffLatePeakMs, (ready-deadline)/1.0e6);
+            return true;
+        }
+        renderGuard.unlock();
+        output.paceTimer.Wait((std::min)(deadline-now, int64_t(4000000)));
+        renderGuard.lock();
+    }
+}
+
 // A correct Present(1) normally supplies the pacing. Bound CPU workahead even
 // when it instead follows a stale/faster compositor. Wait without either mutex
 // held, and recheck stop, queue generation, output changes and the clock.
@@ -27185,7 +27213,7 @@ bool LibplaceboVideoRenderer::WaitForDisplaySlot(
                                 double(head.frame.GetTimingTimestamp()) / m_timingClock->TimingClockTicksPerSecond(),
                                 head.sourceSequence, m_measuredFrameRate.load(), m_queueGeneration);
                         }
-                        lead = clock.CaptureWaitNs(deadline, qpcNs(DxgiFlipQueue::Now()),
+                        lead = clock.CaptureWaitNs(deadline, DxgiFlipQueue::NowNs(),
                             (planned || conversion) && std::isfinite(pts), pts, head.sourceSequence);
                         if (handoff && planned && !conversion && !m_impl->vpOwnedSwapchain &&
                             !m_impl->temporalRenderer.Active() && !m_startupPrefillPending &&
@@ -28367,7 +28395,7 @@ void LibplaceboVideoRenderer::RenderLoop()
                         if (staleGeneration) break;
                     }
                     if (!currentMotionOutput()) { staleGeneration = true; break; }
-                std::function<bool()> waitForHandoff;
+                int64_t handoffDeadline = 0;
                 if (handoff.generation == frameGeneration && handoff.epoch == motionOutputEpoch &&
                     !cadenceRepeat && !motionDraw && !m_impl->temporalRenderer.Active() &&
                     state && state->displayMode && !frame.IsSourceDiscontinuity() &&
@@ -28375,36 +28403,17 @@ void LibplaceboVideoRenderer::RenderLoop()
                     m_impl->displayVsyncClock.Cadence().Kind() == ProgressiveCadence::Mode::Matched) {
                     // Slot selection can retire an older head. Always use the
                     // timestamp of the source actually selected for this draw.
-                    const auto deadline = m_impl->captureClock.DeadlineNs(frameGeneration, motionOutputEpoch,
+                    handoffDeadline = m_impl->captureClock.DeadlineNs(frameGeneration, motionOutputEpoch,
                         frame.GetTimingTimestamp(), m_timingClock->TimingClockTicksPerSecond(),
                         std::llround(DxgiFlipQueue::Ms(callbackQpc) * 1.0e6),
                         state->displayMode->RefreshRateHz(), handoff.reserve, false);
-                    if (deadline) waitForHandoff = [&, deadline]() {
-                        const auto lease = m_impl->flipQueue.CurrentSignal();
-                        const auto nowNs = [] { return std::llround(DxgiFlipQueue::Ms(DxgiFlipQueue::Now()) * 1.0e6); };
-                        const int64_t ready = nowNs();
-                        for (;;) {
-                            {
-                                std::lock_guard<std::mutex> guard(m_queueMutex);
-                                if (m_stopRequested || frameGeneration != m_queueGeneration ||
-                                    !currentMotionOutput() || !m_impl->flipQueue.Same(lease)) {
-                                    staleGeneration = true;
-                                    return false;
-                                }
-                            }
-                            const int64_t now = nowNs();
-                            if (now >= deadline) {
-                                ++m_impl->renderAheadFrames;
-                                m_impl->handoffWaitPeakMs = (std::max)(m_impl->handoffWaitPeakMs, (now-ready)/1.0e6);
-                                m_impl->handoffLatePeakMs = (std::max)(m_impl->handoffLatePeakMs, (ready-deadline)/1.0e6);
-                                return true;
-                            }
-                            renderGuard.unlock();
-                            m_impl->paceTimer.Wait((std::min)(deadline-now, int64_t(4000000)));
-                            renderGuard.lock();
-                        }
-                    };
                 }
+                const auto waitForHandoff = [&] {
+                    const bool current = WaitForRenderedHandoff(renderGuard, handoffDeadline,
+                        frameGeneration, motionOutputEpoch, motionOutputRevision);
+                    if (!current) staleGeneration = true;
+                    return current;
+                };
                 const uint64_t beforeSubmission=m_impl->renderLoadSubmissionSerial;
 				rendered = state && m_impl->RenderLocked(
 					frame,
@@ -28442,7 +28451,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 					correctionDecision,
 					sourceSubtitleMode,renderedMotionDraws>0,
                     subtitleBacklogRetirementOnly,backlogTemplateIdentity,
-                    sourceUploadBatch, pixelMeasurements, waitForHandoff);
+                    sourceUploadBatch, pixelMeasurements, handoffDeadline, waitForHandoff);
                     presentationPaused=state && m_impl->lastRenderPresentationPaused;
                     ++renderedMotionDraws;
                     actuallySubmitted=actuallySubmitted || m_impl->renderLoadSubmissionSerial>beforeSubmission;

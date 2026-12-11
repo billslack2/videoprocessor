@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <dxgi1_3.h>
 #include <cstdint>
+#include <cmath>
 #include <atomic>
 #include <memory>
 
@@ -80,6 +81,8 @@ public:
         }();
         return ticks * scale;
     }
+
+    static int64_t NowNs() { return std::llround(Ms(Now()) * 1.0e6); }
 
     // Called with the render lock released for the normal path. A stale signal
     // cannot admit work against a newly created chain.

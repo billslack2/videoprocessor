@@ -263,7 +263,7 @@ public:
     bool CanRenderAhead(int64_t leadNs, double pts, uint64_t sequence) const
     {
         return cadence.Kind() == ProgressiveCadence::Mode::Matched && leadNs > 0 &&
-            leadNs < periodNs && SourceDue(pts, sequence);
+            leadNs < periodNs && cadence.Continuous(sequence, pts) && SourceDue(pts, sequence);
     }
     bool CanRetireBefore(double nextPts, uint64_t sequence = 0) const
     {
