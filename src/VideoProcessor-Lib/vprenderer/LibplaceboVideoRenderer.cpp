@@ -4648,6 +4648,10 @@ struct LibplaceboVideoRenderer::Impl
     bool requestFlipQueue = false;
     CaptureDeliveryClock captureClock;
     bool capturePacedSlot = false;
+    const bool explicitHandoffFlush = [] {
+        char value[4]{};
+        return GetEnvironmentVariableA("VP_RENDER_AHEAD_FLUSH", value, sizeof(value)) == 1 && value[0] == '1';
+    }();
     uint64_t renderAheadFrames = 0;
     double handoffWaitPeakMs = 0.0, handoffLatePeakMs = 0.0;
     // Only the render thread uses this timer. Its lifetime spans unlocked
@@ -9200,9 +9204,9 @@ struct LibplaceboVideoRenderer::Impl
         DebugLog::Log("VP scheduling: gpu_requested=%d gpu_readback=%d readback_valid=%d set_hr=0x%08lX read_hr=0x%08lX",
             settings.scheduling.gpu, gpuPriority, int(SUCCEEDED(readGpu)),
             static_cast<unsigned long>(setGpu), static_cast<unsigned long>(readGpu));
-        DebugLog::Log("VP presentation queue: requested=%d applied_device_limit=%u scope=device occupancy=unknown flip_buffers_if_flip_model=%u pacing=dxgi_sync_interval_1",
+        DebugLog::Log("VP presentation queue: requested=%d applied_device_limit=%u scope=device occupancy=unknown flip_buffers_if_flip_model=%u pacing=dxgi_sync_interval_1 render_ahead_flush=%s",
             settings.presentationQueueDepth, appliedPresentationDepth,
-            PresentationConfig::BufferCount(appliedPresentationDepth, false));
+            PresentationConfig::BufferCount(appliedPresentationDepth, false), explicitHandoffFlush ? "explicit" : "driver");
 		// The comparison build retains libplacebo's original per-pass timers.
 		// They are dynamically suspended on v2 frames before VP opens its one
 		// render-level disjoint interval, so the two methods never nest.
@@ -21130,9 +21134,10 @@ releaseDriftBaseRetention =
                     sourceSequence, frameGeneration, hookRender.retried ? 1 : 0);
             }
             if (handoffDeadline > 0 && rendered) {
-                // API 388's D3D11 submit releases the backbuffer. Flush the
-                // command buffer so the GPU can draw while VP waits for its PTS.
-                if (DxgiFlipQueue::NowNs() < handoffDeadline) pl_gpu_flush(d3d11->gpu);
+                // Normal playback allows the D3D11 driver to batch commands.
+                // The comparison switch dispatches them before an idle interval.
+                if (explicitHandoffFlush && DxgiFlipQueue::NowNs() < handoffDeadline)
+                    pl_gpu_flush(d3d11->gpu);
                 if (!pl_swapchain_submit_frame(swapchain)) return false;
                 const auto waitStarted = PerformanceCounterNow();
                 if (!waitForHandoff()) {
