@@ -83,6 +83,7 @@
 #include <vprenderer/TemporalPresentationPose.h>
 #include <vprenderer/SubmittedOutputGeometryTrace.h>
 #include <vprenderer/SourceUploadBatch.h>
+#include <vprenderer/EarlyPlanarUploads.h>
 #include <vprenderer/ActivePictureMeasurementCache.h>
 #include <SubtitleBoxDetector.h>
 #include <SubtitleCurrentCue.h>
@@ -4912,6 +4913,19 @@ struct LibplaceboVideoRenderer::Impl
         PipelinePreparationScope& operator=(const PipelinePreparationScope&)=delete;
     };
 
+    EarlyPlanarUploads earlyUploads;
+    const unsigned earlyDepth = [] {
+        char value[4]{};
+        const auto n = GetEnvironmentVariableA("VP_EARLY_UPLOAD_FRAMES", value, sizeof(value));
+        const unsigned depth = n == 1 && (value[0] == '1' || value[0] == '2') ? value[0] - '0' : 0;
+        DebugLog::Log("VP early upload: configured_depth=%u", depth);
+        return depth;
+    }();
+    bool earlyFailed = false;
+    ActivePictureFrameIdentity earlyFailedId{};
+    uint64_t earlyIssued[2]{}, earlyHits = 0, earlyDirect = 0, earlyFailures = 0, earlyOverBudget = 0;
+    double earlyIssuePeakMs = 0.0, earlyIssueEstimateMs = 2.0;
+    ULONGLONG earlyReportAt = 0;
 	pl_tex textures[2] = { nullptr, nullptr };
 	// R10l/R10b words upload unchanged into this texture; a GPU pass rebuilds
 	// their components into textures[0] (AlphaNativeRgbIngress.h).
@@ -6158,6 +6172,8 @@ struct LibplaceboVideoRenderer::Impl
 				pl_tex_destroy(d3d11->gpu, &statsOverlayTexture);
 				pl_tex_destroy(d3d11->gpu, &sweepOverlayTexture);
 				pl_tex_destroy(d3d11->gpu, &profileOverlayTexture);
+                earlyUploads.Clear(d3d11->gpu);
+                earlyFailed = false;
 				for (pl_tex& texture : textures)
 					pl_tex_destroy(d3d11->gpu, &texture);
 			}
@@ -14821,8 +14837,10 @@ struct LibplaceboVideoRenderer::Impl
         struct pl_frame image{};
         auto uploadIdentity=activePictureIdentity;
         uploadIdentity.analysisDomainKey=queuedAnalysisDomainKey;
+        const auto* early = earlyDepth && !nativeRgbUpload ?
+            earlyUploads.Match(uploadIdentity, width, height, chromaHeight) : nullptr;
         const bool sourceUploadReused=sourceUploadBatch.Restore(repeatedTemporalOutput,
-            uploadIdentity,d3d11->gpu,width,height,textures,nativeRgbUpload?1:2,image);
+            uploadIdentity,d3d11->gpu,width,height,early ? early->textures : textures,nativeRgbUpload?1:2,image);
         if (!sourceUploadReused) {
         if (nativeRgbUpload)
 		{
@@ -14858,44 +14876,22 @@ struct LibplaceboVideoRenderer::Impl
 		}
 		else
 		{
-			struct pl_plane_data planes[2]{};
-			planes[0].type = PL_FMT_UNORM;
-			planes[0].width = width;
-			planes[0].height = height;
-			planes[0].component_size[0] = 16;
-			planes[0].component_map[0] = PL_CHANNEL_Y;
-			planes[0].pixel_stride = sizeof(uint16_t);
-			planes[0].row_stride = p010RowBytes;
-			planes[0].pixels = yPixels;
-
-			planes[1].type = PL_FMT_UNORM;
-			planes[1].width = (width + 1) / 2;
-			planes[1].height = chromaHeight;
-			planes[1].component_size[0] = 16;
-			planes[1].component_size[1] = 16;
-			planes[1].component_map[0] = PL_CHANNEL_CB;
-			planes[1].component_map[1] = PL_CHANNEL_CR;
-			planes[1].pixel_stride = sizeof(uint16_t) * 2;
-			planes[1].row_stride = p010RowBytes;
-			planes[1].pixels = uvPixels;
-
-			image.num_planes = 2;
-			frameGpuTiming.BeginStage(
-				AlphaD3D11FrameGpuTimer::Stage::SourceUpload);
-			bool sourceUploaded = true;
-			for (int plane = 0; plane < 2; ++plane)
-			{
-				sourceUploaded = pl_upload_plane(d3d11->gpu,
-					&image.planes[plane], &textures[plane], &planes[plane]);
-				if (!sourceUploaded)
-					break;
-				image.planes[plane].shift_x = 0.0f;
-				image.planes[plane].shift_y = 0.0f;
-				image.planes[plane].flipped = state.invertedVertical;
-			}
-			frameGpuTiming.EndStage();
-			if (!sourceUploaded)
-				return false;
+            image.num_planes = 2;
+            if (early) {
+                for (int i = 0; i < 2; ++i) image.planes[i] = early->planes[i];
+                ++earlyHits;
+            } else {
+                frameGpuTiming.BeginStage(AlphaD3D11FrameGpuTimer::Stage::SourceUpload);
+                const bool uploaded = EarlyPlanarUploads::Upload(d3d11->gpu, width, height,
+                    chromaHeight, yPixels, uvPixels, textures, image.planes);
+                frameGpuTiming.EndStage();
+                if (!uploaded) return false;
+                if (earlyDepth) ++earlyDirect;
+            }
+            for (int i = 0; i < 2; ++i) {
+                image.planes[i].shift_x = image.planes[i].shift_y = 0.0f;
+                image.planes[i].flipped = state.invertedVertical;
+            }
 			if (lossless422Upload)
 			{
 				switch (state.videoFrameEncoding)
@@ -14929,7 +14925,14 @@ struct LibplaceboVideoRenderer::Impl
 		}
         sourceUploadBatch.Store(uploadIdentity,d3d11->gpu,width,height,image);
         }
-        sourceUploadCpuLastMs = sourceUploadReused ? 0.0 :
+        if (earlyDepth && GetTickCount64() >= earlyReportAt) {
+            earlyReportAt = GetTickCount64() + 5000;
+            DebugLog::Log("VP early upload: depth=%u issued_head=%llu issued_second=%llu hits=%llu on_demand=%llu failures=%llu over_budget=%llu interval_issue_peak_ms=%.3f",
+                earlyDepth, earlyIssued[0], earlyIssued[1], earlyHits, earlyDirect, earlyFailures,
+                earlyOverBudget, earlyIssuePeakMs);
+            earlyIssuePeakMs = 0.0;
+        }
+        sourceUploadCpuLastMs = sourceUploadReused || early ? 0.0 :
             std::chrono::duration<double, std::milli>(SteadyClock::now()-sourceUploadCpuStart).count();
 		sourceUploadCpuIntervalTotalMs += sourceUploadCpuLastMs;
 		sourceUploadCpuIntervalPeakMs = std::max(
@@ -26897,6 +26900,84 @@ void LibplaceboVideoRenderer::ConversionLoop()
 // A correct Present(1) normally supplies the pacing. Bound CPU workahead even
 // when it instead follows a stale/faster compositor. Wait without either mutex
 // held, and recheck stop, queue generation, output changes and the clock.
+// Called only by the render thread between source batches. Hold the FIFO lock
+// just long enough to retain one input. Conversion is never started or awaited here.
+bool LibplaceboVideoRenderer::PrepareEarlyPlanarUpload(double remainingMs)
+{
+    auto& output = *m_impl;
+    if (!output.d3d11 || output.resizePending.load() || output.outputRenegotiationPending.load() ||
+        output.displayCadenceRecovery.Pending() || output.displayCadenceRecovery.Fallback() ||
+        remainingMs < (std::max)(4.0, (std::min)(output.earlyIssueEstimateMs, 5.0) + 2.0)) return false;
+
+    struct NativeLease {
+        VideoFrame frame;
+        bool retained = false;
+        ~NativeLease() { if (retained) frame.SourceBufferRelease(); }
+    } native;
+    std::shared_ptr<const QueuedFrame::ConvertedPayload> converted;
+    ActivePictureFrameIdentity identity{};
+    const EarlyPlanarUploads::Entry* protectedHead = nullptr;
+    P210PlaneView view{};
+    int width = 0, height = 0, chromaHeight = 0;
+    unsigned position = 0;
+    {
+        std::unique_lock<std::mutex> guard(m_queueMutex, std::try_to_lock);
+        if (!guard || m_stopRequested || !m_useFrameQueue) return false;
+        for (const auto& queued : m_frameQueue) {
+            if (++position > output.earlyDepth || !queued.state || !queued.state->displayMode ||
+                queued.generation != m_queueGeneration || queued.cadenceRepeat ||
+                queued.frame.IsSourceDiscontinuity() || queued.conversionFailed) return false;
+            const auto& state = *queued.state;
+            const bool nativePlanes = IsNativePlanarUpload(state.videoFrameEncoding,
+                m_videoConversionOverride, state.dolbyVisionTunnel);
+            if (!nativePlanes && (IsNativeRgbUpload(state.videoFrameEncoding,
+                m_videoConversionOverride, state.dolbyVisionTunnel) || !queued.converted ||
+                !queued.converted->contract.IsValid())) return false;
+            if (state.dolbyVisionTunnel && (!queued.converted || !queued.converted->dolby.valid ||
+                queued.converted->dolby.requiresBlackFrame)) return false;
+            width = static_cast<int>(state.displayMode->FrameWidth());
+            height = static_cast<int>(state.displayMode->FrameHeight());
+            const bool fullChroma = state.dolbyVisionTunnel ||
+                AlphaUsesP210Ingress(state.videoFrameEncoding, m_videoConversionOverride);
+            chromaHeight = fullChroma ? height : (height + 1) / 2;
+            identity = queued.activePictureIdentity;
+            if (const auto* ready = output.earlyUploads.Match(identity, width, height, chromaHeight)) {
+                if (position == 1) protectedHead = ready;
+                continue;
+            }
+            if (output.earlyFailed && SameActivePictureFrameIdentity(identity, output.earlyFailedId))
+                return false;
+            const void* data = nativePlanes ? queued.frame.GetData() : queued.converted->pixels.data();
+            const size_t bytes = nativePlanes ? state.BytesPerFrame() : queued.converted->pixels.size();
+            if (!(fullChroma ? GetP210PlaneView(data, bytes, width, height, view) :
+                GetNativeP010PlaneView(data, bytes, width, height, view))) return false;
+            if (nativePlanes) {
+                native.frame = queued.frame;
+                native.frame.SourceBufferAddRef();
+                native.retained = true;
+            } else converted = queued.converted;
+            break;
+        }
+    }
+    if (!view.y) return false;
+    const auto start = DxgiFlipQueue::Now();
+    const bool success = output.earlyUploads.Prepare(output.d3d11->gpu, identity, protectedHead,
+        width, height, chromaHeight, view.y, view.uv);
+    const double issueMs = DxgiFlipQueue::Ms(DxgiFlipQueue::Now() - start);
+    output.earlyIssueEstimateMs = (std::max)(issueMs, output.earlyIssueEstimateMs * 0.95);
+    output.earlyIssuePeakMs = (std::max)(output.earlyIssuePeakMs, issueMs);
+    if (issueMs >= remainingMs) ++output.earlyOverBudget;
+    if (success) {
+        ++output.earlyIssued[position-1];
+        output.earlyFailed = false;
+    } else {
+        ++output.earlyFailures;
+        output.earlyFailedId = identity;
+        output.earlyFailed = true;
+    }
+    return true;
+}
+
 bool LibplaceboVideoRenderer::WaitForDisplaySlot(
     std::unique_lock<std::mutex>& renderGuard, uint64_t sourceGeneration)
 {
@@ -26912,6 +26993,19 @@ bool LibplaceboVideoRenderer::WaitForDisplaySlot(
         if (auto pending = queue.Pending())
         {
             queue.BeginWait();
+            if (!sourceGeneration && m_impl->earlyDepth && queue.ReadyAt() && !queue.Bypassed()) {
+                const double hz = m_impl->renderLoadDisplayRefreshHz.load();
+                const double elapsed = DxgiFlipQueue::Ms(DxgiFlipQueue::Now() - queue.ReadyAt());
+                const double remaining = hz > 0 ? 1000.0 / hz - elapsed : 0.0;
+                if (remaining >= 4.0) {
+                    const DWORD ready = DxgiFlipQueue::Wait(pending, 0);
+                    if (ready != WAIT_TIMEOUT) {
+                        queue.Complete(pending, ready);
+                        continue;
+                    }
+                    if (PrepareEarlyPlanarUpload(remaining)) continue;
+                }
+            }
             renderGuard.unlock();
             const DWORD result = DxgiFlipQueue::Wait(pending, 4);
             renderGuard.lock();

@@ -219,6 +219,7 @@ private:
 	};
 
 	void RenderLoop();
+    bool PrepareEarlyPlanarUpload(double remainingMs);
     bool WaitForDisplaySlot(std::unique_lock<std::mutex>& renderGuard, uint64_t sourceGeneration);
 	void ConversionLoop();
 	bool HasConversionWorkLocked() const;
