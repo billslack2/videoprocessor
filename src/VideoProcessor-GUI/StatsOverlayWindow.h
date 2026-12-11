@@ -50,6 +50,7 @@ struct OsdCounters : PlaybackCountersV1
 struct StatsData : OsdCounters
 {
     bool hasPlaybackCounters = false;
+    bool enhancedLogging = false;
     uint64_t playbackSeconds = 0;
 	// Video format info
 	CString resolution;        // e.g., "3840x2160"

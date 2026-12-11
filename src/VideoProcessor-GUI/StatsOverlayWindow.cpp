@@ -695,7 +695,6 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
     gap = StatsOverlayLayout::SectionGap;
     add(L"Stats elapsed:", format(L"%02llu:%02llu:%02llu", stats.playbackSeconds / 3600,
         stats.playbackSeconds / 60 % 60, stats.playbackSeconds % 60));
-    add(L"Input frames:", format(L"%llu", stats.rendererCapturedFrames));
     if (stats.captureDeliverySupported)
     {
         const auto& capture = stats.captureDelivery;
@@ -706,19 +705,17 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
             : CString(L"unavailable"));
         if(capture.losslessRgb24Capture) add(L"Capture packing:",L"RGB24 -> BGRA (lossless)");
     }
-    add(L"Capture missed:", format(L"%llu", stats.capturedDroppedFrames));
-    add(L"Render dropped:", format(L"%llu", stats.queueDroppedFrames));
-    if (stats.hasPlaybackCounters)
+    add(L"Input frames:", format(L"%llu captured, %llu missed",
+        stats.rendererCapturedFrames, stats.capturedDroppedFrames));
+    // Only the flip presenter reports VP cadence repeats. DXGI refresh
+    // deltas are a separate diagnostic and may describe another monitor.
+    add(L"Output frames:", stats.hasPlaybackCounters && stats.flipActive
+        ? format(L"%llu dropped, %llu repeated", stats.queueDroppedFrames, stats.repeatPresents)
+        : format(L"%llu dropped", stats.queueDroppedFrames));
+    if (stats.hasPlaybackCounters && stats.enhancedLogging)
     {
-        add(L"- Overflow:", format(L"%llu", stats.overflowDrops));
-        add(L"- Recovery:", format(L"%llu", stats.recoveryDrops));
+        add(L"Drop detail:", format(L"%llu overflow, %llu recovery", stats.overflowDrops, stats.recoveryDrops));
         add(L"Submit gaps:", format(L"%llu", stats.longSubmissions));
-        if (stats.flipActive)
-        {
-            // Swapchain refresh deltas can describe the other monitor.
-            // Keep them in the diagnostic log, separate from VP events.
-            add(L"Frame repeats:", format(L"%llu", stats.repeatPresents));
-        }
     }
     add(L"D/R estimate:", present(stats.cadenceIntervalEstimate, L"Unavailable"));
     add(L"Scene Mode:", present(stats.sceneDetectMode, L"Off"));

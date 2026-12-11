@@ -16809,6 +16809,7 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 		return;
 
 	StatsData stats;
+	stats.enhancedLogging = DebugLog::IsEnhancedLoggingEnabled();
 	stats.cadenceIntervalEstimate = m_cadenceIntervalEstimate.Text().c_str();
 	stats.outputSweep = m_activeOutputSweepStatus;
 	stats.surfaceMode = m_fullScreenVideoWindow &&
