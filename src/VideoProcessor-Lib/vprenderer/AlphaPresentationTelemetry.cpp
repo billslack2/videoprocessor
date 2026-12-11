@@ -257,12 +257,12 @@ AlphaPresentationSnapshot AlphaPresentationTelemetry::Snapshot() const
 	snapshot.retainedRecords = m_records.size();
 	snapshot.lastSubmittedSequence = m_lastSubmittedSequence;
 	snapshot.lastPresentedSequence = m_lastPresentedSequence;
-	snapshot.sourceToPresentDebt = static_cast<uint64_t>(std::count_if(
+	snapshot.sourceToPresentDebt = m_timingStatus == AlphaPresentationTimingStatus::UnverifiedOutput ? -1 : std::count_if(
 		m_records.begin(), m_records.end(),
 		[](const AlphaPresentationRecord& record)
 		{
 			return !record.presented;
-		}));
+		});
 	snapshot.lastPresentId = m_lastPresentId;
 	snapshot.lastPresentRefresh = m_lastPresentRefresh;
 	snapshot.measuredDisplayHz = m_measuredDisplayHz;

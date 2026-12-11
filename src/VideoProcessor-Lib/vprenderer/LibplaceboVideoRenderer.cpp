@@ -678,6 +678,8 @@ namespace
 			return "available";
 		case AlphaPresentationTimingStatus::Disjoint:
 			return "disjoint";
+		case AlphaPresentationTimingStatus::UnverifiedOutput:
+			return "unverified_output";
 		case AlphaPresentationTimingStatus::FrameStatisticsUnavailable:
 			return "frame_statistics_unavailable";
 		case AlphaPresentationTimingStatus::FrameStatisticsFailed:
@@ -3434,6 +3436,37 @@ namespace
 		return false;
 	}
 
+    SwapchainOutputProbe::FrameStatisticsScope ResolveStatisticsScope(
+        HWND window, IDXGISwapChain* chain, const DXGI_OUTPUT_DESC& output)
+    {
+        using namespace SwapchainOutputProbe;
+        if (!output.Monitor || MonitorFromWindow(window, MONITOR_DEFAULTTONULL) != output.Monitor)
+            return FrameStatisticsScope::Unknown;
+
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+        UINT32 pathCount = 0, modeCount = 0;
+        size_t match = 0;
+        if (!QueryDisplayPath(output.DeviceName, paths, modes, pathCount, modeCount, match))
+            return FrameStatisticsScope::Unknown;
+
+        BOOL exclusive = FALSE;
+        CComPtr<IDXGIOutput> exclusiveOutput;
+        DXGI_OUTPUT_DESC exclusiveDesc{};
+        const bool exclusiveOnTarget = pathCount > 1 &&
+            SUCCEEDED(chain->GetFullscreenState(&exclusive, &exclusiveOutput)) && exclusive &&
+            exclusiveOutput && SUCCEEDED(exclusiveOutput->GetDesc(&exclusiveDesc)) &&
+            exclusiveDesc.Monitor == output.Monitor;
+        const auto& source = paths[match].sourceInfo;
+        const bool cloned = exclusiveOnTarget && std::count_if(paths.begin(), paths.begin() + pathCount,
+            [&](const DISPLAYCONFIG_PATH_INFO& path) {
+                return path.sourceInfo.adapterId.LowPart == source.adapterId.LowPart &&
+                    path.sourceInfo.adapterId.HighPart == source.adapterId.HighPart &&
+                    path.sourceInfo.id == source.id;
+            }) > 1;
+        return StatisticsScope(true, pathCount, cloned, exclusiveOnTarget);
+    }
+
 	struct RankedDisplayRefreshRate
 	{
 		DISPLAYCONFIG_RATIONAL refreshRate{};
@@ -4641,7 +4674,7 @@ struct LibplaceboVideoRenderer::Impl
         int64_t firstSync=0, lastSync=0, firstCallback=0, lastCallback=0;
         uint64_t firstSequence=0, lastSequence=0;
         unsigned pendingMin=UINT_MAX, pendingMax=0;
-        bool validStats=false;
+        bool validStats=false, hadWindowStats=false;
         size_t low=SIZE_MAX, high=0;
         double maxSlotWait=0, maxPresent=0, maxWork=0, maxAge=0, maxGap=0, maxSourceGap=0;
         uint64_t overBudget=0, softwareWaits=0, avoidedWaits=0;
@@ -4671,9 +4704,9 @@ struct LibplaceboVideoRenderer::Impl
     {
         const auto& w = flipWindow;
         if (!w.start || (!w.sources && !w.repeats)) return;
-        DebugLog::Log("VP async flip partial: reason=%s generation=%llu epoch=%llu source=%llu sources=%llu repeats=%llu skipped=%llu nonadvancing=%llu two_refresh=%llu dxgi_diagnostic_only=1 over_budget=%llu slot_to_submit_end_peak_ms=%.3f submit_gap_peak_ms=%.3f",
+        DebugLog::Log("VP async flip partial: reason=%s generation=%llu epoch=%llu source=%llu sources=%llu repeats=%llu skipped=%llu nonadvancing=%llu two_refresh=%lld dxgi_diagnostic_only=1 over_budget=%llu slot_to_submit_end_peak_ms=%.3f submit_gap_peak_ms=%.3f",
             reason,w.generation,w.epoch,w.lastSource,w.sources,w.repeats,w.skipped,
-            w.nonadvancing,w.refreshGaps,w.overBudget,w.maxWork,w.maxGap);
+            w.nonadvancing,w.hadWindowStats ? static_cast<long long>(w.refreshGaps) : -1LL,w.overBudget,w.maxWork,w.maxGap);
         flipWindow = {};
     }
     void ObserveFlip(const AlphaPresentationRecord& record, const AlphaDxgiPresentationSample& sample)
@@ -4710,13 +4743,12 @@ struct LibplaceboVideoRenderer::Impl
                     syncBreak = syncBreak || w.lastSync != 0;
                     w.firstSync = sample.syncQpc;
                     w.firstSyncRefresh = sample.syncRefreshCount;
-                    w.firstCallback = 0;
                 }
                 w.lastSync = sample.syncQpc;
                 w.lastSyncRefresh = sample.syncRefreshCount;
             }
         } else {
-            w.firstSync = w.lastSync = w.firstCallback = 0;
+            w.firstSync = w.lastSync = 0;
         }
         if (!record.cadenceRepeat && record.callbackQpc > 0) {
             if (!w.firstCallback || record.sourceSequence <= w.lastSequence ||
@@ -4799,27 +4831,30 @@ struct LibplaceboVideoRenderer::Impl
             ++w.refreshGaps;
             twoRefresh.fetch_add(1, std::memory_order_relaxed);
         }
+        w.hadWindowStats |= sample.available;
         w.validStats = sample.available;
         w.previousPresent = sample.presentCount;
         w.previousRefresh = sample.presentRefreshCount;
         if (now-w.start < 5000) return;
         const double syncHz = w.firstSync && w.lastSync > w.firstSync ?
             (w.lastSyncRefresh - w.firstSyncRefresh) * static_cast<double>(sample.qpcFrequency) /
-            (w.lastSync - w.firstSync) : 0.0;
+            (w.lastSync - w.firstSync) : -1.0;
         const double inputHz = w.firstCallback && w.lastCallback > w.firstCallback ?
             (w.lastSequence - w.firstSequence) * static_cast<double>(sample.qpcFrequency) /
             (w.lastCallback - w.firstCallback) : 0.0;
-        DebugLog::Log("VP async flip window: generation=%llu epoch=%llu window_ms=%llu source=%llu sources=%llu repeats=%llu skipped=%llu nonadvancing=%llu fifo_after=%zu..%zu slot_wait_peak_ms=%.3f slot_to_submit_end_peak_ms=%.3f over_budget=%llu swap_peak_ms=%.3f callback_to_submit_peak_ms=%.3f submit_gap_peak_ms=%.3f source_gap_peak_ms=%.3f two_refresh=%llu slot_failures_total=%llu busy_retries_total=%llu software_sleeps=%llu sleep_peak_ms=%.3f avoided_sleeps=%llu avoided_peak_ms=%.3f pending_est=%d..%d sync_hz=%.6f source_hz=%.6f sync_span_s=%.2f dxgi_diagnostic_only=1 capture_holds=%llu capture_peak_ms=%.3f",
+        DebugLog::Log("VP async flip window: generation=%llu epoch=%llu window_ms=%llu source=%llu sources=%llu repeats=%llu skipped=%llu nonadvancing=%llu fifo_after=%zu..%zu slot_wait_peak_ms=%.3f slot_to_submit_end_peak_ms=%.3f over_budget=%llu swap_peak_ms=%.3f callback_to_submit_peak_ms=%.3f submit_gap_peak_ms=%.3f source_gap_peak_ms=%.3f two_refresh=%lld slot_failures_total=%llu busy_retries_total=%llu software_sleeps=%llu sleep_peak_ms=%.3f avoided_sleeps=%llu avoided_peak_ms=%.3f pending_est=%d..%d sync_hz=%.6f source_hz=%.6f sync_span_s=%.2f stats_status=%s target_hz=%.6f dxgi_diagnostic_only=1 capture_holds=%llu capture_peak_ms=%.3f",
             w.generation,w.epoch,now-w.start,w.lastSource,w.sources,w.repeats,w.skipped,w.nonadvancing,
             w.sources?w.low:0,w.high,w.maxSlotWait,w.maxWork,w.overBudget,w.maxPresent,w.maxAge,w.maxGap,
-            w.maxSourceGap,w.refreshGaps,flipQueue.waitFailures,flipQueue.busyRetries,
+            w.maxSourceGap,w.hadWindowStats ? static_cast<long long>(w.refreshGaps) : -1LL,flipQueue.waitFailures,flipQueue.busyRetries,
             w.softwareWaits,w.maxSoftwareWait,w.avoidedWaits,w.maxAvoidedWait,
             w.pendingMin==UINT_MAX?-1:static_cast<int>(w.pendingMin),
             w.pendingMin==UINT_MAX?-1:static_cast<int>(w.pendingMax),syncHz,inputHz,
             w.firstSync ? DxgiFlipQueue::Ms(w.lastSync-w.firstSync)/1000.0 : 0.0,
+            AlphaPresentationTimingStatusText(sample.timingStatus), sample.expectedDisplayHz,
             w.captureHolds,w.captureHoldPeak);
         w.captureHolds=0; w.captureHoldPeak=0;
         w.pendingMin=UINT_MAX; w.pendingMax=0;
+        w.hadWindowStats=false;
         w.start=now;
         w.sources=w.repeats=w.skipped=w.nonadvancing=w.refreshGaps=w.overBudget=0;
         w.softwareWaits=w.avoidedWaits=0;
@@ -5740,6 +5775,8 @@ struct LibplaceboVideoRenderer::Impl
     uint64_t publishedViewportRequestSerial = 0;
 	bool publishedSettingsAvailable = false;
 	HWND videoHwnd = nullptr;
+    bool lastPresentUnverified = false;
+    SwapchainOutputProbe::FrameStatisticsScope statisticsScope = SwapchainOutputProbe::FrameStatisticsScope::Unknown;
 	HMONITOR negotiatedMonitor = nullptr;
 	bool hasPresentedFrame = false;
 	uint64_t nextPresentationTelemetryLogTick = 0;
@@ -8169,6 +8206,7 @@ struct LibplaceboVideoRenderer::Impl
 	}
 	void ConfigureSwapchainOutput(const char* trigger)
 	{
+        statisticsScope = SwapchainOutputProbe::FrameStatisticsScope::Unknown;
 		osdTelemetry.InvalidateOutput();
 		using namespace LibplaceboOutput;
 		LogPresentationTarget(trigger);
@@ -8284,6 +8322,12 @@ struct LibplaceboVideoRenderer::Impl
 			DXGI_OUTPUT_DESC outputDesc{};
 			if (SUCCEEDED(output->GetDesc(&outputDesc)))
 			{
+                statisticsScope = ResolveStatisticsScope(videoHwnd, nativeSwapchain, outputDesc);
+                DebugLog::Log("VP frame statistics: target=%ls scope=%s", outputDesc.DeviceName,
+                    statisticsScope == SwapchainOutputProbe::FrameStatisticsScope::SoleTarget ? "sole-active-target" :
+                    statisticsScope == SwapchainOutputProbe::FrameStatisticsScope::ExclusiveTarget ? "exclusive-target" :
+                    statisticsScope == SwapchainOutputProbe::FrameStatisticsScope::SharedDesktop ? "shared-desktop-filtered" :
+                    "unverified-target");
 				negotiatedMonitor = outputDesc.Monitor;
 				negotiatedDisplayDeviceName = outputDesc.DeviceName;
 				DEVMODEW mode{};
@@ -22269,7 +22313,7 @@ releaseDriftBaseRetention =
 					"Post-stall reset should occur" :
 					"Post-stall reset telemetry";
 				DebugLog::Log(
-					"%s: renderer=VP action=diagnostic-only state=%s reason=%s generation=%llu output_ready=%d quiet=%d since_stall_ms=%llu observations=%u queue_after=%zu healthy_queue=%zu oldest_ms=%.2f render_ms=%.2f swap_ms=%.2f frame_period_ms=%.3f display_hz=%.5f debt=%llu present_id=%u timing=%s",
+					"%s: renderer=VP action=diagnostic-only state=%s reason=%s generation=%llu output_ready=%d quiet=%d since_stall_ms=%llu observations=%u queue_after=%zu healthy_queue=%zu oldest_ms=%.2f render_ms=%.2f swap_ms=%.2f frame_period_ms=%.3f display_hz=%.5f debt=%lld present_id=%u timing=%s",
 					logPrefix,
 					PostStallResetDiagnosticStateText(resetDecision.state),
 					resetDecision.reason,
@@ -22286,7 +22330,7 @@ releaseDriftBaseRetention =
 					swapBlockMs,
 					resetObservation.framePeriodMs,
 					presentationSnapshot.measuredDisplayHz,
-					static_cast<unsigned long long>(
+					static_cast<long long>(
 						presentationSnapshot.sourceToPresentDebt),
 					presentationSnapshot.lastPresentId,
 					AlphaPresentationTimingStatusText(
@@ -22314,7 +22358,7 @@ releaseDriftBaseRetention =
 						static_cast<double>(load.originalPrSubmittedFrames)
 					: 0.0;
 				DEBUGLOG_ENHANCED(
-					"Alpha presentation telemetry: generation=%llu evidence=%d timing=%s frame_stats_hr=0x%08lX retained=%zu source=%llu presented=%llu debt=%llu present_id=%u refresh=%u display_hz=%.5f display_target_hz=%.5f cadence_samples=%u queue_after=%zu oldest_ms=%.2f render_ms=%.2f swap_ms=%.2f gpu_frame_timed=%d submitted_window_frames=%zu gpu_frame_frames=%zu gpu_frame_coverage_pct=%.1f gpu_frame_ms=%.3f gpu_frame_avg_ms=%.3f gpu_frame_peak_ms=%.3f gpu_stage_source_ms=%.3f gpu_stage_overlay_ms=%.3f gpu_stage_core_ms=%.3f gpu_stage_count=%zu gpu_load_valid=%d gpu_load_avg_pct=%.1f gpu_load_pct=%.1f gpu_load_ms=%.3f gpu_load_period_ms=%.3f gpu_source=%llu gpu_submission=%llu gpu_lag_frames=%llu gpu_pending=%llu gpu_issued=%llu gpu_resolved=%llu gpu_not_ready=%llu gpu_disjoint=%llu gpu_query_failures=%llu gpu_rejected=%llu gpu_overruns=%llu gpu_unmatched=%llu gpu_invalid=%llu gpu_warmup=%llu gpu_lock_drops=%llu core_timed=%d core_submitted_window_frames=%zu core_frames=%zu core_coverage_pct=%.1f core_ms=%.3f core_avg_ms=%.3f core_peak_ms=%.3f core_load_valid=%d core_load_pct=%.1f core_load_ms=%.3f pr75_timed=%d pr75_submitted_window_frames=%zu pr75_frames=%zu pr75_coverage_pct=%.1f pr75_ms=%.3f pr75_avg_ms=%.3f pr75_peak_ms=%.3f pr75_load_valid=%d pr75_load_pct=%.1f pr75_load_ms=%.3f pr75_passes=%zu render_avg_ms=%.2f render_peak_ms=%.2f gpu_session_peak_ms=%.3f gpu_session_load_valid=%d gpu_session_pct=%.1f gpu_session_load_ms=%.3f gpu_session_load_period_ms=%.3f session_frames=%llu session_gpu_frames=%llu settling=%d window_s=%.1f frame_period_src=%s",
+					"Alpha presentation telemetry: generation=%llu evidence=%d timing=%s frame_stats_hr=0x%08lX retained=%zu source=%llu presented=%llu debt=%lld present_id=%u refresh=%u display_hz=%.5f display_target_hz=%.5f cadence_samples=%u queue_after=%zu oldest_ms=%.2f render_ms=%.2f swap_ms=%.2f gpu_frame_timed=%d submitted_window_frames=%zu gpu_frame_frames=%zu gpu_frame_coverage_pct=%.1f gpu_frame_ms=%.3f gpu_frame_avg_ms=%.3f gpu_frame_peak_ms=%.3f gpu_stage_source_ms=%.3f gpu_stage_overlay_ms=%.3f gpu_stage_core_ms=%.3f gpu_stage_count=%zu gpu_load_valid=%d gpu_load_avg_pct=%.1f gpu_load_pct=%.1f gpu_load_ms=%.3f gpu_load_period_ms=%.3f gpu_source=%llu gpu_submission=%llu gpu_lag_frames=%llu gpu_pending=%llu gpu_issued=%llu gpu_resolved=%llu gpu_not_ready=%llu gpu_disjoint=%llu gpu_query_failures=%llu gpu_rejected=%llu gpu_overruns=%llu gpu_unmatched=%llu gpu_invalid=%llu gpu_warmup=%llu gpu_lock_drops=%llu core_timed=%d core_submitted_window_frames=%zu core_frames=%zu core_coverage_pct=%.1f core_ms=%.3f core_avg_ms=%.3f core_peak_ms=%.3f core_load_valid=%d core_load_pct=%.1f core_load_ms=%.3f pr75_timed=%d pr75_submitted_window_frames=%zu pr75_frames=%zu pr75_coverage_pct=%.1f pr75_ms=%.3f pr75_avg_ms=%.3f pr75_peak_ms=%.3f pr75_load_valid=%d pr75_load_pct=%.1f pr75_load_ms=%.3f pr75_passes=%zu render_avg_ms=%.2f render_peak_ms=%.2f gpu_session_peak_ms=%.3f gpu_session_load_valid=%d gpu_session_pct=%.1f gpu_session_load_ms=%.3f gpu_session_load_period_ms=%.3f session_frames=%llu session_gpu_frames=%llu settling=%d window_s=%.1f frame_period_src=%s",
 					static_cast<unsigned long long>(snapshot.generation),
 					static_cast<int>(snapshot.evidence),
 					AlphaPresentationTimingStatusText(snapshot.timingStatus),
@@ -22324,7 +22368,7 @@ releaseDriftBaseRetention =
 						snapshot.lastSubmittedSequence),
 					static_cast<unsigned long long>(
 						snapshot.lastPresentedSequence),
-					static_cast<unsigned long long>(
+					static_cast<long long>(
 						snapshot.sourceToPresentDebt),
 					snapshot.lastPresentId,
 					snapshot.lastPresentRefresh,
@@ -22515,7 +22559,15 @@ releaseDriftBaseRetention =
             {
                 record.presentId = lastPresentCount;
             }
+        }
 
+        if (nativeSwapchain && (!SwapchainOutputProbe::HasTargetStatistics(statisticsScope) ||
+            outputRenegotiationPending.load(std::memory_order_acquire)))
+        {
+            sample.timingStatus = AlphaPresentationTimingStatus::UnverifiedOutput;
+        }
+        else if (nativeSwapchain)
+        {
             DXGI_FRAME_STATISTICS statistics{};
             const HRESULT statisticsResult =
                 nativeSwapchain->GetFrameStatistics(&statistics);
@@ -22550,8 +22602,7 @@ releaseDriftBaseRetention =
                 : AlphaPresentationTimingStatus::FrameStatisticsFailed;
             }
         }
-        // A windowed flip chain can return another monitor's refresh counter.
-        // Retain it for diagnostics only. Never move the display schedule here.
+        // A successful submission has its own ID even when displayed-frame timing is unavailable.
         record.frameStatsAvailable = sample.available;
         record.frameStatsDisjoint = sample.disjoint;
         record.frameStatsResult = sample.frameStatisticsResult;
@@ -22560,16 +22611,13 @@ releaseDriftBaseRetention =
             sample.presentRefreshCount;
         record.observedSyncRefreshCount = sample.syncRefreshCount;
         record.observedSyncQpc = sample.syncQpc;
-        ObserveFlip(record, sample);
-        presentationTelemetry.RecordSubmission(record);
-        presentationTelemetry.Observe(sample);
-
         const auto previousHealth = displayCadenceHealth.Get().state;
         const bool wasFallback = displayCadenceRecovery.Fallback();
         const bool wasPending = displayCadenceRecovery.Pending();
-        if (displayCadenceSourceGeneration != record.generation)
-            displayCadenceRecovery.OutputChanged();
-        displayCadenceSourceGeneration = record.generation;
+        const bool unverified = sample.timingStatus == AlphaPresentationTimingStatus::UnverifiedOutput;
+        if (unverified != lastPresentUnverified || displayCadenceMonitor != negotiatedMonitor)
+            presentationTelemetry.Reset(record.generation);
+        lastPresentUnverified = unverified;
         if (displayCadenceMonitor != negotiatedMonitor)
         {
             displayCadenceMonitor = negotiatedMonitor;
@@ -22577,6 +22625,13 @@ releaseDriftBaseRetention =
             displayCadenceHealth.Reset();
             displayCadenceRecovery.OutputChanged();
         }
+        ObserveFlip(record, sample);
+        presentationTelemetry.RecordSubmission(record);
+        presentationTelemetry.Observe(sample);
+
+        if (displayCadenceSourceGeneration != record.generation)
+            displayCadenceRecovery.OutputChanged();
+        displayCadenceSourceGeneration = record.generation;
         SyncDisplayWorkaheadScope(record.generation);
         displayCadenceHealth.Observe(sample, PerformanceCounterNow(), displayCadenceOutputEpoch);
         const auto health = displayCadenceHealth.Get();
@@ -24961,6 +25016,9 @@ bool LibplaceboVideoRenderer::GetPresentationTimingStatus(CString& status) const
 	{
 		switch (snapshot.timingStatus)
 		{
+		case AlphaPresentationTimingStatus::UnverifiedOutput:
+			value = "target display timing unverified";
+			break;
 		case AlphaPresentationTimingStatus::FrameStatisticsUnavailable:
 			value = m_impl->actualOutput.presentationModel ==
 				LibplaceboOutput::PresentationModel::BITBLT

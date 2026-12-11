@@ -2,6 +2,7 @@
 #include "CppUnitTest.h"
 
 #include <vprenderer/AlphaPresentationTelemetry.h>
+#include <vprenderer/SwapchainOutputProbe.h>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -34,6 +35,47 @@ namespace Tests
 			sample.qpcFrequency = 1000;
 			return sample;
 		}
+
+        TEST_METHOD(WindowedStatisticsRequireOneIdentifiedActiveTarget)
+        {
+            using namespace SwapchainOutputProbe;
+            Assert::IsTrue(HasTargetStatistics(StatisticsScope(true, 1, false, false)));
+            Assert::IsFalse(HasTargetStatistics(StatisticsScope(true, 2, false, false)));
+            Assert::IsTrue(HasTargetStatistics(StatisticsScope(true, 2, false, true)));
+            Assert::IsFalse(HasTargetStatistics(StatisticsScope(true, 2, true, true)));
+            Assert::IsFalse(HasTargetStatistics(StatisticsScope(false, 1, false, true)));
+            Assert::IsFalse(HasTargetStatistics(StatisticsScope(true, 0, false, false)));
+        }
+
+        TEST_METHOD(FilteredClockExpiresDisplayedTimingAndKeepsNewSubmissions)
+        {
+            AlphaPresentationTelemetry telemetry;
+            for (uint32_t i = 1; i <= 90; ++i) {
+                auto record = Record(i);
+                record.selectedCaptureTimestamp = i;
+                record.submitQpc = record.swapEndQpc = i * 40 - 1;
+                telemetry.RecordSubmission(record);
+                telemetry.Observe(Sample(i, i * 40));
+            }
+            Assert::IsTrue(telemetry.DisplayedFrame().displayQpc > 0);
+            AlphaDxgiPresentationSample filtered;
+            filtered.generation = 1;
+            filtered.qpcFrequency = 1000;
+            filtered.expectedDisplayHz = 25;
+            filtered.timingStatus = AlphaPresentationTimingStatus::UnverifiedOutput;
+            telemetry.RecordSubmission(Record(91));
+            telemetry.Observe(filtered);
+            const auto snapshot = telemetry.Snapshot();
+            Assert::IsTrue(snapshot.evidence == AlphaPresentationEvidence::Unavailable);
+            Assert::IsTrue(snapshot.timingStatus == AlphaPresentationTimingStatus::UnverifiedOutput);
+            Assert::AreEqual(0.0, snapshot.observedDisplayHz);
+            Assert::IsTrue(snapshot.sourceToPresentDebt == -1);
+            Assert::IsTrue(telemetry.DisplayedFrame().displayQpc == 0);
+            Assert::IsTrue(snapshot.lastSubmittedSequence == 91);
+            telemetry.RecordSubmission(Record(92));
+            telemetry.Observe(Sample(92, 3680));
+            Assert::IsTrue(telemetry.Snapshot().evidence == AlphaPresentationEvidence::Warming);
+        }
 
 		TEST_METHOD(OsdRateIsAvailableBeforeStableEvidenceAndResetsOnDisjoint)
 		{
@@ -215,7 +257,7 @@ namespace Tests
 			const AlphaPresentationSnapshot snapshot = telemetry.Snapshot();
 			Assert::AreEqual(static_cast<uint64_t>(2),
 				snapshot.lastPresentedSequence);
-			Assert::AreEqual(static_cast<uint64_t>(1),
+			Assert::AreEqual(static_cast<int64_t>(1),
 				snapshot.sourceToPresentDebt);
 			Assert::IsTrue(telemetry.RecordsForTesting()[0].presented);
 			Assert::IsTrue(telemetry.RecordsForTesting()[1].presented);
@@ -233,7 +275,7 @@ namespace Tests
 			telemetry.RecordSubmission(second);
 			telemetry.Observe(Sample(2, 1000));
 
-			Assert::AreEqual(static_cast<uint64_t>(0),
+			Assert::AreEqual(static_cast<int64_t>(0),
 				telemetry.Snapshot().sourceToPresentDebt);
 		}
 

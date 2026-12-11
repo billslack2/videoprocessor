@@ -21,7 +21,8 @@ enum class AlphaPresentationTimingStatus
 	Available,
 	Disjoint,
 	FrameStatisticsUnavailable,
-	FrameStatisticsFailed
+	FrameStatisticsFailed,
+	UnverifiedOutput
 };
 
 enum class AlphaSourceReleaseReason
@@ -145,7 +146,7 @@ struct AlphaPresentationSnapshot
 	size_t retainedRecords = 0;
 	uint64_t lastSubmittedSequence = 0;
 	uint64_t lastPresentedSequence = 0;
-	uint64_t sourceToPresentDebt = 0;
+	int64_t sourceToPresentDebt = 0; // -1 when displayed IDs cannot be attributed to this output.
 	uint32_t lastPresentId = 0;
 	uint32_t lastPresentRefresh = 0;
 	// Current counter average for OSD only; does not grant stable evidence.
