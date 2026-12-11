@@ -742,6 +742,8 @@
     <ClCompile Include="video_frame_formatter\CUYVYtoP210VideoFrameFormatter.AVX2.cpp" />
     <ClCompile Include="video_frame_formatter\CV210toP210VideoFrameFormatter.AVX2.cpp" />
     <ClInclude Include="video_frame_formatter\CV210toP010VideoFrameFormatter.Common.h" />
+    <ClInclude Include="video_frame_formatter\V210Avx2.h" />
+    <ClInclude Include="video_frame_formatter\V210RowWorkers.h" />
     <ClCompile Include="video_frame_formatter\CV210toP010VideoFrameFormatter.AVX2.cpp" />
     <ClInclude Include="CpuFeatures.h" />
     <ClCompile Include="CpuFeatures.cpp" />

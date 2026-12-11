@@ -10,6 +10,7 @@
 
 
 #include <video_frame_formatter/IVideoFrameFormatter.h>
+#include "V210RowWorkers.h"
 
 
  /**
@@ -21,7 +22,7 @@ class CV210toP210VideoFrameFormatter:
 {
 public:
 	enum class ConversionMethod { AUTO, SCALAR, AVX2 };
-	CV210toP210VideoFrameFormatter();
+	explicit CV210toP210VideoFrameFormatter(uint32_t helpers = 1);
 
 	virtual ~CV210toP210VideoFrameFormatter() {}
 
@@ -39,10 +40,12 @@ private:
 	uint32_t m_height = 0;
 	uint32_t m_width = 0;
 	uint32_t m_sourceStride = 0;
+	V210RowWorkers m_rowWorkers;
+	uint32_t m_helpers;
 	bool m_hasAVX2 = false;
 	ConversionMethod m_conversionMethod = ConversionMethod::AUTO;
 	void ConvertScalar(const uint8_t* sourceFrame, uint16_t* destinationY,
 		uint16_t* destinationUV) const;
 	void ConvertAVX2(const uint8_t* sourceFrame, uint16_t* destinationY,
-		uint16_t* destinationUV) const;
+		uint16_t* destinationUV, uint32_t firstLine, uint32_t endLine) const;
 };

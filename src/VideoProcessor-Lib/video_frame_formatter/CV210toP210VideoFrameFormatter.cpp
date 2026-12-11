@@ -26,7 +26,8 @@
 #define BYTES_PER_PACK (4 * sizeof(uint32_t))
 
 
-CV210toP210VideoFrameFormatter::CV210toP210VideoFrameFormatter() :
+CV210toP210VideoFrameFormatter::CV210toP210VideoFrameFormatter(uint32_t helpers) :
+	m_helpers(helpers),
 	m_hasAVX2(CpuFeatures::SupportsAvx2Kernels())
 {
 }
@@ -72,7 +73,12 @@ bool CV210toP210VideoFrameFormatter::FormatVideoFrame(
 	uint16_t* destinationUV = destinationY + pixels;
 	const auto* sourceFrame = static_cast<const uint8_t*>(inFrame.GetData());
 	if (m_hasAVX2 && m_conversionMethod != ConversionMethod::SCALAR)
-		ConvertAVX2(sourceFrame, destinationY, destinationUV);
+	{
+		const uint32_t helpers = m_height >= 720 ? m_helpers : 0;
+		m_rowWorkers.Run(m_height, 1, helpers, [&](uint32_t first, uint32_t end) {
+			ConvertAVX2(sourceFrame, destinationY, destinationUV, first, end);
+		});
+	}
 	else
 		ConvertScalar(sourceFrame, destinationY, destinationUV);
 	return true;
