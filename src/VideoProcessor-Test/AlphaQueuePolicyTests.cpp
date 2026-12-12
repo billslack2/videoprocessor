@@ -446,6 +446,31 @@ namespace Tests
             }
         }
 
+        TEST_METHOD(MatchedSourceAdmissionLeavesConfiguredFutureReserve)
+        {
+            using namespace AlphaQueuePolicy;
+            Assert::AreEqual<size_t>(4,AdmissionDepth(4,8,3,false));
+            Assert::AreEqual<size_t>(1,AdmissionDepth(1,8,3,true));
+            Assert::AreEqual<size_t>(4,AdmissionDepth(4,6,3,true));
+            Assert::AreEqual<size_t>(4,AdmissionDepth(4,8,1,true));
+            for (size_t slots : {2u,3u,4u}) {
+                const size_t threshold = AdmissionDepth(4,8,slots,true);
+                Assert::AreEqual<size_t>(5,threshold);
+                for (int epoch=0;epoch<5;++epoch) {
+                    size_t depth=StartupStock(4,4,slots,8);
+                    for (int burst=0; burst<8; ++burst)
+                        if (CanDequeuePrepared(depth,threshold,false,true,true,false)) --depth;
+                    Assert::AreEqual<size_t>(4,depth);
+                    for (int n=0; n<1000; ++n) {
+                        Assert::IsFalse(CanDequeuePrepared(depth,threshold,false,true,true,false));
+                        ++depth;
+                        Assert::IsTrue(CanDequeuePrepared(depth,threshold,false,true,true,false));
+                        --depth;
+                    }
+                }
+            }
+        }
+
         TEST_METHOD(ReserveSettlementOnlyActsOnPersistentExcessOnce)
         {
             using namespace AlphaQueuePolicy;

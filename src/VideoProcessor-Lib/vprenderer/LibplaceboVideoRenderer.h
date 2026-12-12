@@ -254,7 +254,7 @@ private:
 	void ClearQueueLocked(const char* reason);
 	size_t PrefillTargetLocked() const;
 	double QueueDisplayRefreshHz() const;
-	size_t StartupStockLocked() const;
+	size_t QueueAdmissionDepthLocked() const;
 	bool MatchedFlipSlotLocked() const;
 	bool CanDequeueLocked() const;
 	void ObservePreviewEligibilityLocked(const char* event);
@@ -299,6 +299,7 @@ private:
 	size_t m_sourcePreroll = 0;
 	size_t m_transferStock = 0;
 	AlphaQueuePolicy::ReserveSettlement m_reserveSettlement; // m_queueMutex
+    uint64_t m_reserveCoverUntil = 0; // Only while an existing transition is covered.
 	size_t m_frameQueueMaxSize = 1;
 	uint64_t m_queueGeneration = 0;
 	uint64_t m_overflowLoggedGeneration = 0;

@@ -146,6 +146,16 @@ namespace AlphaQueuePolicy
         return stock-1;
     }
 
+    // The ordinary threshold includes the picture about to be removed.
+    // On the matched async trial, protect the requested count of FUTURE
+    // sources. The existing capture notification releases the queue, with
+    // no timer, resampling, or additional capacity.
+    inline size_t AdmissionDepth(size_t reserve, size_t capacity, size_t slots, bool matched)
+    {
+        return matched && reserve >= 2 && slots >= 2 && reserve < capacity &&
+            slots <= capacity - reserve ? reserve + 1 : reserve;
+    }
+
     // Only at a real transition. Count sources left AFTER dequeue, not the
     // transient raw size after Present (another capture can arrive meanwhile).
     // Once closed, ordinary clock phase or optional work cannot arm a trim.

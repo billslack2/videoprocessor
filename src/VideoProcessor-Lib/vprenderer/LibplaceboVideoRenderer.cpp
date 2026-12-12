@@ -24412,6 +24412,11 @@ bool LibplaceboVideoRenderer::GetStartupPresentationReadiness(StartupPresentatio
         snapshot.sourceFormatKey!=AlphaSourceFormatKey(*m_videoState) ||
         m_impl->resizePending.load(std::memory_order_acquire) ||
         m_impl->outputRenegotiationPending.load(std::memory_order_acquire)) return false;
+    // A UI reveal may be pending on a reset even when the original
+    // geometry gate is disarmed. The query never blocks submission.
+    if (m_reserveCoverUntil && GetTickCount64() < m_reserveCoverUntil &&
+        m_impl->settleReserve.load(std::memory_order_acquire))
+        snapshot.flags |= StartupPresentation::ReservePending;
     return revision==m_impl->startupReadinessRevision.load(std::memory_order_acquire) &&
         snapshot.viewportEpoch==m_viewportRequestSerial.load(std::memory_order_acquire);
 }
@@ -27908,7 +27913,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 			const auto queueState = [this]() {
 				AlphaPreviewQueueState state;
 				state.depth = m_frameQueue.size();
-				state.target = StartupStockLocked();
+				state.target = QueueAdmissionDepthLocked();
 				state.startupPrefill = m_startupPrefillPending;
 				state.depthGate = AlphaQueuePolicy::CanDequeue(
 					state.depth, state.target, state.startupPrefill, MatchedFlipSlotLocked()) ? "ready" :
@@ -28167,11 +28172,14 @@ void LibplaceboVideoRenderer::RenderLoop()
 				SteadyClock::now() - waitStarted).count();
 			if (m_startupPrefillPending)
 			{
-				prefillTarget = StartupStockLocked();
+				prefillTarget = QueueAdmissionDepthLocked();
 				m_transferStock = prefillTarget;
                 if (m_impl->settleReserve.load(std::memory_order_acquire) &&
                     prefillTarget > PrefillTargetLocked() && m_sourcePreroll <= PrefillTargetLocked())
+                {
                     m_reserveSettlement.Begin(PrefillTargetLocked(), m_impl->flipQueue.Depth(), m_frameQueueMaxSize);
+                    if (m_reserveSettlement.remaining) m_reserveCoverUntil = GetTickCount64()+450;
+                }
 				m_startupPrefillPending = false;
 				prefillReleased = true;
 				prefillDepth = m_frameQueue.size();
@@ -28958,7 +28966,11 @@ void LibplaceboVideoRenderer::RenderLoop()
                             reserveResult = "policy_or_output_change";
                             m_reserveSettlement = {};
                         }
-						recoveredBacklog = retire != 0;
+						if (m_reserveCoverUntil && frameGeneration == m_queueGeneration &&
+                            !m_startupPrefillPending && actuallySubmitted && !retire &&
+                            (!m_reserveSettlement.remaining || GetTickCount64() >= m_reserveCoverUntil))
+                            m_reserveCoverUntil = 0;
+                        recoveredBacklog = retire != 0;
 						if (recoveredBacklog)
 						{
 							m_presentationTimingValidUntilQpc = 0;
@@ -29513,6 +29525,7 @@ void LibplaceboVideoRenderer::BeginQueueGeneration(
 		m_startupPrefillPending = true;
 		m_transferStock = 0;
 		m_reserveSettlement = {};
+        m_reserveCoverUntil = m_impl && m_impl->settleReserve.load() ? GetTickCount64()+450 : 0;
 		m_queueDepthWindowStartNs = SteadyClockNowNs();
 		m_queueDepthWindowDequeues = 0;
 		m_queueDepthWindowHasSamples = false;
@@ -29638,11 +29651,12 @@ double LibplaceboVideoRenderer::QueueDisplayRefreshHz() const
 	return display;
 }
 
-size_t LibplaceboVideoRenderer::StartupStockLocked() const
+size_t LibplaceboVideoRenderer::QueueAdmissionDepthLocked() const
 {
 	const size_t steady = PrefillTargetLocked();
-	if (!m_startupPrefillPending || !m_useFrameQueue || !m_impl || m_frameQueue.empty())
-		return steady;
+    if (!m_useFrameQueue || !m_impl || m_frameQueue.empty()) return steady;
+    const bool protect = m_impl->settleReserve.load(std::memory_order_acquire);
+    if (!m_startupPrefillPending && !protect) return steady;
 	const auto& head = m_frameQueue.front();
 	if (!head.state || !head.state->displayMode || head.generation != m_queueGeneration ||
 		head.cadenceRepeat || !m_impl->flipQueue.Depth())
@@ -29651,6 +29665,10 @@ size_t LibplaceboVideoRenderer::StartupStockLocked() const
 	const double display = QueueDisplayRefreshHz();
 	if (mode->IsInterlaced() || !PresentationConfig::MatchedSourceRate(mode->RefreshRateHz(), display))
 		return steady;
+    if (!m_startupPrefillPending)
+        return AlphaQueuePolicy::AdmissionDepth(steady, m_frameQueueMaxSize,
+            m_impl->flipQueue.Depth(), protect && !head.frame.IsSourceDiscontinuity() &&
+            !head.conversionFailed && m_sourcePreroll <= steady);
 	return AlphaQueuePolicy::StartupStockForPreview(steady, m_sourcePreroll,
 		m_impl->flipQueue.Depth(), m_frameQueueMaxSize,
         m_activePictureLookaheadFrames.load(std::memory_order_acquire),
@@ -29661,7 +29679,7 @@ bool LibplaceboVideoRenderer::CanDequeueLocked() const
 {
 	return AlphaQueuePolicy::CanDequeuePrepared(
 		m_frameQueue.size(),
-		StartupStockLocked(),
+		QueueAdmissionDepthLocked(),
 		m_startupPrefillPending,
 		m_impl && m_impl->formatter != nullptr,
 		!m_frameQueue.empty() && m_frameQueue.front().converted != nullptr,

@@ -52,6 +52,27 @@ namespace VideoProcessorTest
     TEST_CLASS(StartupPresentationReadinessTests)
     {
     public:
+        TEST_METHOD(ExistingTransitionCanCoverReserveWithoutRearmingGeometry)
+        {
+            RevealGate gate; gate.Arm(7);
+            auto snapshot=AfterSubmission({},Submitted(true));
+            Assert::IsTrue(Settle(gate,snapshot).release);
+            gate.MarkRevealed();
+            snapshot.flags |= ReservePending;
+            const auto pending=gate.Evaluate(Query(snapshot));
+            Assert::IsFalse(pending.release);
+            Assert::AreEqual(unsigned(RevealReason::AwaitingReserve),unsigned(pending.reason));
+            auto stale=Query(snapshot); stale.rendererGeneration=8;
+            Assert::IsTrue(gate.Evaluate(stale).release);
+            snapshot.flags &= ~ReservePending;
+            Assert::IsTrue(gate.Evaluate(Query(snapshot)).release);
+            gate.BeginSession(); gate.Arm(7);
+            snapshot.flags |= ReservePending;
+            Assert::IsFalse(gate.Evaluate(Query(snapshot)).release);
+            snapshot.flags &= ~ReservePending;
+            Assert::IsFalse(gate.Evaluate(Query(snapshot)).release);
+            Assert::IsTrue(Settle(gate,snapshot).release);
+        }
         TEST_METHOD(StartupWaitsForConsistentSubmittedShapeThroughInitialFlashes)
         {
             auto input=Submitted(true);
