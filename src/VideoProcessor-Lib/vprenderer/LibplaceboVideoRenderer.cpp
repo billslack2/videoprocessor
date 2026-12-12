@@ -28821,6 +28821,8 @@ void LibplaceboVideoRenderer::RenderLoop()
 					double oldestAfterMs = 0.0;
 					bool recoveredBacklog = false;
                     bool settledExcess = false;
+                    const char* reserveResult = nullptr;
+                    double reserveDisplayHz = 0.0;
                     size_t retainedForRefill = 0;
 					uint64_t firstRemoved = 0, lastRemoved = 0, retainedSource = 0;
 					double lastRemovedMs = 0.0;
@@ -28891,8 +28893,10 @@ void LibplaceboVideoRenderer::RenderLoop()
 						}
                         // Settle once per prime or actual recovery. A single late
                         // submission or normal phase wobble cannot start this.
-                        if ((m_reserveSettlement.remaining || retire) &&
-                            m_impl->settleReserve.load(std::memory_order_acquire) &&
+                        const bool checkReserve = (m_reserveSettlement.remaining || retire) &&
+                            m_impl->settleReserve.load(std::memory_order_acquire);
+                        if (checkReserve) reserveDisplayHz = QueueDisplayRefreshHz();
+                        if (checkReserve &&
                             !m_stopRequested && frameGeneration == m_queueGeneration &&
                             !m_startupPrefillPending && actuallySubmitted && motionDraws == 1 &&
                             !cadenceRepeat && !m_impl->temporalRenderer.Active() &&
@@ -28901,7 +28905,7 @@ void LibplaceboVideoRenderer::RenderLoop()
                             !m_frameQueue.empty() && state && state->displayMode &&
                             !state->displayMode->IsInterlaced() &&
                             PresentationConfig::MatchedSourceRate(state->displayMode->RefreshRateHz(),
-                                m_impl->renderLoadDisplayRefreshHz.load()) &&
+                                reserveDisplayHz) &&
                             m_sourcePreroll <= PrefillTargetLocked() && recoveryTarget == PrefillTargetLocked())
                         {
                             const size_t slots = m_impl->flipQueue.Depth();
@@ -28917,7 +28921,7 @@ void LibplaceboVideoRenderer::RenderLoop()
                                         recoveryTarget,m_frameQueueMaxSize,slots);
                                 retainedForRefill = original - retire;
                                 m_reserveSettlement.Begin(recoveryTarget,slots,m_frameQueueMaxSize);
-                            } else if (m_reserveSettlement.remaining) {
+                            } else if (m_reserveSettlement.remaining && !m_transferStock) {
                                 // Require real backpressure and contiguous, converted
                                 // sources. Never trim while credits are freely draining.
                                 const double period = 1000.0 / AlphaQueuePolicy::ValidFrameRateOrDefault(captureRateHz);
@@ -28930,6 +28934,8 @@ void LibplaceboVideoRenderer::RenderLoop()
                                         oldestBeforeMs >= recoveryTarget * period);
                                 const size_t extra = m_reserveSettlement.Observe(recoveryTarget,
                                     queueDepthAfterDequeue,queueBefore,reliable);
+                                if (!m_reserveSettlement.remaining)
+                                    reserveResult = m_reserveSettlement.stable >= 4 ? "no_excess" : "expired";
                                 if (extra) {
                                     bool ready = queueBefore > extra;
                                     for (size_t i=0; ready && i<=extra; ++i) {
@@ -28941,14 +28947,17 @@ void LibplaceboVideoRenderer::RenderLoop()
                                             !item.cadenceRepeat && !item.frame.IsSourceDiscontinuity() &&
                                             !item.conversionFailed && item.converted;
                                     }
+                                    reserveResult = ready ? "settle_excess" : "unsafe_head";
                                     if (ready) {
                                         retire = extra;
                                         settledExcess = true;
                                     }
                                 }
                             }
-                        } else if (m_reserveSettlement.remaining && frameGeneration == m_queueGeneration && !m_transferStock)
+                        } else if (m_reserveSettlement.remaining && frameGeneration == m_queueGeneration && !m_transferStock) {
+                            reserveResult = "policy_or_output_change";
                             m_reserveSettlement = {};
+                        }
 						recoveredBacklog = retire != 0;
 						if (recoveredBacklog)
 						{
@@ -28981,6 +28990,11 @@ void LibplaceboVideoRenderer::RenderLoop()
 							m_queueDepthWindowHasSamples = false;
 						}
 					}
+
+                    if (reserveResult)
+                        DebugLog::Log("VP source reserve: generation=%llu source=%llu result=%s target=%zu after_dequeue=%zu after_present=%zu credit_ms=%.3f display_hz=%.6f sampled_hz=%.6f",
+                            frameGeneration,sourceSequence,reserveResult,recoveryTarget,queueDepthAfterDequeue,
+                            queueBefore,m_impl->flipQueue.CreditWaitMs(),reserveDisplayHz,m_impl->renderLoadDisplayRefreshHz.load());
 
 					if (keptHead && (coveredGap || recoveredRepeat || GetTickCount64() >= m_impl->nextKeptHeadLogMs))
 					{
@@ -29613,6 +29627,17 @@ bool LibplaceboVideoRenderer::MatchedFlipSlotLocked() const
 			m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire));
 }
 
+double LibplaceboVideoRenderer::QueueDisplayRefreshHz() const
+{
+	double display = m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire);
+	// The first dequeue can precede the first render-load sample.
+	if (!(display > 0)) {
+		const auto raster = m_impl->displayRefreshRate.OutputRaster();
+		if (raster.hasMode) display = DisplayRefreshRateHz(raster.mode.refreshRate);
+	}
+	return display;
+}
+
 size_t LibplaceboVideoRenderer::StartupStockLocked() const
 {
 	const size_t steady = PrefillTargetLocked();
@@ -29623,12 +29648,7 @@ size_t LibplaceboVideoRenderer::StartupStockLocked() const
 		head.cadenceRepeat || !m_impl->flipQueue.Depth())
 		return steady;
 	const auto& mode = head.state->displayMode;
-	double display = m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire);
-	// The first dequeue can precede the first render-load sample.
-	if (!(display > 0)) {
-		const auto raster = m_impl->displayRefreshRate.OutputRaster();
-		if (raster.hasMode) display = DisplayRefreshRateHz(raster.mode.refreshRate);
-	}
+	const double display = QueueDisplayRefreshHz();
 	if (mode->IsInterlaced() || !PresentationConfig::MatchedSourceRate(mode->RefreshRateHz(), display))
 		return steady;
 	return AlphaQueuePolicy::StartupStockForPreview(steady, m_sourcePreroll,
