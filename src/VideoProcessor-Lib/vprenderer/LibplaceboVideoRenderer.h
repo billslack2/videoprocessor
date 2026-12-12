@@ -137,6 +137,7 @@ public:
 	bool GetRenderLoad(RendererRenderLoad& load) const override;
 	// Reached through the plugin's HDR status export, not IRenderer.
 	bool GetPlaybackCounters(PlaybackCountersV1& counts) const;
+	bool GetEstimatedPresentationDelay(double& leadMs, double& totalMs) const;
 	bool GetHdrStatus(RendererHdrStatus& status) const;
 	void SetRenderLoadDisplayRefreshRate(double refreshRateHz) override;
 	bool SupportsNativeStatsOverlay() const override { return true; }
@@ -219,7 +220,15 @@ private:
 	};
 
 	void RenderLoop();
-    bool WaitForDisplaySlot(std::unique_lock<std::mutex>& renderGuard, uint64_t sourceGeneration);
+    bool PrepareEarlyPlanarUpload(double remainingMs);
+    struct CaptureHandoff {
+        uint64_t generation = 0, epoch = 0;
+        size_t reserve = 0;
+    };
+    bool WaitForRenderedHandoff(std::unique_lock<std::mutex>& renderGuard, int64_t deadline,
+        uint64_t generation, uint64_t epoch, uint64_t revision);
+    bool WaitForDisplaySlot(std::unique_lock<std::mutex>& renderGuard, uint64_t sourceGeneration,
+        CaptureHandoff* handoff = nullptr);
 	void ConversionLoop();
 	bool HasConversionWorkLocked() const;
 	std::shared_ptr<QueuedFrame::ConvertedPayload> AcquireConversionPayload();
@@ -317,9 +326,10 @@ private:
 	std::atomic_bool m_implInitialized{false};
 	std::atomic<double> m_entryLatencyMs{0.0};
 	std::atomic<double> m_exitLatencyMs{0.0};
-	std::atomic_bool m_presentationTargetTimingKnown{false};
-	std::atomic<double> m_presentationTargetLeadMs{0.0};
-	std::atomic<double> m_captureToPresentationTargetMs{0.0};
+	// Published together under m_queueMutex for the current source generation.
+	int64_t m_presentationTimingValidUntilQpc = 0;
+	double m_presentationTargetLeadMs = 0.0;
+	double m_captureToPresentationTargetMs = 0.0;
 	std::atomic<uint64_t> m_droppedFrames{0};
 	std::atomic<uint64_t> m_queueCapacityDrops{0};
 	std::atomic<uint64_t> m_recoveryDrops{0};

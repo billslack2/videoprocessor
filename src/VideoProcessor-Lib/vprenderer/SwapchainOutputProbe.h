@@ -6,6 +6,24 @@
 
 namespace SwapchainOutputProbe
 {
+    enum class FrameStatisticsScope { Unknown, SharedDesktop, SoleTarget, ExclusiveTarget };
+
+    // A windowed swapchain's containing output identifies its destination,
+    // but Windows can supply a different monitor's refresh counters.
+    inline FrameStatisticsScope StatisticsScope(bool targetMatches, unsigned activePaths,
+        bool targetCloned, bool exclusiveOnTarget)
+    {
+        if (!targetMatches || !activePaths) return FrameStatisticsScope::Unknown;
+        if (activePaths == 1) return FrameStatisticsScope::SoleTarget;
+        if (exclusiveOnTarget && !targetCloned) return FrameStatisticsScope::ExclusiveTarget;
+        return FrameStatisticsScope::SharedDesktop;
+    }
+
+    inline bool HasTargetStatistics(FrameStatisticsScope scope)
+    {
+        return scope == FrameStatisticsScope::SoleTarget || scope == FrameStatisticsScope::ExclusiveTarget;
+    }
+
     // A probe must not lend a COM reference to the subsequent same-HWND
     // recreation. DXGI permits only one live flip swapchain per window;
     // retaining the old chain makes libplacebo silently fall back to bitblt.

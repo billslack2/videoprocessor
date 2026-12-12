@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "ConversionRowWork.h"
+
 #include <Windows.h>
 
 #include <video_frame_formatter/IVideoFrameFormatter.h>
@@ -31,7 +33,7 @@ public:
 	};
 
 	CARGBtoP010VideoFrameFormatter();
-	~CARGBtoP010VideoFrameFormatter() override;
+	~CARGBtoP010VideoFrameFormatter() override = default;
 	CARGBtoP010VideoFrameFormatter(const CARGBtoP010VideoFrameFormatter&) = delete;
 	CARGBtoP010VideoFrameFormatter& operator=(const CARGBtoP010VideoFrameFormatter&) = delete;
 
@@ -104,13 +106,7 @@ private:
 	
 	mutable RollingPerformanceWindow m_performanceWindow;
 	static constexpr uint32_t MAX_WORKERS = 5;
-	PTP_WORK m_conversionWork[MAX_WORKERS] = {};
-	uint32_t m_workerCount = 0;
-	const uint8_t* m_workerSource = nullptr;
-	uint16_t* m_workerDestinationY = nullptr;
-	uint16_t* m_workerDestinationUV = nullptr;
-	uint32_t m_workerFirstPair[MAX_WORKERS] = {};
-	uint32_t m_workerPairCount[MAX_WORKERS] = {};
+	ConversionRowWork<MAX_WORKERS> m_rowWork;
 
 	void ConvertScalar(const uint8_t* source, uint16_t* destinationY,
 		uint16_t* destinationUV, uint32_t firstPair, uint32_t pairCount) const;
@@ -118,6 +114,4 @@ private:
 		uint16_t* destinationUV, uint32_t firstPair, uint32_t pairCount) const;
 	void ConvertRowPairs(const uint8_t* source, uint16_t* destinationY,
 		uint16_t* destinationUV, uint32_t firstPair, uint32_t pairCount) const;
-	static void CALLBACK ConversionWorkCallback(
-		PTP_CALLBACK_INSTANCE instance, PVOID context, PTP_WORK work);
 };

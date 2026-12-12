@@ -3,6 +3,8 @@
 #include <IRenderer.h>
 #include <PlaybackCounters.h>
 static constexpr const char* VP_PLAYBACK_COUNTERS_EXPORT = "VideoProcessorGetPlaybackCountersV1";
+static constexpr const char* VP_ESTIMATED_DELAY_EXPORT = "VideoProcessorGetEstimatedDelayV1";
+using GetEstimatedDelayFn = bool (__cdecl *)(const IVideoRenderer*, double*, double*);
 using GetPlaybackCountersFn = bool (__cdecl *)(const IVideoRenderer*, PlaybackCountersV1*);
 #include <StartupPresentationReadiness.h>
 #include <AnalysisDiagnosticTrace.h>

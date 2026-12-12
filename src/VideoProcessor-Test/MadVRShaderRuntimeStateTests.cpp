@@ -58,7 +58,7 @@ namespace VideoProcessorTest
 			HRESULT STDMETHODCALLTYPE GetBin(LPCSTR, LPVOID*, int*) override { return E_NOTIMPL; }
 		};
 
-		std::string LoadNlsHlsl()
+		std::string LoadNlsHlsl(bool postResize = false)
 		{
 			std::string path = __FILE__;
 			for (int level = 0; level < 3; ++level)
@@ -68,7 +68,7 @@ namespace VideoProcessorTest
 					return {};
 				path.resize(separator);
 			}
-			path += "\\shaders\\NLS.hlsl";
+			path += postResize ? "\\shaders\\NLS-post.hlsl" : "\\shaders\\NLS.hlsl";
 			std::ifstream input(path, std::ios::binary);
 			return std::string(std::istreambuf_iterator<char>(input),
 				std::istreambuf_iterator<char>());
@@ -86,10 +86,11 @@ namespace VideoProcessorTest
 			}
 		}
 
-		std::string ExpandNlsHlsl(int quality, bool vertical, int geometry)
+		std::string ExpandNlsHlsl(int quality, bool vertical, int geometry,
+			const std::map<std::string, std::string>& overrides = {}, bool postResize = false)
 		{
-			std::string source = LoadNlsHlsl();
-			const std::map<std::string, std::string> parameters = {
+			std::string source = LoadNlsHlsl(postResize);
+			std::map<std::string, std::string> parameters = {
 				{ "strength", "1.0" },
 				{ "curve", "2.0" },
 				{ "stretch_ratio", "1.33333333" },
@@ -105,6 +106,8 @@ namespace VideoProcessorTest
 				{ "safe_fit_fraction", "1.0" },
 				{ "center_protection", geometry ? "0.25" : "0.0" }
 			};
+			for (const auto& parameter : overrides)
+				parameters[parameter.first] = parameter.second;
 			for (const auto& parameter : parameters)
 				ReplaceAll(source, "{{" + parameter.first + "}}",
 					parameter.second);
@@ -115,6 +118,53 @@ namespace VideoProcessorTest
 	TEST_CLASS(MadVRShaderRuntimeStateTests)
 	{
 	public:
+		TEST_METHOD(LoggedMadVRGeometryJitterReusesInstalledNlsShader)
+		{
+			const MadVRActivePictureGeometry installed{3840.0/2160.0, 0, 0, 1, 1, 3, 1, true};
+			for (const int top : {0, 6, 2, 0, 2, 3, 0, 4, 0, 5, 2, 0, 0, 0, 0})
+			{
+				auto observed = installed;
+				observed.right = 3839.0/3840.0;
+				observed.top = top/2160.0;
+				observed.bottom = 2159.0/2160.0;
+				observed.aspectRatio = 3839.0/(2159-top);
+				++observed.generation;
+				Assert::IsTrue(CanReuseMadVRNlsShaderGeometry(installed, observed));
+			}
+		}
+
+		TEST_METHOD(NlsShaderToleranceAnchorsDriftToInstalledGeometry)
+		{
+			const MadVRActivePictureGeometry installed{16.0/9.0, 0, 0, 1, 1, 1, 1, true};
+			for (int rows = 1; rows <= 24; ++rows)
+			{
+				auto observed = installed;
+				observed.top = rows/2160.0;
+				observed.aspectRatio = 3840.0/(2160-rows);
+				Assert::AreEqual(rows <= 21, CanReuseMadVRNlsShaderGeometry(installed, observed));
+			}
+		}
+
+		TEST_METHOD(NlsShaderToleranceChecksPositionSizeAndContext)
+		{
+			const MadVRActivePictureGeometry installed{2.35, 0, .1, 1, .9, 1, 1, true};
+			auto observed = installed;
+			observed.top += .02; observed.bottom += .02;
+			Assert::IsFalse(CanReuseMadVRNlsShaderGeometry(installed, observed), L"Same AR cannot hide a translated crop.");
+			observed = installed; observed.left += .006; observed.right -= .006;
+			Assert::IsFalse(CanReuseMadVRNlsShaderGeometry(installed, observed), L"Two small edge changes can exceed the size tolerance.");
+			observed = installed; observed.aspectRatio *= 1.011;
+			Assert::IsFalse(CanReuseMadVRNlsShaderGeometry(installed, observed));
+			observed = installed; ++observed.rendererGeneration;
+			Assert::IsFalse(CanReuseMadVRNlsShaderGeometry(installed, observed));
+			observed = installed; observed.stable = false;
+			Assert::IsFalse(CanReuseMadVRNlsShaderGeometry(installed, observed));
+			observed = installed; observed.right = std::numeric_limits<double>::quiet_NaN();
+			Assert::IsFalse(CanReuseMadVRNlsShaderGeometry(installed, observed));
+			observed = installed; observed.top = 0; observed.bottom = 1; observed.aspectRatio = 16.0/9.0;
+			Assert::IsFalse(CanReuseMadVRNlsShaderGeometry(installed, observed), L"Real AR changes apply immediately.");
+		}
+
 		TEST_METHOD(MadVRScopeFeedbackPassesThroughMatchingTarget)
 		{
 			MadVRInfoStub info;
@@ -198,6 +248,21 @@ namespace VideoProcessorTest
 			}
 		}
 
+		TEST_METHOD(MadVRNativeFitAcceptsOnePixelRoundingOnlyWithMatchingSize)
+		{
+			MadVRInfoStub info;
+			info.crop = { 0, 0, 3839, 2159 };
+			info.size = { 3839, 2159 };
+			Assert::IsFalse(ReadMadVRNlsSourceGeometry(&info, 3840, 2160).valid);
+			const auto source = ReadMadVRNlsSourceGeometry(&info, 3840, 2160, true);
+			Assert::IsTrue(source.valid);
+			Assert::AreEqual(3839.0 / 2159.0, source.aspect, 0.000001);
+			info.size.cx = 3838;
+			Assert::IsFalse(ReadMadVRNlsSourceGeometry(&info, 3840, 2160, true).valid);
+			info.crop.right = 3838;
+			Assert::IsFalse(ReadMadVRNlsSourceGeometry(&info, 3840, 2160, true).valid);
+		}
+
 		TEST_METHOD(MadVRFailedAndMalformedFeedbackNeverGuessesGeometry)
 		{
 			MadVRInfoStub info;
@@ -244,32 +309,123 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0, info.unexpectedReads);
 		}
 
-		TEST_METHOD(MadVRFeedbackLossWithdrawsGeometryAndReacquiresNewGeneration)
+		TEST_METHOD(MadVRFeedbackGapsRetainExactNlsGeometryAndOutputContract)
+		{
+			MadVRInfoStub info;
+			info.crop = {30, 100, 1890, 1000};
+			MadVRNlsSourceGeometryState observer;
+			const auto source = ReadMadVRNlsSourceGeometry(&info, 1920, 1080);
+			const auto first = observer.Update(source, 1920, 1080);
+			for (int frame = 0; frame < 40; ++frame)
+			{
+				info.failCrop = frame % 2 == 0;
+				const auto generation = observer.Update(
+					ReadMadVRNlsSourceGeometry(&info, 1920, 1080), 1920, 1080);
+				const auto& retained = observer.Geometry();
+				Assert::AreEqual(first, generation);
+				Assert::IsTrue(retained.valid);
+				Assert::AreEqual(info.failCrop, observer.UsingLastKnown());
+				Assert::AreEqual(source.left, retained.left);
+				Assert::AreEqual(source.top, retained.top);
+				Assert::AreEqual(source.right, retained.right);
+				Assert::AreEqual(source.bottom, retained.bottom);
+				Assert::AreEqual(source.aspect, retained.aspect);
+				const auto decision = EvaluateNlsMapping(retained.valid, retained.aspect,
+					2.35, 5.0, 0.0, NlsAspectDirection::ANY, 1.4);
+				Assert::AreEqual(static_cast<int>(NlsMappingMode::ACTIVE),
+					static_cast<int>(decision.mode));
+				const MadVRActivePictureGeometry geometry{retained.aspect,
+					retained.left / 1920.0, retained.top / 1080.0,
+					retained.right / 1920.0, retained.bottom / 1080.0,
+					generation, 1, true};
+				const auto plan = ResolveMadVRNlsPresentationPlan(decision, geometry);
+				Assert::IsTrue(plan.customShader);
+				Assert::AreEqual(2.35, plan.rasterAspect *
+					(geometry.right - geometry.left) / (geometry.bottom - geometry.top),
+					0.000001);
+			}
+		}
+
+		TEST_METHOD(MadVRFeedbackGapsPreservePassThroughAndSafeFitModes)
+		{
+			for (const RECT crop : {RECT{0, 132, 1920, 949}, RECT{240, 0, 1680, 1080}})
+			{
+				MadVRInfoStub info;
+				info.crop = crop;
+				MadVRNlsSourceGeometryState observer;
+				const auto source = ReadMadVRNlsSourceGeometry(&info, 1920, 1080);
+				const auto first = observer.Update(source, 1920, 1080);
+				const auto expected = crop.top > 0 ? NlsMappingMode::LINEAR_PASSTHROUGH : NlsMappingMode::SAFE_FIT;
+				for (int frame = 0; frame < 40; ++frame)
+				{
+					Assert::AreEqual(first, observer.Update({}, 1920, 1080));
+					const auto& retained = observer.Geometry();
+					const auto decision = EvaluateNlsMapping(retained.valid, retained.aspect,
+						2.35, 5.0, 0.0, NlsAspectDirection::NARROWER_ONLY, 1.4);
+					Assert::AreEqual(static_cast<int>(expected), static_cast<int>(decision.mode));
+					Assert::AreEqual(source.aspect, retained.aspect);
+				}
+			}
+		}
+
+		TEST_METHOD(MadVRFeedbackRetentionAcceptsNewBoundsImmediately)
 		{
 			MadVRInfoStub info;
 			MadVRNlsSourceGeometryState observer;
-			auto source = ReadMadVRNlsSourceGeometry(&info, 1920, 1080);
-			const auto first = observer.Update(source);
-			Assert::AreEqual(first, observer.Update(source));
-			info.failCrop = true;
-			const auto lost = observer.Update(ReadMadVRNlsSourceGeometry(&info, 1920, 1080));
-			Assert::IsTrue(lost > first);
-			info.failCrop = false;
+			const auto first = observer.Update(
+				ReadMadVRNlsSourceGeometry(&info, 1920, 1080), 1920, 1080);
+			observer.Update({}, 1920, 1080);
 			info.crop = {0,132,1920,949};
-			source = ReadMadVRNlsSourceGeometry(&info, 1920, 1080);
-			const auto scope = observer.Update(source);
-			Assert::IsTrue(scope > lost);
-			Assert::AreEqual(scope, observer.Update(source));
+			const auto scope = observer.Update(
+				ReadMadVRNlsSourceGeometry(&info, 1920, 1080), 1920, 1080);
+			Assert::IsTrue(scope > first);
+			Assert::IsFalse(observer.UsingLastKnown());
+			Assert::AreEqual(132, observer.Geometry().top);
+			Assert::AreEqual(949, observer.Geometry().bottom);
 			// Same aspect but moved bounds still require a new shader rectangle.
 			info.crop = {0, 140, 1920, 957};
-			source = ReadMadVRNlsSourceGeometry(&info, 1920, 1080);
-			const auto moved = observer.Update(source);
+			const auto moved = observer.Update(
+				ReadMadVRNlsSourceGeometry(&info, 1920, 1080), 1920, 1080);
 			Assert::IsTrue(moved > scope);
-			observer.Reset();
-			Assert::IsTrue(observer.Update(source) > moved);
+			Assert::AreEqual(140, observer.Geometry().top);
+			Assert::AreEqual(957, observer.Geometry().bottom);
 		}
 
-		TEST_METHOD(MadVRFeedbackLossClearsShaderAndOutputContract)
+		TEST_METHOD(MadVRFeedbackRetentionNeverGuessesAndResetsWithInputContext)
+		{
+			MadVRInfoStub info;
+			MadVRNlsSourceGeometryState observer;
+			observer.Update({}, 1920, 1080);
+			Assert::IsFalse(observer.Geometry().valid);
+			Assert::IsFalse(observer.UsingLastKnown());
+			const auto source = ReadMadVRNlsSourceGeometry(&info, 1920, 1080);
+			const auto first = observer.Update(source, 1920, 1080);
+			// Failed, torn and malformed queries all retain acquired geometry.
+			for (int failure = 0; failure < 4; ++failure)
+			{
+				info.failSize = failure == 0;
+				info.tearSize = failure == 1;
+				info.tearCrop = failure == 2;
+				info.crop = failure == 3 ? RECT{0, 0, 0, 0} : RECT{0, 0, 1920, 1080};
+				Assert::AreEqual(first, observer.Update(
+					ReadMadVRNlsSourceGeometry(&info, 1920, 1080), 1920, 1080));
+				Assert::IsTrue(observer.Geometry().valid);
+				Assert::IsTrue(observer.UsingLastKnown());
+			}
+			observer.Reset(); // RendererBuild resets even for the same raster.
+			Assert::IsTrue(observer.Update({}, 1920, 1080) > first);
+			Assert::IsFalse(observer.Geometry().valid);
+			observer.Update(source, 1920, 1080);
+			observer.Update({}, 3840, 2160);
+			Assert::IsFalse(observer.Geometry().valid);
+			observer.Update({}, 1920, 1080);
+			Assert::IsFalse(observer.Geometry().valid);
+			observer.Update(source, 1920, 1080);
+			observer.Update({}, 0, 0);
+			Assert::IsFalse(observer.Geometry().valid);
+		}
+
+		TEST_METHOD(MadVRWaitingWithoutAcquiredGeometryClearsShaderAndOutputContract)
 		{
 			MadVRShaderRuntimeState state;
 			const auto renderer = state.BeginRendererGeneration();
@@ -1024,6 +1180,57 @@ namespace VideoProcessorTest
 				plan.shaderGeometry.right, 0.000001);
 			Assert::AreEqual(16.0 / 9.0,
 				plan.rasterAspect * 0.75, 0.000001);
+		}
+
+		TEST_METHOD(PostResizeNlsCompilesForBothAxesAndGeometries)
+		{
+			for (const bool vertical : { false, true })
+			{
+				for (const int geometry : { 0, 1 })
+				{
+					const auto source = ExpandNlsHlsl(2, vertical, geometry,
+						{ { "stretch_ratio", "1.30593000" } }, true);
+					Assert::IsFalse(source.empty());
+					Assert::IsTrue(source.find("{{") == std::string::npos);
+					CComPtr<ID3DBlob> bytecode, diagnostics;
+					const HRESULT result = D3DCompile(source.data(), source.size(),
+						"NLS-post.hlsl", nullptr, nullptr, "main", "ps_3_0",
+						0, 0, &bytecode, &diagnostics);
+					Assert::IsTrue(SUCCEEDED(result));
+				}
+			}
+		}
+
+		TEST_METHOD(LoggedMadVRCropVariantsCompileWithoutPreflightNormalization)
+		{
+			// Actual runtime values for the two 1080p rectangles in the NLS-2
+			// activation log. Compile these sources, not identity preflight inputs.
+			for (int cropped = 0; cropped <= 1; ++cropped)
+			{
+				const std::map<std::string, std::string> parameters = {
+					{ "active_left", "0.00000000" },
+					{ "active_top", "0.00000000" },
+					{ "active_right", cropped ? "0.99947917" : "1.00000000" },
+					{ "active_bottom", cropped ? "0.99907407" : "1.00000000" },
+					{ "stretch_ratio", cropped ? "1.32133924" : "1.32187500" }
+				};
+				for (int quality = 0; quality <= 3; ++quality)
+				{
+					for (int geometry = 0; geometry <= 1; ++geometry)
+					{
+						const auto source = ExpandNlsHlsl(quality, false, geometry, parameters);
+						Assert::IsTrue(source.find("{{") == std::string::npos);
+						CComPtr<ID3DBlob> bytecode, diagnostics;
+						const auto result = D3DCompile(source.data(), source.size(),
+							"NLS.hlsl", nullptr, nullptr, "main", "ps_3_0", 0, 0,
+							&bytecode, &diagnostics);
+						if (FAILED(result) && diagnostics)
+							Logger::WriteMessage(static_cast<const char*>(diagnostics->GetBufferPointer()));
+						Assert::IsTrue(SUCCEEDED(result));
+						Assert::IsNotNull(bytecode.p);
+					}
+				}
+			}
 		}
 
 		TEST_METHOD(BarPreservingNlsHlslCompilesEveryRuntimeVariant)

@@ -84,6 +84,9 @@ struct ActivePictureEdgeEvidence
 	double confidence = 0.0;
 	bool trusted = false;
     bool coherentMatteTint = false;
+    // A textured region continues across the old side boundary and every
+    // sampled depth. This can disprove a matte, never locate a new crop.
+    bool crossesSideBoundary = false;
 };
 
 
@@ -354,6 +357,11 @@ ActivePictureEvidence ExtractP010ActivePictureEvidence(
 ActivePictureEvidence ExtractActivePictureEvidence(
     const AnalysisLumaSource& source, const AnalysisEvaluationBudget* budget = nullptr,
     bool inspectColor = false);
+
+// Veto an inset composition on either native measurement path. Never
+// promotes a provisional proposal or assigns a replacement aspect.
+void CheckSidePairComposition(const AnalysisLumaSource& source,
+    ActivePictureEvidence& evidence, const AnalysisEvaluationBudget* budget = nullptr);
 
 ActivePictureGlobalNearBlackEvidence EvaluateActivePictureGlobalNearBlack(
 	const AnalysisLumaSource& source,

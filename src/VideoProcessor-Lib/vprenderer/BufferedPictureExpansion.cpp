@@ -101,15 +101,40 @@ namespace AlphaSourceCrop
                 a.rendererGeneration == b.rendererGeneration;
         }
 
+        // An end to both mattes needs positive extent on each axis. Merely
+        // failing to find a bar, or using an uncropped fallback, is insufficient.
+        bool NativeFullExtent(const ActivePictureBounds& base, const ActivePictureObservation& o)
+        {
+            const auto& b = o.bounds;
+            const auto complete = [](const ActivePictureAxisEvidence& a) {
+                return a.scanComplete && !a.barCandidate &&
+                    a.state == ActivePictureAxisState::FULL_EXTENT_SUPPORTED;
+            };
+            return ValidVerticalBarPicture(base) && o.authorityOrigin == ActivePictureAuthorityOrigin::NATIVE &&
+                o.classification == ActivePictureClassification::FULL_RASTER_TRUSTED &&
+                b.trustedBarAxes == ActivePictureBounds::BarAxes::NONE &&
+                b.rasterWidth == base.rasterWidth && b.rasterHeight == base.rasterHeight &&
+                b.left == 0 && b.top == 0 && b.right == base.rasterWidth && b.bottom == base.rasterHeight &&
+                complete(o.axisEvidence.horizontal) && complete(o.axisEvidence.vertical);
+        }
+
         bool CurrentBroadEvidence(const ActivePictureBounds& base,
             const ActivePictureObservation& observation,
             const ActivePicturePresentationRetentionEvidence& retention,
-            uint64_t generation, uint64_t sequence)
+            uint64_t generation, uint64_t sequence, bool fullExtent = false)
         {
+            const auto& raw = retention.activePicture;
+            const bool targetProved = fullExtent ?
+                (NativeFullExtent(base, observation) && raw.available &&
+                 raw.authorityOrigin == ActivePictureAuthorityOrigin::NATIVE &&
+                 raw.classification == ActivePictureClassification::FULL_RASTER_TRUSTED &&
+                 SameBounds(raw.trustedBounds, observation.bounds) &&
+                 SameBounds(raw.proposedBounds, observation.bounds) &&
+                 !retention.relocatedOverlayExclusionEvaluated) :
+                (observation.classification == ActivePictureClassification::BAR_CROP_TRUSTED &&
+                 BothEdgesExpand(base, observation.bounds));
             if (!observation.available || observation.transitionDeferred ||
-                observation.classification != ActivePictureClassification::BAR_CROP_TRUSTED ||
-                observation.axisEvidence.HasFailedBar() ||
-                !BothEdgesExpand(base, observation.bounds) ||
+                !targetProved || observation.axisEvidence.HasFailedBar() ||
                 !retention.analysisValid || !retention.presentationValid ||
                 retention.EffectiveArNearBlack() || !retention.expansionStripsAvailable ||
                 !SameBounds(retention.expansionBase, base) ||
@@ -194,7 +219,10 @@ namespace AlphaSourceCrop
                 decision.proofFrameCount != required ||
                 decision.association != ActivePictureDecisionAssociation::OUTWARD ||
                 decision.transition.clearTransition ||
-                decision.transition.authoritativeClassification != ActivePictureClassification::BAR_CROP_TRUSTED ||
+                decision.transition.authoritativeClassification != current.evidence.classification ||
+                (current.evidence.classification != ActivePictureClassification::BAR_CROP_TRUSTED &&
+                 (proof.fastSnap || proof.relativeContrast ||
+                  current.evidence.classification != ActivePictureClassification::FULL_RASTER_TRUSTED)) ||
                 decision.effectiveIdentity.acceptedSequence > UINT64_MAX - (required - 1) ||
                 decision.observationIdentity.acceptedSequence != decision.effectiveIdentity.acceptedSequence + required - 1 ||
                 decision.configuredLookahead > ActivePictureDecisionTimeline::MAX_LOOKAHEAD_FRAMES ||
@@ -664,7 +692,8 @@ namespace AlphaSourceCrop
             first.identity.acceptedSequence > UINT64_MAX - lead)
             return rejected("first-identity");
 
-        bool relativeReady = true;
+        const bool fullExtent = first.observation.classification == ActivePictureClassification::FULL_RASTER_TRUSTED;
+        bool relativeReady = !fullExtent;
         for (uint8_t i = 0; i < required; ++i)
         {
             const auto& sample = samples[i];
@@ -685,7 +714,7 @@ namespace AlphaSourceCrop
                 return rejected("sample-identity", i);
             if (!relativeReady && (!sample.nearBlackEvaluated ||
                 !CurrentBroadEvidence(base, sample.observation, sample.retention,
-                    first.identity.transportGeneration, sample.identity.acceptedSequence)))
+                    first.identity.transportGeneration, sample.identity.acceptedSequence, fullExtent)))
                 return rejected("sample-evidence", i);
             // Accepted sequence continuity is mandatory. Where capture metadata
             // is supplied, repeated or missing source frames cannot count.
@@ -735,14 +764,14 @@ namespace AlphaSourceCrop
         transition.stable = true;
         transition.diagnostic = true;
         transition.clearTransition = false;
-        transition.authoritativeClassification = ActivePictureClassification::BAR_CROP_TRUSTED;
+        transition.authoritativeClassification = first.observation.classification;
         transition.matchingCandidates = required;
         transition.contradictoryCandidates = required;
         transition.confidence = 1.0;
         transition.firstContradictoryFrame = first.observation.frameNumber;
         transition.decisionLatencyFrames = lead;
-        transition.reason = relativeReady ?
-            "buffered known-aspect relative bar contrast confirmed on current and future frames" :
+        transition.reason = fullExtent ? "buffered native full extent and both expanding strips confirmed" :
+            relativeReady ? "buffered known-aspect relative bar contrast confirmed on current and future frames" :
             "buffered broad picture expansion confirmed on current and future frames";
         return proof;
     }
@@ -980,7 +1009,8 @@ namespace AlphaSourceCrop
         const auto observation = MakeActivePictureObservation(current.evidence,
             current.sourceSequence, current.framesPerSecond);
         if (!CurrentBroadEvidence(decision.transition.stableBounds, observation,
-            current.retention, current.sourceGeneration, current.sourceSequence))
+            current.retention, current.sourceGeneration, current.sourceSequence,
+            decision.transition.authoritativeClassification == ActivePictureClassification::FULL_RASTER_TRUSTED))
             return false;
         // Preserve the composition veto. Only temporal outward deferral is
         // satisfied by this independent complete proof.
@@ -1018,7 +1048,8 @@ namespace AlphaSourceCrop
         const TransitionAdmissionInput& current, bool modelWouldAdmit,
         const ActivePictureBounds& subtitleBase)
     {
-        if (current.presentation.action != VerticalBarPresentationAction::TRANSLATE ||
+        if (proof.decision.transition.authoritativeClassification != ActivePictureClassification::BAR_CROP_TRUSTED ||
+            current.presentation.action != VerticalBarPresentationAction::TRANSLATE ||
             current.sourceGeneration == 0 ||
             current.presentationEvidenceGeneration != current.sourceGeneration ||
             !SameBounds(subtitleBase, current.trustedGeometry))

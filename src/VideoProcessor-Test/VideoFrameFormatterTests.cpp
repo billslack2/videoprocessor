@@ -1396,6 +1396,66 @@ namespace Tests
 				L"v210 P210 AVX2 output must match scalar output bit-for-bit");
 		}
 
+		TEST_METHOD(V210P210RowWorkersMatchScalarAcrossFormatChanges)
+		{
+			using Formatter = CV210toP210VideoFrameFormatter;
+			Formatter reference(0), parallel(1);
+			reference.SetConversionMethod(Formatter::ConversionMethod::SCALAR);
+			for (int height : {719, 721, 1080, 723})
+			{
+				VideoStateComPtr state = new VideoState();
+				state->valid = true;
+				// Last packed group is partial and odd heights split unevenly.
+				state->displayMode = std::make_shared<DisplayMode>(1918, height, false, 60000, 1001);
+				state->videoFrameEncoding = VideoFrameEncoding::V210;
+				reference.OnVideoState(state);
+				parallel.OnVideoState(state);
+				std::vector<BYTE> input(state->BytesPerFrame());
+				std::vector<BYTE> expected(reference.GetOutFrameSize() + 32, 0x77);
+				std::vector<BYTE> actual(expected);
+				for (uint32_t index = 1; index <= 3; ++index)
+				{
+					FillBenchmarkPattern(input, index * height);
+					std::fill(actual.begin() + 16, actual.end() - 16, 0xab);
+					VideoFrame frame(input.data(), index, 0, nullptr);
+					Assert::IsTrue(reference.FormatVideoFrame(frame, expected.data() + 16));
+					Assert::IsTrue(parallel.FormatVideoFrame(frame, actual.data() + 16));
+					Assert::IsTrue(actual == expected);
+				}
+			}
+		}
+
+		TEST_METHOD(V210P210RowWorkerPerformanceComparison)
+		{
+			VideoStateComPtr state = new VideoState();
+			state->valid = true;
+			state->displayMode = std::make_shared<DisplayMode>(3840, 2160, false, 60000, 1001);
+			state->videoFrameEncoding = VideoFrameEncoding::V210;
+			CV210toP210VideoFrameFormatter serial(0), parallel(1);
+			serial.OnVideoState(state);
+			parallel.OnVideoState(state);
+			// Alternate order using the same rotating 4K source and output buffers.
+			std::vector<std::vector<BYTE>> inputs(4, std::vector<BYTE>(state->BytesPerFrame()));
+			std::vector<std::vector<BYTE>> outputs(4, std::vector<BYTE>(serial.GetOutFrameSize()));
+			std::vector<VideoFrame> frames;
+			for (size_t i = 0; i < inputs.size(); ++i) {
+				FillBenchmarkPattern(inputs[i], static_cast<uint32_t>(i + 1));
+				frames.emplace_back(inputs[i].data(), i + 1, 0, nullptr);
+			}
+			std::vector<ConverterBenchmarkStatistics> serialRuns, parallelRuns;
+			for (unsigned run = 0; run < 4; ++run) {
+				auto measure = [&](bool useHelper) {
+					auto& formatter = useHelper ? parallel : serial;
+					auto& runs = useHelper ? parallelRuns : serialRuns;
+					runs.push_back(MeasureFormatterPerformance(formatter, frames, outputs, 8, 120));
+				};
+				measure(run % 2 == 0);
+				measure(run % 2 != 0);
+			}
+			LogBenchmarkResult(L"v210-to-P210", L"caller", MedianBenchmarkStatistics(serialRuns));
+			LogBenchmarkResult(L"v210-to-P210", L"caller+helper", MedianBenchmarkStatistics(parallelRuns));
+		}
+
 		TEST_METHOD(CUYVYtoP210VideoFrameFormatterPreservesEvery422Sample)
 		{
 			CUYVYtoP210VideoFrameFormatter vff;
@@ -4081,10 +4141,12 @@ namespace Tests
 		TEST_METHOD(CDeckLinkR12BToP010UsesNormalizedFullRangeRounding)
 		{
 			CDeckLinkRGBToP010VideoFrameFormatter formatter;
+			constexpr uint32_t width = 256, height = 128;
+			constexpr uint32_t blocksPerRow = width / 8;
 			VideoStateComPtr state = new VideoState();
 			state->valid = true;
 			state->displayMode = std::make_shared<DisplayMode>(
-				104, 100, false, 24000, 1000);
+				width, height, false, 24000, 1000);
 			state->videoFrameEncoding = VideoFrameEncoding::R12B;
 			state->colorspace = ColorSpace::REC_709;
 			formatter.OnVideoState(state);
@@ -4092,20 +4154,21 @@ namespace Tests
 			std::vector<BYTE> input(state->BytesPerFrame(), 0);
 			std::vector<BYTE> output(formatter.GetOutFrameSize(), 0);
 			VideoFrame frame(input.data(), 1, 0, nullptr);
-			const uint16_t referenceCodes[] = {
-				0x000, 0x001, 0x002, 0x089, 0x100, 0x800, 0xEB0, 0xFFE, 0xFFF
-			};
-
-			for (const uint16_t code : referenceCodes)
+			// 32 blocks across and 128 rows cover every 12-bit value. Use the
+			// capture stride and validate every lane, including the last row.
+			for (uint32_t code = 0; code < 4096; ++code)
 			{
-				WriteR12BBlock(input.data(), code, code, code);
-				Assert::IsTrue(formatter.FormatVideoFrame(frame, output.data()));
-				const auto* samples =
-					reinterpret_cast<const uint16_t*>(output.data());
-				const uint16_t expected10 = static_cast<uint16_t>(
-					(static_cast<uint32_t>(code) * 1023U + 2047U) / 4095U);
-				Assert::AreEqual(static_cast<unsigned int>(expected10 << 6),
-					static_cast<unsigned int>(samples[0]));
+				auto* row = input.data() + (code / blocksPerRow) * state->BytesPerRow();
+				WriteR12BBlock(row + (code % blocksPerRow) * 36, static_cast<uint16_t>(code),
+					static_cast<uint16_t>(code), static_cast<uint16_t>(code));
+			}
+			Assert::IsTrue(formatter.FormatVideoFrame(frame, output.data()));
+			const auto* samples = reinterpret_cast<const uint16_t*>(output.data());
+			for (uint32_t pixel = 0; pixel < width * height; ++pixel)
+			{
+				const uint32_t code = pixel / 8;
+				const uint32_t expected = ((code * 1023 + 2047) / 4095) << 6;
+				Assert::AreEqual(expected, static_cast<uint32_t>(samples[pixel]));
 			}
 		}
 

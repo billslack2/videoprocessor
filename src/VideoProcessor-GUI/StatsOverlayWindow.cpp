@@ -640,11 +640,17 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
     }
     gap = StatsOverlayLayout::SectionGap;
     const bool delayKnown = stats.isAlphaRenderer ? stats.presentationTargetTimingKnown : stats.scheduledLatencyKnown;
-    add(L"Delay:", delayKnown ? format(L"%.0f ms", stats.isAlphaRenderer
+    const auto delayFormat = !stats.isAlphaRenderer ? L"%.0f ms" :
+        stats.presentationTargetTimingEstimated ? L"~%.0f ms (est.)" : L"~%.0f ms (DXGI)";
+    add(L"Delay:", delayKnown ? format(delayFormat, stats.isAlphaRenderer
         ? stats.captureToPresentationTargetMs : stats.scheduledLatencyMs) : CString(L"---"));
-    add(L"- Renderer:", stats.vpInternalLatencyKnown ? format(L"%.0f ms", stats.vpInternalLatencyMs) : CString(L"---"));
+    const bool matchedDelay = stats.isAlphaRenderer && delayKnown;
+    const double rendererMs = matchedDelay
+        ? stats.captureToPresentationTargetMs - stats.presentationTargetLeadMs : stats.vpInternalLatencyMs;
+    add(L"- Renderer:", matchedDelay || stats.vpInternalLatencyKnown
+        ? format(L"%.0f ms", rendererMs) : CString(L"---"));
     CString presentDelay(L"---");
-    if (delayKnown) presentDelay = format(L"%.0f ms", stats.isAlphaRenderer
+    if (delayKnown) presentDelay = format(delayFormat, stats.isAlphaRenderer
         ? stats.presentationTargetLeadMs : stats.dsScheduleLeadMs);
     else if (stats.isAlphaRenderer && !stats.presentationTimingStatus.IsEmpty())
         presentDelay = format(L"--- (%s)", OsdTimingPolicy::Status(stats.presentationTimingStatus.GetString()).c_str());
@@ -694,7 +700,6 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
     gap = StatsOverlayLayout::SectionGap;
     add(L"Stats elapsed:", format(L"%02llu:%02llu:%02llu", stats.playbackSeconds / 3600,
         stats.playbackSeconds / 60 % 60, stats.playbackSeconds % 60));
-    add(L"Input frames:", format(L"%llu", stats.rendererCapturedFrames));
     if (stats.captureDeliverySupported)
     {
         const auto& capture = stats.captureDelivery;
@@ -705,19 +710,17 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
             : CString(L"unavailable"));
         if(capture.losslessRgb24Capture) add(L"Capture packing:",L"RGB24 -> BGRA (lossless)");
     }
-    add(L"Capture missed:", format(L"%llu", stats.capturedDroppedFrames));
-    add(L"Render dropped:", format(L"%llu", stats.queueDroppedFrames));
-    if (stats.hasPlaybackCounters)
+    add(L"Input frames:", format(L"%llu captured, %llu missed",
+        stats.rendererCapturedFrames, stats.capturedDroppedFrames));
+    // Only the flip presenter reports VP cadence repeats. DXGI refresh
+    // deltas are a separate diagnostic and may describe another monitor.
+    add(L"Output frames:", stats.hasPlaybackCounters && stats.flipActive
+        ? format(L"%llu dropped, %llu repeated", stats.queueDroppedFrames, stats.repeatPresents)
+        : format(L"%llu dropped", stats.queueDroppedFrames));
+    if (stats.hasPlaybackCounters && stats.enhancedLogging)
     {
-        add(L"- Overflow:", format(L"%llu", stats.overflowDrops));
-        add(L"- Recovery:", format(L"%llu", stats.recoveryDrops));
+        add(L"Drop detail:", format(L"%llu overflow, %llu recovery", stats.overflowDrops, stats.recoveryDrops));
         add(L"Submit gaps:", format(L"%llu", stats.longSubmissions));
-        if (stats.flipActive)
-        {
-            add(L"2-refresh gaps:", stats.statsAvailable ? format(L"%llu", stats.twoRefresh)
-                : format(L"%llu (DXGI unavailable)", stats.twoRefresh));
-            add(L"Frame repeats:", format(L"%llu", stats.repeatPresents));
-        }
     }
     add(L"D/R estimate:", present(stats.cadenceIntervalEstimate, L"Unavailable"));
     add(L"Scene Mode:", present(stats.sceneDetectMode, L"Off"));

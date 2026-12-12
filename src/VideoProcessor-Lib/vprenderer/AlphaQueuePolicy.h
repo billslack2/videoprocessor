@@ -140,14 +140,12 @@ namespace AlphaQueuePolicy
 		return ClampDesiredDepthToCapacity(std::max(steady, stock), capacity);
 	}
 
-	// A verified slot on a healthy, rate-matched flip chain already accounts
-	// for the queued presents. The estimated tail also includes refresh phase,
-	// so waiting on its fractional lead a second time starves that same FIFO.
-	// Keep the software clamp for a full extra interval of unverified lead.
-	inline bool HardwarePacesFlip(bool credit, bool healthy, bool mixing,
+	// A real waitable-slot credit permits a fractional lead on matched input.
+	// Keep the full-interval clamp even if the hardware returns early.
+	inline bool HardwarePacesFlip(bool credit, bool mixing,
 		double sourceHz, double displayHz, double leadNs)
 	{
-		return healthy && !mixing && MatchedFlipSlot(credit, true, sourceHz, displayHz) &&
+		return !mixing && MatchedFlipSlot(credit, true, sourceHz, displayHz) &&
 			leadNs >= 0.0 && leadNs < 1.0e9 / displayHz;
 	}
 

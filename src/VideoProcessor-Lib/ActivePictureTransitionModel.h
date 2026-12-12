@@ -306,6 +306,10 @@ struct ActivePictureObservation
     // The live caller verified the preceding source still measured the stable pose,
     // the current pair is independently proved, and no gradual transition owns it.
     bool currentAbruptInwardPair = false;
+    // Negative evidence bound to the measured frame and the exact side pair.
+    // Unlike a spatial expansion this supplies no replacement aspect.
+    ActivePictureBounds disprovedSideBase;
+    uint64_t disprovedSideSequence = 0;
 
 };
 
@@ -328,7 +332,7 @@ struct ActivePictureTransitionDecision
 	bool stable = false;
 	bool diagnostic = false;
 	bool clearTransition = false;
-    bool withdrewColoredMatte = false;
+    bool withdrewInvalidMatte = false;
 	// The authority owned by the published stable contract. This may differ
 	// from the current raw observation when a provisional sample exactly
 	// reacquires geometry that was trusted earlier in the source generation.

@@ -1211,13 +1211,11 @@ ActivePictureTransitionDecision ActivePictureTransitionModel::Observe(
 		decision.reason = "experimental startup cannot replace established authority";
 		return decision;
 	}
-	if (observation.transitionDeferred)
-	{
-		decision.diagnostic = decision.diagnostic || m_matchingCandidates != 0;
-		ClearCandidate();
-		decision.reason = "current presentation evidence defers logical transition";
-		return decision;
-	}
+    const bool sideDisproved = observation.disprovedSideSequence != 0 &&
+        observation.disprovedSideSequence == observation.frameNumber &&
+        observation.available && observation.classification == ActivePictureClassification::PROVISIONAL &&
+        m_stable.trustedBarAxes == ActivePictureBounds::BarAxes::LEFT_RIGHT &&
+        ExactSparseBounds(m_stable, observation.disprovedSideBase);
     // A failed opposing pair carries no replacement aspect. If the known
     // picture reaches the raster edge excluded by our sole accepted bar pair,
     // withdraw that obsolete crop. No ratio or orthogonal crop is inferred.
@@ -1233,7 +1231,7 @@ ActivePictureTransitionDecision ActivePictureTransitionModel::Observe(
             excludesColor(observation.axisEvidence.horizontal, m_stable.left, m_stable.rasterWidth - m_stable.right);
         const bool rowConflict = m_stable.trustedBarAxes == ActivePictureBounds::BarAxes::TOP_BOTTOM &&
             excludesColor(observation.axisEvidence.vertical, m_stable.top, m_stable.rasterHeight - m_stable.bottom);
-        if (sideConflict || rowConflict) {
+        if (sideDisproved || (!observation.transitionDeferred && (sideConflict || rowConflict))) {
             const ActivePictureBounds raster{0, 0, m_stable.rasterWidth, m_stable.rasterHeight,
                 m_stable.rasterWidth, m_stable.rasterHeight, double(m_stable.rasterWidth) / m_stable.rasterHeight};
             if (StableRetentionAdmission(raster, ActivePictureClassification::FULL_RASTER_TRUSTED, nullptr)
@@ -1245,12 +1243,20 @@ ActivePictureTransitionDecision ActivePictureTransitionModel::Observe(
                 m_guardedRememberedNominal = {};
                 ClearCandidate();
                 decision = {};
-                decision.clearTransition = decision.withdrewColoredMatte = true;
+                decision.clearTransition = decision.withdrewInvalidMatte = true;
                 decision.diagnostic = true;
-                decision.reason = "current raster-edge color disproves the retained matte";
+                decision.reason = sideDisproved ? "current picture crosses the retained side matte" :
+                    "current raster-edge color disproves the retained matte";
                 return decision;
             }
         }
+    }
+    if (observation.transitionDeferred)
+    {
+        decision.diagnostic = decision.diagnostic || m_matchingCandidates != 0;
+        ClearCandidate();
+        decision.reason = "current presentation evidence defers logical transition";
+        return decision;
     }
 	if (!observation.available)
 	{

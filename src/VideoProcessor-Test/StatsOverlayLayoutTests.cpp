@@ -100,6 +100,7 @@ public:
     {
         auto raw = Example(true);
         raw.hasPlaybackCounters = raw.flipActive = raw.statsAvailable = true;
+        raw.enhancedLogging = true;
         raw.rendererCapturedFrames = 170181;
         raw.queueDroppedFrames = 34;
         raw.overflowDrops = 18;
@@ -113,9 +114,10 @@ public:
         OsdCounters baseline = raw;
         shown.Subtract(baseline);
         const auto rows = StatsOverlayWindow::BuildStatsRows(shown);
-        for (auto label : {L"Input frames:", L"Render dropped:", L"Capture missed:",
-            L"- Overflow:", L"- Recovery:", L"Submit gaps:", L"2-refresh gaps:", L"Frame repeats:"})
-            Assert::AreEqual(L"0", Find(rows, label).value.c_str());
+        Assert::AreEqual(L"0 captured, 0 missed", Find(rows, L"Input frames:").value.c_str());
+        Assert::AreEqual(L"0 dropped, 0 repeated", Find(rows, L"Output frames:").value.c_str());
+        Assert::AreEqual(L"0 overflow, 0 recovery", Find(rows, L"Drop detail:").value.c_str());
+        Assert::AreEqual(L"0", Find(rows, L"Submit gaps:").value.c_str());
         Assert::AreEqual(uint64_t(0), shown.sceneDetectCorrectionRepeats);
         Assert::AreEqual(uint64_t(34), raw.queueDroppedFrames);
         VerifyNative(shown);
@@ -130,6 +132,42 @@ public:
         shown.Subtract(baseline);
         Assert::AreEqual(uint64_t(9), shown.capturedDroppedFrames);
     }
+    TEST_METHOD(EnhancedLoggingOnlyAddsRendererDiagnosticsWithoutChangingFrameTotals)
+    {
+        auto stats = Example(true);
+        stats.hasPlaybackCounters = stats.flipActive = true;
+        stats.rendererCapturedFrames = 194274;
+        stats.capturedDroppedFrames = 3;
+        stats.queueDroppedFrames = 9;
+        stats.overflowDrops = 2;
+        stats.recoveryDrops = 5;
+        stats.repeatPresents = 4;
+        stats.longSubmissions = 7;
+        for (bool enhanced : {false, true, false})
+        {
+            stats.enhancedLogging = enhanced;
+            const auto rows = StatsOverlayWindow::BuildStatsRows(stats);
+            Assert::AreEqual(L"194274 captured, 3 missed", Find(rows, L"Input frames:").value.c_str());
+            Assert::AreEqual(L"9 dropped, 4 repeated", Find(rows, L"Output frames:").value.c_str());
+            if (enhanced)
+            {
+                Assert::AreEqual(L"2 overflow, 5 recovery", Find(rows, L"Drop detail:").value.c_str());
+                Assert::AreEqual(L"7", Find(rows, L"Submit gaps:").value.c_str());
+            }
+            else
+                Assert::IsTrue(std::none_of(rows.begin(), rows.end(), [](const auto& row) {
+                    return row.label == L"Submit gaps:" || row.label == L"Drop detail:";
+                }));
+            VerifyNative(stats);
+        }
+        stats.enhancedLogging = true;
+        stats.hasPlaybackCounters = false;
+        const auto rows = StatsOverlayWindow::BuildStatsRows(stats);
+        Assert::AreEqual(L"9 dropped", Find(rows, L"Output frames:").value.c_str());
+        Assert::IsTrue(std::none_of(rows.begin(), rows.end(), [](const auto& row) {
+            return row.label == L"Submit gaps:" || row.label == L"Drop detail:";
+        }));
+    }
     TEST_METHOD(ElapsedAndAvailabilityRemainExplicitAfterReset)
     {
         auto stats = Example(true);
@@ -138,12 +176,40 @@ public:
         stats.twoRefresh = 2;
         auto rows = StatsOverlayWindow::BuildStatsRows(stats);
         Assert::AreEqual(L"01:01:01", Find(rows, L"Stats elapsed:").value.c_str());
+        Assert::AreEqual(L"0 dropped", Find(rows, L"Output frames:").value.c_str());
         Assert::IsTrue(std::none_of(rows.begin(), rows.end(), [](const auto& row) {
-            return row.label == L"2-refresh gaps:" || row.label == L"Frame repeats:";
+            return row.label == L"2-refresh gaps:";
         }));
         stats.flipActive = true;
         rows = StatsOverlayWindow::BuildStatsRows(stats);
-        Assert::AreEqual(L"2 (DXGI unavailable)", Find(rows, L"2-refresh gaps:").value.c_str());
+        for (bool available : {false,true}) {
+            stats.statsAvailable = available;
+            rows = StatsOverlayWindow::BuildStatsRows(stats);
+            Assert::IsTrue(std::none_of(rows.begin(),rows.end(),[](const auto& row) {
+                return row.label == L"2-refresh gaps:";
+            }));
+            Assert::AreEqual(L"0 dropped, 0 repeated", Find(rows, L"Output frames:").value.c_str());
+        }
+        VerifyNative(stats);
+    }
+    TEST_METHOD(SwapchainLatencyIsExplicitlyAnEstimate)
+    {
+        auto stats=Example(true);
+        stats.isAlphaRenderer=true;
+        stats.presentationTargetTimingKnown=true;
+        stats.captureToPresentationTargetMs=75;
+        stats.presentationTargetLeadMs=6;
+        const auto rows=StatsOverlayWindow::BuildStatsRows(stats);
+        Assert::AreEqual(L"~75 ms (DXGI)",Find(rows,L"Delay:").value.c_str());
+        Assert::AreEqual(L"69 ms",Find(rows,L"- Renderer:").value.c_str());
+        Assert::AreEqual(L"~6 ms (DXGI)",Find(rows,L"- Present:").value.c_str());
+        VerifyNative(stats);
+
+        stats.presentationTargetTimingEstimated = true;
+        const auto estimated = StatsOverlayWindow::BuildStatsRows(stats);
+        Assert::AreEqual(L"~75 ms (est.)", Find(estimated, L"Delay:").value.c_str());
+        Assert::AreEqual(L"69 ms", Find(estimated, L"- Renderer:").value.c_str());
+        Assert::AreEqual(L"~6 ms (est.)", Find(estimated, L"- Present:").value.c_str());
         VerifyNative(stats);
     }
     TEST_METHOD(CaptureUnderDeliveryIsVisibleSeparatelyFromRendererDrops)
@@ -155,12 +221,13 @@ public:
         stats.captureDelivery.windowSeconds = 5.0;
         stats.captureDelivery.recentMissedFrames = 19;
         stats.captureDelivery.losslessRgb24Capture = true;
+        stats.rendererCapturedFrames = 991;
         stats.capturedDroppedFrames = 238;
         stats.queueDroppedFrames = 0;
         auto rows = StatsOverlayWindow::BuildStatsRows(stats);
         Assert::AreEqual(L"46.10 / 50.00 expected (5s)", Find(rows,L"Capture fps:").value.c_str());
-        Assert::AreEqual(L"238", Find(rows,L"Capture missed:").value.c_str());
-        Assert::AreEqual(L"0", Find(rows,L"Render dropped:").value.c_str());
+        Assert::AreEqual(L"991 captured, 238 missed", Find(rows,L"Input frames:").value.c_str());
+        Assert::AreEqual(L"0 dropped", Find(rows,L"Output frames:").value.c_str());
         Assert::AreEqual(L"RGB24 -> BGRA (lossless)", Find(rows,L"Capture packing:").value.c_str());
         VerifyNative(stats);
         stats.captureDelivery = {};
@@ -172,7 +239,7 @@ public:
         // Unsupported backends retain the existing counters and layout.
         stats.captureDeliverySupported = false;
         rows = StatsOverlayWindow::BuildStatsRows(stats);
-        Assert::AreEqual(L"238", Find(rows,L"Capture missed:").value.c_str());
+        Assert::AreEqual(L"991 captured, 238 missed", Find(rows,L"Input frames:").value.c_str());
     }
     TEST_METHOD(DeckLinkCaptureStatsRenderInBothOsdPathsWithoutMagewellPackingLabel)
     {
@@ -187,8 +254,8 @@ public:
             stats.queueDroppedFrames = 2;
             const auto rows = StatsOverlayWindow::BuildStatsRows(stats);
             Assert::AreEqual(L"59.94 / 59.94 expected (5s)", Find(rows, L"Capture fps:").value.c_str());
-            Assert::AreEqual(L"23", Find(rows, L"Capture missed:").value.c_str());
-            Assert::AreEqual(L"2", Find(rows, L"Render dropped:").value.c_str());
+            Assert::AreEqual(L"0 captured, 23 missed", Find(rows, L"Input frames:").value.c_str());
+            Assert::AreEqual(L"2 dropped", Find(rows, L"Output frames:").value.c_str());
             Assert::IsTrue(std::none_of(rows.begin(), rows.end(), [](const auto& row) {
                 return row.label == L"Capture packing:" || row.label == L"Dropped:";
             }));
@@ -339,7 +406,7 @@ public:
                 Find(rows, L"GPU frame:"); Find(rows, L"10s avg/max:");
                 Find(rows, L"Source interval:"); Find(rows, L"Render budget:");
                 Find(rows, alpha ? L"Queue:" : L"Queue R/C/T:");
-                Find(rows, L"Input frames:"); Find(rows, L"Render dropped:"); Find(rows, L"D/R estimate:");
+                Find(rows, L"Input frames:"); Find(rows, L"Output frames:"); Find(rows, L"D/R estimate:");
                 if (available)
                 {
                     Assert::IsTrue(Find(rows,L"GPU frame:").value.find(L"50/120 async (10 s)") != std::wstring::npos);

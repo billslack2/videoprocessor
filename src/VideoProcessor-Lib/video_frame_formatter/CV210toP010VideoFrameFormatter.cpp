@@ -26,11 +26,6 @@ CV210toP010VideoFrameFormatter::CV210toP010VideoFrameFormatter()
     LoadConfigurationFile();
 }
 
-CV210toP010VideoFrameFormatter::~CV210toP010VideoFrameFormatter()
-{
-    ShutdownThreadPool();
-}
-
 // =====================================================================
 // Configuration File Loading
 // =====================================================================
@@ -41,14 +36,13 @@ void CV210toP010VideoFrameFormatter::LoadConfigurationFile()
 
 bool CV210toP010VideoFrameFormatter::LoadConfigurationFile(const char* filename)
 {
-    ShutdownThreadPool();
+    m_rowWorkers.Reset();
     m_conversionMethod = ConversionMethod::AUTO;
     m_chromaDownsampling = ChromaDownsampling::AVERAGE;
     m_minCoreCount = 1;
     m_maxCoreCount = 1;
     m_actualMaxThreads = 0;
     m_cpuFeaturesChecked = false;
-    m_threadPoolUnavailable = false;
 
     ConfigFile unifiedConfig;
     if (unifiedConfig.Load(filename))
@@ -139,84 +133,6 @@ bool CV210toP010VideoFrameFormatter::LoadConfigurationFile(const char* filename)
 }
 
 // =====================================================================
-// Thread Pool Management - Blocking work and completion notifications
-// =====================================================================
-bool CV210toP010VideoFrameFormatter::InitializeThreadPool()
-{
-    if (m_threadsInitialized)
-        return true;
-    if (m_threadPoolUnavailable)
-        return false;
-
-    try
-    {
-        const uint32_t threadCount = GetActualMaxThreads();
-        m_threadContexts = std::make_unique<ThreadContext[]>(threadCount);
-        for (uint32_t i = 0; i < threadCount; ++i)
-        {
-            m_threadContexts[i].thread = std::thread(ThreadWorkerStatic, this, i);
-            ++m_startedThreadCount;
-        }
-        m_threadsInitialized = true;
-        return true;
-    }
-    catch (...)
-    {
-        // Clean up even if only some helpers were started. A failed pool must
-        // not terminate the noexcept conversion path or retry every frame.
-        ShutdownThreadPool();
-        m_threadPoolUnavailable = true;
-        return false;
-    }
-}
-
-void CV210toP010VideoFrameFormatter::ShutdownThreadPool()
-{
-    // The caller has finished its last frame before reload/destruction.
-    // Count started threads rather than configured threads for partial startup.
-    for (uint32_t i = 0; i < m_startedThreadCount; ++i)
-    {
-        ThreadContext& ctx = m_threadContexts[i];
-        {
-            std::lock_guard<std::mutex> lock(ctx.mutex);
-            ctx.state = 2;
-        }
-        ctx.workReady.notify_one();
-    }
-    for (uint32_t i = 0; i < m_startedThreadCount; ++i)
-    {
-        if (m_threadContexts[i].thread.joinable())
-            m_threadContexts[i].thread.join();
-    }
-    m_threadContexts.reset();
-    m_startedThreadCount = 0;
-    m_threadsInitialized = false;
-}
-
-void CV210toP010VideoFrameFormatter::ThreadWorkerStatic(CV210toP010VideoFrameFormatter* self, uint32_t threadIndex)
-{
-    ThreadContext& ctx = self->m_threadContexts[threadIndex];
-    std::unique_lock<std::mutex> lock(ctx.mutex);
-    for (;;)
-    {
-        // Predicate handles spurious wakes and work published before we wait.
-        ctx.workReady.wait(lock, [&ctx] { return ctx.state != 0; });
-        if (ctx.state == 2)
-            return;
-
-        const ThreadWorkItem work = ctx.work;
-        lock.unlock();
-        self->ProcessLineSegment(work.srcData, work.srcStride,
-            work.dstY, work.dstUV, work.width, work.startLine, work.endLine);
-        lock.lock();
-        ctx.state = 0;
-        // Publishing completion under the mutex makes pixel writes visible
-        // before the caller returns the output buffer to the renderer.
-        ctx.workDone.notify_one();
-    }
-}
-
-// =====================================================================
 // Process a segment of line pairs (used by threads and main thread)
 // =====================================================================
 void CV210toP010VideoFrameFormatter::ProcessLineSegment(
@@ -249,44 +165,9 @@ bool CV210toP010VideoFrameFormatter::ConvertV210ToP010_Threaded(
     uint32_t width,
     uint32_t height) noexcept
 {
-    if (!InitializeThreadPool())
-        return ConvertV210ToP010_SIMD(srcData, srcStride, dstY, dstUV, width, height);
-
-    const uint32_t threadCount = m_startedThreadCount;
-
-    // Calculate line pairs per thread (must be even for P010 4:2:0)
-    const uint32_t totalLinePairs = height / 2;
-    const uint32_t linePairsPerThread = totalLinePairs / (threadCount + 1); // +1 for main thread
-    const uint32_t linesPerThread = linePairsPerThread * 2;
-
-    // Distribute work to worker threads
-    uint32_t currentLine = 0;
-    for (uint32_t i = 0; i < threadCount; i++)
-    {
-        ThreadContext& ctx = m_threadContexts[i];
-
-        {
-            std::lock_guard<std::mutex> lock(ctx.mutex);
-            ctx.work = { srcData, srcStride, dstY, dstUV, width,
-                currentLine, currentLine + linesPerThread };
-            ctx.state = 1;
-        }
-        currentLine += linesPerThread;
-        ctx.workReady.notify_one();
-    }
-
-    // Main thread processes the remaining lines
-    ProcessLineSegment(srcData, srcStride, dstY, dstUV, width, currentLine, height);
-
-    // Usually already complete; otherwise park until the helper publishes
-    // its output. No spinning while another thread is descheduled.
-    for (uint32_t i = 0; i < threadCount; ++i)
-    {
-        ThreadContext& ctx = m_threadContexts[i];
-        std::unique_lock<std::mutex> lock(ctx.mutex);
-        ctx.workDone.wait(lock, [&ctx] { return ctx.state == 0; });
-    }
-
+    m_rowWorkers.Run(height, 2, GetActualMaxThreads(), [&](uint32_t first, uint32_t end) {
+        ProcessLineSegment(srcData, srcStride, dstY, dstUV, width, first, end);
+    });
     return true;
 }
 
@@ -448,32 +329,6 @@ bool CV210toP010VideoFrameFormatter::ConvertV210ToP010(
             return ConvertV210ToP010_Standard(srcData, srcStride, dstY, dstUV, width, height);
     }
 }
-
-// =====================================================================
-bool CV210toP010VideoFrameFormatter::ConvertV210ToP010_SIMD(
-    const uint8_t* srcData,
-    uint32_t srcStride,
-    uint16_t* dstY,
-    uint16_t* dstUV,
-    uint32_t width,
-    uint32_t height) noexcept
-{
-    if (!CheckCPUFeatures())
-    {
-        return ConvertV210ToP010_Optimized(srcData, srcStride, dstY, dstUV, width, height);
-    }
-
-    if (m_chromaDownsampling == ChromaDownsampling::ADVANCED)
-    {
-        ProcessAdvancedSegment(srcData, srcStride, dstY, dstUV, width, 0, height, true);
-        return true;
-    }
-    if (m_chromaDownsampling == ChromaDownsampling::AVERAGE)
-        return ConvertV210ToP010_SIMDImpl<true>(srcData, srcStride, dstY, dstUV, width, height);
-    else
-        return ConvertV210ToP010_SIMDImpl<false>(srcData, srcStride, dstY, dstUV, width, height);
-}
-
 
 // =====================================================================
 bool CV210toP010VideoFrameFormatter::ConvertV210ToP010_Optimized(

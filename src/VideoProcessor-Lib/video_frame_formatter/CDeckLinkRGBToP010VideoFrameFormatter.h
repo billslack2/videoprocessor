@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include "ConversionRowWork.h"
+
 #include <Windows.h>
 #include <VideoFrameEncoding.h>
 
@@ -25,7 +27,7 @@ public:
 	};
 
 	CDeckLinkRGBToP010VideoFrameFormatter();
-	~CDeckLinkRGBToP010VideoFrameFormatter() override;
+	~CDeckLinkRGBToP010VideoFrameFormatter() override = default;
 
 	CDeckLinkRGBToP010VideoFrameFormatter(const CDeckLinkRGBToP010VideoFrameFormatter&) = delete;
 	CDeckLinkRGBToP010VideoFrameFormatter& operator=(const CDeckLinkRGBToP010VideoFrameFormatter&) = delete;
@@ -64,13 +66,7 @@ private:
 	size_t m_conversionTimeCount = 0;
 	double m_lastConversionTimeUs = 0.0;
 
-	PTP_WORK m_conversionWork[MAX_WORKERS] = {};
-	uint32_t m_workerCount = 0;
-	const uint8_t* m_workerSourceFrame = nullptr;
-	uint16_t* m_workerDestinationY = nullptr;
-	uint16_t* m_workerDestinationUV = nullptr;
-	uint32_t m_workerFirstPair[MAX_WORKERS] = {};
-	uint32_t m_workerPairCount[MAX_WORKERS] = {};
+	ConversionRowWork<MAX_WORKERS> m_rowWork;
 
 	void AddPerformanceSample(double timeUs);
 	void ConvertRowPairs(const uint8_t* sourceFrame, uint16_t* destinationY,
@@ -83,6 +79,4 @@ private:
 		uint32_t firstPair, uint32_t pairCount) const;
 	void ReadPixelPair(const uint8_t* source, uint32_t pixelPairIndex,
 		RGB10& first, RGB10& second) const noexcept;
-	static void CALLBACK ConversionWorkCallback(
-		PTP_CALLBACK_INSTANCE instance, PVOID context, PTP_WORK work);
 };

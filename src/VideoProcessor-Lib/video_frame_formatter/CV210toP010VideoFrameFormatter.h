@@ -11,9 +11,7 @@
 
 #include <video_frame_formatter/IVideoFrameFormatter.h>
 #include <thread>
-#include <condition_variable>
-#include <mutex>
-#include <functional>
+#include "V210RowWorkers.h"
 
 
  /**
@@ -26,7 +24,7 @@ class CV210toP010VideoFrameFormatter:
 public:
 
 	CV210toP010VideoFrameFormatter();
-	virtual ~CV210toP010VideoFrameFormatter();
+	~CV210toP010VideoFrameFormatter() override = default;
 
 	// Conversion method enumeration for every supported resolution
 	enum class ConversionMethod
@@ -116,46 +114,10 @@ private:
 
 		return std::min(8u, maxCores);  // Cap at 8 threads
 	}
-	static constexpr uint32_t MAX_THREADS = 8;  // Will be dynamically selected at runtime
 	static constexpr uint32_t MIN_LINES_FOR_THREADING = 720;  // Enable threading for 720p and above
 	
-	struct ThreadWorkItem
-	{
-		const uint8_t* srcData = nullptr;
-		uint32_t srcStride = 0;
-		uint16_t* dstY = nullptr;
-		uint16_t* dstUV = nullptr;
-		uint32_t width = 0;
-		uint32_t startLine = 0;
-		uint32_t endLine = 0;
-	};
-	
-	struct ThreadContext
-	{
-		std::thread thread;
-		std::mutex mutex;
-		std::condition_variable workReady;
-		std::condition_variable workDone;
-		int state = 0;  // Protected by mutex: 0=idle, 1=working, 2=exit
-		ThreadWorkItem work;
-		
-		ThreadContext() = default;
-		~ThreadContext() = default;
-		ThreadContext(const ThreadContext&) = delete;
-		ThreadContext& operator=(const ThreadContext&) = delete;
-		ThreadContext(ThreadContext&&) = delete;
-		ThreadContext& operator=(ThreadContext&&) = delete;
-	};
-	
-	std::unique_ptr<ThreadContext[]> m_threadContexts;
-	bool m_threadsInitialized = false;
-	bool m_threadPoolUnavailable = false;
-	uint32_t m_startedThreadCount = 0;
-	
-	bool InitializeThreadPool();
-	void ShutdownThreadPool();
-	static void ThreadWorkerStatic(CV210toP010VideoFrameFormatter* self, uint32_t threadIndex);
-	
+	V210RowWorkers m_rowWorkers;
+
 	// Process a segment of lines (used by both main thread and worker threads)
 	void ProcessLineSegment(
 		const uint8_t* srcData, uint32_t srcStride,
@@ -256,11 +218,6 @@ private:
 	template<bool AverageChroma>
 	bool ConvertV210ToP010_OptimizedImpl(const uint8_t* srcData, uint32_t srcStride,
 	                                  uint16_t* dstY, uint16_t* dstUV, uint32_t width, uint32_t height) noexcept;
-	bool ConvertV210ToP010_SIMD(const uint8_t* srcData, uint32_t srcStride,
-	                           uint16_t* dstY, uint16_t* dstUV, uint32_t width, uint32_t height) noexcept;
-	template<bool AverageChroma>
-	bool ConvertV210ToP010_SIMDImpl(const uint8_t* srcData, uint32_t srcStride,
-	                           uint16_t* dstY, uint16_t* dstUV, uint32_t width, uint32_t height) noexcept;
 	bool ConvertV210ToP010_Threaded(const uint8_t* srcData, uint32_t srcStride,
 	                               uint16_t* dstY, uint16_t* dstUV, uint32_t width, uint32_t height) noexcept;
 	void LogConversionPerformance(uint64_t conversionTimeUs, bool success) const;

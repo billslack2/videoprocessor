@@ -557,6 +557,10 @@
       <Link>shaders\NLS.hlsl</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <None Include="..\..\shaders\NLS-post.hlsl">
+      <Link>shaders\NLS-post.hlsl</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
     <None Include="..\..\shaders\NLS.glsl">
       <Link>shaders\NLS.glsl</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
@@ -613,6 +617,11 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClInclude Include="video_frame_formatter\CV210toP010VideoFrameFormatter.Common.h" />
+    <ClInclude Include="video_frame_formatter\ConversionRowWork.h" />
+    <ClInclude Include="video_frame_formatter\DeckLinkR12Avx2.h" />
+    <ClInclude Include="video_frame_formatter\UyvyAvx2.h" />
+    <ClInclude Include="video_frame_formatter\V210Avx2.h" />
+    <ClInclude Include="video_frame_formatter\V210RowWorkers.h" />
     <ClCompile Include="video_frame_formatter\CV210toP010VideoFrameFormatter.AVX2.cpp">
       <EnableEnhancedInstructionSet>AdvancedVectorExtensions2</EnableEnhancedInstructionSet>
       <WholeProgramOptimization>false</WholeProgramOptimization>

@@ -15,7 +15,7 @@ enum class AlphaCadenceAction
 enum class AlphaCadenceTimingStatus
 {
 	Disabled,
-	WaitingForDxgi,
+	WaitingForOutput,
 	Measuring,
 	Matched,
 	Forecasting,
@@ -62,6 +62,20 @@ struct AlphaCadenceCorrectionInput
 	bool safeSceneBoundary = false;
 	uint64_t sceneEventId = 0;
 	uint64_t sourceSequence = 0;
+
+    // The queue is sampled after dequeue. Its normal level is target - 1.
+    // Observe local successful submissions and actual excess sources only.
+    // No flip counter, display timestamp or inferred DXGI backlog enters here.
+    void SetLocalProgress(uint64_t epoch, uint64_t serial, double targetHz, bool ready)
+    {
+        presentationGeneration = epoch;
+        displayRateHz = targetHz;
+        presentationEvidence = ready && serial && epoch && targetHz >= 10 && targetHz <= 500
+            ? AlphaPresentationEvidence::Stable : AlphaPresentationEvidence::Unavailable;
+        const size_t reserve = desiredQueueDepth ? desiredQueueDepth - 1 : 0;
+        presentationDebt = queueDepth > reserve ? queueDepth - reserve : 0;
+        lastPresentId = static_cast<uint32_t>(serial);
+    }
 };
 
 struct AlphaCadenceDiagnosticSnapshot
@@ -98,7 +112,7 @@ struct AlphaCadenceCorrectionDecision
 	AlphaCadenceAction action = AlphaCadenceAction::None;
 	AlphaCadenceAction predictedAction = AlphaCadenceAction::None;
 	AlphaCadenceTimingStatus timingStatus =
-		AlphaCadenceTimingStatus::WaitingForDxgi;
+		AlphaCadenceTimingStatus::WaitingForOutput;
 	bool ratesCompatible = false;
 	bool predictionValid = false;
 	bool planned = false;

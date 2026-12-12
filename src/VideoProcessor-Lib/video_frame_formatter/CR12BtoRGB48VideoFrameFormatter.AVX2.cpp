@@ -19,7 +19,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <immintrin.h>
+#include "DeckLinkR12Avx2.h"
 #include "CR12BtoRGB48VideoFrameFormatter.h"
 #include "CR12BtoRGB48VideoFrameFormatter.Common.h"
 
@@ -29,24 +29,6 @@
 
 namespace
 {
-	inline __m128i UnpackEightR12Components(const uint8_t* logical) noexcept
-	{
-		const __m128i packed = _mm_loadu_si128(
-			reinterpret_cast<const __m128i*>(logical));
-		const __m128i evenBytes = _mm_setr_epi8(
-			0, 1, 3, 4, 6, 7, 9, 10,
-			-1, -1, -1, -1, -1, -1, -1, -1);
-		const __m128i oddBytes = _mm_setr_epi8(
-			1, 2, 4, 5, 7, 8, 10, 11,
-			-1, -1, -1, -1, -1, -1, -1, -1);
-		const __m128i mask12 = _mm_set1_epi16(0x0fff);
-		const __m128i even = _mm_and_si128(
-			_mm_shuffle_epi8(packed, evenBytes), mask12);
-		const __m128i odd = _mm_and_si128(_mm_srli_epi16(
-			_mm_shuffle_epi8(packed, oddBytes), 4), mask12);
-		return _mm_unpacklo_epi16(even, odd);
-	}
-
 	inline __m128i ExpandEightR12Components(__m128i values) noexcept
 	{
 		return _mm_or_si128(_mm_slli_epi16(values, 4),
@@ -80,9 +62,11 @@ namespace
 		for (uint32_t group = 0; group < 6; group += 2)
 		{
 			const __m128i first = ExpandEightR12Components(
-				UnpackEightR12Components(logical + group * 12U));
+				DeckLinkR12Avx2::UnpackEight(_mm_loadu_si128(
+					reinterpret_cast<const __m128i*>(logical + group * 12U))));
 			const __m128i second = ExpandEightR12Components(
-				UnpackEightR12Components(logical + (group + 1U) * 12U));
+				DeckLinkR12Avx2::UnpackEight(_mm_loadu_si128(
+					reinterpret_cast<const __m128i*>(logical + (group + 1U) * 12U))));
 			__m256i output = _mm256_castsi128_si256(first);
 			output = _mm256_inserti128_si256(output, second, 1);
 			_mm256_storeu_si256(reinterpret_cast<__m256i*>(

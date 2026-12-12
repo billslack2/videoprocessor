@@ -20,23 +20,6 @@
 CR210toRGB48VideoFrameFormatter::CR210toRGB48VideoFrameFormatter()
 {
 	m_hasAVX2 = CpuFeatures::SupportsAvx2Kernels();
-	for (uint32_t i = 0; i < MAX_WORKERS; ++i)
-	{
-		m_conversionWork[i] = CreateThreadpoolWork(ConversionWorkCallback, this, nullptr);
-		if (!m_conversionWork[i])
-			break;
-		++m_workerCount;
-	}
-}
-
-
-CR210toRGB48VideoFrameFormatter::~CR210toRGB48VideoFrameFormatter()
-{
-	for (uint32_t i = 0; i < m_workerCount; ++i)
-	{
-		WaitForThreadpoolWorkCallbacks(m_conversionWork[i], TRUE);
-		CloseThreadpoolWork(m_conversionWork[i]);
-	}
 }
 
 
@@ -76,26 +59,10 @@ bool CR210toRGB48VideoFrameFormatter::FormatVideoFrame(const VideoFrame& inFrame
 	const auto* sourceFrame = static_cast<const uint8_t*>(inFrame.GetData());
 	auto* destinationFrame = reinterpret_cast<uint16_t*>(outBuffer);
 
-	if (m_workerCount > 0 && static_cast<uint64_t>(m_width) * m_height >= 1920ULL * 1080ULL)
-	{
-		m_workerSourceFrame = sourceFrame;
-		m_workerDestinationFrame = destinationFrame;
-		const uint32_t linesPerSegment = m_height / (m_workerCount + 1);
-		uint32_t firstLine = 0;
-		for (uint32_t i = 0; i < m_workerCount; ++i)
-		{
-			m_workerFirstLine[i] = firstLine;
-			m_workerLineCount[i] = linesPerSegment;
-			firstLine += linesPerSegment;
-			SubmitThreadpoolWork(m_conversionWork[i]);
-		}
-
-		ConvertRows(sourceFrame, destinationFrame, firstLine, m_height - firstLine);
-		for (uint32_t i = 0; i < m_workerCount; ++i)
-			WaitForThreadpoolWorkCallbacks(m_conversionWork[i], FALSE);
-	}
-	else
-		ConvertRows(sourceFrame, destinationFrame, 0, m_height);
+	m_rowWork.Run(m_height, static_cast<uint64_t>(m_width) * m_height >= 1920ULL * 1080ULL,
+		[&](uint32_t first, uint32_t count) {
+			ConvertRows(sourceFrame, destinationFrame, first, count);
+		});
 
 	AddPerformanceSample(static_cast<double>((GetWallClockTime() - startTime) / 10));
 	return true;
@@ -129,24 +96,6 @@ void CR210toRGB48VideoFrameFormatter::ConvertRows(
 			source += 4;
 		}
 	}
-}
-
-
-void CALLBACK CR210toRGB48VideoFrameFormatter::ConversionWorkCallback(
-	PTP_CALLBACK_INSTANCE, PVOID context, PTP_WORK work)
-{
-	auto* formatter = static_cast<CR210toRGB48VideoFrameFormatter*>(context);
-	uint32_t workerIndex = 0;
-	while (workerIndex < formatter->m_workerCount && formatter->m_conversionWork[workerIndex] != work)
-		++workerIndex;
-	if (workerIndex == formatter->m_workerCount)
-		return;
-
-	formatter->ConvertRows(
-		formatter->m_workerSourceFrame,
-		formatter->m_workerDestinationFrame,
-		formatter->m_workerFirstLine[workerIndex],
-		formatter->m_workerLineCount[workerIndex]);
 }
 
 

@@ -1,13 +1,14 @@
 #pragma once
 #include "AsyncOutwardWindow.h"
 #include "PreparedPictureEvidence.h"
+#include "ExperimentalAspectActive.h"
 #include <array>
 #include <limits>
 
 // One complete bounded worker request. Request metadata/slots are prepared by
-// the presentation owner; workers only publish immutable completed components.
-// Missing components are computed here, never awaited or deferred to a later
-// render pass. Current queue/model/owner admission remains the caller's job.
+// the presentation owner. Only the frame measurement worker publishes raw
+// evidence. An optional window may finish missing work privately, without
+// waiting for the frame worker or changing a live frame's interpretation.
 template<class RawMeasurement>
 struct PreparedOutwardWindowRequest
 {
@@ -87,7 +88,8 @@ PreparedOutwardWindowResult EvaluatePreparedOutwardWindow(
         const auto& frame = request.frames[i];
         const auto& identity = request.identities[i];
         auto raw = RawWorker::Ready(request.rawSlots[i]);
-        if (PreparedOutwardRawMeasurementCurrent(frame, identity, raw))
+        const bool sharedRaw = PreparedOutwardRawMeasurementCurrent(frame, identity, raw);
+        if (sharedRaw)
             ++result.rawReused;
         else
         {
@@ -95,21 +97,28 @@ PreparedOutwardWindowResult EvaluatePreparedOutwardWindow(
             measured->source = frame.source;
             measured->identity = identity;
             measured->domainKey = frame.domainKey;
-            measured->evidence = ExtractActivePictureEvidence(frame.source);
+            // The same native detector as the frame worker. Its history is
+            // thread-local and its result belongs only to this proof. Never
+            // replace a frame measurement that finishes during this scan.
+            measured->evidence = ExperimentalAspect::MeasureActiveTrial(frame.source, identity);
             measured->darkness = EvaluateActivePictureArDarkness(frame.source, measured->evidence);
             raw = std::move(measured);
-            std::atomic_store(&request.rawSlots[i]->ready, raw);
             ++result.rawComputed;
         }
         const auto& key = request.retentionKeys[i];
-        auto retention = PreparedPictureEvidenceWorker::Ready(request.retentionSlots[i]);
+        // The shared retention key names the frame's raw slot. A private
+        // measurement is not that slot's result, even at identical coordinates.
+        auto retention = sharedRaw ? PreparedPictureEvidenceWorker::Ready(request.retentionSlots[i]) : nullptr;
         if (retention && SamePreparedPictureEvidenceKey(retention->key, key))
             ++result.retentionReused;
         else
         {
             retention = std::make_shared<const PreparedPictureEvidence>(
                 EvaluatePreparedPictureEvidence(key, raw->evidence, raw->darkness));
-            std::atomic_store(&request.retentionSlots[i]->ready, retention);
+            if (sharedRaw && !request.retentionSlots[i]->pending.load(std::memory_order_acquire)) {
+                std::shared_ptr<const PreparedPictureEvidence> empty;
+                std::atomic_compare_exchange_strong(&request.retentionSlots[i]->ready, &empty, retention);
+            }
             ++result.retentionComputed;
         }
         result.noChange = result.noChange && raw->evidence.available &&

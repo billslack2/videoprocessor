@@ -15742,9 +15742,6 @@ void CVideoProcessorDlg::OnTimer(UINT_PTR nIDEvent)
 						alphaPresentationLeadMs, alphaCaptureToPresentationMs);
 				if (alphaPresentationKnown)
 				{
-					// Match the Alpha OSD: DirectShow scheduling is not the
-					// presentation authority for this renderer, but its DXGI timing
-					// forecast is meaningful and available in normal playback.
 					cstring.Format(_T("%.01f"), alphaPresentationLeadMs);
 					m_rendererLatencyDsLeadText.SetWindowText(cstring);
 					cstring.Format(_T("%.01f"), alphaCaptureToPresentationMs);
@@ -16809,6 +16806,7 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 		return;
 
 	StatsData stats;
+	stats.enhancedLogging = DebugLog::IsEnhancedLoggingEnabled();
 	stats.cadenceIntervalEstimate = m_cadenceIntervalEstimate.Text().c_str();
 	stats.outputSweep = m_activeOutputSweepStatus;
 	stats.surfaceMode = m_fullScreenVideoWindow &&
@@ -16998,22 +16996,29 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 				m_videoRenderer->ExitLatencyMs() -
 				m_videoRenderer->EntryLatencyMs());
 		}
+		const auto* libplaceboRenderer =
+			dynamic_cast<const LibplaceboPluginVideoRenderer*>(m_videoRenderer.get());
 		if (stats.isAlphaRenderer)
 		{
 			stats.presentationTargetTimingKnown =
 				m_videoRenderer->GetPresentationTargetTiming(
 					stats.presentationTargetLeadMs,
 					stats.captureToPresentationTargetMs);
-			m_videoRenderer->GetPresentationTimingStatus(
-				stats.presentationTimingStatus);
+			if (!stats.presentationTargetTimingKnown && libplaceboRenderer &&
+				libplaceboRenderer->GetEstimatedPresentationDelay(stats.presentationTargetLeadMs,
+					stats.captureToPresentationTargetMs))
+			{
+				stats.presentationTargetTimingKnown = true;
+				stats.presentationTargetTimingEstimated = true;
+			}
+			if (!stats.presentationTargetTimingKnown)
+				m_videoRenderer->GetPresentationTimingStatus(stats.presentationTimingStatus);
 		}
 		// HDR10 and Measured from the frame libplacebo last tone mapped. A
 		// frame with Dolby Vision metadata has no CLL/FALL; its scene values
 		// (L1) are appended to libplacebo's own detection, which may still
 		// run beside them.
 		RendererHdrStatus hdrStatus;
-		const auto* libplaceboRenderer =
-			dynamic_cast<const LibplaceboPluginVideoRenderer*>(m_videoRenderer.get());
 		stats.hasPlaybackCounters = libplaceboRenderer && libplaceboRenderer->GetPlaybackCounters(stats);
 		if (libplaceboRenderer && libplaceboRenderer->GetHdrStatus(hdrStatus))
 		{

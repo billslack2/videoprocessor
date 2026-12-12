@@ -1368,6 +1368,13 @@ void DirectShowVideoRenderer::OnGraphEvent(long evCode, LONG_PTR param1, LONG_PT
 {
 	// ! Do not tear down graph here
 	// https://docs.microsoft.com/en-us/windows/win32/directshow/responding-to-events
+	if (evCode == EC_VIDEO_SIZE_CHANGED)
+	{
+		// madVR puts the cause in param2 (779 for black-bar detection).
+		DebugLog::Log("DirectShow size event: renderer_generation=%u width=%u height=%u reason=%lld",
+			static_cast<unsigned>(m_callbackGeneration), static_cast<unsigned>(LOWORD(param1)),
+			static_cast<unsigned>(HIWORD(param1)), static_cast<long long>(param2));
+	}
 	m_callback.OnRendererGraphEvent(evCode, m_callbackGeneration);
 
 	switch (evCode)

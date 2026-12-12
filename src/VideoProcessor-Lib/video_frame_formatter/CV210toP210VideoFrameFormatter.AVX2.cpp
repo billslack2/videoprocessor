@@ -22,6 +22,7 @@
 #include <mutex>
 #include <immintrin.h>
 #include "CV210toP210VideoFrameFormatter.h"
+#include "V210Avx2.h"
 
 #if !defined(__AVX2__)
 #error This file requires /arch:AVX2
@@ -31,36 +32,15 @@ namespace
 {
     constexpr uint32_t PIXELS_PER_PACK = 6;
     constexpr size_t BYTES_PER_PACK = 4 * sizeof(uint32_t);
-	inline void StoreTwelveSamples(uint16_t* destination,
-		__m256i firstEight, __m256i finalFour) noexcept
-	{
-		const __m128i first = _mm_packus_epi32(
-			_mm256_castsi256_si128(firstEight),
-			_mm256_extracti128_si256(firstEight, 1));
-		const __m128i last = _mm_packus_epi32(
-			_mm256_castsi256_si128(finalFour),
-			_mm256_castsi256_si128(finalFour));
-		_mm_storeu_si128(reinterpret_cast<__m128i*>(destination), first);
-		_mm_storel_epi64(reinterpret_cast<__m128i*>(destination + 8), last);
-	}
+
 }
 
 void CV210toP210VideoFrameFormatter::ConvertAVX2(
 	const uint8_t* sourceFrame, uint16_t* destinationY,
-	uint16_t* destinationUV) const
+	uint16_t* destinationUV, uint32_t firstLine, uint32_t endLine) const
 {
-	const __m256i mask = _mm256_set1_epi32(0x3ff);
-	const __m256i yIndex0 = _mm256_setr_epi32(0, 1, 1, 2, 3, 3, 4, 5);
-	const __m256i yShift0 = _mm256_setr_epi32(10, 0, 20, 10, 0, 20, 10, 0);
-	const __m256i yIndex1 = _mm256_setr_epi32(5, 6, 7, 7, 0, 0, 0, 0);
-	const __m256i yShift1 = _mm256_setr_epi32(20, 10, 0, 20, 0, 0, 0, 0);
-	const __m256i uvIndex0 = _mm256_setr_epi32(0, 0, 1, 2, 2, 3, 4, 4);
-	const __m256i uvShift0 = _mm256_setr_epi32(0, 20, 10, 0, 20, 10, 0, 20);
-	const __m256i uvIndex1 = _mm256_setr_epi32(5, 6, 6, 7, 0, 0, 0, 0);
-	const __m256i uvShift1 = _mm256_setr_epi32(10, 0, 20, 10, 0, 0, 0, 0);
 	const uint32_t vectorWidth = m_width - (m_width % 12U);
-
-	for (uint32_t line = 0; line < m_height; ++line)
+	for (uint32_t line = firstLine; line < endLine; ++line)
 	{
 		const uint8_t* source = sourceFrame + static_cast<size_t>(line) * m_sourceStride;
 		uint16_t* y = destinationY + static_cast<size_t>(line) * m_width;
@@ -70,22 +50,9 @@ void CV210toP210VideoFrameFormatter::ConvertAVX2(
 		{
 			const __m256i packed = _mm256_loadu_si256(
 				reinterpret_cast<const __m256i*>(source));
-			__m256i yFirst = _mm256_and_si256(
-				_mm256_srlv_epi32(_mm256_permutevar8x32_epi32(packed, yIndex0),
-					yShift0), mask);
-			__m256i yLast = _mm256_and_si256(
-				_mm256_srlv_epi32(_mm256_permutevar8x32_epi32(packed, yIndex1),
-					yShift1), mask);
-			__m256i uvFirst = _mm256_and_si256(
-				_mm256_srlv_epi32(_mm256_permutevar8x32_epi32(packed, uvIndex0),
-					uvShift0), mask);
-			__m256i uvLast = _mm256_and_si256(
-				_mm256_srlv_epi32(_mm256_permutevar8x32_epi32(packed, uvIndex1),
-					uvShift1), mask);
-			StoreTwelveSamples(y, _mm256_slli_epi32(yFirst, 6),
-				_mm256_slli_epi32(yLast, 6));
-			StoreTwelveSamples(uv, _mm256_slli_epi32(uvFirst, 6),
-				_mm256_slli_epi32(uvLast, 6));
+			V210Avx2::StoreLuma(y, packed);
+			V210Avx2::StoreTwelve(uv, _mm256_slli_epi32(V210Avx2::ChromaFirstEight(packed), 6),
+				_mm256_slli_epi32(V210Avx2::ChromaLastFour(packed), 6));
 			source += 32;
 			y += 12;
 			uv += 12;

@@ -635,6 +635,173 @@ namespace VideoProcessorTest
 	TEST_CLASS(ActivePictureEvidenceTests)
 	{
 	public:
+        static AlphaSourceCrop::TransitionAdmissionInput SideContinuation(bool left, int kind, int inset=68)
+        {
+            // A lower image crosses just one side of a previously centred picture.
+            P010Frame frame(1920,1080);
+            frame.BlackOutside(inset,0,1920-inset,1080);
+            const int start = kind==1 ? 1056 : 936;
+            for (int x=0;x<inset+16;++x) {
+                if ((kind==2 && x<12) || (kind==3 && x>=inset-16) || kind==4) continue;
+                const int column = left ? x : 1919-x;
+                frame.FillRectangle(column,start,column+1,1080,kind==5 ? 180 : 128+x*2);
+            }
+            auto source=frame.P010Source();
+            source.range=AnalysisLumaRange::Limited;
+            AlphaSourceCrop::TransitionAdmissionInput a;
+            a.sourceGeneration=a.trustedGeneration=a.sourceIdentity.transportGeneration=1;
+            a.sourceSequence=a.sourceIdentity.acceptedSequence=5;
+            a.compatiblePresentation=a.trustedGeometryAvailable=true;
+            a.trustedGeometry=a.presentationBeforeObservation={inset,0,1920-inset,1080,1920,1080,
+                (1920.0-2*inset)/1080,ActivePictureBounds::BarAxes::LEFT_RIGHT};
+            a.evidence=ExtractActivePictureEvidence(source);
+            a.evidence.available=true;
+            a.evidence.classification=ActivePictureClassification::PROVISIONAL;
+            a.evidence.proposedBounds=a.outwardCandidate={left?0:inset,42,left?1920-inset:1920,1080,
+                1920,1080,(1920.0-inset)/1038,ActivePictureBounds::BarAxes::NONE};
+            const auto global=EvaluateActivePictureGlobalNearBlack(source);
+            const auto darkness=EvaluateActivePictureArDarkness(source,a.evidence,global);
+            a.retention=EvaluateActivePicturePresentationRetention(source,a.trustedGeometry,a.evidence,global,darkness);
+            return a;
+        }
+
+        static ActivePictureTransitionDecision ObserveSideConflict(
+            const AlphaSourceCrop::TransitionAdmissionInput& a, bool stale=false)
+        {
+            ActivePictureTransitionModel model;
+            ActivePictureTransitionDecision d;
+            for (uint64_t seq=1;seq<=4;++seq)
+                d=model.Observe({a.trustedGeometry,seq,true,ActivePictureClassification::BAR_CROP_TRUSTED,60.0});
+            Assert::IsTrue(d.stable);
+            auto obs=AlphaSourceCrop::EvaluateTransitionAdmission(a).observation;
+            if (stale) ++obs.frameNumber;
+            return model.Observe(obs);
+        }
+
+        TEST_METHOD(CurrentPictureDisprovesUnpairedSideCropWithoutInventingAspect)
+        {
+            for (bool left : {false,true}) {
+                const auto a=SideContinuation(left,0);
+                const auto d=ObserveSideConflict(a);
+                Assert::IsTrue(d.clearTransition && d.withdrewInvalidMatte);
+                Assert::IsFalse(d.publish || d.stable);
+                Assert::IsFalse(ObserveSideConflict(a,true).clearTransition);
+                AlphaSourceCrop::PresentationRecoveryInput f;
+                f.crop.automaticCropEnabled=true;
+                f.crop.rasterWidth=1920; f.crop.rasterHeight=1080;
+                f.crop.frameSourceGeneration=1; f.crop.frameSourceSequence=5;
+                f.crop.framePresentationEpoch=f.presentationEpoch=1;
+                const auto movie=AlphaSourceCrop::ResolveMoviePresentation(f,{});
+                Assert::IsFalse(movie.applyCrop);
+                Assert::AreEqual(0,movie.sourceBounds.left);
+                Assert::AreEqual(1920,movie.sourceBounds.right);
+                Assert::AreEqual(0,movie.sourceBounds.top);
+                Assert::AreEqual(1080,movie.sourceBounds.bottom);
+            }
+        }
+
+        TEST_METHOD(SidePairSurvivesIsolatedMarksFlatMarginsDeadbandAndStaleProof)
+        {
+            for (bool left : {false,true}) {
+                for (int kind=1;kind<=5;++kind)
+                    Assert::IsFalse(ObserveSideConflict(SideContinuation(left,kind)).clearTransition);
+                Assert::IsFalse(ObserveSideConflict(SideContinuation(left,0,36)).clearTransition);
+                const auto a=SideContinuation(left,0);
+                for (int i=0;i<6;++i) {
+                    auto invalid=a;
+                    switch(i) {
+                    case 0: ++invalid.sourceIdentity.acceptedSequence; break;
+                    case 1: ++invalid.sourceIdentity.transportGeneration; break;
+                    case 2: ++invalid.retention.expansionBase.left; break;
+                    case 3: invalid.retention.analysisValid=false; break;
+                    case 4: invalid.retention.globalNearBlack=true; invalid.retention.distributedDarkPicture=false; break;
+                    case 5: invalid.retention.expansionStripsAvailable=false; break;
+                    }
+                    Assert::IsFalse(ObserveSideConflict(invalid).clearTransition);
+                }
+            }
+        }
+
+        TEST_METHOD(StackedPanelsAreNotPillarboxBarsOnEitherDetectorPath)
+        {
+            for (bool mirror : {false,true}) for (bool lower : {false,true}) {
+                P010Frame frame(1920,1080);
+                frame.BlackOutside(68,0,1852,1080);
+                const int gap = lower ? 772 : 244;
+                frame.FillRectangle(68,gap,1852,gap+64,64);
+                frame.FillRectangle(mirror?68:1580,lower?gap+64:0,mirror?340:1852,lower?1080:gap,64);
+                auto src=frame.P010Source();
+                src.range=AnalysisLumaRange::Limited;
+                ExperimentalAspect::Result measured;
+                measured.complete=true; measured.kind=ExperimentalAspect::Kind::Bars;
+                measured.left=68; measured.right=1852; measured.top=0; measured.bottom=1080;
+                measured.edges[0].depth=measured.edges[2].depth=68;
+                measured.edges[0].support=measured.edges[2].support=8.0/9;
+                measured.acceptedPairAttempt[0]=1;
+                const auto checked=ExperimentalAspect::EvidenceFromMeasurement(src,measured);
+                Assert::IsTrue(checked.available && checked.classification==ActivePictureClassification::PROVISIONAL);
+                Assert::IsFalse(checked.strongCurrentBarMeasurement || checked.left.trusted || checked.right.trusted);
+                Assert::IsTrue(checked.trustedBounds.trustedBarAxes==ActivePictureBounds::BarAxes::NONE);
+                Assert::IsTrue(checked.lumaSamples<=1280+36);
+                const auto legacy=ExtractActivePictureEvidence(src);
+                Assert::IsFalse(legacy.classification==ActivePictureClassification::BAR_CROP_TRUSTED &&
+                    legacy.trustedBounds.left>0 && legacy.trustedBounds.right<1920);
+                ActivePictureTransitionModel model;
+                const ActivePictureBounds full{0,0,1920,1080,1920,1080,1920.0/1080};
+                model.Observe({full,1,true,ActivePictureClassification::FULL_RASTER_TRUSTED,60});
+                for (uint64_t seq=2; seq<=20; ++seq) {
+                    const auto t=model.Observe(MakeActivePictureObservation(checked,seq,60));
+                    Assert::IsFalse(t.publish || t.clearTransition);
+                    Assert::IsTrue(t.stable && t.stableBounds.SameRectangleAndAxes(full));
+                }
+            }
+        }
+
+        TEST_METHOD(StackedPanelFadeNeedsIndependentInteriorDetail)
+        {
+            P010Frame frame(1920,1080);
+            frame.Fill(64,512,512);
+            frame.FillRectangle(68,40,112,98,720);
+            frame.FillRectangle(1808,40,1852,98,720);
+            frame.FillRectangle(68,320,1540,840,720);
+            const auto inspect = [&]() {
+                auto src=frame.P010Source(); src.range=AnalysisLumaRange::Limited;
+                ActivePictureEvidence e;
+                e.available=true;
+                e.classification=ActivePictureClassification::BAR_CROP_TRUSTED;
+                e.trustedBounds=e.proposedBounds={68,0,1852,1080,1920,1080,1784.0/1080,
+                    ActivePictureBounds::BarAxes::LEFT_RIGHT};
+                CheckSidePairComposition(src,e);
+                return e.classification;
+            };
+            Assert::IsTrue(inspect()==ActivePictureClassification::BAR_CROP_TRUSTED);
+            frame.FillRectangle(884,40,932,98,720);
+            Assert::IsTrue(inspect()==ActivePictureClassification::PROVISIONAL);
+        }
+
+        TEST_METHOD(StackedPanelGuardPreservesGenuinePillarboxDarkRowsAndText)
+        {
+            for (int kind=0;kind<4;++kind) {
+                P010Frame frame(1920,1080);
+                frame.BlackOutside(68,0,1852,1080);
+                if (kind==1 || kind==2) frame.FillRectangle(68,780,1852,844,64);
+                if (kind==2) {
+                    frame.FillRectangle(68,844,1852,1080,64);
+                    for(int x=360;x<1560;x+=42) frame.FillRectangle(x,900,x+18,970,800);
+                }
+                if (kind==3) frame.FillRectangle(1490,820,1852,1080,64);
+                auto src=frame.P010Source(); src.range=AnalysisLumaRange::Limited;
+                const auto m=ExperimentalAspect::Measure(1920,1080,64,[&](int x,int y,ExperimentalAspect::Pixel& v) {
+                    AnalysisLumaSample p; if(!src.Sample(x,y,p))return false;
+                    v={p.luma,p.chromaU,p.chromaV};return true;
+                },[]{return true;});
+                const auto checked=ExperimentalAspect::EvidenceFromMeasurement(src,m);
+                Assert::IsTrue(checked.classification==ActivePictureClassification::BAR_CROP_TRUSTED);
+                Assert::AreEqual(68,checked.trustedBounds.left);
+                Assert::AreEqual(1852,checked.trustedBounds.right);
+            }
+        }
+
         static void AssertLowCodePictureRetained(const ActivePictureEvidence& evidence)
         {
             // The fixture's actual picture rows are [46, 314). The exact edge
@@ -6684,6 +6851,51 @@ namespace VideoProcessorTest
 			Assert::IsTrue(std::abs(evidence.trustedBounds.bottom - 940) <= 4);
 			Assert::IsTrue(evidence.trustedBounds.aspectRatio > 2.35 &&
 				evidence.trustedBounds.aspectRatio < 2.45);
+		}
+
+		TEST_METHOD(ContinuousDarkRampSupportsFullExtentOnEachRasterEdge)
+		{
+			for (bool row : { true, false })
+			for (bool leading : { true, false })
+			{
+				P010Frame frame(960, 540);
+				const int extent = row ? frame.height : frame.width;
+				for (int depth = 0; depth < 135; ++depth)
+				{
+					const int line = leading ? depth : extent - 1 - depth;
+					const int level = 80 + depth / 5;
+					if (row) frame.FillRectangle(0, line, frame.width, line + 1, level);
+					else frame.FillRectangle(line, 0, line + 1, frame.height, level);
+				}
+				auto source = frame.P010Source();
+				source.range = AnalysisLumaRange::Limited;
+				const auto evidence = ExtractActivePictureEvidence(source);
+				Assert::IsTrue(evidence.classification == ActivePictureClassification::FULL_RASTER_TRUSTED);
+				Assert::AreEqual(0, evidence.trustedBounds.left);
+				Assert::AreEqual(0, evidence.trustedBounds.top);
+				Assert::AreEqual(frame.width, evidence.trustedBounds.right);
+				Assert::AreEqual(frame.height, evidence.trustedBounds.bottom);
+				Assert::IsTrue(evidence.lumaSamples < 5000);
+			}
+		}
+
+		TEST_METHOD(IsolatedRaisedMatteAndDiscontinuousRampCannotProveFullExtent)
+		{
+			for (bool ramp : { false, true })
+			{
+				P010Frame frame(960, 540);
+				for (int depth = 0; depth < 64; ++depth)
+				{
+					const int y = frame.height - 1 - depth;
+					frame.FillRectangle(0, y, frame.width, y + 1, 80 + (ramp ? depth / 6 : 0));
+				}
+				// A narrow mark cannot establish distributed picture across the matte.
+				frame.FillRectangle(466, 482, 490, 514, 500);
+				auto source = frame.P010Source();
+				source.range = AnalysisLumaRange::Limited;
+				const auto evidence = ExtractActivePictureEvidence(source);
+				Assert::IsTrue(evidence.classification == ActivePictureClassification::PROVISIONAL);
+			}
 		}
 
 		TEST_METHOD(SmoothDarkGradientCannotUseMatteRelativeContrastAsABar)

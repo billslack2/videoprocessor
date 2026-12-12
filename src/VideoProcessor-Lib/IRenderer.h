@@ -440,11 +440,9 @@ public:
 		return false;
 	}
 
-	// Direct-present renderers use a display-sync target rather than a
-	// DirectShow sample PTS. The two returned values are milliseconds from the
-	// latest submit to the predicted target and capture to that target. They are
-	// diagnostic only until the renderer schedules against that deadline, and
-	// never include panel processing or scanout latency.
+	// For the same DXGI-observed flip, report milliseconds from Present return
+	// and from capture of the selected source packet to the displayed refresh.
+	// The display's own processing and scanout lie beyond this measurement.
 	virtual bool GetPresentationTargetTiming(double& leadMs,
 		double& captureToTargetMs) const
 	{
