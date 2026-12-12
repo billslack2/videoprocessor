@@ -29,9 +29,6 @@ try {
   $null=New-Item -ItemType Directory -Path $target -Force
   Get-ChildItem -LiteralPath $PortableRoot | Copy-Item -Destination $target -Recurse
   Copy-Item -LiteralPath (Join-Path $target 'VideoProcessor.cfg.example') -Destination (Join-Path $target 'VideoProcessor.cfg')
-  $oldManifest=Get-Content -LiteralPath (Join-Path $target 'INSTALL-MANIFEST.json') -Raw | ConvertFrom-Json
-  $oldManifest.applicationId=$fixture.ApplicationId
-  $oldManifest | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath (Join-Path $target 'INSTALL-MANIFEST.json') -Encoding UTF8
   Add-Content -LiteralPath (Join-Path $target 'VideoProcessor.cfg') -Value '# operator comment preserved by ZIP adoption'
   $sentinels=@{'VideoProcessor.state'='operator state';'config\profile-user.json'='operator profile';'shaders\private.hlsl'='private shader';'luts\private.cube'='private LUT';'logs\operator.log'='operator log'}
   if($preserveExtras){
@@ -50,9 +47,28 @@ try {
   }
   [IO.File]::WriteAllText((Join-Path $target 'config\obsolete-owned.dll'),'old owned binary')
   $releasePath=Join-Path $target 'RELEASE-MANIFEST.json'
-  $release=Get-Content -LiteralPath $releasePath -Raw | ConvertFrom-Json
-  $release.files+= [pscustomobject]@{destination='config/obsolete-owned.dll'}
-  $release | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $releasePath -Encoding UTF8
+  $installedPath=Join-Path $target 'INSTALL-MANIFEST.json'
+  if(Test-Path -LiteralPath $installedPath) {
+   $oldManifest=Get-Content -LiteralPath $installedPath -Raw | ConvertFrom-Json
+   $oldManifest.applicationId=$fixture.ApplicationId
+   $obsoleteHash=(Get-FileHash -LiteralPath (Join-Path $target 'config\obsolete-owned.dll')).Hash
+   $oldManifest.files+= [pscustomobject]@{path='config/obsolete-owned.dll';policy='managed';sha256=$obsoleteHash}
+   $oldManifest | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $installedPath -Encoding UTF8
+  } else {
+   # A legacy inventory describes its binaries; it has no ownership hashes for old text.
+   # The installer may retire known copies and must preserve unknown guide/example bytes.
+   foreach($retired in $payload.cleanupFiles) {
+    $relative=$retired.path.Replace('/','\')
+    $file=Join-Path $target $relative
+    if([IO.Path]::GetExtension($file) -in '.md','.txt','.example' -and (Test-Path -LiteralPath $file -PathType Leaf)) {
+     $hash=(Get-FileHash -LiteralPath $file).Hash
+     if($hash -ne $retired.sha256){$before[$relative]=$hash}
+    }
+   }
+   $release=Get-Content -LiteralPath $releasePath -Raw | ConvertFrom-Json
+   $release.files+= [pscustomobject]@{destination='config/obsolete-owned.dll'}
+   $release | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $releasePath -Encoding UTF8
+  }
   $process=Start-Process -FilePath $fixture.InstallerPath -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',('/DIR="'+$target+'"'),('/LOG="'+(Join-Path $testRoot ('adopt-'+$preserveExtras+'.log'))+'"')) -WindowStyle Hidden -Wait -PassThru
   if($process.ExitCode -ne 0){throw "ZIP adoption failed: $($process.ExitCode); see $testRoot"}
   Assert (-not (Test-Path -LiteralPath (Join-Path $target 'config\obsolete-owned.dll'))) 'ZIP inventory retires obsolete owned DLL'
@@ -61,7 +77,7 @@ try {
   }
   foreach($entry in $payload.cleanupFiles){
    $relative=$entry.path.Replace('/','\')
-   if($sentinels.ContainsKey($relative)){continue}
+   if($before.ContainsKey($relative)){continue}
    if(Test-Path -LiteralPath (Join-Path $target $relative)){throw "Unnecessary ZIP artifact retained: $relative"}
   }
   foreach($directory in @('.vp-installer-backups')+$(if(-not $preserveExtras){@('prerequisites','setup')}else{@()})){
