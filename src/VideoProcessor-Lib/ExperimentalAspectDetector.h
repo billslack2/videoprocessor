@@ -42,6 +42,8 @@ struct Result {
     double unpairedBoundarySupport[4]{}, fullExtentScore=0;
     // Axis indices follow the directional scans (horizontal X, vertical Y).
     bool opposingMatteQualified[2]{}, exteriorPictureConflict[2]{};
+    int dimPictureRowDepth[2]{};
+    bool onlyDimRowConflict=false;
     bool tintedBand[4]{}, tintedRasterEdge[4]{};
     const char* reason="invalid-source";
 };
@@ -108,6 +110,44 @@ bool MeasurePicturePerimeter(int width, int height, int nominalBlack, Read& evid
         perimeter[side].support = double(populated)/lanes;
     }
     return verified && !failed;
+}
+// Test a disputed horizontal strip for dim two-dimensional picture detail.
+// Compare a local left/right gradient on two nearby rows. A lifted level,
+// a straight line, and a caption confined to the middle cannot supply it.
+template<class Read>
+int DimPictureRowDepth(int width, int height, bool bottom, int depth,
+    int nominalBlack, Read& pixel, const bool& failed) {
+    if (depth < 32 || width < 192) return 0;
+    constexpr int lanes = 48;
+    const int offset = (std::max)(1, width / 480);
+    const int rowGap = (std::max)(1, (std::min)(3, depth / 32));
+    std::array<unsigned,lanes> seen{};
+    int texturedRows = 0, firstDepth = 0;
+    for (int band = 0; band < 4 && !failed; ++band) {
+        const int d = (2 * band + 1) * depth / 8;
+        const int y = bottom ? height - 1 - d : d;
+        const int next = bottom ? y - rowGap : y + rowGap;
+        unsigned quarters = 0;
+        int matches = 0;
+        for (int lane = 0; lane < lanes && !failed; ++lane) {
+            const int x = (2 * lane + 1) * width / (2 * lanes);
+            const int left = pixel(x-offset,y), right = pixel(x+offset,y);
+            if (std::abs(right-left) < 12 || (std::max)(left,right) > nominalBlack+MaxMatteElevation) continue;
+            const int nextLeft = pixel(x-offset,next), nextRight = pixel(x+offset,next);
+            if ((std::max)(nextLeft,nextRight) > nominalBlack+MaxMatteElevation ||
+                (right>left ? nextRight-nextLeft : nextLeft-nextRight) < 12) continue;
+            ++seen[lane];
+            ++matches;
+            quarters |= 1u << (4 * lane / lanes);
+        }
+        if (matches >= 4 && (quarters & 9) == 9 && (quarters & 6)) {
+            if (!texturedRows) firstDepth = d + rowGap + 1;
+            ++texturedRows;
+        }
+    }
+    // A stationary lateral pattern painted on a matte repeats at every depth.
+    const auto varying = std::count_if(seen.begin(),seen.end(),[](unsigned n){return n > 0 && n < 4;});
+    return !failed && texturedRows >= 3 && varying >= 4 ? firstDepth : 0;
 }
 // Coarse profiles retain alternatives until opposing edges are considered together.
 // Filtering is parallel to the edge; final coordinates come from native pixels.
@@ -403,7 +443,7 @@ Result Measure(int width,int height,int nominalBlack,Read read,Allow allow,
             // Compare depths on the same lane so brightness changes along
             // a raised matte do not count as picture. Require variation on
             // several lanes to tolerate isolated overlays in genuine bars.
-            int texturedLanes=0, slopingLanes=0;
+            int texturedLanes=0, slopingLanes=0, varyingLanes=0;
             MatteChromaVotes bandColor;
             std::array<MatteChromaVotes,9> laneColors{};
             int consistentLanes = 0;
@@ -425,6 +465,7 @@ Result Measure(int width,int height,int nominalBlack,Read read,Allow allow,
                 }
                 if(std::abs(levels[3]-levels[0])>=6)++slopingLanes;
                 std::sort(levels.begin(),levels.end());
+                if(levels[3]-levels[0]>=16)++varyingLanes;
                 if(levels[2]-levels[0]>=48||levels[3]-levels[1]>=48)++texturedLanes;
             }
             int raisedDetail=0, colored=0, bright=0, quiet=0;
@@ -468,6 +509,9 @@ Result Measure(int width,int height,int nominalBlack,Read read,Allow allow,
             }
             distributedPicture[axis+2*k]=out.tintedBand[axis+2*k] || structuredRaised || colored>=3 || texturedLanes>=3;
             conflict=conflict || bright>=3 || distributedPicture[axis+2*k];
+            if (axis == 1 && varyingLanes >= 3) {
+                out.dimPictureRowDepth[k]=DimPictureRowDepth(width,height,k!=0,edge.depth,nominalBlack,pixel,failed);
+            }
             matteSides[k]=quiet>=3 && edge.support>=7.0/9;
         }
         int agreeing=0, mismatched=0;
@@ -476,7 +520,9 @@ Result Measure(int width,int height,int nominalBlack,Read read,Allow allow,
             if(difference<=32)++agreeing;
             if(difference>MaxOpposingMatteDifference)++mismatched;
         }
-        if(conflict || mismatched>=3){
+        const bool dimRows = axis==1 && (out.dimPictureRowDepth[0] || out.dimPictureRowDepth[1]);
+        if (dimRows) out.onlyDimRowConflict=!conflict && mismatched<3;
+        if(conflict || dimRows || mismatched>=3){
             accepted[axis]=false;out.acceptedPairAttempt[axis]=0;
             out.exteriorPictureConflict[axis]=true;exteriorConflict=true;
         }else if(matteSides[0] && matteSides[1]){

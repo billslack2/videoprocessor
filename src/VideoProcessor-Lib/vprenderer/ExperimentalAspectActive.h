@@ -204,6 +204,9 @@ inline ActivePictureEvidence CurrentFallback(const AnalysisLumaSource& source,co
             const ActivePictureEdgeEvidence& last) {
             if (contradictsMatte(first, last)) return true;
             if (!result.complete || !result.exteriorPictureConflict[axis]) return false;
+            if (axis == 1 && result.onlyDimRowConflict)
+                return (result.dimPictureRowDepth[0] && first.barPixels >= result.dimPictureRowDepth[0]) ||
+                    (result.dimPictureRowDepth[1] && last.barPixels >= result.dimPictureRowDepth[1]);
             if (!result.tintedBand[axis] && !result.tintedBand[axis + 2]) return true;
             return !first.trusted || !last.trusted ||
                 first.barPixels > result.edges[axis].depth / 8 ||
@@ -244,6 +247,10 @@ inline ActivePictureEvidence CurrentFallback(const AnalysisLumaSource& source,co
             if (vertical && evidence.top.trusted && evidence.bottom.trusted)
                 evidence.axisEvidence.vertical.colorInsideBarPair = confirmInnerColor(1, b.top, b.bottom, b.left, b.right);
         }
+    }
+    if (result.complete && evidence.available) {
+        evidence.axisEvidence.dimPictureTopDepth=result.dimPictureRowDepth[0];
+        evidence.axisEvidence.dimPictureBottomDepth=result.dimPictureRowDepth[1];
     }
     return evidence;
 }

@@ -309,6 +309,26 @@ namespace VideoProcessorTest
             }
         }
 
+        TEST_METHOD(CurrentDimRowsWithdrawOnlyAnAcceptedPairThatActuallyCutsThoseRows)
+        {
+            for (bool bottom : {false,true}) for (const auto& base : {ScopeBounds(),ImaxBounds(),FourByThreeBounds()}) {
+                ActivePictureTransitionModel model;
+                ActivePictureTransitionDecision settled;
+                for (unsigned n=1;n<=8;++n) settled=Observe(model,base,n);
+                Assert::IsTrue(settled.stable);
+                ActivePictureBounds raster{0,0,3840,2160,3840,2160,3840.0/2160};
+                ActivePictureObservation current{raster,9,true,ActivePictureClassification::PROVISIONAL,60.0};
+                current.transitionDeferred=true;
+                if (bottom) current.axisEvidence.dimPictureBottomDepth=110;
+                else current.axisEvidence.dimPictureTopDepth=110;
+                const auto decision=model.Observe(current);
+                const bool excludesRows=base.top>=110;
+                Assert::IsTrue(decision.withdrewInvalidMatte==excludesRows);
+                Assert::IsTrue(decision.stable!=excludesRows);
+                Assert::IsFalse(decision.publish);
+            }
+        }
+
         TEST_METHOD(MixedAxisOscillationWithdrawsAuthorityUntilCurrentEvidenceSettles)
         {
             const auto bars=ActivePictureClassification::BAR_CROP_TRUSTED;

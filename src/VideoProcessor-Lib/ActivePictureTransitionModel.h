@@ -260,6 +260,7 @@ struct ActivePictureAxisEvidenceSet
 	bool operator==(const ActivePictureAxisEvidenceSet& other) const
 	{
 		return horizontal == other.horizontal && vertical == other.vertical &&
+            dimPictureTopDepth == other.dimPictureTopDepth && dimPictureBottomDepth == other.dimPictureBottomDepth &&
 			measuredMatteBounds.SameRectangleAndAxes(other.measuredMatteBounds) &&
 			sidePictureWidth == other.sidePictureWidth && sidePictureHeight == other.sidePictureHeight &&
 			sidePictureTop == other.sidePictureTop && sidePictureBottom == other.sidePictureBottom &&

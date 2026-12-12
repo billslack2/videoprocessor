@@ -221,6 +221,11 @@ struct SubtitleConfirmationTrace
 
 struct SubtitleBoxPreview
 {
+    static const SubtitleBoxPreview& Empty() {
+        static const SubtitleBoxPreview empty;
+        return empty;
+    }
+
     SubtitleConfirmationTrace confirmationTrace;
     SubtitleBoxObservation current;
     SubtitleBoxResult text;
@@ -2303,11 +2308,10 @@ namespace SubtitleBoxLookahead
         return true;
     }
 
-    inline SubtitleBoxPreview Resolve(const SubtitleBoxObservation* frames, size_t count,
+    inline void ResolveFresh(SubtitleBoxPreview& result, const SubtitleBoxObservation* frames, size_t count,
         uint64_t policy, uint64_t continuity, const char* traceSite = nullptr)
     {
-        SubtitleBoxPreview result;
-        if (!frames || !count) return result;
+        if (!frames || !count) return;
         auto* trace = traceSite && frames[0].text.lineCount == 2 ? &result.confirmationTrace : nullptr;
         if (trace) {
             trace->site = traceSite;
@@ -2316,7 +2320,7 @@ namespace SubtitleBoxLookahead
             trace->ownedCount = count;
         }
         result.current=frames[0];result.policyGeneration=policy;result.continuityGeneration=continuity;
-        if (!frames[0].analyzed) return result;
+        if (!frames[0].analyzed) return;
         result.available = true; result.current = frames[0]; result.text = frames[0].text;
         result.policyGeneration = policy; result.continuityGeneration = continuity;
         // Queued but unfinished analysis is unknown. It cannot veto a clear
@@ -2347,7 +2351,7 @@ namespace SubtitleBoxLookahead
         result.futureAvailable = count > 1;
         result.followingCount=static_cast<unsigned>((std::min)(count-1,result.following.size()));
         for (unsigned i=0;i<result.followingCount;++i) result.following[i]=frames[i+1];
-        if (!HasSubtitleGeometry(frames[0]) || !frames[0].text.detected || frames[0].text.workLimit) { result.text = {}; return result; }
+        if (!HasSubtitleGeometry(frames[0]) || !frames[0].text.detected || frames[0].text.workLimit) { result.text = {}; return; }
         result.matchingFrames = 1;
         for (size_t i = 1; i < (std::min)(count,MaxFrames); ++i)
         {
@@ -2369,7 +2373,7 @@ namespace SubtitleBoxLookahead
                     pair->matched=2;
                     trace->support=trace->required=2;
                 }
-                return result;
+                return;
             }
             // Crowded grouping (three or more
             // candidate rows) requires two independently matching rows and the bar anchor.
@@ -2530,7 +2534,7 @@ namespace SubtitleBoxLookahead
         // In the crowded-grouping path the current frame is authoritative
         // after per-row pruning. The legacy whole-box future union would
         // reintroduce the very transient row this gate removed.
-        if(frames[0].text.lineCount>=3) return result;
+        if(frames[0].text.lineCount>=3) return;
         for (size_t i = 1; i < result.matchingFrames; ++i)
         {
             const auto& next = frames[i];
@@ -2612,6 +2616,22 @@ namespace SubtitleBoxLookahead
                 result.text.signature = next.text.signature;
             }
         }
+    }
+
+    // Input observations must be distinct from the destination. Render callers
+    // reuse their frame workspace instead of reserving a full preview per call.
+    inline void ResolveInto(SubtitleBoxPreview& result, const SubtitleBoxObservation* frames, size_t count,
+        uint64_t policy, uint64_t continuity, const char* traceSite = nullptr)
+    {
+        result=SubtitleBoxPreview::Empty();
+        ResolveFresh(result,frames,count,policy,continuity,traceSite);
+    }
+
+    inline SubtitleBoxPreview Resolve(const SubtitleBoxObservation* frames, size_t count,
+        uint64_t policy, uint64_t continuity, const char* traceSite = nullptr)
+    {
+        SubtitleBoxPreview result;
+        ResolveFresh(result,frames,count,policy,continuity,traceSite);
         return result;
     }
 

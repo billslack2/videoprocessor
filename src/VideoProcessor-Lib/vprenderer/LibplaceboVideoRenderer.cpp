@@ -14228,7 +14228,7 @@ struct LibplaceboVideoRenderer::Impl
                     localBoundaryContinuityGeneration,activeSettings.subtitleNearBarDistance,
                     activeSettings.subtitleDetectionOptimization,activeSettings.subtitleScriptHint,
                     shared,preparedQueued,{},false,!repeatedTemporalOutput);
-                earlySubtitlePreview=SubtitleBoxLookahead::Resolve(&observed,1,
+                SubtitleBoxLookahead::ResolveInto(earlySubtitlePreview,&observed,1,
                     localBoundaryPolicyGeneration,localBoundaryContinuityGeneration,
                     DebugLog::IsEnhancedLoggingEnabled() ? "early-current" : nullptr);
                 if (earlySubtitlePreview.available) subtitlePreview=&earlySubtitlePreview;
@@ -15367,7 +15367,7 @@ struct LibplaceboVideoRenderer::Impl
                 if (SubtitleBoxLookahead::UsePublishedPictureCaption(observed, subtitleSharedPicture,
                     analysisSource, subtitleIdentity, localBoundaryPolicyGeneration,
                     localBoundaryContinuityGeneration, activeSettings.subtitleScriptHint,&alternateOutcome)) {
-                    reboundPreview = SubtitleBoxLookahead::Resolve(&observed, 1,
+                    SubtitleBoxLookahead::ResolveInto(reboundPreview,&observed, 1,
                         localBoundaryPolicyGeneration, localBoundaryContinuityGeneration,
                         DebugLog::IsEnhancedLoggingEnabled() ? "published-picture" : nullptr);
                     subtitlePreview = &reboundPreview;
@@ -15411,7 +15411,7 @@ struct LibplaceboVideoRenderer::Impl
                         observed,localBoundaryContinuityGeneration,subtitleBacklogRetirementOnly)) {
                     // Resolve only CURRENT evidence; discarded-epoch future
                     // votes must never survive with the independent pixels.
-                    reboundPreview=SubtitleBoxLookahead::Resolve(&observed,1,
+                    SubtitleBoxLookahead::ResolveInto(reboundPreview,&observed,1,
                         subtitlePreview->policyGeneration,localBoundaryContinuityGeneration,
                         DebugLog::IsEnhancedLoggingEnabled() ? "continuity-rebind" : nullptr);
                     subtitlePreview=&reboundPreview;
@@ -15449,7 +15449,7 @@ struct LibplaceboVideoRenderer::Impl
                         activeSettings.subtitleDetectionOptimization,activeSettings.subtitleScriptHint,subtitleSharedPicture,
                         preparedQueued,{},subtitleBacklogRetirementOnly,!repeatedTemporalOutput,
                         publishedCaptionEligible ? &analysisSource : nullptr,nativeReconstruction?nlsGeometryGeneration:0);
-                    livePreview = SubtitleBoxLookahead::Resolve(&observed, 1,
+                    SubtitleBoxLookahead::ResolveInto(livePreview,&observed, 1,
                         localBoundaryPolicyGeneration, localBoundaryContinuityGeneration,
                         DebugLog::IsEnhancedLoggingEnabled() ? "live-current" : nullptr);
                     livePreview.newScanMs = 0;
@@ -15469,7 +15469,7 @@ struct LibplaceboVideoRenderer::Impl
             for(unsigned i=0;i<currentSubtitlePreview.followingCount;++i)
                 if(!currentSubtitlePreview.following[i].sharedPicture.Matches(subtitleSharedPicture)) {
                     const auto current=currentSubtitlePreview.current;
-                    currentSubtitlePreview=SubtitleBoxLookahead::Resolve(&current,1,
+                    SubtitleBoxLookahead::ResolveInto(currentSubtitlePreview,&current,1,
                         localBoundaryPolicyGeneration,localBoundaryContinuityGeneration,
                         DebugLog::IsEnhancedLoggingEnabled() ? "shared-picture-trim" : nullptr);
                     break;
@@ -28276,7 +28276,7 @@ void LibplaceboVideoRenderer::RenderLoop()
                         SubtitleBoxLookahead::RebindCompletedIndependentScanAfterBacklog(
                             observed,m_impl->localBoundaryContinuityGeneration,
                             subtitleBacklogRetirementOnly))
-                        subtitlePreview=SubtitleBoxLookahead::Resolve(&observed,1,
+                        SubtitleBoxLookahead::ResolveInto(subtitlePreview,&observed,1,
                             subtitlePreview.policyGeneration,m_impl->localBoundaryContinuityGeneration,
                             DebugLog::IsEnhancedLoggingEnabled() ? "backlog-rebind" : nullptr);
                 }

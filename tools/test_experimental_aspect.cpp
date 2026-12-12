@@ -134,7 +134,40 @@ static void CheckNearBlackPerimeter() {
     }
 }
 
+static void CheckDimPictureOutsideShelf() {
+    constexpr int width=3840, height=2160;
+    for (int black : {0,64}) for (bool bottom : {false,true}) {
+        for (int layout=0; layout<4; ++layout) {
+            const auto result=Measure(width,height,black,[&](int x,int y,Pixel& p) {
+                const int d=bottom ? height-1-y : y;
+                int luma=black;
+                if (d>=158 && d<height-146) luma+=300;
+                if (d<158) {
+                    // Equally dark strips: lifted matte, static lateral pattern,
+                    // localized overlay, or distributed two-dimensional picture.
+                    const bool moves=layout>=2;
+                    const int band=d/32;
+                    int detail=(x+(moves ? band*7 : 0))/(moves ? 23+band : 23);
+                    if (layout && (layout!=2 || (x>width/3 && x<2*width/3)))
+                        luma+=8+20*(detail%2);
+                    else luma+=8;
+                }
+                p={luma,512,512};return true;
+            },[]{return true;});
+            if (layout==3) {
+                check(result.complete && result.kind!=Kind::Bars && result.dimPictureRowDepth[bottom?1:0]>0,
+                    "dim spatial detail outside an interior shelf vetoes its horizontal crop");
+            } else {
+                check(result.complete && result.kind==Kind::Bars && result.top==(bottom?146:158) &&
+                    result.bottom==height-(bottom?158:146),
+                    "uniform lift, stationary lateral texture and a localized overlay preserve real matte");
+            }
+        }
+    }
+}
+
 int main(){
+ CheckDimPictureOutsideShelf();
  CheckNearBlackPerimeter();
  CheckDarkPictureEntry();
  CheckInsetGraphicMargins();
