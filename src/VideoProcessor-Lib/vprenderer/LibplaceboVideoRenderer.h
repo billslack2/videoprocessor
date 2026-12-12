@@ -220,7 +220,7 @@ private:
 	};
 
 	void RenderLoop();
-    void AdvancePlanarTransfer();
+    bool AdvancePlanarTransfer(bool afterSlot);
     bool PrepareEarlyPlanarUpload(double remainingMs);
     struct CaptureHandoff {
         uint64_t generation = 0, epoch = 0;

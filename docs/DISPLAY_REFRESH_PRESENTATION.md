@@ -257,6 +257,24 @@ coincidences on those submissions. `long_submits`, skipped sources, repeated
 sources and Windows display intervals answer separate questions. Use settled
 windows for playback comparisons and inspect startup separately.
 
+Each offer checks up to three staging pairs. Only a GPU-busy result permits
+trying another pair. If the pool or worker is busy, or conversion is still
+pending, the render thread can try once more after its normal DXGI wait.
+It takes a fresh snapshot and protects a job for the current source while
+checking the successor. Neither pass can wait for the worker or introduce
+an extra frame of lead.
+
+`busy_pairs` counts individual busy results. `map_miss` counts passes where
+all pairs were busy. `alternate_maps` counts successful maps after skipping
+a busy pair. `retry_offers` counts successor jobs accepted on the second
+pass, and `after_slot` counts copies issued for the current head there.
+Worker windows and submission windows have independent boundaries. A retry
+can succeed after a miss, and an accepted job can still miss its deadline.
+Use the incident row's `transfer_reason` to distinguish a busy pool, busy
+worker, unfinished copy, failed map or no recorded offer for that source.
+The status tool weights callback-to-submit time by valid source samples.
+Compare it alongside queue occupancy and Windows display timing.
+
 For the isolated handoff probe, compile `tools/benchmark_d3d11_planar_stage.cpp`
 from an x64 v143 developer prompt using `cl /O2 /MD /EHsc /std:c++17 /DNOMINMAX
 /I src/VideoProcessor-Lib tools/benchmark_d3d11_planar_stage.cpp /link d3d11.lib`.

@@ -78,6 +78,27 @@ static void Run(ID3D11Device* dev,ID3D11DeviceContext* ctx,int w,int h,int ch,in
     auto wrong=get(1); wrong.owner=src[2];
     Check(!stage.Issue(wrong),"wrong owner");
     Verify(dev,ctx,stage,get(1),w,h,ch);
+    // Simulate a conversion unavailable before admission and ready at the
+    // existing slot. A duplicate offer cannot discard a pending current job.
+    const auto head=get(800), next=get(801);
+    Check(stage.Advance({}, {}, false),"missing conversion did not request a retry");
+    Check(!stage.Advance({}, head, true),"retry requested another pass");
+    Check(stage.stats.retryOffered==1 && stage.stats.retries==1,"retry missing");
+    const auto staleBefore=stage.stats.stale;
+    until=Clock::now()+std::chrono::seconds(2);
+    while(!stage.Resident(head)) {
+        stage.Advance(head,next,false);
+        Check(Clock::now()<until,"head discarded during successor offer");
+        Sleep(1);
+    }
+    Check(stage.stats.stale==staleBefore,"current source lost");
+    Verify(dev,ctx,stage,head,w,h,ch);
+    Check(!stage.Advance(head,next,false),"duplicate offer scheduled a retry");
+    while(!stage.Issue(next)) {
+        Check(Clock::now()<until,"successor handoff"); Sleep(1);
+    }
+    Verify(dev,ctx,stage,next,w,h,ch);
+    Check(!stage.Issue(head),"replayed prior source");
     std::vector<double> upload,issue,offer,combined;
     int misses=0, warmupMisses=0;
     printf("%dx%d chroma_rows=%d\n",w,h,ch);

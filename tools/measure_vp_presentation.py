@@ -72,6 +72,9 @@ def status(path, seconds):
     explained = total("over_budget_within_after_queue_wait")
     raw = total("over_budget")
     intervals = total("display_intervals")
+    samples = total("callback_samples")
+    mean_age = (sum(float(w["callback_to_submit_sum_ms"]) for w in recent) / samples
+                if samples and all("callback_to_submit_sum_ms" in w for w in recent) else None)
     return dict(last_window_end=last["end"], windows=len(recent), covered_ms=elapsed,
                 generation=int(last["generation"]), epoch=int(last["epoch"]), last_source=int(last["source"]),
                 last_target_hz=float(last["target_hz"]) if "target_hz" in last else None,
@@ -83,6 +86,7 @@ def status(path, seconds):
                 slot_excluding_eligibility_peak_ms=peak("slot_excluding_eligibility_peak_ms"),
                 eligibility_peak_ms=peak("eligibility_peak_ms"), submit_gap_peak_ms=peak("submit_gap_peak_ms"),
                 swap_peak_ms=peak("swap_peak_ms"), callback_to_submit_peak_ms=peak("callback_to_submit_peak_ms"),
+                callback_samples=samples, callback_to_submit_mean_ms=mean_age,
                 long_submits=total("long_submits"), transfer_hits=total("transfer_hits"),
                 transfer_fallbacks=total("transfer_fallbacks"),
                 fallback_long_submits=total("fallback_long_submits"),

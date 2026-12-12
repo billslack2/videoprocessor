@@ -70,6 +70,7 @@ class PresentationTests(unittest.TestCase):
             now = line(epoch=4, over_budget=3, over_budget_within_after_queue_wait=2,
                        slot_excluding_eligibility_peak_ms=17, display_intervals=0, longest_refreshes=0,
                        transfer_hits=4, transfer_fallbacks=2, fallback_cpu_peak_ms=3.5,
+                       callback_samples=6, callback_to_submit_sum_ms=315.0,
                        long_submits=1, fallback_long_submits=1, fallback_over_budget=0)
             log.write_text(line() + line(epoch=4, first_submit_qpc=5999) + now * 3 + line().rstrip())
             result = status(log, 10)
@@ -80,6 +81,8 @@ class PresentationTests(unittest.TestCase):
             self.assertEqual(result["still_over_budget"], 2)
             self.assertEqual(result["slot_excluding_eligibility_peak_ms"], 17)
             self.assertIsNone(result["longest_refreshes"])
+            self.assertEqual(result["callback_samples"], 12)
+            self.assertEqual(result["callback_to_submit_mean_ms"], 52.5)
             self.assertEqual(result["transfer_hits"], 8)
             self.assertEqual(result["transfer_fallbacks"], 4)
             self.assertEqual(result["fallback_cpu_peak_ms"], 3.5)
@@ -92,6 +95,7 @@ class PresentationTests(unittest.TestCase):
             self.assertEqual(result["over_budget"], 7)
             self.assertIsNone(result["still_over_budget"])
             self.assertIsNone(result["transfer_fallbacks"])
+            self.assertIsNone(result["callback_to_submit_mean_ms"])
             self.assertIsNone(result["display_intervals"])
             log.write_text(legacy * 3 + "stamp | VP async flip partial: reason=epoch\n")
             with self.assertRaises(ValueError):

@@ -2,6 +2,7 @@
 #include "CppUnitTest.h"
 
 #include <vprenderer/AlphaQueuePolicy.h>
+#include <vprenderer/D3D11PlanarStage.h>
 #include <vprenderer/AlphaRecoveryHistory.h>
 #include <vprenderer/DisplayVsyncClock.h>
 #include <vprenderer/AlphaConversionTimingWindow.h>
@@ -16,6 +17,52 @@ namespace Tests
 	TEST_CLASS(AlphaQueuePolicyTests)
 	{
 	public:
+        TEST_METHOD(PlanarMapSkipsBusyPairAndRotatesFromTheSuccessfulOne)
+        {
+            using Stage=D3D11PlanarStage;
+            size_t cursor=Stage::PoolSize-1;
+            size_t probes=0;
+            HRESULT hr=Stage::MapAvailable(cursor,[&](size_t i) {
+                ++probes;
+                return i==0 ? S_OK : DXGI_ERROR_WAS_STILL_DRAWING;
+            });
+            Assert::IsTrue(hr==S_OK && cursor==1 && probes==2);
+            hr=Stage::MapAvailable(cursor,[&](size_t i) {
+                ++probes;
+                return i==1 ? S_OK : E_FAIL;
+            });
+            Assert::IsTrue(hr==S_OK && cursor==2 && probes==3);
+        }
+
+        TEST_METHOD(PlanarMapAllBusyHasOneBoundedPassAndCanRecoverAfterCredit)
+        {
+            using Stage=D3D11PlanarStage;
+            size_t cursor=1;
+            unsigned visited=0;
+            auto hr=Stage::MapAvailable(cursor,[&](size_t index) {
+                const unsigned bit=1u<<index;
+                Assert::IsTrue((visited&bit)==0);
+                visited|=bit;
+                return DXGI_ERROR_WAS_STILL_DRAWING;
+            });
+            Assert::IsTrue(hr==DXGI_ERROR_WAS_STILL_DRAWING && cursor==1);
+            Assert::IsTrue(visited==(1u<<Stage::PoolSize)-1);
+            hr=Stage::MapAvailable(cursor,[](size_t i) {
+                return i==1 ? S_OK : E_FAIL;
+            });
+            Assert::IsTrue(hr==S_OK && cursor==2);
+        }
+
+        TEST_METHOD(PlanarMapStopsImmediatelyOnDeviceFailure)
+        {
+            size_t cursor=0, probes=0;
+            auto hr=D3D11PlanarStage::MapAvailable(cursor,[&](size_t) {
+                ++probes;
+                return probes==1 ? DXGI_ERROR_WAS_STILL_DRAWING : DXGI_ERROR_DEVICE_REMOVED;
+            });
+            Assert::IsTrue(hr==DXGI_ERROR_DEVICE_REMOVED && probes==2 && cursor==0);
+        }
+
 		TEST_METHOD(ConversionTimingWindowReportsWorkerCostAndExpiresOldFrames)
 		{
 			AlphaConversionTimingWindow timing;

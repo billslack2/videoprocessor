@@ -19,6 +19,7 @@ public:
         double preparation=-1, upload=-1, render=-1;
         double eligibility=-1, resume=-1;
         bool transferHit=false, transferFallback=false;
+        const char* transferMiss="none"; // static reason, never a source reference
         // Subset of the raw over-budget counter only. Count neither lock
         // contention nor time to wake after becoming eligible as queue wait.
         double WithoutQueueWait(double work) const
