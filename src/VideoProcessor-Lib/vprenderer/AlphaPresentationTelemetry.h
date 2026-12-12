@@ -46,6 +46,7 @@ struct AlphaPreviewQueueState
 
 struct AlphaPreRenderTimings
 {
+	int64_t previewSlotReadyQpc = 0;
 	double previewWaitMs = 0.0;
 	uint64_t previewSource = 0;
 	double previewLockMs = 0.0;

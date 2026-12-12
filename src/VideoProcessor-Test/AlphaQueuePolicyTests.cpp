@@ -668,6 +668,9 @@ namespace Tests
             const double period=1000.0/59.941;
             Assert::IsFalse(s.WithinBudgetWithoutQueueWait(17.1,period));
             s.previewWait=11.419; s.eligibility=11.411; s.resume=0.007;
+            Assert::AreEqual(5.689,s.WithoutQueueWait(17.1),0.00001);
+            Assert::AreEqual(22.769,s.WithoutQueueWait(34.180),0.00001);
+            Assert::AreEqual(10.0,s.WithoutQueueWait(10.0),0.00001);
             Assert::IsTrue(s.WithinBudgetWithoutQueueWait(17.1,period));
             Assert::IsFalse(s.WithinBudgetWithoutQueueWait(34.180,period));
             Assert::IsFalse(s.WithinBudgetWithoutQueueWait(15.0,period));

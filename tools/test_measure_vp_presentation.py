@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from measure_vp_presentation import measure, pair, read_trace, windows
+from measure_vp_presentation import measure, pair, read_trace, status, windows
 
 
 def window(**changes):
@@ -46,6 +46,47 @@ class PresentationTests(unittest.TestCase):
         holds = [e for e in result["first_events"] if "long_display" in e["flags"]]
         self.assertEqual([e["previous_displayed"]["input"] for e in holds], [41, 44])
         self.assertEqual(result["first_events"][-1]["display_ms"], 16.7202)
+
+    def test_latency_excludes_missing_values_and_discards(self):
+        rows = sample()
+        for row, delay in zip(rows[0xab], (20, 999, 30, 0, 21, "nan")):
+            row["msUntilDisplayed"] = delay
+        result = measure(rows, pair(rows, [window()], 9))
+        self.assertEqual(result["present_to_display_samples"], 3)
+        self.assertEqual(result["present_to_display_median_ms"], 21)
+        self.assertEqual(result["present_to_display_peak_ms"], 30)
+
+    def test_status_uses_only_current_settled_epoch_and_has_no_false_zero(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "vp.log"
+            def line(**changes):
+                w = window(window_ms=5000, fifo_after="3..3", over_budget=9)
+                w.update(changes)
+                return "2026-12-12 12:00:00 | VP async flip window: " + " ".join(
+                    f"{k}={v}" for k, v in w.items()) + "\n"
+            log.write_text(line() + line(epoch=4, first_submit_qpc=5999))
+            with self.assertRaises(ValueError):
+                status(log, 10)
+            now = line(epoch=4, over_budget=3, over_budget_within_after_queue_wait=2,
+                       slot_excluding_eligibility_peak_ms=17, display_intervals=0, longest_refreshes=0)
+            log.write_text(line() + line(epoch=4, first_submit_qpc=5999) + now * 3 + line().rstrip())
+            result = status(log, 10)
+            self.assertEqual(result["covered_ms"], 10000)
+            self.assertAlmostEqual(result["last_target_hz"], 59.941)
+            with self.assertRaises(ValueError):
+                status(log, 0)
+            self.assertEqual(result["still_over_budget"], 2)
+            self.assertEqual(result["slot_excluding_eligibility_peak_ms"], 17)
+            self.assertIsNone(result["longest_refreshes"])
+            legacy = "stamp | VP async flip window: generation=1 epoch=3 window_ms=5000 source=123 fifo_after=3..3 over_budget=7\n"
+            log.write_text(legacy * 3)
+            result = status(log, 30)
+            self.assertEqual(result["over_budget"], 7)
+            self.assertIsNone(result["still_over_budget"])
+            self.assertIsNone(result["display_intervals"])
+            log.write_text(legacy * 3 + "stamp | VP async flip partial: reason=epoch\n")
+            with self.assertRaises(ValueError):
+                status(log, 30)
 
     def test_no_identity_when_order_is_ambiguous(self):
         rows = sample()

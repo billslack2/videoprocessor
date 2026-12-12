@@ -20,10 +20,14 @@ public:
         double eligibility=-1, resume=-1;
         // Subset of the raw over-budget counter only. Count neither lock
         // contention nor time to wake after becoming eligible as queue wait.
+        double WithoutQueueWait(double work) const
+        {
+            return eligibility > 0 && eligibility <= previewWait && previewWait <= work
+                ? work - eligibility : work;
+        }
         bool WithinBudgetWithoutQueueWait(double work, double budget) const
         {
-            return budget > 0 && work > budget && eligibility > 0 &&
-                eligibility <= previewWait && previewWait <= work && work-eligibility <= budget;
+            return budget > 0 && work > budget && WithoutQueueWait(work) <= budget;
         }
     };
     struct Row {

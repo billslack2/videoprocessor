@@ -4702,6 +4702,7 @@ struct LibplaceboVideoRenderer::Impl
         bool hadWindowStats=false;
         size_t low=SIZE_MAX, high=0;
         double maxSlotWait=0, maxPresent=0, maxWork=0, maxAge=0, maxGap=0, maxSourceGap=0;
+        double maxWorkWithoutQueueWait=0, maxEligibility=0;
         uint64_t overBudget=0, withinBudgetWithoutQueueWait=0, softwareWaits=0, avoidedWaits=0;
         uint64_t captureHolds=0;
         double captureHoldPeak=0;
@@ -4839,11 +4840,15 @@ struct LibplaceboVideoRenderer::Impl
         recoveryHistory.Push(row, LogRecoveryRow);
         const double budget = sample.expectedDisplayHz > 0 ? 1000.0/sample.expectedDisplayHz : 0;
         const bool skippedSource = !row.repeat && w.lastSource && row.source > w.lastSource + 1;
+        // Ordinary source waits must not consume the incident throttle and hide
+        // a later missed submission. Keep all raw slot durations in the summary.
+        const bool explained = stages.WithinBudgetWithoutQueueWait(work, budget);
         const char* trigger = syncBreak ? "sync_break" : row.bypass ? "slot_bypass" :
-            skippedSource ? "source_gap" : budget > 0 && work > budget ? "over_budget" :
+            skippedSource ? "source_gap" :
             AlphaRecoveryHistory::TraceSubmitGap(gap, budget, MatchedRefreshClockActive(),
                 flipActive && PresentationConfig::MatchedSourceRate(sourceHz, sample.expectedDisplayHz),
-                record.temporalActive, row.repeat) ? "submit_gap" : nullptr;
+                record.temporalActive, row.repeat) ? "submit_gap" :
+            budget > 0 && work > budget && !explained ? "over_budget" : nullptr;
         if (trigger) recoveryHistory.Mark(row.generation,row.serial,now,trigger,false);
         if (!flipActive) {
             w.previousSubmit = record.submitQpc;
@@ -4855,9 +4860,12 @@ struct LibplaceboVideoRenderer::Impl
         w.maxSlotWait = (std::max)(w.maxSlotWait,flipQueue.LastWaitMs());
         w.maxPresent = (std::max)(w.maxPresent,record.swapBlockMs);
         w.maxWork = (std::max)(w.maxWork,work);
+        const double adjusted = stages.WithoutQueueWait(work);
+        w.maxWorkWithoutQueueWait = (std::max)(w.maxWorkWithoutQueueWait, adjusted);
+        w.maxEligibility = (std::max)(w.maxEligibility, work - adjusted);
         if (budget > 0 && work > budget) {
             ++w.overBudget;
-            if (stages.WithinBudgetWithoutQueueWait(work, budget)) ++w.withinBudgetWithoutQueueWait;
+            if (explained) ++w.withinBudgetWithoutQueueWait;
         }
         if (record.cadenceRepeat) {
             ++w.repeats;
@@ -4900,7 +4908,8 @@ struct LibplaceboVideoRenderer::Impl
             (w.lastCallback - w.firstCallback) : 0.0;
         DebugLog::Log("VP async flip window: generation=%llu epoch=%llu window_ms=%llu source=%llu sources=%llu repeats=%llu skipped=%llu nonadvancing=%llu fifo_after=%zu..%zu slot_wait_peak_ms=%.3f slot_to_submit_end_peak_ms=%.3f over_budget=%llu swap_peak_ms=%.3f callback_to_submit_peak_ms=%.3f submit_gap_peak_ms=%.3f source_gap_peak_ms=%.3f two_refresh=%lld slot_failures_total=%llu busy_retries_total=%llu software_sleeps=%llu sleep_peak_ms=%.3f avoided_sleeps=%llu avoided_peak_ms=%.3f pending_est=%d..%d sync_hz=%.6f source_hz=%.6f sync_span_s=%.2f stats_status=%s target_hz=%.6f dxgi_diagnostic_only=1 capture_holds=%llu capture_peak_ms=%.3f render_ahead=%llu handoff_wait_peak_ms=%.3f handoff_late_peak_ms=%.3f"
             " display_intervals=%llu longest_refreshes=%u held_present=%u held_source=%llu"
-            " pid=%lu chain=%p epoch_start_qpc=%lld first_submit_qpc=%lld last_end_qpc=%lld qpc_hz=%lld first_input=%llu over_budget_within_after_queue_wait=%llu temporal=%d",
+            " pid=%lu chain=%p epoch_start_qpc=%lld first_submit_qpc=%lld last_end_qpc=%lld qpc_hz=%lld first_input=%llu over_budget_within_after_queue_wait=%llu"
+            " slot_excluding_eligibility_peak_ms=%.3f eligibility_peak_ms=%.3f temporal=%d",
             w.generation,w.epoch,now-w.start,w.lastSource,w.sources,w.repeats,w.skipped,w.nonadvancing,
             w.sources?w.low:0,w.high,w.maxSlotWait,w.maxWork,w.overBudget,w.maxPresent,w.maxAge,w.maxGap,
             w.maxSourceGap,w.hadWindowStats ? static_cast<long long>(w.refreshGaps) : -1LL,flipQueue.waitFailures,flipQueue.busyRetries,
@@ -4912,7 +4921,9 @@ struct LibplaceboVideoRenderer::Impl
             w.captureHolds,w.captureHoldPeak,renderAheadFrames,handoffWaitPeakMs,handoffLatePeakMs,
             w.displayIntervals,w.longestRefreshes,w.longestPresent,w.longestSource,
             GetCurrentProcessId(),static_cast<void*>(chain),w.epochStartQpc,w.firstSubmitQpc,
-            record.swapEndQpc,sample.qpcFrequency,w.firstInput,w.withinBudgetWithoutQueueWait,int(w.temporal));
+            record.swapEndQpc,sample.qpcFrequency,w.firstInput,w.withinBudgetWithoutQueueWait,
+            w.maxWorkWithoutQueueWait,w.maxEligibility,int(w.temporal));
+        w.maxWorkWithoutQueueWait=w.maxEligibility=0;
         w.firstSubmitQpc=0; w.temporal=false;
         w.withinBudgetWithoutQueueWait=0;
         w.displayIntervals=w.longestSource=0;
@@ -21798,7 +21809,10 @@ releaseDriftBaseRetention =
             AlphaRecoveryHistory::Stages stages{};
             if (!repeatedTemporalOutput && !cadenceRepeat) {
                 stages.previewWait = preRenderTimings.previewWaitMs;
-                if (preRenderTimings.previewSource == sourceSequence) {
+                // A later slot (e.g. after an output change) did not include this wait.
+                if (preRenderTimings.previewSource == sourceSequence &&
+                    preRenderTimings.previewSlotReadyQpc > 0 &&
+                    preRenderTimings.previewSlotReadyQpc == flipQueue.ReadyAt()) {
                     stages.eligibility = preRenderTimings.previewEligibilityMs;
                     stages.resume = preRenderTimings.previewResumeMs;
                 }
@@ -27497,9 +27511,11 @@ void LibplaceboVideoRenderer::RenderLoop()
 	{
         bool refreshRepeated = false;
         CaptureHandoff handoff{};
+        AlphaPreRenderTimings preRenderTimings;
         {
             std::unique_lock<std::mutex> renderGuard(m_impl->renderMutex);
             if (!WaitForDisplaySlot(renderGuard, 0, &handoff)) break;
+            preRenderTimings.previewSlotReadyQpc = m_impl->flipQueue.ReadyAt();
             auto& output = *m_impl;
             output.RecoverDisplayCadenceLocked();
             // In source-driven mode, keep the configured FIFO reserve even if
@@ -27674,7 +27690,6 @@ void LibplaceboVideoRenderer::RenderLoop()
 		size_t depthSummaryPreparedHead = 0;
 		bool depthSummaryConversionInFlight = false;
 		uint64_t depthSummaryDequeues = 0;
-		AlphaPreRenderTimings preRenderTimings;
 		double previewWaitMs = 0.0;
 		double dequeueWaitMs = 0.0;
 		double lookaheadMs = 0.0;

@@ -147,6 +147,14 @@ The renderer only counts adjacent, uniquely attributed DXGI display samples on
 a verified output. A value of `two_refresh=-1` means unavailable. On a shared
 desktop use the external tool below. It runs separately and never steers playback.
 
+Read the latest settled VP summaries without starting a trace with
+`python tools/measure_vp_presentation.py --status --seconds 60`. The report
+covers whole windows within the latest playback epoch. Check `last_window_end`
+for freshness and `covered_ms` for the actual duration. Older logs lack exact
+timing boundaries, so the tool skips ten seconds of summaries on those builds.
+Null display readings indicate missing evidence. The source FIFO count is
+measured after dequeue. It cannot tell how many frames are pending in Windows.
+
 With Python 3 and Intel PresentMon CLI 2.6.1, run either command from this checkout
 after VP has logged at least one flip window. Use the actual path to the executable.
 The first command captures in a temporary directory and prints a JSON summary.
@@ -175,6 +183,9 @@ This mode provides no VP source identities or automatic warmup filtering.
 - `input` is inferred from submission order only when counts agree and the VP
   window is contiguous, non-temporal and free of skips or repeats. A null
   identity means unknown. The report includes the first 30 relevant events.
+- Present-to-display statistics use only displayed presents with valid positive
+  latency. This measures the delay after the Present call, separate from the
+  interval between display changes and the source's time inside VP.
 - These observations describe Windows display events. Neither source motion nor
   the projector's physical scanout is measured by PresentMon.
 
@@ -202,3 +213,17 @@ refresh after removing the measured time until the same source became eligible
 for dequeue. This wait can include conversion or queue readiness. Lock and
 wake delays remain charged. Unknown eligibility gives no credit. Both counters
 are diagnostic only and retain the original playback decisions.
+
+The queue wait must belong to the same input and reserved DXGI slot.
+`slot_excluding_eligibility_peak_ms` is the maximum after subtracting that
+wait from each individual sample. `eligibility_peak_ms` is the largest
+verified wait and may come from a different frame. The remaining time
+includes scheduling and blocking as well as rendering. An otherwise normal
+slot exceeding budget solely due to verified eligibility time no longer
+uses an incident entry. Genuine submission gaps remain eligible for logging.
+
+Dialog size notifications apply to the operator window. When VP renders into
+a separate fullscreen host, that host supplies its own size notifications.
+A dialog resize must leave fullscreen timing and the output epoch intact.
+Windows display changes still request output negotiation. DirectShow keeps
+its existing notification behavior.

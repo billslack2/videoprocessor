@@ -2,12 +2,13 @@
 
 import argparse
 from bisect import bisect_left, bisect_right
-from collections import Counter
+from collections import Counter, deque
 import csv
 import json
 import math
 from pathlib import Path
 import re
+import statistics
 import subprocess
 import tempfile
 import uuid
@@ -21,6 +22,69 @@ def windows(path):
                 fields = dict(re.findall(r"(\w+)=(\S+)", line))
                 if "temporal" in fields:
                     yield fields
+
+
+def status(path, seconds):
+    """Read the newest uninterrupted set of settled summaries without starting ETW."""
+    if seconds < 1:
+        raise ValueError("A positive duration is required")
+    recent = deque()
+    previous = None
+    warmup_ms = elapsed = 0
+    with path.open(encoding="utf-8", errors="replace") as log:
+        for line in log:
+            if not line.endswith("\n"):
+                continue
+            if "VP build identity: module=host " in line or "VP async flip partial:" in line:
+                recent.clear()
+                previous = None
+            if "VP async flip window:" not in line:
+                continue
+            w = dict(re.findall(r"(\w+)=(\S+)", line))
+            key = tuple(w.get(k) for k in ("pid", "chain", "generation", "epoch", "epoch_start_qpc"))
+            if key != previous:
+                recent.clear()
+                previous = key
+                warmup_ms = elapsed = 0
+            span = int(w["window_ms"])
+            if span <= 0:
+                raise ValueError("Invalid flip window duration")
+            if "first_submit_qpc" in w:
+                hz, origin = int(w["qpc_hz"]), int(w["epoch_start_qpc"])
+                if hz <= 0 or origin <= 0 or int(w["first_submit_qpc"]) < origin + 5 * hz:
+                    continue
+            elif warmup_ms < 10000:
+                # Older logs lack the exact reveal time. Skip two full windows.
+                warmup_ms += span
+                continue
+            w["end"] = line[:19]
+            recent.append(w)
+            elapsed += span
+            while elapsed - int(recent[0]["window_ms"]) >= seconds * 1000:
+                elapsed -= int(recent.popleft()["window_ms"])
+    if not recent:
+        raise ValueError("Waiting for a complete settled summary in the latest playback epoch")
+    last = recent[-1]
+    def total(key):
+        return sum(int(w[key]) for w in recent) if all(key in w for w in recent) else None
+    def peak(key):
+        return max(float(w[key]) for w in recent) if all(key in w for w in recent) else None
+    explained = total("over_budget_within_after_queue_wait")
+    raw = total("over_budget")
+    intervals = total("display_intervals")
+    return dict(last_window_end=last["end"], windows=len(recent), covered_ms=elapsed,
+                generation=int(last["generation"]), epoch=int(last["epoch"]), last_source=int(last["source"]),
+                last_target_hz=float(last["target_hz"]) if "target_hz" in last else None,
+                sources=total("sources"), skipped=total("skipped"), repeats=total("repeats"),
+                nonadvancing=total("nonadvancing"), fifo_after=dict(Counter(w["fifo_after"] for w in recent)),
+                over_budget=raw, within_after_queue_wait=explained,
+                still_over_budget=raw-explained if raw is not None and explained is not None else None,
+                slot_wait_peak_ms=peak("slot_wait_peak_ms"), slot_peak_ms=peak("slot_to_submit_end_peak_ms"),
+                slot_excluding_eligibility_peak_ms=peak("slot_excluding_eligibility_peak_ms"),
+                eligibility_peak_ms=peak("eligibility_peak_ms"), submit_gap_peak_ms=peak("submit_gap_peak_ms"),
+                swap_peak_ms=peak("swap_peak_ms"), callback_to_submit_peak_ms=peak("callback_to_submit_peak_ms"),
+                last_timing_status=last.get("stats_status"), display_intervals=intervals,
+                longest_refreshes=peak("longest_refreshes") if intervals else None)
 
 
 def read_trace(path, pid):
@@ -75,6 +139,7 @@ def measure(chains, spans):
                     long_display=0, mode_changes=0)
     modes = Counter()
     events = []
+    display_latencies = []
     previous = shown = None
     peak_submit = peak_display = 0.0
     for key, lo, hi, hz, first in spans:
@@ -120,6 +185,9 @@ def measure(chains, spans):
                                    flags=flags, mode=mode, input=source, submit_ms=submit,
                                    display_ms=display, previous_displayed=shown))
             if not dropped:
+                latency = float(row.get("msUntilDisplayed") or 0)
+                if latency > 0 and math.isfinite(latency):
+                    display_latencies.append(latency)
                 shown = dict(line=row["line"], mode=mode, input=source)
 
     if not stats["presents"]:
@@ -127,6 +195,9 @@ def measure(chains, spans):
     if not stats["display_intervals"]:
         raise ValueError("No usable adjacent display changes in the selected trace")
     return dict(stats, modes=dict(modes), peak_submit_ms=peak_submit, peak_display_ms=peak_display,
+                present_to_display_samples=len(display_latencies),
+                present_to_display_median_ms=statistics.median(display_latencies) if display_latencies else None,
+                present_to_display_peak_ms=max(display_latencies, default=None),
                 excluded_pid_rows=sum(map(len, chains.values())) - stats["presents"], first_events=events)
 
 
@@ -135,6 +206,7 @@ def main():
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--csv", type=Path, help="Replay PresentMon v1 metrics with --qpc_time")
     source.add_argument("--presentmon", type=Path, help="Capture with Intel PresentMon CLI")
+    source.add_argument("--status", action="store_true", help="Read settled windows from the latest VP log epoch only")
     parser.add_argument("--seconds", type=int, default=30)
     parser.add_argument("--log", type=Path, default=Path("C:/Videoprocessor/vp/logs/vp.log"))
     parser.add_argument("--pid", type=int, help="Defaults to the most recent VP window in the log")
@@ -148,6 +220,11 @@ def main():
     if args.hz is not None and not legacy:
         parser.error("--hz is only for --settled-chain")
     try:
+        if args.status:
+            if args.pid is not None or legacy or args.seconds < 1:
+                parser.error("--status uses the latest log epoch and needs a positive duration")
+            print(json.dumps(status(args.log, args.seconds), indent=2))
+            return
         pid = args.pid
         if not pid:
             for window in windows(args.log):
@@ -172,6 +249,8 @@ def main():
             result = measure(chains, spans)
             print(json.dumps(dict(pid=pid, vp_paired=not legacy, **result), indent=2))
     except (KeyError, ValueError, OSError, subprocess.SubprocessError, csv.Error) as exc:
+        if args.status:
+            parser.error(str(exc))
         parser.error(f"{exc}. Check PresentMon --v1_metrics --qpc_time and VP log coverage")
 
 
