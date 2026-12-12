@@ -26,6 +26,7 @@
 #include <ConfigFile.h>
 #include <DisplayRefreshRatePolicy.h>
 #include <DisplayMonitorInventory.h>
+#include <DisplayModeTarget.h>
 #include <DisplayWindowGeometry.h>
 #include <DisplayRasterInfo.h>
 #include <vprenderer/OutputOsdTelemetryCache.h>
@@ -3390,7 +3391,9 @@ namespace
 		std::vector<DISPLAYCONFIG_MODE_INFO>& modes,
 		UINT32& pathCount,
 		UINT32& modeCount,
-		size_t& matchingPath)
+		size_t& matchingPath,
+		const DisplayModeTarget* target = nullptr,
+		std::wstring* resolvedGdiName = nullptr)
 	{
 		for (int attempt = 0; attempt < 3; ++attempt)
 		{
@@ -3416,6 +3419,9 @@ namespace
 				continue;
 			if (queryResult != ERROR_SUCCESS)
 				return false;
+
+			if (target)
+				return target->Find(paths.data(), pathCount, matchingPath, resolvedGdiName);
 
 			for (UINT32 pathIndex = 0; pathIndex < pathCount; ++pathIndex)
 			{
@@ -3693,7 +3699,7 @@ namespace
 	}
 
 	bool ReadCurrentDisplayMode(const std::wstring& displayDeviceName,
-		CurrentDisplayMode& current)
+		CurrentDisplayMode& current, const DisplayModeTarget* target = nullptr)
 	{
         current = {};
 		std::vector<DISPLAYCONFIG_PATH_INFO> paths;
@@ -3701,7 +3707,7 @@ namespace
 		UINT32 pathCount = 0, modeCount = 0;
 		size_t pathIndex = 0;
 		if (!QueryDisplayPath(displayDeviceName, paths, modes,
-			pathCount, modeCount, pathIndex)) return false;
+			pathCount, modeCount, pathIndex, target)) return false;
 		const DISPLAYCONFIG_PATH_INFO& path = paths[pathIndex];
 		const UINT32 sourceIndex = SourceModeIndex(path);
 		if (sourceIndex == DISPLAYCONFIG_PATH_MODE_IDX_INVALID || sourceIndex >= modeCount ||
@@ -3769,7 +3775,8 @@ namespace
 			SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
 	}
 
-    LONG ApplyGdiOutputMode(const std::wstring& device, const CurrentDisplayMode& desired, bool& selectorFound)
+    LONG ApplyGdiOutputMode(const std::wstring& device, const CurrentDisplayMode& desired, bool& selectorFound,
+        const DisplayModeTarget& target)
     {
         selectorFound = false;
         DEVMODEW selected{};
@@ -3810,18 +3817,33 @@ namespace
             if (current.dmFields & DM_DISPLAYORIENTATION)
             { request.dmFields |= DM_DISPLAYORIENTATION; request.dmDisplayOrientation = current.dmDisplayOrientation; }
         }
+        // Mode enumeration can outlive a hotplug. Recheck just before the GDI write.
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+        UINT32 pathCount = 0, modeCount = 0;
+        size_t index = 0;
+        std::wstring currentDevice;
+        if (!QueryDisplayPath(device, paths, modes, pathCount, modeCount, index, &target, &currentDevice) ||
+            _wcsicmp(currentDevice.c_str(), device.c_str()) != 0) return DISP_CHANGE_FAILED;
         return ChangeDisplaySettingsExW(device.c_str(), &request, nullptr, CDS_FULLSCREEN, nullptr);
     }
 
     LONG ApplyCompleteOutputMode(const std::wstring& device, const CurrentDisplayMode& desired,
-        const CurrentDisplayMode& before, bool restoring, const char*& route)
+        const CurrentDisplayMode& before, bool restoring, const char*& route, const DisplayModeTarget& target)
     {
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+        UINT32 pathCount = 0, modeCount = 0;
+        size_t pathIndex = 0;
+        std::wstring currentDevice;
+        if (!QueryDisplayPath(device, paths, modes, pathCount, modeCount, pathIndex, &target, &currentDevice))
+            return ERROR_NOT_FOUND;
         const bool rasterChange = DisplayOutputModeChangesRaster(ModeState(before), ModeState(desired));
         if (DisplayOutputModePrefersGdi(ModeState(before), ModeState(desired)))
         {
             route = "GDI-full-mode";
             bool selectorFound = false;
-            const LONG result = ApplyGdiOutputMode(device, desired, selectorFound);
+            const LONG result = ApplyGdiOutputMode(currentDevice, desired, selectorFound, target);
             if (selectorFound) return result;
             // DXGI can expose custom fractional timings without a GDI integer
             // selector. Preserve the CCD route for those, with the same strict
@@ -3829,11 +3851,6 @@ namespace
         }
         route = restoring ? "CCD-restore-target-timing" :
             rasterChange ? "CCD-no-GDI-selector" : "CCD-refresh-only";
-        std::vector<DISPLAYCONFIG_PATH_INFO> paths;
-        std::vector<DISPLAYCONFIG_MODE_INFO> modes;
-        UINT32 pathCount = 0, modeCount = 0;
-        size_t pathIndex = 0;
-        if (!QueryDisplayPath(device, paths, modes, pathCount, modeCount, pathIndex)) return ERROR_NOT_FOUND;
         return ApplyDisplayOutputMode(paths, modes, pathCount, modeCount, pathIndex,
             desired.sourceWidth, desired.sourceHeight, desired.refreshRate, restoring ? &desired : nullptr);
     }
@@ -3910,6 +3927,11 @@ namespace
 				return;
 			}
 
+			if (!m_modeTarget.Bind(paths.data(), pathCount, pathIndex))
+			{
+				DebugLog::Log("libplacebo display mode switch skipped: physical monitor unavailable or source shared");
+				return;
+			}
 			m_originalRefreshRate = paths[pathIndex].targetInfo.refreshRate;
 			DISPLAYCONFIG_RATIONAL targetRefreshRate{};
 			targetRefreshRate.Numerator = state.displayMode->TimeScale();
@@ -4000,7 +4022,7 @@ namespace
 				size_t candidatePathIndex = 0;
 				if (!QueryDisplayPath(m_displayDeviceName, candidatePaths,
 					candidateModes, candidatePathCount, candidateModeCount,
-					candidatePathIndex))
+					candidatePathIndex, &m_modeTarget))
 				{
 					DebugLog::Log("libplacebo refresh-rate candidate skipped: active display path disappeared");
 					break;
@@ -4042,13 +4064,14 @@ namespace
 				UINT32 restoreModeCount = 0;
 				size_t restorePathIndex = 0;
 				if (!QueryDisplayPath(m_displayDeviceName, restorePaths, restoreModes,
-					restorePathCount, restoreModeCount, restorePathIndex) ||
+					restorePathCount, restoreModeCount, restorePathIndex, &m_modeTarget) ||
 					ApplyDisplayRefreshRate(restorePaths, restoreModes, restorePathCount,
 						restoreModeCount, restorePathIndex, m_originalRefreshRate) != ERROR_SUCCESS ||
 					!VerifyCurrentRefreshRate(m_originalRefreshRate, actualRefreshRate))
 				{
+					m_changed = true;
 					DebugLog::Log(
-						"libplacebo refresh-rate candidate rollback failed; retaining unverified display state");
+						"libplacebo refresh-rate candidate rollback pending; retaining original physical target for retry");
 					return;
 				}
 			}
@@ -4085,7 +4108,7 @@ namespace
 			const ULONGLONG deadline = GetTickCount64() + 2500;
 			do
 			{
-				const bool queried = ReadCurrentDisplayMode(m_displayDeviceName, observed);
+				const bool queried = ReadCurrentDisplayMode(m_displayDeviceName, observed, &m_modeTarget);
                 if (verifier.Observe(queried, ModeState(observed))) return true;
 				Sleep(50);
 			}
@@ -4165,7 +4188,7 @@ namespace
 			DebugLog::Log("libplacebo output-mode eligible: source=%ux%u cadence=%.6f Hz modes={%s}",
 				sourceWidth, sourceHeight, contentRate, eligible.str().c_str());
 			CurrentDisplayMode currentMode{};
-			if (!ReadCurrentDisplayMode(m_displayDeviceName, currentMode))
+			if (!ReadCurrentDisplayMode(m_displayDeviceName, currentMode, &m_modeTarget))
 			{
 				DebugLog::Log("libplacebo output-mode switch: current complete display mode is unavailable");
 				return;
@@ -4220,7 +4243,7 @@ namespace
                     candidate.mode.width, candidate.mode.height, rate};
                 const char* route = "unselected";
                 InvalidateOutputRaster();
-                const LONG result = ApplyCompleteOutputMode(m_displayDeviceName, expected, currentMode, false, route);
+                const LONG result = ApplyCompleteOutputMode(m_displayDeviceName, expected, currentMode, false, route, m_modeTarget);
                 DebugLog::Log("libplacebo output-mode API: mode=%s route=%s result=%ld",
                     FormatDisplayOutputMode(candidate.mode).c_str(), route, result);
 				CurrentDisplayMode actual{};
@@ -4248,7 +4271,7 @@ namespace
 						RefreshRateHz(rate), RefreshRateHz(m_originalDisplayMode.refreshRate));
 					return;
 				}
-                if (result != ERROR_SUCCESS && ReadCurrentDisplayMode(m_displayDeviceName, actual) &&
+                if (result != ERROR_SUCCESS && ReadCurrentDisplayMode(m_displayDeviceName, actual, &m_modeTarget) &&
                     DisplayModesEquivalentForRestore(currentMode, actual))
                 {
                     DebugLog::Log("libplacebo output-mode rejected without changing display: mode=%s route=%s error=%ld",
@@ -4260,7 +4283,7 @@ namespace
                     actual.sourceWidth, actual.sourceHeight, actual.targetWidth, actual.targetHeight,
                     RefreshRateHz(actual.refreshRate));
                 const char* rollbackRoute = "unselected";
-                const LONG rollbackResult = ApplyCompleteOutputMode(m_displayDeviceName, currentMode, actual, true, rollbackRoute);
+                const LONG rollbackResult = ApplyCompleteOutputMode(m_displayDeviceName, currentMode, actual, true, rollbackRoute, m_modeTarget);
                 if (rollbackResult != ERROR_SUCCESS || !VerifyCurrentDisplayMode(currentMode, actual))
 				{
 					m_changed = true;
@@ -4296,7 +4319,7 @@ namespace
 			UINT32 modeCount = 0;
 			size_t pathIndex = 0;
 			if (!QueryDisplayPath(
-				m_displayDeviceName, paths, modes, pathCount, modeCount, pathIndex))
+				m_displayDeviceName, paths, modes, pathCount, modeCount, pathIndex, &m_modeTarget))
 			{
 				return false;
 			}
@@ -4343,24 +4366,31 @@ namespace
 			UINT32 pathCount = 0;
 			UINT32 modeCount = 0;
 			size_t pathIndex = 0;
-			if (!QueryDisplayPath(
-				m_displayDeviceName, paths, modes, pathCount, modeCount, pathIndex))
+			std::wstring currentDevice;
+			if (!QueryDisplayPath(m_displayDeviceName, paths, modes, pathCount, modeCount,
+				pathIndex, &m_modeTarget, &currentDevice))
 			{
 				++m_restoreFailureCount;
-				DebugLog::Log(
-					"libplacebo refresh-rate restore pending: display path disappeared "
-					"during topology rebuild; attempt=%u external_state=unverified",
-					m_restoreFailureCount);
+				DebugLog::Log("libplacebo refresh-rate restore pending: waiting for original monitor=%ls "
+					"last_source=%ls attempt=%u external_state=unverified",
+					m_modeTarget.MonitorDevicePath().c_str(), m_displayDeviceName.c_str(), m_restoreFailureCount);
 				return false;
+			}
+			if (_wcsicmp(currentDevice.c_str(), m_displayDeviceName.c_str()) != 0)
+			{
+				DebugLog::Log("libplacebo display restore target remapped: previous=%ls current=%ls monitor=%ls",
+					m_displayDeviceName.c_str(), currentDevice.c_str(), m_modeTarget.MonitorDevicePath().c_str());
+				m_displayDeviceName = currentDevice;
 			}
 
 			if (m_advancedModeActive)
 			{
 				CurrentDisplayMode actual{};
-                if (!ReadCurrentDisplayMode(m_displayDeviceName, actual)) return false;
-                const char* restoreRoute = "unselected";
-                const LONG restoreResult = ApplyCompleteOutputMode(m_displayDeviceName,
-                    m_originalDisplayMode, actual, true, restoreRoute);
+                if (!ReadCurrentDisplayMode(m_displayDeviceName, actual, &m_modeTarget)) return false;
+                const char* restoreRoute = "already-current";
+                const LONG restoreResult = DisplayModesEquivalentForRestore(m_originalDisplayMode, actual)
+                    ? ERROR_SUCCESS : ApplyCompleteOutputMode(m_displayDeviceName,
+                        m_originalDisplayMode, actual, true, restoreRoute, m_modeTarget);
 				if (restoreResult != ERROR_SUCCESS ||
 					!VerifyCurrentDisplayMode(m_originalDisplayMode, actual))
 				{
@@ -4390,9 +4420,12 @@ namespace
 				return true;
 			}
 
-			const LONG restoreResult = ApplyDisplayRefreshRate(
-				paths, modes, pathCount, modeCount, pathIndex,
-				m_originalRefreshRate);
+			const auto rate = paths[pathIndex].targetInfo.refreshRate;
+			const bool alreadyCurrent = DisplayRefreshRatesEquivalentForRestore(
+				{rate.Numerator, rate.Denominator},
+				{m_originalRefreshRate.Numerator, m_originalRefreshRate.Denominator});
+			const LONG restoreResult = alreadyCurrent ? ERROR_SUCCESS : ApplyDisplayRefreshRate(
+				paths, modes, pathCount, modeCount, pathIndex, m_originalRefreshRate);
 			if (restoreResult != ERROR_SUCCESS)
 			{
 				++m_restoreFailureCount;
@@ -4404,29 +4437,9 @@ namespace
 				return false;
 			}
 
-			// SetDisplayConfig success means the request was accepted, not that
-			// the active path has converged. Require two consecutive equivalent
-			// observations within a bounded two-second window; this accepts only
-			// tight driver rounding after a topology rebuild.
+			// Even an already-current mode needs two matching reads on the original monitor.
 			DISPLAYCONFIG_RATIONAL actualRefreshRate{};
-			DisplayRefreshRestoreVerifier verifier(
-				{ m_originalRefreshRate.Numerator,
-				  m_originalRefreshRate.Denominator });
-			const ULONGLONG verificationDeadline = GetTickCount64() + 2000;
-			do
-			{
-				const bool querySucceeded =
-					GetCurrentRefreshRate(actualRefreshRate);
-				if (verifier.Observe(
-					querySucceeded,
-					{ actualRefreshRate.Numerator,
-					  actualRefreshRate.Denominator }))
-					break;
-				Sleep(50);
-			}
-			while (GetTickCount64() < verificationDeadline);
-
-			if (verifier.ConsecutiveMatches() < 2)
+			if (!VerifyCurrentRefreshRate(m_originalRefreshRate, actualRefreshRate))
 			{
 				++m_restoreFailureCount;
 				DebugLog::Log(
@@ -4471,6 +4484,7 @@ namespace
 		}
 
 		std::wstring m_displayDeviceName;
+		DisplayModeTarget m_modeTarget;
 		DISPLAYCONFIG_RATIONAL m_originalRefreshRate{};
 		CurrentDisplayMode m_originalDisplayMode{};
 		bool m_advancedModeActive = false;
