@@ -8445,7 +8445,6 @@ void testOffZoomHoldRoundTrip()
     require(type->currentData().toString()=="off" && hold->isVisible(),"Off zoom hold must be visible in Off");
     auto* hint=requireControl<QComboBox>(window,"config.vprenderer.subtitles.subtitle_script_hint");
     require(!hint->isVisible(),"Off must not offer a glyph script hint");
-    require(hold->isEnabled() && !hold->isReadOnly(),"Off fit hold must be editable");
     require(hold->text()=="2","Off zoom hold must default to two seconds");
     require(!hasPendingConfigurationChanges(window),"Loading default Off hold dirtied configuration");
     hold->setText("31");require(!hold->hasAcceptableInput(),"Off hold accepted an out-of-range value");

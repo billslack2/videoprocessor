@@ -2127,16 +2127,6 @@ namespace AlphaSourceCrop
     AspectLimitFillDecision EvaluateFinalAspectLimitFill(
         const FinalAspectLimitFillInput& input);
 
-    // Off fits unprocessed pixels after selecting the native movie base.
-    // It temporarily replaces normal fill. Never feed these extents into native aspect or crop admission.
-    struct OffBarFitState
-    {
-        PresentationEnvelopeExtentState extents;
-        uint64_t presentationEpoch = 0;
-    };
-    AspectLimitFillDecision EvaluateFinalAspectLimitFill(const FinalAspectLimitFillInput& input,
-        OffBarFitState& offFit, bool offEnabled, uint64_t holdMs);
-
     // Exact current composition can resolve presentation-only inspection and
     // recovery of this independently trusted native base, without detector votes.
     bool HasCurrentPreparedSubtitlePresentation(const Input& input);
