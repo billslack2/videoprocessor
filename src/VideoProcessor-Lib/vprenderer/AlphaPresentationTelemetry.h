@@ -60,6 +60,8 @@ struct AlphaPreRenderTimings
     double lookaheadBudgetMs = 0.0;
     bool lookaheadPhaseKnown = false;
     bool lookaheadCompleted = false;
+    size_t previewAvailable = 0;
+    bool previewBacklog = false, lookaheadAttempted = false;
 	double renderLockWaitMs = 0.0;
 	double activeMs = 0.0;
 };

@@ -133,6 +133,19 @@ namespace AlphaQueuePolicy
 		return reserve + std::min(flipDepth, HardCapacity(capacity) - reserve);
 	}
 
+    // Optional matched-input trial. Start one capture earlier only when both
+    // stages fit, leaving the configured preroll, target and first preview
+    // intact. This never trims an existing queue or changes steady admission.
+    inline size_t StartupStockForPreview(size_t steady, size_t preroll, size_t flipDepth,
+        size_t capacity, size_t lookahead, bool overlap)
+    {
+        const size_t stock=StartupStock(steady,preroll,flipDepth,capacity);
+        if (!overlap || flipDepth<2 || stock<=flipDepth ||
+            stock-flipDepth<(std::max)(NormalizeDesiredDepth(steady),preroll) ||
+            lookahead>=stock-1) return stock;
+        return stock-1;
+    }
+
 	// The first few source dequeues transfer the extra stock into DXGI.
 	// Do not mistake those same sources for stale backlog during that transfer.
 	inline size_t TransferTarget(size_t steady, size_t stock, size_t capacity)

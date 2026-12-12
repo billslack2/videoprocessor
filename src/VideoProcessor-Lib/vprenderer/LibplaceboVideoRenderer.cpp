@@ -4709,6 +4709,9 @@ struct LibplaceboVideoRenderer::Impl
         double fallbackPeakMs=0;
         double callbackAgeSum=0;
         uint64_t callbackSamples=0;
+        double callbackToDequeueSum=0, dequeueToSubmitSum=0;
+        uint64_t queueSamples=0, previewSamples=0, previewBacklog=0, previewAttempts=0, previewCompleted=0;
+        size_t previewLow=SIZE_MAX, previewHigh=0;
         uint64_t overBudget=0, withinBudgetWithoutQueueWait=0, softwareWaits=0, avoidedWaits=0;
         uint64_t captureHolds=0;
         double captureHoldPeak=0;
@@ -4903,6 +4906,22 @@ struct LibplaceboVideoRenderer::Impl
                 w.callbackAgeSum+=row.callbackAge;
                 ++w.callbackSamples;
             }
+            if (record.callbackQpc>0 && record.callbackQpc<=record.dequeueQpc &&
+                record.dequeueQpc<=record.submitQpc) {
+                const double postDequeue=elapsed(record.dequeueQpc);
+                w.callbackToDequeueSum+=row.callbackAge-postDequeue;
+                w.dequeueToSubmitSum+=postDequeue;
+                ++w.queueSamples;
+            }
+            const auto& preview=record.preRender;
+            if (preview.previewSource && preview.previewSource==record.sourceSequence) {
+                ++w.previewSamples;
+                w.previewLow=(std::min)(w.previewLow,preview.previewAvailable);
+                w.previewHigh=(std::max)(w.previewHigh,preview.previewAvailable);
+                w.previewBacklog+=preview.previewBacklog;
+                w.previewAttempts+=preview.lookaheadAttempted;
+                w.previewCompleted+=preview.lookaheadCompleted;
+            }
             w.low = (std::min)(w.low,record.queueDepthAfterDequeue);
             w.high = (std::max)(w.high,record.queueDepthAfterDequeue);
         }
@@ -4933,7 +4952,9 @@ struct LibplaceboVideoRenderer::Impl
             " pid=%lu chain=%p epoch_start_qpc=%lld first_submit_qpc=%lld last_end_qpc=%lld qpc_hz=%lld first_input=%llu over_budget_within_after_queue_wait=%llu"
             " slot_excluding_eligibility_peak_ms=%.3f eligibility_peak_ms=%.3f transfer_hits=%llu transfer_fallbacks=%llu"
             " fallback_cpu_peak_ms=%.3f fallback_peak_source=%llu long_submits=%llu fallback_long_submits=%llu fallback_over_budget=%llu"
-            " callback_to_submit_sum_ms=%.3f callback_samples=%llu temporal=%d",
+            " callback_to_submit_sum_ms=%.3f callback_samples=%llu"
+            " callback_to_dequeue_sum_ms=%.3f dequeue_to_submit_sum_ms=%.3f queue_samples=%llu"
+            " preview_samples=%llu preview_future=%zu..%zu preview_backlog=%llu preview_attempts=%llu preview_completed=%llu temporal=%d",
             w.generation,w.epoch,now-w.start,w.lastSource,w.sources,w.repeats,w.skipped,w.nonadvancing,
             w.sources?w.low:0,w.high,w.maxSlotWait,w.maxWork,w.overBudget,w.maxPresent,w.maxAge,w.maxGap,
             w.maxSourceGap,w.hadWindowStats ? static_cast<long long>(w.refreshGaps) : -1LL,flipQueue.waitFailures,flipQueue.busyRetries,
@@ -4948,7 +4969,12 @@ struct LibplaceboVideoRenderer::Impl
             record.swapEndQpc,sample.qpcFrequency,w.firstInput,w.withinBudgetWithoutQueueWait,
             w.maxWorkWithoutQueueWait,w.maxEligibility,w.transferHits,w.transferFallbacks,
             w.fallbackPeakMs,w.fallbackPeakSource,w.longSubmits,w.fallbackLongSubmits,w.fallbackOverBudget,
-            w.callbackAgeSum,w.callbackSamples,int(w.temporal));
+            w.callbackAgeSum,w.callbackSamples,w.callbackToDequeueSum,w.dequeueToSubmitSum,w.queueSamples,
+            w.previewSamples,w.previewSamples?w.previewLow:0,w.previewHigh,w.previewBacklog,
+            w.previewAttempts,w.previewCompleted,int(w.temporal));
+        w.callbackToDequeueSum=w.dequeueToSubmitSum=0;
+        w.queueSamples=w.previewSamples=w.previewBacklog=w.previewAttempts=w.previewCompleted=0;
+        w.previewLow=SIZE_MAX; w.previewHigh=0;
         w.callbackAgeSum=0; w.callbackSamples=0;
         w.transferHits=w.transferFallbacks=w.fallbackPeakSource=0;
         w.longSubmits=w.fallbackLongSubmits=w.fallbackOverBudget=0;
@@ -5058,6 +5084,8 @@ struct LibplaceboVideoRenderer::Impl
     };
 
     D3D11PlanarStage transfer;
+    // Queue-side snapshots cannot read render-owned transfer or settings.
+    std::atomic<bool> overlapStartup{false};
     EarlyPlanarUploads::Entry stagedPlanes{};
     double transferPeakMs=0;
     ULONGLONG transferReportAt=0;
@@ -5094,7 +5122,15 @@ struct LibplaceboVideoRenderer::Impl
             for (auto& texture : stagedPlanes.textures) pl_tex_destroy(d3d11->gpu,&texture);
             transfer.Stop();
         }
-        DebugLog::Log("VP transfer worker: enabled=%d width=%d height=%d chroma=%d lead=1",int(ok),width,height,chroma);
+        char trial[4]{};
+        const bool overlap=ok && !activeSettings.presentEveryVsync &&
+            activeSettings.motion.smoothMotion=="off" &&
+            !TemporalRenderer::WillDeinterlace(activeSettings.motion,false,
+                static_cast<int>(state.displayMode->FirstFieldOrder())) &&
+            GetEnvironmentVariableA("VP_TRIAL_STARTUP_OVERLAP",trial,sizeof(trial))==1 && trial[0]=='1';
+        overlapStartup.store(overlap,std::memory_order_release);
+        DebugLog::Log("VP transfer worker: enabled=%d width=%d height=%d chroma=%d lead=1 startup_overlap=%d",
+            int(ok),width,height,chroma,int(overlap));
     }
 
     void ReportTransfer()
@@ -6372,6 +6408,7 @@ struct LibplaceboVideoRenderer::Impl
 				pl_tex_destroy(d3d11->gpu, &statsOverlayTexture);
 				pl_tex_destroy(d3d11->gpu, &sweepOverlayTexture);
 				pl_tex_destroy(d3d11->gpu, &profileOverlayTexture);
+                overlapStartup.store(false,std::memory_order_release);
                 transfer.Stop();
                 for (auto& texture : stagedPlanes.textures) pl_tex_destroy(d3d11->gpu,&texture);
                 earlyUploads.Clear(d3d11->gpu);
@@ -10364,6 +10401,8 @@ struct LibplaceboVideoRenderer::Impl
         const bool shaderProcessingChanged = EffectiveSettingsFingerprint(activeSettings, false) !=
             EffectiveSettingsFingerprint(settings, false);
 		activeSettings = settings;
+        // Never apply an earlier startup trial after a playback policy change.
+        overlapStartup.store(false,std::memory_order_release);
         displayRepeatValid = false;
         displayVsyncClock.Reset();
         displayCadenceTransition.OutputChanged();
@@ -28376,6 +28415,9 @@ void LibplaceboVideoRenderer::RenderLoop()
         preRenderTimings.lookaheadBudgetMs=lookaheadTicket.allowanceMs;
         preRenderTimings.lookaheadPhaseKnown=lookaheadTicket.phaseKnown;
         preRenderTimings.lookaheadCompleted=lookaheadCompleted;
+        preRenderTimings.lookaheadAttempted=lookaheadAttempted;
+        preRenderTimings.previewAvailable=activePictureAvailableLookahead;
+        preRenderTimings.previewBacklog=previewBacklog;
 		preRenderTimings.activeMs = preRenderActiveMs;
 		try
 		{
@@ -29509,8 +29551,10 @@ size_t LibplaceboVideoRenderer::StartupStockLocked() const
 	}
 	if (mode->IsInterlaced() || !PresentationConfig::MatchedSourceRate(mode->RefreshRateHz(), display))
 		return steady;
-	return AlphaQueuePolicy::StartupStock(steady, m_sourcePreroll,
-		m_impl->flipQueue.Depth(), m_frameQueueMaxSize);
+	return AlphaQueuePolicy::StartupStockForPreview(steady, m_sourcePreroll,
+		m_impl->flipQueue.Depth(), m_frameQueueMaxSize,
+        m_activePictureLookaheadFrames.load(std::memory_order_acquire),
+        m_impl->overlapStartup.load(std::memory_order_acquire));
 }
 
 bool LibplaceboVideoRenderer::CanDequeueLocked() const

@@ -422,6 +422,30 @@ namespace Tests
 			Assert::AreEqual<int64_t>(0,clock.DeadlineNs(2,2,66677,0,1070000000,60,0,false));
 		}
 
+        TEST_METHOD(StartupOverlapKeepsConfiguredPrerollAndFirstPreview)
+        {
+            using namespace AlphaQueuePolicy;
+            Assert::AreEqual<size_t>(7, StartupStockForPreview(4,4,3,8,4,false));
+            Assert::AreEqual<size_t>(6, StartupStockForPreview(4,4,3,8,4,true));
+            Assert::AreEqual<size_t>(7, StartupStockForPreview(4,4,3,8,6,true));
+            Assert::AreEqual<size_t>(6, StartupStockForPreview(4,4,3,6,4,true));
+            Assert::AreEqual<size_t>(5, StartupStockForPreview(4,4,1,8,0,true));
+            Assert::AreEqual<size_t>(4, StartupStockForPreview(4,4,0,8,0,true));
+            for (size_t depth=0;depth<=8;++depth) for (size_t cap=1;cap<=16;++cap)
+            for (size_t preroll=0;preroll<=8;++preroll) for (size_t future=0;future<=8;++future) {
+                const auto base=StartupStock(4,preroll,depth,cap);
+                const auto trial=StartupStockForPreview(4,preroll,depth,cap,future,true);
+                Assert::AreEqual(base,StartupStockForPreview(4,preroll,depth,cap,future,false));
+                Assert::IsTrue(trial<=cap && trial<=base && base-trial<=1);
+                if (trial!=base) {
+                    Assert::IsTrue(trial>=4 && trial>=preroll && trial>future && depth>=2);
+                    Assert::IsTrue(base>=preroll+depth && base>=4+depth);
+                    Assert::IsFalse(CanDequeuePrepared(trial-1,trial,true,true,true,false));
+                    Assert::IsTrue(CanDequeuePrepared(trial,trial,true,true,true,false));
+                }
+            }
+        }
+
 		TEST_METHOD(StartupStocksBothStagesOnceWithinHardCapacity)
 		{
 			using namespace AlphaQueuePolicy;

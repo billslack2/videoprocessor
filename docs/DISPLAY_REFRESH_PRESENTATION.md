@@ -280,3 +280,23 @@ from an x64 v143 developer prompt using `cl /O2 /MD /EHsc /std:c++17 /DNOMINMAX
 /I src/VideoProcessor-Lib tools/benchmark_d3d11_planar_stage.cpp /link d3d11.lib`.
 The probe uses synthetic 60 Hz input, a hardware device and test-only flushes
 and readback outside the measured sections. Measure live HDMI separately.
+
+### Startup reserve experiment
+
+With the asynchronous transfer worker enabled, set `VP_TRIAL_STARTUP_OVERLAP=1` on
+the test process to start one capture earlier on matched progressive input.
+The trial requires Smooth Motion and every-refresh presentation to be off,
+at least two verified presentation slots, capacity for the normal combined
+startup stock, and enough remaining sources for the configured preroll,
+target and first preview. It only affects the initial release of the queue.
+A playback policy change disarms the trial until renderer initialization.
+Steady dequeue, stale recovery, capture timestamps and DXGI depth are unchanged.
+
+The status tool splits callback-to-submit time at the dequeue. The first part
+includes source waiting, conversion and work done before removal. The second
+ends at the start of Present. Neither includes the subsequent display wait.
+`preview_future` reports available successor counts at the earlier preview
+snapshot. The number of actual attempts and completions is separate. A queue
+above the target plus the current input trips the existing preview backlog
+guard even when the queue depth stays constant. Count those observations
+independently of skips, stale recovery and the asynchronous outward worker.
