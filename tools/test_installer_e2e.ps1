@@ -78,7 +78,7 @@ function RunSetup([string]$Label,[bool]$SelectDirectory){
   foreach($directory in @('prerequisites','setup','.vp-installer-backups')){
    Assert (-not (Test-Path -LiteralPath (Join-Path $target $directory))) "actual installer $Label leaves no $directory directory"
   }
-  foreach($file in @('docs/CONFIGURATION.html','docs/VideoProcessor_NLS_Configuration_Guide.pdf','LICENSE.txt','vprenderer/third_party_licenses/libplacebo-LICENSE.txt')){
+  foreach($file in @('docs/CONFIGURATION.html','docs/VideoProcessor_NLS_Configuration_Guide.pdf','LICENSE.txt','vprenderer-beta/third_party_licenses/libplacebo-LICENSE.txt')){
    Assert (Test-Path -LiteralPath (Join-Path $target $file)) "actual installer $Label retains user guide/license $file"
   }
  }
@@ -162,7 +162,7 @@ if($current.PSObject.Properties['uninstallEntryPoint']){
 }
 # Corrupt owned files to prove equal-version reinstall replaces actual bytes.
 [IO.File]::WriteAllText((Join-Path $target 'VideoProcessor.exe'),'stale managed payload')
-[IO.File]::WriteAllText((Join-Path $target 'vprenderer\VideoProcessorVPRenderer.dll'),'stale renderer')
+[IO.File]::WriteAllText((Join-Path $target 'vprenderer-beta\VideoProcessorVPRendererBeta.dll'),'stale renderer')
 if($current.PSObject.Properties['runtimeMode'] -and $current.runtimeMode -eq 'app-local'){
  [IO.File]::WriteAllText((Join-Path $target 'config\msvcp140.dll'),'corrupt CRT')
  Remove-Item -LiteralPath (Join-Path $target 'vcruntime140.dll') -Force
