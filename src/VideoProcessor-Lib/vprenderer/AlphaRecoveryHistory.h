@@ -17,6 +17,14 @@ public:
     struct Stages {
         double previewWait=-1, dequeueWait=-1, preRender=-1, lookahead=-1, renderLock=-1;
         double preparation=-1, upload=-1, render=-1;
+        double eligibility=-1, resume=-1;
+        // Subset of the raw over-budget counter only. Count neither lock
+        // contention nor time to wake after becoming eligible as queue wait.
+        bool WithinBudgetWithoutQueueWait(double work, double budget) const
+        {
+            return budget > 0 && work > budget && eligibility > 0 &&
+                eligibility <= previewWait && previewWait <= work && work-eligibility <= budget;
+        }
     };
     struct Row {
         uint64_t generation = 0, epoch = 0, serial = 0, source = 0, frame = 0;

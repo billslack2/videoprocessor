@@ -195,3 +195,10 @@ Lookahead is included in active pre-render time and upload is included in
 preparation. GPU work overlaps CPU work. Avoid summing nested counters or
 adding GPU time to wall time. Negative stage values mean unavailable.
 The trace reuses existing measurements and adds no new wait or readback.
+
+The five-second flip summary keeps the full `over_budget` count.
+`over_budget_within_after_queue_wait` counts its subset that falls within one
+refresh after removing the measured time until the same source became eligible
+for dequeue. This wait can include conversion or queue readiness. Lock and
+wake delays remain charged. Unknown eligibility gives no credit. Both counters
+are diagnostic only and retain the original playback decisions.

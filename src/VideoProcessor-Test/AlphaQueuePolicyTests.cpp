@@ -662,6 +662,21 @@ namespace Tests
             }
         }
 
+        TEST_METHOD(OnlyVerifiedQueueEligibilityCanExplainAnExceededSlotBudget)
+        {
+            AlphaRecoveryHistory::Stages s{};
+            const double period=1000.0/59.941;
+            Assert::IsFalse(s.WithinBudgetWithoutQueueWait(17.1,period));
+            s.previewWait=11.419; s.eligibility=11.411; s.resume=0.007;
+            Assert::IsTrue(s.WithinBudgetWithoutQueueWait(17.1,period));
+            Assert::IsFalse(s.WithinBudgetWithoutQueueWait(34.180,period));
+            Assert::IsFalse(s.WithinBudgetWithoutQueueWait(15.0,period));
+            s.eligibility=0; s.resume=11.411;
+            Assert::IsFalse(s.WithinBudgetWithoutQueueWait(17.1,period));
+            s.eligibility=12.0;
+            Assert::IsFalse(s.WithinBudgetWithoutQueueWait(17.1,period));
+        }
+
         TEST_METHOD(SubmitGapHistoryDoesNotRequireSoftwarePacing)
         {
             const double period = 1000.0 / 59.941;

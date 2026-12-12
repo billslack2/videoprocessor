@@ -4702,7 +4702,7 @@ struct LibplaceboVideoRenderer::Impl
         bool hadWindowStats=false;
         size_t low=SIZE_MAX, high=0;
         double maxSlotWait=0, maxPresent=0, maxWork=0, maxAge=0, maxGap=0, maxSourceGap=0;
-        uint64_t overBudget=0, softwareWaits=0, avoidedWaits=0;
+        uint64_t overBudget=0, withinBudgetWithoutQueueWait=0, softwareWaits=0, avoidedWaits=0;
         uint64_t captureHolds=0;
         double captureHoldPeak=0;
         double maxSoftwareWait=0, maxAvoidedWait=0;
@@ -4719,14 +4719,15 @@ struct LibplaceboVideoRenderer::Impl
         DebugLog::Log("VP recovery history: generation=%llu epoch=%llu trigger_serial=%llu reason=%s serial=%llu source=%llu frame=%llu repeat=%d timestamp=%lld submit_qpc=%lld gap_ms=%.3f credit_wait_ms=%.3f pacing_ms=%.3f max_lead_ms=%.3f bypass=%d work_ms=%.3f present_ms=%.3f gpu_ms=%.3f gpu_core_ms=%.3f fifo_after=%zu oldest_at_dequeue_ms=%.3f callback_age_ms=%.3f enqueue_age_ms=%.3f present_id=%u stats_valid=%d disjoint=%d displayed=%u sync_refresh=%u present_refresh=%u slot_timeout=%d software_wait_ms=%.3f"
             " slot_ready_qpc=%lld swap_end_qpc=%lld qpc_hz=%lld selected_source=%llu"
             " preview_wait_ms=%.3f dequeue_wait_ms=%.3f pre_render_active_ms=%.3f lookahead_ms=%.3f"
-            " render_lock_wait_ms=%.3f preparation_ms=%.3f source_upload_cpu_ms=%.3f render_ms=%.3f",
+            " render_lock_wait_ms=%.3f preparation_ms=%.3f source_upload_cpu_ms=%.3f render_ms=%.3f"
+            " preview_eligibility_ms=%.3f preview_resume_ms=%.3f",
             r.generation,r.epoch,r.trigger,r.reason,r.serial,r.source,r.frame,int(r.repeat),
             r.timestamp,r.submitQpc,r.gap,r.credit,r.pacing,r.requestedHold,int(r.bypass),
             r.work,r.swap,r.gpu,r.core,r.depth,r.oldest,r.callbackAge,r.enqueueAge,
             r.present,int(r.stats),int(r.disjoint),r.displayed,r.sync,r.refresh,int(r.slotTimeout),r.softwareMs,
             r.readyQpc,r.swapEndQpc,r.qpcHz,r.selectedSource,
             r.stages.previewWait,r.stages.dequeueWait,r.stages.preRender,r.stages.lookahead,
-            r.stages.renderLock,r.stages.preparation,r.stages.upload,r.stages.render);
+            r.stages.renderLock,r.stages.preparation,r.stages.upload,r.stages.render,r.stages.eligibility,r.stages.resume);
     }
 
     // Keep raw input identity separate from repeated outputs. The slot wait is
@@ -4854,7 +4855,10 @@ struct LibplaceboVideoRenderer::Impl
         w.maxSlotWait = (std::max)(w.maxSlotWait,flipQueue.LastWaitMs());
         w.maxPresent = (std::max)(w.maxPresent,record.swapBlockMs);
         w.maxWork = (std::max)(w.maxWork,work);
-        if (sample.expectedDisplayHz > 0 && work > 1000.0/sample.expectedDisplayHz) ++w.overBudget;
+        if (budget > 0 && work > budget) {
+            ++w.overBudget;
+            if (stages.WithinBudgetWithoutQueueWait(work, budget)) ++w.withinBudgetWithoutQueueWait;
+        }
         if (record.cadenceRepeat) {
             ++w.repeats;
             repeatPresents.fetch_add(1, std::memory_order_relaxed);
@@ -4896,7 +4900,7 @@ struct LibplaceboVideoRenderer::Impl
             (w.lastCallback - w.firstCallback) : 0.0;
         DebugLog::Log("VP async flip window: generation=%llu epoch=%llu window_ms=%llu source=%llu sources=%llu repeats=%llu skipped=%llu nonadvancing=%llu fifo_after=%zu..%zu slot_wait_peak_ms=%.3f slot_to_submit_end_peak_ms=%.3f over_budget=%llu swap_peak_ms=%.3f callback_to_submit_peak_ms=%.3f submit_gap_peak_ms=%.3f source_gap_peak_ms=%.3f two_refresh=%lld slot_failures_total=%llu busy_retries_total=%llu software_sleeps=%llu sleep_peak_ms=%.3f avoided_sleeps=%llu avoided_peak_ms=%.3f pending_est=%d..%d sync_hz=%.6f source_hz=%.6f sync_span_s=%.2f stats_status=%s target_hz=%.6f dxgi_diagnostic_only=1 capture_holds=%llu capture_peak_ms=%.3f render_ahead=%llu handoff_wait_peak_ms=%.3f handoff_late_peak_ms=%.3f"
             " display_intervals=%llu longest_refreshes=%u held_present=%u held_source=%llu"
-            " pid=%lu chain=%p epoch_start_qpc=%lld first_submit_qpc=%lld last_end_qpc=%lld qpc_hz=%lld first_input=%llu temporal=%d",
+            " pid=%lu chain=%p epoch_start_qpc=%lld first_submit_qpc=%lld last_end_qpc=%lld qpc_hz=%lld first_input=%llu over_budget_within_after_queue_wait=%llu temporal=%d",
             w.generation,w.epoch,now-w.start,w.lastSource,w.sources,w.repeats,w.skipped,w.nonadvancing,
             w.sources?w.low:0,w.high,w.maxSlotWait,w.maxWork,w.overBudget,w.maxPresent,w.maxAge,w.maxGap,
             w.maxSourceGap,w.hadWindowStats ? static_cast<long long>(w.refreshGaps) : -1LL,flipQueue.waitFailures,flipQueue.busyRetries,
@@ -4908,8 +4912,9 @@ struct LibplaceboVideoRenderer::Impl
             w.captureHolds,w.captureHoldPeak,renderAheadFrames,handoffWaitPeakMs,handoffLatePeakMs,
             w.displayIntervals,w.longestRefreshes,w.longestPresent,w.longestSource,
             GetCurrentProcessId(),static_cast<void*>(chain),w.epochStartQpc,w.firstSubmitQpc,
-            record.swapEndQpc,sample.qpcFrequency,w.firstInput,int(w.temporal));
+            record.swapEndQpc,sample.qpcFrequency,w.firstInput,w.withinBudgetWithoutQueueWait,int(w.temporal));
         w.firstSubmitQpc=0; w.temporal=false;
+        w.withinBudgetWithoutQueueWait=0;
         w.displayIntervals=w.longestSource=0;
         w.longestRefreshes=w.longestPresent=0;
         renderAheadFrames=0; handoffWaitPeakMs=handoffLatePeakMs=0.0;
@@ -21793,6 +21798,10 @@ releaseDriftBaseRetention =
             AlphaRecoveryHistory::Stages stages{};
             if (!repeatedTemporalOutput && !cadenceRepeat) {
                 stages.previewWait = preRenderTimings.previewWaitMs;
+                if (preRenderTimings.previewSource == sourceSequence) {
+                    stages.eligibility = preRenderTimings.previewEligibilityMs;
+                    stages.resume = preRenderTimings.previewResumeMs;
+                }
                 stages.dequeueWait = preRenderTimings.dequeueWaitMs;
                 stages.preRender = preRenderTimings.activeMs;
                 stages.lookahead = preRenderTimings.lookaheadMs;
