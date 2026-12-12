@@ -137,3 +137,43 @@ The following source anchors the replacement cadence. The log reports
 `VP display cadence restart ... hdmi_resync=0`; no display-mode change is requested.
 Failed presentation does not consume the pending restart. Subtitle packet data,
 source PTS, capture Queue/lookahead and NLS pixels remain unchanged.
+
+## Diagnosing a hitch on a shared desktop
+
+When latency or motion looks wrong, compare the VP submit time with the
+interval between actual display changes reported by Windows. VP's five-second
+flip summaries provide process, swap-chain and performance-counter boundaries.
+The renderer only counts adjacent, uniquely attributed DXGI display samples on
+a verified output. A value of `two_refresh=-1` means unavailable. On a shared
+desktop use the external tool below. It runs separately and never steers playback.
+
+With Python 3 and Intel PresentMon CLI 2.6.1, run either command from this checkout
+after VP has logged at least one flip window. Use the actual path to the executable.
+The first command captures in a temporary directory and prints a JSON summary.
+The second reads a saved trace collected with `--v1_metrics --qpc_time` and display
+tracking enabled.
+
+~~~powershell
+python tools/measure_vp_presentation.py --presentmon C:\Tools\PresentMon-2.6.1-x64.exe --seconds 60
+python tools/measure_vp_presentation.py --csv C:\Temp\vp.csv --log C:\Temp\vp.log
+~~~
+
+By default the tool uses the latest PID in `C:\Videoprocessor\vp\logs\vp.log`.
+Use `--pid` for an earlier session. Only complete matching windows starting at
+least five seconds into a generation/output epoch qualify. Partial windows,
+other swap chains and count mismatches contribute to `excluded_pid_rows`.
+A short capture can miss an event at either end. A trace from an older build
+without the new log fields requires an already settled recording and explicit
+`--pid 1234 --settled-chain 0xABC --hz 59.94` with the actual values.
+This mode provides no VP source identities or automatic warmup filtering.
+
+- `long_submit` and `long_display` count separate intervals over 1.5 refresh periods.
+  A queued present can cover a late submission. A long display interval refers
+  to the previous displayed frame, even if Windows discarded a present in between.
+- `dropped` counts PresentMon discards. Mode changes are context, and a nearby
+  flip transition alone cannot establish the cause of a hitch.
+- `input` is inferred from submission order only when counts agree and the VP
+  window is contiguous, non-temporal and free of skips or repeats. A null
+  identity means unknown. The report includes the first 30 relevant events.
+- These observations describe Windows display events. Neither source motion nor
+  the projector's physical scanout is measured by PresentMon.
