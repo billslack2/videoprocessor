@@ -299,7 +299,9 @@ private:
 	size_t m_sourcePreroll = 0;
 	size_t m_transferStock = 0;
 	AlphaQueuePolicy::ReserveSettlement m_reserveSettlement; // m_queueMutex
-    uint64_t m_reserveCoverUntil = 0; // Only while an existing transition is covered.
+    // A prior-generation snapshot can be invalid before the first new
+    // submission. Publish the bounded cover separately from that snapshot.
+    std::atomic<uint64_t> m_reserveCoverUntil{0};
 	size_t m_frameQueueMaxSize = 1;
 	uint64_t m_queueGeneration = 0;
 	uint64_t m_overflowLoggedGeneration = 0;

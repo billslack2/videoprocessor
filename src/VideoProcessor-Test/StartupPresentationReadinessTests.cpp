@@ -58,8 +58,14 @@ namespace VideoProcessorTest
             auto snapshot=AfterSubmission({},Submitted(true));
             Assert::IsTrue(Settle(gate,snapshot).release);
             gate.MarkRevealed();
+            const auto empty = PendingReserve(7);
+            Assert::IsTrue(Supported(empty));
+            Assert::IsTrue(!empty.sourceGeneration && !empty.selectedSequence && !empty.submissionSerial);
+            Assert::AreEqual<unsigned>(ReservePending, empty.flags);
+            auto oldBusy=Query(empty); oldBusy.queryStatus=QueryStatus::Busy;
+            Assert::IsTrue(gate.Evaluate(oldBusy).release);
+            const auto pending=gate.Evaluate(Query(empty));
             snapshot.flags |= ReservePending;
-            const auto pending=gate.Evaluate(Query(snapshot));
             Assert::IsFalse(pending.release);
             Assert::AreEqual(unsigned(RevealReason::AwaitingReserve),unsigned(pending.reason));
             auto stale=Query(snapshot); stale.rendererGeneration=8;

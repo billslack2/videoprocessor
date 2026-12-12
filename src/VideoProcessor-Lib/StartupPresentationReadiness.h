@@ -8,6 +8,7 @@
 namespace StartupPresentation
 {
     constexpr uint32_t SnapshotVersion = 1;
+    constexpr uint64_t MaximumReserveCoverMs = 450;
     constexpr uint64_t MaximumGeometryWaitMs = 3000;
     constexpr uint64_t StableGeometryMs = 250;
     constexpr uint32_t StableGeometrySources = 3;
@@ -39,6 +40,14 @@ namespace StartupPresentation
     };
     static_assert(std::is_standard_layout<SnapshotV1>::value &&
         std::is_trivially_copyable<SnapshotV1>::value, "Readiness export requires a fixed-layout copy");
+
+    inline SnapshotV1 PendingReserve(uint32_t rendererGeneration)
+    {
+        SnapshotV1 snapshot;
+        snapshot.rendererGeneration = rendererGeneration;
+        snapshot.flags = ReservePending;
+        return snapshot;
+    }
 
     struct Context
     {

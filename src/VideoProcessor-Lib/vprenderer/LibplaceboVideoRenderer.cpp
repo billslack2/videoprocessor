@@ -24398,6 +24398,14 @@ bool LibplaceboVideoRenderer::FinalizeRetirementForShutdown() noexcept
 bool LibplaceboVideoRenderer::GetStartupPresentationReadiness(StartupPresentation::SnapshotV1& snapshot) const
 {
     if (!m_impl) return false;
+    // Reset invalidates the old snapshot before a new picture can supply
+    // one. A busy geometry query alone does not keep an already-revealed
+    // renderer covered. Publish only the transition flag, never old proof.
+    const auto until=m_reserveCoverUntil.load(std::memory_order_acquire);
+    if (until && GetTickCount64()<until && m_impl->settleReserve.load(std::memory_order_acquire)) {
+        snapshot=StartupPresentation::PendingReserve(m_callbackGeneration);
+        return true;
+    }
     const auto revision=m_impl->startupReadinessRevision.load(std::memory_order_acquire);
     std::unique_lock<std::mutex> lock(m_impl->startupReadinessMutex,std::try_to_lock);
     if (!lock.owns_lock() || m_impl->startupPublishedRevision!=revision) return false;
@@ -24412,11 +24420,6 @@ bool LibplaceboVideoRenderer::GetStartupPresentationReadiness(StartupPresentatio
         snapshot.sourceFormatKey!=AlphaSourceFormatKey(*m_videoState) ||
         m_impl->resizePending.load(std::memory_order_acquire) ||
         m_impl->outputRenegotiationPending.load(std::memory_order_acquire)) return false;
-    // A UI reveal may be pending on a reset even when the original
-    // geometry gate is disarmed. The query never blocks submission.
-    if (m_reserveCoverUntil && GetTickCount64() < m_reserveCoverUntil &&
-        m_impl->settleReserve.load(std::memory_order_acquire))
-        snapshot.flags |= StartupPresentation::ReservePending;
     return revision==m_impl->startupReadinessRevision.load(std::memory_order_acquire) &&
         snapshot.viewportEpoch==m_viewportRequestSerial.load(std::memory_order_acquire);
 }
@@ -28178,7 +28181,9 @@ void LibplaceboVideoRenderer::RenderLoop()
                     prefillTarget > PrefillTargetLocked() && m_sourcePreroll <= PrefillTargetLocked())
                 {
                     m_reserveSettlement.Begin(PrefillTargetLocked(), m_impl->flipQueue.Depth(), m_frameQueueMaxSize);
-                    if (m_reserveSettlement.remaining) m_reserveCoverUntil = GetTickCount64()+450;
+                    if (m_reserveSettlement.remaining && !m_reserveCoverUntil.load(std::memory_order_relaxed))
+                        m_reserveCoverUntil.store(GetTickCount64()+StartupPresentation::MaximumReserveCoverMs,
+                            std::memory_order_release);
                 }
 				m_startupPrefillPending = false;
 				prefillReleased = true;
@@ -28966,10 +28971,11 @@ void LibplaceboVideoRenderer::RenderLoop()
                             reserveResult = "policy_or_output_change";
                             m_reserveSettlement = {};
                         }
-						if (m_reserveCoverUntil && frameGeneration == m_queueGeneration &&
+                        const auto coverUntil=m_reserveCoverUntil.load(std::memory_order_relaxed);
+                        if (coverUntil && frameGeneration == m_queueGeneration &&
                             !m_startupPrefillPending && actuallySubmitted && !retire &&
-                            (!m_reserveSettlement.remaining || GetTickCount64() >= m_reserveCoverUntil))
-                            m_reserveCoverUntil = 0;
+                            (!m_reserveSettlement.remaining || GetTickCount64() >= coverUntil))
+                            m_reserveCoverUntil.store(0,std::memory_order_release);
                         recoveredBacklog = retire != 0;
 						if (recoveredBacklog)
 						{
@@ -29525,7 +29531,8 @@ void LibplaceboVideoRenderer::BeginQueueGeneration(
 		m_startupPrefillPending = true;
 		m_transferStock = 0;
 		m_reserveSettlement = {};
-        m_reserveCoverUntil = m_impl && m_impl->settleReserve.load() ? GetTickCount64()+450 : 0;
+        m_reserveCoverUntil.store(m_impl && m_impl->settleReserve.load() ?
+            GetTickCount64()+StartupPresentation::MaximumReserveCoverMs : 0,std::memory_order_release);
 		m_queueDepthWindowStartNs = SteadyClockNowNs();
 		m_queueDepthWindowDequeues = 0;
 		m_queueDepthWindowHasSamples = false;
