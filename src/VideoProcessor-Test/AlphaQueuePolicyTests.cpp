@@ -662,6 +662,52 @@ namespace Tests
             }
         }
 
+        TEST_METHOD(SubmitGapHistoryDoesNotRequireSoftwarePacing)
+        {
+            const double period = 1000.0 / 59.941;
+            using History = AlphaRecoveryHistory;
+            Assert::IsTrue(History::TraceSubmitGap(31.079, period, false, true, false, false));
+            Assert::IsFalse(History::TraceSubmitGap(1.5 * period, period, false, true, false, false));
+            Assert::IsFalse(History::TraceSubmitGap(41.71, period, false, false, false, false));
+            Assert::IsFalse(History::TraceSubmitGap(33.37, period, false, true, true, false));
+            Assert::IsFalse(History::TraceSubmitGap(33.37, period, false, true, false, true));
+            Assert::IsFalse(History::TraceSubmitGap(33.37, 0.0, true, true, false, false));
+            Assert::IsTrue(History::TraceSubmitGap(33.37, period, true, false, false, true));
+        }
+
+        TEST_METHOD(IncidentStagesSurviveLateGpuTimingAndQueueRecovery)
+        {
+            AlphaRecoveryHistory history;
+            AlphaRecoveryHistory::Row row{};
+            row.generation=1; row.epoch=3; row.serial=14575; row.source=14575;
+            row.selectedSource=14575; row.qpcHz=10000000;
+            row.gap=55.707; row.credit=21.014; row.work=34.484;
+            row.stages.render=0.417; row.stages.previewWait=0.001;
+            row.submitQpc=4327892851258;
+            row.readyQpc=row.submitQpc-343680;
+            row.swapEndQpc=row.submitQpc+1160;
+            size_t emitted=0;
+            auto check=[&](const AlphaRecoveryHistory::Row& saved) {
+                ++emitted;
+                Assert::IsTrue(saved.serial==14575 && saved.selectedSource==14575);
+                Assert::AreEqual("stale_age",saved.reason);
+                Assert::AreEqual(0.417,saved.stages.render,0.00001);
+                Assert::AreEqual(-1.0,saved.stages.preparation,0.00001);
+                Assert::AreEqual(3.591,saved.gpu,0.00001);
+                Assert::AreEqual(saved.work,
+                    (saved.swapEndQpc-saved.readyQpc)*1000.0/saved.qpcHz,0.00001);
+            };
+            history.Push(row,check);
+            Assert::IsTrue(history.Mark(1,14575,3000,"slot_bypass",false));
+            Assert::IsTrue(history.Mark(1,14575,3000,"stale_age",true));
+            history.Resolve(1,14575,14575,3.591,0.825);
+            history.Resolve(2,14575,14575,99,99);
+            Assert::IsTrue(emitted==0);
+            history.Flush(check);
+            history.Flush(check);
+            Assert::IsTrue(emitted==1);
+        }
+
         TEST_METHOD(MatchedRecoveryDoesNotDependOnCaptureWinningTheQueueLock)
         {
             // Dec 12, 13:46:43. Source 48242 was ready, with six older

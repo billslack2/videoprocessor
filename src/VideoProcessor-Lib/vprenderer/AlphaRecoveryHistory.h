@@ -12,6 +12,12 @@ class AlphaRecoveryHistory
 public:
     static constexpr size_t Capacity = 16;
     static constexpr size_t Before = 6, After = 4;
+    // Diagnostic only. Durations are wall time. Lookahead is within preRender,
+    // upload within preparation. A cached repeat has no new source stages.
+    struct Stages {
+        double previewWait=-1, dequeueWait=-1, preRender=-1, lookahead=-1, renderLock=-1;
+        double preparation=-1, upload=-1, render=-1;
+    };
     struct Row {
         uint64_t generation = 0, epoch = 0, serial = 0, source = 0, frame = 0;
         uint64_t trigger = 0;
@@ -25,6 +31,9 @@ public:
         double gpu = -1, core = -1;
         bool slotTimeout = false;
         double softwareMs = 0;
+        int64_t readyQpc=0, swapEndQpc=0, qpcHz=0;
+        uint64_t selectedSource=0;
+        Stages stages{};
     };
 
     template<class Emit>
@@ -180,6 +189,15 @@ public:
             row.gpu = total;
             row.core = core;
         }
+    }
+
+    // Keep incident recording independent of the optional refresh clock.
+    // A slow source on a faster output has intentional gaps between presents.
+    static bool TraceSubmitGap(double gapMs, double displayPeriodMs, bool refreshClock,
+        bool matchedSource, bool temporal, bool repeat)
+    {
+        return displayPeriodMs > 0 && gapMs > 1.5 * displayPeriodMs &&
+            (refreshClock || (matchedSource && !temporal && !repeat));
     }
 
     // The ordinary gap throttle must never hide a subsequent recovery.

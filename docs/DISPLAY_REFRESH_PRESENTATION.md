@@ -177,3 +177,21 @@ This mode provides no VP source identities or automatic warmup filtering.
   identity means unknown. The report includes the first 30 relevant events.
 - These observations describe Windows display events. Neither source motion nor
   the projector's physical scanout is measured by PresentMon.
+
+### Reading a recovery incident
+
+For matched progressive input, the bounded history also records submit gaps
+over 1.5 refresh periods with every-refresh scheduling disabled. A gap means a
+late CPU submission. Use the Windows trace to check display changes separately.
+The first displayed result in a trace has no verified predecessor. Starting a
+trace can itself perturb playback. Check incidents at capture boundaries before
+attributing them to steady playback.
+
+Each marked row gives the input and selected source, slot-ready, submit and
+swap-end performance counters and their frequency. Compare the slot wait with
+work after admission. The preview and dequeue waits, active pre-render work,
+render lock, preparation, render and Present fields help locate a stall.
+Lookahead is included in active pre-render time and upload is included in
+preparation. GPU work overlaps CPU work. Avoid summing nested counters or
+adding GPU time to wall time. Negative stage values mean unavailable.
+The trace reuses existing measurements and adds no new wait or readback.

@@ -4716,11 +4716,17 @@ struct LibplaceboVideoRenderer::Impl
 
     static void LogRecoveryRow(const AlphaRecoveryHistory::Row& r)
     {
-        DebugLog::Log("VP recovery history: generation=%llu epoch=%llu trigger_serial=%llu reason=%s serial=%llu source=%llu frame=%llu repeat=%d timestamp=%lld submit_qpc=%lld gap_ms=%.3f credit_wait_ms=%.3f pacing_ms=%.3f max_lead_ms=%.3f bypass=%d work_ms=%.3f present_ms=%.3f gpu_ms=%.3f gpu_core_ms=%.3f fifo_after=%zu oldest_at_dequeue_ms=%.3f callback_age_ms=%.3f enqueue_age_ms=%.3f present_id=%u stats_valid=%d disjoint=%d displayed=%u sync_refresh=%u present_refresh=%u slot_timeout=%d software_wait_ms=%.3f",
+        DebugLog::Log("VP recovery history: generation=%llu epoch=%llu trigger_serial=%llu reason=%s serial=%llu source=%llu frame=%llu repeat=%d timestamp=%lld submit_qpc=%lld gap_ms=%.3f credit_wait_ms=%.3f pacing_ms=%.3f max_lead_ms=%.3f bypass=%d work_ms=%.3f present_ms=%.3f gpu_ms=%.3f gpu_core_ms=%.3f fifo_after=%zu oldest_at_dequeue_ms=%.3f callback_age_ms=%.3f enqueue_age_ms=%.3f present_id=%u stats_valid=%d disjoint=%d displayed=%u sync_refresh=%u present_refresh=%u slot_timeout=%d software_wait_ms=%.3f"
+            " slot_ready_qpc=%lld swap_end_qpc=%lld qpc_hz=%lld selected_source=%llu"
+            " preview_wait_ms=%.3f dequeue_wait_ms=%.3f pre_render_active_ms=%.3f lookahead_ms=%.3f"
+            " render_lock_wait_ms=%.3f preparation_ms=%.3f source_upload_cpu_ms=%.3f render_ms=%.3f",
             r.generation,r.epoch,r.trigger,r.reason,r.serial,r.source,r.frame,int(r.repeat),
             r.timestamp,r.submitQpc,r.gap,r.credit,r.pacing,r.requestedHold,int(r.bypass),
             r.work,r.swap,r.gpu,r.core,r.depth,r.oldest,r.callbackAge,r.enqueueAge,
-            r.present,int(r.stats),int(r.disjoint),r.displayed,r.sync,r.refresh,int(r.slotTimeout),r.softwareMs);
+            r.present,int(r.stats),int(r.disjoint),r.displayed,r.sync,r.refresh,int(r.slotTimeout),r.softwareMs,
+            r.readyQpc,r.swapEndQpc,r.qpcHz,r.selectedSource,
+            r.stages.previewWait,r.stages.dequeueWait,r.stages.preRender,r.stages.lookahead,
+            r.stages.renderLock,r.stages.preparation,r.stages.upload,r.stages.render);
     }
 
     // Keep raw input identity separate from repeated outputs. The slot wait is
@@ -4735,7 +4741,8 @@ struct LibplaceboVideoRenderer::Impl
         flipWindow = {};
     }
     void ObserveFlip(const AlphaPresentationRecord& record, const AlphaDxgiPresentationSample& sample,
-        const AlphaDisplayedFrame& previousDisplay, IDXGISwapChain* chain)
+        const AlphaDisplayedFrame& previousDisplay, IDXGISwapChain* chain,
+        const AlphaRecoveryHistory::Stages& stages, double sourceHz)
     {
         flipReporting.store(flipQueue.Active(), std::memory_order_relaxed);
         flipStatsAvailable.store(sample.available, std::memory_order_relaxed);
@@ -4804,6 +4811,11 @@ struct LibplaceboVideoRenderer::Impl
         row.repeat = record.cadenceRepeat;
         row.timestamp = record.captureTimestamp;
         row.submitQpc = record.submitQpc;
+        row.readyQpc = flipActive ? flipQueue.ReadyAt() : 0;
+        row.swapEndQpc = record.swapEndQpc;
+        row.qpcHz = sample.qpcFrequency;
+        row.selectedSource = record.selectedSourceSequence;
+        row.stages = stages;
         row.gap = gap;
         row.credit = flipActive ? flipQueue.CreditWaitMs() : -1.0;
         row.pacing = flipActive ? flipQueue.PacingMs() : -1.0;
@@ -4828,7 +4840,9 @@ struct LibplaceboVideoRenderer::Impl
         const bool skippedSource = !row.repeat && w.lastSource && row.source > w.lastSource + 1;
         const char* trigger = syncBreak ? "sync_break" : row.bypass ? "slot_bypass" :
             skippedSource ? "source_gap" : budget > 0 && work > budget ? "over_budget" :
-            budget > 0 && MatchedRefreshClockActive() && gap > 1.5*budget ? "submit_gap" : nullptr;
+            AlphaRecoveryHistory::TraceSubmitGap(gap, budget, MatchedRefreshClockActive(),
+                flipActive && PresentationConfig::MatchedSourceRate(sourceHz, sample.expectedDisplayHz),
+                record.temporalActive, row.repeat) ? "submit_gap" : nullptr;
         if (trigger) recoveryHistory.Mark(row.generation,row.serial,now,trigger,false);
         if (!flipActive) {
             w.previousSubmit = record.submitQpc;
@@ -21775,7 +21789,19 @@ releaseDriftBaseRetention =
 			record.cadenceRepeat = cadenceRepeat;
 			record.releaseReason = AlphaSourceReleaseReason::Submitted;
 
-            const AlphaDxgiPresentationSample sample = ObservePresent(record);
+            const double livePreparationMs=std::chrono::duration<double,std::milli>(renderStart-renderWorkStarted).count();
+            AlphaRecoveryHistory::Stages stages{};
+            if (!repeatedTemporalOutput && !cadenceRepeat) {
+                stages.previewWait = preRenderTimings.previewWaitMs;
+                stages.dequeueWait = preRenderTimings.dequeueWaitMs;
+                stages.preRender = preRenderTimings.activeMs;
+                stages.lookahead = preRenderTimings.lookaheadMs;
+                stages.renderLock = preRenderTimings.renderLockWaitMs;
+                stages.upload = record.sourceUploadCpuMs;
+            }
+            stages.preparation = livePreparationMs;
+            stages.render = renderMs;
+            const AlphaDxgiPresentationSample sample = ObservePresent(record, stages, captureRateHz);
             LogFrameStamp(stamp,record);
             if (AnalysisDiagnosticTrace::FramesActive())
             {
@@ -21805,7 +21831,6 @@ releaseDriftBaseRetention =
             const uint64_t correlationNow=GetTickCount64();
             // Include live analysis/upload/preparation before the GPU render call.
             // Charge preview only once when this source produces multiple outputs.
-            const double livePreparationMs=std::chrono::duration<double,std::milli>(renderStart-renderWorkStarted).count();
             const double beforeRenderMs=repeatedTemporalOutput?0:preRenderTimings.activeMs+preRenderTimings.renderLockWaitMs;
             if (outputTraceEnabled || incidentTraceEnabled) {
                 OutputCorrelationTrace::Record trace{};
@@ -22609,7 +22634,8 @@ releaseDriftBaseRetention =
 		return rendered && submitted;
 	}
 
-    AlphaDxgiPresentationSample ObservePresent(AlphaPresentationRecord& record)
+    AlphaDxgiPresentationSample ObservePresent(AlphaPresentationRecord& record,
+        const AlphaRecoveryHistory::Stages& stages = {}, double sourceHz = 0)
     {
         const int64_t submittedAtNs = SteadyClockNowNs();
         AlphaDxgiPresentationSample sample;
@@ -22698,7 +22724,7 @@ releaseDriftBaseRetention =
         const auto previousDisplay = presentationTelemetry.DisplayedFrame();
         presentationTelemetry.RecordSubmission(record);
         presentationTelemetry.Observe(sample);
-        ObserveFlip(record, sample, previousDisplay, nativeSwapchain.p);
+        ObserveFlip(record, sample, previousDisplay, nativeSwapchain.p, stages, sourceHz);
         {
             // Optional telemetry must never hold up a live submission.
             std::unique_lock<std::mutex> guard(osdDelayMutex, std::try_to_lock);
