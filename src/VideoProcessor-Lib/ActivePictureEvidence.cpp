@@ -3185,9 +3185,11 @@ ActivePicturePresentationRetentionEvidence EvaluateActivePicturePresentationRete
     // unqualified raster observation cannot disprove the old edge on its own.
     // Inspect the actual retained line for separated objects crossing it.
     if (relativeBudget && raw.available && raw.authorityOrigin==ActivePictureAuthorityOrigin::NATIVE &&
-        raw.classification==ActivePictureClassification::FULL_RASTER_TRUSTED &&
+        (raw.classification==ActivePictureClassification::FULL_RASTER_TRUSTED ||
+         raw.classification==ActivePictureClassification::PROVISIONAL) &&
         trustedPresentation.trustedBarAxes==ActivePictureBounds::BarAxes::TOP_BOTTOM &&
-        candidate.left==0 && candidate.top==0 && candidate.right==source.width && candidate.bottom==source.height &&
+        IsValidBoundsForSource(candidate,source) &&
+        (candidate.top<trustedPresentation.top || candidate.bottom>trustedPresentation.bottom) &&
         source.range!=AnalysisLumaRange::Unknown) {
         const size_t initial=samples.lumaSamples;
         bool failed=false;
@@ -3204,10 +3206,10 @@ ActivePicturePresentationRetentionEvidence EvaluateActivePicturePresentationRete
             edge.depth=trustedPresentation.top;
             edge.contrast=result.excludedTop.innerBoundaryContrast;
             const int black=source.range==AnalysisLumaRange::Limited?64:0;
-            const int top=ExperimentalAspect::CrossingPictureRowDepth(source.width,source.height,false,edge,black,read,failed);
+            const int top=ExperimentalAspect::RetainedRowCrossing(source.width,source.height,false,edge,source.height-trustedPresentation.bottom,black,read,failed);
             edge.depth=source.height-trustedPresentation.bottom;
             edge.contrast=result.excludedBottom.innerBoundaryContrast;
-            const int bottom=top?0:ExperimentalAspect::CrossingPictureRowDepth(source.width,source.height,true,edge,black,read,failed);
+            const int bottom=top?0:ExperimentalAspect::RetainedRowCrossing(source.width,source.height,true,edge,trustedPresentation.top,black,read,failed);
             relativeBudget->Checkpoint();
             if (!failed) {relative.crossingTopDepth=top;relative.crossingBottomDepth=bottom;}
         } catch(const AnalysisEvaluationCancelled&) {

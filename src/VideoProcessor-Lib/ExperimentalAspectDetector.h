@@ -42,7 +42,7 @@ struct Result {
     double unpairedBoundarySupport[4]{}, fullExtentScore=0;
     // Axis indices follow the directional scans (horizontal X, vertical Y).
     bool opposingMatteQualified[2]{}, exteriorPictureConflict[2]{};
-    int pictureRowDepth[2]{};
+    int pictureRowDepth[2]{}, crossedSeamDepth[2]{};
     bool onlyPictureRowConflict=false;
     bool tintedBand[4]{}, tintedRasterEdge[4]{};
     const char* reason="invalid-source";
@@ -208,6 +208,66 @@ int CrossingPictureRowDepth(int width,int height,bool bottom,const Edge& edge,
     if (failed || (!distributedCrossing && !sparseStepAcrossObjects)) return 0;
     // The outer sample is inside any retained crop at least this deep.
     return edge.depth-outerOffset+1;
+}
+// Sparse objects may invalidate a nominated line without identifying movie
+// pixels in an established matte. Test the exact retained seam independently.
+// A tall, locally solid object must cross it, and several distant objects must
+// occupy the opposing excluded strip. A caption confined to one bar cannot
+// supply both observations. An incomplete scan supplies neither.
+template<class Read>
+int RetainedRowCrossing(int width,int height,bool bottom,const Edge& edge,int oppositeDepth,
+    int black,Read& pixel,const bool& failed) {
+    const int witness=CrossingPictureRowDepth(width,height,bottom,edge,black,pixel,failed);
+    if (!witness || oppositeDepth<32) return 0;
+    constexpr int lanes=96;
+    const int reach=(std::max)(4,height/75);
+    if (edge.depth<=reach || edge.depth+reach>=height) return 0;
+    const int boundary=bottom?height-1-edge.depth:edge.depth;
+    const int direction=bottom?-1:1;
+    std::array<int,lanes> outside{};
+    for (int lane=0;lane<lanes && !failed;++lane)
+        outside[lane]=pixel((2*lane+1)*width/(2*lanes),boundary-direction*reach);
+    if (failed) return 0;
+    auto sorted=outside;
+    std::nth_element(sorted.begin(),sorted.begin()+lanes/4,sorted.end());
+    const int floor=(std::max)(black,sorted[lanes/4]);
+    bool previousSolid=false, broadObject=false;
+    for (int lane=0;lane<lanes && !failed && !broadObject;++lane) {
+        int low=outside[lane], high=low;
+        const int x=(2*lane+1)*width/(2*lanes);
+        if (low>floor+20) for (int k : {-2,-1,0,1,2,3}) {
+            const int v=pixel(x,boundary+direction*k*reach/3);
+            low=(std::min)(low,v);high=(std::max)(high,v);
+            if (low<=floor+20 || high-low>36) break;
+        }
+        const bool solid=low>floor+20 && high-low<=36;
+        if (solid && previousSolid) {
+            const int mid=lane*width/lanes;
+            const int v=pixel(mid,boundary);
+            broadObject=v>floor+20 && std::abs(v-low)<=36;
+        }
+        previousSolid=solid;
+    }
+    if (!broadObject || failed) return 0;
+    for (int layer=1;layer<=12 && !failed;++layer) {
+        const int depth=layer*oppositeDepth/13;
+        const int y=bottom?depth:height-1-depth;
+        std::array<int,lanes> line{};
+        for (int lane=0;lane<lanes && !failed;++lane)
+            line[lane]=pixel((2*lane+1)*width/(2*lanes),y);
+        if (failed) return 0;
+        auto levels=line;
+        std::nth_element(levels.begin(),levels.begin()+lanes/4,levels.end());
+        const int threshold=(std::max)(black,levels[lanes/4])+20;
+        int groups=0,first=lanes,last=-lanes,count=0;
+        for (int lane=0;lane<lanes;++lane) if (line[lane]>threshold) {
+            if (lane-last>=lanes/12) ++groups;
+            first=(std::min)(first,lane);last=lane;++count;
+        }
+        if (groups>=3 && count>=lanes/12 && first<lanes/5 && last>=3*lanes/4)
+            return witness;
+    }
+    return 0;
 }
 // A few coincident lane transitions can be lettering or one straight edge
 // of a tile. Independently corroborate the candidate's own contrast over a
@@ -617,8 +677,9 @@ Result Measure(int width,int height,int nominalBlack,Read read,Allow allow,
             if (axis == 1) {
                 int depth=varyingLanes >= 3 ?
                     DimPictureRowDepth(width,height,k!=0,edge.depth,nominalBlack,pixel,failed) : 0;
-                if (!depth) depth=CrossingPictureRowDepth(width,height,k!=0,edge,nominalBlack,pixel,failed);
                 out.pictureRowDepth[k]=depth;
+                if (!depth && CrossingPictureRowDepth(width,height,k!=0,edge,nominalBlack,pixel,failed))
+                    out.crossedSeamDepth[k]=edge.depth;
             }
             matteSides[k]=quiet>=3 && edge.support>=7.0/9;
         }
@@ -628,7 +689,8 @@ Result Measure(int width,int height,int nominalBlack,Read read,Allow allow,
             if(difference<=32)++agreeing;
             if(difference>MaxOpposingMatteDifference)++mismatched;
         }
-        const bool dimRows = axis==1 && (out.pictureRowDepth[0] || out.pictureRowDepth[1]);
+        const bool dimRows = axis==1 && (out.pictureRowDepth[0] || out.pictureRowDepth[1] ||
+            out.crossedSeamDepth[0] || out.crossedSeamDepth[1]);
         if (dimRows) out.onlyPictureRowConflict=!conflict && mismatched<3;
         if(conflict || dimRows || mismatched>=3){
             accepted[axis]=false;out.acceptedPairAttempt[axis]=0;

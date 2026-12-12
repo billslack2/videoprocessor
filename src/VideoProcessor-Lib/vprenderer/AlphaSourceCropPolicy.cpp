@@ -1108,9 +1108,11 @@ namespace AlphaSourceCrop
         // is negative evidence only, for the exact old line tested on this source.
         const auto& checked=input.retention.relativeContinuation;
         if ((checked.crossingTopDepth || checked.crossingBottomDepth) &&
-            decision.observation.transitionDeferred && input.compatiblePresentation && input.trustedGeometryAvailable &&
+            decision.observation.classification==ActivePictureClassification::PROVISIONAL &&
+            input.compatiblePresentation && input.trustedGeometryAvailable &&
             input.evidence.available && input.evidence.authorityOrigin==ActivePictureAuthorityOrigin::NATIVE &&
-            input.evidence.classification==ActivePictureClassification::FULL_RASTER_TRUSTED &&
+            (input.evidence.classification==ActivePictureClassification::FULL_RASTER_TRUSTED ||
+             input.evidence.classification==ActivePictureClassification::PROVISIONAL) &&
             input.trustedGeneration==input.sourceGeneration && input.sourceGeneration && input.sourceSequence &&
             input.sourceIdentity.transportGeneration==input.sourceGeneration &&
             input.sourceIdentity.acceptedSequence==input.sourceSequence &&
@@ -1119,7 +1121,7 @@ namespace AlphaSourceCrop
             SameAnalysisFrameIdentity(checked.identity,input.sourceIdentity) &&
             SameTrustedCropContract(checked.base,input.trustedGeometry) &&
             SameTrustedCropContract(checked.base,input.presentationBeforeObservation) &&
-            checked.candidate.SameRectangleAndAxes(input.evidence.trustedBounds)) {
+            checked.candidate.SameRectangleAndAxes(input.outwardCandidate)) {
             auto& axis=decision.observation.axisEvidence;
             if (checked.crossingTopDepth) axis.pictureTopDepth=checked.crossingTopDepth;
             if (checked.crossingBottomDepth) axis.pictureBottomDepth=checked.crossingBottomDepth;

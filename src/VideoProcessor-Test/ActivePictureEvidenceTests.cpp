@@ -6107,6 +6107,51 @@ namespace VideoProcessorTest
             Assert::AreEqual(276,unchanged.trustedBounds.top);
         }
 
+        TEST_METHOD(WideTextInsideOrAcrossGenuineBarsCannotDisproveTheMovieBoundaries)
+        {
+            const int w=1920,h=1080,top=138,bottom=h-top;
+            const ActivePictureBounds base{0,top,w,bottom,w,h,double(w)/(bottom-top),
+                ActivePictureBounds::BarAxes::TOP_BOTTOM};
+            std::vector<uint16_t> pixels(w*h*3/2,512u<<6);
+            AnalysisLumaSource source{reinterpret_cast<const uint8_t*>(pixels.data()),pixels.size()*2,
+                w,h,w*2,w*2,AnalysisLumaFormat::P010,VideoFrameEncoding::UNKNOWN,ColorSpace::REC_709,1};
+            source.range=AnalysisLumaRange::Limited;
+            AnalysisEvaluationBudget budget(nullptr,nullptr);
+            for (bool upper : {false,true}) for (bool both : {false,true})
+                for (bool backed : {false,true}) for (int placement : {-14,0,14,32}) {
+                for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
+                    int luma=64;
+                    if (y>=top && y<bottom)
+                        luma+=y<top+40 || y>bottom-40 ? 4 : 130+(y/70+x/90)%60;
+                    auto drawCaption=[&](int center) {
+                        const int dy=y-center;
+                        if (std::abs(x-w/2)>=800 || std::abs(dy)>14) return;
+                        if (backed) luma=88+(luma-64)/4;
+                        if ((x/61)%4!=3 && std::abs(dy)<=11 && (x%17<5 || (dy+20)%13<3))
+                            luma=730;
+                    };
+                    if (upper || both) drawCaption(top-placement);
+                    if (!upper || both) drawCaption(bottom+placement);
+                    pixels[y*w+x]=static_cast<uint16_t>(luma<<6);
+                }
+                auto measured=ExperimentalAspect::Measure(w,h,64,[&](int x,int y,ExperimentalAspect::Pixel& p) {
+                    AnalysisLumaSample sample;
+                    if (!source.Sample(x,y,sample)) return false;
+                    p={sample.luma,sample.chromaU,sample.chromaV};
+                    return true;
+                },[]{return true;});
+                auto raw=ExperimentalAspect::EvidenceFromMeasurement(source,measured);
+                if (!raw.available) raw=ExperimentalAspect::CurrentFallback(source,measured);
+                const auto global=EvaluateActivePictureGlobalNearBlack(source);
+                const auto dark=EvaluateActivePictureArDarkness(source,raw,global);
+                const auto retention=EvaluateActivePicturePresentationRetention(source,base,raw,global,dark,nullptr,&budget);
+                Assert::AreEqual(0,raw.axisEvidence.pictureTopDepth);
+                Assert::AreEqual(0,raw.axisEvidence.pictureBottomDepth);
+                Assert::AreEqual(0,retention.relativeContinuation.crossingTopDepth);
+                Assert::AreEqual(0,retention.relativeContinuation.crossingBottomDepth);
+            }
+        }
+
         TEST_METHOD(CurrentObjectsCrossingHeldMatteRequireExactFrameBaseAndWorkerContext)
         {
             using namespace AlphaSourceCrop;
@@ -6115,6 +6160,7 @@ namespace VideoProcessorTest
             // Separate objects cross the old top line against black. The lower
             // half stays quiet so an outward change still needs confirmation.
             for (int x : {50, 480, 990, 1580}) frame.FillRectangle(x,56,x+100,104,300);
+            for (int x : {70, 550, 1050, 1610}) frame.FillRectangle(x,1032,x+100,1054,220);
             auto source=frame.P010Source();
             source.range=AnalysisLumaRange::Limited;
             const ActivePictureBounds base{0,80,1920,1000,1920,1080,1920./920,
