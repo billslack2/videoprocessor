@@ -130,7 +130,12 @@ struct AlphaDisplayedFrame
 	int64_t swapEndQpc = 0;
 	int64_t displayQpc = 0;
 	int64_t qpcFrequency = 0;
+	uint32_t presentId = 0, refresh = 0;
+	uint64_t selectedSource = 0;
 
+	// Only adjacent, individually attributed presents resolve an interval.
+	// Polling can skip IDs even when Windows displayed every one of them.
+	uint32_t RefreshesSince(const AlphaDisplayedFrame& previous, int64_t nowQpc) const;
 	bool DelayAt(int64_t hardwareNow, int64_t hardwareFrequency,
 		int64_t beforeClockReadQpc, int64_t afterClockReadQpc,
 		double& presentMs, double& totalMs) const;

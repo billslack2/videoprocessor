@@ -176,6 +176,39 @@ namespace Tests
 			telemetry.Observe(last);
 		}
 
+		TEST_METHOD(OnlyAdjacentVerifiedPresentsGiveDisplayIntervals)
+		{
+			AlphaPresentationTelemetry telemetry;
+			Warm(telemetry, Flip(40, 100, 10000000));
+			auto present = [&](uint32_t id, uint32_t refresh, int64_t qpc) {
+				auto record = Record(id);
+				record.selectedSourceSequence = id + 100;
+				record.selectedCaptureTimestamp = id;
+				record.submitQpc = qpc - 20000;
+				record.swapEndQpc = qpc - 10000;
+				telemetry.RecordSubmission(record);
+				telemetry.Observe(Flip(id, refresh, qpc));
+				return telemetry.DisplayedFrame();
+			};
+			const auto first = present(41,101,10166667);
+			const auto second = present(42,103,10500001);
+			Assert::AreEqual<uint64_t>(141,first.selectedSource);
+			Assert::AreEqual(2u,second.RefreshesSince(first,10500002));
+			Assert::AreEqual(0u,second.RefreshesSince(first,10500000)); // future
+			Assert::AreEqual(0u,second.RefreshesSince(first,14000000)); // stale
+			telemetry.Observe(Flip(42,103,10500001));
+			Assert::AreEqual(0u,telemetry.DisplayedFrame().RefreshesSince(second,10500002));
+			const auto fourth = present(44,105,10833335);
+			Assert::AreEqual(0u,fourth.RefreshesSince(second,10833336)); // polling hole
+			const auto fifth = present(45,106,11000002);
+			Assert::AreEqual(1u,fifth.RefreshesSince(fourth,11000003));
+			AlphaDxgiPresentationSample filtered;
+			filtered.generation=1;
+			filtered.timingStatus=AlphaPresentationTimingStatus::UnverifiedOutput;
+			telemetry.Observe(filtered);
+			Assert::AreEqual(0u,telemetry.DisplayedFrame().RefreshesSince(fifth,11166669));
+		}
+
 		TEST_METHOD(ExactFootballFlipsIncludeAllQueuedRefreshes)
 		{
 			// Actual VP callback, Present return and DXGI samples from the 59.94 Hz game.

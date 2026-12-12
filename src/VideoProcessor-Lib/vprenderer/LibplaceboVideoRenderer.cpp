@@ -4691,12 +4691,15 @@ struct LibplaceboVideoRenderer::Impl
         uint64_t generation=0, epoch=0, start=0, lastSource=0;
         uint64_t sources=0, repeats=0, skipped=0, nonadvancing=0, refreshGaps=0;
         int64_t previousSubmit=0, previousSourceSubmit=0;
-        uint32_t previousPresent=0, previousRefresh=0;
+        int64_t epochStartQpc=0, firstSubmitQpc=0;
+        uint64_t firstInput=0, displayIntervals=0, longestSource=0;
+        uint32_t longestRefreshes=0, longestPresent=0;
+        bool temporal=false;
         uint32_t firstSyncRefresh=0, lastSyncRefresh=0;
         int64_t firstSync=0, lastSync=0, firstCallback=0, lastCallback=0;
         uint64_t firstSequence=0, lastSequence=0;
         unsigned pendingMin=UINT_MAX, pendingMax=0;
-        bool validStats=false, hadWindowStats=false;
+        bool hadWindowStats=false;
         size_t low=SIZE_MAX, high=0;
         double maxSlotWait=0, maxPresent=0, maxWork=0, maxAge=0, maxGap=0, maxSourceGap=0;
         uint64_t overBudget=0, softwareWaits=0, avoidedWaits=0;
@@ -4731,7 +4734,8 @@ struct LibplaceboVideoRenderer::Impl
             w.nonadvancing,w.hadWindowStats ? static_cast<long long>(w.refreshGaps) : -1LL,w.overBudget,w.maxWork,w.maxGap);
         flipWindow = {};
     }
-    void ObserveFlip(const AlphaPresentationRecord& record, const AlphaDxgiPresentationSample& sample)
+    void ObserveFlip(const AlphaPresentationRecord& record, const AlphaDxgiPresentationSample& sample,
+        const AlphaDisplayedFrame& previousDisplay, IDXGISwapChain* chain)
     {
         flipReporting.store(flipQueue.Active(), std::memory_order_relaxed);
         flipStatsAvailable.store(sample.available, std::memory_order_relaxed);
@@ -4744,7 +4748,13 @@ struct LibplaceboVideoRenderer::Impl
             w.start = now;
             w.generation = record.generation;
             w.epoch = displayCadenceOutputEpoch;
+            w.epochStartQpc = record.submitQpc;
         }
+        if (!w.firstSubmitQpc) {
+            w.firstSubmitQpc = record.submitQpc;
+            w.firstInput = record.sourceSequence;
+        }
+        w.temporal |= record.temporalActive;
         const auto elapsed = [&](int64_t from) {
             return from > 0 && record.submitQpc > from ? DxgiFlipQueue::Ms(record.submitQpc-from) : 0.0;
         };
@@ -4848,15 +4858,21 @@ struct LibplaceboVideoRenderer::Impl
             w.low = (std::min)(w.low,record.queueDepthAfterDequeue);
             w.high = (std::max)(w.high,record.queueDepthAfterDequeue);
         }
-        if (sample.available && w.validStats && sample.presentCount-w.previousPresent==1 &&
-            sample.presentRefreshCount-w.previousRefresh==2) {
-            ++w.refreshGaps;
-            twoRefresh.fetch_add(1, std::memory_order_relaxed);
+        const auto& shown = presentationTelemetry.DisplayedFrame();
+        const auto refreshes = shown.RefreshesSince(previousDisplay, record.swapEndQpc);
+        if (refreshes && previousDisplay.swapEndQpc >= w.epochStartQpc) {
+            ++w.displayIntervals;
+            w.hadWindowStats = true;
+            if (refreshes > w.longestRefreshes) {
+                w.longestRefreshes = refreshes;
+                w.longestPresent = previousDisplay.presentId;
+                w.longestSource = previousDisplay.selectedSource;
+            }
+            if (refreshes == 2) {
+                ++w.refreshGaps;
+                twoRefresh.fetch_add(1, std::memory_order_relaxed);
+            }
         }
-        w.hadWindowStats |= sample.available;
-        w.validStats = sample.available;
-        w.previousPresent = sample.presentCount;
-        w.previousRefresh = sample.presentRefreshCount;
         if (now-w.start < 5000) return;
         const double syncHz = w.firstSync && w.lastSync > w.firstSync ?
             (w.lastSyncRefresh - w.firstSyncRefresh) * static_cast<double>(sample.qpcFrequency) /
@@ -4864,7 +4880,9 @@ struct LibplaceboVideoRenderer::Impl
         const double inputHz = w.firstCallback && w.lastCallback > w.firstCallback ?
             (w.lastSequence - w.firstSequence) * static_cast<double>(sample.qpcFrequency) /
             (w.lastCallback - w.firstCallback) : 0.0;
-        DebugLog::Log("VP async flip window: generation=%llu epoch=%llu window_ms=%llu source=%llu sources=%llu repeats=%llu skipped=%llu nonadvancing=%llu fifo_after=%zu..%zu slot_wait_peak_ms=%.3f slot_to_submit_end_peak_ms=%.3f over_budget=%llu swap_peak_ms=%.3f callback_to_submit_peak_ms=%.3f submit_gap_peak_ms=%.3f source_gap_peak_ms=%.3f two_refresh=%lld slot_failures_total=%llu busy_retries_total=%llu software_sleeps=%llu sleep_peak_ms=%.3f avoided_sleeps=%llu avoided_peak_ms=%.3f pending_est=%d..%d sync_hz=%.6f source_hz=%.6f sync_span_s=%.2f stats_status=%s target_hz=%.6f dxgi_diagnostic_only=1 capture_holds=%llu capture_peak_ms=%.3f render_ahead=%llu handoff_wait_peak_ms=%.3f handoff_late_peak_ms=%.3f",
+        DebugLog::Log("VP async flip window: generation=%llu epoch=%llu window_ms=%llu source=%llu sources=%llu repeats=%llu skipped=%llu nonadvancing=%llu fifo_after=%zu..%zu slot_wait_peak_ms=%.3f slot_to_submit_end_peak_ms=%.3f over_budget=%llu swap_peak_ms=%.3f callback_to_submit_peak_ms=%.3f submit_gap_peak_ms=%.3f source_gap_peak_ms=%.3f two_refresh=%lld slot_failures_total=%llu busy_retries_total=%llu software_sleeps=%llu sleep_peak_ms=%.3f avoided_sleeps=%llu avoided_peak_ms=%.3f pending_est=%d..%d sync_hz=%.6f source_hz=%.6f sync_span_s=%.2f stats_status=%s target_hz=%.6f dxgi_diagnostic_only=1 capture_holds=%llu capture_peak_ms=%.3f render_ahead=%llu handoff_wait_peak_ms=%.3f handoff_late_peak_ms=%.3f"
+            " display_intervals=%llu longest_refreshes=%u held_present=%u held_source=%llu"
+            " pid=%lu chain=%p epoch_start_qpc=%lld first_submit_qpc=%lld last_end_qpc=%lld qpc_hz=%lld first_input=%llu temporal=%d",
             w.generation,w.epoch,now-w.start,w.lastSource,w.sources,w.repeats,w.skipped,w.nonadvancing,
             w.sources?w.low:0,w.high,w.maxSlotWait,w.maxWork,w.overBudget,w.maxPresent,w.maxAge,w.maxGap,
             w.maxSourceGap,w.hadWindowStats ? static_cast<long long>(w.refreshGaps) : -1LL,flipQueue.waitFailures,flipQueue.busyRetries,
@@ -4873,7 +4891,13 @@ struct LibplaceboVideoRenderer::Impl
             w.pendingMin==UINT_MAX?-1:static_cast<int>(w.pendingMax),syncHz,inputHz,
             w.firstSync ? DxgiFlipQueue::Ms(w.lastSync-w.firstSync)/1000.0 : 0.0,
             AlphaPresentationTimingStatusText(sample.timingStatus), sample.expectedDisplayHz,
-            w.captureHolds,w.captureHoldPeak,renderAheadFrames,handoffWaitPeakMs,handoffLatePeakMs);
+            w.captureHolds,w.captureHoldPeak,renderAheadFrames,handoffWaitPeakMs,handoffLatePeakMs,
+            w.displayIntervals,w.longestRefreshes,w.longestPresent,w.longestSource,
+            GetCurrentProcessId(),static_cast<void*>(chain),w.epochStartQpc,w.firstSubmitQpc,
+            record.swapEndQpc,sample.qpcFrequency,w.firstInput,int(w.temporal));
+        w.firstSubmitQpc=0; w.temporal=false;
+        w.displayIntervals=w.longestSource=0;
+        w.longestRefreshes=w.longestPresent=0;
         renderAheadFrames=0; handoffWaitPeakMs=handoffLatePeakMs=0.0;
         w.captureHolds=0; w.captureHoldPeak=0;
         w.pendingMin=UINT_MAX; w.pendingMax=0;
@@ -22671,9 +22695,10 @@ releaseDriftBaseRetention =
             displayCadenceHealth.Reset();
             displayCadenceRecovery.OutputChanged();
         }
-        ObserveFlip(record, sample);
+        const auto previousDisplay = presentationTelemetry.DisplayedFrame();
         presentationTelemetry.RecordSubmission(record);
         presentationTelemetry.Observe(sample);
+        ObserveFlip(record, sample, previousDisplay, nativeSwapchain.p);
         {
             // Optional telemetry must never hold up a live submission.
             std::unique_lock<std::mutex> guard(osdDelayMutex, std::try_to_lock);
@@ -28580,10 +28605,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 							auto& history=m_impl->recoveryHistory;
 							const auto epoch=m_impl->displayCadenceOutputEpoch;
 							const auto serial=m_impl->renderLoadSubmissionSerial;
-							const bool steady=history.CanKeepReadyHead(frameGeneration,epoch,serial,
-								head.sourceSequence,queueBefore,recoveryTarget,m_frameQueueMaxSize,
-								oldestBeforeMs,period,renderCycleMs);
-							const bool matchedRecovery=!steady &&
+							const bool matchedSource =
 								head.generation==frameGeneration && !head.frame.IsSourceDiscontinuity() &&
 								!frame.IsSourceDiscontinuity() && !m_impl->temporalRenderer.Mixing() &&
 								!m_impl->displayCadenceRecovery.Pending() && !m_impl->displayCadenceRecovery.Fallback() &&
@@ -28592,6 +28614,10 @@ void LibplaceboVideoRenderer::RenderLoop()
 								AlphaQueuePolicy::MatchedFlipSlot(true,!head.state->displayMode->IsInterlaced(),
 									captureRateHz,m_impl->renderLoadDisplayRefreshHz.load());
 							const double threshold=AlphaQueuePolicy::StaleBacklogAgeThresholdMs(captureRateHz,recoveryTarget);
+							const bool steady=history.CanKeepReadyHead(frameGeneration,epoch,serial,
+								head.sourceSequence,queueBefore,recoveryTarget,m_frameQueueMaxSize,
+								oldestBeforeMs,period,renderCycleMs,matchedSource ? threshold : 0.0);
+							const bool matchedRecovery=matchedSource && !steady;
 							recoveredRepeat=matchedRecovery && !m_impl->flipQueue.TimedOut() &&
 								history.KeepAfterRepeat(frameGeneration,epoch,serial,
 									head.sourceSequence,queueBefore,recoveryTarget,m_frameQueueMaxSize,

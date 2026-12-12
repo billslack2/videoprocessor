@@ -662,6 +662,59 @@ namespace Tests
             }
         }
 
+        TEST_METHOD(MatchedRecoveryDoesNotDependOnCaptureWinningTheQueueLock)
+        {
+            // Dec 12, 13:46:43. Source 48242 was ready, with six older
+            // intervals of steady progress. Replay both capture orderings.
+            const double gaps[] = {17.013,16.459,17.830,15.535,16.882,16.001,18.700};
+            const double ages[] = {93.062,93.055,93.420,93.103,93.065,93.140,93.263};
+            const double period = 1000.0 / 59.941054;
+            const double threshold = AlphaQueuePolicy::StaleBacklogAgeThresholdMs(59.941054,4);
+            AlphaRecoveryHistory history;
+            AlphaRecoveryHistory::Row row{};
+            row.generation=1; row.epoch=3; row.depth=6;
+            for (size_t i=0; i<7; ++i) {
+                row.serial=row.source=48235+i;
+                row.oldest=ages[i]; row.gap=gaps[i];
+                history.Push(row, [](const auto&) {});
+            }
+            auto keep = [&](size_t depth, double age, double cycle, double matchedThreshold) {
+                return history.CanKeepReadyHead(1,3,row.serial,row.source+1,depth,4,8,
+                    age,period,cycle,matchedThreshold);
+            };
+            Assert::IsTrue(keep(6,100.048,6.783,threshold));
+            Assert::IsTrue(keep(7,100.048,6.783,threshold));
+            Assert::IsFalse(keep(6,100.048,6.783,0));
+            Assert::IsFalse(keep(6,100.048,period,threshold));
+            Assert::IsFalse(keep(6,103.0,6.783,threshold));
+            Assert::IsFalse(keep(8,100.048,6.783,threshold));
+            Assert::IsFalse(history.CanKeepReadyHead(1,3,48241,48242,6,4,7,100.048,period,6.783,threshold));
+            Assert::IsFalse(history.CanKeepReadyHead(1,4,48241,48242,6,4,8,100.048,period,6.783,threshold));
+
+            // The next head must earn its own keep. A slow or growing FIFO
+            // must still drain even when the age is close to the boundary.
+            ++row.serial; ++row.source;
+            row.oldest=99.4; row.gap=period;
+            history.Push(row, [](const auto&) {});
+            Assert::IsFalse(keep(6,100.2,6.0,threshold));
+        }
+
+        TEST_METHOD(MatchedRecoveryStillTrimsTheRecordedSlowPresent)
+        {
+            // Dec 12, 13:52:18. A 19.294 ms Present left source 68313 stale.
+            const double gaps[] = {16.980,17.183,16.165,17.318,16.799,16.118,22.773};
+            const double ages[] = {76.707,77.052,76.684,76.757,76.654,76.776,82.098};
+            AlphaRecoveryHistory history;
+            for (size_t i=0; i<7; ++i) {
+                AlphaRecoveryHistory::Row row{};
+                row.generation=1; row.epoch=3; row.depth=5;
+                row.serial=68305+i; row.source=68306+i;
+                row.oldest=ages[i]; row.gap=gaps[i];
+                history.Push(row, [](const auto&) {});
+            }
+            Assert::IsFalse(history.CanKeepReadyHead(1,3,68311,68313,7,4,8,107.617,16.683,25.516,100));
+        }
+
         TEST_METHOD(ReadyHeadSurvivesLiveTv134430WithoutDelayingSubmissions)
         {
             using namespace AlphaQueuePolicy;

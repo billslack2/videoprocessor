@@ -24,6 +24,17 @@ namespace
 	}
 }
 
+uint32_t AlphaDisplayedFrame::RefreshesSince(const AlphaDisplayedFrame& previous, int64_t nowQpc) const
+{
+	if (!previous.presentId || !presentId || presentId != previous.presentId + 1 ||
+		!previous.refresh || refresh <= previous.refresh ||
+		qpcFrequency != previous.qpcFrequency || previous.displayQpc <= 0 ||
+		displayQpc <= previous.displayQpc || displayQpc > nowQpc ||
+		displayQpc > previous.ValidUntilQpc() || nowQpc > ValidUntilQpc())
+		return 0;
+	return refresh - previous.refresh;
+}
+
 int64_t AlphaDisplayedFrame::ValidUntilQpc() const
 {
 	// The OSD shows a recent flip, including between source submissions.
@@ -279,7 +290,8 @@ void AlphaPresentationTelemetry::Observe(
 				const int64_t displayQpc = sample.syncQpc + offset;
 				if (displayQpc >= exact->submitQpc)
 					m_displayedFrame = {exact->selectedCaptureTimestamp, exact->swapEndQpc,
-						displayQpc, m_qpcFrequency};
+						displayQpc, m_qpcFrequency, exact->presentId, sample.presentRefreshCount,
+						exact->selectedSourceSequence};
 			}
 		}
 	}

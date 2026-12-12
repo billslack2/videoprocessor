@@ -52,17 +52,29 @@ public:
     // No wait, timer, or dependency on optional DXGI statistics.
     bool CanKeepReadyHead(uint64_t gen, uint64_t outputEpoch, uint64_t serial,
         uint64_t head, size_t depth, size_t target, size_t capacity,
-        double ageMs, double periodMs, double cycleMs) const
+        double ageMs, double periodMs, double cycleMs, double matchedThresholdMs = 0) const
     {
         if (gen != generation || outputEpoch != epoch || serial != last ||
             count < Before + 1 || depth <= target || depth >= capacity ||
             depth - target > 3 || !(periodMs > 0) ||
             !(cycleMs > 0 && cycleMs < 1.5 * periodMs) ||
-            !(ageMs > 0 && ageMs <= (depth - 1 + 0.125) * periodMs))
-            return false;
+            !(ageMs > 0)) return false;
         const auto& current = rows[last % Capacity];
         if (current.source + 1 != head || current.depth + 2 < depth ||
             current.depth > depth || !(current.oldest > 0)) return false;
+
+        // At the capture boundary the same head can be six periods old with
+        // six or seven entries, depending on which thread took the lock first.
+        // Treat the still-pending arrival like the arrived one only near the
+        // stale threshold, with room for it and a sub-period render cycle.
+        if (ageMs > (depth - 1 + 0.125) * periodMs) {
+            if (!(matchedThresholdMs > 0 && ageMs >= matchedThresholdMs &&
+                  ageMs <= matchedThresholdMs + periodMs / 8 &&
+                  ageMs >= (depth - 0.125) * periodMs && ageMs <= (depth + 0.125) * periodMs &&
+                  current.depth == depth && capacity - depth >= 2 &&
+                  cycleMs < periodMs && current.oldest <= ageMs &&
+                  ageMs - current.oldest < periodMs)) return false;
+        }
         const auto& first = rows[(last - Before) % Capacity];
         // Reject a growing backlog even when each individual gap is small.
         if (current.oldest > first.oldest + 0.25 * periodMs ||
