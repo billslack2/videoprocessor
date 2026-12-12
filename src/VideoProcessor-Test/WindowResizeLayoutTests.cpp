@@ -18,6 +18,8 @@ namespace Tests
 		public:
 			HWND container = nullptr, window = nullptr, child = nullptr;
 			unsigned notifications = 0;
+			bool directShow = false;
+			HWND rendererTarget = nullptr, fullscreenHost = nullptr;
 			bool notificationSawCompletedLayout = true;
 			ResizeHost()
 			{
@@ -53,6 +55,8 @@ namespace Tests
 								SWP_NOACTIVATE | SWP_NOZORDER);
 						}, [self, hwnd]()
 						{
+							if (!WindowResizeLayout::ShouldNotifyOnDialogSize(self->directShow,
+								self->rendererTarget, self->fullscreenHost)) return;
 							++self->notifications;
 							if (!self->child) return;
 							RECT outer{}, inner{};
@@ -123,6 +127,34 @@ namespace Tests
 			host.Place(200, 200, 1400, 900);
 			Assert::IsTrue(host.notifications > before);
 			Assert::IsTrue(host.notificationSawCompletedLayout);
+		}
+		TEST_METHOD(DialogSizeLeavesSeparateFullscreenVpTargetAlone)
+		{
+			ResizeHost host;
+			host.fullscreenHost = host.rendererTarget = host.container;
+			const auto before = host.notifications;
+			host.Place(150, 150, 1300, 830);
+			Assert::AreEqual(before, host.notifications);
+			RECT client{}, child{};
+			GetClientRect(host.window, &client);
+			GetWindowRect(host.child, &child);
+			Assert::AreEqual(client.right, child.right - child.left);
+			Assert::AreEqual(client.bottom, child.bottom - child.top);
+
+			// Returning to the windowed target must resume notifications even
+			// while the old fullscreen host still exists.
+			host.rendererTarget = host.child;
+			host.Place(150, 150, 1200, 820);
+			Assert::IsTrue(host.notifications > before);
+		}
+		TEST_METHOD(DirectShowStillReceivesDialogSizeWithFullscreenHost)
+		{
+			ResizeHost host;
+			host.directShow = true;
+			host.fullscreenHost = host.rendererTarget = host.container;
+			const auto before = host.notifications;
+			host.Place(150, 150, 1300, 830);
+			Assert::IsTrue(host.notifications > before);
 		}
 		TEST_METHOD(LayoutDoesNotUndoMinimize)
 		{

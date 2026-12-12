@@ -14775,9 +14775,14 @@ void CVideoProcessorDlg::OnSize(UINT nType, int cx, int cy)
 			}
 		}, [this]()
 		{
-			if (m_videoRenderer &&
-				!RendererResetOperationInProgress())
-				m_videoRenderer->OnSize();
+			if (m_videoRenderer && !RendererResetOperationInProgress())
+			{
+				const HWND fullscreenHost = m_fullScreenVideoWindow ?
+					m_fullScreenVideoWindow->GetHWND() : nullptr;
+				if (WindowResizeLayout::ShouldNotifyOnDialogSize(
+					m_activeRendererIsDirectShow, m_rendererTargetHwnd, fullscreenHost))
+					m_videoRenderer->OnSize();
+			}
 			m_rendererTransitionWindow.KeepOnTop();
 			m_shaderLoadingWindow.UpdatePosition();
 		});
