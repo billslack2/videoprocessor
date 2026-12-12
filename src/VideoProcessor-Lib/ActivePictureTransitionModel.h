@@ -216,6 +216,9 @@ struct ActivePictureAxisEvidenceSet
 	// the rectangle measured on that source. The axes indicate verified pairs.
 	ActivePictureBounds measuredMatteBounds;
 	bool currentInsetPerimeterMeasured = false;
+    // A crop at least this deep discards verified current picture.
+    // Zero means the edge supplied no such measurement.
+    int dimPictureTopDepth = 0, dimPictureBottomDepth = 0;
 
 	bool HasMeasuredWindowbox(const ActivePictureBounds& bounds) const
 	{
