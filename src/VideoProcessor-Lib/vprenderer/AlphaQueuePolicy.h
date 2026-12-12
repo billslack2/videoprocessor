@@ -146,6 +146,63 @@ namespace AlphaQueuePolicy
         return stock-1;
     }
 
+    // Only at a real transition. Count sources left AFTER dequeue, not the
+    // transient raw size after Present (another capture can arrive meanwhile).
+    // Once closed, ordinary clock phase or optional work cannot arm a trim.
+    struct ReserveSettlement
+    {
+        size_t target = 0;
+        unsigned remaining = 0;
+        unsigned streak = 0;
+        unsigned stable = 0;
+        size_t excess = 0;
+
+        void Begin(size_t reserve, size_t slots, size_t capacity)
+        {
+            *this = {};
+            if (reserve < 2 || slots < 2 || reserve >= capacity || slots > capacity - reserve)
+                return;
+            target = reserve;
+            remaining = 24;
+        }
+
+        size_t Observe(size_t reserve, size_t after, size_t queued, bool reliable)
+        {
+            if (!remaining || reserve != target) {
+                remaining = 0;
+                return 0;
+            }
+            --remaining;
+            // Stop as soon as the source reserve is demonstrably established.
+            // A later hitch must go through normal recovery.
+            stable = reliable && after <= target && queued >= after ? stable + 1 : 0;
+            if (stable >= 4) remaining = 0;
+            if (!reliable || after <= target || queued < after) {
+                streak = 0;
+                return 0;
+            }
+            // DXGI must already be taking one frame per refresh. Four
+            // successive excess observations reject the initial credit burst.
+            const size_t extra = after - target;
+            excess = streak ? (std::min)(excess, extra) : extra;
+            if (++streak < 4) return 0;
+            remaining = 0;
+            return (std::min)(excess, size_t(2));
+        }
+    };
+
+    // A real backlog correction can be followed by a burst of DXGI credits.
+    // Preserve one otherwise retired source while capacity permits, then
+    // observe the actual reserve. Never undo a required single-head removal.
+    inline size_t RecoveryWithReserve(size_t retire, size_t queued, size_t reserve,
+        size_t capacity, size_t slots)
+    {
+        if (retire < 2 || retire > queued || slots < 2 || reserve < 2 ||
+            reserve >= capacity || slots > capacity - reserve) return retire;
+        return queued - retire <= reserve + 2 && queued - retire + 1 < capacity
+            ? retire - 1 : retire;
+    }
+
 	// The first few source dequeues transfer the extra stock into DXGI.
 	// Do not mistake those same sources for stale backlog during that transfer.
 	inline size_t TransferTarget(size_t steady, size_t stock, size_t capacity)

@@ -446,6 +446,59 @@ namespace Tests
             }
         }
 
+        TEST_METHOD(ReserveSettlementOnlyActsOnPersistentExcessOnce)
+        {
+            using namespace AlphaQueuePolicy;
+            ReserveSettlement s;
+            for (size_t after : {3u,4u,5u,6u}) {
+                s.Begin(4,3,8);
+                for (unsigned i=0; i<3; ++i)
+                    Assert::AreEqual<size_t>(0,s.Observe(4,after,after+1,true));
+                Assert::AreEqual<size_t>(after>4 ? after-4 : 0,s.Observe(4,after,after,true));
+                for (int i=0; i<120; ++i)
+                    Assert::AreEqual<size_t>(0,s.Observe(4,6,6,true));
+            }
+        }
+
+        TEST_METHOD(ReserveSettlementExpiresOnWobbleAndResetsOnNewTarget)
+        {
+            using namespace AlphaQueuePolicy;
+            ReserveSettlement s;
+            s.Begin(4,3,8);
+            for (int i=0; i<90; ++i)
+                Assert::AreEqual<size_t>(0,s.Observe(4,i<24 && i%3==1 ? 4 : 5,5,true));
+            Assert::AreEqual<unsigned>(0,s.remaining);
+            s.Begin(4,3,8);
+            for (int i=0; i<4; ++i)
+                Assert::AreEqual<size_t>(0,s.Observe(4,5,5,i!=2));
+            Assert::AreEqual<size_t>(0,s.Observe(3,5,5,true));
+            Assert::AreEqual<unsigned>(0,s.remaining);
+            s.Begin(4,3,8);
+            for (size_t depth : {6u,5u,6u})
+                Assert::AreEqual<size_t>(0,s.Observe(4,depth,depth,true));
+            Assert::AreEqual<size_t>(1,s.Observe(4,6,6,true));
+            s.Begin(4,3,6);
+            Assert::AreEqual<unsigned>(0,s.remaining);
+            s.Begin(1,3,8);
+            Assert::AreEqual<unsigned>(0,s.remaining);
+        }
+
+        TEST_METHOD(ReserveRecoveryProtectsOneSourceDuringDxgiRefill)
+        {
+            using namespace AlphaQueuePolicy;
+            // Recorded post-stall sizes and original stale-age / stall decisions.
+            Assert::AreEqual<size_t>(1,RecoveryWithReserve(2,8,4,8,3));
+            Assert::AreEqual<size_t>(1,RecoveryWithReserve(2,6,4,8,3));
+            Assert::AreEqual<size_t>(1,RecoveryWithReserve(1,5,4,8,3));
+            Assert::AreEqual<size_t>(0,RecoveryWithReserve(0,5,4,8,3));
+            Assert::AreEqual<size_t>(2,RecoveryWithReserve(2,6,4,6,3));
+            Assert::AreEqual<size_t>(2,RecoveryWithReserve(2,6,4,8,1));
+            for (size_t n=1;n<=16;++n) for (size_t retire=0;retire<=n;++retire) {
+                const auto keep=RecoveryWithReserve(retire,n,4,16,3);
+                Assert::IsTrue(keep<=retire && retire-keep<=1 && (!retire || keep));
+            }
+        }
+
 		TEST_METHOD(StartupStocksBothStagesOnceWithinHardCapacity)
 		{
 			using namespace AlphaQueuePolicy;

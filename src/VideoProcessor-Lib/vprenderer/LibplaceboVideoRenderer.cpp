@@ -5086,6 +5086,18 @@ struct LibplaceboVideoRenderer::Impl
     D3D11PlanarStage transfer;
     // Queue-side snapshots cannot read render-owned transfer or settings.
     std::atomic<bool> overlapStartup{false};
+    std::atomic<bool> settleReserve{false};
+    bool requestOverlap=false, requestSettlement=false;
+    int transferFieldOrder=0;
+
+    void PublishTransferPolicy()
+    {
+        const bool eligible=transfer.Active() && !activeSettings.presentEveryVsync &&
+            activeSettings.motion.smoothMotion=="off" &&
+            !TemporalRenderer::WillDeinterlace(activeSettings.motion,false,transferFieldOrder);
+        overlapStartup.store(eligible && requestOverlap && !requestSettlement,std::memory_order_release);
+        settleReserve.store(eligible && requestSettlement,std::memory_order_release);
+    }
     EarlyPlanarUploads::Entry stagedPlanes{};
     double transferPeakMs=0;
     ULONGLONG transferReportAt=0;
@@ -5123,14 +5135,12 @@ struct LibplaceboVideoRenderer::Impl
             transfer.Stop();
         }
         char trial[4]{};
-        const bool overlap=ok && !activeSettings.presentEveryVsync &&
-            activeSettings.motion.smoothMotion=="off" &&
-            !TemporalRenderer::WillDeinterlace(activeSettings.motion,false,
-                static_cast<int>(state.displayMode->FirstFieldOrder())) &&
-            GetEnvironmentVariableA("VP_TRIAL_STARTUP_OVERLAP",trial,sizeof(trial))==1 && trial[0]=='1';
-        overlapStartup.store(overlap,std::memory_order_release);
-        DebugLog::Log("VP transfer worker: enabled=%d width=%d height=%d chroma=%d lead=1 startup_overlap=%d",
-            int(ok),width,height,chroma,int(overlap));
+        requestOverlap=GetEnvironmentVariableA("VP_TRIAL_STARTUP_OVERLAP",trial,sizeof(trial))==1 && trial[0]=='1';
+        requestSettlement=GetEnvironmentVariableA("VP_TRIAL_QUEUE_SETTLE",trial,sizeof(trial))==1 && trial[0]=='1';
+        transferFieldOrder=static_cast<int>(state.displayMode->FirstFieldOrder());
+        PublishTransferPolicy();
+        DebugLog::Log("VP transfer worker: enabled=%d width=%d height=%d chroma=%d lead=1 startup_overlap=%d settle_reserve=%d",
+            int(ok),width,height,chroma,int(overlapStartup.load()),int(settleReserve.load()));
     }
 
     void ReportTransfer()
@@ -6409,6 +6419,7 @@ struct LibplaceboVideoRenderer::Impl
 				pl_tex_destroy(d3d11->gpu, &sweepOverlayTexture);
 				pl_tex_destroy(d3d11->gpu, &profileOverlayTexture);
                 overlapStartup.store(false,std::memory_order_release);
+                settleReserve.store(false,std::memory_order_release);
                 transfer.Stop();
                 for (auto& texture : stagedPlanes.textures) pl_tex_destroy(d3d11->gpu,&texture);
                 earlyUploads.Clear(d3d11->gpu);
@@ -10401,8 +10412,8 @@ struct LibplaceboVideoRenderer::Impl
         const bool shaderProcessingChanged = EffectiveSettingsFingerprint(activeSettings, false) !=
             EffectiveSettingsFingerprint(settings, false);
 		activeSettings = settings;
-        // Never apply an earlier startup trial after a playback policy change.
-        overlapStartup.store(false,std::memory_order_release);
+        // A compatible live reapply must not silently change the next prime.
+        PublishTransferPolicy();
         displayRepeatValid = false;
         displayVsyncClock.Reset();
         displayCadenceTransition.OutputChanged();
@@ -28158,6 +28169,9 @@ void LibplaceboVideoRenderer::RenderLoop()
 			{
 				prefillTarget = StartupStockLocked();
 				m_transferStock = prefillTarget;
+                if (m_impl->settleReserve.load(std::memory_order_acquire) &&
+                    prefillTarget > PrefillTargetLocked() && m_sourcePreroll <= PrefillTargetLocked())
+                    m_reserveSettlement.Begin(PrefillTargetLocked(), m_impl->flipQueue.Depth(), m_frameQueueMaxSize);
 				m_startupPrefillPending = false;
 				prefillReleased = true;
 				prefillDepth = m_frameQueue.size();
@@ -28806,6 +28820,8 @@ void LibplaceboVideoRenderer::RenderLoop()
 					double oldestBeforeMs = 0.0;
 					double oldestAfterMs = 0.0;
 					bool recoveredBacklog = false;
+                    bool settledExcess = false;
+                    size_t retainedForRefill = 0;
 					uint64_t firstRemoved = 0, lastRemoved = 0, retainedSource = 0;
 					double lastRemovedMs = 0.0;
 					uint64_t keptHead = 0;
@@ -28873,6 +28889,66 @@ void LibplaceboVideoRenderer::RenderLoop()
 								retire=0;
 							}
 						}
+                        // Settle once per prime or actual recovery. A single late
+                        // submission or normal phase wobble cannot start this.
+                        if ((m_reserveSettlement.remaining || retire) &&
+                            m_impl->settleReserve.load(std::memory_order_acquire) &&
+                            !m_stopRequested && frameGeneration == m_queueGeneration &&
+                            !m_startupPrefillPending && actuallySubmitted && motionDraws == 1 &&
+                            !cadenceRepeat && !m_impl->temporalRenderer.Active() &&
+                            !m_impl->resizePending.load() && !m_impl->outputRenegotiationPending.load() &&
+                            !m_impl->displayCadenceRecovery.Pending() && !m_impl->displayCadenceRecovery.Fallback() &&
+                            !m_frameQueue.empty() && state && state->displayMode &&
+                            !state->displayMode->IsInterlaced() &&
+                            PresentationConfig::MatchedSourceRate(state->displayMode->RefreshRateHz(),
+                                m_impl->renderLoadDisplayRefreshHz.load()) &&
+                            m_sourcePreroll <= PrefillTargetLocked() && recoveryTarget == PrefillTargetLocked())
+                        {
+                            const size_t slots = m_impl->flipQueue.Depth();
+                            if (retire) {
+                                // Leave a source for the extra credit commonly available
+                                // after a real stall. Keep the original hard limit.
+                                const auto original = retire;
+                                if (std::none_of(m_frameQueue.begin(), m_frameQueue.begin()+retire,
+                                    [](const QueuedFrame& f) {
+                                        return f.cadenceRepeat || f.frame.IsSourceDiscontinuity() || f.conversionFailed;
+                                    }))
+                                    retire = AlphaQueuePolicy::RecoveryWithReserve(retire,queueBefore,
+                                        recoveryTarget,m_frameQueueMaxSize,slots);
+                                retainedForRefill = original - retire;
+                                m_reserveSettlement.Begin(recoveryTarget,slots,m_frameQueueMaxSize);
+                            } else if (m_reserveSettlement.remaining) {
+                                // Require real backpressure and contiguous, converted
+                                // sources. Never trim while credits are freely draining.
+                                const double period = 1000.0 / AlphaQueuePolicy::ValidFrameRateOrDefault(captureRateHz);
+                                const bool reliable = !keptHead && slots >= 2 &&
+                                    !m_impl->flipQueue.Bypassed() && !frame.IsSourceDiscontinuity() &&
+                                    m_impl->flipQueue.CreditWaitMs() >= period * 0.125 &&
+                                    m_impl->flipQueue.CreditWaitMs() <= period * 1.25 &&
+                                    renderCycleMs < period && queueBefore < m_frameQueueMaxSize &&
+                                    (queueDepthAfterDequeue <= recoveryTarget ||
+                                        oldestBeforeMs >= recoveryTarget * period);
+                                const size_t extra = m_reserveSettlement.Observe(recoveryTarget,
+                                    queueDepthAfterDequeue,queueBefore,reliable);
+                                if (extra) {
+                                    bool ready = queueBefore > extra;
+                                    for (size_t i=0; ready && i<=extra; ++i) {
+                                        const auto& item=m_frameQueue[i];
+                                        ready = item.generation==frameGeneration &&
+                                            item.sourceSequence==sourceSequence+i+1 &&
+                                            item.activePictureIdentity.sourceFormatGeneration==
+                                                activePictureIdentity.sourceFormatGeneration &&
+                                            !item.cadenceRepeat && !item.frame.IsSourceDiscontinuity() &&
+                                            !item.conversionFailed && item.converted;
+                                    }
+                                    if (ready) {
+                                        retire = extra;
+                                        settledExcess = true;
+                                    }
+                                }
+                            }
+                        } else if (m_reserveSettlement.remaining && frameGeneration == m_queueGeneration && !m_transferStock)
+                            m_reserveSettlement = {};
 						recoveredBacklog = retire != 0;
 						if (recoveredBacklog)
 						{
@@ -28929,14 +29005,16 @@ void LibplaceboVideoRenderer::RenderLoop()
 						correctionDecision = {};
 						const bool renderStall = renderCycleMs >=
 							AlphaQueuePolicy::RenderStallThresholdMs(captureRateHz);
+                        const char* trigger = settledExcess ? "reserve_settlement" :
+                            renderStall ? "render_stall" : "stale_age";
 						const std::string shaderName =
 							m_impl->activeNlsShaderPath.empty() ? "none" :
 							FileNameFromPath(m_impl->activeNlsShaderPath);
 						DebugLog::Log(
-							"Alpha backlog recovery: generation=%llu source=%llu trigger=%s render_cycle_ms=%.3f threshold_ms=%.3f stale_age_threshold_ms=%.3f output_draws=%d source_period_ms=%.3f queue_before=%zu target=%zu oldest_before_ms=%.3f dropped=%zu dropped_total=%llu canceled_repeats=%zu queue_after=%zu oldest_after_ms=%.3f shader=%s mapping=%s decision=%s serial=%llu first_removed=%llu last_removed=%llu last_removed_age_ms=%.3f first_retained=%llu",
+							"Alpha backlog recovery: generation=%llu source=%llu trigger=%s render_cycle_ms=%.3f threshold_ms=%.3f stale_age_threshold_ms=%.3f output_draws=%d source_period_ms=%.3f queue_before=%zu target=%zu oldest_before_ms=%.3f dropped=%zu dropped_total=%llu canceled_repeats=%zu queue_after=%zu oldest_after_ms=%.3f shader=%s mapping=%s decision=%s serial=%llu first_removed=%llu last_removed=%llu last_removed_age_ms=%.3f first_retained=%llu kept_for_refill=%zu",
 							static_cast<unsigned long long>(frameGeneration),
 							static_cast<unsigned long long>(sourceSequence),
-							renderStall ? "render_stall" : "stale_age",
+							trigger,
 							renderCycleMs,
 							AlphaQueuePolicy::RenderStallThresholdMs(captureRateHz),
                             AlphaQueuePolicy::StaleBacklogAgeThresholdMs(captureRateHz, recoveryTarget),
@@ -28952,12 +29030,13 @@ void LibplaceboVideoRenderer::RenderLoop()
 							oldestAfterMs,
 							shaderName.c_str(),
 							NlsMappingModeName(m_impl->nlsDecision.mode),
-							renderStall ? "flush_to_target" : "trim_expired",
+							settledExcess ? "settle_excess" : retainedForRefill ? "keep_refill" :
+                                renderStall ? "flush_to_target" : "trim_expired",
 							m_impl->renderLoadSubmissionSerial, firstRemoved, lastRemoved,
-							lastRemovedMs, retainedSource);
+							lastRemovedMs, retainedSource, retainedForRefill);
 						if (actuallySubmitted && m_impl->recoveryHistory.Mark(frameGeneration,
 							m_impl->renderLoadSubmissionSerial, GetTickCount64(),
-							renderStall ? "render_stall" : "stale_age", true))
+							trigger, true))
 						{
 							const size_t logged = (std::min)(droppedFrames, removed.size());
 							for (size_t i = 0; i < logged; ++i)
@@ -29419,6 +29498,7 @@ void LibplaceboVideoRenderer::BeginQueueGeneration(
 		m_overflowLoggedGeneration = 0;
 		m_startupPrefillPending = true;
 		m_transferStock = 0;
+		m_reserveSettlement = {};
 		m_queueDepthWindowStartNs = SteadyClockNowNs();
 		m_queueDepthWindowDequeues = 0;
 		m_queueDepthWindowHasSamples = false;

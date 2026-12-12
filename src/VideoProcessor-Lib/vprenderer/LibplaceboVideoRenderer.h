@@ -1,6 +1,7 @@
 struct AnalysisDiagnosticRecordV1;
 #pragma once
 #include <PlaybackCounters.h>
+#include <vprenderer/AlphaQueuePolicy.h>
 #include "PreparedPictureEvidence.h"
 #include "PreparedOutwardWindow.h"
 
@@ -296,6 +297,7 @@ private:
 	size_t m_frameQueueDesiredDepth = 1;
 	size_t m_sourcePreroll = 0;
 	size_t m_transferStock = 0;
+	AlphaQueuePolicy::ReserveSettlement m_reserveSettlement; // m_queueMutex
 	size_t m_frameQueueMaxSize = 1;
 	uint64_t m_queueGeneration = 0;
 	uint64_t m_overflowLoggedGeneration = 0;
