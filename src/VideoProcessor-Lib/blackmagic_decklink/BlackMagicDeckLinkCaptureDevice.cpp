@@ -777,6 +777,7 @@ HRESULT STDMETHODCALLTYPE BlackMagicDeckLinkCaptureDevice::VideoInputFrameArrive
 			if (!m_videoHasInputSource)
 			{
 				m_videoHasInputSource = true;
+				NoteInputSignalAcquired();
 				videoStateChanged = true;
 			}
 

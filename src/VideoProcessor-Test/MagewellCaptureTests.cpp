@@ -852,6 +852,7 @@ namespace Tests
             const bool arrived=callback.Wait([&]{return callback.frames.size()>=10||!callback.errors.empty();});
             device.StopCapture();
             Assert::IsTrue(arrived);Assert::IsTrue(callback.errors.empty());Assert::IsTrue(callback.frames.size()>=10);
+            Assert::AreEqual(uint64_t(1), device.InputSignalGeneration());
             Assert::IsTrue(callback.copiesOnFirstCallback>=2,L"Callback ran before the next DMA started");
             Assert::IsTrue(rgb24Destinations.size()>=3);
             Assert::IsTrue(rgb24Destinations[0]!=rgb24Destinations[1]);
@@ -895,6 +896,7 @@ namespace Tests
             SetEvent(fakeNotifyEvent);
             const bool ordinary=callback.Wait([&]{return callback.ordinaryFrames>0||!callback.errors.empty();});
             device.StopCapture();Assert::IsTrue(first&&changed&&ordinary);Assert::IsTrue(callback.errors.empty());
+            Assert::AreEqual(uint64_t(1), device.InputSignalGeneration());
             Assert::IsFalse(callback.latestValidState->rgbTunnelBytesPreserved);
             Assert::AreEqual(int(MWCAP_VIDEO_QUANTIZATION_UNKNOWN),inputRangeSetting.load());
             Assert::AreEqual(BYTE(61),static_cast<const BYTE*>(callback.frames.front()->GetData())[0]);
@@ -1337,6 +1339,7 @@ namespace Tests
 			device.StopCapture();
 			device.SetCallbackHandler(nullptr);
 			Assert::IsTrue(first && invalidated && recovered && deliveredAgain);
+			Assert::AreEqual(uint64_t(2), device.InputSignalGeneration());
 			Assert::AreEqual<size_t>(1, callback.errors.size());
 			Assert::IsTrue(scanEnabled.load());
 		}
@@ -1441,6 +1444,7 @@ namespace Tests
             Assert::IsTrue(resumed);Assert::IsTrue(callback.errors.empty());
             Assert::IsTrue(callback.invalidStates>=1&&callback.validStates>=2);
             Assert::IsTrue(callback.frames.size()>=2&&startCalls>=3);
+            Assert::AreEqual(uint64_t(1), device.InputSignalGeneration());
             Assert::IsTrue(callback.frames.front()->GetData()!=callback.frames[1]->GetData(),L"Retained pre-recovery buffer reused");
         }
         TEST_METHOD(PersistentNotificationStallRemainsRecoverableAndStopCancelsBackoff)

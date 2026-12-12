@@ -192,6 +192,7 @@ private:
 		bool hasHdrData = false;
 		HDRData hdrData;
 
+		bool SameInputTimingAs(const SignalDescription& other) const;
 		bool SameFormatAs(const SignalDescription& other) const;
 	};
 

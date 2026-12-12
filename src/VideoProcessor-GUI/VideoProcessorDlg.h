@@ -674,7 +674,7 @@ protected:
 	// The last configured Windows target rate seen while Alpha is active. A
 	// WM_DISPLAYCHANGE only earns a delayed Alpha re-prime when this crosses a
 	// material refresh family boundary; 59.94/60 and 23.976/24 remain families.
-	double m_lastAlphaTargetRefreshRateHz = 0.0;
+	double m_lastTargetRefreshRateHz = 0.0;
 	bool m_alphaRefreshTransitionPending = false;
 	// Fresh Alpha start causes retained until Rendering so reset policy can
 	// preserve refresh cleanup while logging host/backend skips explicitly.
@@ -1056,7 +1056,7 @@ protected:
 	void ClearRendererCombo();
 	void UpdateStatsOverlay(bool resetCounters = false);
 	OsdCounters m_statsBaseline;
-	ULONGLONG m_statsStarted = 0;
+	OsdPlaybackSession m_osdPlaybackSession;
 	void PollAspectRatioOsd();
 	void LogMadVRPostStallResetDiagnostics(const StatsData& stats,
 		double measuredCaptureRateHz);

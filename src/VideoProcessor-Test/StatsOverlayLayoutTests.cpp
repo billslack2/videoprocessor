@@ -96,6 +96,96 @@ public:
             VerifyNative(stats);
         }
     }
+    TEST_METHOD(PlaybackStatsRequireFiveSecondsOfLiveVideoAfterStartupAndResync)
+    {
+        using Phase = OsdPlaybackSession::Phase;
+        OsdPlaybackSession session;
+        Assert::IsFalse(session.Update(100, false, false, 0, false));
+        Assert::IsFalse(session.Update(9000, true, false, 1, false));
+        Assert::IsTrue(session.CurrentPhase() == Phase::WaitingForVideo);
+        Assert::IsFalse(session.Update(10000, true, true, 1, false));
+        Assert::IsTrue(session.CurrentPhase() == Phase::WarmingUp);
+        Assert::IsFalse(session.Update(14999, true, true, 1, true));
+        Assert::IsTrue(session.Update(15000, true, true, 1, false));
+        Assert::IsTrue(session.CurrentPhase() == Phase::Counting);
+        Assert::AreEqual(uint64_t(0), session.ElapsedSeconds(15000));
+        // A renderer hiccup with continuous capture must remain part of the session.
+        Assert::IsFalse(session.Update(18000, true, false, 1, false));
+        Assert::AreEqual(uint64_t(3), session.ElapsedSeconds(18000));
+        Assert::IsTrue(session.Update(18100, true, true, 1, true));
+        Assert::AreEqual(uint64_t(0), session.ElapsedSeconds(18100));
+        // Loss and relock between UI ticks, with identical input format.
+        Assert::IsFalse(session.Update(20000, true, true, 2, false));
+        Assert::IsTrue(session.CurrentPhase() == Phase::WarmingUp);
+        // Losing the signal during warm-up starts the entire wait again.
+        Assert::IsFalse(session.Update(24500, false, false, 2, false));
+        Assert::IsTrue(session.CurrentPhase() == Phase::WaitingForVideo);
+        Assert::IsFalse(session.Update(31000, true, true, 3, false));
+        Assert::IsFalse(session.Update(35999, true, true, 3, false));
+        Assert::IsTrue(session.Update(36000, true, true, 3, false));
+        session.Restart();
+        Assert::IsFalse(session.Update(40000, true, true, 3, false));
+        Assert::IsTrue(session.CurrentPhase() == Phase::WarmingUp);
+    }
+
+    TEST_METHOD(PlaybackStatsHiddenAtWarmupBoundaryExcludeOnlyEarlierEvents)
+    {
+        OsdPlaybackSession session;
+        OsdCounters baseline;
+        auto raw = Example(true);
+        raw.capturedDroppedFrames = 3;
+        Assert::IsFalse(session.Update(1000, true, true, 1, false));
+        raw.queueDroppedFrames = 8;
+        Assert::IsTrue(session.Update(6000, true, true, 1, false));
+        baseline = raw;
+        raw.queueDroppedFrames += 2;
+        Assert::IsFalse(session.Update(16000, true, true, 1, false));
+        auto shown = raw;
+        shown.Subtract(baseline);
+        Assert::AreEqual(uint64_t(2), shown.queueDroppedFrames);
+        Assert::AreEqual(uint64_t(0), shown.capturedDroppedFrames);
+        Assert::AreEqual(uint64_t(10), session.ElapsedSeconds(16000));
+        Assert::AreEqual(uint64_t(10), raw.queueDroppedFrames);
+    }
+
+    TEST_METHOD(WarmupShowsStatusForBothRenderersAndAspectRefreshPreservesStats)
+    {
+        for (bool alpha : {false, true})
+        {
+            auto stats = Example(alpha);
+            stats.queueDroppedFrames = 7;
+            for (auto phase : {OsdPlaybackSession::Phase::WaitingForVideo,
+                               OsdPlaybackSession::Phase::WarmingUp})
+            {
+                stats.playbackPhase = phase;
+                const auto rows = StatsOverlayWindow::BuildStatsRows(stats);
+                Assert::AreEqual(phase == OsdPlaybackSession::Phase::WaitingForVideo
+                    ? L"Waiting for video" : L"Warming up (5 s)", Find(rows, L"Playback stats:").value.c_str());
+                Assert::IsTrue(std::none_of(rows.begin(), rows.end(), [](const auto& row) {
+                    return row.label == L"Input frames:" || row.label == L"Output frames:" ||
+                        row.label == L"Stats elapsed:";
+                }));
+                VerifyNative(stats);
+            }
+        }
+
+        auto shown = Example(true);
+        shown.queueDroppedFrames = 2;
+        shown.playbackSeconds = 12;
+        StatsOverlayWindow overlay;
+        overlay.UpdateStats(shown);
+        overlay.UpdateAspectRatio(L"1.778", L"16:9");
+        shown.aspectRatio = L"1.778";
+        shown.aspectName = L"16:9";
+        StatsOverlayWindow expected;
+        expected.UpdateStats(shown);
+        std::vector<uint8_t> actualPixels, expectedPixels;
+        int width = 0, height = 0, stride = 0;
+        Assert::IsTrue(overlay.RenderBgra(actualPixels, width, height, stride));
+        Assert::IsTrue(expected.RenderBgra(expectedPixels, width, height, stride));
+        Assert::IsTrue(actualPixels == expectedPixels);
+    }
+
     TEST_METHOD(PlaybackCountersResetTogetherWithoutResettingRawTelemetry)
     {
         auto raw = Example(true);

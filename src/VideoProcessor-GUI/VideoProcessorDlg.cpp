@@ -6029,6 +6029,8 @@ LRESULT CVideoProcessorDlg::OnMessageCaptureDeviceCardStateChange(WPARAM wParam,
 		cardState->inputDisplayMode ? cardState->inputDisplayMode->ToString() : TEXT("")
 		));
 
+	if (cardState->inputLocked == InputLocked::NO)
+		m_osdPlaybackSession.Restart();
 	m_cadenceInputLocked = cardState->inputLocked;
 	if (cardState->inputLocked != InputLocked::YES)
 	{
@@ -6616,9 +6618,7 @@ LRESULT CVideoProcessorDlg::OnMessageRendererStateChange(WPARAM wParam, LPARAM l
 			m_rendererStartCapturedFrameCount = 0;
 			m_rendererFrameBaselineValid = false;
 		}
-		m_statsBaseline = {};
-		m_statsBaseline.capturedDroppedFrames = m_captureDevice ? m_captureDevice->VideoFrameMissedCount() : 0;
-		m_statsStarted = GetTickCount64();
+		m_osdPlaybackSession.Restart();
 		ResumeRendererIngress();
 		enableButtons = true;
 		m_rendererTransitionWindow.KeepOnTop();
@@ -14906,13 +14906,15 @@ void CVideoProcessorDlg::OnDisplayChange(UINT bitsPerPixel, int width, int heigh
 		displayWindow = m_fullScreenVideoWindow->GetHWND();
 	else if (m_windowedVideoWindow.GetSafeHwnd())
 		displayWindow = m_windowedVideoWindow.GetSafeHwnd();
+	const double previousRefreshRate = m_lastTargetRefreshRateHz;
 	const double configuredRefreshRate = GetActiveTargetRefreshRate(displayWindow);
 	RefreshUnifiedProfilesForRuleContext("display-refresh-change");
-	const double previousRefreshRate = m_lastAlphaTargetRefreshRateHz;
 	const bool materiallyDifferentRefreshFamily =
 		previousRefreshRate > 0.0 && configuredRefreshRate > 0.0 &&
 		std::fabs(previousRefreshRate - configuredRefreshRate) /
 			std::max(previousRefreshRate, configuredRefreshRate) >= 0.01;
+	if (materiallyDifferentRefreshFamily)
+		m_osdPlaybackSession.Restart();
 	m_alphaRefreshTransitionPending =
 		m_videoRenderer && !m_activeRendererIsDirectShow &&
 		materiallyDifferentRefreshFamily;
@@ -15887,7 +15889,7 @@ void CVideoProcessorDlg::PollAspectRatioOsd()
 
 	m_lastStatsData->aspectRatio = label.ratio.c_str();
 	m_lastStatsData->aspectName = label.name.c_str();
-	m_statsOverlay->UpdateStats(*m_lastStatsData);
+	m_statsOverlay->UpdateAspectRatio(m_lastStatsData->aspectRatio, m_lastStatsData->aspectName);
 	std::vector<uint8_t> pixels;
 	int width = 0;
 	int height = 0;
@@ -15910,11 +15912,8 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 	g_displayRefreshRateSampler->SetWindow(displayWindow);
 	const double activeTargetRefreshRate =
 		GetActiveTargetRefreshRate(displayWindow);
-	if (m_videoRenderer && !m_activeRendererIsDirectShow &&
-		activeTargetRefreshRate > 0.0)
-	{
-		m_lastAlphaTargetRefreshRateHz = activeTargetRefreshRate;
-	}
+	if (m_videoRenderer && activeTargetRefreshRate > 0.0)
+		m_lastTargetRefreshRateHz = activeTargetRefreshRate;
 	// Seed interval compensation from the configured path family. The selected
 	// value still comes only from measured DXGI samples after validation.
 	g_displayRefreshRateSampler->SetNominalRate(activeTargetRefreshRate);
@@ -16802,7 +16801,14 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 	}
 	// Preserve the requested visibility through renderer handoff. The next
 	// refresh submits to the native API once ready; never create a desktop OSD.
-	if (!m_statsOverlay || (!nativeOverlay && !nativeSweepBanner && !resetCounters) || !m_lastStatsData)
+	if (!m_statsOverlay || !m_lastStatsData)
+		return;
+	const auto statsTick = GetTickCount64();
+	const bool presentedLiveFrame = cadenceCaptureActive && m_videoRenderer &&
+		m_videoRenderer->HasPresentedLiveFrame();
+	const bool snapshotBaseline = m_osdPlaybackSession.Update(statsTick, cadenceCaptureActive, presentedLiveFrame,
+		m_captureDevice ? m_captureDevice->InputSignalGeneration() : 0, resetCounters);
+	if (!nativeOverlay && !nativeSweepBanner && !snapshotBaseline)
 		return;
 
 	StatsData stats;
@@ -17205,19 +17211,20 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 	LogDroppedCounterChanges(stats);
 
 	// Update overlay
-	const auto now = GetTickCount64();
-	if (resetCounters)
+	if (snapshotBaseline)
 	{
 		m_statsBaseline = stats;
-		m_statsStarted = now;
-		DebugLog::Log("OSD playback statistics reset: capture_missed=%llu renderer_dropped=%llu overflow=%llu recovery=%llu submit_gaps=%llu two_refresh=%llu repeats=%llu",
+		DebugLog::Log("OSD playback statistics reset: capture_missed=%llu renderer_dropped=%llu overflow=%llu recovery=%llu submit_gaps=%llu two_refresh=%llu repeats=%llu reason=%s",
 			stats.capturedDroppedFrames, stats.queueDroppedFrames, stats.overflowDrops,
-			stats.recoveryDrops, stats.longSubmissions, stats.twoRefresh, stats.repeatPresents);
+			stats.recoveryDrops, stats.longSubmissions, stats.twoRefresh, stats.repeatPresents,
+			resetCounters ? "manual" : "live-warmup-complete");
 	}
 	// Preserve raw data for monitoring and diagnostics, including while hidden.
 	StatsData displayed = stats;
-	displayed.Subtract(m_statsBaseline);
-	displayed.playbackSeconds = m_statsStarted ? (now - m_statsStarted) / 1000 : 0;
+	displayed.playbackPhase = m_osdPlaybackSession.CurrentPhase();
+	if (displayed.playbackPhase == OsdPlaybackSession::Phase::Counting)
+		displayed.Subtract(m_statsBaseline);
+	displayed.playbackSeconds = m_osdPlaybackSession.ElapsedSeconds(statsTick);
 	m_statsOverlay->UpdateStats(displayed);
 	if (nativeOverlay)
 	{

@@ -108,16 +108,19 @@ ULONG STDMETHODCALLTYPE MagewellCaptureBuffer::Release()
 //
 
 
+bool MagewellCaptureDevice::SignalDescription::SameInputTimingAs(
+	const SignalDescription& other) const
+{
+	return locked == other.locked && width == other.width && height == other.height &&
+		interlaced == other.interlaced && frameDuration100ns == other.frameDuration100ns;
+}
+
 bool MagewellCaptureDevice::SignalDescription::SameFormatAs(
 	const SignalDescription& other) const
 {
-	return locked == other.locked &&
+	return SameInputTimingAs(other) &&
 		rawRgbTunnel == other.rawRgbTunnel &&
 		nativeP210 == other.nativeP210 &&
-		width == other.width &&
-		height == other.height &&
-		interlaced == other.interlaced &&
-		frameDuration100ns == other.frameDuration100ns &&
 		colorFormat == other.colorFormat &&
 		quantRange == other.quantRange &&
 		bitDepth == other.bitDepth &&
@@ -1369,6 +1372,10 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
 
 			if (!haveState || !signal.SameFormatAs(current))
 			{
+				// Static HDR metadata and host packing changes can reconfigure capture
+				// while the same HDMI signal continues.
+				const bool newInputSignal = (!haveState && !recoveringStall) ||
+					!signal.SameInputTimingAs(current);
                 flushRgb24(false);
                 alternateRgb24Scratch.clear(); rgb24Slot = 0;
 				// Stop capture before touching the buffer set. A frame copy in
@@ -1501,6 +1508,8 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
 				if (!PublishVideoState(current, encoding, captureRunToken))
 					continue;
 				haveState = true;
+				if (newInputSignal)
+					NoteInputSignalAcquired();
 				lastUnsupportedReason.clear();
 				lastFrameNotification = std::chrono::steady_clock::now();
 			}

@@ -47,10 +47,62 @@ struct OsdCounters : PlaybackCountersV1
     }
 };
 
+class OsdPlaybackSession
+{
+public:
+    enum class Phase { WaitingForVideo, WarmingUp, Counting };
+
+    static constexpr uint64_t WarmupSeconds = 5;
+
+    void Restart() { m_phase = Phase::WaitingForVideo; }
+
+    // UI thread, including the ordinary one-second update while the OSD is hidden.
+    // True requests a snapshot of all raw counters for the new display baseline.
+    bool Update(uint64_t now, bool inputActive, bool presentedLiveFrame,
+        uint64_t signalGeneration, bool manualReset)
+    {
+        if (!inputActive || signalGeneration != m_signalGeneration)
+            Restart();
+        m_signalGeneration = signalGeneration;
+        if (!inputActive)
+            return false;
+        if (m_phase != Phase::Counting && !presentedLiveFrame)
+        {
+            Restart();
+            return false;
+        }
+        if (m_phase == Phase::WaitingForVideo)
+        {
+            m_phase = Phase::WarmingUp;
+            m_started = now;
+            return false;
+        }
+        if (m_phase == Phase::WarmingUp && now - m_started < WarmupSeconds * 1000)
+            return false;
+        if (m_phase == Phase::Counting && !manualReset)
+            return false;
+        m_phase = Phase::Counting;
+        m_started = now;
+        return true;
+    }
+
+    Phase CurrentPhase() const { return m_phase; }
+    uint64_t ElapsedSeconds(uint64_t now) const
+    {
+        return m_phase == Phase::Counting ? (now - m_started) / 1000 : 0;
+    }
+
+private:
+    Phase m_phase = Phase::WaitingForVideo;
+    uint64_t m_started = 0;
+    uint64_t m_signalGeneration = 0;
+};
+
 struct StatsData : OsdCounters
 {
     bool hasPlaybackCounters = false;
     bool enhancedLogging = false;
+    OsdPlaybackSession::Phase playbackPhase = OsdPlaybackSession::Phase::Counting;
     uint64_t playbackSeconds = 0;
 	// Video format info
 	CString resolution;        // e.g., "3840x2160"
@@ -261,6 +313,7 @@ public:
 
 	// Data update
 	void UpdateStats(const StatsData& stats);
+	void UpdateAspectRatio(const CString& ratio, const CString& name);
 	bool RenderBgra(std::vector<uint8_t>& pixels, int& width,
 		int& height, int& stride);
 	bool RenderSweepBannerBgra(const CString& status, SweepBannerState state,

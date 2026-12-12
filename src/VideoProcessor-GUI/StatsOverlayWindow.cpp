@@ -65,6 +65,13 @@ void StatsOverlayWindow::UpdateStats(const StatsData& stats)
 	m_stats = stats;
 }
 
+void StatsOverlayWindow::UpdateAspectRatio(const CString& ratio, const CString& name)
+{
+	std::lock_guard<std::mutex> lock(m_statsMutex);
+	m_stats.aspectRatio = ratio;
+	m_stats.aspectName = name;
+}
+
 bool StatsOverlayWindow::RenderBgra(
 	std::vector<uint8_t>& pixels, int& width, int& height, int& stride)
 {
@@ -555,6 +562,14 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
     {
         CString value(resolution[i].c_str()); value.TrimLeft();
         add(i == 0 ? L"Resolution:" : L"", value);
+    }
+    if (stats.playbackPhase != OsdPlaybackSession::Phase::Counting)
+    {
+        const CString status = stats.playbackPhase == OsdPlaybackSession::Phase::WarmingUp
+            ? format(L"Warming up (%llu s)", OsdPlaybackSession::WarmupSeconds)
+            : CString(L"Waiting for video");
+        add(L"Playback stats:", status);
+        return rows;
     }
     if (stats.isAlphaRenderer)
         add(L"Aspect Ratio:", format(L"%s (%s)", present(stats.aspectRatio).GetString(),
