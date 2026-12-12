@@ -1104,6 +1104,26 @@ namespace AlphaSourceCrop
 			decision.observation.classification = decision.deferPresentation || decision.deferOutward
 				? ActivePictureClassification::PROVISIONAL : input.evidence.classification;
 		}
+        // A delayed or mismatched worker result cannot withdraw a crop. This
+        // is negative evidence only, for the exact old line tested on this source.
+        const auto& checked=input.retention.relativeContinuation;
+        if ((checked.crossingTopDepth || checked.crossingBottomDepth) &&
+            decision.observation.transitionDeferred && input.compatiblePresentation && input.trustedGeometryAvailable &&
+            input.evidence.available && input.evidence.authorityOrigin==ActivePictureAuthorityOrigin::NATIVE &&
+            input.evidence.classification==ActivePictureClassification::FULL_RASTER_TRUSTED &&
+            input.trustedGeneration==input.sourceGeneration && input.sourceGeneration && input.sourceSequence &&
+            input.sourceIdentity.transportGeneration==input.sourceGeneration &&
+            input.sourceIdentity.acceptedSequence==input.sourceSequence &&
+            input.policyGeneration && input.continuityGeneration &&
+            checked.policyGeneration==input.policyGeneration && checked.continuityGeneration==input.continuityGeneration &&
+            SameAnalysisFrameIdentity(checked.identity,input.sourceIdentity) &&
+            SameTrustedCropContract(checked.base,input.trustedGeometry) &&
+            SameTrustedCropContract(checked.base,input.presentationBeforeObservation) &&
+            checked.candidate.SameRectangleAndAxes(input.evidence.trustedBounds)) {
+            auto& axis=decision.observation.axisEvidence;
+            if (checked.crossingTopDepth) axis.pictureTopDepth=checked.crossingTopDepth;
+            if (checked.crossingBottomDepth) axis.pictureBottomDepth=checked.crossingBottomDepth;
+        }
 		const auto& proposed = input.evidence.proposedBounds;
 		const auto axes = input.evidence.trustedBounds.trustedBarAxes;
 		auto coherentMargin = [](const ActivePictureEdgeEvidence& edge) {

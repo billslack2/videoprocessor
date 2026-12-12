@@ -155,7 +155,7 @@ static void CheckDimPictureOutsideShelf() {
                 p={luma,512,512};return true;
             },[]{return true;});
             if (layout==3) {
-                check(result.complete && result.kind!=Kind::Bars && result.dimPictureRowDepth[bottom?1:0]>0,
+                check(result.complete && result.kind!=Kind::Bars && result.pictureRowDepth[bottom?1:0]>0,
                     "dim spatial detail outside an interior shelf vetoes its horizontal crop");
             } else {
                 check(result.complete && result.kind==Kind::Bars && result.top==(bottom?146:158) &&
@@ -166,7 +166,60 @@ static void CheckDimPictureOutsideShelf() {
     }
 }
 
+static void CheckIndependentBoundarySpan() {
+    constexpr int w=3840,h=2160;
+    for (int side=0;side<4;++side) for (int black : {0,64}) {
+        const bool row=(side&1)!=0;
+        const int across=row?w:h,extent=row?h:w;
+        Edge edge;edge.depth=150;edge.uncertainty=28;edge.contrast=36;
+        for (int shape=0;shape<4;++shape) {
+            auto read=[&](int x,int y) {
+                const int a=row?x:y, coord=row?y:x;
+                const int d=side<2?coord:extent-1-coord;
+                int ycode=black+18;
+                if (d<edge.depth) return ycode;
+                // Aligned thin ticks, one long tile side, a nearby different
+                // line, and a real partly obscured boundary of the same level.
+                if (shape==0 && std::abs((a+across/20)%(across/10)-across/20)<3) ycode+=80;
+                if (shape==1 && a>=across/3 && a<across/3+across/5) ycode+=80;
+                if (shape==2 && d>=edge.depth+edge.uncertainty) ycode+=80;
+                if (shape==3 && (a<across/4 || a>3*across/4)) ycode+=36;
+                return ycode;
+            };
+            bool failed=false;
+            check(BoundaryHasSpan(w,h,side,edge,0,across,read,failed)==(shape==3),
+                "both axes require support at the measured native coordinate beyond the candidate lanes");
+        }
+    }
+}
+
+static void CheckObjectsCrossingHorizontalBoundary() {
+    constexpr int w=3840,h=2160;
+    for (int black : {0,64}) for (bool bottom : {false,true}) {
+        for (int layout=0;layout<5;++layout) {
+            const int floor=black+12;
+            Edge edge;edge.depth=158;edge.matte=floor;
+            auto read=[&](int x,int y) {
+                const int d=bottom?h-1-y:y;
+                const bool outer=x>w/20 && x<w/8;
+                const bool center=x>w/3 && x<7*w/16;
+                const bool right=x>9*w/16 && x<5*w/8;
+                const bool object=(outer && layout!=1 && layout!=2) || center || (right && layout!=1);
+                if (object && std::abs(d-edge.depth)<24 && (layout!=3 || d>=edge.depth))
+                    return floor+72;
+                return floor+(d>=edge.depth && layout==4?148:0);
+            };
+            bool failed=false;
+            const auto witness=CrossingPictureRowDepth(w,h,bottom,edge,black,read,failed);
+            check(layout==0 ? witness>0 && witness<=edge.depth : witness==0,
+                "only dispersed objects crossing a weak seam dispute matte: center captions, sparse marks and real steps stay eligible");
+        }
+    }
+}
+
 int main(){
+ CheckIndependentBoundarySpan();
+ CheckObjectsCrossingHorizontalBoundary();
  CheckDimPictureOutsideShelf();
  CheckNearBlackPerimeter();
  CheckDarkPictureEntry();

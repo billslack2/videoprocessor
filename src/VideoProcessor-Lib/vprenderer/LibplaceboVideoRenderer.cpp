@@ -13212,6 +13212,13 @@ struct LibplaceboVideoRenderer::Impl
                 if (transition.withdrewInvalidMatte)
                 {
                     submittedNativeScopeAnchor = {};
+                    // A disproved crop is not a temporary gap in bar analysis.
+                    // Its Classic shift, drift and inspection bounds cannot
+                    // survive into the next frame on this source generation.
+                    ClearScopeSubtitleEvidence();
+                    ClearScopePresentationEvidence();
+                    scopeSubtitleInspection = {};
+                    scopeVerticalInspectionBridge = {};
                     DebugLog::Log("VP withdrew invalid matte: generation=%llu source=%llu reason=%s",
                         analysisSource.generation, frameNumber, transition.reason.c_str());
                 }

@@ -6107,6 +6107,61 @@ namespace VideoProcessorTest
             Assert::AreEqual(276,unchanged.trustedBounds.top);
         }
 
+        TEST_METHOD(CurrentObjectsCrossingHeldMatteRequireExactFrameBaseAndWorkerContext)
+        {
+            using namespace AlphaSourceCrop;
+            P010Frame frame(1920,1080);
+            frame.Fill(64,512,512);
+            // Separate objects cross the old top line against black. The lower
+            // half stays quiet so an outward change still needs confirmation.
+            for (int x : {50, 480, 990, 1580}) frame.FillRectangle(x,56,x+100,104,300);
+            auto source=frame.P010Source();
+            source.range=AnalysisLumaRange::Limited;
+            const ActivePictureBounds base{0,80,1920,1000,1920,1080,1920./920,
+                ActivePictureBounds::BarAxes::TOP_BOTTOM};
+            ActivePictureEvidence raw;
+            raw.available=true;raw.classification=ActivePictureClassification::FULL_RASTER_TRUSTED;
+            raw.proposedBounds=raw.trustedBounds={0,0,1920,1080,1920,1080,1920./1080};
+            const auto global=EvaluateActivePictureGlobalNearBlack(source);
+            const auto darkness=EvaluateActivePictureArDarkness(source,raw,global);
+            AnalysisEvaluationBudget budget(nullptr,nullptr);
+            const auto measure=[&](const AnalysisEvaluationBudget* optional) {
+                return EvaluateActivePicturePresentationRetention(source,base,raw,global,darkness,nullptr,optional);
+            };
+            TransitionAdmissionInput input;
+            input.sourceIdentity=MakeSubtitleProofIdentity(source,5);
+            input.retention=measure(&budget);
+            auto& proof=input.retention.relativeContinuation;
+            Assert::IsTrue(proof.crossingTopDepth>0 && proof.crossingTopDepth<=base.top);
+            Assert::AreEqual(0,measure(nullptr).relativeContinuation.crossingTopDepth);
+            AnalysisEvaluationBudget expired([](void*){return true;},nullptr);
+            Assert::AreEqual(0,measure(&expired).relativeContinuation.crossingTopDepth);
+            proof.identity=input.sourceIdentity;
+            proof.policyGeneration=input.policyGeneration=47;
+            proof.continuityGeneration=input.continuityGeneration=23;
+            input.trustedGeneration=input.sourceGeneration=source.generation;
+            input.sourceSequence=5;input.framesPerSecond=60;input.evidence=raw;
+            input.outwardCandidate=raw.trustedBounds;
+            input.trustedGeometry=input.presentationBeforeObservation=base;
+            input.compatiblePresentation=input.trustedGeometryAvailable=true;
+            input.presentation.action=VerticalBarPresentationAction::TRANSLATE;
+            input.presentation.translationPixels=80;input.translationDriftActive=true;
+            input.presentationEvidenceGeneration=source.generation;
+            for (int fault=0;fault<=6;++fault) {
+                auto current=input;
+                auto& checked=current.retention.relativeContinuation;
+                if (fault==1) ++checked.identity.acceptedSequence;
+                if (fault==2) ++checked.policyGeneration;
+                if (fault==3) ++checked.continuityGeneration;
+                if (fault==4) ++checked.base.top;
+                if (fault==5) --checked.candidate.bottom;
+                if (fault==6) current.retention.relativeContinuation={};
+                const auto admitted=EvaluateTransitionAdmission(current);
+                Assert::IsTrue(admitted.observation.transitionDeferred);
+                Assert::IsTrue((admitted.observation.axisEvidence.pictureTopDepth>0)==(fault==0));
+            }
+        }
+
         TEST_METHOD(RelativeContinuationExpansionPreservesUnownedCaptionAndCurrentSource)
         {
             using namespace AlphaSourceCrop;

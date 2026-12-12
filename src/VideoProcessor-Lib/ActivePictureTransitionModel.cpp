@@ -1232,12 +1232,12 @@ ActivePictureTransitionDecision ActivePictureTransitionModel::Observe(
         const bool rowConflict = m_stable.trustedBarAxes == ActivePictureBounds::BarAxes::TOP_BOTTOM &&
             excludesColor(observation.axisEvidence.vertical, m_stable.top, m_stable.rasterHeight - m_stable.bottom);
         const auto& axis = observation.axisEvidence;
-        const bool excludesDimPicture = observation.available &&
+        const bool excludesMeasuredRows = observation.available &&
             observation.classification == ActivePictureClassification::PROVISIONAL &&
             m_stable.trustedBarAxes == ActivePictureBounds::BarAxes::TOP_BOTTOM &&
-            ((axis.dimPictureTopDepth > 0 && m_stable.top >= axis.dimPictureTopDepth) ||
-             (axis.dimPictureBottomDepth > 0 && m_stable.rasterHeight-m_stable.bottom >= axis.dimPictureBottomDepth));
-        if (sideDisproved || excludesDimPicture || (!observation.transitionDeferred && (sideConflict || rowConflict))) {
+            ((axis.pictureTopDepth > 0 && m_stable.top >= axis.pictureTopDepth) ||
+             (axis.pictureBottomDepth > 0 && m_stable.rasterHeight-m_stable.bottom >= axis.pictureBottomDepth));
+        if (sideDisproved || excludesMeasuredRows || (!observation.transitionDeferred && (sideConflict || rowConflict))) {
             const ActivePictureBounds raster{0, 0, m_stable.rasterWidth, m_stable.rasterHeight,
                 m_stable.rasterWidth, m_stable.rasterHeight, double(m_stable.rasterWidth) / m_stable.rasterHeight};
             if (StableRetentionAdmission(raster, ActivePictureClassification::FULL_RASTER_TRUSTED, nullptr)
@@ -1251,7 +1251,7 @@ ActivePictureTransitionDecision ActivePictureTransitionModel::Observe(
                 decision = {};
                 decision.clearTransition = decision.withdrewInvalidMatte = true;
                 decision.diagnostic = true;
-                decision.reason = excludesDimPicture ? "current dim picture inside the retained top/bottom matte" :
+                decision.reason = excludesMeasuredRows ? "current picture inside the retained top/bottom matte" :
                     sideDisproved ? "current picture crosses the retained side matte" :
                     "current raster-edge color disproves the retained matte";
                 return decision;

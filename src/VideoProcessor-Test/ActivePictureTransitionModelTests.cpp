@@ -319,8 +319,8 @@ namespace VideoProcessorTest
                 ActivePictureBounds raster{0,0,3840,2160,3840,2160,3840.0/2160};
                 ActivePictureObservation current{raster,9,true,ActivePictureClassification::PROVISIONAL,60.0};
                 current.transitionDeferred=true;
-                if (bottom) current.axisEvidence.dimPictureBottomDepth=110;
-                else current.axisEvidence.dimPictureTopDepth=110;
+                if (bottom) current.axisEvidence.pictureBottomDepth=110;
+                else current.axisEvidence.pictureTopDepth=110;
                 const auto decision=model.Observe(current);
                 const bool excludesRows=base.top>=110;
                 Assert::IsTrue(decision.withdrewInvalidMatte==excludesRows);

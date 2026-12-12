@@ -3181,6 +3181,40 @@ ActivePicturePresentationRetentionEvidence EvaluateActivePicturePresentationRete
     RelativeContinuationStrip relativeTop, relativeBottom;
     auto& relative=result.relativeContinuation;
     relative.base=trustedPresentation;relative.candidate=candidate;
+    // Only the bounded exact-source worker gets a relative budget. An otherwise
+    // unqualified raster observation cannot disprove the old edge on its own.
+    // Inspect the actual retained line for separated objects crossing it.
+    if (relativeBudget && raw.available && raw.authorityOrigin==ActivePictureAuthorityOrigin::NATIVE &&
+        raw.classification==ActivePictureClassification::FULL_RASTER_TRUSTED &&
+        trustedPresentation.trustedBarAxes==ActivePictureBounds::BarAxes::TOP_BOTTOM &&
+        candidate.left==0 && candidate.top==0 && candidate.right==source.width && candidate.bottom==source.height &&
+        source.range!=AnalysisLumaRange::Unknown) {
+        const size_t initial=samples.lumaSamples;
+        bool failed=false;
+        const auto read=[&](int x,int y) {
+            if (((samples.lumaSamples-initial)&31)==0) relativeBudget->Checkpoint();
+            AnalysisLumaSample p;
+            if (raw.lumaSamples+raw.chromaSamples+samples.lumaSamples+samples.chromaSamples>=24000 ||
+                !source.Sample(x,y,p)) {failed=true;return 0;}
+            ++samples.lumaSamples;
+            return int(p.luma);
+        };
+        try {
+            ExperimentalAspect::Edge edge;
+            edge.depth=trustedPresentation.top;
+            edge.contrast=result.excludedTop.innerBoundaryContrast;
+            const int black=source.range==AnalysisLumaRange::Limited?64:0;
+            const int top=ExperimentalAspect::CrossingPictureRowDepth(source.width,source.height,false,edge,black,read,failed);
+            edge.depth=source.height-trustedPresentation.bottom;
+            edge.contrast=result.excludedBottom.innerBoundaryContrast;
+            const int bottom=top?0:ExperimentalAspect::CrossingPictureRowDepth(source.width,source.height,true,edge,black,read,failed);
+            relativeBudget->Checkpoint();
+            if (!failed) {relative.crossingTopDepth=top;relative.crossingBottomDepth=bottom;}
+        } catch(const AnalysisEvaluationCancelled&) {
+            // Keep the ordinary retention result without partial optional evidence.
+        }
+        relative.extraSamples=samples.lumaSamples-initial;
+    }
     bool collectRelative=relativeBudget && raw.strongCurrentBarMeasurement &&
         raw.available && raw.classification==ActivePictureClassification::BAR_CROP_TRUSTED &&
         IsValidBoundsForSource(candidate,source) &&

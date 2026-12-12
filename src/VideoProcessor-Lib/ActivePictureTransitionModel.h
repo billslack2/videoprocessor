@@ -218,7 +218,7 @@ struct ActivePictureAxisEvidenceSet
 	bool currentInsetPerimeterMeasured = false;
     // A crop at least this deep discards verified current picture.
     // Zero means the edge supplied no such measurement.
-    int dimPictureTopDepth = 0, dimPictureBottomDepth = 0;
+    int pictureTopDepth = 0, pictureBottomDepth = 0;
 
 	bool HasMeasuredWindowbox(const ActivePictureBounds& bounds) const
 	{
@@ -263,7 +263,7 @@ struct ActivePictureAxisEvidenceSet
 	bool operator==(const ActivePictureAxisEvidenceSet& other) const
 	{
 		return horizontal == other.horizontal && vertical == other.vertical &&
-            dimPictureTopDepth == other.dimPictureTopDepth && dimPictureBottomDepth == other.dimPictureBottomDepth &&
+            pictureTopDepth == other.pictureTopDepth && pictureBottomDepth == other.pictureBottomDepth &&
 			measuredMatteBounds.SameRectangleAndAxes(other.measuredMatteBounds) &&
 			sidePictureWidth == other.sidePictureWidth && sidePictureHeight == other.sidePictureHeight &&
 			sidePictureTop == other.sidePictureTop && sidePictureBottom == other.sidePictureBottom &&
