@@ -227,3 +227,38 @@ a separate fullscreen host, that host supplies its own size notifications.
 A dialog resize must leave fullscreen timing and the output epoch intact.
 Windows display changes still request output negotiation. DirectShow keeps
 its existing notification behavior.
+
+### Experimental asynchronous planar transfer
+
+Set `VP_ASYNC_PLANAR_UPLOAD=1` on the player process to try the transfer worker.
+Leave `VP_EARLY_UPLOAD_FRAMES` unset. The legacy early-upload experiment takes
+precedence. This path is for already converted P210 and P010 on matched,
+progressive, source-driven D3D11 output. Native planes, packed RGB, temporal
+output, unsupported dimensions and invalid DV tunnel pictures retain their
+current paths. Valid DV still requires its own source metadata.
+
+The renderer snapshots the first two available converted source references
+without waiting for the queue mutex. It can issue a ready copy for the head
+before waiting for DXGI capacity, then offer the successor to one worker.
+The worker only copies CPU bytes to memory already mapped by the renderer.
+Three reusable staging pairs allow previous GPU transfers to finish. Only
+one worker job and one pair of destination textures exist. At 3840x2160 P210
+the four pairs hold about 127 MiB before driver padding. They add no source
+queue entries. The renderer retains the immediate context and uses a
+nonblocking map. On a miss the existing upload still uses the exact current
+payload. No previous frame is held for the worker.
+
+`VP transfer worker window` reports offers, copies before slot admission, busy
+or stale jobs, map misses, failures and peak costs. Only `VP async flip window`
+counts successful submissions. `transfer_fallbacks` counts eligible direct
+uploads, and `fallback_cpu_peak_ms` and `fallback_peak_source` identify the
+slowest one. `fallback_long_submits` and `fallback_over_budget` count
+coincidences on those submissions. `long_submits`, skipped sources, repeated
+sources and Windows display intervals answer separate questions. Use settled
+windows for playback comparisons and inspect startup separately.
+
+For the isolated handoff probe, compile `tools/benchmark_d3d11_planar_stage.cpp`
+from an x64 v143 developer prompt using `cl /O2 /MD /EHsc /std:c++17 /DNOMINMAX
+/I src/VideoProcessor-Lib tools/benchmark_d3d11_planar_stage.cpp /link d3d11.lib`.
+The probe uses synthetic 60 Hz input, a hardware device and test-only flushes
+and readback outside the measured sections. Measure live HDMI separately.

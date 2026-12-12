@@ -18,6 +18,7 @@ public:
         double previewWait=-1, dequeueWait=-1, preRender=-1, lookahead=-1, renderLock=-1;
         double preparation=-1, upload=-1, render=-1;
         double eligibility=-1, resume=-1;
+        bool transferHit=false, transferFallback=false;
         // Subset of the raw over-budget counter only. Count neither lock
         // contention nor time to wake after becoming eligible as queue wait.
         double WithoutQueueWait(double work) const

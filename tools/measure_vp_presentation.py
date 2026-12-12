@@ -83,6 +83,10 @@ def status(path, seconds):
                 slot_excluding_eligibility_peak_ms=peak("slot_excluding_eligibility_peak_ms"),
                 eligibility_peak_ms=peak("eligibility_peak_ms"), submit_gap_peak_ms=peak("submit_gap_peak_ms"),
                 swap_peak_ms=peak("swap_peak_ms"), callback_to_submit_peak_ms=peak("callback_to_submit_peak_ms"),
+                long_submits=total("long_submits"), transfer_hits=total("transfer_hits"),
+                transfer_fallbacks=total("transfer_fallbacks"),
+                fallback_long_submits=total("fallback_long_submits"),
+                fallback_over_budget=total("fallback_over_budget"), fallback_cpu_peak_ms=peak("fallback_cpu_peak_ms"),
                 last_timing_status=last.get("stats_status"), display_intervals=intervals,
                 longest_refreshes=peak("longest_refreshes") if intervals else None)
 

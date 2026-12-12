@@ -85,6 +85,7 @@
 #include <vprenderer/SubmittedOutputGeometryTrace.h>
 #include <vprenderer/SourceUploadBatch.h>
 #include <vprenderer/EarlyPlanarUploads.h>
+#include <vprenderer/D3D11PlanarStage.h>
 #include <vprenderer/ActivePictureMeasurementCache.h>
 #include <SubtitleBoxDetector.h>
 #include <SubtitleCurrentCue.h>
@@ -4703,6 +4704,9 @@ struct LibplaceboVideoRenderer::Impl
         size_t low=SIZE_MAX, high=0;
         double maxSlotWait=0, maxPresent=0, maxWork=0, maxAge=0, maxGap=0, maxSourceGap=0;
         double maxWorkWithoutQueueWait=0, maxEligibility=0;
+        uint64_t transferHits=0, transferFallbacks=0, fallbackPeakSource=0;
+        uint64_t longSubmits=0, fallbackLongSubmits=0, fallbackOverBudget=0;
+        double fallbackPeakMs=0;
         uint64_t overBudget=0, withinBudgetWithoutQueueWait=0, softwareWaits=0, avoidedWaits=0;
         uint64_t captureHolds=0;
         double captureHoldPeak=0;
@@ -4721,14 +4725,15 @@ struct LibplaceboVideoRenderer::Impl
             " slot_ready_qpc=%lld swap_end_qpc=%lld qpc_hz=%lld selected_source=%llu"
             " preview_wait_ms=%.3f dequeue_wait_ms=%.3f pre_render_active_ms=%.3f lookahead_ms=%.3f"
             " render_lock_wait_ms=%.3f preparation_ms=%.3f source_upload_cpu_ms=%.3f render_ms=%.3f"
-            " preview_eligibility_ms=%.3f preview_resume_ms=%.3f",
+            " preview_eligibility_ms=%.3f preview_resume_ms=%.3f transfer_hit=%d transfer_fallback=%d",
             r.generation,r.epoch,r.trigger,r.reason,r.serial,r.source,r.frame,int(r.repeat),
             r.timestamp,r.submitQpc,r.gap,r.credit,r.pacing,r.requestedHold,int(r.bypass),
             r.work,r.swap,r.gpu,r.core,r.depth,r.oldest,r.callbackAge,r.enqueueAge,
             r.present,int(r.stats),int(r.disjoint),r.displayed,r.sync,r.refresh,int(r.slotTimeout),r.softwareMs,
             r.readyQpc,r.swapEndQpc,r.qpcHz,r.selectedSource,
             r.stages.previewWait,r.stages.dequeueWait,r.stages.preRender,r.stages.lookahead,
-            r.stages.renderLock,r.stages.preparation,r.stages.upload,r.stages.render,r.stages.eligibility,r.stages.resume);
+            r.stages.renderLock,r.stages.preparation,r.stages.upload,r.stages.render,r.stages.eligibility,r.stages.resume,
+            int(r.stages.transferHit),int(r.stages.transferFallback));
     }
 
     // Keep raw input identity separate from repeated outputs. The slot wait is
@@ -4843,11 +4848,11 @@ struct LibplaceboVideoRenderer::Impl
         // Ordinary source waits must not consume the incident throttle and hide
         // a later missed submission. Keep all raw slot durations in the summary.
         const bool explained = stages.WithinBudgetWithoutQueueWait(work, budget);
+        const bool longSubmit = AlphaRecoveryHistory::TraceSubmitGap(gap, budget, MatchedRefreshClockActive(),
+            flipActive && PresentationConfig::MatchedSourceRate(sourceHz, sample.expectedDisplayHz),
+            record.temporalActive, row.repeat);
         const char* trigger = syncBreak ? "sync_break" : row.bypass ? "slot_bypass" :
-            skippedSource ? "source_gap" :
-            AlphaRecoveryHistory::TraceSubmitGap(gap, budget, MatchedRefreshClockActive(),
-                flipActive && PresentationConfig::MatchedSourceRate(sourceHz, sample.expectedDisplayHz),
-                record.temporalActive, row.repeat) ? "submit_gap" :
+            skippedSource ? "source_gap" : longSubmit ? "submit_gap" :
             budget > 0 && work > budget && !explained ? "over_budget" : nullptr;
         if (trigger) recoveryHistory.Mark(row.generation,row.serial,now,trigger,false);
         if (!flipActive) {
@@ -4863,6 +4868,17 @@ struct LibplaceboVideoRenderer::Impl
         const double adjusted = stages.WithoutQueueWait(work);
         w.maxWorkWithoutQueueWait = (std::max)(w.maxWorkWithoutQueueWait, adjusted);
         w.maxEligibility = (std::max)(w.maxEligibility, work - adjusted);
+        if (longSubmit) ++w.longSubmits;
+        if (stages.transferHit) ++w.transferHits;
+        if (stages.transferFallback) {
+            ++w.transferFallbacks;
+            if (longSubmit) ++w.fallbackLongSubmits;
+            if (budget>0 && work>budget) ++w.fallbackOverBudget;
+            if (stages.upload>w.fallbackPeakMs) {
+                w.fallbackPeakMs=stages.upload;
+                w.fallbackPeakSource=record.sourceSequence;
+            }
+        }
         if (budget > 0 && work > budget) {
             ++w.overBudget;
             if (explained) ++w.withinBudgetWithoutQueueWait;
@@ -4909,7 +4925,8 @@ struct LibplaceboVideoRenderer::Impl
         DebugLog::Log("VP async flip window: generation=%llu epoch=%llu window_ms=%llu source=%llu sources=%llu repeats=%llu skipped=%llu nonadvancing=%llu fifo_after=%zu..%zu slot_wait_peak_ms=%.3f slot_to_submit_end_peak_ms=%.3f over_budget=%llu swap_peak_ms=%.3f callback_to_submit_peak_ms=%.3f submit_gap_peak_ms=%.3f source_gap_peak_ms=%.3f two_refresh=%lld slot_failures_total=%llu busy_retries_total=%llu software_sleeps=%llu sleep_peak_ms=%.3f avoided_sleeps=%llu avoided_peak_ms=%.3f pending_est=%d..%d sync_hz=%.6f source_hz=%.6f sync_span_s=%.2f stats_status=%s target_hz=%.6f dxgi_diagnostic_only=1 capture_holds=%llu capture_peak_ms=%.3f render_ahead=%llu handoff_wait_peak_ms=%.3f handoff_late_peak_ms=%.3f"
             " display_intervals=%llu longest_refreshes=%u held_present=%u held_source=%llu"
             " pid=%lu chain=%p epoch_start_qpc=%lld first_submit_qpc=%lld last_end_qpc=%lld qpc_hz=%lld first_input=%llu over_budget_within_after_queue_wait=%llu"
-            " slot_excluding_eligibility_peak_ms=%.3f eligibility_peak_ms=%.3f temporal=%d",
+            " slot_excluding_eligibility_peak_ms=%.3f eligibility_peak_ms=%.3f transfer_hits=%llu transfer_fallbacks=%llu"
+            " fallback_cpu_peak_ms=%.3f fallback_peak_source=%llu long_submits=%llu fallback_long_submits=%llu fallback_over_budget=%llu temporal=%d",
             w.generation,w.epoch,now-w.start,w.lastSource,w.sources,w.repeats,w.skipped,w.nonadvancing,
             w.sources?w.low:0,w.high,w.maxSlotWait,w.maxWork,w.overBudget,w.maxPresent,w.maxAge,w.maxGap,
             w.maxSourceGap,w.hadWindowStats ? static_cast<long long>(w.refreshGaps) : -1LL,flipQueue.waitFailures,flipQueue.busyRetries,
@@ -4922,7 +4939,11 @@ struct LibplaceboVideoRenderer::Impl
             w.displayIntervals,w.longestRefreshes,w.longestPresent,w.longestSource,
             GetCurrentProcessId(),static_cast<void*>(chain),w.epochStartQpc,w.firstSubmitQpc,
             record.swapEndQpc,sample.qpcFrequency,w.firstInput,w.withinBudgetWithoutQueueWait,
-            w.maxWorkWithoutQueueWait,w.maxEligibility,int(w.temporal));
+            w.maxWorkWithoutQueueWait,w.maxEligibility,w.transferHits,w.transferFallbacks,
+            w.fallbackPeakMs,w.fallbackPeakSource,w.longSubmits,w.fallbackLongSubmits,w.fallbackOverBudget,int(w.temporal));
+        w.transferHits=w.transferFallbacks=w.fallbackPeakSource=0;
+        w.longSubmits=w.fallbackLongSubmits=w.fallbackOverBudget=0;
+        w.fallbackPeakMs=0;
         w.maxWorkWithoutQueueWait=w.maxEligibility=0;
         w.firstSubmitQpc=0; w.temporal=false;
         w.withinBudgetWithoutQueueWait=0;
@@ -5026,6 +5047,61 @@ struct LibplaceboVideoRenderer::Impl
         PipelinePreparationScope(const PipelinePreparationScope&)=delete;
         PipelinePreparationScope& operator=(const PipelinePreparationScope&)=delete;
     };
+
+    D3D11PlanarStage transfer;
+    EarlyPlanarUploads::Entry stagedPlanes{};
+    uint64_t transferBeforeSlot=0;
+    double transferPeakMs=0;
+    ULONGLONG transferReportAt=0;
+
+    void InitializeTransfer(const VideoState& state, VideoConversionOverride conversion)
+    {
+        char value[4]{};
+        if (GetEnvironmentVariableA("VP_ASYNC_PLANAR_UPLOAD",value,sizeof(value))!=1 ||
+            value[0]!='1') return;
+        if (earlyDepth || !flipQueue.Active() || !state.displayMode ||
+            state.displayMode->IsInterlaced() ||
+            IsNativePlanarUpload(state.videoFrameEncoding,conversion,state.dolbyVisionTunnel) ||
+            IsNativeRgbUpload(state.videoFrameEncoding,conversion,state.dolbyVisionTunnel)) {
+            DebugLog::Log("VP transfer worker: enabled=0 reason=unsupported_path_or_early_upload");
+            return;
+        }
+        const int width=int(state.displayMode->FrameWidth()), height=int(state.displayMode->FrameHeight());
+        const int chroma=state.dolbyVisionTunnel || AlphaUsesP210Ingress(state.videoFrameEncoding,conversion)
+            ? height : (height+1)/2;
+        bool ok=transfer.Start(d3d11->device,width,height,chroma);
+        for (int i=0; ok && i<2; ++i) {
+            pl_d3d11_wrap_params params{};
+            params.tex=transfer.Plane(i);
+            stagedPlanes.textures[i]=pl_d3d11_wrap(d3d11->gpu,&params);
+            ok=stagedPlanes.textures[i] && stagedPlanes.textures[i]->params.sampleable;
+            auto& plane=stagedPlanes.planes[i];
+            plane.texture=stagedPlanes.textures[i];
+            plane.components=i+1;
+            plane.component_mapping[0]=i ? PL_CHANNEL_CB : PL_CHANNEL_Y;
+            plane.component_mapping[1]=i ? PL_CHANNEL_CR : -1;
+            plane.component_mapping[2]=plane.component_mapping[3]=-1;
+        }
+        if (!ok) {
+            for (auto& texture : stagedPlanes.textures) pl_tex_destroy(d3d11->gpu,&texture);
+            transfer.Stop();
+        }
+        DebugLog::Log("VP transfer worker: enabled=%d width=%d height=%d chroma=%d lead=1",int(ok),width,height,chroma);
+    }
+
+    void ReportTransfer()
+    {
+        const auto now=GetTickCount64();
+        if (now<transferReportAt) return;
+        transferReportAt=now+5000;
+        auto& s=transfer.stats;
+        DebugLog::Log("VP transfer worker window: offered=%llu copies=%llu before_slot=%llu stale=%llu busy=%llu map_miss=%llu failures=%llu worker_peak_ms=%.3f prepare_peak_ms=%.3f",
+            s.offered,s.copied,transferBeforeSlot,s.stale,s.busy,
+            s.mapMiss,s.failures,s.workerPeakMs,transferPeakMs);
+        s={};
+        transferBeforeSlot=0;
+        transferPeakMs=0;
+    }
 
     EarlyPlanarUploads earlyUploads;
     const unsigned earlyDepth = [] {
@@ -6287,6 +6363,8 @@ struct LibplaceboVideoRenderer::Impl
 				pl_tex_destroy(d3d11->gpu, &statsOverlayTexture);
 				pl_tex_destroy(d3d11->gpu, &sweepOverlayTexture);
 				pl_tex_destroy(d3d11->gpu, &profileOverlayTexture);
+                transfer.Stop();
+                for (auto& texture : stagedPlanes.textures) pl_tex_destroy(d3d11->gpu,&texture);
                 earlyUploads.Clear(d3d11->gpu);
                 earlyFailed = false;
 				for (pl_tex& texture : textures)
@@ -9507,6 +9585,7 @@ struct LibplaceboVideoRenderer::Impl
 		// initial ResizeBuffers operation; either may otherwise replace DXGI state.
 		ConfigureAndFallback("initialize");
         displayRefreshRate.ObserveOutputRaster(videoHwnd);
+        if (state) InitializeTransfer(*state,videoConversionOverride);
 
 		renderer = pl_renderer_create(log, d3d11->gpu);
 		if (!renderer)
@@ -14971,6 +15050,20 @@ struct LibplaceboVideoRenderer::Impl
         uploadIdentity.analysisDomainKey=queuedAnalysisDomainKey;
         const auto* early = earlyDepth && !nativeRgbUpload ?
             earlyUploads.Match(uploadIdentity, width, height, chromaHeight) : nullptr;
+        const bool transferEligible = transfer.Active() && flipQueue.Active() && convertedPayload &&
+            !nativeRgbUpload && !nativePlanarUpload && !cadenceRepeat && !repeatedTemporalOutput &&
+            !activeSettings.presentEveryVsync && !temporalRenderer.Active() &&
+            !state.displayMode->IsInterlaced() &&
+            PresentationConfig::MatchedSourceRate(captureRateHz,renderLoadDisplayRefreshHz.load()) &&
+            transfer.Matches(width,height,chromaHeight) &&
+            (!state.dolbyVisionTunnel || (convertedPayload->dolby.valid && !convertedPayload->dolby.requiresBlackFrame));
+        bool transferHit=false;
+        if (transferEligible) {
+            const D3D11PlanarStage::Source current{frameGeneration,sourceSequence,convertedPayload,
+                convertedPayload->pixels.data(),convertedPayload->pixels.size()};
+            transferHit=transfer.Issue(current);
+            if (transferHit) early=&stagedPlanes;
+        }
         const bool sourceUploadReused=sourceUploadBatch.Restore(repeatedTemporalOutput,
             uploadIdentity,d3d11->gpu,width,height,early ? early->textures : textures,nativeRgbUpload?1:2,image);
         if (!sourceUploadReused) {
@@ -15011,7 +15104,7 @@ struct LibplaceboVideoRenderer::Impl
             image.num_planes = 2;
             if (early) {
                 for (int i = 0; i < 2; ++i) image.planes[i] = early->planes[i];
-                ++earlyHits;
+                if (!transferHit) ++earlyHits;
             } else {
                 frameGpuTiming.BeginStage(AlphaD3D11FrameGpuTimer::Stage::SourceUpload);
                 const bool uploaded = EarlyPlanarUploads::Upload(d3d11->gpu, width, height,
@@ -15064,7 +15157,7 @@ struct LibplaceboVideoRenderer::Impl
                 earlyOverBudget, earlyIssuePeakMs);
             earlyIssuePeakMs = 0.0;
         }
-        sourceUploadCpuLastMs = sourceUploadReused || early ? 0.0 :
+        sourceUploadCpuLastMs = sourceUploadReused || (early && !transferHit) ? 0.0 :
             std::chrono::duration<double, std::milli>(SteadyClock::now()-sourceUploadCpuStart).count();
 		sourceUploadCpuIntervalTotalMs += sourceUploadCpuLastMs;
 		sourceUploadCpuIntervalPeakMs = std::max(
@@ -21822,6 +21915,8 @@ releaseDriftBaseRetention =
                 stages.renderLock = preRenderTimings.renderLockWaitMs;
                 stages.upload = record.sourceUploadCpuMs;
             }
+            stages.transferHit=transferHit;
+            stages.transferFallback=transferEligible && !transferHit;
             stages.preparation = livePreparationMs;
             stages.render = renderMs;
             const AlphaDxgiPresentationSample sample = ObservePresent(record, stages, captureRateHz);
@@ -27133,6 +27228,47 @@ void LibplaceboVideoRenderer::ConversionLoop()
 
 // Called only by the render thread between source batches. Hold the FIFO lock
 // just long enough to retain one input. Conversion is never started or awaited here.
+// Called once before waiting for DXGI capacity. Snapshot at most the head
+// and its successor. The conversion queue is never locked for a D3D operation.
+void LibplaceboVideoRenderer::AdvancePlanarTransfer()
+{
+    auto& output=*m_impl;
+    if (!output.transfer.Active() || !output.flipQueue.Active() ||
+        output.activeSettings.presentEveryVsync || output.temporalRenderer.Active() ||
+        output.resizePending.load() || output.outputRenegotiationPending.load() ||
+        output.displayCadenceRecovery.Pending() || output.displayCadenceRecovery.Fallback()) return;
+    const auto start=DxgiFlipQueue::Now();
+    D3D11PlanarStage::Source source[2];
+    {
+        std::unique_lock<std::mutex> guard(m_queueMutex,std::try_to_lock);
+        if (!guard || m_stopRequested || !m_useFrameQueue || m_startupPrefillPending) return;
+        for (size_t i=0; i<2 && i<m_frameQueue.size(); ++i) {
+            const auto& frame=m_frameQueue[i];
+            const auto& pixels=frame.converted;
+            if (frame.generation!=m_queueGeneration || frame.cadenceRepeat ||
+                frame.frame.IsSourceDiscontinuity() || frame.conversionFailed ||
+                !pixels || !pixels->contract.IsValid() || !frame.state || !frame.state->displayMode)
+                break;
+            const auto& state=*frame.state;
+            const auto& mode=*state.displayMode;
+            if (mode.IsInterlaced() || !PresentationConfig::MatchedSourceRate(mode.RefreshRateHz(),
+                output.renderLoadDisplayRefreshHz.load(std::memory_order_acquire)) ||
+                (state.dolbyVisionTunnel && (!pixels->dolby.valid || pixels->dolby.requiresBlackFrame)))
+                break;
+            const int h=int(mode.FrameHeight());
+            const bool full=state.dolbyVisionTunnel || AlphaUsesP210Ingress(state.videoFrameEncoding,
+                m_videoConversionOverride);
+            if (!output.transfer.Matches(int(mode.FrameWidth()),h,full ? h : (h+1)/2)) break;
+            source[i]={frame.generation,frame.sourceSequence,pixels,pixels->pixels.data(),pixels->pixels.size()};
+        }
+    }
+    if (source[0].owner && !output.transfer.Resident(source[0]) && output.transfer.Issue(source[0]))
+        ++output.transferBeforeSlot;
+    if (source[1].owner) output.transfer.Offer(source[1]);
+    output.transferPeakMs=(std::max)(output.transferPeakMs,DxgiFlipQueue::Ms(DxgiFlipQueue::Now()-start));
+    output.ReportTransfer();
+}
+
 bool LibplaceboVideoRenderer::PrepareEarlyPlanarUpload(double remainingMs)
 {
     auto& output = *m_impl;
@@ -27514,6 +27650,7 @@ void LibplaceboVideoRenderer::RenderLoop()
         AlphaPreRenderTimings preRenderTimings;
         {
             std::unique_lock<std::mutex> renderGuard(m_impl->renderMutex);
+            if (m_impl->transfer.Active()) AdvancePlanarTransfer();
             if (!WaitForDisplaySlot(renderGuard, 0, &handoff)) break;
             preRenderTimings.previewSlotReadyQpc = m_impl->flipQueue.ReadyAt();
             auto& output = *m_impl;

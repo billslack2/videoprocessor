@@ -701,6 +701,7 @@ namespace Tests
             row.selectedSource=14575; row.qpcHz=10000000;
             row.gap=55.707; row.credit=21.014; row.work=34.484;
             row.stages.render=0.417; row.stages.previewWait=0.001;
+            row.stages.transferFallback=true;
             row.submitQpc=4327892851258;
             row.readyQpc=row.submitQpc-343680;
             row.swapEndQpc=row.submitQpc+1160;
@@ -710,6 +711,7 @@ namespace Tests
                 Assert::IsTrue(saved.serial==14575 && saved.selectedSource==14575);
                 Assert::AreEqual("stale_age",saved.reason);
                 Assert::AreEqual(0.417,saved.stages.render,0.00001);
+                Assert::IsTrue(saved.stages.transferFallback && !saved.stages.transferHit);
                 Assert::AreEqual(-1.0,saved.stages.preparation,0.00001);
                 Assert::AreEqual(3.591,saved.gpu,0.00001);
                 Assert::AreEqual(saved.work,
