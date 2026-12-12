@@ -7,12 +7,19 @@ Config's Display page has two independent global VP Renderer controls:
   pictures. Higher values can absorb short stalls but add latency. This does not
   change the source FIFO's Queue profile, target, capacity or lookahead.
 - **Present on every display refresh**: `[general] present_every_vsync`, Boolean,
-  default false. Repeats final processed output between new due pictures without
-  enabling Smooth Motion or changing the speed of valid source timestamps.
+  default false. Allows repeats of final processed output when progressive input
+  and display rates match and temporal processing is inactive.
 
 Apply restarts VP Renderer. Both settings are shared across Display profiles.
 DirectShow/madVR retain their own presentation policy. Absent keys preserve the
 old device-latency request of two and ordinary source-paced presentation.
+
+With Smooth Motion inactive, live HDMI arrivals supply the cadence when every-refresh
+presentation is off or the source and display rates differ. VP takes the next
+ready picture in FIFO order once its source reserve and DXGI capacity permit,
+and submits it with sync interval 1. A capture
+timestamp adds no software wait before rendering or presentation. A difference
+between capture and display rates can naturally produce repeats or drops.
 
 The D3D11 device limit is set and read back before swapchain creation. Normal
 flip chains allocate that limit plus one buffers, matching bundled libplacebo;
@@ -68,9 +75,8 @@ unusable successive wake interval invalidates the measurement generation and
 backs off for 100 ms, with an earlier wake on target changes. Wakes from an old
 target generation cannot publish timestamps or rate evidence for the new one.
 
-Source PTS chooses pictures; a separate output-slot estimate controls repeats.
-For nominal 24 fps at 120 Hz there are five slots per picture; 24 at 60 Hz keeps
-3:2 cadence. Clock drift and late sources can retire due source frames while
+For the optional matched-rate mode, source PTS chooses pictures and an output-slot
+estimate controls repeats. Clock drift and late sources can retire due source frames while
 preserving the configured source-queue reserve. Elapsed slots are not repaid with
 a catch-up burst. Frozen/backward/implausible timestamps use a monotonic
 sequence/rate estimate anchored once per source generation; raw capture ticks
@@ -80,16 +86,14 @@ repeat pacing falls back to the ordinary source path rather than starving it.
 Final output is copied to owned GPU storage, independent of capture/backbuffers.
 Repeats preserve pixels, overlays and dithering without repeating conversion,
 tone mapping or source/subtitle analysis. Smooth Motion still chooses temporal
-pixels; deinterlacing keeps its nominal field/frame processing cadence. One slot
-clock also repeats final temporal pictures between due fields or missing inputs.
-It never enables blending or expands expensive deinterlacing to display Hz.
+pixels. Deinterlacing alone keeps the selected field or frame cadence at every
+display rate. Windows can hold a displayed picture across intervening refreshes.
 
 When Smooth Motion actually engages mixing, it already produces display-rate
 outputs and owns cadence. The every-refresh preference stays saved/checked but
 its separate repeat clock, cache and source-retirement policy are bypassed.
-Selecting Auto alone does not disable repeats: they resume when Auto bypasses
-mixing. Deinterlace-only output also remains eligible. Presentation queue depth
-continues to apply independently in both cases. The log names the active cadence
+When Auto bypasses mixing, the repeat preference applies only to matched
+progressive input. Presentation queue depth applies in both cases. The log names the active cadence
 owner and requested/effective every-refresh states.
 
 Resets, resize/output changes, pending profile/shader/LUT changes and visibility
@@ -125,8 +129,7 @@ the nominal slot; its successor may justify retirement only when it is more than
 3ms before that slot. At high refresh rates this band is capped at one quarter
 of the refresh interval. The separate 10-100us timestamp precision value remains
 reported, while `decision_band_ms` reports the actual selection/retirement band.
-This permits at most the bounded band of early selection, preserves the 24-to-60
-3/2 phase, and leaves true long-run source/display drift visible.
+This limits early selection in matched-rate mode and leaves long-run drift visible.
 
 After an output profile change, one successful changed output pays shader/driver
 warmup, then VP resets its internal repeat clock and cache eligibility once.

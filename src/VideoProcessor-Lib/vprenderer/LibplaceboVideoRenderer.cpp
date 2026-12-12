@@ -4818,7 +4818,7 @@ struct LibplaceboVideoRenderer::Impl
         const bool skippedSource = !row.repeat && w.lastSource && row.source > w.lastSource + 1;
         const char* trigger = syncBreak ? "sync_break" : row.bypass ? "slot_bypass" :
             skippedSource ? "source_gap" : budget > 0 && work > budget ? "over_budget" :
-            budget > 0 && activeSettings.presentEveryVsync && gap > 1.5*budget ? "submit_gap" : nullptr;
+            budget > 0 && MatchedRefreshClockActive() && gap > 1.5*budget ? "submit_gap" : nullptr;
         if (trigger) recoveryHistory.Mark(row.generation,row.serial,now,trigger,false);
         if (!flipActive) {
             w.previousSubmit = record.submitQpc;
@@ -4929,6 +4929,7 @@ struct LibplaceboVideoRenderer::Impl
     int workaheadCadenceOwner = -1;
     UINT appliedPresentationDepth = PresentationConfig::DefaultDepth;
     int displayCadenceOwner = -1;
+    double displayCadenceSourceHz = 0.0;
     ProgressiveCadence::Mode lastCadenceMode = ProgressiveCadence::Mode::Inactive;
     DisplayCadenceTransition displayCadenceTransition;
     DisplayFrameCache displayFrameCache;
@@ -14489,7 +14490,9 @@ struct LibplaceboVideoRenderer::Impl
 		{
 			AlphaCadenceCorrectionInput correctionInput;
 			correctionInput.enabled = sceneDetectionEnabled && analysisSource.IsValid() &&
-                !displayVsyncClock.Active();
+                !displayVsyncClock.Active() && statePtr->displayMode &&
+                PresentationConfig::MatchedSourceRate(statePtr->displayMode->RefreshRateHz(),
+                    renderLoadDisplayRefreshHz.load(std::memory_order_acquire));
 			// Queue replacement and detector/source replacement are independent
 			// reset boundaries. Fold both into the policy epoch so neither can
 			// inherit a pending action or retained phase from the other.
@@ -22766,13 +22769,31 @@ releaseDriftBaseRetention =
         return PresentNativeChecked(native);
     }
 
+    bool UseMatchedRefresh(const VideoStateComPtr& state) const
+    {
+        if (!activeSettings.presentEveryVsync || !state || !state->displayMode) return false;
+        const auto& mode = *state->displayMode;
+        const auto sourceHz = mode.RefreshRateHz();
+        const auto displayHz = renderLoadDisplayRefreshHz.load(std::memory_order_acquire);
+        const auto order = static_cast<int>(mode.FirstFieldOrder());
+        const auto& motion = activeSettings.motion;
+        const bool temporal = mode.IsInterlaced() || TemporalRenderer::WillDeinterlace(motion, false, order) ||
+            TemporalRenderer::WillMix(motion, sourceHz, displayHz, false, order);
+        return PresentationConfig::UseRepeatCadence(true, temporal, sourceHz, displayHz);
+    }
+
+    bool MatchedRefreshClockActive() const
+    {
+        return displayVsyncClock.Active() && PresentationConfig::UseRepeatCadence(
+            activeSettings.presentEveryVsync, temporalRenderer.Active(),
+            displayCadenceSourceHz, renderLoadDisplayRefreshHz.load(std::memory_order_acquire));
+    }
+
     void CacheDisplayFrame(pl_tex output, uint64_t generation,
         uint64_t viewport, uint64_t revision)
     {
         displayRepeatValid = false;
-        if (displayCadenceRecovery.Fallback() ||
-            !PresentationConfig::UseRepeatCadence(activeSettings.presentEveryVsync,
-                temporalRenderer.Mixing()) || !displayVsyncClock.Active()) return;
+        if (displayCadenceRecovery.Fallback() || !MatchedRefreshClockActive()) return;
         if (!output || !output->params.blit_src)
         {
             displayVsyncClock.Reset();
@@ -22796,7 +22817,7 @@ releaseDriftBaseRetention =
     // No source buffer, detector, subtitle lease, or temporal history is consumed.
     bool PresentDisplayRepeat(double nextSourcePts, size_t queuedSources)
     {
-        if (!displayRepeatValid || displayCadenceRecovery.Fallback() ||
+        if (!displayRepeatValid || !MatchedRefreshClockActive() || displayCadenceRecovery.Fallback() ||
             displayCadenceRecovery.Pending() ||
             resizePending.load(std::memory_order_acquire) ||
             outputRenegotiationPending.load(std::memory_order_acquire) ||
@@ -27181,11 +27202,26 @@ bool LibplaceboVideoRenderer::WaitForDisplaySlot(
             if (m_stopRequested || (sourceGeneration && sourceGeneration != m_queueGeneration))
                 return false;
             if (!sourceGeneration) m_impl->capturePacedSlot = false;
+            // Live HDMI supplies the next picture; the reserved DXGI slot supplies
+            // output capacity. Only explicit every-refresh scheduling needs a timer.
+            const bool matchedRefresh = !sourceGeneration && !m_frameQueue.empty()
+                ? m_impl->UseMatchedRefresh(m_frameQueue.front().state) : m_impl->MatchedRefreshClockActive();
+            if (!matchedRefresh) {
+                // A new source format can arrive while the old output is still
+                // cached. Retire its repeat and recovery state before dequeue.
+                if (!sourceGeneration && !m_frameQueue.empty() &&
+                    (m_impl->displayRepeatValid || m_impl->displayVsyncClock.Active() ||
+                     m_impl->displayCadenceRecovery.Pending() || m_impl->displayCadenceRecovery.Fallback())) {
+                    m_impl->displayRepeatValid = false;
+                    m_impl->displayVsyncClock.Reset();
+                    m_impl->displayCadenceRecovery.OutputChanged();
+                }
+                return true;
+            }
             if (sourceGeneration && queue.HasCredit() && m_impl->capturePacedSlot) return true;
             if (!sourceGeneration && queue.HasCredit() && m_useFrameQueue && !m_frameQueue.empty() &&
-                !m_impl->temporalRenderer.Mixing() && !m_impl->displayCadenceRecovery.Pending() &&
-                !m_impl->displayCadenceRecovery.Fallback() && !m_impl->resizePending.load() &&
-                !m_impl->outputRenegotiationPending.load() && m_timingClock)
+                !m_impl->displayCadenceRecovery.Pending() && !m_impl->displayCadenceRecovery.Fallback() &&
+                !m_impl->resizePending.load() && !m_impl->outputRenegotiationPending.load() && m_timingClock)
             {
                 const auto& head = m_frameQueue.front();
                 const double display = m_impl->renderLoadDisplayRefreshHz.load();
@@ -27204,19 +27240,11 @@ bool LibplaceboVideoRenderer::WaitForDisplaySlot(
                         m_impl->displayCadenceOutputEpoch, head.frame.GetTimingTimestamp(),
                         m_timingClock->TimingClockTicksPerSecond(), qpcNs(head.callbackQpc),
                         head.state->displayMode->RefreshRateHz(), reserve, head.frame.IsSourceDiscontinuity());
-                    // When every-refresh conversion is requested, its existing
-                    // slot selector compares capture PTS with the output timeline.
-                    // Waiting for the next source here would starve intervening
-                    // repeats (e.g. 24 -> 120) or prevent retirement (60 -> 50).
-                    const bool conversion = m_impl->activeSettings.presentEveryVsync &&
-                        !AlphaQueuePolicy::MatchedFlipSlot(true, true,
-                            head.state->displayMode->RefreshRateHz(), display);
                     if (deadline) {
                         auto& clock = m_impl->displayVsyncClock;
                         double pts = NAN;
-                        const bool planned = m_impl->activeSettings.presentEveryVsync &&
-                            clock.Cadence().Matches(head.state->displayMode->RefreshRateHz());
-                        if ((planned || conversion) && clock.Matches(m_queueGeneration, display) &&
+                        const bool planned = clock.Cadence().Matches(head.state->displayMode->RefreshRateHz());
+                        if (planned && clock.Matches(m_queueGeneration, display) &&
                             m_impl->displayRepeatValid && !head.frame.IsSourceDiscontinuity()) {
                             clock.SkipMissed(SteadyClockNowNs());
                             pts = m_impl->displaySourceClock.Preview(
@@ -27224,16 +27252,15 @@ bool LibplaceboVideoRenderer::WaitForDisplaySlot(
                                 head.sourceSequence, m_measuredFrameRate.load(), m_queueGeneration);
                         }
                         lead = clock.CaptureWaitNs(deadline, DxgiFlipQueue::NowNs(),
-                            (planned || conversion) && std::isfinite(pts), pts, head.sourceSequence);
-                        if (handoff && planned && !conversion && !m_impl->vpOwnedSwapchain &&
+                            planned && std::isfinite(pts), pts, head.sourceSequence);
+                        if (handoff && planned && !m_impl->vpOwnedSwapchain &&
                             !m_impl->temporalRenderer.Active() && !m_startupPrefillPending &&
                             !m_transferStock && CanDequeueLocked() && std::isfinite(pts) &&
                             clock.CanRenderAhead(lead, pts, head.sourceSequence)) {
                             candidate = {m_queueGeneration, m_impl->displayCadenceOutputEpoch, reserve};
                         }
-                        // Conversion must still run the normal repeat/retirement checks.
-                        m_impl->capturePacedSlot = !conversion;
-                        if (!conversion && lead <= 0) return true;
+                        m_impl->capturePacedSlot = true;
+                        if (lead <= 0) return true;
                     }
                 }
             }
@@ -27408,7 +27435,9 @@ void LibplaceboVideoRenderer::RenderLoop()
             if (!WaitForDisplaySlot(renderGuard, 0, &handoff)) break;
             auto& output = *m_impl;
             output.RecoverDisplayCadenceLocked();
-            output.flipQueue.AllowElastic(!output.temporalRenderer.Mixing() &&
+            // In source-driven mode, keep the configured FIFO reserve even if
+            // Windows grants several presentation slots in a burst.
+            output.flipQueue.AllowElastic(output.MatchedRefreshClockActive() &&
                 !output.displayCadenceRecovery.Fallback() && !output.displayCadenceRecovery.Pending() &&
                 !output.resizePending.load() && !output.outputRenegotiationPending.load());
             auto pendingOutput = [&]() {
@@ -27425,18 +27454,9 @@ void LibplaceboVideoRenderer::RenderLoop()
                         output.startupReadinessRevision.load(std::memory_order_acquire);
             };
             if (!output.displayCadenceRecovery.Fallback() &&
-                PresentationConfig::UseRepeatCadence(output.activeSettings.presentEveryVsync,
-                    output.temporalRenderer.Mixing()) && output.displayRepeatValid)
+                output.MatchedRefreshClockActive() && output.displayRepeatValid)
             {
                 std::unique_lock<std::mutex> queueGuard(m_queueMutex);
-                auto queuedWillMix = [&](const QueuedFrame& queued) {
-                    const auto& state = queued.state;
-                    return TemporalRenderer::WillMix(output.activeSettings.motion,
-                        m_measuredFrameRate.load(std::memory_order_relaxed),
-                        output.renderLoadDisplayRefreshHz.load(std::memory_order_acquire),
-                        state&&state->displayMode&&state->displayMode->IsInterlaced(),
-                        state&&state->displayMode?static_cast<int>(state->displayMode->FirstFieldOrder()):0);
-                };
                 auto currentOutput = [&]() {
                     return !m_stopRequested && !m_startupPrefillPending &&
                         m_queueGeneration == output.displayRepeatRecord.generation &&
@@ -27445,7 +27465,7 @@ void LibplaceboVideoRenderer::RenderLoop()
                         !pendingOutput() && IsWindowVisible(m_videoHwnd) &&
                         !IsIconic(m_videoHwnd) &&
                         (m_frameQueue.empty() || (!m_frameQueue.front().frame.IsSourceDiscontinuity() &&
-                            !queuedWillMix(m_frameQueue.front())));
+                            output.UseMatchedRefresh(m_frameQueue.front().state)));
                 };
                 auto pts = [&](const QueuedFrame& queued) {
                     const auto frequency = m_timingClock ? m_timingClock->TimingClockTicksPerSecond() : 0;
@@ -27477,7 +27497,7 @@ void LibplaceboVideoRenderer::RenderLoop()
                         m_frameQueue.size() >= 2 && CanDequeueLocked() &&
                         !m_frameQueue[0].cadenceRepeat && !m_frameQueue[1].cadenceRepeat &&
                         !m_frameQueue[1].frame.IsSourceDiscontinuity() &&
-                        !queuedWillMix(m_frameQueue[1]) &&
+                        output.UseMatchedRefresh(m_frameQueue[1].state) &&
                         !m_frameQueue[1].conversionFailed &&
                         (!output.formatter || m_frameQueue[1].converted) &&
                         output.displayVsyncClock.CanRetireBefore(pts(m_frameQueue[1]),
@@ -28297,12 +28317,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 			{
                 const double rawSourcePts=m_timingClock&&m_timingClock->TimingClockTicksPerSecond()>0?
                     static_cast<double>(frame.GetTimingTimestamp())/m_timingClock->TimingClockTicksPerSecond():NAN;
-                const bool currentWillMix=TemporalRenderer::WillMix(m_impl->activeSettings.motion,
-                    captureRateHz,m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire),
-                    state&&state->displayMode&&state->displayMode->IsInterlaced(),
-                    state&&state->displayMode?static_cast<int>(state->displayMode->FirstFieldOrder()):0);
-                const bool useRepeatCadence=PresentationConfig::UseRepeatCadence(
-                    m_impl->activeSettings.presentEveryVsync,currentWillMix);
+                const bool useRepeatCadence = m_impl->UseMatchedRefresh(state);
                 const double sourcePts=m_impl->displaySourceClock.Select(useRepeatCadence,
                     rawSourcePts,sourceSequence,captureRateHz,frameGeneration,frame.IsSourceDiscontinuity());
                 const auto sourceSubtitleMode=m_impl->SelectPreparedSubtitleMode(
@@ -28323,8 +28338,8 @@ void LibplaceboVideoRenderer::RenderLoop()
                     temporalCaptureEpoch,sourceSequence,sourcePts,frame.IsSourceDiscontinuity(),
                     sourceSubtitleComposition,cadenceRepeat);
                 const bool effectiveRepeatCadence=!m_impl->displayCadenceRecovery.Fallback() &&
-                    PresentationConfig::UseRepeatCadence(
-                        m_impl->activeSettings.presentEveryVsync,m_impl->temporalRenderer.Mixing());
+                    useRepeatCadence && !m_impl->temporalRenderer.Active();
+                m_impl->displayCadenceSourceHz = effectiveRepeatCadence ? state->displayMode->RefreshRateHz() : 0.0;
                 const int cadenceOwner=m_impl->temporalRenderer.Mixing()?2:effectiveRepeatCadence?1:0;
                 if (cadenceOwner!=m_impl->displayCadenceOwner) {
                     m_impl->displayCadenceOwner=cadenceOwner;
@@ -29238,9 +29253,9 @@ bool LibplaceboVideoRenderer::MatchedFlipSlotLocked() const
 	const auto& head = m_frameQueue.front();
 	if (!head.state || !head.state->displayMode || head.generation != m_queueGeneration ||
 		head.frame.IsSourceDiscontinuity() || head.cadenceRepeat) return false;
-	return AlphaQueuePolicy::MatchedFlipSlot(true, !head.state->displayMode->IsInterlaced(),
-		head.state->displayMode->RefreshRateHz(),
-		m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire));
+	return !head.state->displayMode->IsInterlaced() &&
+		PresentationConfig::MatchedSourceRate(head.state->displayMode->RefreshRateHz(),
+			m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire));
 }
 
 size_t LibplaceboVideoRenderer::StartupStockLocked() const
@@ -29259,7 +29274,7 @@ size_t LibplaceboVideoRenderer::StartupStockLocked() const
 		const auto raster = m_impl->displayRefreshRate.OutputRaster();
 		if (raster.hasMode) display = DisplayRefreshRateHz(raster.mode.refreshRate);
 	}
-	if (!AlphaQueuePolicy::MatchedFlipSlot(true, !mode->IsInterlaced(), mode->RefreshRateHz(), display))
+	if (mode->IsInterlaced() || !PresentationConfig::MatchedSourceRate(mode->RefreshRateHz(), display))
 		return steady;
 	return AlphaQueuePolicy::StartupStock(steady, m_sourcePreroll,
 		m_impl->flipQueue.Depth(), m_frameQueueMaxSize);

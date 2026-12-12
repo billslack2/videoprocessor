@@ -5725,9 +5725,9 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             QStringLiteral("Present on every display refresh"),
             QStringLiteral("general"), QStringLiteral("present_every_vsync"));
         everyRefresh->setToolTip(QStringLiteral(
-            "VP Renderer only. Present at the display refresh rate, repeating the processed image "
-            "when no new source frame is due. Does not blend frames or change source speed. "
-            "Disabled by default. Apply restarts VP Renderer."));
+            "VP Renderer only. With matching progressive input and display rates, repeat the last "
+            "processed image when needed. With different rates, video follows the source. "
+            "Smooth Motion controls blending separately. Apply restarts VP Renderer."));
         form->addRow(QStringLiteral("Presentation"), everyRefresh);
         auto* presentationDepth = new QSpinBox;
         presentationDepth->setObjectName(QStringLiteral("config.general.presentation_queue_depth"));

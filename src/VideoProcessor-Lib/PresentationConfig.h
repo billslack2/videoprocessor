@@ -1,6 +1,7 @@
 #pragma once
 #include "ConfigFile.h"
 #include "ConfigSchema.h"
+#include <cmath>
 
 // Device-wide DXGI pending-present cap, independent of the capture FIFO.
 namespace PresentationConfig
@@ -71,11 +72,17 @@ namespace PresentationConfig
             return DefaultDepth;
         return std::stoi(value);
     }
-    // Active mixing already generates display-rate outputs. Never wrap it in
-    // a second repeat clock; Auto configured but bypassed is still eligible.
-    inline bool UseRepeatCadence(bool requested, bool mixing)
+    // Allow normal oscillator/measurement error while distinguishing 60 from
+    // 60000/1001. This selects a presentation mode; it never adjusts a rate.
+    inline bool MatchedSourceRate(double sourceHz, double displayHz)
     {
-        return requested && !mixing;
+        constexpr double maxRelativeError = 200.0e-6;
+        return std::isfinite(sourceHz) && sourceHz > 0.0 && std::isfinite(displayHz) &&
+            std::abs(displayHz - sourceHz) <= sourceHz * maxRelativeError;
+    }
+    inline bool UseRepeatCadence(bool requested, bool temporalActive, double sourceHz, double displayHz)
+    {
+        return requested && !temporalActive && MatchedSourceRate(sourceHz, displayHz);
     }
     inline unsigned BufferCount(unsigned appliedDepth, bool blit)
     {
