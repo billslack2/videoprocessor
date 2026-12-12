@@ -1,6 +1,7 @@
 #include "pch.h"
 
 #include "ActivePictureEvidence.h"
+#include "ExperimentalAspectDetector.h"
 #include "MatteChroma.h"
 #include "SubtitleBarEvidence.h"
 #include "SubtitleBoxLookahead.h"
@@ -1413,6 +1414,56 @@ ActivePictureVerticalBarProfile InspectNativeVerticalBars(const AnalysisLumaSour
     return InspectVerticalCropBarProfile(samples, candidate.top, candidate.bottom);
 }
 
+// Sample a proposed side strip against its own raster edge. A dark picture
+// corner can run up to a stronger straight line, or continue across it. Two
+// adjacent rows of quiet exterior are required to supply a darker reference.
+static bool SideStripContainsRelativePicture(SampleContext& samples, bool right,
+    int barWidth, double ratioSupport)
+{
+    if (barWidth < 8) return false;
+    constexpr int rows = 16;
+    struct StripRow { int outer, middle, inner; };
+    std::array<StripRow, rows> strip{};
+    int previousQuietLevel = 1024, quietLevel = 1024;
+    auto luma = [&](int depth, int row) {
+        const int x = right ? samples.source.width - 1 - depth : depth;
+        const int y = (2 * row + 1) * samples.source.height / (2 * rows);
+        return samples.Luma(x, y);
+    };
+    for (int i = 0; i < rows; ++i) {
+        auto& r = strip[i];
+        r.outer = std::max(luma(0,i), luma(2,i));
+        r.middle = luma(barWidth/2,i);
+        r.inner = luma(3*barWidth/4,i);
+        const int brightest = std::max({r.outer,r.middle,r.inner});
+        quietLevel = std::min(quietLevel, std::max(previousQuietLevel, brightest));
+        previousQuietLevel = brightest;
+    }
+    int strongRun = 0, weakRun = 0;
+    // A known shape lends modest support only in the ambiguous noise band.
+    // Strong, spatially sustained disagreement defeats either hypothesis.
+    const int weakRows = 2 + static_cast<int>(std::lround(2 * ratioSupport));
+    for (int i = 0; i < rows; ++i) {
+        const auto& r = strip[i];
+        const int band = std::min(r.middle,r.inner);
+        // A full-height layer on a genuine raised matte can be brighter
+        // than its outer padding. The suspect region must also depart
+        // from the same sampled band higher or lower on this side.
+        int rise = band - std::max(r.outer,quietLevel);
+        // A corner reaching the raster edge has no darker sample on this
+        // row. Require it to continue into the picture at similar luminance.
+        const int cornerRise = std::min(r.outer,band) - quietLevel;
+        if (cornerRise >= 12 && cornerRise > rise &&
+            std::abs(luma(barWidth+2,i) - r.inner) <= 8)
+            rise = cornerRise;
+        strongRun = rise >= 24 ? strongRun + 1 : 0;
+        weakRun = rise >= 12 ? weakRun + 1 : 0;
+        if (strongRun >= 2 || weakRun >= weakRows) return true;
+    }
+    return false;
+}
+
+
 // A repeated inset can look like two opposing mattes while a panel scrolls.
 // Check inside the candidate, where a real side pair should describe the same
 // picture. A dark gap alone (e.g. a night scene) supplies no veto.
@@ -1454,7 +1505,6 @@ void CheckSidePairComposition(const AnalysisLumaSource& source, ActivePictureEvi
         row.insetLeft = count >= 9 && row.right && !left && !(mask & 3u);
         row.insetRight = count >= 9 && row.left && !right && !(mask & 0xc000u);
     }
-    evidence.lumaSamples += samples.lumaSamples;
     // Find a broad region flush with only one edge, separated by two quiet
     // rows from independent content reaching both edges. Mirror both axes.
     auto divided = [&](bool reverse) {
@@ -1476,7 +1526,15 @@ void CheckSidePairComposition(const AnalysisLumaSource& source, ActivePictureEvi
         }
         return false;
     };
-    if (!samples.sampleFailed && !divided(false) && !divided(true)) return;
+    const bool separatedPanels = divided(false) || divided(true);
+    bool relativePicture = false;
+    if (!samples.sampleFailed && !separatedPanels) {
+        const double ratioSupport = ExperimentalAspect::RatioSupport(double(width) / source.height);
+        relativePicture = SideStripContainsRelativePicture(samples, false, base.left, ratioSupport) ||
+            SideStripContainsRelativePicture(samples, true, source.width - base.right, ratioSupport);
+    }
+    evidence.lumaSamples += samples.lumaSamples;
+    if (!samples.sampleFailed && !separatedPanels && !relativePicture) return;
 
     // Withdraw only this nomination. A layout is neither a measured aspect
     // nor positive evidence of picture at the four raster edges.
@@ -1490,6 +1548,7 @@ void CheckSidePairComposition(const AnalysisLumaSource& source, ActivePictureEvi
     evidence.strongCurrentBarMeasurement = false;
     evidence.left.trusted = evidence.right.trusted = false;
     evidence.reason = samples.sampleFailed ? "side composition inspection incomplete" :
+        relativePicture ? "gray picture in proposed side strip differs from its outer matte" :
         "separated picture regions have different side boundaries";
 }
 

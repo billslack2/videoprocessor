@@ -56,7 +56,7 @@ static bool TestColoredSides(int u, int v, ColorLayout layout = ColorLayout::Sid
         const auto d = model.Observe(MakeActivePictureObservation(e, frame, 59.94));
         if (frame < 24) continue;
         if (oneSided && frame == 25)
-            return d.clearTransition && d.withdrewColoredMatte && !d.publish && !d.stable;
+            return d.clearTransition && d.withdrewInvalidMatte && !d.publish && !d.stable;
         const bool narrow = frame < 25 || noisyBars || layout == ColorLayout::NearNeutral;
         const auto& b = d.publish ? d.bounds : d.stableBounds;
         if (!d.stable || b.left != (narrow ? left : outerBar) ||

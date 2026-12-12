@@ -1,12 +1,103 @@
 #include "../src/VideoProcessor-Lib/vprenderer/ExperimentalAspectActive.h"
 #include "../src/VideoProcessor-Lib/vprenderer/ActivePictureMeasurementCache.h"
 #include <vprenderer/AnamorphicPresentation.h>
+#include <vprenderer/AlphaSourceCropPolicy.h>
 #include <vector>
 #include <cstdio>
 using namespace ExperimentalAspect;
 #include "test_experimental_aspect_sequences.h"
 #include "test_experimental_aspect_oscillation.h"
 #include "test_experimental_aspect_color.h"
+// The two side edges match the reported UHD crop. Synthetic luminance levels
+// model a darker outer strip and a gray picture corner on the same HDMI frame.
+static bool CheckRelativeSideCrop(int black, int left, int right, int lift,
+    bool corner, bool mirror, bool raisedMatte, bool expectCrop)
+{
+    constexpr int width = 3840, height = 2160;
+    std::vector<uint16_t> pixels(size_t(width) * height * 3 / 2, uint16_t(512 << 6));
+    for (int y = 0; y < height; ++y) {
+        auto row = pixels.data() + size_t(y) * width;
+        std::fill_n(row, width, uint16_t((black + (raisedMatte ? lift : 0)) << 6));
+        std::fill(row + left, row + right, uint16_t((black + 300) << 6));
+        const int cornerHeight = lift == 15 ? height / 8 : height / 4;
+        const int fromEnd = mirror ? height - 1 - y : y;
+        const bool grayRow = fromEnd >= height/20 && fromEnd < height/20 + cornerHeight;
+        if (raisedMatte || !grayRow || !lift) continue;
+        const int start = corner ? 0 : 6;
+        const int end = left + (corner ? 24 : 0);
+        std::fill(row + (mirror ? width - end : start), row + (mirror ? width - start : end),
+            uint16_t((black + lift) << 6));
+    }
+    AnalysisLumaSource source;
+    source.width = width; source.height = height;
+    source.rowBytes = source.chromaRowBytes = width * 2;
+    source.data = reinterpret_cast<const uint8_t*>(pixels.data());
+    source.dataBytes = pixels.size() * sizeof(uint16_t);
+    source.generation = 1;
+    source.range = black ? AnalysisLumaRange::Limited : AnalysisLumaRange::Full;
+    const auto measured = Measure(width, height, black, [&](int x, int y, Pixel& pixel) {
+        AnalysisLumaSample p;
+        if (!source.Sample(x, y, p)) return false;
+        pixel = {p.luma, p.chromaU, p.chromaV};
+        return true;
+    }, [] { return true; });
+    auto evidence = EvidenceFromMeasurement(source, measured);
+    if (!evidence.available) evidence = CurrentFallback(source, measured);
+    const auto legacy = ExtractActivePictureEvidence(source);
+    auto coversGray = [&](const ActivePictureEvidence& e) {
+        return e.classification != ActivePictureClassification::BAR_CROP_TRUSTED ||
+            (mirror ? e.trustedBounds.right >= width - (corner ? 0 : 6) :
+                      e.trustedBounds.left <= (corner ? 0 : 6));
+    };
+    if (!expectCrop && (!coversGray(legacy) || !coversGray(evidence))) {
+        std::printf("relative case black=%d lift=%d mirror=%d corner=%d measured=%d..%d native=%d..%d (%s) legacy=%d..%d (%s)\n",
+            black,lift,mirror,corner,measured.left,measured.right,evidence.trustedBounds.left,evidence.trustedBounds.right,
+            evidence.reason.c_str(),legacy.trustedBounds.left,legacy.trustedBounds.right,legacy.reason.c_str());
+        return false;
+    }
+    const ActivePictureBounds full{0,0,width,height,width,height,double(width)/height};
+    ActivePictureTransitionModel model;
+    model.Observe({full,1,true,ActivePictureClassification::FULL_RASTER_TRUSTED,59.94});
+    for (uint64_t seq = 2; seq <= 117; ++seq) {
+        const auto change = model.Observe(MakeActivePictureObservation(evidence, seq, 59.94));
+        const bool cropped = expectCrop && seq >= 3;
+        if (expectCrop && seq == 2) continue;
+        AlphaSourceCrop::FinalAspectLimitFillInput f;
+        auto& crop = f.crop;
+        crop.automaticCropEnabled = true;
+        crop.rasterWidth = width; crop.rasterHeight = height;
+        crop.frameSourceGeneration = crop.geometrySourceGeneration = 1;
+        crop.frameSourceSequence = seq; crop.framePresentationEpoch = 1;
+        crop.sharedGeometryAvailable = change.stable; crop.geometry = change.publish ? change.bounds : change.stableBounds;
+        crop.classification = change.authoritativeClassification;
+        f.evidence.crop = crop; f.evidence.presentationEpoch = 1;
+        f.presentation = AlphaSourceCrop::ResolveMoviePresentation(f.evidence, {});
+        f.configuredScreenActive = true; f.configured.screenAspect = 2.35;
+        f.configured.cropNarrowerContentToFillScreen = f.configured.narrowerLimitConfigured = true;
+        f.configured.narrowerAspectLimit = 2.32;
+        const auto fill = AlphaSourceCrop::EvaluateFinalAspectLimitFill(f);
+        const auto& b = f.presentation.sourceBounds;
+        const double expectedWidth = cropped ? right - left : width;
+        const auto screen = AnamorphicPresentation::FitScreen(true,2.35,1.,{0,0,width,height},
+            AlphaSourceCrop::VerticalPictureAlignment::CENTER,0);
+        const auto dest = AnamorphicPresentation::FitPicture(double(b.right-b.left)/(b.bottom-b.top),
+            1.,screen,AlphaSourceCrop::VerticalPictureAlignment::CENTER);
+        const double halfWidth = width / 2.35 * expectedWidth / height / 2;
+        if (!change.stable || b.left != (cropped ? left : 0) || b.right != (cropped ? right : width) ||
+            b.top != 0 || b.bottom != height || fill.applied || !dest.valid ||
+            std::abs(dest.picture.left - (width/2 - halfWidth)) > .01 ||
+            std::abs(dest.picture.right - (width/2 + halfWidth)) > .01 ||
+            std::abs(dest.picture.top - (height - width/2.35)/2) > .01 ||
+            std::abs(dest.picture.bottom - (height + width/2.35)/2) > .01) {
+            std::printf("relative geometry seq=%llu expected=%d stable=%d crop=%d,%d-%d,%d fill=%d dst=%.2f,%.2f-%.2f,%.2f measured=%d..%d reason=%s decision=%s\n",
+                seq,cropped,change.stable,b.left,b.top,b.right,b.bottom,fill.applied,dest.picture.left,dest.picture.top,
+                dest.picture.right,dest.picture.bottom,measured.left,measured.right,evidence.reason.c_str(),change.reason.c_str());
+            return false;
+        }
+    }
+    return true;
+}
+
 int main(){
  int failures=0;auto check=[&](bool b,const char*s){std::printf("%s %s\n",b?"PASS":"FAIL",s);if(!b)++failures;};
  SetEnvironmentVariableA("VP_AR_EXPERIMENT",nullptr);
@@ -142,5 +233,17 @@ int main(){
  check(TestColoredSides(24,0,ColorLayout::Solid),"uniform color after neutral pillars independently proves full extent");
  check(TestColoredSides(12,0,ColorLayout::NearNeutral),"near-neutral chroma stays within matte tolerance");
  check(TestNativeColorFormats(),"native RGB, SDR carrier, native YUV, P010, P210 and decoded Dolby Vision color");
+ for (int black : {0,64}) {
+     check(CheckRelativeSideCrop(black,94,3740,0,false,false,false,true), "genuine nonstandard black pillars retain measured width");
+     check(CheckRelativeSideCrop(black,94,3740,56,false,false,true,true), "genuine nonstandard raised pillars retain measured width");
+     for (bool mirror : {false,true}) {
+         check(CheckRelativeSideCrop(black,94,3740,40,false,mirror,false,false), "gray inside darker outer strips survives an unlisted inward crop");
+         check(CheckRelativeSideCrop(black,94,3740,40,true,mirror,false,false), "gray corner crossing a candidate edge survives an unlisted inward crop");
+         check(CheckRelativeSideCrop(black,126,3712,40,false,mirror,false,false), "listed ratio cannot outweigh clear relative side picture");
+         check(CheckRelativeSideCrop(black,94,3740,15,false,mirror,false,false), "unlisted ratio requires cleaner evidence when the side is ambiguous");
+         check(CheckRelativeSideCrop(black,126,3712,15,false,mirror,false,true), "listed ratio tolerates marginal variation with independently measured edges");
+     }
+ }
+
  return failures?1:0;
 }
