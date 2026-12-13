@@ -329,11 +329,11 @@ Options:
       Queue high-water threshold for recovery (default: 75 percent).
 
   /scene_detect
-      Lock output cadence to the measured display rate and prefer required
-      whole-frame repeat/drop corrections at detected scene boundaries.
-      A hard one-frame limit preserves queue and A/V alignment if no scene occurs.
-      Used only with P010 output; otherwise the setting is retained but inactive.
-      If omitted or disabled, the legacy timestamp/delivery path is unchanged.
+      VP Renderer can drop or repeat one frame at a scene change to correct
+      measured video delay. This experiment requires matched 59.94/60p,
+      presentation queue depth 3, and Smooth Motion off. Other VP modes
+      continue without correction. DirectShow uses its P010 scene timing.
+      The default is off.
 
   /newlldv
       Enable the opt-in BT.2020 + SDR LLDV heuristic (requires both LLDV follow modes).
