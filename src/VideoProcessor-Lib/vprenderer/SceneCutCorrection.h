@@ -181,10 +181,11 @@ public:
             streak = 0;
             return d;
         }
-        // Prefer a small residual on either side of the initial lead. After
-        // one action the expected opposite residual is below the threshold.
-        if (locked || ctx.now < quietUntil || std::abs(phase) < 0.65 ||
-            phase > 3.5 || phase < -1.25 || natural) {
+        // A long shot can carry the measured delay past one refresh before
+        // a cut arrives in either direction. Keep the same plausibility bound
+        // for both. Each step still needs its own fresh cut and verification.
+        const double drift = std::abs(phase);
+        if (locked || ctx.now < quietUntil || drift < 0.65 || drift > 3.5 || natural) {
             streak = 0;
             return d;
         }

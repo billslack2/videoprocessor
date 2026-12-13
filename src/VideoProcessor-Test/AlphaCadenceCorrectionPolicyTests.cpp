@@ -698,6 +698,57 @@ public:
         Assert::IsTrue(f.Step(133.52).lastVerificationSucceeded);
         f.Hold(1500,133.6,true);
     }
+    TEST_METHOD(LgLongShotStillAllowsTheFirstFreshCutAfterCrossingOneAndAQuarterFrames) {
+        Feed f;
+        f.i.displayRateHz=59.95055;
+        f.i.captureRateHz=59.94103;
+        f.Hold(20,122.402);
+        // LG 17:47:16..17:48:42. The last cut was too early. The next one
+        // followed a continuous shot through -1.25 frames at source 27300.
+        f.Hold(1,115.1,true);
+        for (int n=1;n<=5120;++n)
+            Assert::IsTrue(f.Step(115.1-(115.1-101.579)*n/5120.0).action==AlphaCadenceAction::None);
+        f.Hold(85,101.4);
+        const auto cut=f.Step(101.35,true);
+        Assert::IsTrue(cut.phaseFrames < -1.25 && cut.action==AlphaCadenceAction::Repeat &&
+            !cut.deadlineFallback && cut.diagnostic.sceneAuthorized);
+        f.Hold(6,101.35,true);
+        Assert::IsTrue(f.Step(118.03).lastVerificationSucceeded);
+        f.Hold(640,118.03,true);
+    }
+    TEST_METHOD(RepeatCatchupRequiresANewVerifiedCutPerStepAndHonoursNaturalHolds) {
+        Feed f; f.Hold(20,122.402);
+        f.Hold(30,76.2);
+        ++f.s.counts.held;
+        f.Hold(160,92.88,true);
+        f.Hold(80,92.88);
+        f.ctx.spaceForRepeat=false;
+        f.Hold(5,92.88,true);
+        f.ctx.spaceForRepeat=true;
+        f.i.queueDepth=5;
+        f.Hold(5,92.88,true);
+        f.i.queueDepth=4;
+        Assert::IsTrue(f.Step(92.88,true).action==AlphaCadenceAction::Repeat);
+        f.Hold(6,92.88,true);
+        Assert::IsTrue(f.Step(109.56).lastVerificationSucceeded);
+        f.Hold(280,109.56,true);
+        f.Hold(50,109.56);
+        --f.i.sceneEventId; // reuse the last cut after the cooldown
+        f.Hold(1,109.56,true);
+        Assert::IsTrue(f.Step(109.56,true).action==AlphaCadenceAction::Repeat);
+        f.Hold(6,109.56,true);
+        Assert::IsTrue(f.Step(126.24).lastVerificationSucceeded);
+        f.Hold(400,126.24,true);
+    }
+    TEST_METHOD(ImplausibleDriftAndUnverifiedRepeatsDoNotAuthorizeMoreSteps) {
+        Feed f; f.Learn();
+        f.Hold(400,56,true);
+        f.Hold(400,176,true);
+        f.Hold(2,78,true);
+        Assert::IsTrue(f.Step(78,true).action==AlphaCadenceAction::Repeat);
+        f.Hold(480,78,true);
+        f.Hold(480,104,true);
+    }
     TEST_METHOD(AccumulatedWholeFramesRequireDistinctCutsAndAPositiveVerificationForEach) {
         Feed f; f.Learn();
         f.Hold(180,118.478);
