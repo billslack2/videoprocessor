@@ -21356,6 +21356,9 @@ releaseDriftBaseRetention =
                 DebugLog::Log("VP anamorphic render failure: schema=1 sequence=%llu generation=%llu recovery=%d present_policy=black_clear consume_acquired_frame=1",
                     sourceSequence, frameGeneration, hookRender.retried ? 1 : 0);
             }
+            const double startupSourceHz = flipQueue.TimedOut() && rendered && !cadenceRepeat &&
+                !repeatedTemporalOutput && statePtr && statePtr->displayMode &&
+                !statePtr->displayMode->IsInterlaced() ? statePtr->displayMode->RefreshRateHz() : 0.0;
             if (handoffDeadline > 0 && rendered) {
                 // Normal playback allows the D3D11 driver to batch commands.
                 // The comparison switch dispatches them before an idle interval.
@@ -21370,9 +21373,9 @@ releaseDriftBaseRetention =
                 swapStartQpc = PerformanceCounterNow();
                 handoffWaitMs = DxgiFlipQueue::Ms(swapStartQpc - waitStarted);
                 criticalPath.HandoffCompleted(swapStartQpc);
-                submitted = PresentSubmittedLibplaceboFrame(stamp);
+                submitted = PresentSubmittedLibplaceboFrame(stamp, startupSourceHz);
             } else {
-                submitted = SubmitLibplaceboFrameChecked(stamp);
+                submitted = SubmitLibplaceboFrameChecked(stamp, startupSourceHz);
             }
         }
 		const int64_t swapEndQpc = PerformanceCounterNow();
@@ -22954,9 +22957,21 @@ releaseDriftBaseRetention =
     bool lastRenderPresentationPaused=false;
     HRESULT lastUnavailablePresentResult=S_OK;
     uint64_t lastUnavailablePresentLogTick=0;
-    bool PresentNativeChecked(IDXGISwapChain* chain)
+    bool PresentNativeChecked(IDXGISwapChain* chain, double startupSourceHz = 0.0)
     {
-        const HRESULT result = flipQueue.Present(chain);
+        // Only the first matched progressive startup burst, never a
+        // conventional path, repeat, or ordinary 24 Hz refresh wait.
+        bool reconcile = false;
+        if (startupSourceHz > 0 && flipQueue.TimedOut() && settleReserve.load(std::memory_order_acquire) &&
+            renderLoadSubmissionSerial < 24 && !temporalRenderer.Active()) {
+            const auto raster = displayRefreshRate.OutputRaster();
+            const auto hz = raster.hasMode ? DisplayRefreshRateHz(raster.mode.refreshRate) : 0.0;
+            reconcile = hz >= 55.0 && hz <= 65.0 && PresentationConfig::MatchedSourceRate(startupSourceHz, hz);
+        }
+        const HRESULT result = flipQueue.Present(chain,reconcile);
+        if (reconcile)
+            DebugLog::Log("VP startup slot: serial=%llu event=timeout_present result=0x%08X wait_ms=%.3f",
+                renderLoadSubmissionSerial,static_cast<unsigned>(result),flipQueue.CreditWaitMs());
         presentationAttempt.Presented(result == DXGI_STATUS_OCCLUDED);
         if (result == S_OK) return true;
         displayRepeatValid = false;
@@ -22993,18 +23008,18 @@ releaseDriftBaseRetention =
             stamp.generation,stamp.selected,stamp.output,record.presentId,record.sourceSequence,
             record.cadenceRepeat?1:0,stamp.drawn?1:0,stamp.drawTicks);
     }
-    bool SubmitLibplaceboFrameChecked(Stamp& stamp)
+    bool SubmitLibplaceboFrameChecked(Stamp& stamp, double startupSourceHz = 0.0)
     {
         // submit consumes start_frame's lock/backbuffer even on failure.
-        return pl_swapchain_submit_frame(swapchain) && PresentSubmittedLibplaceboFrame(stamp);
+        return pl_swapchain_submit_frame(swapchain) && PresentSubmittedLibplaceboFrame(stamp, startupSourceHz);
     }
-    bool PresentSubmittedLibplaceboFrame(Stamp& stamp)
+    bool PresentSubmittedLibplaceboFrame(Stamp& stamp, double startupSourceHz)
     {
         CComPtr<IDXGISwapChain> native;
         native.Attach(pl_d3d11_swapchain_unwrap(swapchain));
         // Do not also call pl_swapchain_swap_buffers: D3D11 would Present twice.
         DrawFrameStamp(native,stamp);
-        return PresentNativeChecked(native);
+        return PresentNativeChecked(native, startupSourceHz);
     }
 
     bool UseMatchedRefresh(const VideoStateComPtr& state) const
@@ -27474,6 +27489,11 @@ bool LibplaceboVideoRenderer::WaitForDisplaySlot(
             renderGuard.unlock();
             const DWORD result = DxgiFlipQueue::Wait(pending, 4);
             renderGuard.lock();
+            if (!sourceGeneration && queue.ReconcileStartupCredit(pending,result)) {
+                DebugLog::Log("VP startup slot: serial=%llu event=late_signal_accounted",
+                    m_impl->renderLoadSubmissionSerial);
+                continue;
+            }
             queue.Complete(pending, result);
             // Recheck shutdown, generation, and replacement even on success.
             continue;

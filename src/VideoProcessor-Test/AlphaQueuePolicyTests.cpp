@@ -2,6 +2,7 @@
 #include "CppUnitTest.h"
 
 #include <vprenderer/AlphaQueuePolicy.h>
+#include <vprenderer/DxgiFlipQueue.h>
 #include <vprenderer/D3D11PlanarStage.h>
 #include <vprenderer/AlphaRecoveryHistory.h>
 #include <vprenderer/DisplayVsyncClock.h>
@@ -444,6 +445,26 @@ namespace Tests
                     Assert::IsTrue(CanDequeuePrepared(trial,trial,true,true,true,false));
                 }
             }
+        }
+
+        TEST_METHOD(StartupTimeoutAccountsOnlyOneSuccessfulUncreditedSubmission)
+        {
+            DxgiFlipQueue::StartupCredit credit;
+            for (bool trial : {false,true}) for (bool timeout : {false,true})
+                for (HRESULT result : {HRESULT(S_OK), HRESULT(DXGI_STATUS_OCCLUDED), HRESULT(E_FAIL)}) {
+                    credit.Submitted(trial,timeout,result);
+                    Assert::IsFalse(credit.Consume(WAIT_TIMEOUT));
+                    Assert::IsFalse(credit.Consume(WAIT_FAILED));
+                    Assert::IsTrue(credit.Consume(WAIT_OBJECT_0)==(trial && timeout && result==S_OK));
+                    Assert::IsFalse(credit.Consume(WAIT_OBJECT_0));
+                }
+            credit.Submitted(true,true,S_OK);
+            credit.Submitted(true,true,S_OK);
+            Assert::IsTrue(credit.Consume(WAIT_OBJECT_0));
+            Assert::IsFalse(credit.Consume(WAIT_OBJECT_0));
+            credit.Submitted(true,true,S_OK);
+            credit={};
+            Assert::IsFalse(credit.Consume(WAIT_OBJECT_0));
         }
 
         TEST_METHOD(MatchedSourceAdmissionLeavesConfiguredFutureReserve)
