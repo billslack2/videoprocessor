@@ -25,6 +25,7 @@ inline bool IsCompatibleLibplaceboPluginApiVersion(uint32_t actual) noexcept
 {
 	return actual == VP_LIBPLACEBO_PLUGIN_API_VERSION;
 }
+static constexpr const char* VP_SCENE_CORRECTION_EXPORT = "VideoProcessorSceneCorrectionV1";
 static constexpr const char* VP_LIBPLACEBO_FLAVOR_EXPORT = "VideoProcessorLibplaceboIsBeta";
 static constexpr const char* VP_LIBPLACEBO_VERSION_EXPORT =
 	"VideoProcessorLibplaceboGetApiVersion";

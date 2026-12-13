@@ -20,7 +20,9 @@
       "config/VideoProcessorConfig.exe",
       "config/VideoProcessorConfigDiscovery.dll",
       "vprenderer-beta/VideoProcessorVPRendererBeta.dll",
-      "vprenderer-beta/VideoProcessorDisplayObserver.exe"
+      "vprenderer-beta/VideoProcessorDisplayObserver.exe",
+      "vprenderer-beta/VideoProcessorVPRendererScene.dll",
+      "vprenderer-beta/VideoProcessorSceneObserver.exe"
     ]
   },
   "generatedFiles": [
@@ -115,6 +117,8 @@
     {"sourceRoot": "repository", "source": "shaders/NLSPlus.glsl", "destination": "shaders/NLSPlus.glsl", "owner": "VideoProcessor shaders", "sourceVersion": "Current source commit", "consumer": "VideoProcessorVPRendererBeta.dll", "loadMechanism": "Executable-relative shader lookup", "reason": "Built-in VP Renderer-only balanced nonlinear-stretch GLSL shader."},
     {"sourceRoot": "build", "source": "vprenderer-beta/VideoProcessorVPRendererBeta.dll", "destination": "vprenderer-beta/VideoProcessorVPRendererBeta.dll", "owner": "VP Renderer", "sourceVersion": "Current x64 Release commit", "consumer": "VideoProcessor.exe", "loadMechanism": "Absolute path with LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR and LOAD_LIBRARY_SEARCH_SYSTEM32", "reason": "Optional renderer plugin; versioned with the host executable."},
     {"sourceRoot": "build", "source": "vprenderer-beta/VideoProcessorDisplayObserver.exe", "destination": "vprenderer-beta/VideoProcessorDisplayObserver.exe", "owner": "VP Renderer", "sourceVersion": "Current x64 Release commit", "consumer": "VideoProcessorVPRendererBeta.dll", "loadMechanism": "Absolute path, child process", "reason": "Asynchronous display statistics."},
+    {"sourceRoot": "build", "source": "vprenderer-beta/VideoProcessorVPRendererScene.dll", "destination": "vprenderer-beta/VideoProcessorVPRendererScene.dll", "owner": "VP Renderer", "sourceVersion": "Current x64 Release commit", "consumer": "VideoProcessor.exe", "loadMechanism": "Absolute path and restricted DLL search", "reason": "Opt-in experimental scene-cut correction."},
+    {"sourceRoot": "build", "source": "vprenderer-beta/VideoProcessorSceneObserver.exe", "destination": "vprenderer-beta/VideoProcessorSceneObserver.exe", "owner": "VP Renderer", "sourceVersion": "Current x64 Release commit", "consumer": "VideoProcessorVPRendererScene.dll", "loadMechanism": "Absolute path, child process", "reason": "Asynchronous display observations for scene-cut correction."},
     {"sourceRoot": "build", "source": "vprenderer-beta/PresentMon-LICENSE.txt", "destination": "vprenderer-beta/third_party_licenses/PresentMon-LICENSE.txt", "owner": "Intel PresentMon", "sourceVersion": "2.1.0", "consumer": "Redistribution", "loadMechanism": "License", "reason": "PresentData MIT license."},
     {"sourceRoot": "libplaceboBeta", "source": "bin/libplacebo-388.dll", "destination": "vprenderer-beta/libplacebo-388.dll", "owner": "libplacebo", "sourceVersion": "7.388.0 VP fork", "consumer": "VideoProcessorVPRendererBeta.dll", "loadMechanism": "Normal plugin import resolved only from plugin directory or System32", "reason": "Primary optional-renderer runtime."},
     {"sourceRoot": "libplaceboBeta", "source": "bin/libdovi.dll", "destination": "vprenderer-beta/libdovi.dll", "owner": "libdovi", "sourceVersion": "MSYS2 mingw64 package paired with libplacebo 7.388.0 VP fork", "consumer": "libplacebo-388.dll", "loadMechanism": "Transitive private import", "reason": "Hard import of libplacebo-388.dll."},

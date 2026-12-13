@@ -36,7 +36,11 @@ std::wstring ObserverExecutable() {
     std::wstring result(path, size);
     const auto slash = result.find_last_of(L"\\/");
     if (slash == std::wstring::npos) return {};
+#if defined(VP_SCENE_CORRECTION)
+    return result.substr(0, slash + 1) + L"VideoProcessorSceneObserver.exe";
+#else
     return result.substr(0, slash + 1) + L"VideoProcessorDisplayObserver.exe";
+#endif
 }
 ULONG StopOwnedTrace(const std::wstring& name) {
     struct Properties { EVENT_TRACE_PROPERTIES base; wchar_t name[128]; } p{};
@@ -80,6 +84,9 @@ struct PassiveDisplayObserver::State {
     std::atomic<uint32_t> targetThread{0};
     mutable std::mutex publicationMutex;
     DisplayCountersV1 publication;
+#if defined(VP_SCENE_CORRECTION)
+    int64_t publishedFrequency = 0;
+#endif
     PassiveDisplayStatistics::DisplayDelay publishedDelay{}, loggedDelay{};
     int64_t frequency = 0;
     uint64_t lastStatusTick = 0;
@@ -107,6 +114,9 @@ struct PassiveDisplayObserver::State {
         std::lock_guard<std::mutex> lock(publicationMutex);
         publication = next;
         publishedDelay = delay;
+#if defined(VP_SCENE_CORRECTION)
+        publishedFrequency = frequency;
+#endif
     }
 
     bool Line(const char* line) {
@@ -154,7 +164,33 @@ struct PassiveDisplayObserver::State {
 
     void Run() noexcept {
         SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);
+#if defined(VP_SCENE_CORRECTION)
+        try {
+            for (unsigned attempt=0; ; ++attempt) {
+                Collect();
+                if (WaitForSingleObject(stop.value,0)!=WAIT_TIMEOUT) return;
+                meter.ReportGap();
+                Publish(false);
+                DebugLog::Log("VP display observer stopped: error=%lu retries=%u",error,attempt);
+                if (attempt >= 3 || (error!=WAIT_TIMEOUT && error!=ERROR_BROKEN_PIPE)) {
+                    IdleUnavailable();
+                    return;
+                }
+                // No old intents can be matched by a new trace. Consume
+                // them with observation disabled during the capped backoff.
+                for (unsigned i=0;i<(10u<<attempt);++i) {
+                    meter.Drain(frequency,false);
+                    if (WaitForSingleObject(stop.value,100)!=WAIT_TIMEOUT) return;
+                }
+                meter.Drain(frequency,false);
+                hello=haveHealth=false;
+                frequency=lastStatusTick=eventsLost=buffersLost=overflows=0;
+                error=ERROR_NOT_READY;
+            }
+        }
+#else
         try { Collect(); }
+#endif
         catch (...) { error=ERROR_UNHANDLED_EXCEPTION; IdleUnavailable(); }
     }
 
@@ -244,7 +280,9 @@ struct PassiveDisplayObserver::State {
         const ULONG cleanup=shutdown.Finish(); // cleanup before entering unavailable/reset-only mode
         if(cleanup!=ERROR_SUCCESS && cleanup!=ERROR_WMI_INSTANCE_NOT_FOUND) error=cleanup;
         if(!error) error=ERROR_BROKEN_PIPE;
+#if !defined(VP_SCENE_CORRECTION)
         IdleUnavailable();
+#endif
     }
 };
 
@@ -279,6 +317,20 @@ PassiveDisplayStatistics::DisplayDelay PassiveDisplayObserver::LatestDelay() con
     if (state->publication.cutoff != state->meter.Cutoff()) return {};
     return state->publishedDelay;
 }
+#if defined(VP_SCENE_CORRECTION)
+// No wait and no I/O from scene correction. On contention the current source advances.
+bool PassiveDisplayObserver::TrySample(PassiveDisplayStatistics::DisplayDelay& frame,
+    DisplayCountersV1& counts, int64_t& hz) const {
+    if (!state || !state->accepting.load(std::memory_order_acquire)) return false;
+    std::unique_lock<std::mutex> guard(state->publicationMutex, std::try_to_lock);
+    if (!guard.owns_lock() || !state->publication.fresh ||
+        state->publication.cutoff != state->meter.Cutoff()) return false;
+    counts = state->publication;
+    frame = state->publishedDelay;
+    hz = state->publishedFrequency;
+    return true;
+}
+#endif
 // UI only. This mutex protects a short snapshot copy and never touches
 // the render producer. The cutoff makes delayed pre-reset events harmless.
 DisplayCountersV1 PassiveDisplayObserver::Snapshot(bool reset) const {

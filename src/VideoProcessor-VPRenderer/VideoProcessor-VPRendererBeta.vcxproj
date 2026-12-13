@@ -47,6 +47,8 @@
     <OutDir>$(SolutionDir)x64\$(Configuration)\vprenderer-beta\</OutDir>
     <IntDir>$(SolutionDir)x64\$(Configuration)\obj\VideoProcessor-VPRendererBeta\</IntDir>
     <TargetName>VideoProcessorVPRendererBeta</TargetName>
+    <TargetName Condition="'$(VPSceneCorrection)' == 'true'">VideoProcessorVPRendererScene</TargetName>
+    <IntDir Condition="'$(VPSceneCorrection)' == 'true'">$(SolutionDir)x64\$(Configuration)\obj\VideoProcessorVPRendererScene\</IntDir>
   </PropertyGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <ClCompile>
@@ -64,7 +66,7 @@
       <AdditionalLibraryDirectories>..\..\3rdparty\libplacebo-beta\lib;..\..\3rdparty\nvapi\amd64;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <AdditionalDependencies>libplacebo-388.lib;nvapi64.lib;opengl32.lib;strmiids.lib;winmm.lib;bcrypt.lib;Propsys.lib;windowscodecs.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
-    <PostBuildEvent>
+    <PostBuildEvent Condition="'$(VPSceneCorrection)' != 'true'">
       <Command>if exist "$(SolutionDir)3rdparty\libplacebo-beta\bin\*.dll" copy /Y "$(SolutionDir)3rdparty\libplacebo-beta\bin\*.dll" "$(OutDir)" &amp; if exist "$(SolutionDir)3rdparty\libplacebo-beta\licenses" xcopy /Y /I /E "$(SolutionDir)3rdparty\libplacebo-beta\licenses" "$(OutDir)third_party_licenses" &amp; if exist "$(SolutionDir)3rdparty\libplacebo-beta\LICENSE.txt" copy /Y "$(SolutionDir)3rdparty\libplacebo-beta\LICENSE.txt" "$(OutDir)third_party_licenses\libplacebo-LICENSE.txt" &amp; if exist "$(SolutionDir)3rdparty\nvapi\License.txt" copy /Y "$(SolutionDir)3rdparty\nvapi\License.txt" "$(OutDir)third_party_licenses\nvapi-LICENSE.txt" &amp; if exist "$(SolutionDir)3rdparty\libplacebo-beta\README.txt" copy /Y "$(SolutionDir)3rdparty\libplacebo-beta\README.txt" "$(OutDir)README.txt"</Command>
     </PostBuildEvent>
   </ItemDefinitionGroup>
@@ -89,12 +91,12 @@
       <AdditionalLibraryDirectories>..\..\3rdparty\libplacebo-beta\lib;..\..\3rdparty\nvapi\amd64;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <AdditionalDependencies>libplacebo-388.lib;nvapi64.lib;opengl32.lib;strmiids.lib;winmm.lib;bcrypt.lib;Propsys.lib;windowscodecs.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
-    <PostBuildEvent>
+    <PostBuildEvent Condition="'$(VPSceneCorrection)' != 'true'">
       <Command>if exist "$(SolutionDir)3rdparty\libplacebo-beta\bin\*.dll" copy /Y "$(SolutionDir)3rdparty\libplacebo-beta\bin\*.dll" "$(OutDir)" &amp; if exist "$(SolutionDir)3rdparty\libplacebo-beta\licenses" xcopy /Y /I /E "$(SolutionDir)3rdparty\libplacebo-beta\licenses" "$(OutDir)third_party_licenses" &amp; if exist "$(SolutionDir)3rdparty\libplacebo-beta\LICENSE.txt" copy /Y "$(SolutionDir)3rdparty\libplacebo-beta\LICENSE.txt" "$(OutDir)third_party_licenses\libplacebo-LICENSE.txt" &amp; if exist "$(SolutionDir)3rdparty\nvapi\License.txt" copy /Y "$(SolutionDir)3rdparty\nvapi\License.txt" "$(OutDir)third_party_licenses\nvapi-LICENSE.txt" &amp; if exist "$(SolutionDir)3rdparty\libplacebo-beta\README.txt" copy /Y "$(SolutionDir)3rdparty\libplacebo-beta\README.txt" "$(OutDir)README.txt"</Command>
     </PostBuildEvent>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup>
-    <PreBuildEvent>
+    <PreBuildEvent Condition="'$(VPSceneCorrection)' != 'true'">
       <Command>powershell.exe -ExecutionPolicy RemoteSigned -File "$(ProjectDir)..\..\tools\generate_version.ps1" -Project "$(ProjectDir)." -GitRoot "$(ProjectDir)..\.."</Command>
     </PreBuildEvent>
   </ItemDefinitionGroup>
@@ -111,6 +113,16 @@
       <LinkLibraryDependencies>true</LinkLibraryDependencies>
     </ProjectReference>
   </ItemGroup>
+  <ItemDefinitionGroup Condition="'$(VPSceneCorrection)' == 'true'">
+    <ClCompile>
+      <PreprocessorDefinitions>VP_SCENE_CORRECTION;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Target Name="BuildSceneCorrectionVariant" AfterTargets="Build"
+          Condition="'$(VPSceneCorrection)' != 'true' and '$(DesignTimeBuild)' != 'true'">
+    <MSBuild Projects="$(MSBuildProjectFullPath)" Targets="Build"
+             Properties="VPSceneCorrection=true;BuildProjectReferences=false" />
+  </Target>
   <ImportGroup Label="ExtensionTargets" />
 </Project>

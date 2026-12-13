@@ -4843,8 +4843,13 @@ QWidget* ConfigEditorWindow::createStartupPage()
     // opt-in: an absent value means off, and clearing the checkbox writes the
     // explicit false value. The basic correction and feature-disable switches
     // are retained for manual compatibility editing only.
-    behaviorLayout->addWidget(bindCheckField(QStringLiteral("Scene detection"),
-        QStringLiteral("general"), QStringLiteral("scene_detect"), false));
+    auto* sceneDetection = bindCheckField(QStringLiteral("Scene detection"),
+        QStringLiteral("general"), QStringLiteral("scene_detect"), false);
+    sceneDetection->setToolTip(QStringLiteral(
+        "VP Renderer uses experimental scene-cut correction for matched progressive 59.94/60 Hz playback "
+        "with Smooth Motion off. When video delay changes, it can drop or repeat one frame at a cut. "
+        "Changing this setting restarts the renderer. DirectShow uses its existing timing correction."));
+    behaviorLayout->addWidget(sceneDetection);
 
     auto* source = new QWidget;
     auto* sourceForm = new QFormLayout(source);

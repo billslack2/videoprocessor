@@ -68,6 +68,8 @@ namespace VideoProcessorTest
             Assert::IsTrue(PluginPath(L"C:\\VP") == L"C:\\VP\\vprenderer-beta\\VideoProcessorVPRendererBeta.dll");
             Assert::AreEqual(L"vprenderer-beta", DirectoryName());
             Assert::AreEqual(L"VideoProcessorVPRendererBeta.dll", PluginFileName());
+            Assert::AreEqual(L"VideoProcessorVPRendererScene.dll", PluginFileName(true));
+            Assert::IsTrue(PluginPath(L"C:\\VP", true) == L"C:\\VP\\vprenderer-beta\\VideoProcessorVPRendererScene.dll");
             Assert::AreEqual(L"libplacebo-388.dll", PrivateDependencies()[3]);
         }
 		TEST_METHOD(AspectOsdMapsEveryNamedFormat)

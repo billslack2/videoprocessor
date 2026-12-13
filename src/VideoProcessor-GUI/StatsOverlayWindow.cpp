@@ -739,13 +739,15 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
     add(L"D/R estimate:", present(stats.cadenceIntervalEstimate, L"Unavailable"));
     add(L"Scene Mode:", present(stats.sceneDetectMode, L"Off"));
     CString sceneStatus;
-    if (stats.sceneDetectMode.IsEmpty() || stats.sceneDetectMode.CompareNoCase(L"Off") == 0) sceneStatus = L"None";
+    const bool sceneEnabled = !stats.sceneDetectMode.IsEmpty() && stats.sceneDetectMode.CompareNoCase(L"Off") != 0;
+    if (!sceneEnabled) sceneStatus = L"None";
     else if (!stats.sceneTimingStatus.IsEmpty()) sceneStatus = OsdTimingPolicy::Status(stats.sceneTimingStatus.GetString()).c_str();
     else if (!stats.sceneTimingReady) sceneStatus = OsdTimingPolicy::WarmingEnabled ? L"Warming" : L"Measuring";
     else sceneStatus = stats.sceneTimingRatesCompatible ? L"Ready" : L"Unavailable";
     add(L"- Status:", sceneStatus);
     add(L"- Action D/R:", formatCounter(L"%llu / %llu", stats.sceneDetectCorrectionDrops, stats.sceneDetectCorrectionRepeats));
-    add(L"- Detected:", formatCounter(L"%llu", stats.sceneDetectDetected));
+    if (sceneEnabled)
+        add(L"- Detected:", formatCounter(L"%llu", stats.sceneDetectDetected));
     return rows;
 }
 

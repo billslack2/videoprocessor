@@ -16,16 +16,20 @@ namespace
 {
     std::atomic<unsigned> activeDiagnosticProducers{0};
 	std::mutex loggingOptionsMutex;
-	VideoProcessorLibplaceboSetLogOptionsFn setLogOptions = nullptr;
-	VideoProcessorLibplaceboSetEnhancedLoggingFn setLegacyEnhanced = nullptr;
+    struct PluginLogging
+    {
+        VideoProcessorLibplaceboSetLogOptionsFn options = nullptr;
+        VideoProcessorLibplaceboSetEnhancedLoggingFn legacy = nullptr;
 
-	void PublishLoggingOptionsLocked()
-	{
-		if (setLogOptions)
-			setLogOptions(DebugLog::IsLoggingRequested(), DebugLog::IsEnhancedLoggingEnabled(), DebugLog::AlwaysShowCounter());
-		else if (setLegacyEnhanced)
-			setLegacyEnhanced(DebugLog::IsEnhancedLoggingEnabled());
-	}
+        void Publish() const
+        {
+            if (options)
+                options(DebugLog::IsLoggingRequested(), DebugLog::IsEnhancedLoggingEnabled(), DebugLog::AlwaysShowCounter());
+            else if (legacy)
+                legacy(DebugLog::IsEnhancedLoggingEnabled());
+        }
+    };
+    PluginLogging logging[2]; // guarded by loggingOptionsMutex, one per loaded DLL
 
 	struct PluginExports
 	{
@@ -79,7 +83,7 @@ namespace
 		return directory;
 	}
 
-	PluginExports LoadPlugin()
+	PluginExports LoadPlugin(bool sceneCorrection)
 	{
 		PluginExports result;
 		const std::wstring executableDirectory = ExecutableDirectory();
@@ -87,13 +91,13 @@ namespace
 			return result;
 
 		const std::wstring pluginPath =
-			OptionalRendererLayout::PluginPath(executableDirectory);
+			OptionalRendererLayout::PluginPath(executableDirectory, sceneCorrection);
 		DebugLog::Log(
 			"VP Renderer plugin probe: path=%ls",
 			pluginPath.c_str());
 		std::wstring missingPath;
 		if (OptionalRendererLayout::FindMissingRuntimeFile(
-			executableDirectory, missingPath))
+			executableDirectory, missingPath, sceneCorrection))
 		{
 			DebugLog::Log(
 				"VP Renderer plugin unavailable: missing required file path=%ls",
@@ -127,7 +131,14 @@ namespace
 			return PluginExports{};
 		}
 
-		const auto isBeta = reinterpret_cast<bool (__cdecl*)()>(
+        const auto marker = reinterpret_cast<bool (__cdecl*)()>(
+            GetProcAddress(result.module, VP_SCENE_CORRECTION_EXPORT));
+        if (sceneCorrection ? (!marker || !marker()) : marker != nullptr) {
+            DebugLog::Log("VP Renderer scene correction variant mismatch: path=%ls", pluginPath.c_str());
+            FreeLibrary(result.module);
+            return PluginExports{};
+        }
+        const auto isBeta = reinterpret_cast<bool (__cdecl*)()>(
             GetProcAddress(result.module, VP_LIBPLACEBO_FLAVOR_EXPORT));
         if (!isBeta || !isBeta()) {
             DebugLog::Log("VP Renderer plugin flavor mismatch: path=%ls", pluginPath.c_str());
@@ -164,11 +175,12 @@ namespace
         // The renderer DLL has its own logger and forwards messages to the host.
         {
             std::lock_guard<std::mutex> lock(loggingOptionsMutex);
-            setLogOptions = reinterpret_cast<VideoProcessorLibplaceboSetLogOptionsFn>(
+            auto& sink = logging[sceneCorrection ? 1 : 0];
+            sink.options = reinterpret_cast<VideoProcessorLibplaceboSetLogOptionsFn>(
                 GetProcAddress(result.module, VP_LIBPLACEBO_LOG_OPTIONS_EXPORT));
-            setLegacyEnhanced = reinterpret_cast<VideoProcessorLibplaceboSetEnhancedLoggingFn>(
+            sink.legacy = reinterpret_cast<VideoProcessorLibplaceboSetEnhancedLoggingFn>(
                 GetProcAddress(result.module, VP_LIBPLACEBO_ENHANCED_LOG_EXPORT));
-            PublishLoggingOptionsLocked();
+            sink.Publish();
         }
         auto& recorder=AnalysisDiagnosticTrace::Instance();
         const auto configureDolby = reinterpret_cast<ConfigureDolbyBodySinkFn>(
@@ -186,11 +198,16 @@ namespace
 		return result;
 	}
 
-	const PluginExports& GetPlugin()
+	const PluginExports& GetPlugin(bool sceneCorrection = false)
 	{
 		// Keep the validated current plugin loaded for the process lifetime.
 		// Renderer objects and callbacks may remain active until shutdown.
-		static const PluginExports plugin = LoadPlugin();
+		if (sceneCorrection)
+        {
+            static const PluginExports scene = LoadPlugin(true);
+            return scene;
+        }
+        static const PluginExports plugin = LoadPlugin(false);
 		return plugin;
 	}
 }
@@ -199,7 +216,7 @@ namespace
 void LibplaceboPluginVideoRenderer::RefreshLoggingOptions()
 {
 	std::lock_guard<std::mutex> lock(loggingOptionsMutex);
-	PublishLoggingOptionsLocked();
+	for (const auto& sink : logging) sink.Publish();
 }
 
 bool LibplaceboPluginVideoRenderer::IsAvailable()
@@ -215,11 +232,15 @@ LibplaceboPluginVideoRenderer::LibplaceboPluginVideoRenderer(
 	ITimingClock* timingClock,
 	bool useFrameQueue,
 	size_t frameQueueMaxSize,
-	VideoConversionOverride videoConversionOverride)
+	VideoConversionOverride videoConversionOverride,
+	bool sceneCorrection)
 {
-	const PluginExports& plugin = GetPlugin();
+	const PluginExports& plugin = GetPlugin(sceneCorrection);
 	if (!plugin.module)
-		throw std::runtime_error("optional libplacebo renderer plugin is unavailable");
+		throw std::runtime_error(sceneCorrection
+            ? "Scene correction is unavailable. Check the VP Renderer and scene observer files or disable Scene detection."
+            : "optional libplacebo renderer plugin is unavailable");
+    DebugLog::Log("VP Renderer selected: scene_correction=%d", static_cast<int>(sceneCorrection));
 
 	ConfigFile rendererConfig;
 	std::string rendererConfigPath;

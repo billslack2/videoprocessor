@@ -9,6 +9,9 @@
 
 #include "LibplaceboVideoRenderer.h"
 #include "PassiveDisplayObserver.h"
+#if defined(VP_SCENE_CORRECTION)
+#include "SceneCutCorrection.h"
+#endif
 #include "AnalysisPerformanceWindow.h"
 #include "FrameCriticalPathProbe.h"
 #include "OutputCorrelationTrace.h"
@@ -4646,7 +4649,12 @@ struct LibplaceboVideoRenderer::TransferSnapshot : D3D11PlanarStage::Retry {};
 struct LibplaceboVideoRenderer::Impl
 {
 	SceneDetector sceneDetector;
+#if defined(VP_SCENE_CORRECTION)
+    SceneCutCorrection sceneCut;
+    uintptr_t sceneCutChain = 0;
+#else
 	AlphaCadenceCorrectionPolicy cadenceCorrectionPolicy;
+#endif
 	AlphaPresentationTelemetry presentationTelemetry;
 	std::mutex osdDelayMutex;
 	AlphaOsdDelayEstimate liveDelayEstimate, osdDelayEstimate;
@@ -6266,8 +6274,7 @@ struct LibplaceboVideoRenderer::Impl
 		}
 	}
 
-	// The caller holds renderMutex. A failed native outcome restores the phase
-	// reservation exactly once and clears the diagnostic verification link.
+	// The caller holds renderMutex. Release or inhibit a failed native reservation.
 	void RecordCadenceNativeOutcome(
 		const AlphaCadenceCorrectionDecision& decision,
 		uint64_t queueGeneration,
@@ -6280,7 +6287,11 @@ struct LibplaceboVideoRenderer::Impl
 	{
 		if (!succeeded)
 		{
+#if defined(VP_SCENE_CORRECTION)
+            sceneCut.Reject();
+#else
 			cadenceCorrectionPolicy.CancelPendingAction();
+#endif
 			if (cadencePendingActionId == decision.actionId)
 			{
 				cadencePendingActionId = 0;
@@ -6329,7 +6340,11 @@ struct LibplaceboVideoRenderer::Impl
 	{
 		if (!succeeded)
 		{
+#if defined(VP_SCENE_CORRECTION)
+            sceneCut.Reject();
+#else
 			cadenceCorrectionPolicy.CancelPendingAction();
+#endif
 			if (cadencePendingActionId == actionId)
 			{
 				cadencePendingActionId = 0;
@@ -6361,7 +6376,11 @@ struct LibplaceboVideoRenderer::Impl
         displayRepeatValid = false;
         displayVsyncClock.Reset();
 		temporalRenderer.ResetHistoryAfterSourceGap();
+#if defined(VP_SCENE_CORRECTION)
+        sceneCut.Reset();
+#else
         cadenceCorrectionPolicy.Reset(queueGeneration);
+#endif
 		presentationTelemetry.Reset(queueGeneration);
 		renderLoadMeter.DiscardPendingSamples();
 		coreRenderLoadMeter.DiscardPendingSamples();
@@ -13916,6 +13935,9 @@ struct LibplaceboVideoRenderer::Impl
 		int64_t dequeueQpc,
 		size_t queueDepthAfterDequeue,
 		size_t desiredQueueDepth,
+#if defined(VP_SCENE_CORRECTION)
+        bool cutReady, bool cutSpace,
+#endif
 		double oldestQueuedAgeMs,
 		const AlphaPreRenderTimings& preRenderTimings,
 		bool cadenceRepeat,
@@ -14763,8 +14785,18 @@ struct LibplaceboVideoRenderer::Impl
 		if (!cadenceRepeat)
 		{
 			AlphaCadenceCorrectionInput correctionInput;
+#if defined(VP_SCENE_CORRECTION)
+            // Matched-rate correction must never fall through to
+            // the legacy timer or its desired-1 surplus rule.
+            correctionInput.enabled = sceneDetectionEnabled && analysisSource.IsValid() &&
+                settleReserve.load(std::memory_order_acquire) && flipQueue.Depth() == 3 &&
+                !temporalRenderer.Active() && !displayCadenceRecovery.Pending() &&
+                !displayCadenceRecovery.Fallback() && statePtr->displayMode && !statePtr->displayMode->IsInterlaced() &&
+                !displayVsyncClock.Active() &&
+#else
 			correctionInput.enabled = sceneDetectionEnabled && analysisSource.IsValid() &&
                 !displayVsyncClock.Active() && statePtr->displayMode &&
+#endif
                 PresentationConfig::MatchedSourceRate(statePtr->displayMode->RefreshRateHz(),
                     renderLoadDisplayRefreshHz.load(std::memory_order_acquire));
 			// Queue replacement and detector/source replacement are independent
@@ -14785,13 +14817,47 @@ struct LibplaceboVideoRenderer::Impl
                 renderLoadDisplayRefreshHz.load(std::memory_order_acquire),
                 displayCadenceSourceGeneration == frameGeneration && !videoFrame.IsSourceDiscontinuity() &&
                 !resizePending.load() && !outputRenegotiationPending.load());
+#if defined(VP_SCENE_CORRECTION)
+            correctionInput.safeSceneBoundary = sceneDetectionEnabled && sceneResult.safeBoundary &&
+                sceneResult.sourceSequence == sourceSequence && sceneResult.generation == sceneDetectorGeneration &&
+                (sceneResult.nearBlackEntry || (sceneResult.hardCutConfirmed && sceneResult.eventFramesBack <= 1));
+#else
 			correctionInput.safeSceneBoundary =
 				sceneDetectionEnabled && sceneResult.safeBoundary;
+#endif
 			correctionInput.sceneEventId = sceneDetectionEnabled
 				? sceneResult.eventId : 0;
 			correctionInput.sourceSequence = sourceSequence;
+#if defined(VP_SCENE_CORRECTION)
+            // The observer publishes a bounded snapshot. No sampling thread
+            // catches up on the render path and there is no frame timer.
+            SceneCutCorrection::Sample observation{};
+            if (correctionInput.enabled)
+                displayObserver.TrySample(observation.frame, observation.counts, observation.frequency);
+            const double priorBase = sceneCut.Baseline();
+            const bool credit = flipQueue.HasCredit() && !flipQueue.Bypassed();
+            correctionDecision = sceneCut.Evaluate(correctionInput, observation,
+                {frameGeneration, startupReadinessRevision.load(std::memory_order_acquire),
+                 viewportRequestSerial, sceneCutChain, dequeueQpc, credit && cutReady, credit && cutSpace});
+            if (sceneDetectionEnabled && sourceSequence % 300 == 0)
+                DebugLog::Log("VP cut evidence: source=%llu enabled=%d live=%d depth=%zu reserve=%zu oldest_ms=%.3f capture_hz=%.6f target_hz=%.6f observed=%llu fresh=%d ready=%d space=%d credit=%d learn=%u base_ms=%.3f age_ms=%.3f evidence_age_ms=%.3f confirmations=%u",
+                    sourceSequence, int(correctionInput.enabled), int(correctionInput.presentationEvidence == AlphaPresentationEvidence::Stable),
+                    queueDepthAfterDequeue, desiredQueueDepth, oldestQueuedAgeMs, captureRateHz,
+                    correctionInput.displayRateHz, observation.frame.source, int(observation.counts.fresh), int(cutReady),
+                    int(cutSpace), int(credit), sceneCut.Learning(), sceneCut.Baseline(), observation.frame.totalMs,
+                    observation.frequency > 0 && observation.frame.screen ?
+                        double(dequeueQpc-observation.frame.screen)*1000.0 / observation.frequency : -1.0, sceneCut.Confirmed());
+            if (sceneCut.Baseline() != priorBase || correctionDecision.action != AlphaCadenceAction::None ||
+                correctionDecision.verificationCompleted)
+                DebugLog::Log("VP scene correction: source=%llu observed=%llu base_ms=%.3f age_ms=%.3f phase=%.5f action=%d scene=%llu frames_back=%u checked=%d verified=%d",
+                    sourceSequence, observation.frame.source, sceneCut.Baseline(), observation.frame.totalMs,
+                    correctionDecision.phaseFrames, static_cast<int>(correctionDecision.action),
+                    sceneResult.eventId, static_cast<unsigned>(sceneResult.eventFramesBack),
+                    int(correctionDecision.verificationCompleted), int(correctionDecision.lastVerificationSucceeded));
+#else
 			correctionDecision =
 				cadenceCorrectionPolicy.Evaluate(correctionInput);
+#endif
 			UpdateCadenceDiagnostics(
 				correctionDecision, frameGeneration);
 			if (correctionDecision.action == AlphaCadenceAction::Drop)
@@ -22990,6 +23056,9 @@ releaseDriftBaseRetention =
         const bool perRefresh = hz >= 10.0 && hz <= 500.0 &&
             (record.temporalActive || (observerSourceHz > 0.0 &&
                 std::abs(hz - observerSourceHz) <= 0.005 * hz));
+#if defined(VP_SCENE_CORRECTION)
+        sceneCutChain = reinterpret_cast<uintptr_t>(chain);
+#endif
         displayObserver.Submit({reinterpret_cast<uintptr_t>(chain), GetCurrentThreadId(),
             record.generation, displayCadenceOutputEpoch, record.presentationEpoch,
             record.submitQpc, record.swapEndQpc, hz, outputKind == SourceRepeatKind::CadenceRepeat,
@@ -24726,7 +24795,11 @@ bool LibplaceboVideoRenderer::GetSceneTimingStatus(CString& status) const
 	CString dueReason;
 	if (GetSceneTimingDueStatus(dueAction, dueReason))
 	{
+#if defined(VP_SCENE_CORRECTION)
+		status = TEXT("Awaiting cut");
+#else
 		status = TEXT("Due");
+#endif
 		return true;
 	}
 
@@ -24736,7 +24809,11 @@ bool LibplaceboVideoRenderer::GetSceneTimingStatus(CString& status) const
 	switch (timingStatus)
 	{
 	case AlphaCadenceTimingStatus::Disabled:
+#if defined(VP_SCENE_CORRECTION)
+		status = TEXT("Unavailable");
+#else
 		status = TEXT("Disabled");
+#endif
 		break;
 	case AlphaCadenceTimingStatus::WaitingForOutput:
 		status = TEXT("Waiting");
@@ -24745,7 +24822,11 @@ bool LibplaceboVideoRenderer::GetSceneTimingStatus(CString& status) const
 		status = TEXT("Measuring");
 		break;
 	case AlphaCadenceTimingStatus::Matched:
+#if defined(VP_SCENE_CORRECTION)
+		status = TEXT("Ready");
+#else
 		status = TEXT("Matched");
+#endif
 		break;
 	case AlphaCadenceTimingStatus::Forecasting:
 		status = TEXT("Forecasting");
@@ -28075,6 +28156,9 @@ void LibplaceboVideoRenderer::RenderLoop()
 		int64_t dequeueQpc = 0;
 		size_t queueDepthAfterDequeue = 0;
 		size_t desiredQueueDepth = 1;
+#if defined(VP_SCENE_CORRECTION)
+        bool cutReady = false, cutSpace = false;
+#endif
 		double oldestQueuedAgeMs = 0.0;
 		std::vector<QueuedFrame> activePicturePreviewFrames;
 		std::vector<QueuedFrame> futureOutwardFrames;
@@ -28545,6 +28629,18 @@ void LibplaceboVideoRenderer::RenderLoop()
 			queueDepthAfterDequeue = remainingDepth;
 			if (m_transferStock) --m_transferStock;
 			desiredQueueDepth = PrefillTargetLocked();
+#if defined(VP_SCENE_CORRECTION)
+            m_sceneCutReadySource = 0;
+            if (!cadenceRepeat && !m_transferStock && !m_reserveSettlement.remaining &&
+                !m_frameQueue.empty() && sourceSequence && activePictureIdentity.sourceFormatGeneration) {
+                const auto& next = m_frameQueue.front();
+                cutReady = next.generation == frameGeneration && next.sourceSequence == sourceSequence + 1 &&
+                    next.activePictureIdentity.sourceFormatGeneration == activePictureIdentity.sourceFormatGeneration &&
+                    !next.cadenceRepeat && !next.frame.IsSourceDiscontinuity() &&
+                    !next.conversionFailed && next.converted;
+                cutSpace = remainingDepth + 1 < m_frameQueueMaxSize;
+            }
+#endif
 			dequeueQpc = PerformanceCounterNow();
 			LARGE_INTEGER qpcFrequency{};
 			if (!m_frameQueue.empty() &&
@@ -29005,6 +29101,9 @@ void LibplaceboVideoRenderer::RenderLoop()
 					dequeueQpc,
 					queueDepthAfterDequeue,
 					desiredQueueDepth,
+#if defined(VP_SCENE_CORRECTION)
+                    cutReady, cutSpace,
+#endif
 					oldestQueuedAgeMs,
 					preRenderTimings,
 					cadenceRepeat || renderedMotionDraws>0,
@@ -29598,6 +29697,16 @@ void LibplaceboVideoRenderer::RenderLoop()
 
 		if (correctionDecision.action == AlphaCadenceAction::Drop)
 		{
+#if defined(VP_SCENE_CORRECTION)
+            // This slot was reserved but never presented. Do not wait for
+            // another capture to refill the reserve before using it.
+            {
+                std::lock_guard<std::mutex> guard(m_queueMutex);
+                if (frameGeneration == m_queueGeneration && !m_stopRequested &&
+                    !m_frameQueue.empty() && m_frameQueue.front().sourceSequence == sourceSequence + 1)
+                    m_sceneCutReadySource = sourceSequence + 1;
+            }
+#endif
 			frame.SourceBufferRelease();
 			const uint64_t dropCount =
 				m_sceneCorrectionDropCount.fetch_add(
@@ -29641,6 +29750,15 @@ void LibplaceboVideoRenderer::RenderLoop()
 				{
 					repeatOutcome = "generation_changed";
 				}
+#if defined(VP_SCENE_CORRECTION)
+                else if (m_frameQueue.size() >= m_frameQueueMaxSize || m_frameQueue.empty() ||
+                    m_frameQueue.front().sourceSequence != sourceSequence + 1 ||
+                    m_frameQueue.front().frame.IsSourceDiscontinuity() ||
+                    m_frameQueue.front().conversionFailed)
+                {
+                    repeatOutcome = "continuity_or_capacity_changed";
+                }
+#endif
 				else
 				{
 					try
@@ -29779,6 +29897,9 @@ void LibplaceboVideoRenderer::BeginQueueGeneration(
 		m_activePictureTimeline.Reset(m_queueGeneration);
 		m_overflowLoggedGeneration = 0;
 		m_startupPrefillPending = true;
+#if defined(VP_SCENE_CORRECTION)
+        m_sceneCutReadySource = 0;
+#endif
         m_reprimeLiveOutput = !clearStopRequest && m_hasPresentedLiveFrame.load(std::memory_order_acquire);
 		m_transferStock = 0;
 		m_reserveSettlement = {};
@@ -29924,6 +30045,12 @@ size_t LibplaceboVideoRenderer::QueueAdmissionDepthLocked(bool* freshStart) cons
 	const double display = QueueDisplayRefreshHz();
 	if (mode->IsInterlaced() || !PresentationConfig::MatchedSourceRate(mode->RefreshRateHz(), display))
 		return steady;
+#if defined(VP_SCENE_CORRECTION)
+    if (!m_startupPrefillPending && m_sceneCutReadySource &&
+        head.sourceSequence == m_sceneCutReadySource && !head.conversionFailed &&
+        !head.frame.IsSourceDiscontinuity() && head.converted)
+        return steady;
+#endif
     if (!m_startupPrefillPending)
         return AlphaQueuePolicy::AdmissionDepth(steady, m_frameQueueMaxSize,
             m_impl->flipQueue.Depth(), protect && !head.frame.IsSourceDiscontinuity() &&

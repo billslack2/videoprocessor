@@ -34,6 +34,8 @@
     <OutDir>$(SolutionDir)x64\$(Configuration)\vprenderer-beta\</OutDir>
     <IntDir>$(SolutionDir)x64\$(Configuration)\obj\VideoProcessorDisplayObserver\</IntDir>
     <TargetName>VideoProcessorDisplayObserver</TargetName>
+    <TargetName Condition="'$(VPSceneCorrection)' == 'true'">VideoProcessorSceneObserver</TargetName>
+    <IntDir Condition="'$(VPSceneCorrection)' == 'true'">$(SolutionDir)x64\$(Configuration)\obj\VideoProcessorSceneObserver\</IntDir>
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
@@ -64,7 +66,17 @@
     <ClCompile Include="..\..\3rdparty\presentmon\v2.1.0\PresentData\PresentMonTraceSession.cpp" />
     <ClCompile Include="..\..\3rdparty\presentmon\v2.1.0\PresentData\TraceConsumer.cpp" />
   </ItemGroup>
+  <ItemDefinitionGroup Condition="'$(VPSceneCorrection)' == 'true'">
+    <ClCompile>
+      <PreprocessorDefinitions>VP_SCENE_CORRECTION;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Target Name="BuildSceneCorrectionVariant" AfterTargets="Build"
+          Condition="'$(VPSceneCorrection)' != 'true' and '$(DesignTimeBuild)' != 'true'">
+    <MSBuild Projects="$(MSBuildProjectFullPath)" Targets="Build"
+             Properties="VPSceneCorrection=true;BuildProjectReferences=false" />
+  </Target>
   <Target Name="CopyPresentMonLicense" AfterTargets="Build">
     <Copy SourceFiles="$(MSBuildThisFileDirectory)..\..\3rdparty\presentmon\v2.1.0\LICENSE.txt" DestinationFiles="$(OutDir)PresentMon-LICENSE.txt" />
   </Target>

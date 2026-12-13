@@ -224,6 +224,24 @@ public:
         Assert::AreEqual(uint64_t(10), raw.queueDroppedFrames);
     }
 
+    TEST_METHOD(DetectedRowRequiresAnEnabledSceneMode)
+    {
+        for (bool alpha : {false, true})
+        {
+            auto stats = Example(alpha);
+            stats.sceneDetectDetected = 19;
+            for (const auto* mode : {L"", L"Off", L"off", L"On", L"Correction"})
+            {
+                stats.sceneDetectMode = mode;
+                auto rows = StatsOverlayWindow::BuildStatsRows(stats);
+                auto it = std::find_if(rows.begin(), rows.end(), [](const auto& r) { return r.label == L"- Detected:"; });
+                const bool show = stats.sceneDetectMode == L"On" || stats.sceneDetectMode == L"Correction";
+                Assert::AreEqual(show, it != rows.end());
+                if (show) Assert::AreEqual(L"19", it->value.c_str());
+                VerifyNative(stats);
+            }
+        }
+    }
     TEST_METHOD(WarmupKeepsBothOverlaysVisibleAndMasksOnlySessionCounters)
     {
         for (bool alpha : {false, true})
@@ -231,6 +249,7 @@ public:
             auto stats = Example(alpha);
             stats.queueDroppedFrames = 7;
             stats.rendererCapturedFrames = 345;
+            stats.sceneDetectMode = L"Correction";
             stats.sceneDetectDetected = 18;
             stats.playbackSeconds = 120;
             stats.hasPlaybackCounters = stats.flipActive = alpha;

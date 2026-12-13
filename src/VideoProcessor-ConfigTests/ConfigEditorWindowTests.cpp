@@ -3437,6 +3437,13 @@ void testSceneDetectionDefaultsOffAndHidesManualOverrides()
     save(window);
     require(readBytes(path).contains("scene_detect: true"),
         "Enabling scene detection did not persist its configured value");
+    ConfigEditorWindow reopened(path, 0, true);
+    auto* enabled = requireControl<QCheckBox>(reopened, QStringLiteral("config.general.scene_detect"));
+    require(enabled->isChecked() && enabled->toolTip().contains(QStringLiteral("experimental")),
+        "The existing checkbox should identify and reload experimental scene correction");
+    enabled->setChecked(false);
+    save(reopened);
+    require(readBytes(path).contains("scene_detect: false"), "Disabling scene correction was not persisted");
 }
 
 void testVirtualShaderOffOptionPersistsWhenConfigured()

@@ -22,7 +22,8 @@ public:
 		ITimingClock* timingClock,
 		bool useFrameQueue,
 		size_t frameQueueMaxSize,
-		VideoConversionOverride videoConversionOverride);
+		VideoConversionOverride videoConversionOverride,
+		bool sceneCorrection = false);
 	~LibplaceboPluginVideoRenderer() override;
 
 	size_t GetConvertedQueueSize() override;

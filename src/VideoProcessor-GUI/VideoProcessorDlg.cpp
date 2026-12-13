@@ -5670,7 +5670,7 @@ void CVideoProcessorDlg::UpdateRendererQueueControl()
 void CVideoProcessorDlg::UpdateSceneCorrectionModeUi()
 {
 	const bool p010Selected = IsP010VideoConversionSelected();
-	m_rendererSceneCorrectionModeCombo.EnableWindow(p010Selected);
+	m_rendererSceneCorrectionModeCombo.EnableWindow(p010Selected || IsAlphaRendererSelected());
 
 	// Correction method is deliberately not a UI choice.  Alpha has one native
 	// method; DirectShow normally uses the advanced upstream-sample method and
@@ -5762,14 +5762,15 @@ void CVideoProcessorDlg::OnBnClickedRendererVideoFrameUseQueueCheck()
 
 void CVideoProcessorDlg::OnRendererSceneCorrectionModeSelected()
 {
-	if (!IsP010VideoConversionSelected())
+	if (!IsAlphaRendererSelected() && !IsP010VideoConversionSelected())
 		return;
 
 	const int selection = m_rendererSceneCorrectionModeCombo.GetCurSel();
 	m_sceneAwareTimingCorrection = selection != 0;
 	if (m_videoRenderer)
 	{
-		// Scene Detect changes the presentation timestamp generator. Start it on
+		// VP selects a separate renderer at construction. DirectShow changes
+		// its presentation timestamp generator and must start on
 		// a fresh DirectShow segment instead of switching timestamp domains while
 		// madVR still owns queued samples from the previous cadence.
 		OnBnClickedRendererRestart();
@@ -9619,7 +9620,8 @@ void CVideoProcessorDlg::RenderStart()
 				timingClock,
 				GetRendererVideoFrameUseQueue(),
 				alphaQueueCapacity,
-				videoConversionOverride);
+				videoConversionOverride,
+				m_sceneAwareTimingCorrection);
 			BindRendererResetSink();
 
 			ApplyUnifiedProfileSnapshot(profileSnapshot, false);
@@ -16956,8 +16958,8 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 			stats.sceneDetectMode);
 	else
 		stats.sceneDetectMode = TEXT("Off");
-	// Keep the configured user choice (Off/Basic/Advanced) as the mode label.
-	// Renderer-native detector lifecycle is readiness, not a replacement mode.
+	if (m_sceneAwareTimingCorrection && IsAlphaRendererSelected())
+		stats.sceneDetectMode = TEXT("Correction");
 
 	// Queue stats
 	if (m_rendererState == RendererState::RENDERSTATE_RENDERING && m_videoRenderer)

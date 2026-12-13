@@ -111,6 +111,13 @@ VideoProcessorLibplaceboGetHdrStatus(
 	return static_cast<const LibplaceboVideoRenderer*>(renderer)->GetHdrStatus(*status);
 }
 
+#if defined(VP_SCENE_CORRECTION)
+extern "C" __declspec(dllexport) bool __cdecl VideoProcessorSceneCorrectionV1()
+{
+    return true;
+}
+#endif
+
 extern "C" __declspec(dllexport) bool __cdecl VideoProcessorLibplaceboIsBeta()
 {
 #if defined(VP_LIBPLACEBO_BETA)

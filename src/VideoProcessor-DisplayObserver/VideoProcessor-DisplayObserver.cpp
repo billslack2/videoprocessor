@@ -377,6 +377,10 @@ int wmain(int argc, wchar_t** argv)
     if (options.seconds != 0)
         stopAt = std::chrono::steady_clock::now() + std::chrono::seconds(options.seconds);
     auto nextStatusAt = std::chrono::steady_clock::now();
+#if defined(VP_SCENE_CORRECTION)
+    auto nextDelivery = nextStatusAt;
+    bool requestDelivery = true;
+#endif
     ULONG queryStatus = ERROR_SUCCESS;
     ULONG eventsLost = 0;
     ULONG buffersLost = 0;
@@ -390,6 +394,22 @@ int wmain(int argc, wchar_t** argv)
         const auto now = std::chrono::steady_clock::now();
         if (now >= stopAt) break;
 
+#if defined(VP_SCENE_CORRECTION)
+        // Only deliver this observer's own buffered ETW events. The default
+        // trace timer can exceed the half-second age limit at a cut. Never
+        // call into the player, the graphics driver or a different tracing
+        // session. An unavailable request leaves ordinary monitoring intact.
+        if (requestDelivery && now >= nextDelivery)
+        {
+            QueryTraceProperties properties{};
+            properties.Wnode.BufferSize = static_cast<ULONG>(sizeof(properties));
+            properties.LoggerNameOffset = static_cast<ULONG>(offsetof(QueryTraceProperties, SessionName));
+            const ULONG result = ControlTraceW(session.mSessionHandle, nullptr,
+                &properties, EVENT_TRACE_CONTROL_FLUSH);
+            requestDelivery = result == ERROR_SUCCESS;
+            nextDelivery = std::chrono::steady_clock::now() + std::chrono::milliseconds(125);
+        }
+#endif
         if (now >= nextStatusAt)
         {
             // PresentData also queues OS process metadata. Never retain or
