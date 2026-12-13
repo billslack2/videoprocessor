@@ -255,7 +255,7 @@ private:
 		std::vector<QueuedFrame>& previewFrames,
 		size_t queuedFutureFrames,
 		uint64_t lookaheadPolicyGeneration,
-		uint64_t continuityGeneration, int64_t deadlineQpc);
+		uint64_t continuityGeneration, int64_t deadlineQpc, bool repeatSurplus);
 	void ClearQueue(const char* reason = "queue clear");
 	void BeginQueueGeneration(const char* reason, bool clearStopRequest = false);
 	void ClearQueueLocked(const char* reason);

@@ -678,6 +678,45 @@ namespace VideoProcessorTest
             return model.Observe(obs);
         }
 
+        TEST_METHOD(OppositeBarsFromCurrentP210ReleaseOnlyTheObsoleteMatte)
+        {
+            using namespace AlphaSourceCrop;
+            using Axes=ActivePictureBounds::BarAxes;
+            for (bool taller : {true,false}) {
+                TransitionAdmissionInput in;
+                const ActivePictureBounds scope{0,380,3840,1788,3840,2160,3840./1408,Axes::TOP_BOTTOM};
+                const ActivePictureBounds sides{438,0,3402,2160,3840,2160,2964./2160,Axes::LEFT_RIGHT};
+                in.trustedGeometry=in.presentationBeforeObservation=taller?scope:sides;
+                in.sourceGeneration=in.trustedGeneration=in.sourceIdentity.transportGeneration=1;
+                in.policyGeneration=in.continuityGeneration=2;
+                in.allowPairWithdrawal=in.compatiblePresentation=in.trustedGeometryAvailable=true;
+                ActivePictureTransitionModel model;
+                for (unsigned n=1;n<=4;++n)
+                    model.Observe({in.trustedGeometry,n,true,ActivePictureClassification::BAR_CROP_TRUSTED,60});
+                for (unsigned n=5;n<=7;++n) {
+                    P010Frame frame(3840,2160,0,true);
+                    const int edge=n==7?4:0;
+                    if (taller) frame.BlackOutside(478+edge,0,3358-edge,2160);
+                    else frame.BlackOutside(0,120+edge,3840,2044-edge);
+                    auto source=frame.P210Source();
+                    source.range=AnalysisLumaRange::Limited;
+                    source.generation=1;
+                    in.sourceIdentity.acceptedSequence=in.sourceSequence=n;
+                    in.evidence=ExtractActivePictureEvidence(source);
+                    in.outwardCandidate=in.evidence.trustedBounds;
+                    const auto global=EvaluateActivePictureGlobalNearBlack(source);
+                    const auto dark=EvaluateActivePictureArDarkness(source,in.evidence,global);
+                    in.retention=EvaluateActivePicturePresentationRetention(source,in.trustedGeometry,in.evidence,global,dark);
+                    const auto admission=EvaluateTransitionAdmission(in);
+                    Assert::AreEqual(n-4,admission.outward.state.disprovedPairSamples);
+                    const auto result=model.Observe(admission.observation);
+                    Assert::AreEqual(n==7,result.withdrewInvalidMatte);
+                    Assert::IsFalse(result.publish);
+                    in.previousOutward=admission.outward.state;
+                }
+            }
+        }
+
         TEST_METHOD(CurrentPictureDisprovesUnpairedSideCropWithoutInventingAspect)
         {
             for (bool left : {false,true}) {

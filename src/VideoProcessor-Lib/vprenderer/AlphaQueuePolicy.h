@@ -17,6 +17,28 @@ namespace AlphaQueuePolicy
 	constexpr double MINIMUM_RENDER_STALL_MS = 50.0;
 	constexpr double MINIMUM_STALE_BACKLOG_AGE_MS = 100.0;
 
+    // Render-loop local. A successful scene repeat consumes one slot without
+    // advancing the source. Only that single surplus may use ready analysis.
+    struct RepeatPreview
+    {
+        uint64_t generation = 0, nextSource = 0, format = 0, revision = 0;
+        size_t target = 0;
+
+        bool Accept(uint64_t currentGeneration, uint64_t source, uint64_t currentFormat,
+            uint64_t currentRevision, size_t reserve, size_t queued, bool steady)
+        {
+            if (!nextSource) return false;
+            if (!steady || generation != currentGeneration || source != nextSource ||
+                format != currentFormat || revision != currentRevision || reserve != target ||
+                queued != reserve + 2) {
+                *this = {};
+                return false;
+            }
+            ++nextSource;
+            return true;
+        }
+    };
+
 	struct ActivePicturePreviewWindow
 	{
 		size_t availableFutureFrames = 0;

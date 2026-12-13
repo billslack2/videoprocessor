@@ -44,6 +44,10 @@ namespace AlphaSourceCrop
 		// Continuous broad-picture episode age survives candidate proof restarts.
 		uint64_t firstPictureSourceSequence = 0;
 		uint32_t confirmations = 0;
+        // Independent of exact candidate matching. Never authorizes a replacement crop.
+        uint32_t disprovedPairSamples = 0;
+        uint64_t pairPolicy = 0, pairContinuity = 0, pairViewport = 0;
+        uint64_t pairDomain = 0, pairFormat = 0, pairRenderer = 0;
 		// Preserve subtitle ownership across this proof, even if dense FIT later replaces it.
 		bool verticalPresentationSeen = false;
 		OutwardPictureProofRoute proofRoute = OutwardPictureProofRoute::NONE;
@@ -400,6 +404,7 @@ namespace AlphaSourceCrop
 		uint64_t presentationEvidenceGeneration = 0;
 		ActivePicturePresentationRetentionEvidence retention;
 		OutwardPictureConfirmationState previousOutward;
+        bool allowPairWithdrawal = false;
         bool allowCurrentSpatialExpansion = false;
         ActivePictureFrameIdentity sourceIdentity;
         uint64_t policyGeneration = 0, continuityGeneration = 0;

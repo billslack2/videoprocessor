@@ -4726,7 +4726,7 @@ struct LibplaceboVideoRenderer::Impl
         double callbackAgeSum=0;
         uint64_t callbackSamples=0;
         double callbackToDequeueSum=0, dequeueToSubmitSum=0;
-        uint64_t queueSamples=0, previewSamples=0, previewBacklog=0, previewAttempts=0, previewCompleted=0;
+        uint64_t queueSamples=0, previewSamples=0, previewBacklog=0, previewAttempts=0, previewCompleted=0, surplusAttempts=0, surplusCompleted=0;
         size_t previewLow=SIZE_MAX, previewHigh=0;
         uint64_t overBudget=0, withinBudgetWithoutQueueWait=0, softwareWaits=0, avoidedWaits=0;
         uint64_t captureHolds=0;
@@ -4936,6 +4936,8 @@ struct LibplaceboVideoRenderer::Impl
                 w.previewBacklog+=preview.previewBacklog;
                 w.previewAttempts+=preview.lookaheadAttempted;
                 w.previewCompleted+=preview.lookaheadCompleted;
+                w.surplusAttempts+=preview.previewBacklog && preview.lookaheadAttempted;
+                w.surplusCompleted+=preview.previewBacklog && preview.lookaheadCompleted;
             }
             w.low = (std::min)(w.low,record.queueDepthAfterDequeue);
             w.high = (std::max)(w.high,record.queueDepthAfterDequeue);
@@ -4969,7 +4971,7 @@ struct LibplaceboVideoRenderer::Impl
             " fallback_cpu_peak_ms=%.3f fallback_peak_source=%llu long_submits=%llu fallback_long_submits=%llu fallback_over_budget=%llu"
             " callback_to_submit_sum_ms=%.3f callback_samples=%llu"
             " callback_to_dequeue_sum_ms=%.3f dequeue_to_submit_sum_ms=%.3f queue_samples=%llu"
-            " preview_samples=%llu preview_future=%zu..%zu preview_backlog=%llu preview_attempts=%llu preview_completed=%llu temporal=%d",
+            " preview_samples=%llu preview_future=%zu..%zu preview_backlog=%llu preview_attempts=%llu preview_completed=%llu temporal=%d surplus_cached_attempts=%llu surplus_cached_complete=%llu",
             w.generation,w.epoch,now-w.start,w.lastSource,w.sources,w.repeats,w.skipped,w.nonadvancing,
             w.sources?w.low:0,w.high,w.maxSlotWait,w.maxWork,w.overBudget,w.maxPresent,w.maxAge,w.maxGap,
             w.maxSourceGap,w.hadWindowStats ? static_cast<long long>(w.refreshGaps) : -1LL,flipQueue.waitFailures,flipQueue.busyRetries,
@@ -4986,9 +4988,9 @@ struct LibplaceboVideoRenderer::Impl
             w.fallbackPeakMs,w.fallbackPeakSource,w.longSubmits,w.fallbackLongSubmits,w.fallbackOverBudget,
             w.callbackAgeSum,w.callbackSamples,w.callbackToDequeueSum,w.dequeueToSubmitSum,w.queueSamples,
             w.previewSamples,w.previewSamples?w.previewLow:0,w.previewHigh,w.previewBacklog,
-            w.previewAttempts,w.previewCompleted,int(w.temporal));
+            w.previewAttempts,w.previewCompleted,int(w.temporal),w.surplusAttempts,w.surplusCompleted);
         w.callbackToDequeueSum=w.dequeueToSubmitSum=0;
-        w.queueSamples=w.previewSamples=w.previewBacklog=w.previewAttempts=w.previewCompleted=0;
+        w.queueSamples=w.previewSamples=w.previewBacklog=w.previewAttempts=w.previewCompleted=w.surplusAttempts=w.surplusCompleted=0;
         w.previewLow=SIZE_MAX; w.previewHigh=0;
         w.callbackAgeSum=0; w.callbackSamples=0;
         w.transferHits=w.transferFallbacks=w.fallbackPeakSource=0;
@@ -13031,10 +13033,13 @@ struct LibplaceboVideoRenderer::Impl
                 !movingPictureTransition.active && !movingPictureTransition.awaitingPublication)
             {
                 auto spatialInput = admissionInput;
+                spatialInput.allowPairWithdrawal = !cadenceRepeat && !sourceDiscontinuity &&
+                    nlsGeometryOrigin == ActivePictureAuthorityOrigin::NATIVE;
                 spatialInput.allowCurrentSpatialExpansion = ExperimentalAspect::ActiveTrialEnabled();
                 auto spatialAdmission = AlphaSourceCrop::EvaluateTransitionAdmission(spatialInput);
                 admission.currentSpatialReason=spatialAdmission.currentSpatialReason;
-                if (spatialAdmission.currentSpatialExpansion) admission = std::move(spatialAdmission);
+                if (spatialAdmission.currentSpatialExpansion || spatialAdmission.observation.disprovedMatteSequence)
+                    admission = std::move(spatialAdmission);
             }
             const bool currentSpatialReady = admission.currentSpatialExpansion &&
                 !admission.observation.transitionDeferred && eligiblePictureChange &&
@@ -13312,7 +13317,7 @@ struct LibplaceboVideoRenderer::Impl
                 AnalysisTraceRect(reference.measured,evidence.proposedBounds);
                 AnalysisTraceRect(reference.candidate,evidence.trustedBounds);
                 if (transition.publish || applyScheduledDecision) AnalysisTraceRect(reference.published,transition.bounds);
-                AnalysisTraceText(reference.detail,"flags=evaluated1,nominal_reclassified2,publish4,queued_applied8 counters=qualified_edges,unresolved_edges,qualified_axes,nominal_axes,range,model_votes,outward_votes units=luma10bit");
+                AnalysisTraceText(reference.detail,"flags=evaluated1,nominal_reclassified2,publish4,queued_applied8 counters=qualified_edges,unresolved_edges,qualified_axes,nominal_axes,range,model_votes,outward_votes,disproved_pair_votes units=luma10bit");
                 reference.resultCode=static_cast<int32_t>(evidence.classification);
                 reference.cadenceRepeat=cadenceRepeat;
                 reference.flags=(black.evaluated?1u:0u)|(black.nominalReclassified?2u:0u)|
@@ -13321,6 +13326,7 @@ struct LibplaceboVideoRenderer::Impl
                 reference.counters[2]=black.qualifiedAxes;reference.counters[3]=black.nominalFullExtentAxes;
                 reference.counters[4]=static_cast<uint64_t>(analysisSource.range);
                 reference.counters[5]=transition.matchingCandidates;reference.counters[6]=admission.outward.state.confirmations;
+                reference.counters[7]=admission.outward.state.disprovedPairSamples;
                 reference.metrics[0]=black.observedFloor;reference.metrics[1]=black.observedThreshold;
                 reference.metrics[2]=black.floor;reference.metrics[3]=black.threshold;
                 reference.metrics[4]=evidence.lumaSamples;reference.metrics[5]=evidence.chromaSamples;
@@ -15250,13 +15256,29 @@ struct LibplaceboVideoRenderer::Impl
         uploadIdentity.analysisDomainKey=queuedAnalysisDomainKey;
         const auto* early = earlyDepth && !nativeRgbUpload ?
             earlyUploads.Match(uploadIdentity, width, height, chromaHeight) : nullptr;
-        const bool transferEligible = transfer.Active() && flipQueue.Active() && convertedPayload &&
-            !nativeRgbUpload && !nativePlanarUpload && !cadenceRepeat && !repeatedTemporalOutput &&
+        const bool stagedFormat = transfer.Active() && flipQueue.Active() && convertedPayload &&
+            !nativeRgbUpload && !nativePlanarUpload && !repeatedTemporalOutput &&
             !activeSettings.presentEveryVsync && !temporalRenderer.Active() &&
             !state.displayMode->IsInterlaced() &&
             PresentationConfig::MatchedSourceRate(captureRateHz,renderLoadDisplayRefreshHz.load()) &&
             transfer.Matches(width,height,chromaHeight) &&
             (!state.dolbyVisionTunnel || (convertedPayload->dolby.valid && !convertedPayload->dolby.requiresBlackFrame));
+        const bool transferEligible = stagedFormat && !cadenceRepeat;
+        bool repeatResident=false;
+#if defined(VP_SCENE_CORRECTION)
+        // The transfer worker can stage the following source concurrently.
+        // Only Issue on this render thread can overwrite the resident planes.
+        // Never issue, wait, or consume a pending handoff for the repeat.
+        if (cadenceRepeat && stagedFormat && !videoFrame.IsSourceDiscontinuity() &&
+            !resizePending.load() && !outputRenegotiationPending.load() &&
+            !displayCadenceRecovery.Pending() && !displayCadenceRecovery.Fallback() &&
+            stagedPlanes.textures[0] && stagedPlanes.textures[1] &&
+            transfer.Resident({frameGeneration,sourceSequence,convertedPayload,
+                convertedPayload->pixels.data(),convertedPayload->pixels.size()})) {
+            early=&stagedPlanes;
+            repeatResident=true;
+        }
+#endif
         bool transferHit=false;
         const char* transferMiss="none";
         D3D11PlanarStage::Timing transferTiming{};
@@ -15314,7 +15336,7 @@ struct LibplaceboVideoRenderer::Impl
             image.num_planes = 2;
             if (early) {
                 for (int i = 0; i < 2; ++i) image.planes[i] = early->planes[i];
-                if (!transferHit) ++earlyHits;
+                if (!transferHit && !repeatResident) ++earlyHits;
             } else {
                 frameGpuTiming.BeginStage(AlphaD3D11FrameGpuTimer::Stage::SourceUpload);
                 const bool uploaded = EarlyPlanarUploads::Upload(d3d11->gpu, width, height,
@@ -15373,7 +15395,7 @@ struct LibplaceboVideoRenderer::Impl
 		sourceUploadCpuIntervalTotalMs += sourceUploadCpuLastMs;
 		sourceUploadCpuIntervalPeakMs = std::max(
 			sourceUploadCpuIntervalPeakMs, sourceUploadCpuLastMs);
-        if(sourceUploadReused) ++sourceUploadReuseIntervalSamples;
+        if(sourceUploadReused || repeatResident) ++sourceUploadReuseIntervalSamples;
         else ++sourceUploadCpuIntervalSamples;
 
 		image.repr.sys = state.dolbyVisionTunnel && !tunnelRgbFallback ?
@@ -22074,6 +22096,11 @@ releaseDriftBaseRetention =
 			record.releaseReason = AlphaSourceReleaseReason::Submitted;
 
             const double livePreparationMs=std::chrono::duration<double,std::milli>(renderStart-renderWorkStarted).count();
+#if defined(VP_SCENE_CORRECTION)
+            if (cadenceRepeat && !repeatedTemporalOutput)
+                DebugLog::Log("VP scene repeat upload: generation=%llu source=%llu resident=%d upload_ms=%.3f prep_ms=%.3f render_ms=%.3f",
+                    frameGeneration,sourceSequence,int(repeatResident),sourceUploadCpuLastMs,livePreparationMs,renderMs);
+#endif
             AlphaRecoveryHistory::Stages stages{};
             if (!repeatedTemporalOutput && !cadenceRepeat) {
                 stages.previewWait = preRenderTimings.previewWaitMs;
@@ -26204,7 +26231,7 @@ bool LibplaceboVideoRenderer::AnalyzeActivePictureLookahead(
     std::vector<QueuedFrame>& previewFrames,
     size_t queuedFutureFrames,
     uint64_t lookaheadPolicyGeneration,
-    uint64_t subtitleContinuityGeneration, int64_t deadlineQpc)
+    uint64_t subtitleContinuityGeneration, int64_t deadlineQpc, bool repeatSurplus)
 {
     struct AttemptMetrics {
         LookaheadPerf& perf;
@@ -26217,11 +26244,13 @@ bool LibplaceboVideoRenderer::AnalyzeActivePictureLookahead(
     } attempt{m_impl->lookaheadPerformance,previewFrames.size()};
     auto currentStage=LookaheadPerf::Stage::Measurements;
     bool cancelledStageRecorded=false;
-    const bool cachedOnly=deadlineQpc<=0;
-    if (cachedOnly)
+    // Surplus work always requires a real ticket. Even with time left,
+    // never run a new proof or request extra worker work for this window.
+    const bool cachedOnly=repeatSurplus || deadlineQpc<=0;
+    if (deadlineQpc<=0)
         m_impl->lookaheadPerformance.RecordStop(LookaheadPerf::Stage::Measurements,
             LookaheadPerf::StopReason::ZeroAdmission);
-    const auto expired=[&] { return !cachedOnly && PerformanceCounterNow()>=deadlineQpc; };
+    const auto expired=[&] { return deadlineQpc>0 && PerformanceCounterNow()>=deadlineQpc; };
     const auto abort=[&](const char* stage) {
         attempt.cancelled=expired();
         if (!cancelledStageRecorded) {
@@ -26567,6 +26596,10 @@ bool LibplaceboVideoRenderer::AnalyzeActivePictureLookahead(
             const bool pending=queued.analysis->lookahead->pending.load(std::memory_order_acquire);
             recordPrefixStop(analysisIdentity,rememberedIndex,
                 measured?"measurement-context-mismatch":(pending?"measurement-pending":"measurement-unavailable"));
+            if (repeatSurplus) {
+                readyPrefix.Admit(rememberedIndex,false);
+                break;
+            }
             m_impl->lookaheadMeasurementWorker.Submit(queued.analysis->lookahead,
                 analysisIdentity.transportGeneration,analysisIdentity.acceptedSequence,
                 previewFrames.front().activePictureIdentity.acceptedSequence,[prepared,analysisIdentity,slot=queued.analysis->lookahead] {
@@ -26615,7 +26648,7 @@ bool LibplaceboVideoRenderer::AnalyzeActivePictureLookahead(
                     analysisIdentity,lookaheadPolicyGeneration,subtitleContinuityGeneration,
                     "lookahead","reuse","queued-current-measurement");
                 subtitleObservations[rememberedIndex] = cachedSubtitleObservation;
-            } else
+            } else if (!repeatSurplus)
             {
                 // Return immediately if a worker result is not ready. The queue
                 // supplies future frames without putting their scans on playback.
@@ -27921,6 +27954,9 @@ void LibplaceboVideoRenderer::RenderLoop()
     ScopedVpMmcss playbackPriority;
     PresentationConfig::Scheduling scheduling;
 	unsigned int consecutiveFailures = 0;
+#if defined(VP_SCENE_CORRECTION)
+    AlphaQueuePolicy::RepeatPreview repeatPreview;
+#endif
     bool presentationPauseLogged=false;
 	try
 	{
@@ -28201,7 +28237,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 		double lookaheadMs = 0.0;
         bool lookaheadCompleted=false,lookaheadAttempted=false;
         double lookaheadLateMs=0;
-        bool previewBacklog=false;
+        bool previewBacklog=false, repeatSurplus=false;
         PresentationAnalysisBudget::Ticket lookaheadTicket;
 		double renderLockWaitMs = 0.0;
 		// Inspect current + future buffered frames before consuming current. Never
@@ -28287,7 +28323,20 @@ void LibplaceboVideoRenderer::RenderLoop()
             activePictureContinuityGeneration =
                 m_activePictureTimeline.ContinuityGeneration();
             activePictureAvailableLookahead = window.availableFutureFrames;
-            previewBacklog=m_frameQueue.size()>PrefillTargetLocked()+1;
+            const auto previewReserve=PrefillTargetLocked();
+            previewBacklog=m_frameQueue.size()>previewReserve+1;
+#if defined(VP_SCENE_CORRECTION)
+            if (repeatPreview.nextSource) {
+                const auto& head=m_frameQueue.front();
+                repeatSurplus=repeatPreview.Accept(m_queueGeneration,head.sourceSequence,
+                    head.activePictureIdentity.sourceFormatGeneration,m_impl->startupReadinessRevision.load(),
+                    previewReserve,m_frameQueue.size(),head.generation==m_queueGeneration &&
+                    !head.cadenceRepeat && !head.frame.IsSourceDiscontinuity() && !head.conversionFailed &&
+                    !m_startupPrefillPending && !m_transferStock && !m_reserveSettlement.remaining &&
+                    m_sceneDetectionEnabled.load() && !m_impl->resizePending.load() &&
+                    !m_impl->outputRenegotiationPending.load());
+            }
+#endif
             for (const size_t index : window.indices)
             {
                 activePicturePreviewFrames.push_back(m_frameQueue[index]);
@@ -28390,7 +28439,7 @@ void LibplaceboVideoRenderer::RenderLoop()
                 activePicturePreviewFrames.front().generation*1315423911ULL+m_impl->renderViewportRequestSerial,
                 PerformanceCounterNow(),analysisQpcFrequency.QuadPart,
                 activePicturePreviewFrames.front().cadenceRepeat || activePicturePreviewFrames.front().frame.IsSourceDiscontinuity(),
-                previewBacklog || m_impl->resizePending.load(std::memory_order_acquire) ||
+                (previewBacklog && !repeatSurplus) || m_impl->resizePending.load(std::memory_order_acquire) ||
                 m_impl->outputRenegotiationPending.load(std::memory_order_acquire));
         if(!activePicturePreviewFrames.empty()) {
             const auto budgetLogTick=GetTickCount64();
@@ -28427,7 +28476,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 					activePicturePreviewFrames,
 					activePictureAvailableLookahead,
 					activePictureLookaheadPolicyGeneration,
-					activePictureContinuityGeneration,lookaheadTicket.deadlineQpc);
+					activePictureContinuityGeneration,lookaheadTicket.deadlineQpc,repeatSurplus);
 			}
 			catch (const std::exception& e)
 			{
@@ -29532,6 +29581,12 @@ void LibplaceboVideoRenderer::RenderLoop()
 					std::memory_order_relaxed);
 			if (actuallySubmitted)
 			{
+#if defined(VP_SCENE_CORRECTION)
+                if (activePictureIdentity.sourceFormatGeneration && sourceSequence &&
+                    queueDepthAfterDequeue==desiredQueueDepth+1)
+                    repeatPreview={frameGeneration,sourceSequence+1,activePictureIdentity.sourceFormatGeneration,
+                        m_impl->startupReadinessRevision.load(),desiredQueueDepth};
+#endif
 				repeatCount =
 					m_sceneCorrectionRepeatCount.fetch_add(
 						1, std::memory_order_relaxed) + 1;

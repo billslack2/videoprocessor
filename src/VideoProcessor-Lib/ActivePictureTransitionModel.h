@@ -310,10 +310,10 @@ struct ActivePictureObservation
     // The live caller verified the preceding source still measured the stable pose,
     // the current pair is independently proved, and no gradual transition owns it.
     bool currentAbruptInwardPair = false;
-    // Negative evidence bound to the measured frame and the exact side pair.
+    // Negative evidence bound to the measured frame and the exact retained bar pair.
     // Unlike a spatial expansion this supplies no replacement aspect.
-    ActivePictureBounds disprovedSideBase;
-    uint64_t disprovedSideSequence = 0;
+    ActivePictureBounds disprovedMatteBase;
+    uint64_t disprovedMatteSequence = 0;
 
 };
 
@@ -389,6 +389,9 @@ public:
 	// Real mixed-aspect expansions remain outward; only a materially narrower
 	// picture can replace an established frame.
 	static constexpr double STABLE_ASPECT_DEADBAND_PERCENT = 5.0;
+
+    static bool WithinStableAspectDeadband(const ActivePictureBounds& stable,
+        const ActivePictureBounds& bounds);
 
 	void Reset();
     // Presentation-only changes discard authority and votes exactly like Reset,

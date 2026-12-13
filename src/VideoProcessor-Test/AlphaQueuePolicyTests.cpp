@@ -21,6 +21,22 @@ namespace Tests
 	TEST_CLASS(AlphaQueuePolicyTests)
 	{
 	public:
+        TEST_METHOD(SceneRepeatAllowsReadyPreviewOnlyForItsOwnContinuousSurplus)
+        {
+            const AlphaQueuePolicy::RepeatPreview trial{1,92916,10,11,4};
+            auto p=trial;
+            for (uint64_t n=92916;n<93216;++n)
+                Assert::IsTrue(p.Accept(1,n,10,11,4,6,true));
+            Assert::IsFalse(p.Accept(1,93216,10,11,4,5,true));
+            Assert::IsFalse(p.Accept(1,93217,10,11,4,6,true));
+            for (unsigned i=0;i<7;++i) {
+                p=trial;
+                Assert::IsFalse(p.Accept(i==0?2:1,i==1?92917:92916,i==2?12:10,
+                    i==3?12:11,i==4?3:4,i==5?7:6,i!=6));
+                Assert::IsFalse(p.Accept(1,92916,10,11,4,6,true));
+            }
+        }
+
         TEST_METHOD(DefaultPlaybackPreparationUsesWorkerAndSettlesToConfiguredReserve)
         {
             const auto p=PlaybackPreparation::Read([](const char*) { return '\0'; });
@@ -136,7 +152,22 @@ namespace Tests
             stage.FinishHandoff(head,retry);
             Assert::IsTrue(stage.Resident(head) && !stage.Resident(next));
             Assert::IsTrue(stage.stats.lateAttempts==1 && stage.stats.lateOffers==1);
+            // The next staging write cannot replace the resident GPU planes.
+            const auto y=stage.Plane(0), uv=stage.Plane(1);
+            Assert::IsTrue(stage.Matches(16,8,8) && !stage.Matches(16,8,4));
+            for (int i=0;i<5;++i) {
+                auto other=head;
+                if (i==0) ++other.generation;
+                if (i==1) ++other.sequence;
+                if (i==2) other.owner=std::make_shared<int>(1);
+                if (i==3) ++other.pixels;
+                if (i==4) --other.bytes;
+                Assert::IsFalse(stage.Resident(other));
+            }
+            Assert::IsTrue(stage.Resident(head) && stage.Plane(0)==y && stage.Plane(1)==uv);
+            Assert::IsTrue(stage.stats.copied==1);
             Assert::AreEqual("draw",issue(next));
+            Assert::IsFalse(stage.Resident(head));
             Assert::IsTrue(stage.stats.copied==2 && stage.stats.stale==0 && stage.stats.offered==2);
             stage.Stop();
             Assert::IsFalse(stage.Resident(next));

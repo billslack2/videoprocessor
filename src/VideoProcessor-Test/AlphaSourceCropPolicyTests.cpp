@@ -5235,6 +5235,127 @@ namespace Tests
 			Assert::IsTrue(model.Observe({taller, 152, true, ActivePictureClassification::PROVISIONAL, 24}).publish);
 		}
 
+        TEST_METHOD(YtSideJitterWithdrawsOnlyDisprovedRowsOnDistinctSources)
+        {
+            using Axes=ActivePictureBounds::BarAxes;
+            TransitionAdmissionInput in;
+            in.presentationBeforeObservation=in.trustedGeometry={0,380,3840,1788,3840,2160,3840./1408,Axes::TOP_BOTTOM};
+            in.sourceIdentity.transportGeneration=in.trustedGeneration=in.sourceGeneration=1;
+            in.policyGeneration=in.continuityGeneration=2;
+            in.trustedGeometryAvailable=in.compatiblePresentation=in.allowPairWithdrawal=true;
+            in.translationDriftActive=true;
+            in.presentationEvidenceGeneration=1;
+            auto& r=in.retention;
+            r.analysisValid=r.presentationValid=r.expansionStripsAvailable=true;
+            r.expansionBase=in.trustedGeometry;
+            r.expandingTop.barPixels=380;
+            r.expandingTop.blackFraction=.25;
+            r.expandingTop.lumaP90=544;
+            r.expandingTop.continuity=0;
+            r.expandingBottom=r.expandingTop;
+            r.expandingBottom.barPixels=372;
+            in.evidence.available=true;
+            in.evidence.classification=ActivePictureClassification::BAR_CROP_TRUSTED;
+            ActivePictureTransitionModel model;
+            for (uint64_t i=1;i<=4;++i)
+                model.Observe({in.trustedGeometry,i,true,ActivePictureClassification::BAR_CROP_TRUSTED,60});
+            auto sample=[&](uint64_t n,int left,int right) {
+                in.sourceIdentity.acceptedSequence=in.sourceSequence=n;
+                in.evidence.trustedBounds=r.expansionCandidate=in.outwardCandidate=
+                    {left,0,right,2160,3840,2160,(right-left)/2160.,Axes::LEFT_RIGHT};
+                r.activePicture=in.evidence;
+                return EvaluateTransitionAdmission(in);
+            };
+            auto first=sample(92919,478,3358);
+            in.previousOutward=first.outward.state;
+            Assert::IsFalse(model.Observe(first.observation).clearTransition);
+            auto repeat=sample(92919,478,3358);
+            Assert::AreEqual(1u,repeat.outward.state.disprovedPairSamples);
+            in.previousOutward=repeat.outward.state;
+            auto second=sample(92920,478,3358);
+            Assert::IsFalse(model.Observe(second.observation).clearTransition);
+            in.previousOutward=second.outward.state;
+            const auto third=sample(92921,478,3360);
+            Assert::AreEqual(1u,third.outward.state.confirmations);
+            Assert::AreEqual(3u,third.outward.state.disprovedPairSamples);
+            auto reject=[&](TransitionAdmissionInput bad) {
+                Assert::IsTrue(EvaluateTransitionAdmission(bad).observation.disprovedMatteSequence==0);
+            };
+            auto bad=in;bad.retention.globalNearBlack=true;reject(bad);
+            bad=in;bad.retention.expandingBottom.blackFraction=.95;reject(bad);
+            bad=in;bad.retention.expansionCandidate.right+=2;reject(bad);
+            bad=in;bad.retention.activePicture.trustedBounds.left-=2;reject(bad);
+            bad=in;bad.retention.activePicture.axisEvidence.verticalCropGlyphExclusions=true;reject(bad);
+            bad=in;bad.sourceIdentity.acceptedSequence--;reject(bad);
+            bad=in;bad.sourceIdentity.analysisDomainKey++;reject(bad);
+            bad=in;bad.sourceIdentity.sourceFormatGeneration++;reject(bad);
+            bad=in;bad.sourceIdentity.rendererGeneration++;reject(bad);
+            bad=in;bad.policyGeneration++;reject(bad);
+            bad=in;bad.continuityGeneration++;reject(bad);
+            bad=in;bad.sourceIdentity.viewportGeneration++;reject(bad);
+            bad=in;bad.sourceIdentity.acceptedSequence=++bad.sourceSequence;reject(bad);
+            bad=in;bad.allowPairWithdrawal=false;reject(bad);
+            auto result=model.Observe(third.observation);
+            Assert::IsTrue(result.withdrewInvalidMatte && result.clearTransition && !result.publish);
+            for (uint64_t n=92922;n<=92925;++n) {
+                result=model.Observe({in.outwardCandidate,n,true,ActivePictureClassification::BAR_CROP_TRUSTED,60});
+                Assert::AreEqual(n==92925,result.publish);
+            }
+            Assert::IsTrue(result.bounds.SameRectangleAndAxes(in.outwardCandidate));
+        }
+
+        TEST_METHOD(YtAfterDarknessNewTopBottomPairRetiresOnlyExactSavedSideBars)
+        {
+            using Axes=ActivePictureBounds::BarAxes;
+            NearBlackPresentationEpisodeInput in;
+            const ActivePictureBounds old={438,0,3402,2160,3840,2160,2964./2160,Axes::LEFT_RIGHT};
+            const ActivePictureBounds next={0,120,3840,2044,3840,2160,3840./1924,Axes::TOP_BOTTOM};
+            in.previous.mode=NearBlackPresentationMode::FULL_RASTER;
+            in.previous.sourceGeneration=in.sourceGeneration=in.retentionSourceGeneration=1;
+            in.previous.entryTrustedCropAvailable=true;
+            in.previous.entryTrustedCropOrigin=ActivePictureAuthorityOrigin::NATIVE;
+            in.previous.entryTrustedCrop=in.retentionBounds=old;
+            in.previous.fullRasterStartedSourceSequence=25361;
+            in.measurementCurrent=in.nearBlackEvaluated=in.currentObservationAvailable=true;
+            in.retentionEvaluated=in.boundedVisibleContentOutsideCrop=in.currentNativeObservationAvailable=true;
+            in.currentNativeObservation=in.currentObservation=next;
+            in.currentObservationClassification=ActivePictureClassification::BAR_CROP_TRUSTED;
+            in.currentObservationOrigin=ActivePictureAuthorityOrigin::NATIVE;
+            in.framesPerSecond=59.94;
+            auto& p=in.currentNativeOutwardProof;
+            p.base=old;p.candidate=p.referenceCandidate=next;
+            p.sourceGeneration=1;p.proofRoute=OutwardPictureProofRoute::BROAD_OCCUPANCY;
+            p.firstPictureSourceSequence=25361;
+            for (uint64_t n=25362;n<=25364;++n) {
+                p.lastObservedSourceSequence=in.sourceSequence=in.retentionSourceSequence=n;
+                p.confirmations=p.disprovedPairSamples=std::min(3u,unsigned(n-25360));
+                auto d=EvaluateNearBlackPresentationEpisode(in);
+                Assert::AreEqual(n==25364,d.outwardEntryReleased);
+                Assert::AreEqual(n==25364,d.resetTrustedGeometry);
+                Assert::IsFalse(d.releasedToTrustedCrop);
+                if (n<25364) in.previous=d.state;
+            }
+            auto reject=[](NearBlackPresentationEpisodeInput bad) {
+                Assert::IsFalse(EvaluateNearBlackPresentationEpisode(bad).outwardEntryReleased);
+            };
+            auto bad=in;bad.globalNearBlack=true;reject(bad);
+            bad=in;bad.cadenceRepeat=true;reject(bad);
+            bad=in;bad.retentionSourceSequence--;reject(bad);
+            bad=in;bad.retentionBounds.left++;reject(bad);
+            bad=in;
+            const ActivePictureBounds thinSides={20,0,3820,2160,3840,2160,3800./2160,Axes::LEFT_RIGHT};
+            const ActivePictureBounds thinRows={0,12,3840,2148,3840,2160,3840./2136,Axes::TOP_BOTTOM};
+            bad.previous.entryTrustedCrop=bad.retentionBounds=bad.currentNativeOutwardProof.base=thinSides;
+            bad.currentObservation=bad.currentNativeObservation=bad.currentNativeOutwardProof.candidate=
+                bad.currentNativeOutwardProof.referenceCandidate=bad.previous.nativeOutwardReleaseCandidate=thinRows;
+            Assert::IsFalse(QualifiesObsoleteNearBlackEntryNativeOutwardPictureSample(bad));
+            reject(bad);
+            bad=in;bad.currentNativeOutwardProof.disprovedPairSamples=1;reject(bad);
+            bad=in;bad.currentNativeOutwardProofPresentationEpoch++;reject(bad);
+            bad=in;bad.trustedCropAvailable=true;bad.trustedCrop=next;reject(bad);
+            bad=in;bad.currentNativeObservation.bottom+=2;reject(bad);
+        }
+
 		TEST_METHOD(MixedEdgeExpansionRequiresPictureEvidenceAndCanSupersedeSubtitle)
 		{
 			TransitionAdmissionInput input;
