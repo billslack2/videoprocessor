@@ -152,6 +152,8 @@ struct AlphaOsdDelayEstimate
 	AlphaDisplayedFrame submission;
 	uint64_t generation = 0, outputRevision = 0;
 	uintptr_t monitor = 0;
+    uintptr_t chain = 0;
+    uint64_t viewport = 0;
 	double refreshHz = 0.0, presentMs = 0.0;
 	unsigned depth = 0;
 	// A waitable slot is an estimate of queue pressure, never display evidence.

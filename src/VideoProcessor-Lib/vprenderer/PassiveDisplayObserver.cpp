@@ -2,6 +2,7 @@
 #include "PassiveDisplayObserver.h"
 #include "PassiveDisplayProtocol.h"
 #include <algorithm>
+#include <DebugLog.h>
 #include <evntrace.h>
 #include <atomic>
 #include <cstdio>
@@ -79,6 +80,7 @@ struct PassiveDisplayObserver::State {
     std::atomic<uint32_t> targetThread{0};
     mutable std::mutex publicationMutex;
     DisplayCountersV1 publication;
+    PassiveDisplayStatistics::DisplayDelay publishedDelay{}, loggedDelay{};
     int64_t frequency = 0;
     uint64_t lastStatusTick = 0;
     uint64_t eventsLost = 0, buffersLost = 0, overflows = 0;
@@ -90,8 +92,21 @@ struct PassiveDisplayObserver::State {
         const auto now = GetTickCount64();
         next.fresh = running && hello && haveHealth && !error && lastStatusTick &&
             now >= lastStatusTick && now - lastStatusTick <= 2000;
+        auto delay = meter.LatestDelay();
+        const auto current = ObserverQpc();
+        if (!next.fresh || frequency <= 0 || current < delay.screen ||
+            current - delay.screen > 3 * frequency) delay = {};
+        if (delay.screen && (delay.generation != loggedDelay.generation ||
+            delay.epoch != loggedDelay.epoch || delay.mode != loggedDelay.mode ||
+            delay.screen - loggedDelay.screen >= frequency)) {
+            DebugLog::Log("VP observed display delay: generation=%llu epoch=%llu source=%llu mode=%u swap_end_qpc=%lld screen_qpc=%lld present_ms=%.3f total_ms=%.3f",
+                delay.generation, delay.epoch, delay.source, delay.mode, delay.swapEnd, delay.screen,
+                delay.leadMs, delay.totalMs);
+            loggedDelay = delay;
+        }
         std::lock_guard<std::mutex> lock(publicationMutex);
         publication = next;
+        publishedDelay = delay;
     }
 
     bool Line(const char* line) {
@@ -257,6 +272,12 @@ void PassiveDisplayObserver::Submit(const PassiveDisplayStatistics::OutputIntent
     state->targetSwapchain.store(intent.swapchain,std::memory_order_release);
     state->targetThread.store(intent.threadId,std::memory_order_release);
     state->meter.SubmitIntent(intent);
+}
+PassiveDisplayStatistics::DisplayDelay PassiveDisplayObserver::LatestDelay() const {
+    if (!state) return {};
+    std::lock_guard<std::mutex> lock(state->publicationMutex);
+    if (state->publication.cutoff != state->meter.Cutoff()) return {};
+    return state->publishedDelay;
 }
 // UI only. This mutex protects a short snapshot copy and never touches
 // the render producer. The cutoff makes delayed pre-reset events harmless.

@@ -286,6 +286,37 @@ public:
         return e;
     }
 
+    TEST_METHOD(DisplayDelayUsesSelectedCaptureAndActualScanoutAcrossClockDomains)
+    {
+        Meter m;
+        auto f = Frame(1000);
+        f.clock = {1,50000,100000,900,900};
+        f.source = 27;
+        f.capture = 45000;
+        m.SubmitIntent(f);
+        m.ObserveEvent(Present(1000,1200));
+        m.Drain(10000);
+        const auto d=m.LatestDelay();
+        Assert::AreEqual(uint64_t(27),d.source);
+        Assert::AreEqual(80.0,d.totalMs,0.0001);
+        Assert::AreEqual(19.5,d.leadMs,0.0001);
+        m.RequestReset(1201);
+        m.Drain(10000);
+        Assert::IsTrue(m.LatestDelay().screen==0);
+        f.end = 1300;
+        const auto blocked=PassiveDisplayStatistics::MeasureDelay(f,1200,10000,5);
+        Assert::AreEqual(80.0,blocked.totalMs,0.0001);
+        Assert::AreEqual(0.0,blocked.leadMs,0.0001);
+        f.clock.generation=2;
+        Assert::IsTrue(!PassiveDisplayStatistics::MeasureDelay(f,1200,10000,5).screen);
+        f.clock.generation=1;
+        f.clock.after=925;
+        Assert::IsTrue(!PassiveDisplayStatistics::MeasureDelay(f,1200,10000,5).screen);
+        f.clock.after=900;
+        f.capture=-1;
+        Assert::IsTrue(!PassiveDisplayStatistics::MeasureDelay(f,1200,10000,5).screen);
+    }
+
     TEST_METHOD(ObservedOutputMatchesHoldsDiscardsAndExplicitRepeatsOnce)
     {
         Meter m;

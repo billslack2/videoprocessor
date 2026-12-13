@@ -9,6 +9,21 @@
 
 namespace PassiveDisplayStatistics
 {
+// Copy the previous render iteration's existing clock pair. Only the observer
+// converts clock domains. A new generation must supply its own sample.
+struct ClockPair
+{
+    uint64_t generation = 0;
+    int64_t hardware = 0, ticksPerSecond = 0, before = 0, after = 0;
+};
+struct DisplayDelay
+{
+    uint64_t generation = 0, source = 0, epoch = 0, revision = 0, viewport = 0;
+    uintptr_t chain = 0;
+    int64_t swapEnd = 0, screen = 0;
+    double leadMs = 0, totalMs = 0;
+    uint32_t mode = 0;
+};
 struct OutputIntent
 {
     uintptr_t swapchain;
@@ -19,7 +34,28 @@ struct OutputIntent
     bool repeat, perRefresh;
     int64_t dxgiPrevious;
     uint32_t dxgiRefreshes;
+    uint64_t source = 0, revision = 0;
+    int64_t capture = -1;
+    ClockPair clock{};
 };
+
+inline DisplayDelay MeasureDelay(const OutputIntent& i, int64_t screen, int64_t hz, uint32_t mode)
+{
+    const auto& c = i.clock;
+    if (!i.generation || !i.source || !mode || !i.swapchain || c.generation != i.generation ||
+        hz <= 0 || c.ticksPerSecond <= 0 || i.capture < 0 || c.hardware <= 0 ||
+        c.before <= 0 || c.after < c.before || c.after - c.before > hz / 500 ||
+        i.start < c.after || i.start - c.after > hz / 4 || i.end < i.start || screen < i.start ||
+        screen - i.start > hz) return {};
+    const int64_t midpoint = c.before + (c.after - c.before) / 2;
+    const double toSubmit = (c.hardware - i.capture) * 1000.0 / c.ticksPerSecond +
+        (i.start - midpoint) * 1000.0 / hz;
+    if (!(toSubmit >= 0 && toSubmit <= 2000)) return {};
+    // A blocking Present can finish AFTER display. Keep the actual screen time.
+    return {i.generation, i.source, i.outputEpoch, i.revision, i.viewport, i.swapchain,
+        i.end, screen, screen > i.end ? (screen - i.end) * 1000.0 / hz : 0.0,
+        toSubmit + (screen - i.start) * 1000.0 / hz, mode};
+}
 
 // One render producer and one observer worker. A full queue loses evidence,
 // never video. The UI publishes only a reset boundary, never a ring index.
@@ -46,6 +82,7 @@ class Meter
     uint32_t mode = 0;
     int64_t screen = 0, latestMatched = 0;
     DisplayCountersV1 totals{};
+    DisplayDelay delay{};
 
     static bool Matches(const OutputIntent& i, const Event& e)
     {
@@ -53,7 +90,7 @@ class Meter
             i.start <= static_cast<int64_t>(e.start) && static_cast<int64_t>(e.start) <= i.end;
     }
 
-    void Boundary() { screen = 0; }
+    void Boundary() { screen = 0; delay = {}; }
     void Gap() { ++totals.gaps; Boundary(); }
 
     void Observe(const OutputIntent& i, const Event& e, int64_t frequency)
@@ -66,6 +103,7 @@ class Meter
         if (!totals.firstPresent) totals.firstPresent = e.start;
         totals.lastPresent = e.start;
         if (e.disposition == 2) {
+            delay = {};
             ++totals.discarded;
             return; // The last displayed image can still be on screen.
         }
@@ -88,6 +126,7 @@ class Meter
                 totals.held += static_cast<uint64_t>(nearest) - 1;
             } else Gap();
         } else if (screen && (!previous.perRefresh || !i.perRefresh)) Gap();
+        delay = MeasureDelay(i, at, frequency, e.mode);
         previous = i;
         screen = at;
         mode = e.mode;
@@ -122,6 +161,7 @@ public:
 
     // All remaining calls belong to the background consumer.
     DisplayCountersV1 Snapshot() const { return totals; }
+    DisplayDelay LatestDelay() const { return delay; }
     void ReportGap()
     {
         ApplyReset();

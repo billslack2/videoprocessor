@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <limits>
 #include <string>
@@ -144,6 +145,46 @@ namespace AlphaQueuePolicy
             stock-flipDepth<(std::max)(NormalizeDesiredDepth(steady),preroll) ||
             lookahead>=stock-1) return stock;
         return stock-1;
+    }
+
+    // Only the matched, progressive 60 Hz worker path uses this policy.
+    // The first picture needs all future sources and one spare, not a full
+    // swapchain. Leave explicit deeper preroll and smaller queues alone.
+    inline bool FreshStartEligible(size_t reserve, size_t preroll, size_t slots,
+        size_t capacity, size_t lookahead, double sourceHz, bool settledPath)
+    {
+        return settledPath && sourceHz >= 59.9 && sourceHz <= 60.1 &&
+            slots == 3 && reserve >= 2 && preroll <= reserve &&
+            lookahead <= reserve && reserve < capacity && capacity - reserve >= slots;
+    }
+
+    // Called only before the first preview in a new generation. Don't use
+    // a wall-clock delay to make a frame stale. Require both a complete
+    // newer window and proof that the old head has outlived the target.
+    template<class Queue>
+    size_t StaleStartupPrefix(const Queue& queue, size_t stock, uint64_t generation,
+        double sourceHz, int64_t now, int64_t frequency, bool conversionRequired)
+    {
+        if (!stock || queue.size() <= stock || frequency <= 0 || now <= 0 ||
+            !(sourceHz > 0) || !generation) return 0;
+        const auto& first = queue.front();
+        const auto format = first.activePictureIdentity.sourceFormatGeneration;
+        if (!format || !first.sourceSequence) return 0;
+        const size_t extra = queue.size() - stock;
+        const double period = frequency / sourceHz;
+        int64_t previous = 0;
+        for (size_t i = 0; i < queue.size(); ++i) {
+            const auto& item = queue[i];
+            if (item.generation != generation || item.sourceSequence != first.sourceSequence + i ||
+                item.activePictureIdentity.sourceFormatGeneration != format ||
+                item.cadenceRepeat || item.conversionFailed || item.frame.IsSourceDiscontinuity() ||
+                item.callbackQpc <= previous || item.callbackQpc > now ||
+                (i && item.callbackQpc - previous > 1.5 * period)) return 0;
+            previous = item.callbackQpc;
+        }
+        if (now - previous >= period || now - queue[extra - 1].callbackQpc < (stock - 0.5) * period ||
+            (conversionRequired && !queue[extra].converted)) return 0;
+        return extra;
     }
 
     // The ordinary threshold includes the picture about to be removed.

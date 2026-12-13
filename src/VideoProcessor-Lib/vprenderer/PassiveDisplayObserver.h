@@ -14,6 +14,7 @@ public:
     void Start(); // Build/lifecycle thread, never the render loop.
     void Submit(const PassiveDisplayStatistics::OutputIntent& intent) noexcept;
     DisplayCountersV1 Snapshot(bool reset) const;
+    PassiveDisplayStatistics::DisplayDelay LatestDelay() const;
 private:
     struct State;
     std::unique_ptr<State> state;

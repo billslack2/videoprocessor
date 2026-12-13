@@ -4693,6 +4693,7 @@ struct LibplaceboVideoRenderer::Impl
     // reset changes only the host's baseline, never these or the log windows.
     std::atomic<uint64_t> longSubmissions{0}, twoRefresh{0}, repeatPresents{0};
     PassiveDisplayObserver displayObserver;
+    PassiveDisplayStatistics::ClockPair previousCaptureClock{}; // render thread only
     double observerSourceHz = 0.0;
     std::atomic<bool> flipReporting{false}, flipStatsAvailable{false};
     struct FlipWindow {
@@ -22992,7 +22993,9 @@ releaseDriftBaseRetention =
         displayObserver.Submit({reinterpret_cast<uintptr_t>(chain), GetCurrentThreadId(),
             record.generation, displayCadenceOutputEpoch, record.presentationEpoch,
             record.submitQpc, record.swapEndQpc, hz, outputKind == SourceRepeatKind::CadenceRepeat,
-            perRefresh, previousDisplay.swapEndQpc, shown.RefreshesSince(previousDisplay, record.swapEndQpc)});
+            perRefresh, previousDisplay.swapEndQpc, shown.RefreshesSince(previousDisplay, record.swapEndQpc),
+            record.selectedSourceSequence, startupReadinessRevision.load(std::memory_order_acquire),
+            record.selectedCaptureTimestamp, previousCaptureClock});
         {
             // FinishPacing can move ReadyAt past the actual waitable wake.
             // Only an unmodified, successful wait can supply phase.
@@ -23021,7 +23024,11 @@ releaseDriftBaseRetention =
             }
             // Never hold the publication lock across a DXGI query or wait for UI sampling.
             std::unique_lock<std::mutex> guard(osdDelayMutex, std::try_to_lock);
-            if (guard.owns_lock()) osdDelayEstimate = liveDelayEstimate;
+            if (guard.owns_lock()) {
+                osdDelayEstimate = liveDelayEstimate;
+                osdDelayEstimate.chain = reinterpret_cast<uintptr_t>(chain);
+                osdDelayEstimate.viewport = record.presentationEpoch;
+            }
         }
 
         if (displayCadenceSourceGeneration != record.generation)
@@ -25457,6 +25464,18 @@ bool LibplaceboVideoRenderer::GetEstimatedPresentationDelay(double& leadMs, doub
 			!std::isfinite(targetHz) || std::abs(targetHz - estimate.refreshHz) > targetHz * 0.001)
 			return false;
 	}
+    // Prefer a recent, positively matched frame from this output. Observer
+    // latency is a reporting delay only. Never add it to video latency.
+    const auto observed = m_impl->displayObserver.LatestDelay();
+    if (observed.screen > 0 && observed.screen <= after &&
+        after - observed.screen <= 3 * estimate.submission.qpcFrequency &&
+        observed.generation == estimate.generation && observed.epoch == estimate.outputEpoch &&
+        observed.revision == estimate.outputRevision && observed.chain == estimate.chain &&
+        observed.viewport == estimate.viewport) {
+        leadMs = observed.leadMs;
+        totalMs = observed.totalMs;
+        return true;
+    }
 	if (!estimate.DelayAt(hardwareNow, frequency, before, after, leadMs, totalMs))
 		return false;
 	// UI sampling only. Correlate the exact estimated frame with external
@@ -28075,6 +28094,10 @@ void LibplaceboVideoRenderer::RenderLoop()
 		uint32_t cadencePresentId = 0;
 		double cadenceDeadlineSeconds = 0.0;
 		bool prefillReleased = false;
+        bool freshStart = false;
+        size_t startupRetired = 0;
+        uint64_t startupGeneration = 0;
+        double startupOldestMs = -1, startupSelectedMs = -1;
 		size_t prefillDepth = 0;
 		size_t prefillTarget = 0;
 		bool depthSummaryReady = false;
@@ -28131,6 +28154,31 @@ void LibplaceboVideoRenderer::RenderLoop()
 			const auto resumed = SteadyClockNowNs();
 			m_previewWaiting = false;
 			if (m_stopRequested) break;
+            if (m_startupPrefillPending) {
+                bool eligible = false;
+                const auto stock = QueueAdmissionDepthLocked(&eligible);
+                if (eligible && m_frameQueue.size() > stock) {
+                    LARGE_INTEGER frequency{};
+                    QueryPerformanceFrequency(&frequency);
+                    const int64_t now = PerformanceCounterNow();
+                    startupRetired = AlphaQueuePolicy::StaleStartupPrefix(m_frameQueue, stock, m_queueGeneration,
+                        m_frameQueue.front().state->displayMode->RefreshRateHz(), now, frequency.QuadPart,
+                        m_impl->formatter != nullptr);
+                    if (startupRetired) {
+                        startupGeneration = m_queueGeneration;
+                        startupOldestMs = DxgiFlipQueue::Ms(now - m_frameQueue.front().callbackQpc);
+                        for (size_t n = 0; n < startupRetired; ++n) {
+                            auto& stale = m_frameQueue.front();
+                            m_activePictureTimeline.MarkDiscarded(stale.activePictureIdentity,
+                                stale.frame.GetCounter(), ActivePictureDiscardReason::BacklogRecovery);
+                            stale.frame.SourceBufferRelease();
+                            m_frameQueue.pop_front();
+                        }
+                        m_droppedFrames.fetch_add(startupRetired, std::memory_order_relaxed);
+                        m_recoveryDrops.fetch_add(startupRetired, std::memory_order_relaxed);
+                    }
+                }
+            }
 			previewWaitMs = (resumed - waitStarted) / 1.0e6;
 			preRenderTimings.previewSource = m_frameQueue.front().sourceSequence;
 			if (!alreadyReady)
@@ -28366,7 +28414,9 @@ void LibplaceboVideoRenderer::RenderLoop()
 				SteadyClock::now() - waitStarted).count();
 			if (m_startupPrefillPending)
 			{
-				prefillTarget = QueueAdmissionDepthLocked();
+				prefillTarget = QueueAdmissionDepthLocked(&freshStart);
+                if (m_frameQueue.front().callbackQpc > 0)
+                    startupSelectedMs = DxgiFlipQueue::Ms(PerformanceCounterNow() - m_frameQueue.front().callbackQpc);
 				m_transferStock = prefillTarget;
                 if (m_impl->settleReserve.load(std::memory_order_acquire) &&
                     prefillTarget > PrefillTargetLocked() && m_sourcePreroll <= PrefillTargetLocked())
@@ -28563,10 +28613,13 @@ void LibplaceboVideoRenderer::RenderLoop()
 		if (prefillReleased)
 		{
 			DebugLog::Log(
-				"Alpha queue startup prefill released: generation=%llu depth=%zu target=%zu source_target=%zu verified_flip_depth=%u",
+				"Alpha queue startup prefill released: generation=%llu depth=%zu target=%zu source_target=%zu verified_flip_depth=%u fresh_start=%d source=%llu callback_age_ms=%.3f startup_retired=%zu prior_age_ms=%.3f",
 				static_cast<unsigned long long>(frameGeneration),
 				prefillDepth,
-				prefillTarget, desiredQueueDepth, m_impl->flipQueue.Depth());
+				prefillTarget, desiredQueueDepth, m_impl->flipQueue.Depth(),
+                int(freshStart), sourceSequence, startupSelectedMs,
+                startupGeneration == frameGeneration ? startupRetired : size_t(0),
+                startupGeneration == frameGeneration ? startupOldestMs : -1.0);
 		}
 		if (depthSummaryReady)
 		{
@@ -29675,6 +29728,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 			const auto hardwareNow = m_timingClock->TimingClockNow();
 			const int64_t afterClockRead = PerformanceCounterNow();
 			const auto frequency = m_timingClock->TimingClockTicksPerSecond();
+            m_impl->previousCaptureClock = {frameGeneration, hardwareNow, frequency, beforeClockRead, afterClockRead};
 			if (frequency > 0)
 				m_exitLatencyMs.store(TimingClockDiffMs(frame.GetTimingTimestamp(), hardwareNow, frequency),
 					std::memory_order_relaxed);
@@ -29853,8 +29907,9 @@ double LibplaceboVideoRenderer::QueueDisplayRefreshHz() const
 	return display;
 }
 
-size_t LibplaceboVideoRenderer::QueueAdmissionDepthLocked() const
+size_t LibplaceboVideoRenderer::QueueAdmissionDepthLocked(bool* freshStart) const
 {
+    if (freshStart) *freshStart = false;
 	const size_t steady = PrefillTargetLocked();
     if (!m_useFrameQueue || !m_impl || m_frameQueue.empty()) return steady;
     const bool protect = m_impl->settleReserve.load(std::memory_order_acquire);
@@ -29871,10 +29926,15 @@ size_t LibplaceboVideoRenderer::QueueAdmissionDepthLocked() const
         return AlphaQueuePolicy::AdmissionDepth(steady, m_frameQueueMaxSize,
             m_impl->flipQueue.Depth(), protect && !head.frame.IsSourceDiscontinuity() &&
             !head.conversionFailed && m_sourcePreroll <= steady);
-	return AlphaQueuePolicy::StartupStockForPreview(steady, m_sourcePreroll,
-		m_impl->flipQueue.Depth(), m_frameQueueMaxSize,
-        m_activePictureLookaheadFrames.load(std::memory_order_acquire),
-        m_impl->overlapStartup.load(std::memory_order_acquire));
+    const auto future = m_activePictureLookaheadFrames.load(std::memory_order_acquire);
+    const auto slots = m_impl->flipQueue.Depth();
+    if (AlphaQueuePolicy::FreshStartEligible(steady, m_sourcePreroll, slots, m_frameQueueMaxSize,
+            future, mode->RefreshRateHz(), protect)) {
+        if (freshStart) *freshStart = true;
+        return steady + 2;
+    }
+    return AlphaQueuePolicy::StartupStockForPreview(steady, m_sourcePreroll, slots,
+        m_frameQueueMaxSize, future, m_impl->overlapStartup.load(std::memory_order_acquire));
 }
 
 bool LibplaceboVideoRenderer::CanDequeueLocked() const

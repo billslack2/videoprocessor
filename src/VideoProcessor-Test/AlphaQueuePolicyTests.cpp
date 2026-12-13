@@ -617,6 +617,55 @@ namespace Tests
             }
         }
 
+        TEST_METHOD(FreshStartPreservesLookaheadAndExplicitQueuePolicies)
+        {
+            using AlphaQueuePolicy::FreshStartEligible;
+            Assert::IsTrue(FreshStartEligible(4,4,3,8,4,60000.0/1001,true));
+            Assert::IsTrue(FreshStartEligible(4,4,3,7,4,60,true));
+            for (auto rate : {23.976,24.0,50.0,120.0})
+                Assert::IsFalse(FreshStartEligible(4,4,3,8,4,rate,true));
+            Assert::IsFalse(FreshStartEligible(4,4,3,8,4,60,false));
+            Assert::IsFalse(FreshStartEligible(4,5,3,8,4,60,true));
+            Assert::IsFalse(FreshStartEligible(4,4,2,8,4,60,true));
+            Assert::IsFalse(FreshStartEligible(4,4,3,8,5,60,true));
+            Assert::IsFalse(FreshStartEligible(4,4,3,6,4,60,true));
+        }
+
+        TEST_METHOD(StartupRetiresOnlyAProvenStalePrefixBeforeFirstPreview)
+        {
+            struct Sample {
+                struct { uint64_t sourceFormatGeneration=3; } activePictureIdentity;
+                struct { bool gap=false; bool IsSourceDiscontinuity() const { return gap; } } frame;
+                uint64_t generation=4, sourceSequence=0;
+                bool cadenceRepeat=false, conversionFailed=false, converted=true;
+                int64_t callbackQpc=0;
+            };
+            std::deque<Sample> q;
+            const auto retire=[&](int64_t now) {
+                return AlphaQueuePolicy::StaleStartupPrefix(q,6,4,60,now,6000,true);
+            };
+            for (int n=1;n<=8;++n) {
+                q.emplace_back();
+                q.back().sourceSequence=n;
+                q.back().callbackQpc=n*100;
+                Assert::AreEqual(size_t(n>6?n-6:0),retire(n*100+1));
+            }
+            Assert::AreEqual(size_t(0),retire(901));
+            Assert::AreEqual(size_t(0),retire(799));
+            const auto original=q;
+            auto reject=[&]() { Assert::AreEqual(size_t(0),retire(801)); q=original; };
+            q[2].converted=false; reject();
+            q[1].sourceSequence++; reject();
+            q[1].conversionFailed=true; reject();
+            q[2].frame.gap=true; reject();
+            q[4].activePictureIdentity.sourceFormatGeneration++; reject();
+            q[6].generation++; reject();
+            q[7].cadenceRepeat=true; reject();
+            q[3].callbackQpc=399-60; reject();
+            for (int i=0;i<8;++i) q[i].callbackQpc=200+i*85;
+            Assert::AreEqual(size_t(0),retire(801));
+        }
+
         TEST_METHOD(ReserveSettlementOnlyActsOnPersistentExcessOnce)
         {
             using namespace AlphaQueuePolicy;

@@ -261,7 +261,7 @@ private:
 	void ClearQueueLocked(const char* reason);
 	size_t PrefillTargetLocked() const;
 	double QueueDisplayRefreshHz() const;
-	size_t QueueAdmissionDepthLocked() const;
+	size_t QueueAdmissionDepthLocked(bool* freshStart = nullptr) const;
 	bool MatchedFlipSlotLocked() const;
 	bool CanDequeueLocked() const;
 	void ObservePreviewEligibilityLocked(const char* event);
