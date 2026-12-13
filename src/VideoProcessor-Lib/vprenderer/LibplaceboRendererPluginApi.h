@@ -6,6 +6,8 @@ static constexpr const char* VP_PLAYBACK_COUNTERS_EXPORT = "VideoProcessorGetPla
 static constexpr const char* VP_ESTIMATED_DELAY_EXPORT = "VideoProcessorGetEstimatedDelayV1";
 using GetEstimatedDelayFn = bool (__cdecl *)(const IVideoRenderer*, double*, double*);
 using GetPlaybackCountersFn = bool (__cdecl *)(const IVideoRenderer*, PlaybackCountersV1*);
+static constexpr const char* VP_DISPLAY_COUNTERS_EXPORT = "VideoProcessorGetDisplayCountersV1";
+using GetDisplayCountersFn = bool (__cdecl *)(const IVideoRenderer*, DisplayCountersV1*, bool);
 #include <StartupPresentationReadiness.h>
 #include <AnalysisDiagnosticTrace.h>
 #include <ITimingClock.h>

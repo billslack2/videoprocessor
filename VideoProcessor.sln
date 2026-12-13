@@ -25,6 +25,8 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "VideoProcessor-ConfigTests"
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "VideoProcessor-OutputProbe", "src\VideoProcessor-OutputProbe\VideoProcessor-OutputProbe.vcxproj", "{3F68A7E3-3B0B-4493-8DD0-FF33D51B15DB}"
 EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "VideoProcessor-DisplayObserver", "src\VideoProcessor-DisplayObserver\VideoProcessor-DisplayObserver.vcxproj", "{C333B3F2-D66F-4C97-9E80-78AA5CF68451}"
+EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "VideoProcessor-VPRendererBeta", "src\VideoProcessor-VPRenderer\VideoProcessor-VPRendererBeta.vcxproj", "{D4AB7E36-6A11-4DCA-8CA0-9C7F55376E10}"
 EndProject
 Global
@@ -221,6 +223,18 @@ Global
 		{3F68A7E3-3B0B-4493-8DD0-FF33D51B15DB}.Release|x64.ActiveCfg = Release|x64
 		{3F68A7E3-3B0B-4493-8DD0-FF33D51B15DB}.Release|x64.Build.0 = Release|x64
 		{3F68A7E3-3B0B-4493-8DD0-FF33D51B15DB}.Release|x86.ActiveCfg = Release|x64
+		{C333B3F2-D66F-4C97-9E80-78AA5CF68451}.Debug|x64.ActiveCfg = Debug|x64
+		{C333B3F2-D66F-4C97-9E80-78AA5CF68451}.Debug|x64.Build.0 = Debug|x64
+		{C333B3F2-D66F-4C97-9E80-78AA5CF68451}.PGO|x64.ActiveCfg = Release|x64
+		{C333B3F2-D66F-4C97-9E80-78AA5CF68451}.PGO|x64.Build.0 = Release|x64
+		{C333B3F2-D66F-4C97-9E80-78AA5CF68451}.Release - Generate PGO|x64.ActiveCfg = Release|x64
+		{C333B3F2-D66F-4C97-9E80-78AA5CF68451}.Release - Generate PGO|x64.Build.0 = Release|x64
+		{C333B3F2-D66F-4C97-9E80-78AA5CF68451}.Release - PGO Generate|x64.ActiveCfg = Release|x64
+		{C333B3F2-D66F-4C97-9E80-78AA5CF68451}.Release - PGO Generate|x64.Build.0 = Release|x64
+		{C333B3F2-D66F-4C97-9E80-78AA5CF68451}.Release - PGO Optimize|x64.ActiveCfg = Release|x64
+		{C333B3F2-D66F-4C97-9E80-78AA5CF68451}.Release - PGO Optimize|x64.Build.0 = Release|x64
+		{C333B3F2-D66F-4C97-9E80-78AA5CF68451}.Release|x64.ActiveCfg = Release|x64
+		{C333B3F2-D66F-4C97-9E80-78AA5CF68451}.Release|x64.Build.0 = Release|x64
 		{D4AB7E36-6A11-4DCA-8CA0-9C7F55376E10}.Debug|x64.ActiveCfg = Debug|x64
 		{D4AB7E36-6A11-4DCA-8CA0-9C7F55376E10}.Debug|x64.Build.0 = Debug|x64
 		{D4AB7E36-6A11-4DCA-8CA0-9C7F55376E10}.PGO|x64.ActiveCfg = Release|x64

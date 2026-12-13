@@ -101,6 +101,8 @@ private:
 struct StatsData : OsdCounters
 {
     bool hasPlaybackCounters = false;
+    DisplayCountersV1 displayCounters;
+    OutputTotals OutputFrames() const { return DisplayTotals(queueDroppedFrames, repeatPresents, displayCounters); }
     bool enhancedLogging = false;
     OsdPlaybackSession::Phase playbackPhase = OsdPlaybackSession::Phase::Counting;
     uint64_t playbackSeconds = 0;

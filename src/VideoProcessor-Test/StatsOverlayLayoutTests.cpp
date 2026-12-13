@@ -6,6 +6,7 @@
 #include <vprenderer/StatsOverlayFrames.h>
 #include <thread>
 #include <numeric>
+#include <vprenderer/PassiveDisplayStatistics.h>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 namespace Tests
@@ -271,6 +272,114 @@ public:
         Assert::IsTrue(actualPixels == expectedPixels);
     }
 
+    using Intent = PassiveDisplayStatistics::OutputIntent;
+    using Meter = PassiveDisplayStatistics::Meter;
+    static Intent Frame(int64_t start)
+    {
+        return {123, 45, 1, 2, 3, start, start + 5, 59.95, false, true, 0, 0};
+    }
+    static PassiveDisplayProtocol::Message Present(int64_t start, int64_t screen)
+    {
+        PassiveDisplayProtocol::Message e{};
+        e.threadId = 45; e.address = 123; e.start = start + 2; e.screen = screen;
+        e.mode = 5; e.disposition = screen ? 1 : 2;
+        return e;
+    }
+
+    TEST_METHOD(ObservedOutputMatchesHoldsDiscardsAndExplicitRepeatsOnce)
+    {
+        Meter m;
+        auto frame = Frame(100);
+        Assert::IsTrue(m.SubmitIntent(frame));
+        m.ObserveEvent(Present(100, 140));
+        Assert::IsTrue(m.SubmitIntent(Frame(200)));
+        Assert::IsTrue(m.SubmitIntent(Frame(300)));
+        frame = Frame(400); frame.repeat = true;
+        frame.dxgiPrevious = 305; frame.dxgiRefreshes = 3;
+        Assert::IsTrue(m.SubmitIntent(frame));
+        m.Drain(420, 6000);
+        m.ObserveEvent(Present(300, 340));  // Arrives before the discard.
+        m.ObserveEvent(Present(200, 0));
+        m.ObserveEvent(Present(400, 640));
+        m.Drain(720, 6000);
+        auto d = m.Snapshot();
+        Assert::AreEqual(uint64_t(3), d.displayed);
+        Assert::AreEqual(uint64_t(1), d.discarded);
+        Assert::AreEqual(uint64_t(3), d.held);
+        Assert::AreEqual(uint64_t(2), d.dxgiHeld);
+        Assert::AreEqual(uint64_t(1), d.repeated);
+        Assert::AreEqual(uint64_t(0), d.gaps);
+        auto stats = Example(true);
+        stats.hasPlaybackCounters = true;
+        stats.displayCounters = d;
+        stats.queueDroppedFrames = 2;
+        stats.repeatPresents = 1;
+        auto rows = StatsOverlayWindow::BuildStatsRows(stats);
+        Assert::AreEqual(L"3 dropped, 4 repeated (partial)", Find(rows,L"Output frames:").value.c_str());
+        stats.displayCounters.fresh = true;
+        rows = StatsOverlayWindow::BuildStatsRows(stats);
+        Assert::AreEqual(L"3 dropped, 4 repeated", Find(rows,L"Output frames:").value.c_str());
+        VerifyNative(stats);
+        stats.displayCounters = {};
+        stats.displayCounters.dxgiIntervals = 1;
+        stats.displayCounters.dxgiHeld = 2;
+        rows = StatsOverlayWindow::BuildStatsRows(stats);
+        Assert::AreEqual(L"2 dropped, 3 repeated (partial)", Find(rows,L"Output frames:").value.c_str());
+    }
+
+    TEST_METHOD(DisplayResetRejectsLateEventsForeignChainsAndMissingEvidence)
+    {
+        Meter m;
+        m.SubmitIntent(Frame(100));
+        m.Drain(125,6000);
+        m.RequestReset(175);
+        m.ObserveEvent(Present(100,240));
+        m.SubmitIntent(Frame(200));
+        m.SubmitIntent(Frame(300));
+        m.SubmitIntent(Frame(400));
+        m.ObserveEvent(Present(200,340));
+        auto other = Present(300,440); ++other.address;
+        m.ObserveEvent(other);
+        m.ObserveEvent(Present(400,640));
+        m.Drain(13000,6000);
+        auto d = m.Snapshot();
+        Assert::AreEqual(uint64_t(2), d.displayed);
+        Assert::AreEqual(uint64_t(1), d.gaps);
+        Assert::AreEqual(uint64_t(0), d.held);
+        m.RequestReset(13001);
+        m.SubmitIntent(Frame(13100));
+        m.SubmitIntent(Frame(13200));
+        m.ObserveEvent(Present(13100,13140));
+        m.ObserveEvent(Present(13200,13240));
+        m.Drain(13300,6000);
+        d = m.Snapshot();
+        Assert::IsTrue(d.firstPresent == 13102 && d.lastPresent == 13202 && d.intervals == 1 && !d.gaps);
+    }
+
+    TEST_METHOD(ObserverOverloadModeAndRateChangesNeverGenerateRepeats)
+    {
+        Meter m;
+        bool full = false;
+        for (int i = 1; i <= 1024; ++i) full |= !m.SubmitIntent(Frame(i*100));
+        Assert::IsTrue(full);
+        m.Drain(102500,6000);
+        Assert::IsTrue(m.Snapshot().gaps > 0);
+        m.SubmitIntent(Frame(102600));
+        auto next = Frame(102700); next.outputEpoch++;
+        m.SubmitIntent(next);
+        auto different = Frame(102800); different.perRefresh = false;
+        m.SubmitIntent(different);
+        different = Frame(102900); different.perRefresh = false;
+        m.SubmitIntent(different);
+        m.ObserveEvent(Present(102600,102640));
+        m.ObserveEvent(Present(102700,102840));
+        m.ObserveEvent(Present(102800,103040));
+        m.ObserveEvent(Present(102900,103340));
+        m.Drain(103400,6000);
+        const auto d = m.Snapshot();
+        Assert::IsTrue(d.gaps > 1 && d.displayed == 4 && !d.held && !d.repeated);
+    }
+
     TEST_METHOD(PlaybackCountersResetTogetherWithoutResettingRawTelemetry)
     {
         auto raw = Example(true);
@@ -290,7 +399,7 @@ public:
         shown.Subtract(baseline);
         const auto rows = StatsOverlayWindow::BuildStatsRows(shown);
         Assert::AreEqual(L"0 captured, 0 missed", Find(rows, L"Input frames:").value.c_str());
-        Assert::AreEqual(L"0 dropped, 0 repeated", Find(rows, L"Output frames:").value.c_str());
+        Assert::AreEqual(L"0 dropped, 0 repeated (VP only)", Find(rows, L"Output frames:").value.c_str());
         Assert::AreEqual(L"0 overflow, 0 recovery", Find(rows, L"Drop detail:").value.c_str());
         Assert::AreEqual(L"0", Find(rows, L"Submit gaps:").value.c_str());
         Assert::AreEqual(uint64_t(0), shown.sceneDetectCorrectionRepeats);
@@ -303,7 +412,7 @@ public:
         shown.capturedDroppedFrames = 1;
         shown.Subtract(baseline);
         const auto windowed = StatsOverlayWindow::BuildStatsRows(shown);
-        Assert::AreEqual(L"3 dropped, 7 repeated", Find(windowed, L"Output frames:").value.c_str());
+        Assert::AreEqual(L"3 dropped, 7 repeated (VP only)", Find(windowed, L"Output frames:").value.c_str());
         Assert::AreEqual(uint64_t(3), shown.queueDroppedFrames);
         Assert::AreEqual(uint64_t(1), shown.capturedDroppedFrames);
         shown = raw;
@@ -327,7 +436,7 @@ public:
             stats.enhancedLogging = enhanced;
             const auto rows = StatsOverlayWindow::BuildStatsRows(stats);
             Assert::AreEqual(L"194274 captured, 3 missed", Find(rows, L"Input frames:").value.c_str());
-            Assert::AreEqual(L"9 dropped, 4 repeated", Find(rows, L"Output frames:").value.c_str());
+            Assert::AreEqual(L"9 dropped, 4 repeated (VP only)", Find(rows, L"Output frames:").value.c_str());
             if (enhanced)
             {
                 Assert::AreEqual(L"2 overflow, 5 recovery", Find(rows, L"Drop detail:").value.c_str());
@@ -355,7 +464,7 @@ public:
         stats.twoRefresh = 2;
         auto rows = StatsOverlayWindow::BuildStatsRows(stats);
         Assert::AreEqual(L"01:01:01", Find(rows, L"Stats elapsed:").value.c_str());
-        Assert::AreEqual(L"0 dropped, 0 repeated", Find(rows, L"Output frames:").value.c_str());
+        Assert::AreEqual(L"0 dropped, 0 repeated (VP only)", Find(rows, L"Output frames:").value.c_str());
         stats.queueDroppedFrames = 2;
         stats.repeatPresents = 5;
         stats.sceneDetectCorrectionRepeats = 1;
@@ -369,7 +478,7 @@ public:
                 Assert::IsTrue(std::none_of(rows.begin(), rows.end(), [](const auto& row) {
                     return row.label == L"2-refresh gaps:";
                 }));
-                Assert::AreEqual(L"2 dropped, 5 repeated", Find(rows, L"Output frames:").value.c_str());
+                Assert::AreEqual(L"2 dropped, 5 repeated (VP only)", Find(rows, L"Output frames:").value.c_str());
                 Assert::AreEqual(L"0 / 1", Find(rows, L"- Action D/R:").value.c_str());
                 VerifyNative(stats);
             }

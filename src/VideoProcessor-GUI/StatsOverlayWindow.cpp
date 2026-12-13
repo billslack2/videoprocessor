@@ -727,9 +727,11 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
     }
     add(L"Input frames:", formatCounter(L"%llu captured, %llu missed",
         stats.rendererCapturedFrames, stats.capturedDroppedFrames));
-    // Renderer submissions are independent of DXGI display statistics.
+    const auto output = stats.OutputFrames();
+    const wchar_t* scope = output.coverage == OutputTotals::Coverage::VP ? L" (VP only)" :
+        output.coverage == OutputTotals::Coverage::Partial ? L" (partial)" : L"";
     add(L"Output frames:", stats.hasPlaybackCounters
-        ? formatCounter(L"%llu dropped, %llu repeated", stats.queueDroppedFrames, stats.repeatPresents)
+        ? formatCounter(L"%llu dropped, %llu repeated%s", output.dropped, output.repeated, scope)
         : formatCounter(L"%llu dropped, repeats N/A", stats.queueDroppedFrames));
     if (stats.hasPlaybackCounters && stats.enhancedLogging)
     {

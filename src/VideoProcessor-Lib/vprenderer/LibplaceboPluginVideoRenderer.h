@@ -115,12 +115,14 @@ public:
 	// HDR luminance for the stats OSD, through the plugin's optional export.
 	// False when the plugin lacks it or has not rendered a frame yet.
 	bool GetPlaybackCounters(PlaybackCountersV1& counts) const;
+	bool GetDisplayCounters(DisplayCountersV1& counts, bool reset) const;
 	bool GetEstimatedPresentationDelay(double& leadMs, double& totalMs) const;
 	bool GetHdrStatus(RendererHdrStatus& status) const;
 
 private:
 	bool (__cdecl *m_getEstimatedDelay)(const IVideoRenderer*, double*, double*) = nullptr;
 	bool (__cdecl *m_getPlaybackCounters)(const IVideoRenderer*, PlaybackCountersV1*) = nullptr;
+	bool (__cdecl *m_getDisplayCounters)(const IVideoRenderer*, DisplayCountersV1*, bool) = nullptr;
 	IVideoRenderer* m_renderer = nullptr;
 	void (__cdecl *m_destroyRenderer)(IVideoRenderer*) = nullptr;
 	uint32_t (__cdecl *m_startupReadiness)(IVideoRenderer*, StartupPresentation::SnapshotV1*) = nullptr;

@@ -8,6 +8,7 @@
 #include "OutputFrameStamp.h"
 
 #include "LibplaceboVideoRenderer.h"
+#include "PassiveDisplayObserver.h"
 #include "AnalysisPerformanceWindow.h"
 #include "FrameCriticalPathProbe.h"
 #include "OutputCorrelationTrace.h"
@@ -4691,6 +4692,8 @@ struct LibplaceboVideoRenderer::Impl
     // Lifetime counters are sampled without taking the render lock. An OSD
     // reset changes only the host's baseline, never these or the log windows.
     std::atomic<uint64_t> longSubmissions{0}, twoRefresh{0}, repeatPresents{0};
+    PassiveDisplayObserver displayObserver;
+    double observerSourceHz = 0.0;
     std::atomic<bool> flipReporting{false}, flipStatsAvailable{false};
     struct FlipWindow {
         uint64_t generation=0, epoch=0, start=0, lastSource=0;
@@ -22046,6 +22049,7 @@ releaseDriftBaseRetention =
                     }
                 }
             }
+            observerSourceHz = nominalSourceRateHz > 0.0 ? nominalSourceRateHz : captureRateHz;
             const AlphaDxgiPresentationSample sample = ObservePresent(record, sourceRepeat, stages, captureRateHz);
             LogFrameStamp(stamp,record);
             if (AnalysisDiagnosticTrace::FramesActive())
@@ -22975,6 +22979,20 @@ releaseDriftBaseRetention =
         presentationTelemetry.RecordSubmission(record);
         presentationTelemetry.Observe(sample);
         ObserveFlip(record, sample, previousDisplay, nativeSwapchain.p, stages, sourceHz);
+        // Use the existing submission and qualified DXGI sample. No additional
+        // device calls, queries, allocation, logging or waits on this path.
+        const auto& shown = presentationTelemetry.DisplayedFrame();
+        const auto chain = vpOwnedSwapchain ? static_cast<IDXGISwapChain*>(vpOwnedSwapchain.p) : nativeSwapchain.p;
+        const double hz = sample.expectedDisplayHz;
+        // True refresh-paced output includes Smooth Motion's generated frames.
+        // With intentionally unmatched rates there is no one-refresh contract.
+        const bool perRefresh = hz >= 10.0 && hz <= 500.0 &&
+            (record.temporalActive || (observerSourceHz > 0.0 &&
+                std::abs(hz - observerSourceHz) <= 0.005 * hz));
+        displayObserver.Submit({reinterpret_cast<uintptr_t>(chain), GetCurrentThreadId(),
+            record.generation, displayCadenceOutputEpoch, record.presentationEpoch,
+            record.submitQpc, record.swapEndQpc, hz, outputKind == SourceRepeatKind::CadenceRepeat,
+            perRefresh, previousDisplay.swapEndQpc, shown.RefreshesSince(previousDisplay, record.swapEndQpc)});
         {
             // FinishPacing can move ReadyAt past the actual waitable wake.
             // Only an unmodified, successful wait can supply phase.
@@ -23842,6 +23860,7 @@ void LibplaceboVideoRenderer::Build()
 	// driver for seconds. Build only captures an immutable construction request;
 	// RenderLoop performs the actual initialization on its own thread.
 	m_impl.reset(new Impl());
+    m_impl->displayObserver.Start();
     m_impl->barWorkerStarted = m_impl->barWorker.StartBeforePlayback();
     DebugLog::Log("VP early upload: configured_depth=%u",m_impl->earlyDepth);
     if (m_impl->preparation.cropHandoff)
@@ -25380,6 +25399,13 @@ bool LibplaceboVideoRenderer::GetPlaybackCounters(PlaybackCountersV1& counts) co
     counts.repeatPresents = m_impl->repeatPresents.load(std::memory_order_relaxed);
     counts.flipActive = m_impl->flipReporting.load(std::memory_order_relaxed);
     counts.statsAvailable = m_impl->flipStatsAvailable.load(std::memory_order_relaxed);
+    return true;
+}
+
+bool LibplaceboVideoRenderer::GetDisplayCounters(DisplayCountersV1& counts, bool reset) const
+{
+    if (!m_impl) return false;
+    counts = m_impl->displayObserver.Snapshot(reset);
     return true;
 }
 

@@ -35,6 +35,7 @@ namespace
 		VideoProcessorLibplaceboGetStartupReadinessFn startupReadiness = nullptr;
 		GetEstimatedDelayFn getEstimatedDelay = nullptr;
 		GetPlaybackCountersFn getPlaybackCounters = nullptr;
+		GetDisplayCountersFn getDisplayCounters = nullptr;
 		VideoProcessorLibplaceboGetHdrStatusFn getHdrStatus = nullptr; // optional
 	};
 
@@ -149,6 +150,8 @@ namespace
 			GetProcAddress(result.module, VP_ESTIMATED_DELAY_EXPORT));
 		result.getPlaybackCounters = reinterpret_cast<GetPlaybackCountersFn>(
 			GetProcAddress(result.module, VP_PLAYBACK_COUNTERS_EXPORT));
+		result.getDisplayCounters = reinterpret_cast<GetDisplayCountersFn>(
+			GetProcAddress(result.module, VP_DISPLAY_COUNTERS_EXPORT));
 		result.getHdrStatus = reinterpret_cast<VideoProcessorLibplaceboGetHdrStatusFn>(
 			GetProcAddress(result.module, VP_LIBPLACEBO_HDR_STATUS_EXPORT));
 
@@ -242,6 +245,7 @@ LibplaceboPluginVideoRenderer::LibplaceboPluginVideoRenderer(
 	m_startupReadiness = plugin.startupReadiness;
 	m_getEstimatedDelay = plugin.getEstimatedDelay;
 	m_getPlaybackCounters = plugin.getPlaybackCounters;
+	m_getDisplayCounters = plugin.getDisplayCounters;
 	m_getHdrStatus = plugin.getHdrStatus;
     activeDiagnosticProducers.fetch_add(1, std::memory_order_relaxed);
     AnalysisDiagnosticTrace::Instance().SetProducerAvailable(true,true);
@@ -619,6 +623,12 @@ bool LibplaceboPluginVideoRenderer::GetPlaybackCounters(PlaybackCountersV1& coun
 {
     counts = {};
     return m_getPlaybackCounters && m_getPlaybackCounters(m_renderer, &counts);
+}
+
+bool LibplaceboPluginVideoRenderer::GetDisplayCounters(DisplayCountersV1& counts, bool reset) const
+{
+    counts = {};
+    return m_getDisplayCounters && m_getDisplayCounters(m_renderer, &counts, reset);
 }
 
 bool LibplaceboPluginVideoRenderer::GetHdrStatus(RendererHdrStatus& status) const

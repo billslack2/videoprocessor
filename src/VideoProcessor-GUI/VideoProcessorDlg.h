@@ -1056,6 +1056,7 @@ protected:
 	void ClearRendererCombo();
 	void UpdateStatsOverlay(bool resetCounters = false);
 	OsdCounters m_statsBaseline;
+	uint64_t m_lastDisplayCountLogTick = 0;
 	OsdPlaybackSession m_osdPlaybackSession;
 	void PollAspectRatioOsd();
 	void LogMadVRPostStallResetDiagnostics(const StatsData& stats,
