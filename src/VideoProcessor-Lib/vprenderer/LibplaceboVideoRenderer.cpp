@@ -28094,7 +28094,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 		uint32_t cadencePresentId = 0;
 		double cadenceDeadlineSeconds = 0.0;
 		bool prefillReleased = false;
-        bool freshStart = false;
+        bool freshStart = false, liveReprime = false;
         size_t startupRetired = 0;
         uint64_t startupGeneration = 0;
         double startupOldestMs = -1, startupSelectedMs = -1;
@@ -28415,6 +28415,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 			if (m_startupPrefillPending)
 			{
 				prefillTarget = QueueAdmissionDepthLocked(&freshStart);
+                liveReprime = m_reprimeLiveOutput;
                 if (m_frameQueue.front().callbackQpc > 0)
                     startupSelectedMs = DxgiFlipQueue::Ms(PerformanceCounterNow() - m_frameQueue.front().callbackQpc);
 				m_transferStock = prefillTarget;
@@ -28613,13 +28614,13 @@ void LibplaceboVideoRenderer::RenderLoop()
 		if (prefillReleased)
 		{
 			DebugLog::Log(
-				"Alpha queue startup prefill released: generation=%llu depth=%zu target=%zu source_target=%zu verified_flip_depth=%u fresh_start=%d source=%llu callback_age_ms=%.3f startup_retired=%zu prior_age_ms=%.3f",
+				"Alpha queue startup prefill released: generation=%llu depth=%zu target=%zu source_target=%zu verified_flip_depth=%u fresh_start=%d source=%llu callback_age_ms=%.3f startup_retired=%zu prior_age_ms=%.3f live_reprime=%d",
 				static_cast<unsigned long long>(frameGeneration),
 				prefillDepth,
 				prefillTarget, desiredQueueDepth, m_impl->flipQueue.Depth(),
                 int(freshStart), sourceSequence, startupSelectedMs,
                 startupGeneration == frameGeneration ? startupRetired : size_t(0),
-                startupGeneration == frameGeneration ? startupOldestMs : -1.0);
+                startupGeneration == frameGeneration ? startupOldestMs : -1.0, int(liveReprime));
 		}
 		if (depthSummaryReady)
 		{
@@ -29778,6 +29779,7 @@ void LibplaceboVideoRenderer::BeginQueueGeneration(
 		m_activePictureTimeline.Reset(m_queueGeneration);
 		m_overflowLoggedGeneration = 0;
 		m_startupPrefillPending = true;
+        m_reprimeLiveOutput = !clearStopRequest && m_hasPresentedLiveFrame.load(std::memory_order_acquire);
 		m_transferStock = 0;
 		m_reserveSettlement = {};
         m_reserveCoverUntil.store(m_impl && m_impl->settleReserve.load() ?
@@ -29931,7 +29933,7 @@ size_t LibplaceboVideoRenderer::QueueAdmissionDepthLocked(bool* freshStart) cons
     if (AlphaQueuePolicy::FreshStartEligible(steady, m_sourcePreroll, slots, m_frameQueueMaxSize,
             future, mode->RefreshRateHz(), protect)) {
         if (freshStart) *freshStart = true;
-        return steady + 2;
+        return AlphaQueuePolicy::FreshStartStock(steady, m_reprimeLiveOutput);
     }
     return AlphaQueuePolicy::StartupStockForPreview(steady, m_sourcePreroll, slots,
         m_frameQueueMaxSize, future, m_impl->overlapStartup.load(std::memory_order_acquire));

@@ -59,14 +59,14 @@ public:
     // UI thread, including the ordinary one-second update while the OSD is hidden.
     // True requests a snapshot of all raw counters for the new display baseline.
     bool Update(uint64_t now, bool inputActive, bool presentedLiveFrame,
-        uint64_t signalGeneration, bool manualReset)
+        uint64_t signalGeneration, bool manualReset, bool awaitingReveal = false)
     {
         if (!inputActive || signalGeneration != m_signalGeneration)
             Restart();
         m_signalGeneration = signalGeneration;
         if (!inputActive)
             return false;
-        if (m_phase != Phase::Counting && !presentedLiveFrame)
+        if (m_phase != Phase::Counting && (!presentedLiveFrame || awaitingReveal))
         {
             Restart();
             return false;

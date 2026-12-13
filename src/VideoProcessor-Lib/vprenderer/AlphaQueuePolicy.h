@@ -158,6 +158,15 @@ namespace AlphaQueuePolicy
             lookahead <= reserve && reserve < capacity && capacity - reserve >= slots;
     }
 
+    // The initial Present on a new swapchain consumes a refresh during
+    // initialization. On a live re-prime the same chain can accept that
+    // picture immediately. Restore one source of stock only at that boundary,
+    // within the original startup cap. Steady admission is unchanged.
+    inline size_t FreshStartStock(size_t reserve, bool reuseLiveOutput)
+    {
+        return reserve + (reuseLiveOutput ? 3 : 2);
+    }
+
     // Called only before the first preview in a new generation. Don't use
     // a wall-clock delay to make a frame stale. Require both a complete
     // newer window and proof that the old head has outlived the target.

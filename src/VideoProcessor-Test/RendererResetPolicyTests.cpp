@@ -112,6 +112,18 @@ namespace Tests
 	TEST_CLASS(RendererResetPolicyTests)
 	{
 	public:
+        TEST_METHOD(OnlyOutputTransitionsResetPlaybackStatistics)
+        {
+            for(auto reason : {RendererResetReason::PostRendererStart, RendererResetReason::HostTransition,
+                RendererResetReason::RendererSwitch, RendererResetReason::RefreshTransition,
+                RendererResetReason::DisplayTransition})
+                Assert::IsTrue(RestartsPlaybackStatistics(reason));
+            for(auto reason : {RendererResetReason::QueuePressure, RendererResetReason::QueueCapacity,
+                RendererResetReason::LivenessRecovery, RendererResetReason::SourceGapRecovery,
+                RendererResetReason::ProfileChange, RendererResetReason::Resize, RendererResetReason::Manual})
+                Assert::IsFalse(RestartsPlaybackStatistics(reason));
+        }
+
         TEST_METHOD(PicturePlacementOnlyUpdateRejectsMixedDetectorAndPendingIntent)
         {
             using S=SubtitleUpdateSettingsFixture; S before,after;

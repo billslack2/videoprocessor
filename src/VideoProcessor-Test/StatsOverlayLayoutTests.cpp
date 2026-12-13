@@ -188,6 +188,22 @@ public:
         Assert::IsTrue(session.CurrentPhase() == Phase::WarmingUp);
     }
 
+    TEST_METHOD(PlaybackWarmupStartsAtFinalRevealAfterDelayedOutputReset)
+    {
+        OsdPlaybackSession session;
+        Assert::IsFalse(session.Update(1000,true,true,4,false,true));
+        Assert::IsFalse(session.Update(7000,true,true,4,false,true));
+        Assert::IsFalse(session.Update(8000,true,true,4,false,false));
+        Assert::IsTrue(session.Update(13000,true,true,4,false,false));
+        Assert::IsFalse(session.Update(14000,true,true,4,false,true));
+        Assert::AreEqual(uint64_t(1),session.ElapsedSeconds(14000));
+        session.Restart();
+        Assert::IsFalse(session.Update(15000,true,true,4,false,true));
+        Assert::IsFalse(session.Update(17000,true,true,4,false,false));
+        Assert::IsFalse(session.Update(21999,true,true,4,false,false));
+        Assert::IsTrue(session.Update(22000,true,true,4,false,false));
+    }
+
     TEST_METHOD(PlaybackStatsHiddenAtWarmupBoundaryExcludeOnlyEarlierEvents)
     {
         OsdPlaybackSession session;

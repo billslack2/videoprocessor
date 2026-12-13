@@ -10318,6 +10318,9 @@ void CVideoProcessorDlg::PumpRendererResetMailbox()
 					RendererTransitionState::AwaitingFrame :
 				m_rendererTransitionModel.State() ==
 					RendererTransitionState::FailedCovered);
+        if (currentSuccess && modelAccepted && !m_activeRendererIsDirectShow &&
+            RestartsPlaybackStatistics(completion.request.reason))
+            m_osdPlaybackSession.Restart();
 		const bool expectedLifecycleCancellation = !currentSuccess &&
 			completion.failure == "renderer selection is no longer usable" &&
 			(completion.staleGeneration || !m_videoRenderer ||
@@ -16812,7 +16815,8 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 	const bool presentedLiveFrame = cadenceCaptureActive && m_videoRenderer &&
 		m_videoRenderer->HasPresentedLiveFrame();
 	const bool snapshotBaseline = m_osdPlaybackSession.Update(statsTick, cadenceCaptureActive, presentedLiveFrame,
-		m_captureDevice ? m_captureDevice->InputSignalGeneration() : 0, resetCounters);
+		m_captureDevice ? m_captureDevice->InputSignalGeneration() : 0, resetCounters,
+        !m_activeRendererIsDirectShow && m_rendererFirstFrameRevealPendingGeneration != 0);
 	if (!nativeOverlay && !nativeSweepBanner && !snapshotBaseline)
 		return;
 

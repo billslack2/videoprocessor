@@ -631,6 +631,22 @@ namespace Tests
             Assert::IsFalse(FreshStartEligible(4,4,3,6,4,60,true));
         }
 
+        TEST_METHOD(ReprimeChangesOnlyFirstReleaseAndPreservesSteadyReserve)
+        {
+            using namespace AlphaQueuePolicy;
+            for (size_t reserve=2;reserve<=8;++reserve) {
+                const size_t cap=reserve+3;
+                for (bool reuse : {false,true}) {
+                    const auto start=FreshStartStock(reserve,reuse);
+                    Assert::IsTrue(start<=StartupStock(reserve,reserve,3,cap));
+                    Assert::AreEqual(reserve+(reuse?3u:2u),start);
+                    Assert::IsFalse(CanDequeue(start-1,start,true,true));
+                    Assert::IsTrue(CanDequeue(start,start,true,false));
+                    Assert::AreEqual(reserve+1,AdmissionDepth(reserve,cap,3,true));
+                }
+            }
+        }
+
         TEST_METHOD(StartupRetiresOnlyAProvenStalePrefixBeforeFirstPreview)
         {
             struct Sample {

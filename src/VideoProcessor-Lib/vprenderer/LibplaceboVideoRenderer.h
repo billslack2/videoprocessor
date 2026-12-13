@@ -313,6 +313,7 @@ private:
 	uint64_t m_queueGeneration = 0;
 	uint64_t m_overflowLoggedGeneration = 0;
 	bool m_startupPrefillPending = false;
+    bool m_reprimeLiveOutput = false; // sampled under m_queueMutex at generation start
 	int64_t m_queueDepthWindowStartNs = 0;
 	size_t m_queueDepthWindowMin = 0;
 	size_t m_queueDepthWindowMax = 0;
