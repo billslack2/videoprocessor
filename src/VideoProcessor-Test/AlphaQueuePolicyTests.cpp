@@ -11,6 +11,8 @@
 #include <limits>
 #include <deque>
 
+#pragma comment(lib,"d3d11.lib")
+
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
 namespace Tests
@@ -18,6 +20,87 @@ namespace Tests
 	TEST_CLASS(AlphaQueuePolicyTests)
 	{
 	public:
+        TEST_METHOD(PlanarDrawRetryIsSingleUseAndRequiresTheExactCurrentPayload)
+        {
+            using Stage=D3D11PlanarStage;
+            const auto data=std::make_shared<std::array<uint8_t,256>>();
+            const Stage::Source head{1,10,data,data->data(),data->size()};
+            const Stage::Source next{1,11,data,data->data(),data->size()};
+            unsigned offers=0;
+            const auto offer=[&](const Stage::Source& src) { ++offers; return src.Same(next); };
+            Stage::Retry retry{head,next};
+            Assert::IsTrue(retry.Consume(head,offer));
+            Assert::IsFalse(retry.Consume(head,offer));
+            for (int i=0;i<7;++i) {
+                auto current=head;
+                Stage::Retry invalid{head,next};
+                if (i==0) ++current.generation;
+                if (i==1) ++current.sequence;
+                if (i==2) current.owner=std::make_shared<int>(7);
+                if (i==3) ++current.pixels;
+                if (i==4) --current.bytes;
+                if (i==5) ++invalid.next.generation;
+                if (i==6) ++invalid.next.sequence;
+                Assert::IsFalse(invalid.Consume(current,offer));
+                Assert::IsFalse(invalid.Consume(head,offer));
+            }
+            Assert::IsTrue(offers==1);
+        }
+
+        TEST_METHOD(PlanarRetryStopsOnMissingOrRejectedInput)
+        {
+            using Stage=D3D11PlanarStage;
+            Stage stage;
+            const auto data=std::make_shared<std::array<uint8_t,64>>();
+            const Stage::Source head{1,10,data,data->data(),data->size()};
+            const Stage::Source next{1,11,data,data->data(),data->size()};
+            Assert::IsTrue(stage.Advance({}, {},false));
+            Assert::IsFalse(stage.Advance({}, {},true));
+            Assert::IsTrue(stage.Advance(head, {},false));
+            Assert::IsFalse(stage.Advance(head, {},true));
+            Assert::IsFalse(stage.Advance(head,next,false)); // no live device
+            Assert::IsTrue(stage.stats.missingHead==2 && stage.stats.missingNext==2);
+            Assert::IsTrue(stage.stats.offered==0 && stage.stats.retries==2);
+        }
+
+        TEST_METHOD(PlanarWorkerIssuesExactSourceAndHandsOffOnceWithOrderedTiming)
+        {
+            using Stage=D3D11PlanarStage;
+            Microsoft::WRL::ComPtr<ID3D11Device> device;
+            Assert::IsTrue(SUCCEEDED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,
+                nullptr,0,D3D11_SDK_VERSION,device.GetAddressOf(),nullptr,nullptr)));
+            Stage stage;
+            Assert::IsTrue(stage.Start(device.Get(),16,8,8));
+            const auto data=std::make_shared<std::array<uint8_t,512>>();
+            const Stage::Source first{2,90,data,data->data(),data->size()};
+            const Stage::Source head{2,91,data,data->data(),data->size()};
+            const Stage::Source next{2,92,data,data->data(),data->size()};
+            Assert::IsFalse(stage.Advance(first,head,false));
+            Assert::IsFalse(stage.Advance(first,head,true));
+            Assert::IsTrue(stage.stats.offered==1);
+            const auto issue=[&](const Stage::Source& src) {
+                const auto deadline=GetTickCount64()+2000;
+                while (!stage.Issue(src)) {
+                    Assert::IsTrue(GetTickCount64()<deadline);
+                    Sleep(1); // test harness only
+                }
+                const auto t=stage.Describe(src);
+                Assert::IsTrue(t.offer>0 && t.offer<=t.wake && t.wake<=t.ready && t.ready<=t.issue);
+                return t.pass;
+            };
+            Assert::AreEqual("early",issue(head));
+            Stage::Retry retry{head,next};
+            stage.FinishHandoff(head,retry);
+            stage.FinishHandoff(head,retry);
+            Assert::IsTrue(stage.Resident(head) && !stage.Resident(next));
+            Assert::IsTrue(stage.stats.lateAttempts==1 && stage.stats.lateOffers==1);
+            Assert::AreEqual("draw",issue(next));
+            Assert::IsTrue(stage.stats.copied==2 && stage.stats.stale==0 && stage.stats.offered==2);
+            stage.Stop();
+            Assert::IsFalse(stage.Resident(next));
+            Assert::IsTrue(stage.Describe(next).offer==0);
+        }
+
         TEST_METHOD(PlanarMapSkipsBusyPairAndRotatesFromTheSuccessfulOne)
         {
             using Stage=D3D11PlanarStage;

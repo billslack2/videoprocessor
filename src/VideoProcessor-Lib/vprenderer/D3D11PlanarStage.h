@@ -5,7 +5,7 @@
 #include <wrl/client.h>
 #include <array>
 #include <atomic>
-#include <chrono>
+#include "DxgiFlipQueue.h"
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -16,7 +16,6 @@
 // Each reusable staging pair is mapped without waiting for previous GPU reads.
 class D3D11PlanarStage {
     using Texture = Microsoft::WRL::ComPtr<ID3D11Texture2D>;
-    using Clock = std::chrono::steady_clock;
     struct Pair {
         Texture plane[2];
         D3D11_MAPPED_SUBRESOURCE mapped[2]{};
@@ -51,8 +50,35 @@ public:
     struct Counters {
         uint64_t offered=0, copied=0, stale=0, busy=0, mapMiss=0, failures=0;
         uint64_t busyPairs=0, alternate=0, retries=0, retryOffered=0, beforeSlot=0, afterSlot=0;
-        double workerPeakMs=0;
+        uint64_t lockMiss=0, headBefore=0, headAfter=0, missingHead=0, missingNext=0;
+        uint64_t lateAttempts=0, lateOffers=0;
+        uint64_t peakGeneration=0, peakSequence=0;
+        int64_t peakOffer=0, peakWake=0, peakReady=0;
+        uint64_t staleGeneration=0, staleSequence=0;
+        int64_t staleOffer=0, staleWake=0, staleReady=0;
+        double workerPeakMs=0, wakePeakMs=0, readyPeakMs=0, waitPeakMs=0, latePeakMs=0;
     } stats;
+
+    struct Timing {
+        int64_t offer=0, wake=0, ready=0, issue=0;
+        const char* first="none";
+        const char* last="none";
+        const char* pass="none";
+    };
+
+    // A retry belongs to one render-loop iteration. Never keep a successor
+    // across a skip, a replacement of the converted buffer or a source reset.
+    struct Retry {
+        Source head{}, next{};
+        template<class Offer>
+        bool Consume(const Source& current, Offer offer) {
+            const bool valid=head.Same(current) && next.owner && next.generation==current.generation &&
+                next.sequence && next.sequence==current.sequence+1;
+            head={};
+            Source candidate=std::move(next);
+            return valid && offer(candidate);
+        }
+    };
 
     D3D11PlanarStage() = default;
     D3D11PlanarStage(const D3D11PlanarStage&) = delete;
@@ -106,7 +132,7 @@ public:
         if (mapped) Unmap();
         state.store(State::Idle);
         pending={}; resident={};
-        declined={}; cursor=0; stats={};
+        declined={}; cursor=0; stats={}; job={}; issued={};
         for (auto& p : pool) for (auto& t : p.plane) t.Reset();
         for (auto& t : output) t.Reset();
         context.Reset();
@@ -121,22 +147,26 @@ public:
 
     // Render thread only. Issue the head first. If the worker is still
     // writing it, do not let an intervening Ready transition discard it.
-    // Return true for one fresh snapshot after the existing DXGI wait.
+    // True requests the next bounded opportunity. A hard failure, an
+    // existing offer or a successful handoff always ends the attempts.
     bool Advance(const Source& head, const Source& next, bool afterSlot) {
         if (afterSlot) ++stats.retries;
         if (head.owner && !Resident(head) && Issue(head)) {
             if (afterSlot) ++stats.afterSlot;
             else ++stats.beforeSlot;
         }
-        if (!next.owner) return !afterSlot;
+        if (!head.owner) { ++stats.missingHead; return !afterSlot; }
+        if (!next.owner) { ++stats.missingNext; return !afterSlot; }
         if (pending.Same(next) || Resident(next)) return false;
         if (pending.Same(head)) {
-            Decline(next,"worker_busy");
-            return !afterSlot;
+            if (afterSlot) ++stats.headAfter;
+            else ++stats.headBefore;
+            Decline(next,"head_pending");
+            return true;
         }
-        const auto result=TryOffer(next);
+        const auto result=TryOffer(next,afterSlot ? "slot" : "early");
         if (afterSlot && result==OfferResult::Submitted) ++stats.retryOffered;
-        return !afterSlot && result==OfferResult::Busy;
+        return result==OfferResult::Busy;
     }
 
     // Diagnostic only. An unready job can finish between Issue and this
@@ -146,13 +176,37 @@ public:
         return Declined(src);
     }
 
-    // Only offer a successor after checking the current head. If presentation
-    // has moved past an optional job, its completed bytes can be discarded.
-    bool Offer(const Source& next) { return TryOffer(next)==OfferResult::Submitted; }
+    // Called only after Issue(current) succeeds. The resident output cannot
+    // be overwritten by this offer. Only the CPU staging pair is handed off.
+    void FinishHandoff(const Source& current, Retry& retry) {
+        if (!Resident(current)) return;
+        retry.Consume(current,[&](const Source& next) {
+            if (pending.Same(next) || Resident(next)) return false;
+            ++stats.lateAttempts;
+            const auto start=DxgiFlipQueue::Now();
+            const bool accepted=TryOffer(next,"draw")==OfferResult::Submitted;
+            const auto ms=DxgiFlipQueue::Ms(DxgiFlipQueue::Now()-start);
+            if (ms>stats.latePeakMs) stats.latePeakMs=ms;
+            if (accepted) ++stats.lateOffers;
+            return accepted;
+        });
+    }
+
+    Timing Describe(const Source& src) const {
+        if (Resident(src)) return issued;
+        Timing info{};
+        // Worker-owned wake/ready fields are unreadable until Ready.
+        if (pending.Same(src)) {
+            info.offer=job.offer;
+            info.pass=job.pass;
+        }
+        if (const auto* m=FindMiss(src)) { info.first=m->first; info.last=m->last; }
+        return info;
+    }
 
 private:
     enum class OfferResult { Submitted, Busy, Rejected };
-    OfferResult TryOffer(const Source& next) {
+    OfferResult TryOffer(const Source& next, const char* pass) {
         if (!Active() || !next.owner || !next.pixels || !next.generation || !next.sequence ||
             next.bytes < size_t(rowBytes)*(rows[0]+rows[1]) || Resident(next)) return OfferResult::Rejected;
         const auto s=state.load(std::memory_order_acquire);
@@ -163,6 +217,11 @@ private:
         }
         if (s==State::Ready) {
             if (pending.Same(next)) return OfferResult::Rejected;
+            stats.staleGeneration=pending.generation;
+            stats.staleSequence=pending.sequence;
+            stats.staleOffer=job.offer;
+            stats.staleWake=job.wake;
+            stats.staleReady=job.ready;
             Unmap();
             pending={};
             ++stats.stale;
@@ -197,6 +256,10 @@ private:
             return OfferResult::Rejected;
         }
         pending=next;
+        job={};
+        if (const auto* m=FindMiss(next)) { job.first=m->first; job.last=m->last; }
+        job.pass=pass;
+        job.offer=DxgiFlipQueue::Now();
         state.store(State::Writing,std::memory_order_release);
         ++stats.offered;
         SetEvent(wake);
@@ -209,6 +272,10 @@ public:
     bool Issue(const Source& src) {
         if (Resident(src)) return true;
         if (state.load(std::memory_order_acquire)!=State::Ready || !pending.Same(src)) return false;
+        issued=job;
+        issued.issue=DxgiFlipQueue::Now();
+        const double wait=DxgiFlipQueue::Ms(issued.issue-issued.ready);
+        if (wait>stats.waitPeakMs) stats.waitPeakMs=wait;
         Pair* pair=mapped;
         Unmap();
         for (int i=0; i<2; ++i) context->CopyResource(output[i].Get(),pair->plane[i].Get());
@@ -221,7 +288,21 @@ public:
 private:
     void Unmap() {
         for (auto& plane : mapped->plane) context->Unmap(plane.Get(),0);
-        if (workerMs>stats.workerPeakMs) stats.workerPeakMs=workerMs;
+        if (job.ready) {
+            const double wakeMs=DxgiFlipQueue::Ms(job.wake-job.offer);
+            const double copyMs=DxgiFlipQueue::Ms(job.ready-job.wake);
+            const double totalMs=DxgiFlipQueue::Ms(job.ready-job.offer);
+            if (wakeMs>stats.wakePeakMs) stats.wakePeakMs=wakeMs;
+            if (copyMs>stats.workerPeakMs) stats.workerPeakMs=copyMs;
+            if (totalMs>stats.readyPeakMs) {
+                stats.readyPeakMs=totalMs;
+                stats.peakGeneration=pending.generation;
+                stats.peakSequence=pending.sequence;
+                stats.peakOffer=job.offer;
+                stats.peakWake=job.wake;
+                stats.peakReady=job.ready;
+            }
+        }
         mapped=nullptr;
     }
 
@@ -229,7 +310,7 @@ private:
         while (WaitForSingleObject(wake,INFINITE)==WAIT_OBJECT_0) {
             if (quitting.load()) return;
             if (state.load(std::memory_order_acquire)!=State::Writing) continue;
-            const auto start=Clock::now();
+            job.wake=DxgiFlipQueue::Now();
             const uint8_t* src=pending.pixels;
             for (int i=0; i<2; ++i) {
                 const auto& dest=mapped->mapped[i];
@@ -248,7 +329,7 @@ private:
             }
             // Publish writes to mapping memory before another thread unmaps it.
             std::atomic_thread_fence(std::memory_order_seq_cst);
-            workerMs=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+            job.ready=DxgiFlipQueue::Now();
             state.store(State::Ready,std::memory_order_release);
         }
     }
@@ -258,16 +339,23 @@ private:
     struct Miss {
         uint64_t generation=0, sequence=0;
         std::weak_ptr<const void> owner;
-        const char* reason=nullptr;
+        const char* first=nullptr;
+        const char* last=nullptr;
     };
     std::array<Miss,2> declined{};
     void Decline(const Source& src, const char* reason) {
-        declined[src.sequence%declined.size()]={src.generation,src.sequence,src.owner,reason};
+        auto& miss=declined[src.sequence%declined.size()];
+        if (FindMiss(src)) miss.last=reason;
+        else miss={src.generation,src.sequence,src.owner,reason,reason};
+    }
+    const Miss* FindMiss(const Source& src) const {
+        const auto& miss=declined[src.sequence%declined.size()];
+        return miss.last && miss.generation==src.generation && miss.sequence==src.sequence &&
+            miss.owner.lock()==src.owner ? &miss : nullptr;
     }
     const char* Declined(const Source& src) const {
-        const auto& miss=declined[src.sequence%declined.size()];
-        return miss.reason && miss.generation==src.generation && miss.sequence==src.sequence &&
-            miss.owner.lock()==src.owner ? miss.reason : "unoffered";
+        const auto* m=FindMiss(src);
+        return m ? m->last : "unoffered";
     }
     std::array<Pair,PoolSize> pool{};
     size_t cursor=0;
@@ -281,5 +369,5 @@ private:
     HANDLE wake=nullptr;
     std::atomic<State> state{State::Idle};
     std::atomic<bool> quitting{false};
-    double workerMs=0;
+    Timing job{}, issued{};
 };

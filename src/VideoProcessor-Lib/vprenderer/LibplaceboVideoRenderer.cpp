@@ -4638,6 +4638,8 @@ private:
 };
 
 
+struct LibplaceboVideoRenderer::TransferSnapshot : D3D11PlanarStage::Retry {};
+
 struct LibplaceboVideoRenderer::Impl
 {
 	SceneDetector sceneDetector;
@@ -5101,6 +5103,27 @@ struct LibplaceboVideoRenderer::Impl
     EarlyPlanarUploads::Entry stagedPlanes{};
     double transferPeakMs=0;
     ULONGLONG transferReportAt=0;
+    // Render-thread only, diagnostic metadata. Report the actual slowest
+    // source rather than adding peaks from unrelated frames. Bound incident
+    // detail separately so a burst of slow frames cannot flood the log.
+    struct Preparation {
+        uint64_t generation=0, source=0;
+        int64_t submit=0, check=0;
+        D3D11PlanarStage::Timing job{};
+        const char* miss="none";
+        bool osdChanged=false;
+        double total=0, gap=0, render=0, initial=0, signal=0, upload=0;
+        double picture=0, acquire=0, layout=0, overlays=0, finalSetup=0;
+
+        void Log(const char* kind) const {
+            DebugLog::Log("VP preparation %s: generation=%llu source=%llu submit_qpc=%lld gap_ms=%.3f preparation_ms=%.3f render_ms=%.3f"
+                " initial_ms=%.3f signal_in_initial_ms=%.3f upload_ms=%.3f picture_ms=%.3f target_ms=%.3f layout_ms=%.3f overlays_ms=%.3f final_setup_ms=%.3f osd_changed=%d"
+                " transfer_reason=%s first_decline=%s last_decline=%s offer_pass=%s offer_qpc=%lld wake_qpc=%lld ready_qpc=%lld issue_qpc=%lld check_qpc=%lld",
+                kind,generation,source,submit,gap,total,render,initial,signal,upload,picture,acquire,layout,overlays,finalSetup,int(osdChanged),
+                miss,job.first,job.last,job.pass,job.offer,job.wake,job.ready,job.issue,check);
+        }
+    } preparationPeak;
+    unsigned detailCount=0, suppressedDetails=0;
 
     void InitializeTransfer(const VideoState& state, VideoConversionOverride conversion)
     {
@@ -5148,12 +5171,23 @@ struct LibplaceboVideoRenderer::Impl
         const auto now=GetTickCount64();
         if (now<transferReportAt) return;
         transferReportAt=now+5000;
+        if (preparationPeak.source) preparationPeak.Log("peak");
+        preparationPeak={};
         auto& s=transfer.stats;
+        if (s.stale) DebugLog::Log("VP transfer last stale: generation=%llu source=%llu offer_qpc=%lld wake_qpc=%lld ready_qpc=%lld",
+            s.staleGeneration,s.staleSequence,s.staleOffer,s.staleWake,s.staleReady);
         DebugLog::Log("VP transfer worker window: offered=%llu copies=%llu before_slot=%llu stale=%llu busy=%llu map_miss=%llu failures=%llu worker_peak_ms=%.3f prepare_peak_ms=%.3f"
-            " busy_pairs=%llu alternate_maps=%llu retries=%llu retry_offers=%llu after_slot=%llu",
+            " busy_pairs=%llu alternate_maps=%llu retries=%llu retry_offers=%llu after_slot=%llu"
+            " early_lock_miss=%llu head_pending_early=%llu head_pending_slot=%llu missing_head=%llu missing_next=%llu"
+            " draw_attempts=%llu draw_offers=%llu draw_peak_ms=%.3f wake_peak_ms=%.3f offer_ready_peak_ms=%.3f ready_issue_peak_ms=%.3f"
+            " peak_job_generation=%llu peak_job_source=%llu peak_offer_qpc=%lld peak_wake_qpc=%lld peak_ready_qpc=%lld suppressed_details=%u",
             s.offered,s.copied,s.beforeSlot,s.stale,s.busy,
             s.mapMiss,s.failures,s.workerPeakMs,transferPeakMs,
-            s.busyPairs,s.alternate,s.retries,s.retryOffered,s.afterSlot);
+            s.busyPairs,s.alternate,s.retries,s.retryOffered,s.afterSlot,
+            s.lockMiss,s.headBefore,s.headAfter,s.missingHead,s.missingNext,
+            s.lateAttempts,s.lateOffers,s.latePeakMs,s.wakePeakMs,s.readyPeakMs,s.waitPeakMs,
+            s.peakGeneration,s.peakSequence,s.peakOffer,s.peakWake,s.peakReady,suppressedDetails);
+        detailCount=suppressedDetails=0;
         s={};
         transferPeakMs=0;
     }
@@ -6421,6 +6455,8 @@ struct LibplaceboVideoRenderer::Impl
                 overlapStartup.store(false,std::memory_order_release);
                 settleReserve.store(false,std::memory_order_release);
                 transfer.Stop();
+                preparationPeak={};
+                detailCount=suppressedDetails=0;
                 for (auto& texture : stagedPlanes.textures) pl_tex_destroy(d3d11->gpu,&texture);
                 earlyUploads.Clear(d3d11->gpu);
                 earlyFailed = false;
@@ -13863,7 +13899,7 @@ struct LibplaceboVideoRenderer::Impl
         const ActivePictureFrameIdentity& backlogTemplateIdentity,
         SourceUploadBatch& sourceUploadBatch,
         ActivePictureMeasurementCache& pixelMeasurements,
-        int64_t handoffDeadline, const WaitForHandoff& waitForHandoff)
+        TransferSnapshot& lateTransfer, int64_t handoffDeadline, const WaitForHandoff& waitForHandoff)
     {
         FrameCriticalPathProbe::Scope criticalPath(criticalPathProbe,frameGeneration,sourceSequence,captureRateHz,callbackQpc);
         const auto requestedLogLevel = DebugLog::IsEnhancedLoggingEnabled() ? PL_LOG_INFO : PL_LOG_WARN;
@@ -13905,11 +13941,14 @@ struct LibplaceboVideoRenderer::Impl
 			std::lock_guard<std::mutex> guard(ingressStatusMutex);
 			ingressStatus = std::move(status);
 		};
+        double signalCheckMs=0;
 		const uint64_t signalTick = GetTickCount64();
 		if (signalTick >= nextSignalTargetCheckTick)
 		{
 			nextSignalTargetCheckTick = signalTick + 1000;
+            const auto signalStarted=SteadyClock::now();
 			RequestBt2020Signal(false);
+            signalCheckMs=std::chrono::duration<double,std::milli>(SteadyClock::now()-signalStarted).count();
 		}
 		const HMONITOR currentMonitor = MonitorFromWindow(
 			videoHwnd,
@@ -15118,12 +15157,20 @@ struct LibplaceboVideoRenderer::Impl
             (!state.dolbyVisionTunnel || (convertedPayload->dolby.valid && !convertedPayload->dolby.requiresBlackFrame));
         bool transferHit=false;
         const char* transferMiss="none";
+        D3D11PlanarStage::Timing transferTiming{};
+        int64_t transferCheckQpc=0;
         if (transferEligible) {
             const D3D11PlanarStage::Source current{frameGeneration,sourceSequence,convertedPayload,
                 convertedPayload->pixels.data(),convertedPayload->pixels.size()};
             transferHit=transfer.Issue(current);
-            if (transferHit) early=&stagedPlanes;
-            else transferMiss=transfer.FallbackReason(current);
+            transferCheckQpc=DxgiFlipQueue::Now();
+            transferTiming=transfer.Describe(current);
+            if (transferHit) {
+                early=&stagedPlanes;
+                if (lateTransfer.next.owner && !resizePending.load() && !outputRenegotiationPending.load() &&
+                    !displayCadenceRecovery.Pending() && !displayCadenceRecovery.Fallback())
+                    transfer.FinishHandoff(current,lateTransfer);
+            } else transferMiss=transfer.FallbackReason(current);
         }
         const bool sourceUploadReused=sourceUploadBatch.Restore(repeatedTemporalOutput,
             uploadIdentity,d3d11->gpu,width,height,early ? early->textures : textures,nativeRgbUpload?1:2,image);
@@ -15218,8 +15265,9 @@ struct LibplaceboVideoRenderer::Impl
                 earlyOverBudget, earlyIssuePeakMs);
             earlyIssuePeakMs = 0.0;
         }
+        const auto sourceUploadEnd=SteadyClock::now();
         sourceUploadCpuLastMs = sourceUploadReused || (early && !transferHit) ? 0.0 :
-            std::chrono::duration<double, std::milli>(SteadyClock::now()-sourceUploadCpuStart).count();
+            std::chrono::duration<double, std::milli>(sourceUploadEnd-sourceUploadCpuStart).count();
 		sourceUploadCpuIntervalTotalMs += sourceUploadCpuLastMs;
 		sourceUploadCpuIntervalPeakMs = std::max(
 			sourceUploadCpuIntervalPeakMs, sourceUploadCpuLastMs);
@@ -16932,6 +16980,7 @@ struct LibplaceboVideoRenderer::Impl
             subtitlePerf={};subtitlePerfTick=subtitlePerfNow;
         }
 
+        const auto targetStarted=transferEligible ? SteadyClock::now() : SteadyClock::time_point{};
 		struct pl_swapchain_frame swapchainFrame{};
 		pl_tex vpOwnedFrameTarget = nullptr;
 		CComPtr<ID3D11Texture2D> vpOwnedBackbuffer;
@@ -17151,6 +17200,7 @@ struct LibplaceboVideoRenderer::Impl
 				static_cast<float>(temporalOutputHeight)};
 		}
 
+        const auto targetFinished=transferEligible ? SteadyClock::now() : SteadyClock::time_point{};
 		AnamorphicPresentation::Screen frameScreen;
 		pl_rect2df linearFallbackCrop{};
 		const double nominalSourceRateHz = state.displayMode->RefreshRateHz();
@@ -20615,6 +20665,8 @@ releaseDriftBaseRetention =
 			ApplyHdrPeakAnalysisCrop(frameGeneration, sourceSequence,
 				hdrTrustedPicture, renderImage.crop,
 				hdrPeakAnalysisMotionProtectionPixels);
+        const auto overlayStarted=transferEligible ? SteadyClock::now() : SteadyClock::time_point{};
+        const auto previousOsdSerial=appliedStatsOverlaySerial;
 		std::vector<uint8_t> overlayPixels;
 		int overlayWidth = 0;
 		int overlayHeight = 0;
@@ -20759,6 +20811,7 @@ releaseDriftBaseRetention =
 			}
 			appliedProfileOverlaySerial = profileSerial;
 		}
+        const auto overlayFinished=transferEligible ? SteadyClock::now() : SteadyClock::time_point{};
 		struct pl_overlay overlays[4]{};
 		struct pl_overlay_part subtitleBoxParts[4]{};
 		struct pl_overlay_part overlayParts[3]{};
@@ -21984,6 +22037,27 @@ releaseDriftBaseRetention =
             stages.transferMiss=transferMiss;
             stages.preparation = livePreparationMs;
             stages.render = renderMs;
+            if (transferEligible) {
+                const auto& w=flipWindow;
+                const double submitGap=w.previousSubmit && w.generation==frameGeneration && w.epoch==displayCadenceOutputEpoch
+                    ? DxgiFlipQueue::Ms(record.submitQpc-w.previousSubmit) : 0;
+                const bool detail=!transferHit || livePreparationMs>=8.0 ||
+                    (captureRateHz>0 && submitGap>=1200.0/captureRateHz);
+                if (detail || livePreparationMs>preparationPeak.total) {
+                    const auto ms=[](auto delta) { return std::chrono::duration<double,std::milli>(delta).count(); };
+                    const Preparation observation{frameGeneration,sourceSequence,record.submitQpc,transferCheckQpc,
+                        transferTiming,transferMiss,previousOsdSerial!=appliedStatsOverlaySerial,
+                        livePreparationMs,submitGap,renderMs,ms(sourceUploadCpuStart-renderWorkStarted),signalCheckMs,
+                        ms(sourceUploadEnd-sourceUploadCpuStart),ms(targetStarted-sourceUploadEnd),
+                        ms(targetFinished-targetStarted),ms(overlayStarted-targetFinished),
+                        ms(overlayFinished-overlayStarted),ms(renderStart-overlayFinished)};
+                    if (observation.total>preparationPeak.total) preparationPeak=observation;
+                    if (detail) {
+                        if (detailCount<6) { ++detailCount; observation.Log("event"); }
+                        else ++suppressedDetails;
+                    }
+                }
+            }
             const AlphaDxgiPresentationSample sample = ObservePresent(record, stages, captureRateHz);
             LogFrameStamp(stamp,record);
             if (AnalysisDiagnosticTrace::FramesActive())
@@ -27311,42 +27385,53 @@ void LibplaceboVideoRenderer::ConversionLoop()
 }
 
 
-// Never wait for a conversion, CPU copy or GPU texture. Both passes take a
-// fresh queue snapshot because the slot wait can release the render mutex.
-bool LibplaceboVideoRenderer::AdvancePlanarTransfer(bool afterSlot)
+bool LibplaceboVideoRenderer::PlanarTransferEligible() const
+{
+    const auto& output=*m_impl;
+    return output.transfer.Active() && output.flipQueue.Active() &&
+        !output.activeSettings.presentEveryVsync && !output.temporalRenderer.Active() &&
+        !output.resizePending.load() && !output.outputRenegotiationPending.load() &&
+        !output.displayCadenceRecovery.Pending() && !output.displayCadenceRecovery.Fallback();
+}
+
+// Both locks held. Only take references here. Map and submit after unlocking
+// the queue, including on the retry after DXGI granted presentation credit.
+void LibplaceboVideoRenderer::SnapshotPlanarTransferLocked(TransferSnapshot& snapshot)
 {
     auto& output=*m_impl;
-    if (!output.transfer.Active() || !output.flipQueue.Active() ||
-        output.activeSettings.presentEveryVsync || output.temporalRenderer.Active() ||
-        output.resizePending.load() || output.outputRenegotiationPending.load() ||
-        output.displayCadenceRecovery.Pending() || output.displayCadenceRecovery.Fallback()) return false;
-    const auto start=DxgiFlipQueue::Now();
-    D3D11PlanarStage::Source source[2];
-    {
-        std::unique_lock<std::mutex> guard(m_queueMutex,std::try_to_lock);
-        if (!guard) return !afterSlot;
-        if (m_stopRequested || !m_useFrameQueue || m_startupPrefillPending) return false;
-        for (size_t i=0; i<2 && i<m_frameQueue.size(); ++i) {
-            const auto& frame=m_frameQueue[i];
-            const auto& pixels=frame.converted;
-            if (frame.generation!=m_queueGeneration || frame.cadenceRepeat ||
-                frame.frame.IsSourceDiscontinuity() || frame.conversionFailed ||
-                !pixels || !pixels->contract.IsValid() || !frame.state || !frame.state->displayMode)
-                break;
-            const auto& state=*frame.state;
-            const auto& mode=*state.displayMode;
-            if (mode.IsInterlaced() || !PresentationConfig::MatchedSourceRate(mode.RefreshRateHz(),
-                output.renderLoadDisplayRefreshHz.load(std::memory_order_acquire)) ||
-                (state.dolbyVisionTunnel && (!pixels->dolby.valid || pixels->dolby.requiresBlackFrame)))
-                break;
-            const int h=int(mode.FrameHeight());
-            const bool full=state.dolbyVisionTunnel || AlphaUsesP210Ingress(state.videoFrameEncoding,
-                m_videoConversionOverride);
-            if (!output.transfer.Matches(int(mode.FrameWidth()),h,full ? h : (h+1)/2)) break;
-            source[i]={frame.generation,frame.sourceSequence,pixels,pixels->pixels.data(),pixels->pixels.size()};
-        }
+    if (m_stopRequested || !m_useFrameQueue || m_startupPrefillPending) return;
+    for (size_t i=0; i<2 && i<m_frameQueue.size(); ++i) {
+        const auto& frame=m_frameQueue[i];
+        const auto& pixels=frame.converted;
+        if (frame.generation!=m_queueGeneration || frame.cadenceRepeat ||
+            frame.frame.IsSourceDiscontinuity() || frame.conversionFailed ||
+            !pixels || !pixels->contract.IsValid() || !frame.state || !frame.state->displayMode)
+            break;
+        const auto& state=*frame.state;
+        const auto& mode=*state.displayMode;
+        if (mode.IsInterlaced() || !PresentationConfig::MatchedSourceRate(mode.RefreshRateHz(),
+            output.renderLoadDisplayRefreshHz.load(std::memory_order_acquire)) ||
+            (state.dolbyVisionTunnel && (!pixels->dolby.valid || pixels->dolby.requiresBlackFrame)))
+            break;
+        const int h=int(mode.FrameHeight());
+        const bool full=state.dolbyVisionTunnel || AlphaUsesP210Ingress(state.videoFrameEncoding,
+            m_videoConversionOverride);
+        if (!output.transfer.Matches(int(mode.FrameWidth()),h,full ? h : (h+1)/2)) break;
+        (i ? snapshot.next : snapshot.head)={frame.generation,frame.sourceSequence,pixels,pixels->pixels.data(),pixels->pixels.size()};
     }
-    const bool retry=output.transfer.Advance(source[0],source[1],afterSlot);
+}
+
+bool LibplaceboVideoRenderer::AdvancePlanarTransfer(TransferSnapshot& snapshot, bool afterSlot)
+{
+    if (!PlanarTransferEligible()) return false;
+    auto& output=*m_impl;
+    const auto start=DxgiFlipQueue::Now();
+    if (!afterSlot) {
+        std::unique_lock<std::mutex> guard(m_queueMutex,std::try_to_lock);
+        if (!guard) { ++output.transfer.stats.lockMiss; return true; }
+        SnapshotPlanarTransferLocked(snapshot);
+    }
+    const bool retry=output.transfer.Advance(snapshot.head,snapshot.next,afterSlot);
     output.transferPeakMs=(std::max)(output.transferPeakMs,DxgiFlipQueue::Ms(DxgiFlipQueue::Now()-start));
     if (!afterSlot) output.ReportTransfer();
     return retry;
@@ -27459,7 +27544,7 @@ bool LibplaceboVideoRenderer::WaitForRenderedHandoff(std::unique_lock<std::mutex
 // when it instead follows a stale/faster compositor. Wait without either mutex
 // held, and recheck stop, queue generation, output changes and the clock.
 bool LibplaceboVideoRenderer::WaitForDisplaySlot(
-    std::unique_lock<std::mutex>& renderGuard, uint64_t sourceGeneration, CaptureHandoff* handoff)
+    std::unique_lock<std::mutex>& renderGuard, uint64_t sourceGeneration, CaptureHandoff* handoff, TransferSnapshot* retry)
 {
     for (;;)
     {
@@ -27521,6 +27606,8 @@ bool LibplaceboVideoRenderer::WaitForDisplaySlot(
                     m_impl->displayVsyncClock.Reset();
                     m_impl->displayCadenceRecovery.OutputChanged();
                 }
+                if (retry && !sourceGeneration && PlanarTransferEligible())
+                    SnapshotPlanarTransferLocked(*retry);
                 return true;
             }
             if (sourceGeneration && queue.HasCredit() && m_impl->capturePacedSlot) return true;
@@ -27735,14 +27822,19 @@ void LibplaceboVideoRenderer::RenderLoop()
 	{
         bool refreshRepeated = false;
         CaptureHandoff handoff{};
+        TransferSnapshot lateTransfer{};
         AlphaPreRenderTimings preRenderTimings;
         {
             std::unique_lock<std::mutex> renderGuard(m_impl->renderMutex);
-            const bool retryTransfer=m_impl->transfer.Active() && AdvancePlanarTransfer(false);
-            if (!WaitForDisplaySlot(renderGuard, 0, &handoff)) break;
-            // GPU reads or conversion may have completed while waiting for
-            // presentation credit. Never spin, flush, or add another wait.
-            if (retryTransfer) AdvancePlanarTransfer(true);
+            bool retryTransfer=false;
+            if (m_impl->transfer.Active()) {
+                TransferSnapshot early{};
+                retryTransfer=AdvancePlanarTransfer(early,false);
+            }
+            // The final slot check already owns the queue lock. Use that
+            // snapshot instead of racing a second try_lock after release.
+            if (!WaitForDisplaySlot(renderGuard,0,&handoff,retryTransfer ? &lateTransfer : nullptr)) break;
+            if (retryTransfer && !AdvancePlanarTransfer(lateTransfer,true)) lateTransfer={};
             preRenderTimings.previewSlotReadyQpc = m_impl->flipQueue.ReadyAt();
             auto& output = *m_impl;
             output.RecoverDisplayCadenceLocked();
@@ -28797,7 +28889,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 					correctionDecision,
 					sourceSubtitleMode,renderedMotionDraws>0,
                     subtitleBacklogRetirementOnly,backlogTemplateIdentity,
-                    sourceUploadBatch, pixelMeasurements, handoffDeadline, waitForHandoff);
+                    sourceUploadBatch, pixelMeasurements, lateTransfer, handoffDeadline, waitForHandoff);
                     presentationPaused=state && m_impl->lastRenderPresentationPaused;
                     ++renderedMotionDraws;
                     actuallySubmitted=actuallySubmitted || m_impl->renderLoadSubmissionSerial>beforeSubmission;
