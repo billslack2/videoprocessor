@@ -86,6 +86,7 @@
 #include <vprenderer/SourceUploadBatch.h>
 #include <vprenderer/EarlyPlanarUploads.h>
 #include <vprenderer/D3D11PlanarStage.h>
+#include <vprenderer/StatsOverlayFrames.h>
 #include <vprenderer/ActivePictureMeasurementCache.h>
 #include <SubtitleBoxDetector.h>
 #include <SubtitleCurrentCue.h>
@@ -5114,12 +5115,13 @@ struct LibplaceboVideoRenderer::Impl
         bool osdChanged=false;
         double total=0, gap=0, render=0, initial=0, signal=0, upload=0;
         double picture=0, acquire=0, layout=0, overlays=0, finalSetup=0;
+        double osdTake=0, osdUpload=0;
 
         void Log(const char* kind) const {
             DebugLog::Log("VP preparation %s: generation=%llu source=%llu submit_qpc=%lld gap_ms=%.3f preparation_ms=%.3f render_ms=%.3f"
-                " initial_ms=%.3f signal_in_initial_ms=%.3f upload_ms=%.3f picture_ms=%.3f target_ms=%.3f layout_ms=%.3f overlays_ms=%.3f final_setup_ms=%.3f osd_changed=%d"
+                " initial_ms=%.3f signal_in_initial_ms=%.3f upload_ms=%.3f picture_ms=%.3f target_ms=%.3f layout_ms=%.3f overlays_ms=%.3f final_setup_ms=%.3f osd_changed=%d osd_take_ms=%.3f osd_upload_ms=%.3f"
                 " transfer_reason=%s first_decline=%s last_decline=%s offer_pass=%s offer_qpc=%lld wake_qpc=%lld ready_qpc=%lld issue_qpc=%lld check_qpc=%lld",
-                kind,generation,source,submit,gap,total,render,initial,signal,upload,picture,acquire,layout,overlays,finalSetup,int(osdChanged),
+                kind,generation,source,submit,gap,total,render,initial,signal,upload,picture,acquire,layout,overlays,finalSetup,int(osdChanged),osdTake,osdUpload,
                 miss,job.first,job.last,job.pass,job.offer,job.wake,job.ready,job.issue,check);
         }
     } preparationPeak;
@@ -5489,8 +5491,8 @@ struct LibplaceboVideoRenderer::Impl
 	pl_tex sweepOverlayTexture = nullptr;
 	pl_tex profileOverlayTexture = nullptr;
 	std::mutex statsOverlayMutex;
-	std::vector<uint8_t> statsOverlayPixels;
-	std::atomic_bool statsOverlayVisible{ false };
+    StatsOverlayFrames statsOverlayFrames;
+    StatsOverlayFrames::Frame statsBitmap;
     const bool alwaysShowFrameCounter = [] {
         ConfigFile config;
         bool enabled = false;
@@ -5499,12 +5501,8 @@ struct LibplaceboVideoRenderer::Impl
     }();
     bool FrameCounterVisible() const {
         return OutputFrameStamp::Visible(DebugLog::IsEnhancedLoggingEnabled(),
-            statsOverlayVisible.load(std::memory_order_acquire), DebugLog::AlwaysShowCounter(alwaysShowFrameCounter));
+            statsOverlayFrames.Visible(), DebugLog::AlwaysShowCounter(alwaysShowFrameCounter));
     }
-	int statsOverlayWidth = 0;
-	int statsOverlayHeight = 0;
-	int statsOverlayStride = 0;
-	uint64_t statsOverlaySerial = 0;
 	uint64_t appliedStatsOverlaySerial = 0;
 	std::vector<uint8_t> sweepOverlayPixels;
 	int sweepOverlayWidth = 0;
@@ -6450,6 +6448,7 @@ struct LibplaceboVideoRenderer::Impl
                 subtitleSourcePreparation={};
                 pl_tex_destroy(d3d11->gpu, &subtitleTemporalTexture);
 				pl_tex_destroy(d3d11->gpu, &statsOverlayTexture);
+                appliedStatsOverlaySerial=0;
 				pl_tex_destroy(d3d11->gpu, &sweepOverlayTexture);
 				pl_tex_destroy(d3d11->gpu, &profileOverlayTexture);
                 overlapStartup.store(false,std::memory_order_release);
@@ -11978,7 +11977,7 @@ struct LibplaceboVideoRenderer::Impl
             subtitleMeasurementEnabled || nlsRequested || automaticSourceCrop || scopeSubtitleFit ||
 			hdrPeakAnalysisPictureOnly ||
 			hdrPeakAnalysisMotionCompensation ||
-			statsOverlayVisible.load(std::memory_order_acquire);
+			statsOverlayFrames.Visible();
 		if (!needsActivePictureAnalysis)
 			return;
 
@@ -20667,33 +20666,21 @@ releaseDriftBaseRetention =
 				hdrPeakAnalysisMotionProtectionPixels);
         const auto overlayStarted=transferEligible ? SteadyClock::now() : SteadyClock::time_point{};
         const auto previousOsdSerial=appliedStatsOverlaySerial;
-		std::vector<uint8_t> overlayPixels;
-		int overlayWidth = 0;
-		int overlayHeight = 0;
-		int overlayStride = 0;
-		uint64_t overlaySerial = 0;
-		{
-			std::lock_guard<std::mutex> overlayGuard(statsOverlayMutex);
-			overlaySerial = statsOverlaySerial;
-			if (overlaySerial != appliedStatsOverlaySerial)
-			{
-				overlayPixels = statsOverlayPixels;
-				overlayWidth = statsOverlayWidth;
-				overlayHeight = statsOverlayHeight;
-				overlayStride = statsOverlayStride;
-			}
-		}
-		if (overlaySerial != appliedStatsOverlaySerial)
-		{
-			if (!overlayPixels.empty())
-			{
+        statsOverlayFrames.TakeLatest(statsBitmap);
+        double osdTakeMs=0, osdUploadMs=0;
+        if (statsBitmap.serial!=appliedStatsOverlaySerial)
+        {
+            if (transferEligible)
+                osdTakeMs=std::chrono::duration<double,std::milli>(SteadyClock::now()-overlayStarted).count();
+            if (!statsBitmap.pixels.empty())
+            {
 				struct pl_plane_data plane{};
 				plane.type = PL_FMT_UNORM;
-				plane.width = overlayWidth;
-				plane.height = overlayHeight;
+				plane.width = statsBitmap.width;
+				plane.height = statsBitmap.height;
 				plane.pixel_stride = 4;
-				plane.row_stride = static_cast<size_t>(overlayStride);
-				plane.pixels = overlayPixels.data();
+				plane.row_stride = static_cast<size_t>(statsBitmap.stride);
+				plane.pixels = statsBitmap.pixels.data();
 				uint64_t masks[4] =
 				{
 					0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000
@@ -20701,8 +20688,11 @@ releaseDriftBaseRetention =
 				pl_plane_data_from_mask(&plane, masks);
 				frameGpuTiming.BeginStage(
 					AlphaD3D11FrameGpuTimer::Stage::OverlayUpload);
+                const auto uploadStart=transferEligible ? SteadyClock::now() : SteadyClock::time_point{};
 				const bool uploaded = pl_upload_plane(
 					d3d11->gpu, nullptr, &statsOverlayTexture, &plane);
+                if (transferEligible)
+                    osdUploadMs=std::chrono::duration<double,std::milli>(SteadyClock::now()-uploadStart).count();
 				frameGpuTiming.EndStage();
 				if (!uploaded)
 				{
@@ -20713,7 +20703,7 @@ releaseDriftBaseRetention =
 			{
 				pl_tex_destroy(d3d11->gpu, &statsOverlayTexture);
 			}
-			appliedStatsOverlaySerial = overlaySerial;
+			appliedStatsOverlaySerial = statsBitmap.serial;
 		}
 		std::vector<uint8_t> sweepPixels;
 		int sweepWidth = 0;
@@ -22050,7 +22040,7 @@ releaseDriftBaseRetention =
                         livePreparationMs,submitGap,renderMs,ms(sourceUploadCpuStart-renderWorkStarted),signalCheckMs,
                         ms(sourceUploadEnd-sourceUploadCpuStart),ms(targetStarted-sourceUploadEnd),
                         ms(targetFinished-targetStarted),ms(overlayStarted-targetFinished),
-                        ms(overlayFinished-overlayStarted),ms(renderStart-overlayFinished)};
+                        ms(overlayFinished-overlayStarted),ms(renderStart-overlayFinished),osdTakeMs,osdUploadMs};
                     if (observation.total>preparationPeak.total) preparationPeak=observation;
                     if (detail) {
                         if (detailCount<6) { ++detailCount; observation.Log("event"); }
@@ -25477,24 +25467,8 @@ bool LibplaceboVideoRenderer::SetNativeStatsOverlay(
 {
 	if (!m_impl)
 		return false;
-	if (pixels && (width <= 0 || height <= 0 || stride < width * 4 ||
-		byteCount < static_cast<size_t>(stride) * height))
-		return false;
-
-	std::lock_guard<std::mutex> guard(m_impl->statsOverlayMutex);
-	if (pixels)
-		m_impl->statsOverlayPixels.assign(pixels, pixels + byteCount);
-	else
-		m_impl->statsOverlayPixels.clear();
-	m_impl->statsOverlayWidth = pixels ? width : 0;
-	m_impl->statsOverlayHeight = pixels ? height : 0;
-	m_impl->statsOverlayStride = pixels ? stride : 0;
-	++m_impl->statsOverlaySerial;
-	// Ctrl+I needs the existing detector even when NLS and crop are off.
-	// This requests analysis only; it does not enable either presentation policy.
-	m_impl->statsOverlayVisible.store(pixels != nullptr,
-		std::memory_order_release);
-	return true;
+    // Keep the existing Ctrl+I analysis request independent of draw timing.
+    return m_impl->statsOverlayFrames.Publish(pixels,byteCount,width,height,stride);
 }
 
 bool LibplaceboVideoRenderer::SetNativeSweepOverlay(

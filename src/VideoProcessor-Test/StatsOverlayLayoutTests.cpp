@@ -3,6 +3,8 @@
 #include "../VideoProcessor-GUI/StatsOverlayWindow.h"
 #include <algorithm>
 #include <HdrOsdFormatting.h>
+#include <vprenderer/StatsOverlayFrames.h>
+#include <thread>
 #include <numeric>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -82,6 +84,63 @@ TEST_CLASS(StatsOverlayLayoutTests)
                 Assert::AreEqual(uint8_t(43), pixels[size_t(scan) * stride + x * 4]);
     }
 public:
+    TEST_METHOD(StatsFramesKeepLatestPaddedBitmapAndClearWithoutReplaying)
+    {
+        StatsOverlayFrames queue;
+        StatsOverlayFrames::Frame current;
+        std::vector<uint8_t> pixels(24,17);
+        Assert::IsFalse(queue.TakeLatest(current));
+        Assert::IsTrue(queue.Publish(pixels.data(),24,2,2,12));
+        pixels[0]=9;
+        Assert::IsTrue(queue.TakeLatest(current));
+        Assert::IsTrue(current.pixels.size()==24 && current.pixels[0]==17 && current.stride==12);
+        const auto* previous=current.pixels.data();
+        Assert::IsFalse(queue.Publish(pixels.data(),23,2,2,12));
+        Assert::IsFalse(queue.Publish(pixels.data(),24,3,2,8));
+        Assert::IsFalse(queue.TakeLatest(current));
+        Assert::IsTrue(queue.Publish(pixels.data(),24,2,2,12));
+        pixels[0]=25;
+        Assert::IsTrue(queue.Publish(pixels.data(),24,3,1,12));
+        Assert::IsTrue(current.pixels.data()==previous && current.pixels[0]==17);
+        Assert::IsTrue(queue.TakeLatest(current));
+        Assert::IsTrue(current.serial==3 && current.width==3 && current.height==1 && current.pixels[0]==25);
+        Assert::IsTrue(queue.Visible());
+        Assert::IsTrue(queue.Publish(pixels.data(),24,2,2,12));
+        Assert::IsTrue(queue.Publish(nullptr,0,0,0,0));
+        Assert::IsFalse(queue.Visible());
+        Assert::IsTrue(queue.TakeLatest(current));
+        Assert::IsTrue(current.serial==5 && current.pixels.empty() && !current.width && !current.height);
+        Assert::IsFalse(queue.TakeLatest(current));
+    }
+
+    TEST_METHOD(StatsFramesPublishWhileRendererOwnsThePreviousBitmap)
+    {
+        StatsOverlayFrames queue;
+        StatsOverlayFrames::Frame current;
+        std::atomic<bool> done{false};
+        std::thread producer([&] {
+            std::vector<uint8_t> pixels(4096);
+            for (unsigned i=1;i<=2000;++i) {
+                std::fill(pixels.begin(),pixels.end(),static_cast<uint8_t>(i));
+                queue.Publish(pixels.data(),pixels.size(),32,32,128);
+            }
+            done.store(true);
+        });
+        bool valid=true;
+        uint64_t last=0;
+        do {
+            if (queue.TakeLatest(current)) {
+                valid=valid && current.serial>last && current.pixels.size()==4096 &&
+                    std::all_of(current.pixels.begin(),current.pixels.end(),
+                        [&](uint8_t v){return v==static_cast<uint8_t>(current.serial);});
+                last=current.serial;
+            }
+        } while (!done.load());
+        producer.join();
+        queue.TakeLatest(current);
+        Assert::IsTrue(valid && current.serial==2000 && current.pixels[0]==static_cast<uint8_t>(2000));
+    }
+
     TEST_METHOD(BothBackendsDeriveNativeHeightFromExactRowsAndConditionalSections)
     {
         for (const bool alpha : {false, true})
