@@ -86,7 +86,7 @@
 #include <vprenderer/SourceUploadBatch.h>
 #include <vprenderer/EarlyPlanarUploads.h>
 #include <vprenderer/D3D11PlanarStage.h>
-#include <vprenderer/StatsOverlayFrames.h>
+#include <vprenderer/StatsOverlayStage.h>
 #include <vprenderer/ActivePictureMeasurementCache.h>
 #include <SubtitleBoxDetector.h>
 #include <SubtitleCurrentCue.h>
@@ -5174,6 +5174,13 @@ struct LibplaceboVideoRenderer::Impl
         if (now<transferReportAt) return;
         transferReportAt=now+5000;
         if (preparationPeak.source) preparationPeak.Log("peak");
+        auto& osd=statsOverlayStage.stats;
+        if (osd.started || osd.applied || osd.issued || osd.failures || osd.stale || osd.busy || osd.deferred) {
+            DebugLog::Log("VP stats stage window: started=%llu issued=%llu applied=%llu stale=%llu map_busy=%llu pending_polls=%llu failures=%llu worker_peak_ms=%.4f issue_peak_ms=%.4f after_present_peak_ms=%.4f update_peak_ms=%.3f",
+                osd.started,osd.issued,osd.applied,osd.stale,osd.busy,osd.deferred,osd.failures,
+                osd.cpuPeak,osd.issuePeak,osd.servicePeak,osd.latencyPeak);
+            osd={};
+        }
         if (cropOffered || cropDirect || cropUsed) {
             const auto jobs=cropHandoffWorker.Snapshot();
             DebugLog::Log("VP crop preparation window: offered=%llu used=%llu direct=%llu direct_peak_ms=%.3f worker_peak_ms=%.3f cancelled_total=%llu incomplete_total=%llu",
@@ -5498,12 +5505,11 @@ struct LibplaceboVideoRenderer::Impl
     uint64_t subtitleAnalysisLogTick = 0;
 	uint64_t subtitleBoxDetectedFrames = 0, subtitleBoxHeldFrames = 0;
 	double subtitleBoxPeakMs = 0;
-	pl_tex statsOverlayTexture = nullptr;
+    StatsOverlayStage statsOverlayStage;
 	pl_tex sweepOverlayTexture = nullptr;
 	pl_tex profileOverlayTexture = nullptr;
 	std::mutex statsOverlayMutex;
     StatsOverlayFrames statsOverlayFrames;
-    StatsOverlayFrames::Frame statsBitmap;
     const bool alwaysShowFrameCounter = [] {
         ConfigFile config;
         bool enabled = false;
@@ -6459,7 +6465,7 @@ struct LibplaceboVideoRenderer::Impl
                 pl_tex_destroy(d3d11->gpu, &subtitleMotionLayerTexture);
                 subtitleSourcePreparation={};
                 pl_tex_destroy(d3d11->gpu, &subtitleTemporalTexture);
-				pl_tex_destroy(d3d11->gpu, &statsOverlayTexture);
+                statsOverlayStage.Stop();
                 appliedStatsOverlaySerial=0;
 				pl_tex_destroy(d3d11->gpu, &sweepOverlayTexture);
 				pl_tex_destroy(d3d11->gpu, &profileOverlayTexture);
@@ -9690,6 +9696,8 @@ struct LibplaceboVideoRenderer::Impl
 		ConfigureAndFallback("initialize");
         displayRefreshRate.ObserveOutputRaster(videoHwnd);
         if (state) InitializeTransfer(*state,videoConversionOverride);
+        const bool statsStarted=statsOverlayStage.Start(d3d11);
+        DebugLog::Log("VP stats stage: enabled=%d service=after_present",int(statsStarted));
 
 		renderer = pl_renderer_create(log, d3d11->gpu);
 		if (!renderer)
@@ -20696,45 +20704,10 @@ releaseDriftBaseRetention =
 				hdrPeakAnalysisMotionProtectionPixels);
         const auto overlayStarted=transferEligible ? SteadyClock::now() : SteadyClock::time_point{};
         const auto previousOsdSerial=appliedStatsOverlaySerial;
-        statsOverlayFrames.TakeLatest(statsBitmap);
-        double osdTakeMs=0, osdUploadMs=0;
-        if (statsBitmap.serial!=appliedStatsOverlaySerial)
-        {
-            if (transferEligible)
-                osdTakeMs=std::chrono::duration<double,std::milli>(SteadyClock::now()-overlayStarted).count();
-            if (!statsBitmap.pixels.empty())
-            {
-				struct pl_plane_data plane{};
-				plane.type = PL_FMT_UNORM;
-				plane.width = statsBitmap.width;
-				plane.height = statsBitmap.height;
-				plane.pixel_stride = 4;
-				plane.row_stride = static_cast<size_t>(statsBitmap.stride);
-				plane.pixels = statsBitmap.pixels.data();
-				uint64_t masks[4] =
-				{
-					0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000
-				};
-				pl_plane_data_from_mask(&plane, masks);
-				frameGpuTiming.BeginStage(
-					AlphaD3D11FrameGpuTimer::Stage::OverlayUpload);
-                const auto uploadStart=transferEligible ? SteadyClock::now() : SteadyClock::time_point{};
-				const bool uploaded = pl_upload_plane(
-					d3d11->gpu, nullptr, &statsOverlayTexture, &plane);
-                if (transferEligible)
-                    osdUploadMs=std::chrono::duration<double,std::milli>(SteadyClock::now()-uploadStart).count();
-				frameGpuTiming.EndStage();
-				if (!uploaded)
-				{
-					DebugLog::Log("Alpha native OSD texture upload failed");
-				}
-			}
-			else
-			{
-				pl_tex_destroy(d3d11->gpu, &statsOverlayTexture);
-			}
-			appliedStatsOverlaySerial = statsBitmap.serial;
-		}
+        const auto statsOverlayTexture=statsOverlayStage.Current(statsOverlayFrames);
+        appliedStatsOverlaySerial=statsOverlayTexture ? statsOverlayStage.Serial() : 0;
+        const double osdTakeMs=transferEligible ?
+            std::chrono::duration<double,std::milli>(SteadyClock::now()-overlayStarted).count() : 0;
 		std::vector<uint8_t> sweepPixels;
 		int sweepWidth = 0;
 		int sweepHeight = 0;
@@ -20873,8 +20846,8 @@ releaseDriftBaseRetention =
 			overlay.repr.alpha = PL_ALPHA_INDEPENDENT;
 			overlay.color = pl_color_space_srgb;
 			overlayPart.src = { 0.0f, 0.0f,
-				static_cast<float>(statsOverlayTexture->params.w),
-				static_cast<float>(statsOverlayTexture->params.h) };
+				static_cast<float>(statsOverlayStage.ImageWidth()),
+				static_cast<float>(statsOverlayStage.ImageHeight()) };
 			const float dstWidth = static_cast<float>(baseTarget.planes[0].texture->params.w);
 			const float dstHeight = static_cast<float>(baseTarget.planes[0].texture->params.h);
 			const NativeStatsOverlayPlacement::Rect outputRect{
@@ -20890,8 +20863,8 @@ releaseDriftBaseRetention =
                 ? AnamorphicPresentation::OverlayWidth(sizing.insetPixels, anamorphicScale) : sizing.insetPixels;
             const NativeStatsOverlayPlacement::Result placement = NativeStatsOverlayPlacement::Place(
                 pictureRect, outputRect,
-                AnamorphicPresentation::OverlayWidth(static_cast<float>(statsOverlayTexture->params.w), anamorphicScale),
-                static_cast<float>(statsOverlayTexture->params.h), sizing.insetPixels, sizing.scale, horizontalInset);
+                AnamorphicPresentation::OverlayWidth(static_cast<float>(statsOverlayStage.ImageWidth()), anamorphicScale),
+                static_cast<float>(statsOverlayStage.ImageHeight()), sizing.insetPixels, sizing.scale, horizontalInset);
 			overlayPart.dst = {
 				placement.panel.left, placement.panel.top,
 				placement.panel.right, placement.panel.bottom };
@@ -20926,7 +20899,7 @@ releaseDriftBaseRetention =
 					placement.visiblePicture.left, placement.visiblePicture.top,
 					placement.visiblePicture.right, placement.visiblePicture.bottom,
 					trustedActivePicture ? 1 : 0,
-					statsOverlayTexture->params.w, statsOverlayTexture->params.h,
+					statsOverlayStage.ImageWidth(), statsOverlayStage.ImageHeight(),
 					placement.scale,
 					placement.panel.left, placement.panel.top,
 					placement.panel.right, placement.panel.bottom,
@@ -22070,7 +22043,7 @@ releaseDriftBaseRetention =
                         livePreparationMs,submitGap,renderMs,ms(sourceUploadCpuStart-renderWorkStarted),signalCheckMs,
                         ms(sourceUploadEnd-sourceUploadCpuStart),ms(targetStarted-sourceUploadEnd),
                         ms(targetFinished-targetStarted),ms(overlayStarted-targetFinished),
-                        ms(overlayFinished-overlayStarted),ms(renderStart-overlayFinished),osdTakeMs,osdUploadMs};
+                        ms(overlayFinished-overlayStarted),ms(renderStart-overlayFinished),osdTakeMs,0};
                     if (observation.total>preparationPeak.total) preparationPeak=observation;
                     if (detail) {
                         if (detailCount<6) { ++detailCount; observation.Log("event"); }
@@ -28938,7 +28911,11 @@ void LibplaceboVideoRenderer::RenderLoop()
                     sourceUploadBatch, pixelMeasurements, lateTransfer, handoffDeadline, waitForHandoff);
                     presentationPaused=state && m_impl->lastRenderPresentationPaused;
                     ++renderedMotionDraws;
-                    actuallySubmitted=actuallySubmitted || m_impl->renderLoadSubmissionSerial>beforeSubmission;
+                    // Only progress optional uploads AFTER handing the video to DXGI.
+                    if (m_impl->renderLoadSubmissionSerial>beforeSubmission) {
+                        actuallySubmitted=true;
+                        m_impl->statsOverlayStage.AfterPresent(m_impl->statsOverlayFrames);
+                    }
                     if(!rendered)break;
                     std::lock_guard<std::mutex> motionQueueGuard(m_queueMutex);
                     if(m_stopRequested||frameGeneration!=m_queueGeneration)break;

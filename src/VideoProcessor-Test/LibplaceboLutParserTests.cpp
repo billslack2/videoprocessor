@@ -12,6 +12,7 @@
 #include <vprenderer/NlsHookRecovery.h>
 #include <NlsGeometryPolicy.h>
 #include <libplacebo/d3d11.h>
+#include <vprenderer/StatsOverlayStage.h>
 #include <libplacebo/renderer.h>
 #include <libplacebo/shaders/custom.h>
 #include <SubtitleCutPasteShader.h>
@@ -361,6 +362,93 @@ namespace
 			m_renderer = pl_renderer_create(m_log, m_d3d11->gpu);
 			return m_renderer != nullptr;
 		}
+
+        void VerifyStatsStage()
+        {
+            StatsOverlayFrames frames;
+            StatsOverlayStage stage;
+            Assert::IsTrue(stage.Start(m_d3d11));
+            const auto publish=[&](int w,int h,uint8_t red,uint8_t alpha) {
+                const int pitch=4*w+8;
+                std::vector<uint8_t> bgra(pitch*h,0xab);
+                for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
+                    auto* p=bgra.data()+pitch*y+x*4;
+                    p[0]=17; p[1]=63; p[2]=red; p[3]=alpha;
+                }
+                Assert::IsTrue(frames.Publish(bgra.data(),bgra.size(),w,h,pitch));
+            };
+            const auto clear=[&] { Assert::IsTrue(frames.Publish(nullptr,0,0,0,0)); };
+            const auto service=[&](uint64_t serial) {
+                for (int i=0;i<500 && stage.Serial()!=serial;++i) {
+                    stage.AfterPresent(frames);
+                    // This headless test has no Present to submit pending GPU work.
+                    pl_gpu_finish(m_d3d11->gpu);
+                    Sleep(1);
+                }
+                Assert::IsTrue(stage.Serial()==serial && stage.Current(frames)!=nullptr);
+            };
+            publish(578,992,254,220);
+            stage.AfterPresent(frames);
+            Assert::IsTrue(stage.Current(frames)==nullptr);
+            service(1);
+            const auto old=stage.Current(frames);
+            publish(32,18,81,220);
+            stage.AfterPresent(frames);
+            Assert::IsTrue(stage.Current(frames)==old);
+            clear();
+            Assert::IsTrue(stage.Current(frames)==nullptr);
+            publish(22,14,46,255);
+            publish(20,12,212,180);
+            Assert::IsTrue(stage.Current(frames)==nullptr);
+            service(5);
+            Assert::IsTrue(stage.stats.stale==1 && stage.stats.failures==0 && stage.stats.applied==2);
+            Assert::IsTrue(stage.ImageWidth()==20 && stage.ImageHeight()==12);
+            const auto gpu=m_d3d11->gpu;
+            auto format=pl_find_fmt(gpu,PL_FMT_UNORM,4,8,8,static_cast<pl_fmt_caps>(
+                PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
+            Assert::IsNotNull(format);
+            std::vector<RgbaPixel> black(40*24,RgbaPixel{0,0,0,255});
+            pl_tex_params src{}; src.w=40;src.h=24;src.sampleable=true;
+            src.format=format;src.initial_data=black.data();
+            pl_tex input=pl_tex_create(gpu,&src);
+            pl_tex_params dst{}; dst.w=40;dst.h=24;dst.format=format;
+            dst.renderable=true;dst.host_readable=true;
+            pl_tex output=pl_tex_create(gpu,&dst);
+            Assert::IsNotNull(input); Assert::IsNotNull(output);
+            auto image=MakeRgbFrame(input), target=MakeRgbFrame(output);
+            pl_overlay_part part{};part.src={0,0,20,12};part.dst={0,0,40,24};
+            pl_overlay panel{};panel.mode=PL_OVERLAY_NORMAL;panel.coords=PL_OVERLAY_COORDS_DST_FRAME;
+            panel.repr=pl_color_repr_rgb;panel.repr.alpha=PL_ALPHA_INDEPENDENT;
+            panel.color=pl_color_space_srgb;panel.parts=&part;panel.num_parts=1;
+            target.overlays=&panel;target.num_overlays=1;
+            std::vector<RgbaPixel> reference(20*12,RgbaPixel{212,63,17,180});
+            src.w=20;src.h=12;src.initial_data=reference.data();
+            pl_tex exact=pl_tex_create(gpu,&src);
+            Assert::IsNotNull(exact);
+            auto draw=[&](pl_tex tex) {
+                panel.tex=tex;
+                auto params=pl_render_fast_params;params.dither_params=nullptr;
+                Assert::IsTrue(pl_render_image(m_renderer,&image,&target,&params));
+                std::vector<RgbaPixel> pixels(40*24);
+                pl_tex_transfer_params read{};read.tex=output;read.ptr=pixels.data();
+                Assert::IsTrue(pl_tex_download(gpu,&read));
+                return pixels;
+            };
+            const auto expected=draw(exact);
+            const auto actual=draw(stage.Current(frames));
+            Assert::IsTrue(expected[0].r>expected[0].b);
+            for (size_t i=0;i<actual.size();++i)
+                Assert::IsTrue(PixelDistance(actual[i],expected[i])<=3);
+            pl_tex_destroy(gpu,&input);pl_tex_destroy(gpu,&output);pl_tex_destroy(gpu,&exact);
+            publish(578,992,180,255);
+            stage.AfterPresent(frames);
+            stage.Stop();
+            Assert::IsTrue(stage.Current(frames)==nullptr);
+            Assert::IsTrue(stage.Start(m_d3d11));
+            publish(11,3,202,219);
+            service(7);
+            Assert::IsTrue(stage.ImageWidth()==11 && stage.ImageHeight()==3);
+        }
 
 		RgbaPixel Render(const pl_custom_lut* lut)
 		{
@@ -961,6 +1049,13 @@ namespace VideoProcessorTest
 	TEST_CLASS(LibplaceboLutParserTests)
 	{
 	public:
+
+        TEST_METHOD(AsyncStatsStagePreservesColorAlphaPlacementAndClearAcrossRestart)
+        {
+            TargetLutGpuFixture fixture;
+            Assert::IsTrue(fixture.Create());
+            fixture.VerifyStatsStage();
+        }
 
         TEST_METHOD(HdrTargetGammaMigratesRenderingAliasWithoutDisplayDependency)
         {

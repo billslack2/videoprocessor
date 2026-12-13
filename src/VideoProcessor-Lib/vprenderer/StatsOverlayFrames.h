@@ -36,6 +36,7 @@ public:
         {
             std::lock_guard<std::mutex> guard(publicationMutex);
             std::swap(staging,published);
+            if (!pixels) clearedThrough.store(serial,std::memory_order_release);
             visible.store(pixels!=nullptr,std::memory_order_release);
             pending.store(true,std::memory_order_release);
         }
@@ -54,11 +55,14 @@ public:
         return true;
     }
 
+    uint64_t ClearedThrough() const { return clearedThrough.load(std::memory_order_acquire); }
+    bool Pending() const { return pending.load(std::memory_order_acquire); }
     bool Visible() const { return visible.load(std::memory_order_acquire); }
 
 private:
     std::mutex writerMutex, publicationMutex;
     Frame staging, published;
+    std::atomic<uint64_t> clearedThrough{0};
     uint64_t serial=0;
     std::atomic<bool> pending{false}, visible{false};
 };
