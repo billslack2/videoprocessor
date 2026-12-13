@@ -298,8 +298,12 @@ public:
         VerifyNative(shown);
         shown = raw;
         shown.queueDroppedFrames += 3;
+        shown.repeatPresents += 7;
+        shown.flipActive = false;
         shown.capturedDroppedFrames = 1;
         shown.Subtract(baseline);
+        const auto windowed = StatsOverlayWindow::BuildStatsRows(shown);
+        Assert::AreEqual(L"3 dropped, 7 repeated", Find(windowed, L"Output frames:").value.c_str());
         Assert::AreEqual(uint64_t(3), shown.queueDroppedFrames);
         Assert::AreEqual(uint64_t(1), shown.capturedDroppedFrames);
         shown = raw;
@@ -338,7 +342,7 @@ public:
         stats.enhancedLogging = true;
         stats.hasPlaybackCounters = false;
         const auto rows = StatsOverlayWindow::BuildStatsRows(stats);
-        Assert::AreEqual(L"9 dropped", Find(rows, L"Output frames:").value.c_str());
+        Assert::AreEqual(L"9 dropped, repeats N/A", Find(rows, L"Output frames:").value.c_str());
         Assert::IsTrue(std::none_of(rows.begin(), rows.end(), [](const auto& row) {
             return row.label == L"Submit gaps:" || row.label == L"Drop detail:";
         }));
@@ -351,21 +355,25 @@ public:
         stats.twoRefresh = 2;
         auto rows = StatsOverlayWindow::BuildStatsRows(stats);
         Assert::AreEqual(L"01:01:01", Find(rows, L"Stats elapsed:").value.c_str());
-        Assert::AreEqual(L"0 dropped", Find(rows, L"Output frames:").value.c_str());
-        Assert::IsTrue(std::none_of(rows.begin(), rows.end(), [](const auto& row) {
-            return row.label == L"2-refresh gaps:";
-        }));
-        stats.flipActive = true;
-        rows = StatsOverlayWindow::BuildStatsRows(stats);
-        for (bool available : {false,true}) {
-            stats.statsAvailable = available;
-            rows = StatsOverlayWindow::BuildStatsRows(stats);
-            Assert::IsTrue(std::none_of(rows.begin(),rows.end(),[](const auto& row) {
-                return row.label == L"2-refresh gaps:";
-            }));
-            Assert::AreEqual(L"0 dropped, 0 repeated", Find(rows, L"Output frames:").value.c_str());
+        Assert::AreEqual(L"0 dropped, 0 repeated", Find(rows, L"Output frames:").value.c_str());
+        stats.queueDroppedFrames = 2;
+        stats.repeatPresents = 5;
+        stats.sceneDetectCorrectionRepeats = 1;
+        for (bool flip : {false, true})
+        {
+            stats.flipActive = flip;
+            for (bool available : {false, true})
+            {
+                stats.statsAvailable = available;
+                rows = StatsOverlayWindow::BuildStatsRows(stats);
+                Assert::IsTrue(std::none_of(rows.begin(), rows.end(), [](const auto& row) {
+                    return row.label == L"2-refresh gaps:";
+                }));
+                Assert::AreEqual(L"2 dropped, 5 repeated", Find(rows, L"Output frames:").value.c_str());
+                Assert::AreEqual(L"0 / 1", Find(rows, L"- Action D/R:").value.c_str());
+                VerifyNative(stats);
+            }
         }
-        VerifyNative(stats);
     }
     TEST_METHOD(DelayUsesPlainMillisecondsForEstimatedDxgiAndScheduledTiming)
     {
@@ -406,7 +414,7 @@ public:
         auto rows = StatsOverlayWindow::BuildStatsRows(stats);
         Assert::AreEqual(L"46.10 / 50.00 expected (5s)", Find(rows,L"Capture fps:").value.c_str());
         Assert::AreEqual(L"991 captured, 238 missed", Find(rows,L"Input frames:").value.c_str());
-        Assert::AreEqual(L"0 dropped", Find(rows,L"Output frames:").value.c_str());
+        Assert::AreEqual(L"0 dropped, repeats N/A", Find(rows,L"Output frames:").value.c_str());
         Assert::AreEqual(L"RGB24 -> BGRA (lossless)", Find(rows,L"Capture packing:").value.c_str());
         VerifyNative(stats);
         stats.captureDelivery = {};
@@ -434,7 +442,7 @@ public:
             const auto rows = StatsOverlayWindow::BuildStatsRows(stats);
             Assert::AreEqual(L"59.94 / 59.94 expected (5s)", Find(rows, L"Capture fps:").value.c_str());
             Assert::AreEqual(L"0 captured, 23 missed", Find(rows, L"Input frames:").value.c_str());
-            Assert::AreEqual(L"2 dropped", Find(rows, L"Output frames:").value.c_str());
+            Assert::AreEqual(L"2 dropped, repeats N/A", Find(rows, L"Output frames:").value.c_str());
             Assert::IsTrue(std::none_of(rows.begin(), rows.end(), [](const auto& row) {
                 return row.label == L"Capture packing:" || row.label == L"Dropped:";
             }));

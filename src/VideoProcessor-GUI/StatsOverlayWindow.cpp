@@ -727,11 +727,10 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
     }
     add(L"Input frames:", formatCounter(L"%llu captured, %llu missed",
         stats.rendererCapturedFrames, stats.capturedDroppedFrames));
-    // Only the flip presenter reports VP cadence repeats. DXGI refresh
-    // deltas are a separate diagnostic and may describe another monitor.
-    add(L"Output frames:", stats.hasPlaybackCounters && stats.flipActive
+    // Renderer submissions are independent of DXGI display statistics.
+    add(L"Output frames:", stats.hasPlaybackCounters
         ? formatCounter(L"%llu dropped, %llu repeated", stats.queueDroppedFrames, stats.repeatPresents)
-        : formatCounter(L"%llu dropped", stats.queueDroppedFrames));
+        : formatCounter(L"%llu dropped, repeats N/A", stats.queueDroppedFrames));
     if (stats.hasPlaybackCounters && stats.enhancedLogging)
     {
         add(L"Drop detail:", formatCounter(L"%llu overflow, %llu recovery", stats.overflowDrops, stats.recoveryDrops));

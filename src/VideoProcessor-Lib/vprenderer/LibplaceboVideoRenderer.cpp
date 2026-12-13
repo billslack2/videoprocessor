@@ -4894,7 +4894,6 @@ struct LibplaceboVideoRenderer::Impl
         }
         if (record.cadenceRepeat) {
             ++w.repeats;
-            repeatPresents.fetch_add(1, std::memory_order_relaxed);
         }
         else
         {
@@ -22047,7 +22046,7 @@ releaseDriftBaseRetention =
                     }
                 }
             }
-            const AlphaDxgiPresentationSample sample = ObservePresent(record, stages, captureRateHz);
+            const AlphaDxgiPresentationSample sample = ObservePresent(record, sourceRepeat, stages, captureRateHz);
             LogFrameStamp(stamp,record);
             if (AnalysisDiagnosticTrace::FramesActive())
             {
@@ -22880,10 +22879,15 @@ releaseDriftBaseRetention =
 		return rendered && submitted;
 	}
 
-    AlphaDxgiPresentationSample ObservePresent(AlphaPresentationRecord& record,
+    AlphaDxgiPresentationSample ObservePresent(AlphaPresentationRecord& record, SourceRepeatKind outputKind,
         const AlphaRecoveryHistory::Stages& stages = {}, double sourceHz = 0)
     {
         const int64_t submittedAtNs = SteadyClockNowNs();
+        // Both presenters reach this point only after a successful submission.
+        // The flip trace also flags inserted temporal draws as source reuse.
+        // Those draws and Windows holding an image are not explicit VP repeats.
+        if (outputKind == SourceRepeatKind::CadenceRepeat)
+            repeatPresents.fetch_add(1, std::memory_order_relaxed);
         AlphaDxgiPresentationSample sample;
         sample.generation = record.generation;
         LARGE_INTEGER frequency{};
@@ -23231,7 +23235,7 @@ releaseDriftBaseRetention =
             (record.swapEndQpc - started) * 1000.0 / frequency.QuadPart : 0.0;
         displayVsyncClock.Submitted();
         ++renderLoadSubmissionSerial;
-        ObservePresent(record);
+        ObservePresent(record, SourceRepeatKind::CadenceRepeat);
         LogFrameStamp(stamp,record);
         ++successfulPresentCount;
         if(smActiveTraceEnabled) {
