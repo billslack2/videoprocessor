@@ -158,6 +158,15 @@ struct AlphaOsdDelayEstimate
 	int64_t lastWaitQpc = 0;
 	uint64_t outputEpoch = 0;
 	bool slotEstimate = false;
+	// A flip may already have left the latency queue but still await scanout.
+	// Use only advancing present IDs, never a shared desktop's refresh clock.
+	unsigned pending = 0, lastPending = 0;
+	uint32_t lastSampleId = 0;
+	int64_t lastSampleQpc = 0, lastQueryQpc = 0;
+	double probePeakMs = 0;
+	bool probeDisabled = false;
+	bool NeedsCount() const;
+	void ObserveCount(uint32_t displayedId, double queryMs);
 
 	void Submitted(const AlphaPresentationRecord& record, int64_t frequency,
 		double targetHz, unsigned queueDepth, uint64_t revision, uintptr_t targetMonitor,

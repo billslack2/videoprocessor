@@ -112,6 +112,69 @@ namespace Tests
             }
         }
 
+        TEST_METHOD(OsdCountNeedsFreshConsistentPresentIdsAndNeverAddsAFrameUnconditionally)
+        {
+            AlphaOsdDelayEstimate e;
+            auto r=Record(100);
+            r.selectedCaptureTimestamp=1;
+            r.swapEndQpc=1000000;
+            const auto submit=[&](uint32_t count, double cost=0.002, uint64_t epoch=1) {
+                ++r.presentId;
+                r.swapEndQpc+=20000;
+                r.submitQpc=r.swapEndQpc-100;
+                e.Submitted(r,1000000,50.0,3,2,7,r.swapEndQpc-5000,15.0,epoch);
+                if (e.NeedsCount()) e.ObserveCount(count ? r.presentId-count : 0,cost);
+            };
+            const auto run=[&](unsigned n, unsigned count) { while(n--) submit(count); };
+            run(2,4);
+            Assert::AreEqual(55.0,e.presentMs);
+            Assert::AreEqual(0u,e.pending);
+            run(13,4);
+            Assert::AreEqual(75.0,e.presentMs);
+            Assert::AreEqual(4u,e.pending);
+            run(12,4);
+            Assert::AreEqual(75.0,e.presentMs);
+            submit(3);
+            Assert::AreEqual(0u,e.pending);
+            Assert::AreEqual(55.0,e.presentMs);
+            run(13,3);
+            Assert::AreEqual(3u,e.pending);
+            Assert::AreEqual(55.0,e.presentMs);
+            run(26,6);
+            Assert::AreEqual(0u,e.pending);
+            run(26,4);
+            Assert::AreEqual(4u,e.pending);
+            run(13,0);
+            Assert::AreEqual(0u,e.pending);
+            run(26,4);
+            Assert::AreEqual(4u,e.pending);
+            ++r.presentId;
+            submit(4);
+            Assert::AreEqual(0u,e.pending);
+            run(26,4);
+            Assert::AreEqual(4u,e.pending);
+            submit(4,0.002,2);
+            Assert::IsFalse(e.slotEstimate);
+            Assert::AreEqual(0u,e.pending);
+            submit(4,0.7,2);
+            Assert::IsTrue(e.probeDisabled);
+            for (unsigned i=0;i<80;++i) submit(4,0.002,2);
+            Assert::AreEqual(0u,e.pending);
+            Assert::AreEqual(55.0,e.presentMs);
+            submit(4);
+            Assert::IsFalse(e.probeDisabled);
+            run(15,4);
+            Assert::AreEqual(4u,e.pending);
+            for (unsigned i=0;i<51;++i) {
+                ++r.presentId;
+                r.swapEndQpc+=20000;
+                r.submitQpc=r.swapEndQpc-100;
+                e.Submitted(r,1000000,50.0,3,2,7,r.swapEndQpc-5000,15.0,1);
+            }
+            Assert::AreEqual(0u,e.pending);
+            Assert::AreEqual(55.0,e.presentMs);
+        }
+
         TEST_METHOD(WaitableDelayNeedsRealPressureAndRejectsStaleOrReplacedSlots)
         {
             AlphaOsdDelayEstimate estimate;

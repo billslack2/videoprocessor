@@ -92,6 +92,12 @@ void AlphaOsdDelayEstimate::Submitted(const AlphaPresentationRecord& record,
 		const double queuedMs = (std::min)(presentMs + periodMs - elapsedMs, capacity * periodMs);
 		leadMs = (std::max)(leadMs, queuedMs);
 	}
+	if (!continuous)
+	{
+		probeDisabled = false;
+		probePeakMs = 0;
+		lastQueryQpc = 0;
+	}
 	// A steady one-in/one-out FIFO can be full indefinitely without a burst.
 	// Two successive waits a refresh apart suggest that each newly freed
 	// slot replaces one of capacity pending presents. A free slot at startup,
@@ -114,18 +120,56 @@ void AlphaOsdDelayEstimate::Submitted(const AlphaPresentationRecord& record,
 			slotEstimate = true;
 		}
 	}
+	// A source stall, new chain, skipped submission or missed slot ends
+	// the run of consecutive presents on which the count was based.
+	if (!slotEstimate || !record.presentId || !submission.presentId ||
+		record.presentId != submission.presentId + 1 ||
+		record.swapEndQpc - lastSampleQpc > frequency)
+	{
+		pending = lastPending = lastSampleId = 0;
+		lastSampleQpc = 0;
+	}
+	if (slotEstimate && pending)
+		leadMs += (static_cast<double>(pending) - capacity) * periodMs;
 	lastWaitQpc = usableSlot ? slotReadyQpc : 0;
 	outputEpoch = epoch;
 	// Reuse the clock-pair conversion at the measured end of Present. Add
 	// the unobserved wait separately so a prediction is never a DXGI timestamp.
 	submission = {record.selectedCaptureTimestamp, record.swapEndQpc, record.swapEndQpc, frequency};
 	submission.selectedSource = record.selectedSourceSequence;
+	submission.presentId = record.presentId;
 	generation = record.generation;
 	outputRevision = revision;
 	monitor = targetMonitor;
 	refreshHz = targetHz;
 	depth = capacity;
 	presentMs = leadMs;
+}
+
+bool AlphaOsdDelayEstimate::NeedsCount() const
+{
+	return slotEstimate && submission.presentId && !probeDisabled &&
+		(!lastQueryQpc || submission.swapEndQpc - lastQueryQpc >= submission.qpcFrequency / 4);
+}
+
+void AlphaOsdDelayEstimate::ObserveCount(uint32_t displayedId, double queryMs)
+{
+	if (!NeedsCount()) return;
+	probePeakMs = (std::max)(probePeakMs, queryMs);
+	probeDisabled = !std::isfinite(queryMs) || queryMs < 0 || queryMs > 0.5;
+	const uint32_t id = submission.presentId;
+	const unsigned count = id - displayedId;
+	const bool valid = !probeDisabled && displayedId && displayedId < id &&
+		count >= depth && count <= depth + 1;
+	// Require two samples with identical occupancy and forward progress.
+	// Absence, disagreement and stale counts revert to the waitable estimate.
+	const unsigned next = valid && lastPending == count && id > lastSampleId ? count : 0;
+	presentMs += (static_cast<double>(next ? next : depth) -
+		(pending ? pending : depth)) * 1000.0 / refreshHz;
+	pending = next;
+	lastPending = valid ? count : 0;
+	lastQueryQpc = lastSampleQpc = submission.swapEndQpc;
+	lastSampleId = id;
 }
 
 bool AlphaOsdDelayEstimate::DelayAt(int64_t hardwareNow, int64_t hardwareFrequency,

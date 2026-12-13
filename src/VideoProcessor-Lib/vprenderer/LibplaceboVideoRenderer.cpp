@@ -4647,7 +4647,7 @@ struct LibplaceboVideoRenderer::Impl
 	AlphaCadenceCorrectionPolicy cadenceCorrectionPolicy;
 	AlphaPresentationTelemetry presentationTelemetry;
 	std::mutex osdDelayMutex;
-	AlphaOsdDelayEstimate osdDelayEstimate;
+	AlphaOsdDelayEstimate liveDelayEstimate, osdDelayEstimate;
 	uint64_t lastFramePacingGeneration = 0;
 	int64_t lastFramePacingSubmitQpc = 0;
 	int64_t lastFramePacingCallbackQpc = 0;
@@ -22976,18 +22976,34 @@ releaseDriftBaseRetention =
         presentationTelemetry.Observe(sample);
         ObserveFlip(record, sample, previousDisplay, nativeSwapchain.p, stages, sourceHz);
         {
-            // Optional telemetry must never hold up a live submission.
-            std::unique_lock<std::mutex> guard(osdDelayMutex, std::try_to_lock);
-            if (guard.owns_lock()) {
-                // FinishPacing can move ReadyAt past the actual waitable wake.
-                // Only an unmodified, successful wait can supply phase.
-                const bool waited = flipQueue.Active() && !flipQueue.Bypassed() &&
-                    flipQueue.PacingMs()==0 && !record.handoffWaitMs;
-                osdDelayEstimate.Submitted(record, sample.qpcFrequency, sample.expectedDisplayHz,
-                    flipQueue.Depth(), startupReadinessRevision.load(std::memory_order_acquire),
-                    reinterpret_cast<uintptr_t>(negotiatedMonitor),
-                    waited ? flipQueue.ReadyAt() : 0, flipQueue.CreditWaitMs(),displayCadenceOutputEpoch);
+            // FinishPacing can move ReadyAt past the actual waitable wake.
+            // Only an unmodified, successful wait can supply phase.
+            const bool waited = flipQueue.Active() && !flipQueue.Bypassed() &&
+                flipQueue.PacingMs()==0 && !record.handoffWaitMs;
+            liveDelayEstimate.Submitted(record, sample.qpcFrequency, sample.expectedDisplayHz,
+                flipQueue.Depth(), startupReadinessRevision.load(std::memory_order_acquire),
+                reinterpret_cast<uintptr_t>(negotiatedMonitor),
+                waited ? flipQueue.ReadyAt() : 0, flipQueue.CreditWaitMs(), displayCadenceOutputEpoch);
+            if (liveDelayEstimate.NeedsCount() && statsOverlayFrames.Visible()) {
+                if (sample.available) {
+                    liveDelayEstimate.ObserveCount(sample.presentCount, 0.0);
+                } else if (nativeSwapchain &&
+                    statisticsScope == SwapchainOutputProbe::FrameStatisticsScope::SharedDesktop &&
+                    !outputRenegotiationPending.load(std::memory_order_acquire)) {
+                    // Keep DXGI on its owning thread, after Present, at most four
+                    // samples/s in steady state. No shared refresh counters or
+                    // times may enter presentation telemetry or pacing.
+                    DXGI_FRAME_STATISTICS counts{};
+                    const auto begin = PerformanceCounterNow();
+                    const HRESULT hr = nativeSwapchain->GetFrameStatistics(&counts);
+                    const auto end = PerformanceCounterNow();
+                    liveDelayEstimate.ObserveCount(hr == S_OK ? counts.PresentCount : 0,
+                        (end - begin) * 1000.0 / sample.qpcFrequency);
+                }
             }
+            // Never hold the publication lock across a DXGI query or wait for UI sampling.
+            std::unique_lock<std::mutex> guard(osdDelayMutex, std::try_to_lock);
+            if (guard.owns_lock()) osdDelayEstimate = liveDelayEstimate;
         }
 
         if (displayCadenceSourceGeneration != record.generation)
@@ -25419,9 +25435,10 @@ bool LibplaceboVideoRenderer::GetEstimatedPresentationDelay(double& leadMs, doub
 		return false;
 	// UI sampling only. Correlate the exact estimated frame with external
 	// scanout traces without taking either lock or polling DXGI on the draw path.
-	DebugLog::Log("VP OSD delay estimate: generation=%llu source=%llu swap_end_qpc=%lld method=%s depth=%u target_hz=%.6f capture_to_swap_ms=%.3f present_ms=%.3f total_ms=%.3f",
+	DebugLog::Log("VP OSD delay estimate: generation=%llu source=%llu swap_end_qpc=%lld method=%s depth=%u pending=%u sample=%u query_peak_ms=%.4f target_hz=%.6f capture_to_swap_ms=%.3f present_ms=%.3f total_ms=%.3f",
 		estimate.generation, estimate.submission.selectedSource, estimate.submission.swapEndQpc,
-		estimate.slotEstimate ? "waitable" : "cadence", estimate.depth, estimate.refreshHz,
+		estimate.pending ? "present_ids" : estimate.slotEstimate ? "waitable" : "cadence",
+		estimate.depth, estimate.pending, estimate.lastPending, estimate.probePeakMs, estimate.refreshHz,
 		totalMs - leadMs, leadMs, totalMs);
 	return true;
 }
