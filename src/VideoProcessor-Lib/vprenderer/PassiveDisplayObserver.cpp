@@ -132,7 +132,7 @@ struct PassiveDisplayObserver::State {
     void IdleUnavailable() {
         accepting.store(true, std::memory_order_release);
         do {
-            meter.Drain(ObserverQpc(), frequency, false);
+            meter.Drain(frequency, false);
             Publish(false);
         } while (WaitForSingleObject(stop.value, 100) == WAIT_TIMEOUT);
     }
@@ -197,7 +197,7 @@ struct PassiveDisplayObserver::State {
         const uint64_t started=GetTickCount64();
         uint64_t nextPublish=0;
         while(WaitForSingleObject(stop.value,20)==WAIT_TIMEOUT) {
-            meter.Drain(ObserverQpc(),frequency);
+            meter.Drain(frequency);
             DWORD available=0;
             if(!PeekNamedPipe(outputRead.value,nullptr,0,nullptr,&available,nullptr)) break;
             // Bound each iteration even if the collector floods/stalls/restarts.
@@ -218,7 +218,7 @@ struct PassiveDisplayObserver::State {
                 }
             }
             if(!protocolValid) { if(!error || error==ERROR_NOT_READY) error=ERROR_INVALID_DATA; break; }
-            meter.Drain(ObserverQpc(),frequency);
+            meter.Drain(frequency);
             const uint64_t now=GetTickCount64();
             if(now>=nextPublish) { Publish(true); nextPublish=now+100; }
             if((!hello && now-started>5000) || (hello && ((!lastStatusTick && now-started>5000) || (lastStatusTick && now-lastStatusTick>5000)))) {
@@ -274,7 +274,9 @@ DisplayCountersV1 PassiveDisplayObserver::Snapshot(bool reset) const {
         LARGE_INTEGER hz{};
         QueryPerformanceFrequency(&hz);
         const auto age = ObserverQpc() - result.lastPresent;
-        if (age < 0 || age > 2 * hz.QuadPart) result.fresh = false;
+        // A healthy Windows batch can cover two seconds of display time.
+        // Mark stale asynchronously without retiring pending submissions.
+        if (age < 0 || age > 3 * hz.QuadPart) result.fresh = false;
     }
     return result;
 }

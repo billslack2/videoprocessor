@@ -380,6 +380,7 @@ int wmain(int argc, wchar_t** argv)
     ULONG queryStatus = ERROR_SUCCESS;
     ULONG eventsLost = 0;
     ULONG buffersLost = 0;
+    std::vector<ProcessEvent> processes;
     std::vector<std::shared_ptr<PresentEvent>> events;
     DWORD loopError = ERROR_SUCCESS;
 
@@ -391,6 +392,11 @@ int wmain(int argc, wchar_t** argv)
 
         if (now >= nextStatusAt)
         {
+            // PresentData also queues OS process metadata. Never retain or
+            // publish it: the parent already supplied the exact video PID.
+            processes.clear();
+            consumer.DequeueProcessEvents(processes);
+            processes.clear();
             queryStatus = QueryLossCounters(session, eventsLost, buffersLost);
             const auto overflow = consumer.mCompletedPresentRingOverflowCount.load(
                 std::memory_order_relaxed);

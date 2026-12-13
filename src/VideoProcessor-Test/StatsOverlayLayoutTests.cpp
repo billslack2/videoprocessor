@@ -297,11 +297,11 @@ public:
         frame = Frame(400); frame.repeat = true;
         frame.dxgiPrevious = 305; frame.dxgiRefreshes = 3;
         Assert::IsTrue(m.SubmitIntent(frame));
-        m.Drain(420, 6000);
+        m.Drain(6000);
         m.ObserveEvent(Present(300, 340));  // Arrives before the discard.
         m.ObserveEvent(Present(200, 0));
         m.ObserveEvent(Present(400, 640));
-        m.Drain(720, 6000);
+        m.Drain(6000);
         auto d = m.Snapshot();
         Assert::AreEqual(uint64_t(3), d.displayed);
         Assert::AreEqual(uint64_t(1), d.discarded);
@@ -331,7 +331,7 @@ public:
     {
         Meter m;
         m.SubmitIntent(Frame(100));
-        m.Drain(125,6000);
+        m.Drain(6000);
         m.RequestReset(175);
         m.ObserveEvent(Present(100,240));
         m.SubmitIntent(Frame(200));
@@ -341,19 +341,41 @@ public:
         auto other = Present(300,440); ++other.address;
         m.ObserveEvent(other);
         m.ObserveEvent(Present(400,640));
-        m.Drain(13000,6000);
+        m.Drain(6000);
+        Assert::AreEqual(uint64_t(0), m.Snapshot().gaps);
+        m.SubmitIntent(Frame(2100));
+        auto lost = Present(2100,2140);
+        lost.flags = 1;
+        m.ObserveEvent(lost);
+        m.Drain(6000);
         auto d = m.Snapshot();
         Assert::AreEqual(uint64_t(2), d.displayed);
-        Assert::AreEqual(uint64_t(1), d.gaps);
+        Assert::AreEqual(uint64_t(2), d.gaps);
         Assert::AreEqual(uint64_t(0), d.held);
         m.RequestReset(13001);
         m.SubmitIntent(Frame(13100));
         m.SubmitIntent(Frame(13200));
         m.ObserveEvent(Present(13100,13140));
         m.ObserveEvent(Present(13200,13240));
-        m.Drain(13300,6000);
+        m.Drain(6000);
         d = m.Snapshot();
         Assert::IsTrue(d.firstPresent == 13102 && d.lastPresent == 13202 && d.intervals == 1 && !d.gaps);
+    }
+
+    TEST_METHOD(DelayedTraceBatchCannotExpireSuccessfulVideoSubmissions)
+    {
+        Meter m;
+        // 180 successful presents at 60 Hz before the OS delivers any events.
+        for (int i = 1; i <= 180; ++i) {
+            Assert::IsTrue(m.SubmitIntent(Frame(100*i)));
+            m.Drain(6000);
+        }
+        Assert::IsTrue(!m.Snapshot().gaps && !m.Snapshot().displayed);
+        for (int i = 1; i <= 180; ++i)
+            m.ObserveEvent(Present(100*i,100*i + 40 + (i > 100 ? 100 : 0)));
+        m.Drain(6000);
+        const auto d = m.Snapshot();
+        Assert::IsTrue(d.displayed == 180 && d.intervals == 179 && d.held == 1 && !d.gaps);
     }
 
     TEST_METHOD(ObserverOverloadModeAndRateChangesNeverGenerateRepeats)
@@ -362,7 +384,7 @@ public:
         bool full = false;
         for (int i = 1; i <= 1024; ++i) full |= !m.SubmitIntent(Frame(i*100));
         Assert::IsTrue(full);
-        m.Drain(102500,6000);
+        m.Drain(6000);
         Assert::IsTrue(m.Snapshot().gaps > 0);
         m.SubmitIntent(Frame(102600));
         auto next = Frame(102700); next.outputEpoch++;
@@ -375,7 +397,7 @@ public:
         m.ObserveEvent(Present(102700,102840));
         m.ObserveEvent(Present(102800,103040));
         m.ObserveEvent(Present(102900,103340));
-        m.Drain(103400,6000);
+        m.Drain(6000);
         const auto d = m.Snapshot();
         Assert::IsTrue(d.gaps > 1 && d.displayed == 4 && !d.held && !d.repeated);
     }

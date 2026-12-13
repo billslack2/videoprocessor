@@ -44,7 +44,7 @@ class Meter
     uint32_t earlySize = 0;
     OutputIntent previous{};
     uint32_t mode = 0;
-    int64_t screen = 0;
+    int64_t screen = 0, latestMatched = 0;
     DisplayCountersV1 totals{};
 
     static bool Matches(const OutputIntent& i, const Event& e)
@@ -99,6 +99,7 @@ class Meter
         const auto floor = reset.load(std::memory_order_acquire);
         if (floor == totals.cutoff) return;
         head = size = earlySize = 0;
+        latestMatched = 0;
         totals = {};
         totals.cutoff = floor;
         Boundary();
@@ -125,6 +126,7 @@ public:
     {
         ApplyReset();
         head = size = earlySize = 0;
+        latestMatched = 0;
         Gap();
     }
     void ObserveEvent(const Event& e)
@@ -136,13 +138,14 @@ public:
             auto& slot = pending[(head+n) % Capacity];
             if (Matches(slot.intent, e)) {
                 slot.event = e;
+                if (slot.intent.start > latestMatched) latestMatched = slot.intent.start;
                 return;
             }
         }
         if (earlySize == Capacity) { Gap(); earlySize = 0; }
         early[earlySize++] = e;
     }
-    void Drain(int64_t now, int64_t frequency, bool trace = true)
+    void Drain(int64_t frequency, bool trace = true)
     {
         ApplyReset();
         const auto lost = lostAt.exchange(0, std::memory_order_acquire);
@@ -164,7 +167,10 @@ public:
             for (uint32_t k = 0; k < earlySize;) {
                 const auto& event = early[k];
                 if (static_cast<int64_t>(event.start) > i.end) { ++k; continue; }
-                if (Matches(i,event)) slot.event = event;
+                if (Matches(i,event)) {
+                    slot.event = event;
+                    if (i.start > latestMatched) latestMatched = i.start;
+                }
                 early[k] = early[--earlySize];
             }
         }
@@ -172,7 +178,11 @@ public:
         while (size) {
             const auto& slot = pending[head];
             if (slot.event.start) Observe(slot.intent, slot.event, frequency);
-            else if (frequency > 0 && now - slot.intent.end > 2 * frequency) Gap();
+            // Windows delivers ETW in batches, sometimes over two seconds
+            // late. Advance only on matched video event time, never because
+            // the wall clock advanced while waiting for a batch. With no
+            // events the UI marks stale data and the fixed ring bounds memory.
+            else if (frequency > 0 && latestMatched - slot.intent.end > frequency / 4) Gap();
             else break; // Resolve out-of-order evidence in submission order.
             Pop();
         }
