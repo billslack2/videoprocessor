@@ -563,14 +563,6 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
         CString value(resolution[i].c_str()); value.TrimLeft();
         add(i == 0 ? L"Resolution:" : L"", value);
     }
-    if (stats.playbackPhase != OsdPlaybackSession::Phase::Counting)
-    {
-        const CString status = stats.playbackPhase == OsdPlaybackSession::Phase::WarmingUp
-            ? format(L"Warming up (%llu s)", OsdPlaybackSession::WarmupSeconds)
-            : CString(L"Waiting for video");
-        add(L"Playback stats:", status);
-        return rows;
-    }
     if (stats.isAlphaRenderer)
         add(L"Aspect Ratio:", format(L"%s (%s)", present(stats.aspectRatio).GetString(),
             present(stats.aspectName, L"Unknown").GetString()));
@@ -655,8 +647,7 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
     }
     gap = StatsOverlayLayout::SectionGap;
     const bool delayKnown = stats.isAlphaRenderer ? stats.presentationTargetTimingKnown : stats.scheduledLatencyKnown;
-    const auto delayFormat = !stats.isAlphaRenderer ? L"%.0f ms" :
-        stats.presentationTargetTimingEstimated ? L"~%.0f ms (est.)" : L"~%.0f ms (DXGI)";
+    constexpr auto delayFormat = L"%.0f ms";
     add(L"Delay:", delayKnown ? format(delayFormat, stats.isAlphaRenderer
         ? stats.captureToPresentationTargetMs : stats.scheduledLatencyMs) : CString(L"---"));
     const bool matchedDelay = stats.isAlphaRenderer && delayKnown;
@@ -713,7 +704,16 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
         add(L"Render budget:", outputInterval);
     }
     gap = StatsOverlayLayout::SectionGap;
-    add(L"Stats elapsed:", format(L"%02llu:%02llu:%02llu", stats.playbackSeconds / 3600,
+    // Only the elapsed clock and counters rebased by OsdCounters::Subtract
+    // depend on the five-second baseline. Live and rolling readings stay visible.
+    const auto formatCounter = [&](const wchar_t* pattern, auto... values) {
+        if (stats.playbackPhase == OsdPlaybackSession::Phase::WaitingForVideo)
+            return CString(L"Waiting for video");
+        if (stats.playbackPhase == OsdPlaybackSession::Phase::WarmingUp)
+            return CString(L"Warming up");
+        return format(pattern, values...);
+    };
+    add(L"Stats elapsed:", formatCounter(L"%02llu:%02llu:%02llu", stats.playbackSeconds / 3600,
         stats.playbackSeconds / 60 % 60, stats.playbackSeconds % 60));
     if (stats.captureDeliverySupported)
     {
@@ -725,17 +725,17 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
             : CString(L"unavailable"));
         if(capture.losslessRgb24Capture) add(L"Capture packing:",L"RGB24 -> BGRA (lossless)");
     }
-    add(L"Input frames:", format(L"%llu captured, %llu missed",
+    add(L"Input frames:", formatCounter(L"%llu captured, %llu missed",
         stats.rendererCapturedFrames, stats.capturedDroppedFrames));
     // Only the flip presenter reports VP cadence repeats. DXGI refresh
     // deltas are a separate diagnostic and may describe another monitor.
     add(L"Output frames:", stats.hasPlaybackCounters && stats.flipActive
-        ? format(L"%llu dropped, %llu repeated", stats.queueDroppedFrames, stats.repeatPresents)
-        : format(L"%llu dropped", stats.queueDroppedFrames));
+        ? formatCounter(L"%llu dropped, %llu repeated", stats.queueDroppedFrames, stats.repeatPresents)
+        : formatCounter(L"%llu dropped", stats.queueDroppedFrames));
     if (stats.hasPlaybackCounters && stats.enhancedLogging)
     {
-        add(L"Drop detail:", format(L"%llu overflow, %llu recovery", stats.overflowDrops, stats.recoveryDrops));
-        add(L"Submit gaps:", format(L"%llu", stats.longSubmissions));
+        add(L"Drop detail:", formatCounter(L"%llu overflow, %llu recovery", stats.overflowDrops, stats.recoveryDrops));
+        add(L"Submit gaps:", formatCounter(L"%llu", stats.longSubmissions));
     }
     add(L"D/R estimate:", present(stats.cadenceIntervalEstimate, L"Unavailable"));
     add(L"Scene Mode:", present(stats.sceneDetectMode, L"Off"));
@@ -745,8 +745,8 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
     else if (!stats.sceneTimingReady) sceneStatus = OsdTimingPolicy::WarmingEnabled ? L"Warming" : L"Measuring";
     else sceneStatus = stats.sceneTimingRatesCompatible ? L"Ready" : L"Unavailable";
     add(L"- Status:", sceneStatus);
-    add(L"- Action D/R:", format(L"%llu / %llu", stats.sceneDetectCorrectionDrops, stats.sceneDetectCorrectionRepeats));
-    add(L"- Detected:", format(L"%llu", stats.sceneDetectDetected));
+    add(L"- Action D/R:", formatCounter(L"%llu / %llu", stats.sceneDetectCorrectionDrops, stats.sceneDetectCorrectionRepeats));
+    add(L"- Detected:", formatCounter(L"%llu", stats.sceneDetectDetected));
     return rows;
 }
 

@@ -207,27 +207,53 @@ public:
         Assert::AreEqual(uint64_t(10), raw.queueDroppedFrames);
     }
 
-    TEST_METHOD(WarmupShowsStatusForBothRenderersAndAspectRefreshPreservesStats)
+    TEST_METHOD(WarmupKeepsBothOverlaysVisibleAndMasksOnlySessionCounters)
     {
         for (bool alpha : {false, true})
         {
             auto stats = Example(alpha);
             stats.queueDroppedFrames = 7;
+            stats.rendererCapturedFrames = 345;
+            stats.sceneDetectDetected = 18;
+            stats.playbackSeconds = 120;
+            stats.hasPlaybackCounters = stats.flipActive = alpha;
+            stats.enhancedLogging = true;
+            stats.captureDeliverySupported = true;
+            stats.captureDelivery.windowSeconds = 1;
+            stats.captureDelivery.deliveredFps = stats.captureDelivery.expectedFps = 24;
+            stats.hasConversionData = true;
+            stats.scheduledLatencyKnown = stats.presentationTargetTimingKnown = true;
+            stats.scheduledLatencyMs = stats.captureToPresentationTargetMs = 75;
+            stats.cadenceIntervalEstimate = L"Drop every 45m";
+            const auto counting = StatsOverlayWindow::BuildStatsRows(stats);
             for (auto phase : {OsdPlaybackSession::Phase::WaitingForVideo,
                                OsdPlaybackSession::Phase::WarmingUp})
             {
                 stats.playbackPhase = phase;
                 const auto rows = StatsOverlayWindow::BuildStatsRows(stats);
-                Assert::AreEqual(phase == OsdPlaybackSession::Phase::WaitingForVideo
-                    ? L"Waiting for video" : L"Warming up (5 s)", Find(rows, L"Playback stats:").value.c_str());
-                Assert::IsTrue(std::none_of(rows.begin(), rows.end(), [](const auto& row) {
-                    return row.label == L"Input frames:" || row.label == L"Output frames:" ||
-                        row.label == L"Stats elapsed:";
-                }));
+                const auto status = phase == OsdPlaybackSession::Phase::WaitingForVideo
+                    ? L"Waiting for video" : L"Warming up";
+                Assert::AreEqual(counting.size(), rows.size());
+                size_t masked = 0;
+                for (size_t i = 0; i < rows.size(); ++i)
+                {
+                    const auto& label = rows[i].label;
+                    Assert::IsTrue(label == counting[i].label);
+                    Assert::AreEqual(counting[i].gapBefore, rows[i].gapBefore);
+                    const bool counter = label == L"Stats elapsed:" || label == L"Input frames:" ||
+                        label == L"Output frames:" || label == L"Drop detail:" || label == L"Submit gaps:" ||
+                        label == L"- Action D/R:" || label == L"- Detected:";
+                    Assert::AreEqual(counter ? status : counting[i].value.c_str(), rows[i].value.c_str());
+                    if (counter) ++masked;
+                }
+                Assert::AreEqual(size_t(alpha ? 7 : 5), masked);
                 VerifyNative(stats);
             }
         }
+    }
 
+    TEST_METHOD(AspectRefreshPreservesPlaybackStats)
+    {
         auto shown = Example(true);
         shown.queueDroppedFrames = 2;
         shown.playbackSeconds = 12;
@@ -341,25 +367,29 @@ public:
         }
         VerifyNative(stats);
     }
-    TEST_METHOD(SwapchainLatencyIsExplicitlyAnEstimate)
+    TEST_METHOD(DelayUsesPlainMillisecondsForEstimatedDxgiAndScheduledTiming)
     {
-        auto stats=Example(true);
-        stats.isAlphaRenderer=true;
-        stats.presentationTargetTimingKnown=true;
-        stats.captureToPresentationTargetMs=75;
-        stats.presentationTargetLeadMs=6;
-        const auto rows=StatsOverlayWindow::BuildStatsRows(stats);
-        Assert::AreEqual(L"~75 ms (DXGI)",Find(rows,L"Delay:").value.c_str());
-        Assert::AreEqual(L"69 ms",Find(rows,L"- Renderer:").value.c_str());
-        Assert::AreEqual(L"~6 ms (DXGI)",Find(rows,L"- Present:").value.c_str());
-        VerifyNative(stats);
-
+        const auto verify = [](const StatsData& stats) {
+            const auto rows = StatsOverlayWindow::BuildStatsRows(stats);
+            Assert::AreEqual(L"75 ms", Find(rows, L"Delay:").value.c_str());
+            Assert::AreEqual(L"69 ms", Find(rows, L"- Renderer:").value.c_str());
+            Assert::AreEqual(L"6 ms", Find(rows, L"- Present:").value.c_str());
+            VerifyNative(stats);
+        };
+        auto stats = Example(true);
+        stats.presentationTargetTimingKnown = true;
+        stats.captureToPresentationTargetMs = 75;
+        stats.presentationTargetLeadMs = 6;
+        verify(stats);
         stats.presentationTargetTimingEstimated = true;
-        const auto estimated = StatsOverlayWindow::BuildStatsRows(stats);
-        Assert::AreEqual(L"~75 ms (est.)", Find(estimated, L"Delay:").value.c_str());
-        Assert::AreEqual(L"69 ms", Find(estimated, L"- Renderer:").value.c_str());
-        Assert::AreEqual(L"~6 ms (est.)", Find(estimated, L"- Present:").value.c_str());
-        VerifyNative(stats);
+        verify(stats);
+
+        auto scheduled = Example(false);
+        scheduled.scheduledLatencyKnown = scheduled.vpInternalLatencyKnown = true;
+        scheduled.scheduledLatencyMs = 75;
+        scheduled.dsScheduleLeadMs = 6;
+        scheduled.vpInternalLatencyMs = 69;
+        verify(scheduled);
     }
     TEST_METHOD(CaptureUnderDeliveryIsVisibleSeparatelyFromRendererDrops)
     {
