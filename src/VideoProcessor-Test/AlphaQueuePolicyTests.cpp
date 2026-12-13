@@ -2,6 +2,7 @@
 #include "CppUnitTest.h"
 
 #include <vprenderer/AlphaQueuePolicy.h>
+#include <vprenderer/PlaybackPreparation.h>
 #include <vprenderer/DxgiFlipQueue.h>
 #include <vprenderer/D3D11PlanarStage.h>
 #include <vprenderer/AlphaRecoveryHistory.h>
@@ -20,6 +21,47 @@ namespace Tests
 	TEST_CLASS(AlphaQueuePolicyTests)
 	{
 	public:
+        TEST_METHOD(DefaultPlaybackPreparationUsesWorkerAndSettlesToConfiguredReserve)
+        {
+            const auto p=PlaybackPreparation::Read([](const char*) { return '\0'; });
+            Assert::IsTrue(p.asyncUpload && p.settleQueue && p.cropHandoff);
+            Assert::IsFalse(p.overlapStartup);
+            Assert::AreEqual(0u,p.earlyDepth);
+            const auto stock=AlphaQueuePolicy::StartupStockForPreview(4,4,3,8,4,p.overlapStartup);
+            Assert::AreEqual(size_t(7),stock);
+            Assert::AreEqual(size_t(5),AlphaQueuePolicy::AdmissionDepth(4,8,3,p.settleQueue));
+        }
+
+        TEST_METHOD(PlaybackOverridesKeepIndependentOptOutAndLegacyExperiments)
+        {
+            const auto options=[](char upload, char settle, char crop, char early, char overlap) {
+                return PlaybackPreparation::Read([=](const char* name) {
+                    if (!strcmp(name,"VP_ASYNC_PLANAR_UPLOAD")) return upload;
+                    if (!strcmp(name,"VP_TRIAL_QUEUE_SETTLE")) return settle;
+                    if (!strcmp(name,"VP_TRIAL_CROP_HANDOFF")) return crop;
+                    if (!strcmp(name,"VP_EARLY_UPLOAD_FRAMES")) return early;
+                    if (!strcmp(name,"VP_TRIAL_STARTUP_OVERLAP")) return overlap;
+                    Assert::Fail(L"Unexpected playback switch");
+                    return char(0);
+                });
+            };
+            auto p=options('0','1',0,0,0);
+            Assert::IsTrue(!p.asyncUpload && !p.settleQueue && p.cropHandoff);
+            p=options(0,'0',0,0,0);
+            Assert::IsTrue(p.asyncUpload && !p.settleQueue && p.cropHandoff && !p.overlapStartup);
+            p=options(0,0,'0',0,0);
+            Assert::IsTrue(p.asyncUpload && p.settleQueue && !p.cropHandoff);
+            for (char depth : {'1','2'}) {
+                p=options('1','1','1',depth,0);
+                Assert::IsTrue(!p.asyncUpload && !p.settleQueue && p.cropHandoff);
+                Assert::AreEqual(unsigned(depth-'0'),p.earlyDepth);
+            }
+            p=options(0,0,0,0,'1');
+            Assert::IsTrue(p.overlapStartup && !p.settleQueue);
+            p=options('1','1','1','0','1');
+            Assert::IsTrue(!p.overlapStartup && p.settleQueue && p.asyncUpload && p.cropHandoff);
+        }
+
         TEST_METHOD(PlanarDrawRetryIsSingleUseAndRequiresTheExactCurrentPayload)
         {
             using Stage=D3D11PlanarStage;

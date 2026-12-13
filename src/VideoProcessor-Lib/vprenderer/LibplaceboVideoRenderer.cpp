@@ -50,6 +50,7 @@
 #include <microsoft_directshow/MadVRShaderLoader.h>
 #include <vprenderer/AlphaCadenceCorrectionPolicy.h>
 #include <vprenderer/AlphaQueuePolicy.h>
+#include <vprenderer/PlaybackPreparation.h>
 #include <vprenderer/AlphaRecoveryHistory.h>
 #include <vprenderer/VpGeometryWarmup.h>
 #include "DxgiFlipQueue.h"
@@ -5090,7 +5091,10 @@ struct LibplaceboVideoRenderer::Impl
     // Queue-side snapshots cannot read render-owned transfer or settings.
     std::atomic<bool> overlapStartup{false};
     std::atomic<bool> settleReserve{false};
-    bool requestOverlap=false, requestSettlement=false;
+    const PlaybackPreparation preparation = PlaybackPreparation::Read([](const char* name) {
+        char value[4]{};
+        return GetEnvironmentVariableA(name, value, sizeof(value)) == 1 ? value[0] : '\0';
+    });
     int transferFieldOrder=0;
 
     void PublishTransferPolicy()
@@ -5098,8 +5102,8 @@ struct LibplaceboVideoRenderer::Impl
         const bool eligible=transfer.Active() && !activeSettings.presentEveryVsync &&
             activeSettings.motion.smoothMotion=="off" &&
             !TemporalRenderer::WillDeinterlace(activeSettings.motion,false,transferFieldOrder);
-        overlapStartup.store(eligible && requestOverlap && !requestSettlement,std::memory_order_release);
-        settleReserve.store(eligible && requestSettlement,std::memory_order_release);
+        overlapStartup.store(eligible && preparation.overlapStartup,std::memory_order_release);
+        settleReserve.store(eligible && preparation.settleQueue,std::memory_order_release);
     }
     EarlyPlanarUploads::Entry stagedPlanes{};
     double transferPeakMs=0;
@@ -5129,14 +5133,15 @@ struct LibplaceboVideoRenderer::Impl
 
     void InitializeTransfer(const VideoState& state, VideoConversionOverride conversion)
     {
-        char value[4]{};
-        if (GetEnvironmentVariableA("VP_ASYNC_PLANAR_UPLOAD",value,sizeof(value))!=1 ||
-            value[0]!='1') return;
-        if (earlyDepth || !flipQueue.Active() || !state.displayMode ||
+        if (!preparation.asyncUpload) {
+            DebugLog::Log("VP transfer worker: enabled=0 reason=%s",earlyDepth ? "early_upload" : "disabled");
+            return;
+        }
+        if (!flipQueue.Active() || !state.displayMode ||
             state.displayMode->IsInterlaced() ||
             IsNativePlanarUpload(state.videoFrameEncoding,conversion,state.dolbyVisionTunnel) ||
             IsNativeRgbUpload(state.videoFrameEncoding,conversion,state.dolbyVisionTunnel)) {
-            DebugLog::Log("VP transfer worker: enabled=0 reason=unsupported_path_or_early_upload");
+            DebugLog::Log("VP transfer worker: enabled=0 reason=unsupported_path");
             return;
         }
         const int width=int(state.displayMode->FrameWidth()), height=int(state.displayMode->FrameHeight());
@@ -5159,9 +5164,6 @@ struct LibplaceboVideoRenderer::Impl
             for (auto& texture : stagedPlanes.textures) pl_tex_destroy(d3d11->gpu,&texture);
             transfer.Stop();
         }
-        char trial[4]{};
-        requestOverlap=GetEnvironmentVariableA("VP_TRIAL_STARTUP_OVERLAP",trial,sizeof(trial))==1 && trial[0]=='1';
-        requestSettlement=GetEnvironmentVariableA("VP_TRIAL_QUEUE_SETTLE",trial,sizeof(trial))==1 && trial[0]=='1';
         transferFieldOrder=static_cast<int>(state.displayMode->FirstFieldOrder());
         PublishTransferPolicy();
         DebugLog::Log("VP transfer worker: enabled=%d width=%d height=%d chroma=%d lead=1 startup_overlap=%d settle_reserve=%d",
@@ -5209,13 +5211,7 @@ struct LibplaceboVideoRenderer::Impl
     }
 
     EarlyPlanarUploads earlyUploads;
-    const unsigned earlyDepth = [] {
-        char value[4]{};
-        const auto n = GetEnvironmentVariableA("VP_EARLY_UPLOAD_FRAMES", value, sizeof(value));
-        const unsigned depth = n == 1 && (value[0] == '1' || value[0] == '2') ? value[0] - '0' : 0;
-        DebugLog::Log("VP early upload: configured_depth=%u", depth);
-        return depth;
-    }();
+    const unsigned earlyDepth = preparation.earlyDepth;
     bool earlyFailed = false;
     ActivePictureFrameIdentity earlyFailedId{};
     uint64_t earlyIssued[2]{}, earlyHits = 0, earlyDirect = 0, earlyFailures = 0, earlyOverBudget = 0;
@@ -23843,8 +23839,8 @@ void LibplaceboVideoRenderer::Build()
 	// RenderLoop performs the actual initialization on its own thread.
 	m_impl.reset(new Impl());
     m_impl->barWorkerStarted = m_impl->barWorker.StartBeforePlayback();
-    char cropTrial[4]{};
-    if (GetEnvironmentVariableA("VP_TRIAL_CROP_HANDOFF",cropTrial,sizeof(cropTrial))==1 && cropTrial[0]=='1')
+    DebugLog::Log("VP early upload: configured_depth=%u",m_impl->earlyDepth);
+    if (m_impl->preparation.cropHandoff)
         m_impl->cropHandoffEnabled=m_impl->cropHandoffWorker.StartBeforePlayback();
     DebugLog::Log("VP crop preparation: enabled=%d",int(m_impl->cropHandoffEnabled));
     m_impl->startupRendererGeneration=m_callbackGeneration;

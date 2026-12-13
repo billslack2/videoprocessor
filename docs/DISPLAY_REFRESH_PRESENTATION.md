@@ -228,11 +228,24 @@ A dialog resize must leave fullscreen timing and the output epoch intact.
 Windows display changes still request output negotiation. DirectShow keeps
 its existing notification behavior.
 
-### Experimental asynchronous planar transfer
+### Asynchronous planar transfer and crop preparation
 
-Set `VP_ASYNC_PLANAR_UPLOAD=1` on the player process to try the transfer worker.
-Leave `VP_EARLY_UPLOAD_FRAMES` unset. The legacy early-upload experiment takes
-precedence. This path is for already converted P210 and P010 on matched,
+VP Renderer enables the transfer worker, startup queue correction and
+prospective crop recheck by default. A direct launch needs no environment
+settings. The following per-process overrides are for comparisons.
+
+| Variable | Effect |
+|---|---|
+| `VP_ASYNC_PLANAR_UPLOAD=0` | Disable the transfer worker and its queue correction. |
+| `VP_TRIAL_QUEUE_SETTLE=0` | Disable startup and recovery correction while retaining the worker. |
+| `VP_TRIAL_CROP_HANDOFF=0` | Run the existing independent crop recheck directly. |
+| `VP_EARLY_UPLOAD_FRAMES=1` or `2` | Select legacy early upload instead of the worker. Remove this override from older launchers to use the defaults. |
+
+Crop preparation uses a bounded worker. Only the exact source and matching
+retention request may consume the result. A miss uses the existing direct
+check. Detection criteria and movie framing are unchanged.
+
+The transfer worker handles already converted P210 and P010 on matched,
 progressive, source-driven D3D11 output. Native planes, packed RGB, temporal
 output, unsupported dimensions and invalid DV tunnel pictures retain their
 current paths. Valid DV still requires its own source metadata.
@@ -281,15 +294,29 @@ from an x64 v143 developer prompt using `cl /O2 /MD /EHsc /std:c++17 /DNOMINMAX
 The probe uses synthetic 60 Hz input, a hardware device and test-only flushes
 and readback outside the measured sections. Measure live HDMI separately.
 
-### Startup reserve experiment
+### Startup and recovery reserve
+
+On eligible matched progressive playback, VP protects the configured number
+of future sources after dequeue. It primes the source queue and available
+presentation slots within the existing capacity. During startup or genuine
+recovery, consecutive observations of excess reserve under DXGI backpressure
+permit a single bounded correction. The controller disarms once settled.
+Check `VP transfer worker` for `settle_reserve=1` and compare `fifo_after` in
+settled windows with the source target. A target of four can appear as four
+or five in the OSD as captures arrive. Startup correction is disabled during
+Smooth Motion, deinterlacing or every-refresh presentation.
+
+### Optional startup overlap experiment
 
 With the asynchronous transfer worker enabled, set `VP_TRIAL_STARTUP_OVERLAP=1` on
 the test process to start one capture earlier on matched progressive input.
+This selects overlap in place of queue correction unless
+`VP_TRIAL_QUEUE_SETTLE=1` explicitly requests correction, which takes priority.
 The trial requires Smooth Motion and every-refresh presentation to be off,
 at least two verified presentation slots, capacity for the normal combined
 startup stock, and enough remaining sources for the configured preroll,
 target and first preview. It only affects the initial release of the queue.
-A playback policy change disarms the trial until renderer initialization.
+A playback policy change rechecks eligibility.
 Steady dequeue, stale recovery, capture timestamps and DXGI depth are unchanged.
 
 The status tool splits callback-to-submit time at the dequeue. The first part
