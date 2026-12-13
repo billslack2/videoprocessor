@@ -28,11 +28,12 @@ class Meter
     using Event = PassiveDisplayProtocol::Message;
     static constexpr uint32_t Capacity = 512;
     static_assert(std::is_trivially_copyable<OutputIntent>::value &&
-        std::atomic<uint32_t>::is_always_lock_free && std::atomic<int64_t>::is_always_lock_free);
+        ATOMIC_INT_LOCK_FREE == 2 && ATOMIC_LLONG_LOCK_FREE == 2, "Lock-free x64 counters required");
     std::array<OutputIntent,Capacity> ring{};
-    alignas(64) std::atomic<uint32_t> write{0};
+    std::atomic<uint32_t> write{0};
     std::atomic<int64_t> lostAt{0};
-    alignas(64) std::atomic<uint32_t> read{0};
+    char separateProducerAndConsumer[64]{};
+    std::atomic<uint32_t> read{0};
     std::atomic<int64_t> reset{0};
 
     struct Slot { OutputIntent intent{}; Event event{}; };

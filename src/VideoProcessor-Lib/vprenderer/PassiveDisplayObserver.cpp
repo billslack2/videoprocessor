@@ -12,7 +12,7 @@
 
 namespace {
 
-static_assert(std::atomic<uintptr_t>::is_always_lock_free, "x64 observer identity must be lock-free");
+static_assert(ATOMIC_LLONG_LOCK_FREE == 2 && ATOMIC_BOOL_LOCK_FREE == 2, "x64 observer identity must be lock-free");
 struct OwnedHandle {
     HANDLE value = nullptr;
     ~OwnedHandle() { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value); }
