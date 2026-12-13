@@ -278,7 +278,7 @@ public:
                     Assert::AreEqual(counting[i].gapBefore, rows[i].gapBefore);
                     const bool counter = label == L"Stats elapsed:" || label == L"Input frames:" ||
                         label == L"Output frames:" || label == L"Drop detail:" || label == L"Submit gaps:" ||
-                        label == L"- Action D/R:" || label == L"- Detected:";
+                        label == L"Planned:" || label == L"Unplanned:" || label == L"- Detected:";
                     Assert::AreEqual(counter ? status : counting[i].value.c_str(), rows[i].value.c_str());
                     if (counter) ++masked;
                 }
@@ -352,6 +352,71 @@ public:
         Assert::IsTrue(!PassiveDisplayStatistics::MeasureDelay(f,1200,10000,5).screen);
     }
 
+    TEST_METHOD(PlannedRowsClassifyDisplayedIntentAndNeverConsumeWindowsHolds) {
+        auto stats = Example(true);
+        stats.hasPlaybackCounters = true;
+        stats.sceneDetectMode = L"Correction";
+        stats.queueDroppedFrames = 4;
+        stats.sceneDetectCorrectionDrops = 1;
+        stats.sceneDetectCorrectionRepeats = 4;
+        stats.repeatPresents = 4;
+        Meter meter;
+        // Three planned repeats actually shown, one rejected and eight
+        // held refreshes. A discarded copy cannot convert a hold to a plan.
+        for (int i=1;i<=5;++i) {
+            auto f=Frame(100*i);
+            f.repeat=f.plannedRepeat=i>1;
+            meter.SubmitIntent(f);
+            meter.ObserveEvent(Present(100*i,i==5 ? 0 : (100*i+40+(i>1 ? 800 : 0))));
+        }
+        meter.Drain(6000);
+        stats.displayCounters=meter.Snapshot();
+        auto rows=StatsOverlayWindow::BuildStatsRows(stats);
+        Assert::AreEqual(L"1 dropped, 3 repeated",Find(rows,L"Planned:").value.c_str());
+        Assert::AreEqual(L"4 dropped, 8 repeated",Find(rows,L"Unplanned:").value.c_str());
+        const auto t=stats.OutputFrames();
+        Assert::IsTrue(t.dropped==5 && t.repeated==11);
+        VerifyNative(stats);
+        auto other=Frame(1500);other.repeat=true;
+        meter.SubmitIntent(other);meter.ObserveEvent(Present(1500,1340+200));meter.Drain(6000);
+        auto snapshot=meter.Snapshot();
+        Assert::AreEqual(uint64_t(4),snapshot.repeated);
+        Assert::AreEqual(uint64_t(3),snapshot.plannedRepeats);
+        meter.RequestReset(2000);meter.Drain(6000);
+        auto baseline=stats;
+        stats.Subtract(baseline);
+        stats.displayCounters=meter.Snapshot();
+        rows=StatsOverlayWindow::BuildStatsRows(stats);
+        Assert::AreEqual(L"0 dropped, 0 repeated",Find(rows,L"Planned:").value.c_str());
+        Assert::AreEqual(L"0 dropped, 0 repeated",Find(rows,L"Unplanned:").value.c_str());
+        stats.sceneDetectMode=L"Off";
+        rows=StatsOverlayWindow::BuildStatsRows(stats);
+        Assert::AreEqual(L"0 dropped, 0 repeated",Find(rows,L"Output frames:").value.c_str());
+        Assert::IsTrue(std::none_of(rows.begin(),rows.end(),[](const auto& row) {
+            return row.label==L"Planned:" || row.label==L"Unplanned:" || row.label==L"- Action D/R:";
+        }));
+    }
+    TEST_METHOD(PlannedRowsKeepObserverAndRendererOnlyFallbacksSeparate) {
+        auto s=Example(true);
+        s.hasPlaybackCounters=true;
+        s.sceneDetectMode=L"Correction";
+        s.queueDroppedFrames=1;
+        s.sceneDetectCorrectionDrops=2;
+        s.repeatPresents=3;
+        s.sceneDetectCorrectionRepeats=5;
+        s.displayCounters.dxgiHeld=2;
+        auto b=s.OutputByCause();
+        Assert::IsTrue(b.plannedDrops==1 && !b.unplannedDrops && b.plannedRepeats==3 && b.unplannedRepeats==2);
+        s.displayCounters.displayed=100;
+        s.displayCounters.held=1;
+        s.displayCounters.repeated=2;
+        s.displayCounters.hasPlannedRepeats=true;
+        b=s.OutputByCause();
+        Assert::IsTrue(!b.plannedRepeats && b.unplannedRepeats==3);
+        s.hasPlaybackCounters=false;
+        auto rows=StatsOverlayWindow::BuildStatsRows(s);
+        Assert::AreEqual(L"0 dropped, repeats N/A",Find(rows,L"Unplanned:").value.c_str());
+    }
     TEST_METHOD(ObservedOutputMatchesHoldsDiscardsAndExplicitRepeatsOnce)
     {
         Meter m;
@@ -594,8 +659,8 @@ public:
                 Assert::IsTrue(std::none_of(rows.begin(), rows.end(), [](const auto& row) {
                     return row.label == L"2-refresh gaps:";
                 }));
-                Assert::AreEqual(L"2 dropped, 5 repeated", Find(rows, L"Output frames:").value.c_str());
-                Assert::AreEqual(L"0 / 1", Find(rows, L"- Action D/R:").value.c_str());
+                Assert::AreEqual(L"2 dropped, 4 repeated", Find(rows, L"Unplanned:").value.c_str());
+                Assert::AreEqual(L"0 dropped, 1 repeated", Find(rows, L"Planned:").value.c_str());
                 VerifyNative(stats);
             }
         }

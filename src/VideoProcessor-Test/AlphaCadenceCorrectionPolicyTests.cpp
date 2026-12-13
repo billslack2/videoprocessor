@@ -659,6 +659,46 @@ public:
         f.ctx.spaceForRepeat=true; f.i.queueDepth=5; f.Hold(60,102,true);
         f.i.queueDepth=4; f.Hold(90,180,true);
     }
+    TEST_METHOD(RepeatOrDropIsRecheckedAgainstTheLatestObserverReportBeforeConsumption) {
+        for (int sign:{-1,1}) for (int fault=0;fault<=9;++fault) {
+            Feed f; f.Learn();
+            double ms=116+sign*12;
+            f.Hold(5,ms);
+            Assert::IsTrue(static_cast<int>(f.Step(ms,true).action)==-sign);
+            Assert::IsTrue(f.policy.RepeatQueued()==(sign<0));
+            switch(fault) {
+            case 1: ++f.s.counts.held; break;
+            case 2: ++f.s.counts.discarded; break;
+            case 3: ++f.s.counts.gaps; break;
+            case 4: f.s.frame.totalMs=116; break;
+            case 5: f.s.counts.fresh=false; break;
+            case 6: ++f.s.frame.revision; break;
+            case 7: ++f.s.counts.cutoff; break;
+            case 8: f.s.frame.screen-=600000; break;
+            case 9: ++f.s.counts.repeated; break;
+            }
+            Assert::IsTrue(f.policy.Recheck(f.s,f.ctx.now)==(fault==0));
+            if (fault==0) {
+                f.Hold(6,ms);
+                Assert::IsTrue(f.Step(ms-sign*16.68).lastVerificationSucceeded);
+            }
+            if (fault==1 || fault==2) {
+                f.Hold(100,ms,true);
+                f.Hold(260,116,true);
+                f.Hold(8,ms);
+                Assert::IsTrue(static_cast<int>(f.Step(ms,true).action)==-sign);
+            }
+        }
+    }
+    TEST_METHOD(MismatchedOutputDoesNotCorrectByTimerOrAtEveryCut) {
+        Feed f;
+        for (const double hz : {59.8,60.0,50.0,120.0}) {
+            f.i.displayRateHz=hz;
+            f.Hold(400,116,true);
+            f.Hold(400,98,true);
+            Assert::IsTrue(!f.policy.Baseline());
+        }
+    }
     TEST_METHOD(WindowsAlreadyCorrectedAndUnavailableEvidenceCannotDoubleCorrect) {
         Feed f; f.Learn(); f.Hold(20,129);
         ++f.s.counts.discarded; f.Hold(20,129,true); f.Hold(240,112,true);

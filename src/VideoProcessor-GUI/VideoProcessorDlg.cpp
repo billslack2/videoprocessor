@@ -17242,14 +17242,16 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
         (snapshotBaseline || statsTick - m_lastDisplayCountLogTick >= 5000))
     {
         m_lastDisplayCountLogTick = statsTick;
+        const auto split = displayed.OutputByCause();
         const auto output = displayed.OutputFrames();
         const auto& d = displayed.displayCounters;
-        DebugLog::Log("OSD output counts: cutoff=%lld first_qpc=%lld last_qpc=%lld shown=%llu discarded=%llu held=%llu repeated_presents=%llu intervals=%llu gaps=%llu fresh=%d error=%u dxgi_held=%llu vp_drops=%llu vp_repeats=%llu dropped=%llu repeated=%llu coverage=%s",
+        DebugLog::Log("OSD output counts: cutoff=%lld first_qpc=%lld last_qpc=%lld shown=%llu discarded=%llu held=%llu repeated_presents=%llu intervals=%llu gaps=%llu fresh=%d error=%u dxgi_held=%llu vp_drops=%llu vp_repeats=%llu dropped=%llu repeated=%llu coverage=%s planned_drops=%llu planned_repeats=%llu unplanned_drops=%llu unplanned_repeats=%llu",
             d.cutoff, d.firstPresent, d.lastPresent, d.displayed, d.discarded, d.held, d.repeated,
             d.intervals, d.gaps, int(d.fresh), d.error, d.dxgiHeld, displayed.queueDroppedFrames,
             displayed.repeatPresents, output.dropped, output.repeated,
             output.coverage == OutputTotals::Coverage::Observed ? "observed" :
-            output.coverage == OutputTotals::Coverage::Partial ? "partial" : "vp");
+            output.coverage == OutputTotals::Coverage::Partial ? "partial" : "vp",
+            split.plannedDrops, split.plannedRepeats, split.unplannedDrops, split.unplannedRepeats);
     }
 	m_statsOverlay->UpdateStats(displayed);
 	if (nativeOverlay)

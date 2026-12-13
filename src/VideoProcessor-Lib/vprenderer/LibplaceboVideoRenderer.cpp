@@ -14845,6 +14845,14 @@ struct LibplaceboVideoRenderer::Impl
             correctionDecision = sceneCut.Evaluate(correctionInput, observation,
                 {frameGeneration, startupReadinessRevision.load(std::memory_order_acquire),
                  viewportRequestSerial, sceneCutChain, dequeueQpc, credit && cutReady, credit && cutSpace});
+            if (correctionDecision.action == AlphaCadenceAction::Drop) {
+                SceneCutCorrection::Sample latest{};
+                displayObserver.TrySample(latest.frame,latest.counts,latest.frequency);
+                if (!sceneCut.Recheck(latest,PerformanceCounterNow())) {
+                    correctionDecision = {};
+                    DebugLog::Log("VP scene drop cancelled before retirement: source=%llu",sourceSequence);
+                }
+            }
             if (sceneDetectionEnabled && sourceSequence % 300 == 0)
                 DebugLog::Log("VP cut evidence: source=%llu enabled=%d live=%d depth=%zu reserve=%zu oldest_ms=%.3f capture_hz=%.6f target_hz=%.6f observed=%llu fresh=%d ready=%d space=%d credit=%d learn=%u base_ms=%.3f age_ms=%.3f evidence_age_ms=%.3f confirmations=%u",
                     sourceSequence, int(correctionInput.enabled), int(correctionInput.presentationEvidence == AlphaPresentationEvidence::Stable),
@@ -22144,7 +22152,7 @@ releaseDriftBaseRetention =
                 }
             }
             observerSourceHz = nominalSourceRateHz > 0.0 ? nominalSourceRateHz : captureRateHz;
-            const AlphaDxgiPresentationSample sample = ObservePresent(record, sourceRepeat, stages, captureRateHz);
+            const AlphaDxgiPresentationSample sample = ObservePresent(record, sourceRepeat, stages, captureRateHz, cadenceRepeat);
             LogFrameStamp(stamp,record);
             if (AnalysisDiagnosticTrace::FramesActive())
             {
@@ -22978,7 +22986,7 @@ releaseDriftBaseRetention =
 	}
 
     AlphaDxgiPresentationSample ObservePresent(AlphaPresentationRecord& record, SourceRepeatKind outputKind,
-        const AlphaRecoveryHistory::Stages& stages = {}, double sourceHz = 0)
+        const AlphaRecoveryHistory::Stages& stages = {}, double sourceHz = 0, bool plannedRepeat = false)
     {
         const int64_t submittedAtNs = SteadyClockNowNs();
         // Both presenters reach this point only after a successful submission.
@@ -23091,7 +23099,7 @@ releaseDriftBaseRetention =
             record.submitQpc, record.swapEndQpc, hz, outputKind == SourceRepeatKind::CadenceRepeat,
             perRefresh, previousDisplay.swapEndQpc, shown.RefreshesSince(previousDisplay, record.swapEndQpc),
             record.selectedSourceSequence, startupReadinessRevision.load(std::memory_order_acquire),
-            record.selectedCaptureTimestamp, previousCaptureClock});
+            record.selectedCaptureTimestamp, previousCaptureClock, plannedRepeat});
         {
             // FinishPacing can move ReadyAt past the actual waitable wake.
             // Only an unmodified, successful wait can supply phase.
@@ -25517,7 +25525,7 @@ bool LibplaceboVideoRenderer::GetPlaybackCounters(PlaybackCountersV1& counts) co
     return true;
 }
 
-bool LibplaceboVideoRenderer::GetDisplayCounters(DisplayCountersV1& counts, bool reset) const
+bool LibplaceboVideoRenderer::GetDisplayCounters(DisplayCountersV2& counts, bool reset) const
 {
     if (!m_impl) return false;
     counts = m_impl->displayObserver.Snapshot(reset);
@@ -27955,6 +27963,7 @@ void LibplaceboVideoRenderer::RenderLoop()
     PresentationConfig::Scheduling scheduling;
 	unsigned int consecutiveFailures = 0;
 #if defined(VP_SCENE_CORRECTION)
+    uint64_t repeatToCheck = 0;
     AlphaQueuePolicy::RepeatPreview repeatPreview;
 #endif
     bool presentationPauseLogged=false;
@@ -28052,6 +28061,32 @@ void LibplaceboVideoRenderer::RenderLoop()
             if (retryTransfer && !AdvancePlanarTransfer(lateTransfer,true)) lateTransfer={};
             preRenderTimings.previewSlotReadyQpc = m_impl->flipQueue.ReadyAt();
             auto& output = *m_impl;
+#if defined(VP_SCENE_CORRECTION)
+            // A scene repeat uses the next DXGI credit. Recheck only that
+            // reservation, with the render lock held and no observer wait.
+            if (repeatToCheck) {
+                const auto action = repeatToCheck;
+                repeatToCheck = 0;
+                SceneCutCorrection::Sample latest{};
+                output.displayObserver.TrySample(latest.frame,latest.counts,latest.frequency);
+                if (action != output.cadencePendingActionId || !output.sceneCut.RepeatQueued() ||
+                    !output.sceneCut.Recheck(latest,PerformanceCounterNow())) {
+                    std::lock_guard<std::mutex> guard(m_queueMutex);
+                    if (!m_frameQueue.empty() && m_frameQueue.front().cadenceRepeat &&
+                        m_frameQueue.front().cadenceActionId == action) {
+                        auto& copy = m_frameQueue.front();
+                        DebugLog::Log("VP scene repeat cancelled before submission: action_id=%llu source=%llu",
+                            copy.cadenceActionId,copy.sourceSequence);
+                        copy.frame.SourceBufferRelease();
+                        m_frameQueue.pop_front();
+                        // The original already advanced the source and the
+                        // timeline. Leave this credit for the next real input.
+                        output.cadencePendingActionId = 0;
+                        output.cadencePendingAction = AlphaCadenceAction::None;
+                    }
+                }
+            }
+#endif
             output.RecoverDisplayCadenceLocked();
             // In source-driven mode, keep the configured FIFO reserve even if
             // Windows grants several presentation slots in a burst.
@@ -29860,6 +29895,9 @@ void LibplaceboVideoRenderer::RenderLoop()
 					}
 				}
 			}
+#if defined(VP_SCENE_CORRECTION)
+            if (repeatQueued) repeatToCheck = correctionDecision.actionId;
+#endif
 			if (repeatQueued)
 			{
 				const uint64_t repeatCount =

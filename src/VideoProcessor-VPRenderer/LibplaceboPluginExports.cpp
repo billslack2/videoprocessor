@@ -96,6 +96,16 @@ VideoProcessorGetPlaybackCountersV1(const IVideoRenderer* renderer, PlaybackCoun
 extern "C" __declspec(dllexport) bool __cdecl
 VideoProcessorGetDisplayCountersV1(const IVideoRenderer* renderer, DisplayCountersV1* counts, bool reset)
 {
+    DisplayCountersV2 snapshot;
+    if (!renderer || !counts ||
+        !static_cast<const LibplaceboVideoRenderer*>(renderer)->GetDisplayCounters(snapshot, reset)) return false;
+    *counts = snapshot;
+    return true;
+}
+
+extern "C" __declspec(dllexport) bool __cdecl
+VideoProcessorGetDisplayCountersV2(const IVideoRenderer* renderer, DisplayCountersV2* counts, bool reset)
+{
     return renderer && counts &&
         static_cast<const LibplaceboVideoRenderer*>(renderer)->GetDisplayCounters(*counts, reset);
 }

@@ -37,6 +37,7 @@ struct OutputIntent
     uint64_t source = 0, revision = 0;
     int64_t capture = -1;
     ClockPair clock{};
+    bool plannedRepeat = false;
 };
 
 inline DisplayDelay MeasureDelay(const OutputIntent& i, int64_t screen, int64_t hz, uint32_t mode)
@@ -81,7 +82,7 @@ class Meter
     OutputIntent previous{};
     uint32_t mode = 0;
     int64_t screen = 0, latestMatched = 0;
-    DisplayCountersV1 totals{};
+    DisplayCountersV2 totals{};
     DisplayDelay delay{};
 
     static bool Matches(const OutputIntent& i, const Event& e)
@@ -108,7 +109,10 @@ class Meter
             return; // The last displayed image can still be on screen.
         }
         ++totals.displayed;
-        if (i.repeat) ++totals.repeated;
+        if (i.repeat) {
+            ++totals.repeated;
+            if (i.plannedRepeat) ++totals.plannedRepeats;
+        }
         const auto at = static_cast<int64_t>(e.screen);
         const bool same = mode == e.mode && i.swapchain == previous.swapchain &&
             i.threadId == previous.threadId && i.generation == previous.generation &&
@@ -160,7 +164,11 @@ public:
     int64_t Cutoff() const { return reset.load(std::memory_order_acquire); }
 
     // All remaining calls belong to the background consumer.
-    DisplayCountersV1 Snapshot() const { return totals; }
+    DisplayCountersV2 Snapshot() const {
+        auto result = totals;
+        result.hasPlannedRepeats = true;
+        return result;
+    }
     DisplayDelay LatestDelay() const { return delay; }
     void ReportGap()
     {

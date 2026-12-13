@@ -22,6 +22,29 @@ public:
     };
     void Reset() { *this = {}; }
     void Reject() { locked = true; pending = AlphaCadenceAction::None; }
+    bool RepeatQueued() const { return pending == AlphaCadenceAction::Repeat; }
+    bool Recheck(const Sample& s, int64_t now) {
+        // No waiting for ETW. Cancel an unsubmitted action if the observer has
+        // lost continuity, Windows has already acted, or the delay has recovered.
+        const auto& c = s.counts;
+        const auto& f = s.frame;
+        const bool eligible = pending != AlphaCadenceAction::None && s.frequency > 0 &&
+            c.fresh && !c.error && c.cutoff == counts.cutoff && c.gaps == counts.gaps &&
+            c.held == counts.held && c.discarded == counts.discarded && c.repeated == counts.repeated &&
+            f.screen >= lastScreen && f.screen <= now && now - f.screen <= s.frequency / 2 &&
+            f.source >= lastObserved && f.generation == actedGeneration && f.epoch == actedEpoch &&
+            f.viewport == viewport && f.revision == revision && f.chain == chain && f.mode == mode &&
+            f.totalMs > 0 && f.totalMs < 500 && f.leadMs >= 0;
+        const double residual = (base - f.totalMs) * static_cast<int>(pending);
+        if (eligible && residual >= 0.65 * actedPeriod && residual <= 3.5 * actedPeriod &&
+            (pending != AlphaCadenceAction::Drop || f.leadMs >= 1.25 * actedPeriod)) return true;
+        // No submission took place. Do not lock out the session or let the
+        // same cut retry. Only fresh post-event measurements can arm a new cut.
+        pending = AlphaCadenceAction::None;
+        streak = 0;
+        quietUntil = now + 3 * actedFrequency;
+        return false;
+    }
     double Baseline() const { return base; }
     unsigned Learning() const { return learn; }
     unsigned Confirmed() const { return streak; }
@@ -73,6 +96,11 @@ public:
         diag.sceneEventFresh = cut;
         const auto& f = s.frame;
         const auto& c = s.counts;
+        if (lastScreen && s.frequency > 0 && c.cutoff == counts.cutoff &&
+            (c.held != counts.held || c.discarded != counts.discarded)) {
+            streak = 0;
+            quietUntil = ctx.now + 3 * s.frequency;
+        }
         if (!c.fresh || c.error || !c.intervals || c.cutoff <= 0 || s.frequency <= 0 || !f.screen ||
             f.generation != ctx.generation || f.epoch != i.presentationGeneration ||
             f.viewport != viewport || f.revision != revision || f.chain != chain ||
@@ -217,6 +245,10 @@ public:
         d.blockReason = AlphaCadenceBlockReason::None;
         actedAt = ctx.now;
         actedPhase = phase;
+        actedGeneration = f.generation;
+        actedEpoch = f.epoch;
+        actedFrequency = s.frequency;
+        actedPeriod = period;
         actedSource = i.sourceSequence;
         quietUntil = ctx.now + 5 * s.frequency;
         streak = 0;
@@ -224,6 +256,9 @@ public:
     }
 private:
     uint64_t generation = 0, revision = 0, viewport = 0, lastInput = 0, lastCut = 0;
+    uint64_t actedGeneration = 0, actedEpoch = 0;
+    int64_t actedFrequency = 0;
+    double actedPeriod = 0;
     uint64_t lastObserved = 0, actedSource = 0;
     uintptr_t chain = 0;
     size_t reserve = 0;

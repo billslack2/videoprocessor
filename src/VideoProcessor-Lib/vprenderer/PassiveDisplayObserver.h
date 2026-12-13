@@ -13,7 +13,7 @@ public:
     PassiveDisplayObserver& operator=(const PassiveDisplayObserver&) = delete;
     void Start(); // Build/lifecycle thread, never the render loop.
     void Submit(const PassiveDisplayStatistics::OutputIntent& intent) noexcept;
-    DisplayCountersV1 Snapshot(bool reset) const;
+    DisplayCountersV2 Snapshot(bool reset) const;
     PassiveDisplayStatistics::DisplayDelay LatestDelay() const;
 #if defined(VP_SCENE_CORRECTION)
     bool TrySample(PassiveDisplayStatistics::DisplayDelay&, DisplayCountersV1&, int64_t&) const;

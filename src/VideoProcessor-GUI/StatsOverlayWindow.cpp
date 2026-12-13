@@ -727,10 +727,23 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
     }
     add(L"Input frames:", formatCounter(L"%llu captured, %llu missed",
         stats.rendererCapturedFrames, stats.capturedDroppedFrames));
-    const auto output = stats.OutputFrames();
-    add(L"Output frames:", stats.hasPlaybackCounters
-        ? formatCounter(L"%llu dropped, %llu repeated", output.dropped, output.repeated)
-        : formatCounter(L"%llu dropped, repeats N/A", stats.queueDroppedFrames));
+    const bool sceneEnabled = !stats.sceneDetectMode.IsEmpty() && stats.sceneDetectMode.CompareNoCase(L"Off") != 0;
+    if (sceneEnabled || stats.sceneDetectCorrectionDrops || stats.sceneDetectCorrectionRepeats)
+    {
+        const auto counts = stats.OutputByCause();
+        add(L"Planned:", formatCounter(L"%llu dropped, %llu repeated", counts.plannedDrops,
+            stats.hasPlaybackCounters ? counts.plannedRepeats : stats.sceneDetectCorrectionRepeats));
+        add(L"Unplanned:", stats.hasPlaybackCounters
+            ? formatCounter(L"%llu dropped, %llu repeated", counts.unplannedDrops, counts.unplannedRepeats)
+            : formatCounter(L"%llu dropped, repeats N/A", counts.unplannedDrops));
+    }
+    else
+    {
+        const auto output = stats.OutputFrames();
+        add(L"Output frames:", stats.hasPlaybackCounters
+            ? formatCounter(L"%llu dropped, %llu repeated", output.dropped, output.repeated)
+            : formatCounter(L"%llu dropped, repeats N/A", stats.queueDroppedFrames));
+    }
     if (stats.hasPlaybackCounters && stats.enhancedLogging)
     {
         add(L"Drop detail:", formatCounter(L"%llu overflow, %llu recovery", stats.overflowDrops, stats.recoveryDrops));
@@ -739,13 +752,11 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
     add(L"D/R estimate:", present(stats.cadenceIntervalEstimate, L"Unavailable"));
     add(L"Scene Mode:", present(stats.sceneDetectMode, L"Off"));
     CString sceneStatus;
-    const bool sceneEnabled = !stats.sceneDetectMode.IsEmpty() && stats.sceneDetectMode.CompareNoCase(L"Off") != 0;
     if (!sceneEnabled) sceneStatus = L"None";
     else if (!stats.sceneTimingStatus.IsEmpty()) sceneStatus = OsdTimingPolicy::Status(stats.sceneTimingStatus.GetString()).c_str();
     else if (!stats.sceneTimingReady) sceneStatus = OsdTimingPolicy::WarmingEnabled ? L"Warming" : L"Measuring";
     else sceneStatus = stats.sceneTimingRatesCompatible ? L"Ready" : L"Unavailable";
     add(L"- Status:", sceneStatus);
-    add(L"- Action D/R:", formatCounter(L"%llu / %llu", stats.sceneDetectCorrectionDrops, stats.sceneDetectCorrectionRepeats));
     if (sceneEnabled)
         add(L"- Detected:", formatCounter(L"%llu", stats.sceneDetectDetected));
     return rows;

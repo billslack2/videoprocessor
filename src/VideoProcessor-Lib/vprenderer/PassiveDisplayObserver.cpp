@@ -83,7 +83,7 @@ struct PassiveDisplayObserver::State {
     std::atomic<uintptr_t> targetSwapchain{0};
     std::atomic<uint32_t> targetThread{0};
     mutable std::mutex publicationMutex;
-    DisplayCountersV1 publication;
+    DisplayCountersV2 publication;
 #if defined(VP_SCENE_CORRECTION)
     int64_t publishedFrequency = 0;
 #endif
@@ -333,7 +333,7 @@ bool PassiveDisplayObserver::TrySample(PassiveDisplayStatistics::DisplayDelay& f
 #endif
 // UI only. This mutex protects a short snapshot copy and never touches
 // the render producer. The cutoff makes delayed pre-reset events harmless.
-DisplayCountersV1 PassiveDisplayObserver::Snapshot(bool reset) const {
+DisplayCountersV2 PassiveDisplayObserver::Snapshot(bool reset) const {
     if (!state) return {};
     if (reset) state->meter.RequestReset(ObserverQpc());
     const auto floor = state->meter.Cutoff();

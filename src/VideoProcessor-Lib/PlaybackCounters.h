@@ -24,6 +24,17 @@ struct DisplayCountersV1
     bool fresh = false;
 };
 
+struct DisplayCountersV2 : DisplayCountersV1
+{
+    uint64_t plannedRepeats = 0;
+    bool hasPlannedRepeats = false;
+};
+
+struct OutputBreakdown
+{
+    uint64_t plannedDrops, plannedRepeats, unplannedDrops, unplannedRepeats;
+};
+
 struct OutputTotals
 {
     uint64_t dropped, repeated;
@@ -39,4 +50,18 @@ inline OutputTotals DisplayTotals(uint64_t vpDrops, uint64_t vpRepeats, const Di
             OutputTotals::Coverage::Partial : OutputTotals::Coverage::VP};
     return {vpDrops + d.discarded, d.repeated + d.held,
         d.fresh && !d.gaps && d.intervals ? OutputTotals::Coverage::Observed : OutputTotals::Coverage::Partial};
+}
+
+inline OutputBreakdown SplitOutput(uint64_t vpDrops, uint64_t vpRepeats,
+    uint64_t sceneDrops, uint64_t sceneRepeats, const DisplayCountersV2& d)
+{
+    // Subtract like from like. A delayed/discarded scene presentation cannot
+    // consume a Windows hold. The V1 fallback can only classify VP repeats.
+    const auto totals = DisplayTotals(vpDrops, vpRepeats, d);
+    const auto pd = sceneDrops < vpDrops ? sceneDrops : vpDrops;
+    const bool observed = d.displayed || d.discarded;
+    const auto repeats = observed ? d.repeated : vpRepeats;
+    const auto planned = observed && d.hasPlannedRepeats ? d.plannedRepeats : sceneRepeats;
+    const auto pr = planned < repeats ? planned : repeats;
+    return {pd, pr, totals.dropped - pd, totals.repeated - pr};
 }
