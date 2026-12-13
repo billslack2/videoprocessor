@@ -3,6 +3,7 @@
 #include <future>
 #include <cstring>
 #include <vprenderer/ActivePictureMeasurementCache.h>
+#include <vprenderer/PreparedCropHandoff.h>
 #include <vprenderer/AlphaSourceCropPolicy.h>
 #include "CppUnitTest.h"
 
@@ -547,6 +548,93 @@ namespace VideoProcessorTest
             Assert::IsTrue(vertical.complete && vertical.vertical.upper && !vertical.sidesScanned);
             source.backingOwner.reset();
             Assert::IsFalse(PreparedSubtitleBars::Measure(source, id, box, 11, 12, true).complete);
+        }
+
+        TEST_METHOD(CropHandoffRequiresExactLiveSourceAndIndependentPixelProof)
+        {
+            using Crop=PreparedCropHandoff;
+            for (int pattern : {0,1,2}) {
+                OwnedMeasurementFrame frame(pattern);
+                const auto id=Identity();
+                const auto b=Scope();
+                PreparedAnalysisFrame queued{};
+                queued.source=frame.Source();
+                queued.source.generation=id.sourceFormatGeneration;
+                queued.sourceOwner=frame.pixels;
+                queued.profile=AnalysisSourceProfile::QueuedCapture;
+                queued.domain=AnalysisFrameDomain::ConvertedP010;
+                queued.domainKey=id.analysisDomainKey;
+                queued.sampleRange=VideoFrameSampleRange::LIMITED;
+                queued.colorDepth=10;
+                queued.bitShift=6;
+                auto live=queued;
+                live.source.generation=id.transportGeneration;
+                live.profile=AnalysisSourceProfile::LiveRenderer;
+                auto owner=std::make_shared<const int>(1);
+                auto key=MakePreparedPictureEvidenceKey(PreparedPictureEvidenceKind::Retention,queued,id,b,7,8,owner);
+                auto slot=std::make_shared<Crop::Worker::Slot>();
+                auto expected=EvaluateActivePicturePresentationRetention(live.source,b);
+                double cost=42;
+                slot->pending.store(true);
+                const auto pending=Crop::Resolve(live,id,{}, {},b,7,8,owner,slot,cost);
+                Assert::IsTrue(pending.refreshed && cost<0);
+                SameRetention(pending.evidence,expected);
+                AnalysisEvaluationBudget expired([](void*){return true;},nullptr);
+                Assert::ExpectException<AnalysisEvaluationCancelled>([&]{Crop::Measure(key,&expired);});
+                const auto ready=std::make_shared<const Crop>(Crop::Measure(key));
+                std::atomic_store(&slot->ready,ready);
+                slot->pending.store(false);
+                const auto result=Crop::Resolve(live,id,{}, {},b,7,8,owner,slot,cost);
+                SameRetention(result.evidence,expected);
+                SameBounds(result.bounds,b);
+                Assert::IsTrue(result.refreshed && cost>=0);
+
+                auto changed=id;
+                ++changed.captureTimestamp;
+                Assert::IsFalse(ready->Matches(live,changed,b,7,8,owner));
+                changed=id;
+                ++changed.viewportGeneration;
+                Assert::IsFalse(ready->Matches(live,changed,b,7,8,owner));
+                changed=id;
+                ++changed.acceptedSequence;
+                Assert::IsFalse(ready->Matches(live,changed,b,7,8,owner));
+                auto other=live;
+                OwnedMeasurementFrame replacement(pattern);
+                other.source=replacement.Source();
+                other.source.generation=id.transportGeneration;
+                other.sourceOwner=replacement.pixels;
+                Assert::IsFalse(ready->Matches(other,id,b,7,8,owner));
+                Assert::IsFalse(ready->Matches(live,id,b,9,8,owner));
+                Assert::IsFalse(ready->Matches(live,id,b,7,9,owner));
+                Assert::IsFalse(ready->Matches(live,id,b,7,8,std::make_shared<const int>(1)));
+                auto different=b;
+                ++different.top;
+                const auto direct=Crop::Resolve(live,id,{}, {},different,7,8,owner,slot,cost);
+                Assert::IsTrue(direct.refreshed && cost<0);
+                SameRetention(direct.evidence,EvaluateActivePicturePresentationRetention(live.source,different));
+                auto refined=expected;
+                refined.excludedBandsPixelSafe=!refined.excludedBandsPixelSafe;
+                const auto reuse=Crop::Resolve(live,id,b,refined,b,7,8,owner,slot,cost);
+                Assert::IsTrue(!reuse.refreshed && cost<0);
+                SameRetention(reuse.evidence,refined);
+            }
+        }
+
+        TEST_METHOD(CropHandoffOnlyNominatesTrustedNativeBars)
+        {
+            ActivePictureEvidence raw{};
+            raw.trustedBounds=Scope();
+            raw.classification=ActivePictureClassification::BAR_CROP_TRUSTED;
+            raw.authorityOrigin=ActivePictureAuthorityOrigin::NATIVE;
+            Assert::IsFalse(PreparedCropHandoff::Candidate(raw));
+            raw.available=true;
+            Assert::IsTrue(PreparedCropHandoff::Candidate(raw));
+            raw.trustedBounds.top=0;
+            raw.trustedBounds.bottom=180;
+            Assert::IsFalse(PreparedCropHandoff::Candidate(raw));
+            raw.trustedBounds=Scope();
+            raw.classification=ActivePictureClassification::FULL_RASTER_TRUSTED;
+            Assert::IsFalse(PreparedCropHandoff::Candidate(raw));
         }
 
         TEST_METHOD(SingleOutputReusesRawGlobalAndArAcrossCurrentRetentionBases)

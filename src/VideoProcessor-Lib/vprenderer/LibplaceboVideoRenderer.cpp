@@ -5174,6 +5174,13 @@ struct LibplaceboVideoRenderer::Impl
         if (now<transferReportAt) return;
         transferReportAt=now+5000;
         if (preparationPeak.source) preparationPeak.Log("peak");
+        if (cropOffered || cropDirect || cropUsed) {
+            const auto jobs=cropHandoffWorker.Snapshot();
+            DebugLog::Log("VP crop preparation window: offered=%llu used=%llu direct=%llu direct_peak_ms=%.3f worker_peak_ms=%.3f cancelled_total=%llu incomplete_total=%llu",
+                cropOffered,cropUsed,cropDirect,cropDirectPeakMs,cropWorkerPeakMs,jobs.cancelled,jobs.failed);
+            cropOffered=cropUsed=cropDirect=0;
+            cropDirectPeakMs=cropWorkerPeakMs=0;
+        }
         preparationPeak={};
         auto& s=transfer.stats;
         if (s.stale) DebugLog::Log("VP transfer last stale: generation=%llu source=%llu offer_qpc=%lld wake_qpc=%lld ready_qpc=%lld",
@@ -5225,6 +5232,10 @@ struct LibplaceboVideoRenderer::Impl
     bool barWorkerStarted = false;
     uint64_t barRequests = 0, barMisses = 0, barSideMisses = 0, barLogTick = 0;
     PreparedPictureEvidenceWorker pictureProofWorker;
+    PreparedCropHandoff::Worker cropHandoffWorker;
+    bool cropHandoffEnabled=false;
+    uint64_t cropOffered=0, cropUsed=0, cropDirect=0;
+    double cropDirectPeakMs=0, cropWorkerPeakMs=0;
     LookaheadPerformanceWindow lookaheadPerformance;
     PreparedPictureEvidenceWorker::Metrics previousPictureProofMetrics;
     QueuedFrame::LookaheadWorker lookaheadMeasurementWorker;
@@ -6420,6 +6431,7 @@ struct LibplaceboVideoRenderer::Impl
             nlsPreparation.Stop();
             subtitlePipelinePreparation.Stop();
             barWorker.Stop();
+            cropHandoffWorker.Stop();
             pictureProofWorker.Stop();
             lookaheadMeasurementWorker.Stop();
             outwardWindowWorker.Stop();
@@ -11812,6 +11824,7 @@ struct LibplaceboVideoRenderer::Impl
 		uint64_t frameNumber,
 		const ActivePictureFrameIdentity& currentIdentity,
         ActivePictureMeasurementCache& pixelMeasurements,
+        const PreparedAnalysisFrame& liveFrame, const QueuedFrame::AnalysisPayload* frameAnalysis,
         bool sourceDiscontinuity,
 		double framesPerSecond,
 		bool configuredScreenActive,
@@ -13558,15 +13571,32 @@ struct LibplaceboVideoRenderer::Impl
 			if (nlsGeometryAvailable && nlsGeometrySourceGeneration == analysisSource.generation &&
 				nlsGeometryClassification == ActivePictureClassification::BAR_CROP_TRUSTED)
 			{
-				const auto handoff = ResolveActivePictureRetentionHandoff(analysisSource,
-					presentationBeforeObservation, retentionEvidence, nlsGeometry);
-				if (handoff.refreshed)
-					DebugLog::Log("Alpha crop handoff: sequence=%llu generation=%llu old_base=%d,%d-%d,%d new_base=%d,%d-%d,%d refreshed=1 valid=%d bands_safe=%d outward_visible=%d",
+                const auto checkStart=SteadyClock::now();
+                double workerMs=-1;
+                const bool canUse=cropHandoffEnabled && frameAnalysis && frameAnalysis->prospectiveCrop &&
+                    !sourceDiscontinuity && !cadenceRepeat && nlsGeometryOrigin==ActivePictureAuthorityOrigin::NATIVE;
+                const auto handoff=canUse ?
+                    PreparedCropHandoff::Resolve(liveFrame,currentIdentity,presentationBeforeObservation,
+                        retentionEvidence,nlsGeometry,localBoundaryPolicyGeneration,localBoundaryContinuityGeneration,
+                        frameAnalysis->lookahead,frameAnalysis->prospectiveCrop,workerMs) :
+                    ResolveActivePictureRetentionHandoff(analysisSource,presentationBeforeObservation,retentionEvidence,nlsGeometry);
+                if (handoff.refreshed) {
+                    const double checkMs=std::chrono::duration<double,std::milli>(SteadyClock::now()-checkStart).count();
+                    if (workerMs>=0) {
+                        ++cropUsed;
+                        cropWorkerPeakMs=(std::max)(cropWorkerPeakMs,workerMs);
+                    } else {
+                        ++cropDirect;
+                        cropDirectPeakMs=(std::max)(cropDirectPeakMs,checkMs);
+                    }
+					DebugLog::Log("Alpha crop handoff: sequence=%llu generation=%llu old_base=%d,%d-%d,%d new_base=%d,%d-%d,%d refreshed=1 valid=%d bands_safe=%d outward_visible=%d prepared=%d check_ms=%.4f worker_ms=%.4f",
 						static_cast<unsigned long long>(frameNumber), static_cast<unsigned long long>(analysisSource.generation),
 						presentationBeforeObservation.left, presentationBeforeObservation.top, presentationBeforeObservation.right, presentationBeforeObservation.bottom,
 						handoff.bounds.left, handoff.bounds.top, handoff.bounds.right, handoff.bounds.bottom,
 						handoff.evidence.analysisValid && handoff.evidence.presentationValid ? 1 : 0,
-						handoff.evidence.excludedBandsPixelSafe ? 1 : 0, handoff.evidence.outwardVisibleBoundsAvailable ? 1 : 0);
+						handoff.evidence.excludedBandsPixelSafe ? 1 : 0, handoff.evidence.outwardVisibleBoundsAvailable ? 1 : 0,
+                        workerMs>=0 ? 1 : 0,checkMs,workerMs);
+                }
 				presentationBeforeObservation = handoff.bounds;
 				retentionEvidence = handoff.evidence;
 				hadCompatiblePresentation = true;
@@ -14479,7 +14509,7 @@ struct LibplaceboVideoRenderer::Impl
 			TraceLocalBoundaryDiagnostics(analysisSource, currentActivePictureIdentity,
 				!cadenceRepeat && sceneResult.safeBoundary, cadenceRepeat);
 			UpdateNlsForFrame(analysisSource, sourceSequence,
-				currentActivePictureIdentity, pixelMeasurements, videoFrame.IsSourceDiscontinuity(),
+				currentActivePictureIdentity, pixelMeasurements, preparedLive, analysisCache.get(), videoFrame.IsSourceDiscontinuity(),
 				state.displayMode->RefreshRateHz(),
 				configuredScreenActive, sceneHold,
 				(!cadenceRepeat && sceneResult.safeBoundary) ||
@@ -23818,6 +23848,10 @@ void LibplaceboVideoRenderer::Build()
 	// RenderLoop performs the actual initialization on its own thread.
 	m_impl.reset(new Impl());
     m_impl->barWorkerStarted = m_impl->barWorker.StartBeforePlayback();
+    char cropTrial[4]{};
+    if (GetEnvironmentVariableA("VP_TRIAL_CROP_HANDOFF",cropTrial,sizeof(cropTrial))==1 && cropTrial[0]=='1')
+        m_impl->cropHandoffEnabled=m_impl->cropHandoffWorker.StartBeforePlayback();
+    DebugLog::Log("VP crop preparation: enabled=%d",int(m_impl->cropHandoffEnabled));
     m_impl->startupRendererGeneration=m_callbackGeneration;
 	m_impl->displayRefreshRate.SetEventSink(
 		[this](const std::string& event, double actualRefreshRate,
@@ -25812,7 +25846,7 @@ void LibplaceboVideoRenderer::PrimeActivePictureMeasurements(
     if (frames.empty()) return;
     ActivePictureBounds prior{};
     uint64_t phase = 0;
-    bool scanBars = false, scanSides = false;
+    bool scanBars = false, scanSides = false, primeCrop=false;
     {
         std::unique_lock<std::mutex> guard(m_impl->renderMutex,std::try_to_lock);
         if (!guard.owns_lock() ||
@@ -25823,6 +25857,13 @@ void LibplaceboVideoRenderer::PrimeActivePictureMeasurements(
         scanBars = m_impl->barWorkerStarted && m_impl->renderConfiguredScreenActive &&
             (m_impl->automaticSourceCrop || m_impl->scopeSubtitleFit);
         scanSides = m_impl->automaticSourceCrop;
+        primeCrop=m_impl->cropHandoffEnabled && m_activePictureLookaheadFrames.load(std::memory_order_acquire)>0 &&
+            scanSides && m_impl->renderConfiguredScreenActive &&
+            !m_impl->fixedCropAspectConfigured && !m_impl->temporalRenderer.Active() &&
+            !m_impl->nlsRequested && m_impl->nlsGeometryAvailable &&
+            m_impl->nlsGeometryClassification==ActivePictureClassification::FULL_RASTER_TRUSTED &&
+            m_impl->nlsGeometrySourceGeneration==frames.front().activePictureIdentity.transportGeneration &&
+            !m_impl->movingPictureTransition.active && !m_impl->movingPictureTransition.awaitingPublication;
         prior = m_impl->scopeSubtitleAnalysisBounds;
         phase = m_impl->scopeSubtitleAnalysisFrame;
     }
@@ -25844,6 +25885,37 @@ void LibplaceboVideoRenderer::PrimeActivePictureMeasurements(
         if(!prepared.IsValid()) continue;
         const auto& slot=queued.analysis->lookahead;
         const auto ready=QueuedFrame::LookaheadWorker::Ready(slot);
+        // At most one optional job for the immediate successor. A busy worker
+        // cannot displace detector, caption or outward proof requests.
+        if (primeCrop && ready && headSequence && queued.sourceSequence==headSequence+1 &&
+            queued.activePictureIdentity.acceptedSequence==queued.sourceSequence &&
+            !queued.frame.IsSourceDiscontinuity() && !queued.analysis->prospectiveCrop &&
+            PreparedCropHandoff::Candidate(ready->evidence)) {
+            auto id=queued.activePictureIdentity;
+            id.analysisDomainKey=prepared.domainKey;
+            if (CurrentLookaheadMeasurement(prepared,id,ready)) {
+                const auto key=MakePreparedPictureEvidenceKey(PictureKind::Retention,prepared,id,
+                    ready->evidence.trustedBounds,policy,continuity,slot);
+                if (ValidPreparedPictureEvidenceKey(key)) {
+                    auto candidate=std::make_shared<PreparedCropHandoff::Worker::Slot>();
+                    if (m_impl->cropHandoffWorker.Submit(candidate,id.transportGeneration,
+                        id.acceptedSequence,id.acceptedSequence,[key] {
+                            static thread_local const bool lowPriority=
+                                SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL)!=FALSE;
+                            (void)lowPriority;
+                            auto start=SteadyClock::now();
+                            AnalysisEvaluationBudget budget([](void* p) {
+                                return SteadyClock::now()-*static_cast<const SteadyClock::time_point*>(p)>=
+                                    std::chrono::milliseconds(8);
+                            },&start);
+                            return PreparedCropHandoff::Measure(key,&budget);
+                        })) {
+                        queued.analysis->prospectiveCrop=std::move(candidate);
+                        ++m_impl->cropOffered;
+                    }
+                }
+            }
+        }
         // Prime only buffered future sources. Preserve every-third side scans,
         // and prepare horizontal evidence for unscheduled caption onsets too.
         const auto& barSlot = queued.analysis->bars;

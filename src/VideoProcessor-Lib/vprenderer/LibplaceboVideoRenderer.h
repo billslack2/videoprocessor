@@ -3,6 +3,7 @@ struct AnalysisDiagnosticRecordV1;
 #include <PlaybackCounters.h>
 #include <vprenderer/AlphaQueuePolicy.h>
 #include "PreparedPictureEvidence.h"
+#include "PreparedCropHandoff.h"
 #include "PreparedOutwardWindow.h"
 
 #include <IRenderer.h>
@@ -181,6 +182,8 @@ private:
             AlphaSourceCrop::AsyncOutwardWindowContext outwardContext;
             bool outwardRequested=false;
             PreparedPictureEvidenceCache pictureProof;
+            // Only the render loop accesses the handle. The CPU job owns its slot.
+            std::shared_ptr<PreparedCropHandoff::Worker::Slot> prospectiveCrop;
             std::atomic<uint32_t> subtitleTraceVisits{0};
             std::mutex mutex;
             std::shared_ptr<const void> nativeOwner;
