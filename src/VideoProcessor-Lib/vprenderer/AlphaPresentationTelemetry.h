@@ -154,9 +154,14 @@ struct AlphaOsdDelayEstimate
 	uintptr_t monitor = 0;
 	double refreshHz = 0.0, presentMs = 0.0;
 	unsigned depth = 0;
+	// A waitable slot is an estimate of queue pressure, never display evidence.
+	int64_t lastWaitQpc = 0;
+	uint64_t outputEpoch = 0;
+	bool slotEstimate = false;
 
 	void Submitted(const AlphaPresentationRecord& record, int64_t frequency,
-		double targetHz, unsigned queueDepth, uint64_t revision, uintptr_t targetMonitor);
+		double targetHz, unsigned queueDepth, uint64_t revision, uintptr_t targetMonitor,
+		int64_t slotReadyQpc = 0, double slotWaitMs = 0, uint64_t epoch = 0);
 	bool DelayAt(int64_t hardwareNow, int64_t hardwareFrequency,
 		int64_t beforeClockReadQpc, int64_t afterClockReadQpc,
 		double& leadMs, double& totalMs) const;

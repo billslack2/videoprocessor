@@ -83,6 +83,84 @@ namespace Tests
             Assert::AreEqual(5.0, submit(1000, 2, 3, 100.0));
         }
 
+        TEST_METHOD(WaitableDelayCountsOutstandingPresentsOnceAndKeepsSelectedCapture)
+        {
+            for (double rate : { 24000.0/1001, 50.0, 60000.0/1001, 120.0 }) {
+                for (unsigned depth : { 1u, 2u, 3u, 5u }) {
+                    AlphaOsdDelayEstimate estimate;
+                    auto record=Record(90);
+                    record.selectedSourceSequence=87;
+                    record.selectedCaptureTimestamp=1000000;
+                    record.captureTimestamp=1090000;
+                    const double period=1000.0/rate;
+                    const int64_t ticks=static_cast<int64_t>(period*1000.0+0.5);
+                    const int64_t work=ticks/5;
+                    for (int i=0;i<8;++i) {
+                        const int64_t ready=2000000+i*ticks;
+                        record.submitQpc=ready+work-200;
+                        record.swapEndQpc=ready+work;
+                        estimate.Submitted(record,1000000,rate,depth,3,7,ready,period*0.8,5);
+                        Assert::IsTrue(estimate.slotEstimate==(i>0));
+                        double lead=0,total=0;
+                        Assert::IsTrue(estimate.DelayAt(1091000,1000000,record.swapEndQpc+1000,
+                            record.swapEndQpc+1000,lead,total));
+                        Assert::AreEqual(i==0 ? period/2 : depth*period-work*0.001,lead,0.001);
+                        Assert::AreEqual(90.0+lead,total,0.001);
+                        Assert::IsTrue(estimate.submission.selectedSource==87);
+                    }
+                }
+            }
+        }
+
+        TEST_METHOD(WaitableDelayNeedsRealPressureAndRejectsStaleOrReplacedSlots)
+        {
+            AlphaOsdDelayEstimate estimate;
+            auto record=Record(1);
+            record.selectedCaptureTimestamp=0;
+            record.swapEndQpc=1000000;
+            const auto submit=[&](double wait=15.0,int64_t work=5000,int64_t elapsed=20000,
+                uint64_t epoch=1,unsigned depth=3,uintptr_t monitor=7,uint64_t revision=2,double rate=50.0) {
+                record.swapEndQpc+=elapsed;
+                record.submitQpc=record.swapEndQpc-400;
+                estimate.Submitted(record,1000000,rate,depth,revision,monitor,
+                    record.swapEndQpc-work,wait,epoch);
+                return estimate.slotEstimate;
+            };
+            for (int i=0;i<8;++i) Assert::IsFalse(submit(0.01));
+            Assert::AreEqual(10.0,estimate.presentMs);
+            Assert::IsFalse(submit());
+            Assert::IsTrue(submit());
+            Assert::AreEqual(55.0,estimate.presentMs);
+            Assert::IsFalse(submit(0.0,5000,100000)); // drained
+            Assert::AreEqual(10.0,estimate.presentMs);
+            Assert::IsFalse(submit());
+            Assert::IsFalse(submit(15,100)); // slot timestamp after submit
+            Assert::IsFalse(submit());
+            Assert::IsFalse(submit(15,22000)); // work exceeded a period
+            Assert::IsFalse(submit());
+            Assert::IsFalse(submit(15,5000,34000)); // irregular vacancy
+            Assert::IsFalse(submit(15,5000,20000,2));
+            Assert::IsTrue(submit(15,5000,20000,2));
+            Assert::IsFalse(submit(15,5000,20000,2,2));
+            Assert::IsFalse(submit(15,5000,20000,2,2,8));
+            Assert::IsFalse(submit(15,5000,20000,2,2,8,4));
+            Assert::IsFalse(submit(15,5000,20000,2,2,8,4,60));
+            ++record.generation;
+            Assert::IsFalse(submit());
+            Assert::IsTrue(submit());
+            record.frameStatsDisjoint=true;
+            Assert::IsFalse(submit());
+            Assert::AreEqual(10.0,estimate.presentMs);
+            record.frameStatsDisjoint=false;
+            Assert::IsFalse(submit());
+            Assert::IsFalse(submit(30.0));
+            Assert::IsFalse(submit());
+            Assert::IsFalse(submit(15,5000,20000,1,0));
+            Assert::IsFalse(submit(15,5000,20000,1,0));
+            Assert::IsFalse(submit());
+            Assert::IsFalse(submit(15,5000,300000)); // stale estimate
+        }
+
         TEST_METHOD(DelayEstimateRequiresFreshSubmissionSelectedCaptureAndTarget)
         {
             AlphaOsdDelayEstimate estimate;

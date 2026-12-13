@@ -22978,10 +22978,16 @@ releaseDriftBaseRetention =
         {
             // Optional telemetry must never hold up a live submission.
             std::unique_lock<std::mutex> guard(osdDelayMutex, std::try_to_lock);
-            if (guard.owns_lock())
+            if (guard.owns_lock()) {
+                // FinishPacing can move ReadyAt past the actual waitable wake.
+                // Only an unmodified, successful wait can supply phase.
+                const bool waited = flipQueue.Active() && !flipQueue.Bypassed() &&
+                    flipQueue.PacingMs()==0 && !record.handoffWaitMs;
                 osdDelayEstimate.Submitted(record, sample.qpcFrequency, sample.expectedDisplayHz,
                     flipQueue.Depth(), startupReadinessRevision.load(std::memory_order_acquire),
-                    reinterpret_cast<uintptr_t>(negotiatedMonitor));
+                    reinterpret_cast<uintptr_t>(negotiatedMonitor),
+                    waited ? flipQueue.ReadyAt() : 0, flipQueue.CreditWaitMs(),displayCadenceOutputEpoch);
+            }
         }
 
         if (displayCadenceSourceGeneration != record.generation)
@@ -25400,13 +25406,24 @@ bool LibplaceboVideoRenderer::GetEstimatedPresentationDelay(double& leadMs, doub
 	const auto after = PerformanceCounterNow();
 	const auto monitor = MonitorFromWindow(m_videoHwnd, MONITOR_DEFAULTTONULL);
 	const auto targetHz = m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire);
-	std::lock_guard<std::mutex> guard(m_queueMutex);
-	return !m_stopRequested && estimate.generation == m_queueGeneration &&
-		estimate.monitor == reinterpret_cast<uintptr_t>(monitor) &&
-		estimate.outputRevision == m_impl->startupReadinessRevision.load(std::memory_order_acquire) &&
-		!m_impl->resizePending.load() && !m_impl->outputRenegotiationPending.load() &&
-		std::abs(targetHz - estimate.refreshHz) <= targetHz * 0.001 &&
-		estimate.DelayAt(hardwareNow, frequency, before, after, leadMs, totalMs);
+	{
+		std::lock_guard<std::mutex> guard(m_queueMutex);
+		if (m_stopRequested || estimate.generation != m_queueGeneration ||
+			estimate.monitor != reinterpret_cast<uintptr_t>(monitor) ||
+			estimate.outputRevision != m_impl->startupReadinessRevision.load(std::memory_order_acquire) ||
+			m_impl->resizePending.load() || m_impl->outputRenegotiationPending.load() ||
+			!std::isfinite(targetHz) || std::abs(targetHz - estimate.refreshHz) > targetHz * 0.001)
+			return false;
+	}
+	if (!estimate.DelayAt(hardwareNow, frequency, before, after, leadMs, totalMs))
+		return false;
+	// UI sampling only. Correlate the exact estimated frame with external
+	// scanout traces without taking either lock or polling DXGI on the draw path.
+	DebugLog::Log("VP OSD delay estimate: generation=%llu source=%llu swap_end_qpc=%lld method=%s depth=%u target_hz=%.6f capture_to_swap_ms=%.3f present_ms=%.3f total_ms=%.3f",
+		estimate.generation, estimate.submission.selectedSource, estimate.submission.swapEndQpc,
+		estimate.slotEstimate ? "waitable" : "cadence", estimate.depth, estimate.refreshHz,
+		totalMs - leadMs, leadMs, totalMs);
+	return true;
 }
 
 bool LibplaceboVideoRenderer::GetPresentationTargetTiming(
