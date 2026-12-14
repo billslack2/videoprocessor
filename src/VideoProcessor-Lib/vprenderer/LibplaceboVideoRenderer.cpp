@@ -8969,8 +8969,8 @@ struct LibplaceboVideoRenderer::Impl
         DisplayCountersV1 counts{};
         int64_t frequency = 0;
         const bool observed = displayObserver.TrySample(frame, counts, frequency);
-        if (observed && frame.independentReturn > lastIndependentReturn) {
-            lastIndependentReturn = frame.independentReturn;
+        if (observed && record.queueDepthAfterDequeue > reserve &&
+            frame.independentReturn > lastIndependentReturn) {
             const auto output = FlipOutput(reserve);
             if (eligible && frame.mode == 3 && counts.fresh && !counts.error &&
                 frequency > 0 && frequency == sample.qpcFrequency &&
@@ -8978,8 +8978,10 @@ struct LibplaceboVideoRenderer::Impl
                 record.swapEndQpc >= frame.screen && record.swapEndQpc - frame.independentReturn <= frequency &&
                 frame.source && frame.source <= record.sourceSequence &&
                 frame.MatchesOutput(output.generation, output.epoch, output.revision, output.viewport, output.chain) &&
-                PresentationConfig::MatchedCaptureRate(captureHz, sample.expectedDisplayHz))
+                PresentationConfig::MatchedCaptureRate(captureHz, sample.expectedDisplayHz)) {
+                lastIndependentReturn = frame.independentReturn;
                 settleAfterReturn = renderLoadSubmissionSerial;
+            }
         }
         using Result = StartupFlipRecovery::Result;
         const auto status = startupFlip.Observe(ticket, {FlipOutput(reserve), record.sourceSequence,
@@ -23268,7 +23270,7 @@ releaseDriftBaseRetention =
             !temporalRenderer.Active() && !displayVsyncClock.Active()) {
             const auto raster = displayRefreshRate.OutputRaster();
             const auto hz = raster.hasMode ? DisplayRefreshRateHz(raster.mode.refreshRate) : 0.0;
-            reconcile = hz > 50.0 && PresentationConfig::MatchedCaptureRate(timeoutSourceHz, hz);
+            reconcile = DxgiFlipQueue::LateCredit::Eligible(timeoutSourceHz, hz);
         }
         const HRESULT result = flipQueue.Present(chain,reconcile);
         if (reconcile)
@@ -27808,6 +27810,7 @@ bool LibplaceboVideoRenderer::WaitForRenderedHandoff(std::unique_lock<std::mutex
 bool LibplaceboVideoRenderer::WaitForDisplaySlot(
     std::unique_lock<std::mutex>& renderGuard, uint64_t sourceGeneration, CaptureHandoff* handoff, TransferSnapshot* retry)
 {
+    DxgiFlipQueue::Lease recoveredSlot;
     for (;;)
     {
         {
@@ -27824,6 +27827,7 @@ bool LibplaceboVideoRenderer::WaitForDisplaySlot(
             const DWORD result = DxgiFlipQueue::Wait(pending, 4);
             renderGuard.lock();
             if (!sourceGeneration && queue.ReconcileLateCredit(pending,result)) {
+                recoveredSlot = pending;
                 DebugLog::Log("VP flip slot: serial=%llu event=late_signal_accounted",
                     m_impl->renderLoadSubmissionSerial);
                 continue;
@@ -27855,6 +27859,14 @@ bool LibplaceboVideoRenderer::WaitForDisplaySlot(
             std::lock_guard<std::mutex> queueGuard(m_queueMutex);
             if (m_stopRequested || (sourceGeneration && sourceGeneration != m_queueGeneration))
                 return false;
+            // The old signal was spent on the fallback. Once a real new
+            // slot arrives, check for surplus from the missed opportunity
+            // even during warm-up, before display samples are published.
+            if (recoveredSlot && queue.Same(recoveredSlot) && queue.HasCredit() &&
+                m_impl->StableFlipOutput() && m_impl->displayCadenceSourceGeneration == m_queueGeneration &&
+                !m_reserveSettlement.remaining && !m_transferStock && !m_startupPrefillPending &&
+                !m_impl->cadencePendingActionId)
+                m_reserveSettlement.Begin(PrefillTargetLocked(), queue.Depth(), m_frameQueueMaxSize);
             if (!sourceGeneration) m_impl->capturePacedSlot = false;
             // Live HDMI supplies the next picture; the reserved DXGI slot supplies
             // output capacity. Only explicit every-refresh scheduling needs a timer.

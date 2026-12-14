@@ -386,8 +386,9 @@ Look for `VP startup flip` in the log.
 
 Independent of this setting, a successful timeout fallback in matched
 progressive worker playback above 50 Hz accounts for one late DXGI signal
-inside the existing wait budget. A measured return from Composed Flip to
-Independent Flip on the same output can reopen the bounded reserve check.
+inside the existing wait budget. The next valid slot on that chain or a
+measured return from Composed Flip to Independent Flip on the same output
+can reopen the bounded reserve check.
 The transition alone cannot retire a source. Existing backpressure,
 continuity, age and conversion checks still apply, and any skipped sources
 are counted as recovery drops.

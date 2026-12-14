@@ -6,6 +6,7 @@
 #include <cmath>
 #include <atomic>
 #include <memory>
+#include <PresentationRates.h>
 
 // DXGI owns the FIFO of immutable submitted backbuffers. Only the render thread
 // touches the immediate context or submits. A slot is capacity, never a clock,
@@ -22,8 +23,16 @@ public:
     // Only a successful timeout fallback can leave an unmatched signal.
     // One subsequent signal belongs to that submitted frame. Never carry a
     // balance across replacement, failure or a second bypass.
+    static constexpr double WaitBudgetMs = 20.0;
     struct LateCredit
     {
+        // A normal refresh must fit inside the existing interruptible
+        // wait. Otherwise one timeout per frame is not exceptional.
+        static bool Eligible(double sourceHz, double displayHz)
+        {
+            return sourceHz * WaitBudgetMs > 1000.0 && displayHz * WaitBudgetMs > 1000.0 &&
+                PresentationConfig::MatchedCaptureRate(sourceHz, displayHz);
+        }
         bool owed = false;
         void Submitted(bool reconcile, bool timeout, HRESULT result)
         {
@@ -114,7 +123,7 @@ public:
     {
         if (!Same(lease) || reserved) return false;
         const auto now = Now();
-        if (result == WAIT_TIMEOUT && Ms(now - waitStart) < 20.0) return false;
+        if (result == WAIT_TIMEOUT && Ms(now - waitStart) < WaitBudgetMs) return false;
         waitMs = creditMs = Ms(now - waitStart);
         maxLeadMs = 0.0;
         waitStart = 0;

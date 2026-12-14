@@ -681,6 +681,27 @@ namespace Tests
             Assert::IsFalse(CanMaintainReserve((std::numeric_limits<size_t>::max)(),3,8));
         }
 
+        TEST_METHOD(LateSlotSettlementRequiresMatchedFastOutputAndPersistentSurplus)
+        {
+            using Credit = DxgiFlipQueue::LateCredit;
+            for (double hz : {23.976,24.0,25.0,29.97,30.0,48.0,50.0})
+                Assert::IsFalse(Credit::Eligible(hz,hz));
+            Assert::IsFalse(Credit::Eligible(50.0,50.001));
+            Assert::IsFalse(Credit::Eligible(59.94,60.0));
+            Assert::IsFalse(Credit::Eligible(0,0));
+            for (double hz : {59.94,60.0,100.0,120.0}) {
+                Credit credit;
+                credit.Submitted(Credit::Eligible(hz,hz),true,S_OK);
+                AlphaQueuePolicy::ReserveSettlement reserve;
+                Assert::IsTrue(credit.Consume(WAIT_OBJECT_0));
+                reserve.Begin(4,3,8);
+                Assert::IsFalse(credit.Consume(WAIT_OBJECT_0));
+                for (int i=0;i<3;++i) Assert::AreEqual<size_t>(0,reserve.Observe(4,5,5,true));
+                Assert::AreEqual<size_t>(1,reserve.Observe(4,5,5,true));
+                Assert::AreEqual<unsigned>(0,reserve.remaining);
+            }
+        }
+
         TEST_METHOD(TimeoutAccountsOnlyOneSuccessfulUncreditedSubmission)
         {
             DxgiFlipQueue::LateCredit credit;
