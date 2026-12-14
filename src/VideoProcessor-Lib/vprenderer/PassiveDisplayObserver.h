@@ -13,6 +13,8 @@ public:
     PassiveDisplayObserver& operator=(const PassiveDisplayObserver&) = delete;
     void Start(); // Build/lifecycle thread, never the render loop.
     void Submit(const PassiveDisplayStatistics::OutputIntent& intent) noexcept;
+    // UI boundary only. The observer worker owns all helper lifecycle work.
+    void SetPreviewSuspended(bool suspended) noexcept;
     DisplayCountersV2 Snapshot(bool reset) const;
     PassiveDisplayStatistics::DisplayDelay LatestDelay() const;
     bool TrySample(PassiveDisplayStatistics::DisplayDelay&, DisplayCountersV1&, int64_t&) const;

@@ -80,6 +80,9 @@ struct PassiveDisplayObserver::State {
     OwnedHandle stop;
     std::thread worker;
     std::atomic<bool> accepting{false};
+    // One writer (dialog thread). Odd is hidden. Keep the revision as well
+    // as visibility so a hide/show between worker polls still retires the trace.
+    std::atomic<uint64_t> previewRevision{0};
     std::atomic<uintptr_t> targetSwapchain{0};
     std::atomic<uint32_t> targetThread{0};
     mutable std::mutex publicationMutex;
@@ -191,6 +194,31 @@ struct PassiveDisplayObserver::State {
     }
 
     void Collect() {
+        for (;;) {
+            auto revision = previewRevision.load(std::memory_order_acquire);
+            while (revision & 1) {
+                if (WaitForSingleObject(stop.value, 50) != WAIT_TIMEOUT) return;
+                revision = previewRevision.load(std::memory_order_acquire);
+            }
+            CollectSession(revision);
+            if (WaitForSingleObject(stop.value, 0) != WAIT_TIMEOUT ||
+                previewRevision.load(std::memory_order_acquire) == revision) return;
+
+            // An idle BitBlt interval can leave PresentMon correlating display
+            // events one refresh late per restore. A meter reset alone cannot
+            // clear the consumer's history. End only our own session, off the
+            // video path, and start a fresh one when the preview is visible.
+            accepting.store(false, std::memory_order_release);
+            meter.Drain(frequency, false);
+            hello = haveHealth = false;
+            frequency = lastStatusTick = eventsLost = buffersLost = overflows = 0;
+            error = ERROR_NOT_READY;
+            Publish(false);
+            DebugLog::Log("VP preview display trace retired: revision=%llu", revision);
+        }
+    }
+
+    void CollectSession(uint64_t revision) {
         const auto executable=ObserverExecutable();
         if(executable.empty() || GetFileAttributesW(executable.c_str())==INVALID_FILE_ATTRIBUTES) {
             error=ERROR_FILE_NOT_FOUND; IdleUnavailable(); return;
@@ -244,6 +272,7 @@ struct PassiveDisplayObserver::State {
         const uint64_t started=GetTickCount64();
         uint64_t nextPublish=0;
         while(WaitForSingleObject(stop.value,20)==WAIT_TIMEOUT) {
+            if (previewRevision.load(std::memory_order_acquire) != revision) break;
             meter.Drain(frequency);
             DWORD available=0;
             if(!PeekNamedPipe(outputRead.value,nullptr,0,nullptr,&available,nullptr)) break;
@@ -275,6 +304,7 @@ struct PassiveDisplayObserver::State {
         }
         const ULONG cleanup=shutdown.Finish(); // cleanup before entering unavailable/reset-only mode
         if(cleanup!=ERROR_SUCCESS && cleanup!=ERROR_WMI_INSTANCE_NOT_FOUND) error=cleanup;
+        if (previewRevision.load(std::memory_order_acquire) != revision) return;
         if(!error) error=ERROR_BROKEN_PIPE;
 #if !defined(VP_SCENE_CORRECTION)
         IdleUnavailable();
@@ -324,6 +354,13 @@ bool PassiveDisplayObserver::TrySample(PassiveDisplayStatistics::DisplayDelay& f
     frame = state->publishedDelay;
     hz = state->publishedFrequency;
     return true;
+}
+void PassiveDisplayObserver::SetPreviewSuspended(bool suspended) noexcept {
+    if (!state) return;
+    const auto revision = state->previewRevision.load(std::memory_order_relaxed);
+    if (bool(revision & 1) == suspended) return;
+    state->meter.RequestReset(ObserverQpc());
+    state->previewRevision.store(revision + 1, std::memory_order_release);
 }
 // UI only. This mutex protects a short snapshot copy and never touches
 // the render producer. The cutoff makes delayed pre-reset events harmless.

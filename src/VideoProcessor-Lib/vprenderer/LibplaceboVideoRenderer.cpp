@@ -25064,9 +25064,8 @@ bool LibplaceboVideoRenderer::SetPreviewSuspended(bool suspended)
 	if (suspended)
 		ResetLiveQueue();
 
-	// Invalidate pending events on each edge. The observer drains old events
-	// against the new cutoff asynchronously, even with the OSD switched off.
-	m_impl->displayObserver.Snapshot(true);
+	// Reset both the meter and the background trace, even with OSD off.
+	m_impl->displayObserver.SetPreviewSuspended(suspended);
 	if (!suspended)
 	{
 		std::lock_guard<std::mutex> guard(m_queueMutex);
