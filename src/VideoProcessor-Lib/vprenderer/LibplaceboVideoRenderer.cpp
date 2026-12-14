@@ -29486,6 +29486,14 @@ void LibplaceboVideoRenderer::RenderLoop()
                         const bool early = frameGeneration == m_queueGeneration && actuallySubmitted &&
                             earlyReserve.Active(frame.InputSignalGeneration(),nowQpc,qpcFrequency.QuadPart,
                                 m_impl->activeSettings.optimizeStartupDelay);
+                        if (actuallySubmitted && !retire && !m_transferStock && !cadenceRepeat &&
+                            frameGeneration == m_queueGeneration && queueDepthAfterDequeue == recoveryTarget &&
+                            state && state->displayMode && !state->displayMode->IsInterlaced() &&
+                            !frame.IsSourceDiscontinuity() && !m_impl->flipQueue.Bypassed() &&
+                            m_impl->activeSettings.optimizeStartupDelay && m_impl->StableFlipOutput()) {
+                            earlyReserve.AtTarget(m_impl->FlipOutput(recoveryTarget),sourceSequence,
+                                state->displayMode->RefreshRateHz(),oldestQueuedAgeMs);
+                        }
                         const bool earlyCheck = early && !m_transferStock && !m_reserveSettlement.remaining &&
                             !retire && queueDepthAfterDequeue > recoveryTarget && m_impl->StableFlipOutput() &&
                             !m_impl->cadencePendingActionId && correctionDecision.action == AlphaCadenceAction::None;

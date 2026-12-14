@@ -42,6 +42,11 @@ public:
         int width = 0, height = 0;
         const char* reason = nullptr;
         int64_t signalUntil = 0;
+        // A recent at-target sample captures where HDMI arrivals land
+        // within a refresh. Never borrow it across an output or rate change.
+        Output baseline{};
+        double baselineHz = 0, baselineAge = 0;
+        uint64_t baselineSource = 0;
 
     public:
         void Surface(const Output& o, int w, int h, int64_t now, int64_t ticks)
@@ -69,6 +74,7 @@ public:
         {
             if (input > signal) {
                 signal = input;
+                baselineSource = 0;
                 Begin("signal_start",now,ticks);
                 signalUntil = now + 5 * ticks;
             }
@@ -84,18 +90,30 @@ public:
         // A prime or stall repair can precede fullscreen reveal. Discard
         // its evidence and late mode notifications without losing the rest
         // of the signal window. Only an early repair spends that window.
-        void Recovered(int64_t now) { closed = now; ClearEvidence(); }
+        void Recovered(int64_t now) { closed = now; baselineSource = 0; ClearEvidence(); }
         void Complete(int64_t now) { first = signalUntil = 0; Recovered(now); }
 
-        // Five queued at a reserve of four can be capture phase alone.
-        // Require at least half a period of excess age at DEQUEUE on four
-        // consecutive, backpressured submissions. Retire at most one.
+        // A delayed notification can arrive after the source queue grew.
+        // Record only at-target samples, never use raw depth after Present.
+        void AtTarget(const Output& o, uint64_t source, double hz, double oldestMs)
+        {
+            const double age = oldestMs * hz / 1000.0;
+            if (o.reserve < 2 || !(age >= o.reserve - 1.0 && age <= o.reserve)) return;
+            baseline = o;
+            baselineSource = source;
+            baselineHz = hz;
+            baselineAge = age;
+        }
+
+        // A full extra frame can land at 4.45 periods instead of 4.95.
+        // Ignore boundary jitter. Require a near-frame jump on this output,
+        // or stronger persistence if there is no clean at-target baseline.
         bool Observe(const Output& o, uint64_t source, double hz, size_t depth,
             double oldestMs, bool reliable)
         {
             if (!first || !reliable || !source || !o.generation || !o.epoch || !o.monitor ||
                 !o.chain || o.reserve < 2 || depth <= o.reserve ||
-                !(oldestMs * hz >= (o.reserve + 0.5) * 1000.0)) {
+                !(oldestMs * hz >= (o.reserve + 0.125) * 1000.0)) {
                 ClearEvidence();
                 return false;
             }
@@ -106,7 +124,15 @@ public:
                 referenceHz = hz;
             }
             lastSource = source;
-            return ++streak >= 4;
+            const double age = oldestMs * hz / 1000.0;
+            const bool recent = baselineSource && source > baselineSource &&
+                source - baselineSource <= hz && baseline.Same(o) &&
+                PresentationConfig::MatchedSourceRate(baselineHz,hz);
+            if (recent && age < baselineAge + 0.75) {
+                ClearEvidence();
+                return false;
+            }
+            return ++streak >= (recent || age >= o.reserve + 0.5 ? 4u : 8u);
         }
     };
 

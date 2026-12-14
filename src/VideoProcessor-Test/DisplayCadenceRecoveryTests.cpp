@@ -757,6 +757,30 @@ namespace Tests
             s.Flip(20000,1000);
             Assert::IsFalse(s.Active(1,21000,1000,true));
         }
+        TEST_METHOD(EpsonPhaseOffsetStillRecoversBeforeWarmupEnds)
+        {
+            Feed a;
+            Policy::EarlyReserve s;
+            const auto o=a.i.output;
+            Assert::IsTrue(s.Active(1,1000,1000,true));
+            s.AtTarget(o,340,59.94,57.6);
+            for (int i=0;i<16;++i)
+                Assert::IsFalse(s.Observe(o,341+i,59.94,5,66.937,true));
+            uint64_t source=357;
+            for(double ms : {74.235,74.423,74.306,74.137}) {
+                Assert::IsTrue(s.Observe(o,source,59.94,5,ms,true)==(source==360));
+                ++source;
+            }
+            s.Complete(3000);
+            s.AtTarget(o,401,59.94,65.8);
+            s.Flip(3500,1000);
+            for (int i=0;i<16;++i)
+                Assert::IsFalse(s.Observe(o,402+i,59.94,5,74.1,true));
+            Assert::IsTrue(s.Active(2,6000,1000,true));
+            // No at-target history on this signal. Require longer persistence.
+            for(int i=0;i<8;++i)
+                Assert::IsTrue(s.Observe(o,419+i,59.94,5,74.1,true)==(i==7));
+        }
         TEST_METHOD(EarlyReserveRejectsWobbleInterruptedEvidenceAndLateSurplus)
         {
             for (int kind=0;kind<10;++kind) {
