@@ -10656,7 +10656,12 @@ void CVideoProcessorDlg::PumpRendererResetMailbox()
 			(selected.request.reason == RendererResetReason::HostTransition ||
 			 selected.request.reason == RendererResetReason::RefreshTransition) &&
 			!m_activeRendererIsDirectShow && !m_rendererResetTransitionActive &&
-			!m_rendererFirstFrameRevealPendingGeneration && !m_rendererRetirementPending &&
+			!m_rendererRetirementPending && !m_fullscreenRetargetPending &&
+			(!m_rendererFirstFrameRevealPendingGeneration ||
+			 (selected.request.reason == RendererResetReason::RefreshTransition &&
+			  m_rendererFirstFrameRevealPendingGeneration == currentGeneration &&
+			  m_rendererFirstFrameRevealTargetHwnd == m_rendererTargetHwnd &&
+			  !m_rendererTransitionWindow.IsVisible() && m_videoRenderer->HasPresentedLiveFrame())) &&
 			!m_wantToRestartRenderer && !m_wantToTerminate && !m_displayTransitionAwaitingRenderer &&
 			m_captureDevice && m_captureDeviceVideoState && m_captureDeviceVideoState->valid &&
 			m_fullscreenSettleSignal && m_captureDevice->InputSignalGeneration() == m_fullscreenSettleSignal &&
@@ -10673,6 +10678,10 @@ void CVideoProcessorDlg::PumpRendererResetMailbox()
 			{
 				DebugLog::Log("VP fullscreen settle: generation=%u request=%llu action=keep_queue observed_ms=%.3f refresh_hz=%.6f",
 					currentGeneration, selected.request.sequence, totalMs, m_fullscreenSettleHz);
+				// A pending refresh reset itself blocks first-frame notification.
+				// Now run the standard reveal checks, including startup geometry.
+				if (m_rendererFirstFrameRevealPendingGeneration == currentGeneration)
+					TryRevealRendererTransition(currentGeneration);
 				return;
 			}
 		}
