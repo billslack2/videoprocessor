@@ -39,7 +39,7 @@ namespace
 		VideoProcessorLibplaceboGetStartupReadinessFn startupReadiness = nullptr;
 		GetEstimatedDelayFn getEstimatedDelay = nullptr;
 		GetPlaybackCountersFn getPlaybackCounters = nullptr;
-		KeepFullscreenQueueFn keepFullscreenQueue = nullptr;
+		QueryFullscreenQueueFn queryFullscreenQueue = nullptr;
 		GetObservedDelayFn getObservedDelay = nullptr;
 		GetDisplayCountersV3Fn getDisplayCountersV3 = nullptr;
 		GetDisplayCountersV2Fn getDisplayCountersV2 = nullptr;
@@ -165,8 +165,8 @@ namespace
 			GetProcAddress(result.module, VP_ESTIMATED_DELAY_EXPORT));
 		result.getPlaybackCounters = reinterpret_cast<GetPlaybackCountersFn>(
 			GetProcAddress(result.module, VP_PLAYBACK_COUNTERS_EXPORT));
-		result.keepFullscreenQueue = reinterpret_cast<KeepFullscreenQueueFn>(
-			GetProcAddress(result.module, VP_KEEP_FULLSCREEN_QUEUE_EXPORT));
+		result.queryFullscreenQueue = reinterpret_cast<QueryFullscreenQueueFn>(
+			GetProcAddress(result.module, VP_QUERY_FULLSCREEN_QUEUE_EXPORT));
 		result.getObservedDelay = reinterpret_cast<GetObservedDelayFn>(
 			GetProcAddress(result.module, VP_OBSERVED_DELAY_EXPORT));
 		result.getDisplayCountersV3 = reinterpret_cast<GetDisplayCountersV3Fn>(
@@ -278,7 +278,7 @@ LibplaceboPluginVideoRenderer::LibplaceboPluginVideoRenderer(
 	m_startupReadiness = plugin.startupReadiness;
 	m_getEstimatedDelay = plugin.getEstimatedDelay;
 	m_getPlaybackCounters = plugin.getPlaybackCounters;
-	m_keepFullscreenQueue = plugin.keepFullscreenQueue;
+	m_queryFullscreenQueue = plugin.queryFullscreenQueue;
 	m_getObservedDelay = plugin.getObservedDelay;
 	m_getDisplayCountersV3 = plugin.getDisplayCountersV3;
 	m_getDisplayCountersV2 = plugin.getDisplayCountersV2;
@@ -668,9 +668,9 @@ bool LibplaceboPluginVideoRenderer::GetPlaybackCounters(PlaybackCountersV1& coun
     return m_getPlaybackCounters && m_getPlaybackCounters(m_renderer, &counts);
 }
 
-bool LibplaceboPluginVideoRenderer::CanKeepFullscreenQueue(double& totalMs) const
+bool LibplaceboPluginVideoRenderer::QueryFullscreenQueue(double& totalMs, bool& reprime) const
 {
-	return m_keepFullscreenQueue && m_keepFullscreenQueue(m_renderer, &totalMs);
+	return m_queryFullscreenQueue && m_queryFullscreenQueue(m_renderer, &totalMs, &reprime);
 }
 
 bool LibplaceboPluginVideoRenderer::GetObservedVideoDelay(ObservedVideoDelayV1& delay) const

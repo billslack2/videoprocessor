@@ -541,7 +541,8 @@ RendererResetCoordinator::RequestUiWithReceipt(
 
 bool RendererResetCoordinator::DrainReady(
 	uint64_t now,
-	SelectedReset& selected) noexcept
+	SelectedReset& selected,
+	uint64_t earlyRefreshSequence) noexcept
 {
 	try
 	{
@@ -553,11 +554,21 @@ bool RendererResetCoordinator::DrainReady(
 			m_state->operationActive ||
 			m_state->completionPending ||
 			!m_state->hasPending ||
-			m_state->pending.bindingToken != m_state->currentToken ||
-			m_state->pending.deadlineTick > now)
+			m_state->pending.bindingToken != m_state->currentToken)
 		{
 			return false;
 		}
+
+		const auto& pending = m_state->pending;
+		if (pending.deadlineTick > now &&
+			(!earlyRefreshSequence || earlyRefreshSequence != pending.sequence ||
+			 earlyRefreshSequence != m_state->standaloneSequence ||
+			 pending.reason != RendererResetReason::RefreshTransition ||
+			 pending.scope != RendererResetScope::LiveQueue ||
+			 pending.origin != RendererResetOrigin::Unspecified || pending.originContributors ||
+			 m_state->restartCoverRequired || now < pending.requestedTick ||
+			 now - pending.requestedTick < 2000))
+			return false;
 
 		selected.request = m_state->pending;
 		selected.rendererGeneration = m_state->rendererGeneration;

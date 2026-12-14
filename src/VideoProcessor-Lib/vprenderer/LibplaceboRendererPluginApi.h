@@ -4,8 +4,8 @@
 #include <PlaybackCounters.h>
 static constexpr const char* VP_PLAYBACK_COUNTERS_EXPORT = "VideoProcessorGetPlaybackCountersV1";
 static constexpr const char* VP_OBSERVED_DELAY_EXPORT = "VideoProcessorGetObservedDelayV1";
-static constexpr const char* VP_KEEP_FULLSCREEN_QUEUE_EXPORT = "VideoProcessorCanKeepFullscreenQueueV1";
-using KeepFullscreenQueueFn = bool (__cdecl *)(const IVideoRenderer*, double*);
+static constexpr const char* VP_QUERY_FULLSCREEN_QUEUE_EXPORT = "VideoProcessorQueryFullscreenQueueV1";
+using QueryFullscreenQueueFn = bool (__cdecl *)(const IVideoRenderer*, double*, bool*);
 using GetObservedDelayFn = bool (__cdecl *)(const IVideoRenderer*, ObservedVideoDelayV1*);
 static constexpr const char* VP_ESTIMATED_DELAY_EXPORT = "VideoProcessorGetEstimatedDelayV1";
 using GetEstimatedDelayFn = bool (__cdecl *)(const IVideoRenderer*, double*, double*);

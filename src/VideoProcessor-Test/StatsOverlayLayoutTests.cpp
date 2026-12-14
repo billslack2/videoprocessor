@@ -422,8 +422,8 @@ public:
                 meter.Drain(24000);
             }
             const auto d=meter.LatestDelay();
-            Assert::IsTrue((d.stableSince && d.screen-d.stableSince>=24000) ==
-                (lead>=2770 && lead<=3300));
+            Assert::IsTrue(d.stableSince && d.screen-d.stableSince>=24000);
+            Assert::IsTrue(d.needsReprime == (lead==2070 || lead>=3500));
         }
     }
 

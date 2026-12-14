@@ -296,6 +296,28 @@ namespace Tests
 				Action::RetainFailedShutdown);
 		}
 
+		TEST_METHOD(EarlyRefreshReprimeCannotAdvanceAnotherOrCoalescedRequest)
+		{
+			for (int scenario=0; scenario<4; ++scenario) {
+				FakeResetClock clock;
+				RendererResetCoordinator coordinator([](){return true;},[&clock](){return clock.Now();});
+				coordinator.Bind(18);
+				coordinator.GetIngressState()->OpenAdmission();
+				const auto receipt=coordinator.RequestUiWithReceipt(scenario==1 ?
+					RendererResetReason::HostTransition : RendererResetReason::RefreshTransition,
+					RendererResetScope::LiveQueue,5000);
+				Assert::IsTrue(receipt.accepted);
+				if (scenario==2) Assert::IsTrue(coordinator.RequestUi(
+					RendererResetReason::QueuePressure,RendererResetScope::LiveQueue,5000));
+				RendererResetCoordinator::SelectedReset selected;
+				const auto token=receipt.requestSequence;
+				Assert::IsFalse(coordinator.DrainReady(clock.Now()+1999,selected,token));
+				Assert::IsTrue(coordinator.DrainReady(clock.Now()+2300,selected,
+					scenario==3 ? token+1 : token)==(scenario==0));
+				if (scenario) Assert::IsTrue(coordinator.DrainReady(clock.Now()+5000,selected));
+			}
+		}
+
 		TEST_METHOD(OnlyStandaloneDelayedFullscreenCheckCanKeepAdmissionOpen)
 		{
 			for (int scenario=0; scenario<6; ++scenario)

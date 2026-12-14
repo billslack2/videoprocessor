@@ -32,6 +32,7 @@ struct DisplayDelay
     // Consecutive, individually matched sources on one direct output.
     int64_t stableSince = 0;
     double stableTotalMs = 0;
+    bool needsReprime = false;
     size_t reserve = 0;
 
     // A sample belongs to exactly one output lifetime. Callers additionally
@@ -120,8 +121,9 @@ class Meter
     void Boundary() { screen = flipChange = 0; delay = {}; }
     void Gap() { ++totals.gaps; Boundary(); }
 
-    // This observation cannot schedule a frame. It only lets the host keep
-    // a healthy, freshly built fullscreen queue at its delayed reset deadline.
+    // Classify a fresh fullscreen queue without scheduling any frame.
+    // Require agreement between presentation lead and source age before
+    // advancing an already scheduled startup reset.
     static void TrackReserve(DisplayDelay& next, const DisplayDelay& prior,
         const OutputIntent& i, int64_t frequency)
     {
@@ -134,9 +136,14 @@ class Meter
         const double lead = next.leadMs / period;
         // Hardware capture timestamps precede delivery to VP. Normal
         // callback phase can straddle the four-period boundary.
-        if (!(lead >= 2.25 && lead <= 3.40 && age >= 2.5 && age <= 4.25)) return;
+        const bool normal = lead >= 2.25 && lead <= 3.40 && age >= 2.5 && age <= 4.25;
+        const bool excess = lead >= 3.45 && lead <= 5 && age >= 3.65 && age <= 5.5;
+        const bool shortQueue = lead >= 1.50 && lead <= 2.15 && age >= 1.75 && age <= 2.45;
+        if (!normal && !excess && !shortQueue) return;
+        next.needsReprime = !normal;
         next.reserve = i.settledReserve;
         const bool same = prior.stableSince && prior.reserve == next.reserve &&
+            prior.needsReprime == next.needsReprime &&
             prior.source + 1 == next.source && next.screen > prior.screen &&
             std::abs((next.screen - prior.screen) * i.hz / frequency - 1.0) <= 0.30 &&
             std::abs(prior.stableTotalMs - next.totalMs) <= period * 0.30;

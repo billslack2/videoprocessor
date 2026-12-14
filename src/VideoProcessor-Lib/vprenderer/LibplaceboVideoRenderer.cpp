@@ -25721,9 +25721,9 @@ void LibplaceboVideoRenderer::SetRenderLoadDisplayRefreshRate(
 }
 
 
-// Called once at a standalone host-settle deadline. Never depend on a
+// Only queried during a standalone fullscreen reset. Never depend on a
 // warmup cutoff or an estimated OSD value. Busy/stale means ordinary reset.
-bool LibplaceboVideoRenderer::CanKeepFullscreenQueue(double& totalMs) const
+bool LibplaceboVideoRenderer::QueryFullscreenQueue(double& totalMs, bool& reprime) const
 {
     if (!m_impl || m_embeddedPreview || !m_useFrameQueue) return false;
     PassiveDisplayStatistics::DisplayDelay frame{};
@@ -25756,6 +25756,7 @@ bool LibplaceboVideoRenderer::CanKeepFullscreenQueue(double& totalMs) const
         PrefillTargetLocked() != frame.reserve || m_frameQueue.size() < frame.reserve ||
         m_frameQueue.size() > frame.reserve + 1) return false;
     totalMs = frame.totalMs;
+    reprime = frame.needsReprime;
     return true;
 }
 

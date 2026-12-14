@@ -6622,6 +6622,7 @@ LRESULT CVideoProcessorDlg::OnMessageRendererStateChange(WPARAM wParam, LPARAM l
 			m_rendererFrameBaselineValid = false;
 		}
 		m_fullscreenSettleRequest = 0;
+		m_fullscreenEarlyCheck = 0;
 		m_osdPlaybackSession.Restart();
 		ResumeRendererIngress();
 		enableButtons = true;
@@ -6761,6 +6762,10 @@ LRESULT CVideoProcessorDlg::OnMessageRendererStateChange(WPARAM wParam, LPARAM l
 					m_fullscreenSettleRequest = resetReceipt.requestSequence;
 					m_fullscreenSettleSignal = m_captureDevice->InputSignalGeneration();
 					m_fullscreenSettleHz = checkRefresh ? currentRate : 0;
+					// One probe inside the existing warm-up. Leave the original
+					// deadline intact on ambiguity or absent display statistics.
+					if (checkRefresh && delayMs > 2500)
+						m_fullscreenEarlyCheck = GetTickCount64() + 2300;
 				}
 				if (resetAccepted)
 				{
@@ -10628,8 +10633,41 @@ void CVideoProcessorDlg::PumpRendererResetMailbox()
 		UpdateState();
 	}
 
+	uint64_t earlyRefreshSequence = 0;
+#if defined(_WIN64)
+	double totalMs = 0;
+	bool reprime = false;
+	const auto queryQueue = [&](RendererResetReason reason) {
+		if (m_videoRenderer && m_rendererState == RendererState::RENDERSTATE_RENDERING &&
+			!m_activeRendererIsDirectShow && !m_rendererResetTransitionActive &&
+			!m_rendererRetirementPending && !m_fullscreenRetargetPending &&
+			(!m_rendererFirstFrameRevealPendingGeneration ||
+			 (reason == RendererResetReason::RefreshTransition &&
+			  m_rendererFirstFrameRevealPendingGeneration == currentGeneration &&
+			  m_rendererFirstFrameRevealTargetHwnd == m_rendererTargetHwnd &&
+			  !m_rendererTransitionWindow.IsVisible() && m_videoRenderer->HasPresentedLiveFrame())) &&
+			!m_wantToRestartRenderer && !m_wantToTerminate && !m_displayTransitionAwaitingRenderer &&
+			m_captureDevice && m_captureDeviceVideoState && m_captureDeviceVideoState->valid &&
+			m_fullscreenSettleSignal && m_captureDevice->InputSignalGeneration() == m_fullscreenSettleSignal &&
+			m_fullScreenVideoWindow && m_rendererTargetHwnd == m_fullScreenVideoWindow->GetHWND())
+		{
+			const auto* vp = dynamic_cast<const LibplaceboPluginVideoRenderer*>(m_videoRenderer.get());
+			const auto& input = m_captureDeviceVideoState->displayMode;
+			const bool outputReady = reason == RendererResetReason::HostTransition ||
+				(input && PresentationConfig::SameCaptureMode(input->RefreshRateHz(),
+					GetActiveTargetRefreshRate(m_rendererTargetHwnd), m_fullscreenSettleHz));
+			return vp && outputReady && vp->QueryFullscreenQueue(totalMs, reprime);
+		}
+		return false;
+	};
+	if (m_fullscreenEarlyCheck && now >= m_fullscreenEarlyCheck) {
+		m_fullscreenEarlyCheck = 0;
+		if (queryQueue(RendererResetReason::RefreshTransition) && reprime)
+			earlyRefreshSequence = m_fullscreenSettleRequest;
+	}
+#endif
 	RendererResetCoordinator::SelectedReset selected;
-	if (m_rendererResetCoordinator->DrainReady(now, selected))
+	if (m_rendererResetCoordinator->DrainReady(now, selected, earlyRefreshSequence))
 	{
 		if (selected.rendererGeneration != currentGeneration ||
 			!m_videoRenderer ||
@@ -10650,30 +10688,15 @@ void CVideoProcessorDlg::PumpRendererResetMailbox()
 		}
 
 #if defined(_WIN64)
-		// A delayed fullscreen reset drains even a healthy flip queue. Check
-		// the actual presented sources once, before entering the reset model.
-		if (selected.request.sequence == m_fullscreenSettleRequest &&
-			(selected.request.reason == RendererResetReason::HostTransition ||
-			 selected.request.reason == RendererResetReason::RefreshTransition) &&
-			!m_activeRendererIsDirectShow && !m_rendererResetTransitionActive &&
-			!m_rendererRetirementPending && !m_fullscreenRetargetPending &&
-			(!m_rendererFirstFrameRevealPendingGeneration ||
-			 (selected.request.reason == RendererResetReason::RefreshTransition &&
-			  m_rendererFirstFrameRevealPendingGeneration == currentGeneration &&
-			  m_rendererFirstFrameRevealTargetHwnd == m_rendererTargetHwnd &&
-			  !m_rendererTransitionWindow.IsVisible() && m_videoRenderer->HasPresentedLiveFrame())) &&
-			!m_wantToRestartRenderer && !m_wantToTerminate && !m_displayTransitionAwaitingRenderer &&
-			m_captureDevice && m_captureDeviceVideoState && m_captureDeviceVideoState->valid &&
-			m_fullscreenSettleSignal && m_captureDevice->InputSignalGeneration() == m_fullscreenSettleSignal &&
-			m_fullScreenVideoWindow && m_rendererTargetHwnd == m_fullScreenVideoWindow->GetHWND())
-		{
-			const auto* vp = dynamic_cast<const LibplaceboPluginVideoRenderer*>(m_videoRenderer.get());
-			double totalMs = 0;
-			const auto& input = m_captureDeviceVideoState->displayMode;
-			const bool outputReady = selected.request.reason == RendererResetReason::HostTransition ||
-				(input && PresentationConfig::SameCaptureMode(input->RefreshRateHz(),
-					GetActiveTargetRefreshRate(m_rendererTargetHwnd), m_fullscreenSettleHz));
-			if (vp && outputReady && vp->CanKeepFullscreenQueue(totalMs) &&
+		if (selected.request.sequence == m_fullscreenSettleRequest) {
+			m_fullscreenEarlyCheck = 0;
+			const bool early = selected.request.deadlineTick > now;
+			if (early)
+				DebugLog::Log("VP fullscreen settle: generation=%u request=%llu action=early_reprime observed_ms=%.3f refresh_hz=%.6f",
+					currentGeneration, selected.request.sequence, totalMs, m_fullscreenSettleHz);
+			if (!early && (selected.request.reason == RendererResetReason::HostTransition ||
+				selected.request.reason == RendererResetReason::RefreshTransition) &&
+				queryQueue(selected.request.reason) && !reprime &&
 				m_rendererResetCoordinator->ResolveHealthyFullscreen(selected))
 			{
 				DebugLog::Log("VP fullscreen settle: generation=%u request=%llu action=keep_queue observed_ms=%.3f refresh_hz=%.6f",
@@ -10799,9 +10822,11 @@ void CVideoProcessorDlg::PumpRendererResetMailbox()
 		m_rendererResetCoordinator->GetDiagnostics();
 	if (diagnostics.hasPending)
 	{
-		const uint64_t delay =
+		uint64_t delay =
 			diagnostics.pendingDeadlineTick > now ?
 			diagnostics.pendingDeadlineTick - now : 1;
+		if (m_fullscreenEarlyCheck > now && diagnostics.pendingReason == RendererResetReason::RefreshTransition)
+			delay = std::min<uint64_t>(delay, m_fullscreenEarlyCheck - now);
 		SetTimer(
 			RENDERER_RESET_MAILBOX_TIMER_ID,
 			static_cast<UINT>(std::min<uint64_t>(
