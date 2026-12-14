@@ -4233,6 +4233,13 @@ void testQueueUnitsAndLutControlsUseConsistentRows()
     window.show();
     QCoreApplication::processEvents();
 
+    auto* optimize = requireControl<QCheckBox>(window, "config.general.optimize_startup_delay");
+    require(optimize->isVisible() && optimize->isEnabled(),
+        "Startup delay checkbox must be available on Queue outside Advanced");
+    auto* advanced = requireControl<QToolButton>(window, "rendererSection.queueAdvanced");
+    if (!advanced->isChecked()) advanced->click();
+    QCoreApplication::processEvents();
+
     QSpinBox* queueDepth = requireControl<QSpinBox>(window,
         QStringLiteral("config.queue.queue_size"));
     QLabel* queueUnit = requireControl<QLabel>(window,
@@ -4263,6 +4270,8 @@ void testQueueUnitsAndLutControlsUseConsistentRows()
         queueUnit->text() == QStringLiteral("frames") &&
         recoveryUnit->text() == QStringLiteral("%"),
         "Queue units are still embedded in their value controls");
+    require(queueDepth->isVisible() && queueUnit->isVisible(),
+        "Expand Queue Advanced before measuring the value and unit row");
     require(queueUnit->mapTo(&window, QPoint()).x() >=
         queueDepth->mapTo(&window, QPoint(queueDepth->width(), 0)).x(),
         "Queue unit label is not aligned beside its bounded value input");
