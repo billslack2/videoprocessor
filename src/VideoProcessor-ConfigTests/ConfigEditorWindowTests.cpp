@@ -4276,16 +4276,23 @@ void testQueueUnitsAndLutControlsUseConsistentRows()
             scroll->ensureWidgetVisible(queueDepth);
             break;
         }
-    QCoreApplication::processEvents();
-    const auto renderedQueue = window.grab();
+    const auto laidOut = [&]() {
+        return queueDepth->isVisible() && queueUnit->isVisible() &&
+            queueUnit->mapTo(&window, QPoint()).x() >=
+            queueDepth->mapTo(&window, QPoint(queueDepth->width(), 0)).x();
+    };
+    QElapsedTimer timeout;
+    timeout.start();
+    do {
+        QApplication::processEvents();
+        queueDepth->parentWidget()->layout()->activate();
+        if (laidOut()) break;
+        QThread::msleep(5);
+    } while (timeout.elapsed() < 2000);
+    require(laidOut(), "Queue unit label is not aligned beside its bounded value input");
     const auto images = qEnvironmentVariable("VP_CONFIG_REVIEW_IMAGES");
     if (!images.isEmpty())
-        require(renderedQueue.save(QDir(images).filePath("queue-startup.png")), "Cannot capture Queue controls");
-    require(queueDepth->isVisible() && queueUnit->isVisible(),
-        "Expand Queue Advanced before measuring the value and unit row");
-    require(queueUnit->mapTo(&window, QPoint()).x() >=
-        queueDepth->mapTo(&window, QPoint(queueDepth->width(), 0)).x(),
-        "Queue unit label is not aligned beside its bounded value input");
+        require(window.grab().save(QDir(images).filePath("queue-startup.png")), "Cannot capture Queue controls");
 
     window.selectPage(16);
 	QToolButton* lutSection = requireControl<QToolButton>(window,
