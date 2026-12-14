@@ -134,7 +134,7 @@ class Meter
         const double lead = next.leadMs / period;
         // Hardware capture timestamps precede delivery to VP. Normal
         // callback phase can straddle the four-period boundary.
-        if (!(lead >= 1.75 && lead <= 3.25 && age >= 2.5 && age <= 4.25)) return;
+        if (!(lead >= 2.25 && lead <= 3.40 && age >= 2.5 && age <= 4.25)) return;
         next.reserve = i.settledReserve;
         const bool same = prior.stableSince && prior.reserve == next.reserve &&
             prior.source + 1 == next.source && next.screen > prior.screen &&

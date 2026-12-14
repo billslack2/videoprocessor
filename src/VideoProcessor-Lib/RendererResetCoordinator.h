@@ -144,7 +144,7 @@ public:
 	bool DrainReady(uint64_t now, SelectedReset& selected) noexcept;
 
 	// Consume only a verified, unmixed fullscreen check before closing ingress.
-	bool ResolveHealthyHost(const SelectedReset& selected) noexcept;
+	bool ResolveHealthyFullscreen(const SelectedReset& selected) noexcept;
 
 	// DrainReady reserves one request. The host first establishes the black
 	// cover, then acknowledges that success here to close ingress and enqueue

@@ -405,6 +405,28 @@ public:
         }
     }
 
+    TEST_METHOD(MovieRefreshSeparatesOrdinaryPhaseFromExtraOrMissingFlip)
+    {
+        for (int lead : {2070, 2770, 3140, 3300, 3500, 3910}) {
+            Meter meter;
+            for (int n=0; n<36; ++n) {
+                const int64_t t=100000+n*1001;
+                auto i=Frame(t);
+                i.hz=24000.0/1001; i.source=n+1; i.settledReserve=4;
+                i.clock={1,t-20,24000,t-20,t-20};
+                i.capture=t-4200;
+                auto e=Present(t,t+lead);
+                e.mode=3;
+                meter.SubmitIntent(i);
+                meter.ObserveEvent(e);
+                meter.Drain(24000);
+            }
+            const auto d=meter.LatestDelay();
+            Assert::IsTrue((d.stableSince && d.screen-d.stableSince>=24000) ==
+                (lead>=2770 && lead<=3300));
+        }
+    }
+
     TEST_METHOD(StableFullscreenReserveRequiresUninterruptedMatchedSources)
     {
         for (int change=0; change<=8; ++change) {

@@ -296,15 +296,17 @@ namespace Tests
 				Action::RetainFailedShutdown);
 		}
 
-		TEST_METHOD(OnlyStandaloneDelayedHostCheckCanKeepAdmissionOpen)
+		TEST_METHOD(OnlyStandaloneDelayedFullscreenCheckCanKeepAdmissionOpen)
 		{
-			for (int scenario=0; scenario<4; ++scenario)
+			for (int scenario=0; scenario<6; ++scenario)
 			{
 				FakeResetClock clock;
 				RendererResetCoordinator coordinator([](){ return true; }, [&clock](){ return clock.Now(); });
 				coordinator.Bind(18);
 				coordinator.GetIngressState()->OpenAdmission();
 				Assert::IsTrue(coordinator.RequestUi(scenario==1 ? RendererResetReason::Manual :
+					scenario==4 ? RendererResetReason::RefreshTransition :
+					scenario==5 ? RendererResetReason::DisplayTransition :
 					RendererResetReason::HostTransition, RendererResetScope::LiveQueue, scenario==2 ? 0 : 5000));
 				if (scenario==3)
 					Assert::IsTrue(coordinator.RequestUi(RendererResetReason::QueuePressure,
@@ -313,10 +315,11 @@ namespace Tests
 				Assert::IsTrue(coordinator.DrainReady(clock.Now()+5000,selected));
 				auto stale=selected;
 				++stale.request.sequence;
-				Assert::IsFalse(coordinator.ResolveHealthyHost(stale));
-				Assert::IsTrue(coordinator.ResolveHealthyHost(selected) == (scenario==0));
-				if (scenario) continue;
-				Assert::IsFalse(coordinator.ResolveHealthyHost(selected));
+				Assert::IsFalse(coordinator.ResolveHealthyFullscreen(stale));
+				const bool allowed=scenario==0 || scenario==4;
+				Assert::IsTrue(coordinator.ResolveHealthyFullscreen(selected) == allowed);
+				if (!allowed) continue;
+				Assert::IsFalse(coordinator.ResolveHealthyFullscreen(selected));
 				Assert::IsFalse(coordinator.RequiresLifecycleDeferral());
 				auto lease=coordinator.GetIngressState()->TryAcquire();
 				Assert::IsTrue(static_cast<bool>(lease));

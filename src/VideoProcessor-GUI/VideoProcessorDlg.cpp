@@ -9,6 +9,7 @@
 #include <pch.h>
 #include <OsdTelemetryText.h>
 #include <DisplayMonitorInventory.h>
+#include <PresentationRates.h>
 #include <DisplayWindowGeometry.h>
 #include "BackendInputConfig.h"
 #include <ApplicationShutdownPolicy.h>
@@ -6747,12 +6748,19 @@ LRESULT CVideoProcessorDlg::OnMessageRendererStateChange(WPARAM wParam, LPARAM l
 					false,
 					delayMs);
 				const bool resetAccepted = resetReceipt.accepted;
-				if (resetAccepted && delayMs && transitionReason == RendererResetReason::HostTransition &&
-					!backendHandoff && !settlingDisplayTransition && m_captureDevice &&
+				// A completed refresh switch can also schedule this second,
+				// queue-only reset. Never bypass the mode switch or graph work.
+				const bool checkHost = transitionReason == RendererResetReason::HostTransition &&
+					!settlingDisplayTransition;
+				const bool checkRefresh = transitionReason == RendererResetReason::RefreshTransition &&
+					currentRate > 0;
+				if (resetAccepted && delayMs && (checkHost || checkRefresh) &&
+					!backendHandoff && m_captureDevice &&
 					m_fullScreenVideoWindow && m_rendererTargetHwnd == m_fullScreenVideoWindow->GetHWND())
 				{
 					m_fullscreenSettleRequest = resetReceipt.requestSequence;
 					m_fullscreenSettleSignal = m_captureDevice->InputSignalGeneration();
+					m_fullscreenSettleHz = checkRefresh ? currentRate : 0;
 				}
 				if (resetAccepted)
 				{
@@ -10645,7 +10653,8 @@ void CVideoProcessorDlg::PumpRendererResetMailbox()
 		// A delayed fullscreen reset drains even a healthy flip queue. Check
 		// the actual presented sources once, before entering the reset model.
 		if (selected.request.sequence == m_fullscreenSettleRequest &&
-			selected.request.reason == RendererResetReason::HostTransition &&
+			(selected.request.reason == RendererResetReason::HostTransition ||
+			 selected.request.reason == RendererResetReason::RefreshTransition) &&
 			!m_activeRendererIsDirectShow && !m_rendererResetTransitionActive &&
 			!m_rendererFirstFrameRevealPendingGeneration && !m_rendererRetirementPending &&
 			!m_wantToRestartRenderer && !m_wantToTerminate && !m_displayTransitionAwaitingRenderer &&
@@ -10655,11 +10664,15 @@ void CVideoProcessorDlg::PumpRendererResetMailbox()
 		{
 			const auto* vp = dynamic_cast<const LibplaceboPluginVideoRenderer*>(m_videoRenderer.get());
 			double totalMs = 0;
-			if (vp && vp->CanKeepFullscreenQueue(totalMs) &&
-				m_rendererResetCoordinator->ResolveHealthyHost(selected))
+			const auto& input = m_captureDeviceVideoState->displayMode;
+			const bool outputReady = selected.request.reason == RendererResetReason::HostTransition ||
+				(input && PresentationConfig::SameCaptureMode(input->RefreshRateHz(),
+					GetActiveTargetRefreshRate(m_rendererTargetHwnd), m_fullscreenSettleHz));
+			if (vp && outputReady && vp->CanKeepFullscreenQueue(totalMs) &&
+				m_rendererResetCoordinator->ResolveHealthyFullscreen(selected))
 			{
-				DebugLog::Log("VP fullscreen settle: generation=%u request=%llu action=keep_queue observed_ms=%.3f",
-					currentGeneration, selected.request.sequence, totalMs);
+				DebugLog::Log("VP fullscreen settle: generation=%u request=%llu action=keep_queue observed_ms=%.3f refresh_hz=%.6f",
+					currentGeneration, selected.request.sequence, totalMs, m_fullscreenSettleHz);
 				return;
 			}
 		}
