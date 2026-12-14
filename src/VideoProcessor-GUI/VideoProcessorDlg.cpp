@@ -16816,6 +16816,7 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 	const auto statsTick = GetTickCount64();
 	const bool presentedLiveFrame = cadenceCaptureActive && m_videoRenderer &&
 		m_videoRenderer->HasPresentedLiveFrame();
+	const bool finishingWarmup = m_osdPlaybackSession.CurrentPhase() == OsdPlaybackSession::Phase::WarmingUp;
 	const bool snapshotBaseline = m_osdPlaybackSession.Update(statsTick, cadenceCaptureActive, presentedLiveFrame,
 		m_captureDevice ? m_captureDevice->InputSignalGeneration() : 0, resetCounters,
         !m_activeRendererIsDirectShow && m_rendererFirstFrameRevealPendingGeneration != 0);
@@ -17038,7 +17039,7 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 		RendererHdrStatus hdrStatus;
 		stats.hasPlaybackCounters = libplaceboRenderer && libplaceboRenderer->GetPlaybackCounters(stats);
         if (stats.hasPlaybackCounters)
-            libplaceboRenderer->GetDisplayCounters(stats.displayCounters, snapshotBaseline);
+            libplaceboRenderer->GetDisplayCounters(stats.displayCounters, snapshotBaseline, snapshotBaseline && finishingWarmup);
 		if (libplaceboRenderer && libplaceboRenderer->GetHdrStatus(hdrStatus))
 		{
             stats.hdr10 = HdrOsdFormatting::Static(hdrStatus);

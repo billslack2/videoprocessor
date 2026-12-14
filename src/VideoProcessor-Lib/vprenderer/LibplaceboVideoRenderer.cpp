@@ -9,6 +9,7 @@
 
 #include "LibplaceboVideoRenderer.h"
 #include "PassiveDisplayObserver.h"
+#include "StartupFlipRecovery.h"
 #if defined(VP_SCENE_CORRECTION)
 #include "SceneCutCorrection.h"
 #endif
@@ -4652,7 +4653,6 @@ struct LibplaceboVideoRenderer::Impl
 #if defined(VP_SCENE_CORRECTION)
     SceneCutCorrection sceneCut;
     uint64_t dropTraceGeneration=0, dropTraceSource=0;
-    uintptr_t sceneCutChain = 0;
 #else
 	AlphaCadenceCorrectionPolicy cadenceCorrectionPolicy;
 #endif
@@ -4702,6 +4702,9 @@ struct LibplaceboVideoRenderer::Impl
     // reset changes only the host's baseline, never these or the log windows.
     std::atomic<uint64_t> longSubmissions{0}, twoRefresh{0}, repeatPresents{0};
     PassiveDisplayObserver displayObserver;
+    std::atomic<int64_t> liveStartCutoff{0}; // UI publishes once per completed live warm-up
+    StartupFlipRecovery startupFlip; // render thread only
+    uintptr_t submittedChain = 0;
     PassiveDisplayStatistics::ClockPair previousCaptureClock{}; // render thread only
     double observerSourceHz = 0.0;
     std::atomic<bool> flipReporting{false}, flipStatsAvailable{false};
@@ -8949,6 +8952,51 @@ struct LibplaceboVideoRenderer::Impl
             renderLoadDisplayRefreshHz.load(std::memory_order_acquire));
     }
 
+    bool StableFlipOutput() const
+    {
+        return settleReserve.load(std::memory_order_acquire) && flipQueue.Depth() == 3 &&
+            !displayVsyncClock.Active() && !displayCadenceRecovery.Fallback() &&
+            !displayCadenceRecovery.Pending() && !resizePending.load() &&
+            !outputRenegotiationPending.load() && !swapchainBlit && actualOutput.safeToRender;
+    }
+
+    StartupFlipRecovery::Output FlipOutput(size_t reserve) const
+    {
+        return {displayCadenceSourceGeneration, displayCadenceOutputEpoch,
+            startupReadinessRevision.load(std::memory_order_acquire), renderViewportRequestSerial,
+            submittedChain, reinterpret_cast<uintptr_t>(negotiatedMonitor), reserve};
+    }
+
+    void ObserveStartupFlip(int64_t ticket, const AlphaPresentationRecord& record,
+        const AlphaDxgiPresentationSample& sample, double captureHz, size_t reserve, bool eligible)
+    {
+        PassiveDisplayStatistics::DisplayDelay frame{};
+        DisplayCountersV1 counts{};
+        int64_t frequency = 0;
+        displayObserver.TrySample(frame, counts, frequency);
+        using Result = StartupFlipRecovery::Result;
+        const auto status = startupFlip.Observe(ticket, {FlipOutput(reserve), record.sourceSequence,
+            record.swapEndQpc, sample.qpcFrequency, captureHz, sample.expectedDisplayHz,
+            record.queueDepthAfterDequeue, flipQueue.Depth(), eligible &&
+                (!counts.fresh || frequency == sample.qpcFrequency)}, frame, counts);
+        if (status == Result::Waiting) return;
+        const char* result = status == Result::Normal ? "normal" :
+            status == Result::Recreate ? "extra_refresh" :
+            status == Result::Verified ? "verified" :
+            status == Result::StillHigh ? "still_high" : "inconclusive";
+        DebugLog::Log("VP startup flip: result=%s generation=%llu epoch=%llu source=%llu reserve=%zu depth=%zu slots=%u display_hz=%.6f present_ms=%.3f total_ms=%.3f",
+            result, record.generation, displayCadenceOutputEpoch, record.sourceSequence, reserve,
+            record.queueDepthAfterDequeue, flipQueue.Depth(), sample.expectedDisplayHz,
+            startupFlip.Lead(), startupFlip.Total());
+    }
+
+    bool RebuildPresentation(const char* trigger)
+    {
+        startupReadinessRevision.fetch_add(1, std::memory_order_acq_rel);
+        InvalidateHdrStatus();
+        return RecreateSwapchain(swapchainBlit, suppressLimitedNegotiation, trigger);
+    }
+
     void RecoverDisplayCadenceLocked()
     {
         // Let a queued display transition replace obsolete mismatch evidence
@@ -8979,10 +9027,7 @@ struct LibplaceboVideoRenderer::Impl
         SyncDisplayWorkaheadScope(displayCadenceSourceGeneration);
         if (!displayCadenceRecovery.TakeRequest(SteadyClockNowNs())) return;
         const auto previousPresentation = actualOutput.presentationModel;
-        startupReadinessRevision.fetch_add(1, std::memory_order_acq_rel);
-        InvalidateHdrStatus();
-        const bool recreated = RecreateSwapchain(swapchainBlit,
-            suppressLimitedNegotiation, "local presentation workahead");
+        const bool recreated = RebuildPresentation("local presentation workahead");
         DebugLog::Log("VP display timing recovery: attempt=%u target_hz=%.6f evidence=local_workahead recreated=%d workahead_corroborated=1 output_verified=1 timing_verified=0 cached_repeats_suppressed=1 hdmi_resync=0 presentation_before=%s presentation_after=%s",
             displayCadenceRecovery.Attempts(), renderLoadDisplayRefreshHz.load(),
             recreated ? 1 : 0,
@@ -14799,6 +14844,7 @@ struct LibplaceboVideoRenderer::Impl
             // Matched-rate correction must never fall through to
             // the legacy timer or its desired-1 surplus rule.
             correctionInput.enabled = sceneDetectionEnabled && analysisSource.IsValid() &&
+                !(startupFlip.Verifying() && startupFlip.Ticket() == liveStartCutoff.load()) &&
                 settleReserve.load(std::memory_order_acquire) && flipQueue.Depth() == 3 &&
                 !temporalRenderer.Active() && !displayCadenceRecovery.Pending() &&
                 !displayCadenceRecovery.Fallback() && statePtr->displayMode && !statePtr->displayMode->IsInterlaced() &&
@@ -14856,7 +14902,7 @@ struct LibplaceboVideoRenderer::Impl
             }
             correctionDecision = sceneCut.Evaluate(correctionInput, observation,
                 {frameGeneration, startupReadinessRevision.load(std::memory_order_acquire),
-                 viewportRequestSerial, sceneCutChain, dequeueQpc, credit && cutReady, credit && cutSpace,
+                 viewportRequestSerial, submittedChain, dequeueQpc, credit && cutReady, credit && cutSpace,
                  dropPrepared, repeatPrepared});
             if (correctionDecision.due && correctionDecision.diagnostic.sceneEventFresh &&
                 correctionDecision.blockReason==AlphaCadenceBlockReason::WaitingForFreshScene)
@@ -22187,6 +22233,14 @@ releaseDriftBaseRetention =
             }
             observerSourceHz = nominalSourceRateHz > 0.0 ? nominalSourceRateHz : captureRateHz;
             const AlphaDxgiPresentationSample sample = ObservePresent(record, sourceRepeat, stages, captureRateHz, cadenceRepeat);
+            const auto ticket = liveStartCutoff.load(std::memory_order_acquire);
+            if (startupFlip.Active(ticket)) {
+                const bool eligible = sourceRepeat == SourceRepeatKind::NewSource &&
+                    state.displayMode && !state.displayMode->IsInterlaced() &&
+                    !videoFrame.IsSourceDiscontinuity() && !record.temporalActive &&
+                    !flipQueue.Bypassed() && !cadencePendingActionId && StableFlipOutput();
+                ObserveStartupFlip(ticket, record, sample, captureRateHz, desiredQueueDepth, eligible);
+            }
             LogFrameStamp(stamp,record);
             if (AnalysisDiagnosticTrace::FramesActive())
             {
@@ -23125,9 +23179,7 @@ releaseDriftBaseRetention =
         const bool perRefresh = hz >= 10.0 && hz <= 500.0 &&
             (record.temporalActive || (observerSourceHz > 0.0 &&
                 std::abs(hz - observerSourceHz) <= 0.005 * hz));
-#if defined(VP_SCENE_CORRECTION)
-        sceneCutChain = reinterpret_cast<uintptr_t>(chain);
-#endif
+        submittedChain = reinterpret_cast<uintptr_t>(chain);
         displayObserver.Submit({reinterpret_cast<uintptr_t>(chain), GetCurrentThreadId(),
             record.generation, displayCadenceOutputEpoch, record.presentationEpoch,
             record.submitQpc, record.swapEndQpc, hz, outputKind == SourceRepeatKind::CadenceRepeat,
@@ -25559,10 +25611,11 @@ bool LibplaceboVideoRenderer::GetPlaybackCounters(PlaybackCountersV1& counts) co
     return true;
 }
 
-bool LibplaceboVideoRenderer::GetDisplayCounters(DisplayCountersV2& counts, bool reset) const
+bool LibplaceboVideoRenderer::GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart) const
 {
     if (!m_impl) return false;
     counts = m_impl->displayObserver.Snapshot(reset);
+    if (reset) m_impl->liveStartCutoff.store(liveStart ? counts.cutoff : 0, std::memory_order_release);
     return true;
 }
 
@@ -28006,6 +28059,71 @@ bool LibplaceboVideoRenderer::WaitForDisplaySlot(
     }
 }
 
+// Before taking a credit or borrowing a backbuffer. Only the render thread
+// owns the chain, and the queue lock must never span a DXGI call.
+void LibplaceboVideoRenderer::RecoverStartupFlipLocked()
+{
+    auto& out = *m_impl;
+    auto& check = out.startupFlip;
+    const auto prior = check.Last();
+    const auto& o = prior.output;
+    const bool matches = SwapchainOutputProbe::Matches(out.swapchain, out.vpOwnedSwapchain, out.negotiatedMonitor);
+    bool ready = false;
+    if (matches && out.StableFlipOutput() && !out.pendingProfileIntent.HasPending() &&
+        o.Same(out.FlipOutput(o.reserve)) && o.viewport == m_viewportRequestSerial.load() &&
+        !out.cadencePendingActionId && IsWindowVisible(m_videoHwnd) && !IsIconic(m_videoHwnd)) {
+        std::unique_lock<std::mutex> lock(m_queueMutex, std::try_to_lock);
+        if (lock && !m_stopRequested && !m_startupPrefillPending && !m_transferStock &&
+            !m_reserveSettlement.remaining && m_queueGeneration == o.generation &&
+            PrefillTargetLocked() == o.reserve && m_frameQueue.size() >= o.reserve &&
+            m_frameQueue.size() <= o.reserve + 1) {
+            const auto& head = m_frameQueue.front();
+            ready = head.generation == o.generation && head.sourceSequence == prior.source + 1 &&
+                !head.cadenceRepeat && head.converted && !head.conversionFailed &&
+                !head.frame.IsSourceDiscontinuity() && head.state && head.state->displayMode &&
+                !head.state->displayMode->IsInterlaced() &&
+                PresentationConfig::MatchedSourceRate(head.state->displayMode->RefreshRateHz(),
+                    out.renderLoadDisplayRefreshHz.load());
+        }
+    }
+    PassiveDisplayStatistics::DisplayDelay frame{};
+    DisplayCountersV1 counts{};
+    int64_t frequency = 0;
+    out.displayObserver.TrySample(frame, counts, frequency);
+    if (!check.Take(out.liveStartCutoff.load(), PerformanceCounterNow(), frame, counts,
+        ready && frequency == prior.frequency && out.StableFlipOutput() &&
+        o.revision == out.startupReadinessRevision.load())) {
+        DebugLog::Log("VP startup flip: result=cancelled source=%llu output_verified=%d",prior.source,int(matches));
+        return;
+    }
+
+    const auto before = PerformanceCounterNow();
+    const bool recreated = out.RebuildPresentation("startup extra display refresh");
+    const bool usable = recreated && out.StableFlipOutput() &&
+        SwapchainOutputProbe::Matches(out.swapchain, out.vpOwnedSwapchain, out.negotiatedMonitor);
+    auto replacement = out.FlipOutput(o.reserve);
+    replacement.chain = 0;
+    if (usable) {
+        {
+            CComPtr<IDXGISwapChain> chain;
+            chain.Attach(pl_d3d11_swapchain_unwrap(out.swapchain));
+            replacement.chain = reinterpret_cast<uintptr_t>(chain.p);
+        }
+        // A replacement can release several credits at once. Reuse the
+        // bounded post-transition reserve check without clearing live video.
+        std::lock_guard<std::mutex> lock(m_queueMutex);
+        if (!m_stopRequested && m_queueGeneration == o.generation && !m_startupPrefillPending)
+            m_reserveSettlement.Begin(o.reserve, out.flipQueue.Depth(), m_frameQueueMaxSize);
+    }
+#if defined(VP_SCENE_CORRECTION)
+    out.sceneCut.Reset();
+#endif
+    const auto after = PerformanceCounterNow();
+    check.Recreated(usable && replacement.chain, replacement, after);
+    DebugLog::Log("VP startup flip: result=rebuild attempt=1 source=%llu recreated=%d verifying=%d epoch=%llu elapsed_ms=%.3f hdmi_resync=0",
+        prior.source, int(recreated), int(check.Verifying()), replacement.epoch, DxgiFlipQueue::Ms(after-before));
+}
+
 void LibplaceboVideoRenderer::RenderLoop()
 {
     ScopedVpMmcss playbackPriority;
@@ -28099,6 +28217,7 @@ void LibplaceboVideoRenderer::RenderLoop()
         AlphaPreRenderTimings preRenderTimings;
         {
             std::unique_lock<std::mutex> renderGuard(m_impl->renderMutex);
+            if (m_impl->startupFlip.Pending()) RecoverStartupFlipLocked();
             bool retryTransfer=false;
             if (m_impl->transfer.Active()) {
                 TransferSnapshot early{};

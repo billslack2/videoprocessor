@@ -542,3 +542,162 @@ namespace Tests
         }
     };
 }
+
+#include <vprenderer/StartupFlipRecovery.h>
+
+namespace Tests
+{
+    TEST_CLASS(StartupFlipRecoveryTests)
+    {
+        using Policy = StartupFlipRecovery;
+        using Result = Policy::Result;
+        struct Feed {
+            Policy policy;
+            Policy::Submission i{{7,2,11,4,123,321,4},600,1000000,1000000,59.941018,59.941,4,3,true};
+            Policy::Delay f{};
+            DisplayCountersV1 counts{};
+            Feed() {
+                counts.cutoff = i.now;
+                counts.fresh = true;
+                counts.displayed = 300;
+                counts.intervals = 299;
+                f.mode = 3;
+            }
+            Result Step(double lead=63, double total=139.5, unsigned step=100000) {
+                i.now += step;
+                ++i.source;
+                ++counts.displayed;
+                ++counts.intervals;
+                f.generation=i.output.generation; f.viewport=i.output.viewport;
+                f.epoch=i.output.epoch; f.revision=i.output.revision; f.chain=i.output.chain;
+                f.source=i.source-6; f.screen=i.now-80000; f.swapEnd=f.screen-int64_t(lead*1000);
+                f.leadMs=lead; f.totalMs=total;
+                return policy.Observe(counts.cutoff,i,f,counts);
+            }
+            Result Run(unsigned n=46, double lead=63, double total=139.5) {
+                Result result=Result::Waiting;
+                for (unsigned k=0; k<n && result==Result::Waiting; ++k) result=Step(lead,total);
+                return result;
+            }
+            void Request() {
+                Assert::IsTrue(Run()==Result::Recreate && policy.Pending());
+            }
+            bool Take(bool eligible=true) {
+                return policy.Take(counts.cutoff,i.now+1000,f,counts,eligible);
+            }
+            void Replace(bool success=true) {
+                Request();
+                Assert::IsTrue(Take());
+                ++i.output.epoch; ++i.output.revision;
+                policy.Recreated(success,i.output,i.now+12000);
+            }
+        };
+    public:
+        TEST_METHOD(EpsonSourceSurplusMustClearBeforeOnePresentationAttempt) {
+            Feed a;
+            a.i.depth=5;
+            Assert::IsTrue(a.Run(84,63,156.1)==Result::Waiting);
+            a.i.depth=4;
+            a.i.source++;
+            a.Request();
+            Assert::IsTrue(a.Take());
+            // DXGI may reuse the pointer. The epoch must still change.
+            ++a.i.output.epoch; ++a.i.output.revision;
+            a.policy.Recreated(true,a.i.output,a.i.now+13000);
+            Assert::IsTrue(a.policy.Verifying());
+            Assert::IsTrue(a.Run(45,46.8,124.7)==Result::Verified);
+            Assert::IsFalse(a.policy.Active(a.counts.cutoff));
+            Assert::IsTrue(a.Run(50)==Result::Waiting && !a.policy.Pending());
+        }
+        TEST_METHOD(HealthyStartupClosesWindowAndIgnoresLaterDrift) {
+            Feed a;
+            Assert::IsTrue(a.Run(50,46.8,124.7)==Result::Normal);
+            ++a.i.output.revision; ++a.i.output.epoch; ++a.i.output.generation;
+            Assert::IsTrue(a.Run(100)==Result::Waiting && !a.policy.Pending());
+            Assert::IsFalse(a.policy.Active(0));
+            a.counts.cutoff=a.i.now;
+            a.Request();
+        }
+        TEST_METHOD(ReplacementCannotLoopOrClaimUnverifiedSuccess) {
+            for (int kind=0;kind<5;++kind) {
+                Feed a;
+                a.Replace(kind!=0);
+                if (kind==1) Assert::IsTrue(a.Run()==Result::StillHigh);
+                if (kind==2) Assert::IsTrue(a.Run(44,47.4,130.75)==Result::Inconclusive);
+                if (kind==3) {
+                    a.counts.fresh=false;
+                    Assert::IsTrue(a.Run(115)==Result::Inconclusive);
+                }
+                if (kind==4) {
+                    ++a.i.output.revision;
+                    Assert::IsTrue(a.Step()==Result::Inconclusive);
+                }
+                Assert::IsFalse(a.policy.Active(a.counts.cutoff));
+                Assert::IsTrue(a.Run(70)==Result::Waiting && !a.policy.Pending());
+            }
+        }
+        TEST_METHOD(NoStartupRebuildOnWrongPathOrUncorroboratedAge) {
+            for (int kind=0;kind<13;++kind) {
+                Feed a;
+                if (kind==0) a.f.mode=4;
+                if (kind==1) a.i.slots=2;
+                if (kind==2) a.i.captureHz=60;
+                if (kind==3) a.i.captureHz=a.i.displayHz=23.976;
+                if (kind==4) a.i.eligible=false;
+                if (kind==5) a.i.depth=3;
+                if (kind==6) a.counts.error=4;
+                if (kind==7) a.counts.fresh=false;
+                if (kind==8) a.i.output.monitor=0;
+                if (kind==9) a.i.output.chain=0;
+                if (kind==10) a.i.displayHz=NAN;
+                const auto result=a.Run(170,kind==11?47:63,kind==12?124.7:139.5);
+                Assert::IsTrue(result==Result::Inconclusive && !a.policy.Pending());
+            }
+        }
+        TEST_METHOD(InterruptedEvidenceNeedsNewStableWindowAndDuplicateReportsCannotVote) {
+            for (int kind=0;kind<9;++kind) {
+                Feed a;
+                Assert::IsTrue(a.Run(26)==Result::Waiting);
+                if (kind==0) ++a.counts.gaps;
+                if (kind==1) ++a.counts.discarded;
+                if (kind==2) ++a.counts.held;
+                if (kind==3) ++a.counts.repeated;
+                if (kind==4) ++a.i.source;
+                if (kind==5) a.i.depth=5;
+                if (kind==6) a.f.mode=4;
+                if (kind==7) a.i.now+=2000000;
+                if (kind==8) {
+                    for (int k=0;k<50;++k) {
+                        a.i.now+=20000; ++a.i.source;
+                        Assert::IsTrue(a.policy.Observe(a.counts.cutoff,a.i,a.f,a.counts)==Result::Waiting);
+                    }
+                }
+                Assert::IsTrue(a.Step()==Result::Waiting);
+                a.f.mode=3; a.i.depth=4;
+                Assert::IsTrue(a.Run(12)==Result::Waiting);
+                a.Request();
+            }
+        }
+        TEST_METHOD(StartupRecheckCancelsStaleReplacedOrAlreadyCorrectedEvidence) {
+            for (int kind=0;kind<14;++kind) {
+                Feed a;
+                a.Request();
+                if (kind==0) ++a.f.chain;
+                if (kind==1) ++a.f.epoch;
+                if (kind==2) ++a.f.generation;
+                if (kind==3) ++a.f.viewport;
+                if (kind==4) ++a.f.revision;
+                if (kind==5) ++a.counts.gaps;
+                if (kind==6) ++a.counts.held;
+                if (kind==7) ++a.counts.discarded;
+                if (kind==8) a.f.mode=4;
+                if (kind==9) a.i.now+=120000;
+                if (kind==10) a.counts.fresh=false;
+                if (kind==11) a.f.leadMs=47;
+                if (kind==12) a.counts.cutoff++;
+                Assert::IsFalse(a.Take(kind!=13));
+                Assert::IsFalse(a.policy.Pending());
+            }
+        }
+    };
+}

@@ -84,9 +84,7 @@ struct PassiveDisplayObserver::State {
     std::atomic<uint32_t> targetThread{0};
     mutable std::mutex publicationMutex;
     DisplayCountersV2 publication;
-#if defined(VP_SCENE_CORRECTION)
     int64_t publishedFrequency = 0;
-#endif
     PassiveDisplayStatistics::DisplayDelay publishedDelay{}, loggedDelay{};
     int64_t frequency = 0;
     uint64_t lastStatusTick = 0;
@@ -114,9 +112,7 @@ struct PassiveDisplayObserver::State {
         std::lock_guard<std::mutex> lock(publicationMutex);
         publication = next;
         publishedDelay = delay;
-#if defined(VP_SCENE_CORRECTION)
         publishedFrequency = frequency;
-#endif
     }
 
     bool Line(const char* line) {
@@ -317,8 +313,7 @@ PassiveDisplayStatistics::DisplayDelay PassiveDisplayObserver::LatestDelay() con
     if (state->publication.cutoff != state->meter.Cutoff()) return {};
     return state->publishedDelay;
 }
-#if defined(VP_SCENE_CORRECTION)
-// No wait and no I/O from scene correction. On contention the current source advances.
+// No wait and no I/O from startup recovery or scene correction. On contention the current source advances.
 bool PassiveDisplayObserver::TrySample(PassiveDisplayStatistics::DisplayDelay& frame,
     DisplayCountersV1& counts, int64_t& hz) const {
     if (!state || !state->accepting.load(std::memory_order_acquire)) return false;
@@ -330,7 +325,6 @@ bool PassiveDisplayObserver::TrySample(PassiveDisplayStatistics::DisplayDelay& f
     hz = state->publishedFrequency;
     return true;
 }
-#endif
 // UI only. This mutex protects a short snapshot copy and never touches
 // the render producer. The cutoff makes delayed pre-reset events harmless.
 DisplayCountersV2 PassiveDisplayObserver::Snapshot(bool reset) const {

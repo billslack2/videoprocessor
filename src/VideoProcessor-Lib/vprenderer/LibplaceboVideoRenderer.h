@@ -139,7 +139,7 @@ public:
 	bool GetRenderLoad(RendererRenderLoad& load) const override;
 	// Reached through the plugin's HDR status export, not IRenderer.
 	bool GetPlaybackCounters(PlaybackCountersV1& counts) const;
-	bool GetDisplayCounters(DisplayCountersV2& counts, bool reset) const;
+	bool GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart = false) const;
 	bool GetEstimatedPresentationDelay(double& leadMs, double& totalMs) const;
 	bool GetHdrStatus(RendererHdrStatus& status) const;
 	void SetRenderLoadDisplayRefreshRate(double refreshRateHz) override;
@@ -236,6 +236,7 @@ private:
     };
     bool WaitForRenderedHandoff(std::unique_lock<std::mutex>& renderGuard, int64_t deadline,
         uint64_t generation, uint64_t epoch, uint64_t revision);
+    void RecoverStartupFlipLocked();
     bool WaitForDisplaySlot(std::unique_lock<std::mutex>& renderGuard, uint64_t sourceGeneration,
         CaptureHandoff* handoff = nullptr, TransferSnapshot* retry = nullptr);
 	void ConversionLoop();
