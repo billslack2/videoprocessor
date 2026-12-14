@@ -17301,9 +17301,6 @@ struct LibplaceboVideoRenderer::Impl
 		}
 
 		pl_frame_from_swapchain(&baseTarget, &swapchainFrame);
-        // Read dimensions while the target is owned, before submission releases it.
-        const int submittedWidth = swapchainFrame.fbo->params.w;
-        const int submittedHeight = swapchainFrame.fbo->params.h;
 		// The selected source crop is handed to pl_render_image below, so colour
 		// mapping and peak detection operate on picture pixels only. Clear the
 		// output surface separately before that pass: any area outside target.crop
@@ -21522,6 +21519,9 @@ releaseDriftBaseRetention =
             stamp.output=renderLoadSubmissionSerial+1;
         }
         criticalPath.Mark();
+        // Read dimensions while the target is owned, before submission releases it.
+        const int submittedWidth = rendered ? baseTarget.planes[0].texture->params.w : 0;
+        const int submittedHeight = rendered ? baseTarget.planes[0].texture->params.h : 0;
         int64_t swapStartQpc = PerformanceCounterNow();
         double handoffWaitMs = 0.0;
 		bool submitted = false;
