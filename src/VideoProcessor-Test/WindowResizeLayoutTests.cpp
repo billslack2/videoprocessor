@@ -79,6 +79,47 @@ namespace Tests
 	TEST_CLASS(WindowResizeLayoutTests)
 	{
 	public:
+		TEST_METHOD(PreviewVisibilityRequiresTheActualVpChild)
+		{
+			ResizeHost host;
+			using WindowResizeLayout::IsEmbeddedVpTarget;
+			Assert::IsTrue(IsEmbeddedVpTarget(false, host.child, host.child));
+			Assert::IsFalse(IsEmbeddedVpTarget(false, host.container, host.child));
+			Assert::IsFalse(IsEmbeddedVpTarget(true, host.child, host.child));
+			Assert::IsFalse(IsEmbeddedVpTarget(false, nullptr, nullptr));
+			Assert::IsTrue(WindowResizeLayout::PreviewSuspended(host.window, host.child));
+		}
+		TEST_METHOD(PreviewClipsToParentAndKeepsPartialPlacement)
+		{
+			ResizeHost host;
+			RECT client{}, picture{};
+			GetClientRect(host.window, &client);
+			SetWindowPos(host.child, nullptr, 0, client.bottom - 1, 80, 30, SWP_NOZORDER | SWP_NOACTIVATE);
+			Assert::IsTrue(WindowResizeLayout::PreviewRect(host.window, host.child, picture));
+			Assert::AreEqual(LONG{1}, picture.bottom - picture.top);
+			SetWindowPos(host.child, nullptr, 0, client.bottom, 80, 30, SWP_NOZORDER | SWP_NOACTIVATE);
+			Assert::IsTrue(WindowResizeLayout::PreviewRect(host.window, host.child, picture));
+			Assert::IsTrue(IsRectEmpty(&picture) != FALSE);
+			Assert::IsFalse(WindowResizeLayout::RestorePreview(host.window, host.child));
+		}
+		TEST_METHOD(PreviewOneVisibleRowCountsButTouchingTheDesktopEdgeDoesNot)
+		{
+			// Use the bottommost physical monitor, including nonzero origins.
+			RECT desktop{};
+			EnumDisplayMonitors(nullptr, nullptr,
+				[](HMONITOR, HDC, LPRECT rect, LPARAM data) -> BOOL {
+					auto& last = *reinterpret_cast<RECT*>(data);
+					if (rect->bottom > last.bottom) last = *rect;
+					return TRUE;
+				}, reinterpret_cast<LPARAM>(&desktop));
+			Assert::IsTrue(desktop.bottom > 0);
+			RECT row{desktop.left, desktop.bottom - 1, desktop.right, desktop.bottom + 8};
+			Assert::IsTrue(WindowResizeLayout::IntersectsMonitor(row));
+			++row.top;
+			Assert::IsFalse(WindowResizeLayout::IntersectsMonitor(row));
+			row.top = row.bottom;
+			Assert::IsFalse(WindowResizeLayout::IntersectsMonitor(row));
+		}
 		TEST_METHOD(ResizePreservesRequestedWindowBounds)
 		{
 			ResizeHost host;

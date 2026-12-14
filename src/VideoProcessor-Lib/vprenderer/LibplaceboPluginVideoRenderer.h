@@ -46,6 +46,7 @@ public:
 	void Reset() override;
 	void ResetLiveQueue() override;
 	void OnSize() override;
+	bool SetPreviewSuspended(bool suspended) override;
 	void OnPaint() override;
 	void OnDisplayChange() override;
 	void SetFrameQueueMaxSize(size_t size) override;

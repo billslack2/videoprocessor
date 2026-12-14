@@ -2025,6 +2025,7 @@ BEGIN_MESSAGE_MAP(CVideoProcessorDlg, CDialog)
 	ON_WM_PAINT()
 	ON_WM_SIZE()
 	ON_WM_MOVE()
+	ON_WM_WINDOWPOSCHANGED()
 	ON_WM_QUERYDRAGICON()
 	ON_WM_GETMINMAXINFO()
 	ON_WM_SETFOCUS()
@@ -9643,6 +9644,10 @@ void CVideoProcessorDlg::RenderStart()
 			// must be forwarded before the first queued frame is accepted.
 			m_videoRenderer->SetSceneAwareTimingCorrection(
 				m_sceneAwareTimingCorrection);
+			// Prime visibility before opening capture admission. A renderer-only
+			// restart must not undo a user's deliberate off-screen drag.
+			m_previewRestorePending = firstRendererConstruction || m_alphaHostTransitionPending;
+			UpdateEmbeddedPreview();
 			m_videoRenderer->Start();
 			m_freshRendererProfileConstruction = profileSnapshot &&
 				!profileSnapshot->queue.profile.empty();
@@ -11146,6 +11151,7 @@ void CVideoProcessorDlg::RefreshPresentationLayoutAfterSessionToggle(
 		!RendererResetOperationInProgress();
 	if (rendererNotified)
 		m_videoRenderer->OnSize();
+	UpdateEmbeddedPreview();
 	if (m_windowedVideoWindow.GetSafeHwnd())
 		m_windowedVideoWindow.RedrawWindow(nullptr, nullptr,
 			RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
@@ -14851,6 +14857,9 @@ void CVideoProcessorDlg::OnSize(UINT nType, int cx, int cy)
 	}
 
 	lastSize = currentSize;
+	const bool restoring = m_previewWasMinimized && nType == SIZE_RESTORED;
+	m_previewWasMinimized = nType == SIZE_MINIMIZED;
+	UpdateEmbeddedPreview(restoring);
 	CDialog::OnSize(nType, cx, cy);
 }
 
@@ -14859,6 +14868,42 @@ void CVideoProcessorDlg::OnMove(int x, int y)
 {
 	CDialog::OnMove(x, y);
 	m_shaderLoadingWindow.UpdatePosition();
+	UpdateEmbeddedPreview();
+}
+
+
+void CVideoProcessorDlg::OnWindowPosChanged(WINDOWPOS* position)
+{
+	const bool visibilityChanged = (position->flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW)) != 0;
+	CDialog::OnWindowPosChanged(position);
+	if (visibilityChanged)
+		UpdateEmbeddedPreview();
+}
+
+
+void CVideoProcessorDlg::UpdateEmbeddedPreview(bool restorePlacement)
+{
+	const HWND preview = m_windowedVideoWindow.GetSafeHwnd();
+	if (m_wantToTerminate || !m_videoRenderer ||
+		!WindowResizeLayout::IsEmbeddedVpTarget(m_activeRendererIsDirectShow, m_rendererTargetHwnd, preview))
+		return;
+	// Only the dialog thread measures HWND geometry. Never query the desktop
+	// on a capture, conversion or presentation thread.
+	if (restorePlacement)
+		m_previewRestorePending = true;
+	if (m_previewRestorePending && !IsIconic() && ::IsWindowVisible(preview))
+	{
+		m_previewRestorePending = false; // SetWindowPos can synchronously send WM_MOVE.
+		if (WindowResizeLayout::RestorePreview(GetSafeHwnd(), preview))
+			DebugLog::Log("VP embedded preview: repositioned lost window on restore");
+	}
+	const bool suspended = WindowResizeLayout::PreviewSuspended(GetSafeHwnd(), preview);
+	if (m_videoRenderer->SetPreviewSuspended(suspended))
+	{
+		m_osdPlaybackSession.Restart();
+		m_videoDelay.Arm(0);
+		m_cadenceIntervalEstimate.Reset();
+	}
 }
 
 
@@ -15010,6 +15055,7 @@ void CVideoProcessorDlg::OnDisplayChange(UINT bitsPerPixel, int width, int heigh
 		SetTimer(FULLSCREEN_FOCUS_TIMER_ID, 1000, nullptr);
 	}
 	CDialog::OnDisplayChange(bitsPerPixel, width, height);
+	UpdateEmbeddedPreview(true);
 }
 
 
@@ -15697,6 +15743,9 @@ void CVideoProcessorDlg::OnTimer(UINT_PTR nIDEvent)
 	// Handle regular 1-second timer for UI updates
 	if (nIDEvent == TIMER_ID_1SECOND)
 	{
+		// Recover missed child visibility notifications, including startup
+		// before the dialog is first shown. Ordinary moves use WM_MOVE.
+		UpdateEmbeddedPreview();
 		if (m_failedRendererRetirement)
 			UpdateState();
 		UpdateActiveOutputSweep(uiNow);

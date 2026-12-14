@@ -270,6 +270,9 @@ public:
 	// Window got resized
 	virtual void OnSize() = 0;
 
+	// UI-thread notification for an embedded preview only. True on a change.
+	virtual bool SetPreviewSuspended(bool) { return false; }
+
 	// Window needs repainting
 	virtual void OnPaint() = 0;
 

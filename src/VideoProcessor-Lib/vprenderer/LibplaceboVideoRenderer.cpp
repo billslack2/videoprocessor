@@ -23596,6 +23596,7 @@ LibplaceboVideoRenderer::LibplaceboVideoRenderer(
 	m_callback(callback),
 	m_callbackGeneration(rendererGeneration),
 	m_videoHwnd(videoHwnd),
+	m_embeddedPreview((GetWindowLongPtr(videoHwnd, GWL_STYLE) & WS_CHILD) != 0),
 	m_timingClock(timingClock),
 	m_useFrameQueue(useFrameQueue),
 	m_videoConversionOverride(videoConversionOverride),
@@ -23787,15 +23788,23 @@ void LibplaceboVideoRenderer::OnVideoFrame(VideoFrame& videoFrame)
         callbackPriority.Start(true, 1, !m_captureMmcssLogged.exchange(true));
 
 	uint64_t enqueueGeneration = 0;
+	bool omitPreview = false;
 	{
 		std::lock_guard<std::mutex> guard(m_queueMutex);
 		if (m_stopRequested)
 			return;
+		// The device keeps delivering. Do not retain, convert or queue a frame
+		// for a hidden child, even if it becomes visible during this callback.
+		omitPreview = m_previewSuspended;
+		if (omitPreview)
+			++m_suppressedPreviewFrames;
 		enqueueGeneration = m_queueGeneration;
 	}
 
 	const uint64_t counter = m_frameCounter.fetch_add(1, std::memory_order_relaxed);
 	UpdateFrameRateAndPPM(videoFrame.GetTimingTimestamp());
+	if (omitPreview)
+		return;
 	if (m_timingClock && counter % 20 == 0)
 	{
 		m_entryLatencyMs.store(
@@ -23834,7 +23843,7 @@ void LibplaceboVideoRenderer::OnVideoFrame(VideoFrame& videoFrame)
 		std::lock_guard<std::mutex> guard(m_queueMutex);
 		// A callback that began before a reset must not populate the new
 		// generation after that reset cleared the queue.
-		if (m_stopRequested || enqueueGeneration != m_queueGeneration)
+		if (m_stopRequested || m_previewSuspended || enqueueGeneration != m_queueGeneration)
 			return;
 
 		const size_t queueLimit = m_useFrameQueue ? m_frameQueueMaxSize : 1;
@@ -25028,6 +25037,45 @@ bool LibplaceboVideoRenderer::GetSceneTimingDueStatus(
 		reason = TEXT("safe point");
 		break;
 	}
+	return true;
+}
+
+
+bool LibplaceboVideoRenderer::SetPreviewSuspended(bool suspended)
+{
+	if (!m_embeddedPreview || !m_impl)
+		return false;
+
+	// Only the UI thread changes visibility. Close admission before flushing
+	// and keep it closed until the first fresh callback after restore.
+	size_t queued = 0;
+	uint64_t omitted = 0;
+	{
+		std::lock_guard<std::mutex> guard(m_queueMutex);
+		if (m_stopRequested || m_previewSuspended == suspended)
+			return false;
+		queued = m_frameQueue.size();
+		if (suspended)
+		{
+			m_previewSuspended = true;
+			m_hasPresentedLiveFrame.store(false, std::memory_order_release);
+		}
+	}
+	if (suspended)
+		ResetLiveQueue();
+
+	// Invalidate pending events on each edge. The observer drains old events
+	// against the new cutoff asynchronously, even with the OSD switched off.
+	m_impl->displayObserver.Snapshot(true);
+	if (!suspended)
+	{
+		std::lock_guard<std::mutex> guard(m_queueMutex);
+		omitted = m_suppressedPreviewFrames;
+		m_suppressedPreviewFrames = 0;
+		m_previewSuspended = false;
+	}
+	DebugLog::Log("VP embedded preview: suspended=%d queued_discarded=%zu omitted_inputs=%llu",
+		suspended ? 1 : 0, suspended ? queued : size_t{0}, omitted);
 	return true;
 }
 
@@ -29055,7 +29103,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 			{
 				std::lock_guard<std::mutex> queueGuard(m_queueMutex);
 				staleGeneration =
-					m_stopRequested || frameGeneration != m_queueGeneration;
+					m_stopRequested || m_previewSuspended || frameGeneration != m_queueGeneration;
                 if (!bufferedExpansion.valid && asyncOutwardQueueCurrent &&
                     asyncOutwardReady && asyncOutwardReady->proof.valid &&
                     (asyncOutwardReady->proof.decision.transition.authoritativeClassification !=
@@ -29353,6 +29401,8 @@ void LibplaceboVideoRenderer::RenderLoop()
                     if(!rendered)break;
                     std::lock_guard<std::mutex> motionQueueGuard(m_queueMutex);
                     if(m_stopRequested||frameGeneration!=m_queueGeneration)break;
+                    if (m_embeddedPreview && actuallySubmitted && !m_previewSuspended)
+                        m_hasPresentedLiveFrame.store(true, std::memory_order_release);
                 }
                 {
                     displayedFrame = m_impl->presentationTelemetry.DisplayedFrame();
@@ -29953,7 +30003,8 @@ void LibplaceboVideoRenderer::RenderLoop()
 		}
 		consecutiveFailures = 0;
         presentationPauseLogged=false;
-		m_hasPresentedLiveFrame.store(true, std::memory_order_release);
+		if (!m_embeddedPreview)
+			m_hasPresentedLiveFrame.store(true, std::memory_order_release);
 
 		if (correctionDecision.action == AlphaCadenceAction::Drop)
 		{
@@ -30319,7 +30370,7 @@ size_t LibplaceboVideoRenderer::QueueAdmissionDepthLocked(bool* freshStart) cons
 
 bool LibplaceboVideoRenderer::CanDequeueLocked() const
 {
-	return AlphaQueuePolicy::CanDequeuePrepared(
+	return !m_previewSuspended && AlphaQueuePolicy::CanDequeuePrepared(
 		m_frameQueue.size(),
 		QueueAdmissionDepthLocked(),
 		m_startupPrefillPending,

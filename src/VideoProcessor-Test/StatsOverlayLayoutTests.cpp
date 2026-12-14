@@ -405,6 +405,34 @@ public:
         }
     }
 
+    TEST_METHOD(PreviewRestoreDiscardsOldIntentsAndLateEventsOnTheSameChain)
+    {
+        Meter m;
+        auto old = Frame(1000);
+        old.clock = {1,50000,100000,900,900};
+        old.source = 12;
+        old.capture = 45000;
+        m.SubmitIntent(old);
+        m.Drain(10000);
+        m.RequestReset(1100); // hidden with an outstanding flip
+        m.Drain(10000);
+        m.RequestReset(13000); // restored
+        m.ObserveEvent(Present(1000,13030));
+        auto current = Frame(13100);
+        current.generation = 2;
+        current.clock = {2,80000,100000,13000,13000};
+        current.source = 13;
+        current.capture = 75000;
+        m.SubmitIntent(current);
+        m.ObserveEvent(Present(13100,13300));
+        m.Drain(10000);
+        Assert::AreEqual(uint64_t{13},m.LatestDelay().source);
+        Assert::AreEqual(uint64_t{1},m.Snapshot().displayed);
+        Assert::AreEqual(uint64_t{0},m.Snapshot().held);
+        Assert::AreEqual(uint64_t{0},m.Snapshot().gaps);
+        Assert::AreEqual(80.0,m.LatestDelay().totalMs,0.0001);
+    }
+
     TEST_METHOD(DisplayDelayUsesSelectedCaptureAndActualScanoutAcrossClockDomains)
     {
         Meter m;

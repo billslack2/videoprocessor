@@ -1197,6 +1197,10 @@ protected:
 	afx_msg void OnPaint();
 	afx_msg void OnSize(UINT nType, int cx, int cy);
 	afx_msg void OnMove(int x, int y);
+	afx_msg void OnWindowPosChanged(WINDOWPOS* position);
+	void UpdateEmbeddedPreview(bool restorePlacement = false);
+	bool m_previewRestorePending = false;
+	bool m_previewWasMinimized = false;
 	afx_msg void OnSetFocus(CWnd* pOldWnd);
 	afx_msg void OnClose();
 	afx_msg void OnSysCommand(UINT command, LPARAM lParam);

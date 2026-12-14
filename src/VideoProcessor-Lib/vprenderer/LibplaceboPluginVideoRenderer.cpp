@@ -401,6 +401,12 @@ void LibplaceboPluginVideoRenderer::ResetLiveQueue()
 }
 
 
+bool LibplaceboPluginVideoRenderer::SetPreviewSuspended(bool suspended)
+{
+	return m_renderer->SetPreviewSuspended(suspended);
+}
+
+
 void LibplaceboPluginVideoRenderer::OnSize()
 {
 	m_renderer->OnSize();

@@ -26,7 +26,7 @@ using GetDisplayCountersV2Fn = bool (__cdecl *)(const IVideoRenderer*, DisplayCo
 // Increment whenever the factory signature or any shared interface vtable
 // or shared snapshot layout changes. The executable and optional renderer DLL are deployed separately,
 // so this is the fail-closed ABI boundary for a mismatched pair.
-static constexpr uint32_t VP_LIBPLACEBO_PLUGIN_API_VERSION = 35; // VideoFrame carries input signal generation
+static constexpr uint32_t VP_LIBPLACEBO_PLUGIN_API_VERSION = 36; // IVideoRenderer::SetPreviewSuspended
 inline bool IsCompatibleLibplaceboPluginApiVersion(uint32_t actual) noexcept
 {
 	return actual == VP_LIBPLACEBO_PLUGIN_API_VERSION;

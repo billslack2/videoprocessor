@@ -82,6 +82,7 @@ public:
 	void SetPostStallResetTelemetrySuppressedUntil(
 		uint64_t tick) override;
 	void OnSize() override;
+	bool SetPreviewSuspended(bool suspended) override;
 	void OnPaint() override;
 	void OnDisplayChange() override;
 	void SetFrameQueueMaxSize(size_t size) override;
@@ -281,6 +282,7 @@ private:
 	IRendererCallback& m_callback;
 	const uint32_t m_callbackGeneration;
 	HWND m_videoHwnd = nullptr;
+	const bool m_embeddedPreview;
 	ITimingClock* m_timingClock = nullptr;
 	bool m_useFrameQueue = true;
 	VideoConversionOverride m_videoConversionOverride =
@@ -323,6 +325,9 @@ private:
 	uint64_t m_queueDepthWindowDequeues = 0;
 	bool m_queueDepthWindowHasSamples = false;
 	bool m_stopRequested = false;
+	// Protected by m_queueMutex, including the capture admission boundary.
+	bool m_previewSuspended = false;
+	uint64_t m_suppressedPreviewFrames = 0;
     std::atomic_bool m_captureMmcss{false};
     std::atomic_bool m_captureMmcssLogged{false};
 	std::thread m_renderThread;
