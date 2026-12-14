@@ -63,6 +63,36 @@ namespace VideoProcessorTest
 	TEST_CLASS(ConfigurationReadCacheTests)
 	{
 	public:
+        TEST_METHOD(MeasuredVideoDelayIsNumericAndExclusiveToTheSettledEvent)
+        {
+            CachedConfigTestFile fixture;
+            std::ofstream(fixture.path) <<
+                "[general]\npersist_profile_selection: false\n"
+                "[actions.delay]\non: renderer.delay_ready\nwhen: ${video_delay_ms} >= 275\n"
+                "run: C:\\Windows\\System32\\cmd.exe ${video_delay_ms}\n";
+            ConfigFile config; Assert::IsTrue(config.Load(fixture.path));
+            std::string error; UnifiedProfileRuntime::Runtime runtime;
+            Assert::IsTrue(runtime.Initialize(config, {}, error), std::wstring(error.begin(), error.end()).c_str());
+            Assert::IsTrue(runtime.HasActionForEvent("renderer.delay_ready"));
+            Assert::IsFalse(runtime.HasActionForEvent("renderer.ready"));
+            std::vector<UnifiedProfileRuntime::ActionInvocation> actions;
+            for (int ms : {99,275,299}) {
+                auto values = [ms](const std::string& key, std::string& value) {
+                    if (key != "video_delay_ms") return false;
+                    value=std::to_string(ms); return true;
+                };
+                Assert::IsTrue(runtime.CollectActionInvocations("renderer.delay_ready", "measured",
+                    nullptr, runtime.GetSnapshot(), actions, error, values), std::wstring(error.begin(), error.end()).c_str());
+                Assert::AreEqual(size_t(ms>=275),actions.size());
+                if (!actions.empty()) Assert::AreEqual(std::to_string(ms),actions.front().action.arguments);
+            }
+            for (auto other : {"refresh.confirmed","application.startup","renderer.ready","profile.changed"})
+                Assert::IsFalse(RendererProfileConfig::IsActionVariableAvailableForEvents(
+                    "video_delay_ms",{"renderer.delay_ready",other}));
+            Assert::IsFalse(RendererProfileConfig::IsActionVariableAvailableForEvents(
+                "previous.video_delay_ms",{"renderer.delay_ready"}));
+        }
+
         TEST_METHOD(StateOverlayUsesConfiguredLabelsAndRetainsGroupIds)
         {
             CachedConfigTestFile fixture;

@@ -39,6 +39,7 @@ namespace
 		VideoProcessorLibplaceboGetStartupReadinessFn startupReadiness = nullptr;
 		GetEstimatedDelayFn getEstimatedDelay = nullptr;
 		GetPlaybackCountersFn getPlaybackCounters = nullptr;
+		GetObservedDelayFn getObservedDelay = nullptr;
 		GetDisplayCountersV3Fn getDisplayCountersV3 = nullptr;
 		GetDisplayCountersV2Fn getDisplayCountersV2 = nullptr;
 		GetDisplayCountersFn getDisplayCounters = nullptr;
@@ -163,6 +164,8 @@ namespace
 			GetProcAddress(result.module, VP_ESTIMATED_DELAY_EXPORT));
 		result.getPlaybackCounters = reinterpret_cast<GetPlaybackCountersFn>(
 			GetProcAddress(result.module, VP_PLAYBACK_COUNTERS_EXPORT));
+		result.getObservedDelay = reinterpret_cast<GetObservedDelayFn>(
+			GetProcAddress(result.module, VP_OBSERVED_DELAY_EXPORT));
 		result.getDisplayCountersV3 = reinterpret_cast<GetDisplayCountersV3Fn>(
 			GetProcAddress(result.module, VP_DISPLAY_COUNTERS_V3_EXPORT));
 		result.getDisplayCountersV2 = reinterpret_cast<GetDisplayCountersV2Fn>(
@@ -272,6 +275,7 @@ LibplaceboPluginVideoRenderer::LibplaceboPluginVideoRenderer(
 	m_startupReadiness = plugin.startupReadiness;
 	m_getEstimatedDelay = plugin.getEstimatedDelay;
 	m_getPlaybackCounters = plugin.getPlaybackCounters;
+	m_getObservedDelay = plugin.getObservedDelay;
 	m_getDisplayCountersV3 = plugin.getDisplayCountersV3;
 	m_getDisplayCountersV2 = plugin.getDisplayCountersV2;
 	m_getDisplayCounters = plugin.getDisplayCounters;
@@ -652,6 +656,11 @@ bool LibplaceboPluginVideoRenderer::GetPlaybackCounters(PlaybackCountersV1& coun
 {
     counts = {};
     return m_getPlaybackCounters && m_getPlaybackCounters(m_renderer, &counts);
+}
+
+bool LibplaceboPluginVideoRenderer::GetObservedVideoDelay(ObservedVideoDelayV1& delay) const
+{
+	return m_getObservedDelay && m_getObservedDelay(m_renderer, &delay);
 }
 
 bool LibplaceboPluginVideoRenderer::GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart) const

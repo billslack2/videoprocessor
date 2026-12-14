@@ -6266,6 +6266,14 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             "Choose a policy for a complete queue baseline."));
         queuePolicySummary->setObjectName(QStringLiteral("config.queue.policy_summary"));
         form->addRow(QString(), queuePolicySummary);
+        auto* optimizeStartupDelay = bindCheckField(QStringLiteral("Optimize startup delay"),
+            QStringLiteral("general"), QStringLiteral("optimize_startup_delay"), true);
+        optimizeStartupDelay->setToolTip(QStringLiteral(
+            "VP Renderer only. Applies to all queue profiles. After startup or signal recovery, "
+            "VP can rebuild presentation once if Windows is buffering an extra frame. "
+            "Requires matched progressive rates, Independent Flip and presentation depth 3. "
+            "This may briefly interrupt video. Audio settings stay unchanged."));
+        form->addRow(QString(), optimizeStartupDelay);
         form = addCollapsibleSection(QStringLiteral("queueAdvanced"),
             QStringLiteral("Advanced"), QStringLiteral(
                 "Fine-tune individual queue values. Editing one switches this profile to Custom."), false);
@@ -10364,6 +10372,7 @@ QWidget* ConfigEditorWindow::createActionsPage()
     };
     const ActionEventChoice supportedEvents[] = {
         { "state.committed", "Any VP state update", "Runs once after VP accepts a complete source and profile snapshot." },
+        { "renderer.delay_ready", "Video delay measured", "VP Renderer reports a stable capture-to-display delay after live warm-up. Use ${video_delay_ms} in milliseconds. Excludes panel processing." },
         { "renderer.ready", "Renderer is ready", "Runs when the selected renderer reaches Ready, including after a rebuild." },
         { "profile.changed", "Any active profile changed", "Runs once when one or more effective profile selections change." },
         { "profile.display.changed", "VP Renderer profile changed", "Runs when the selected VP Renderer rendering profile changes." },

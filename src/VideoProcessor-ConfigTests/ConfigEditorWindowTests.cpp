@@ -8588,6 +8588,9 @@ void testDisplayRefreshPresentationDefaultAndRoundTrip()
     file.close();
     ConfigEditorWindow window(path, 0, true);
     auto* refresh = requireControl<QCheckBox>(window, "config.general.present_every_vsync");
+    auto* optimize = requireControl<QCheckBox>(window, "config.general.optimize_startup_delay");
+    require(optimize->isChecked() && optimize->toolTip().contains("Audio"), "Missing default-on startup setting");
+    optimize->setChecked(false);
     require(!refresh->isChecked(), "Every-refresh presentation must be off for existing configurations");
     require(refresh->text() == "Present on every display refresh", "Display control has an unexpected label");
     require(refresh->toolTip().contains("VP Renderer only"), "Display presentation scope is not explained");
@@ -8598,6 +8601,8 @@ void testDisplayRefreshPresentationDefaultAndRoundTrip()
     refresh->setChecked(true);
     save(window);
     ConfigEditorWindow reopened(path, 0, true);
+    require(!requireControl<QCheckBox>(reopened, "config.general.optimize_startup_delay")->isChecked(),
+        "Startup optimization opt-out did not persist");
     require(requireControl<QCheckBox>(reopened, "config.general.present_every_vsync")->isChecked(),
         "Every-refresh presentation did not persist");
     require(requireControl<QSpinBox>(reopened,"config.general.presentation_queue_depth")->value()==4,

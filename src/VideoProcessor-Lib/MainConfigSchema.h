@@ -125,6 +125,7 @@ namespace MainConfigSchema
             ConfigSchema::Number("stats_osd_size_percent", 37.5, 375.0),
             // Append startup fields: backend input rules below reuse fixed indices.
             ConfigSchema::Boolean("present_every_vsync"),
+            ConfigSchema::Boolean("optimize_startup_delay"),
             ConfigSchema::Integer("presentation_queue_depth", 1, 8),
             ConfigSchema::Integer("vp_render_mmcss", 0, 2),
             PresentationConfig::SchedulingSwitch("vp_capture_mmcss"),

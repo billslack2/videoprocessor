@@ -34,7 +34,7 @@ public:
     bool Recheck(const Sample& s, int64_t now, double captureHz, double displayHz) {
         // A repeat reserves the following slot. Both clocks may have switched
         // together since the cut, even before a new observer sample arrives.
-        if (!MatchedRates(captureHz, displayHz) ||
+        if (!PresentationConfig::MatchedCaptureRate(captureHz, displayHz) ||
             !PresentationConfig::MatchedSourceRate(referenceHz, displayHz)) {
             Reset();
             return false;
@@ -85,7 +85,7 @@ public:
         diag.sceneEventId = i.sceneEventId;
         if (!i.enabled || i.presentationEvidence != AlphaPresentationEvidence::Stable ||
             !i.generation || !ctx.generation || !ctx.chain || !i.sourceSequence ||
-            !i.desiredQueueDepth || !MatchedRates(i.captureRateHz, i.displayRateHz)) {
+            !i.desiredQueueDepth || !PresentationConfig::MatchedCaptureRate(i.captureRateHz, i.displayRateHz)) {
             Reset();
             return d;
         }
@@ -277,13 +277,6 @@ public:
         return d;
     }
 private:
-    static bool MatchedRates(double captureHz, double displayHz) {
-        // Use VP's supported cadence range and the same one-to-one test
-        // used for source presentation. Fractional rates remain distinct.
-        return captureHz >= 10.0 && captureHz <= 240.0 &&
-            displayHz >= 10.0 && displayHz <= 500.0 &&
-            PresentationConfig::MatchedSourceRate(captureHz, displayHz);
-    }
     double referenceHz = 0;
     uint64_t generation = 0, revision = 0, viewport = 0, lastInput = 0, lastCut = 0;
     uint64_t actedGeneration = 0, actedEpoch = 0;

@@ -139,6 +139,7 @@ public:
 	bool GetRenderLoad(RendererRenderLoad& load) const override;
 	// Reached through the plugin's HDR status export, not IRenderer.
 	bool GetPlaybackCounters(PlaybackCountersV1& counts) const;
+	bool GetObservedVideoDelay(ObservedVideoDelayV1& delay) const;
 	bool GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart = false) const;
 	bool GetEstimatedPresentationDelay(double& leadMs, double& totalMs) const;
 	bool GetHdrStatus(RendererHdrStatus& status) const;

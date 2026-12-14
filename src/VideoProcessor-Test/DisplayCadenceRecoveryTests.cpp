@@ -543,6 +543,7 @@ namespace Tests
     };
 }
 
+#include <SettledVideoDelay.h>
 #include <vprenderer/StartupFlipRecovery.h>
 
 namespace Tests
@@ -593,6 +594,91 @@ namespace Tests
             }
         };
     public:
+        TEST_METHOD(ExtraRefreshAndVerificationScaleWithTheMatchedPeriod) {
+            for (double hz : {10.0, 23.976, 24.0, 25.0, 29.97, 30.0, 47.952, 48.0, 50.0,
+                              59.94, 60.0, 72.0, 100.0, 119.88, 120.0, 144.0, 240.0}) {
+                Feed a;
+                a.i.captureHz=hz;
+                a.i.displayHz=hz*1.00005;
+                a.i.depth=a.i.output.reserve=hz==50.0 ? 9 : 4;
+                const double p=1000.0/a.i.displayHz;
+                const double total=(a.i.depth+4.35)*p;
+                Assert::IsTrue(a.Run(50,3.78*p,total)==Result::Recreate);
+                Assert::IsTrue(a.policy.SameRate(hz,a.i.displayHz) && a.Take());
+                ++a.i.output.epoch; ++a.i.output.revision;
+                a.policy.Recreated(true,a.i.output,a.i.now+12000);
+                Assert::IsTrue(a.Run(50,2.78*p,total-p)==Result::Verified);
+                Assert::IsFalse(a.policy.Active(a.counts.cutoff));
+            }
+        }
+        TEST_METHOD(EpsonFilmPhaseVariationIsNormalAtFourFrames) {
+            const double samples[][2]={{125.16,298.616},{106.62,279.810},{101.58,274.088},{112.08,284.734}};
+            for (const auto& row : samples) {
+                Feed a;
+                a.i.captureHz=a.i.displayHz=24000.0/1001;
+                Assert::IsTrue(a.Run(50,row[0],row[1])==Result::Normal);
+                Assert::IsFalse(a.Take());
+            }
+        }
+        TEST_METHOD(StartupFlipRateSwitchInvalidatesPendingAndVerification) {
+            Feed a;
+            a.Request();
+            Assert::IsFalse(a.policy.SameRate(60.0,60.0));
+            Assert::IsFalse(a.policy.SameRate(59.94,60.0));
+            Assert::IsFalse(a.Take(a.policy.SameRate(24.0,24.0)));
+            Feed b;
+            b.Replace();
+            b.i.captureHz=b.i.displayHz=50;
+            Assert::IsTrue(b.Step()==Result::Inconclusive);
+            Feed c;
+            c.Run(20);
+            c.i.captureHz=c.i.displayHz=24;
+            Assert::IsTrue(c.Step()==Result::Inconclusive);
+        }
+        TEST_METHOD(DelayActionsRequireFreshStableDistinctObservationsOnOneOutput) {
+            for (int change=0; change<11; ++change) {
+                SettledVideoDelay window;
+                ObservedVideoDelayV1 s{};
+                s.counts.cutoff=1000; s.counts.fresh=true; s.counts.intervals=32;
+                s.generation=1; s.epoch=1; s.chain=2; s.monitor=3; s.mode=3;
+                s.source=21; s.frequency=1000; s.screen=1300; s.hz=23.976; s.totalMs=275;
+                Assert::AreEqual(0,window.Observe(s));
+                window.Arm(1000);
+                auto next=[&]() { ++s.source; s.screen+=1000; return window.Observe(s); };
+                Assert::AreEqual(0,next());
+                Assert::AreEqual(0,window.Observe(s));
+                Assert::AreEqual(0,next());
+                switch (change) {
+                case 0: ++s.epoch; break;
+                case 1: ++s.monitor; break;
+                case 2: ++s.generation; break;
+                case 3: ++s.viewport; break;
+                case 4: ++s.chain; break;
+                case 5: ++s.mode; break;
+                case 6: ++s.counts.gaps; break;
+                case 7: s.totalMs+=41; break;
+                case 8: ++s.revision; break;
+                case 9: s.hz=24; break;
+                case 10: s.screen+=3000; break;
+                }
+                Assert::AreEqual(0,next());
+                const int expected=int(s.totalMs);
+                s.totalMs+=1.5;
+                Assert::AreEqual(0,next());
+                s.totalMs-=2;
+                Assert::AreEqual(expected,next());
+                Assert::IsFalse(window.Pending());
+                Assert::AreEqual(0,next());
+                window.Arm(3000);
+                for (int i=0;i<4;++i) Assert::AreEqual(0,next());
+                s.counts.cutoff=3000; s.counts.fresh=false;
+                for (int i=0;i<4;++i) Assert::AreEqual(0,next());
+                s.counts.fresh=true; s.totalMs=120;
+                Assert::AreEqual(0,next());
+                Assert::AreEqual(0,next());
+                Assert::AreEqual(120,next());
+            }
+        }
         TEST_METHOD(EpsonSourceSurplusMustClearBeforeOnePresentationAttempt) {
             Feed a;
             a.i.depth=5;
@@ -642,7 +728,7 @@ namespace Tests
                 if (kind==0) a.f.mode=4;
                 if (kind==1) a.i.slots=2;
                 if (kind==2) a.i.captureHz=60;
-                if (kind==3) a.i.captureHz=a.i.displayHz=23.976;
+                if (kind==3) { a.i.captureHz=23.976; a.i.displayHz=24.0; }
                 if (kind==4) a.i.eligible=false;
                 if (kind==5) a.i.depth=3;
                 if (kind==6) a.counts.error=4;

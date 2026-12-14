@@ -1075,6 +1075,7 @@ namespace
 		ProfileUpdateMode profileUpdateMode = ProfileUpdateMode::REBUILD;
 		bool switchRefreshRate = true;
         bool presentEveryVsync = false;
+        bool optimizeStartupDelay = true;
         int presentationQueueDepth = PresentationConfig::DefaultDepth;
         PresentationConfig::Scheduling scheduling;
 		RefreshRateSwitchMode refreshRateSwitchMode =
@@ -1234,6 +1235,7 @@ namespace
             << settings.sdrTargetNits << '|' << settings.sdrBlackNits << '|'
 			<< static_cast<int>(settings.refreshRateSwitchMode) << '|'
 			<< settings.presentEveryVsync << '|' << settings.presentationQueueDepth << '|'
+			<< settings.optimizeStartupDelay << '|'
             << settings.scheduling.playback << '|' << settings.scheduling.gpu << '|'
             << settings.scheduling.capture << '|' << settings.scheduling.conversion << '|'
             << settings.outputDisplayAdvanced << '|'
@@ -2463,6 +2465,7 @@ namespace
 		if (!config.IsLoaded()) return settings;
 		config.TryGetBool("general", "scale_osd", settings.scaleOsd);
         config.TryGetBool("general", "present_every_vsync", settings.presentEveryVsync);
+        config.TryGetBool("general", "optimize_startup_delay", settings.optimizeStartupDelay);
         settings.presentationQueueDepth = PresentationConfig::Depth(config);
         settings.scheduling = PresentationConfig::ReadScheduling(config);
         settings.statsOsdSizePercent = StatsOsdSettings::ReadSizePercent(&config);
@@ -4659,6 +4662,7 @@ struct LibplaceboVideoRenderer::Impl
 	AlphaPresentationTelemetry presentationTelemetry;
 	std::mutex osdDelayMutex;
 	AlphaOsdDelayEstimate liveDelayEstimate, osdDelayEstimate;
+    bool startupDelayPending = false; // protected by osdDelayMutex
 	uint64_t lastFramePacingGeneration = 0;
 	int64_t lastFramePacingSubmitQpc = 0;
 	int64_t lastFramePacingCallbackQpc = 0;
@@ -22235,7 +22239,7 @@ releaseDriftBaseRetention =
             observerSourceHz = nominalSourceRateHz > 0.0 ? nominalSourceRateHz : captureRateHz;
             const AlphaDxgiPresentationSample sample = ObservePresent(record, sourceRepeat, stages, captureRateHz, cadenceRepeat);
             const auto ticket = liveStartCutoff.load(std::memory_order_acquire);
-            if (startupFlip.Active(ticket)) {
+            if (activeSettings.optimizeStartupDelay && startupFlip.Active(ticket)) {
                 const bool eligible = sourceRepeat == SourceRepeatKind::NewSource &&
                     state.displayMode && !state.displayMode->IsInterlaced() &&
                     !videoFrame.IsSourceDiscontinuity() && !record.temporalActive &&
@@ -23219,6 +23223,8 @@ releaseDriftBaseRetention =
                 osdDelayEstimate = liveDelayEstimate;
                 osdDelayEstimate.chain = reinterpret_cast<uintptr_t>(chain);
                 osdDelayEstimate.viewport = record.presentationEpoch;
+                startupDelayPending = activeSettings.optimizeStartupDelay &&
+                    startupFlip.Active(liveStartCutoff.load(std::memory_order_acquire));
             }
         }
 
@@ -25641,6 +25647,42 @@ void LibplaceboVideoRenderer::SetRenderLoadDisplayRefreshRate(
 		validated, std::memory_order_release);
 }
 
+
+// Optional action data. Read the passive observer only after any startup attempt
+// has closed. Never substitute an OSD estimate for a measured screen timestamp.
+bool LibplaceboVideoRenderer::GetObservedVideoDelay(ObservedVideoDelayV1& delay) const
+{
+    if (!m_impl) return false;
+    AlphaOsdDelayEstimate output;
+    {
+        std::unique_lock<std::mutex> guard(m_impl->osdDelayMutex, std::try_to_lock);
+        if (!guard || m_impl->startupDelayPending) return false;
+        output = m_impl->osdDelayEstimate;
+    }
+    PassiveDisplayStatistics::DisplayDelay f{};
+    DisplayCountersV1 counts{};
+    int64_t frequency = 0;
+    if (!m_impl->displayObserver.TrySample(f, counts, frequency) || frequency <= 0 ||
+        !counts.cutoff || counts.cutoff != m_impl->liveStartCutoff.load() ||
+        f.swapEnd < counts.cutoff || f.screen <= f.swapEnd || f.generation != output.generation ||
+        f.epoch != output.outputEpoch || f.revision != output.outputRevision ||
+        f.chain != output.chain || f.viewport != output.viewport) return false;
+    const auto now = PerformanceCounterNow();
+    if (now < f.screen || now - f.screen > frequency * 3 / 4 ||
+        now > output.submission.ValidUntilQpc() || m_impl->resizePending.load() ||
+        m_impl->outputRenegotiationPending.load() ||
+        f.revision != m_impl->startupReadinessRevision.load() ||
+        output.monitor != reinterpret_cast<uintptr_t>(MonitorFromWindow(m_videoHwnd, MONITOR_DEFAULTTONULL)) ||
+        !PresentationConfig::MatchedSourceRate(output.refreshHz, m_impl->renderLoadDisplayRefreshHz.load()))
+        return false;
+    {
+        std::unique_lock<std::mutex> guard(m_queueMutex, std::try_to_lock);
+        if (!guard || m_stopRequested || f.generation != m_queueGeneration) return false;
+    }
+    delay = {counts, f.generation, f.epoch, f.revision, f.viewport, f.source,
+        f.chain, output.monitor, frequency, f.screen, f.mode, output.refreshHz, f.totalMs};
+    return true;
+}
 
 bool LibplaceboVideoRenderer::GetEstimatedPresentationDelay(double& leadMs, double& totalMs) const
 {
@@ -28070,7 +28112,8 @@ void LibplaceboVideoRenderer::RecoverStartupFlipLocked()
     const auto& o = prior.output;
     const bool matches = SwapchainOutputProbe::Matches(out.swapchain, out.vpOwnedSwapchain, out.negotiatedMonitor);
     bool ready = false;
-    if (matches && out.StableFlipOutput() && !out.pendingProfileIntent.HasPending() &&
+    if (out.activeSettings.optimizeStartupDelay && matches && out.StableFlipOutput() &&
+        !out.pendingProfileIntent.HasPending() &&
         o.Same(out.FlipOutput(o.reserve)) && o.viewport == m_viewportRequestSerial.load() &&
         !out.cadencePendingActionId && IsWindowVisible(m_videoHwnd) && !IsIconic(m_videoHwnd)) {
         std::unique_lock<std::mutex> lock(m_queueMutex, std::try_to_lock);
@@ -28083,8 +28126,7 @@ void LibplaceboVideoRenderer::RecoverStartupFlipLocked()
                 !head.cadenceRepeat && head.converted && !head.conversionFailed &&
                 !head.frame.IsSourceDiscontinuity() && head.state && head.state->displayMode &&
                 !head.state->displayMode->IsInterlaced() &&
-                PresentationConfig::MatchedSourceRate(head.state->displayMode->RefreshRateHz(),
-                    out.renderLoadDisplayRefreshHz.load());
+                check.SameRate(head.state->displayMode->RefreshRateHz(), out.renderLoadDisplayRefreshHz.load());
         }
     }
     PassiveDisplayStatistics::DisplayDelay frame{};
@@ -28092,6 +28134,7 @@ void LibplaceboVideoRenderer::RecoverStartupFlipLocked()
     int64_t frequency = 0;
     out.displayObserver.TrySample(frame, counts, frequency);
     if (!check.Take(out.liveStartCutoff.load(), PerformanceCounterNow(), frame, counts,
+        check.SameRate(m_measuredFrameRate.load(), out.renderLoadDisplayRefreshHz.load()) &&
         ready && frequency == prior.frequency && out.StableFlipOutput() &&
         o.revision == out.startupReadinessRevision.load())) {
         DebugLog::Log("VP startup flip: result=cancelled source=%llu output_verified=%d",prior.source,int(matches));

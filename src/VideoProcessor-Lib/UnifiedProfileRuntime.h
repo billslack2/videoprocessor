@@ -141,6 +141,7 @@ namespace UnifiedProfileRuntime
 			const EventActionLauncher::ActionValueLookup& eventValues = {}) const;
 
 		std::shared_ptr<const Snapshot> GetSnapshot() const;
+		bool HasActionForEvent(const std::string& event) const;
 		bool IsInitialized() const;
 		std::string StatePath() const;
 		std::string ConfigPath() const;

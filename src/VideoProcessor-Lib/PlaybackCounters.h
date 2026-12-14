@@ -30,6 +30,17 @@ struct DisplayCountersV2 : DisplayCountersV1
     bool hasPlannedRepeats = false;
 };
 
+// Optional observer export. No queue-derived or predicted delay values.
+struct ObservedVideoDelayV1
+{
+    DisplayCountersV1 counts{};
+    uint64_t generation=0, epoch=0, revision=0, viewport=0, source=0;
+    uintptr_t chain=0, monitor=0;
+    int64_t frequency=0, screen=0;
+    uint32_t mode=0;
+    double hz=0, totalMs=0;
+};
+
 struct OutputBreakdown
 {
     uint64_t plannedDrops, plannedRepeats, unplannedDrops, unplannedRepeats;

@@ -23,6 +23,7 @@ namespace PresentationConfig
     {
         const std::vector<ConfigSchema::KeyRule> rules = {
             ConfigSchema::Boolean("present_every_vsync"),
+            ConfigSchema::Boolean("optimize_startup_delay"),
             ConfigSchema::Integer("presentation_queue_depth", 1, MaximumDepth),
             ConfigSchema::Integer("vp_render_mmcss", 0, 2),
             PresentationConfig::SchedulingSwitch("vp_capture_mmcss"),
@@ -79,6 +80,12 @@ namespace PresentationConfig
         constexpr double maxRelativeError = 200.0e-6;
         return std::isfinite(sourceHz) && sourceHz > 0.0 && std::isfinite(displayHz) &&
             std::abs(displayHz - sourceHz) <= sourceHz * maxRelativeError;
+    }
+    inline bool MatchedCaptureRate(double captureHz, double displayHz)
+    {
+        return captureHz >= 10.0 && captureHz <= 240.0 &&
+            displayHz >= 10.0 && displayHz <= 500.0 &&
+            MatchedSourceRate(captureHz, displayHz);
     }
     inline bool UseRepeatCadence(bool requested, bool temporalActive, double sourceHz, double displayHz)
     {

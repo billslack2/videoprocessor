@@ -36,6 +36,10 @@ public:
     double Total() const { return total; }
     int64_t Ticket() const { return start; }
     const Submission& Last() const { return last; }
+    bool SameRate(double captureHz, double displayHz) const {
+        return PresentationConfig::MatchedCaptureRate(captureHz, displayHz) &&
+            PresentationConfig::MatchedSourceRate(referenceHz, displayHz);
+    }
 
     Result Observe(int64_t ticket, const Submission& i, const Delay& f, const DisplayCountersV1& c)
     {
@@ -52,18 +56,21 @@ public:
             return Finish(Result::Inconclusive);
         if (last.now && (!last.output.Same(o) || last.frequency != i.frequency || i.now <= last.now))
             return Finish(Result::Inconclusive);
+        // Both clocks can switch together before the output epoch changes.
+        // Never combine measurements or verify a repair across a rate switch.
+        if (referenceHz && !SameRate(i.captureHz, i.displayHz))
+            return Finish(Result::Inconclusive);
         if (last.source && i.source != last.source + 1) ClearWindow();
         last = i;
         // Only the measured, matched progressive async path. Keep observing
         // while a real source surplus is resolved by the existing queue policy.
         if (!i.eligible || !o.generation || !o.epoch || !o.monitor || !o.chain || !i.source ||
             i.slots != 3 || o.reserve < 2 || i.depth != o.reserve ||
-            !(i.displayHz >= 59.9 && i.displayHz <= 60.1 &&
-              i.captureHz >= 59.9 && i.captureHz <= 60.1 &&
-              PresentationConfig::MatchedSourceRate(i.captureHz, i.displayHz))) {
+            !PresentationConfig::MatchedCaptureRate(i.captureHz, i.displayHz)) {
             ClearWindow();
             return Result::Waiting;
         }
+        if (!referenceHz) referenceHz = i.displayHz;
         if (!stableSince) stableSince = i.now;
         // A busy publisher cannot block a frame or supply a vote.
         if (!c.fresh || (f.swapEnd > 0 && f.swapEnd < stableSince)) return Result::Waiting;
@@ -171,6 +178,7 @@ private:
     DisplayCountersV1 counts{};
     int64_t start=0, floor=0, stableSince=0, first=0, screen=0;
     uint64_t source=0, samples=0;
+    double referenceHz=0;
     double lead=0, total=0, oldLead=0, oldTotal=0;
     int classification=0;
     bool open=false, pending=false, attempted=false;

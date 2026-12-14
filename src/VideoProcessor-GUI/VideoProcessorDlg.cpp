@@ -13462,6 +13462,37 @@ void CVideoProcessorDlg::ScheduleUnifiedProfileActionsForRenderer(
 }
 
 
+// Run on the existing one-second timer, independent of overlay visibility.
+// An unsubscribed session never polls the plugin or schedules any actions.
+void CVideoProcessorDlg::PublishSettledVideoDelay()
+{
+	const auto* renderer = dynamic_cast<const LibplaceboPluginVideoRenderer*>(m_videoRenderer.get());
+	if (!renderer || m_osdPlaybackSession.CurrentPhase() != OsdPlaybackSession::Phase::Counting ||
+		!m_captureDevice || !m_captureDeviceVideoState)
+	{
+		m_videoDelay.Arm(0);
+		return;
+	}
+	ObservedVideoDelayV1 sample{};
+	if (!renderer->GetObservedVideoDelay(sample)) return;
+	const int ms = m_videoDelay.Observe(sample);
+	if (!ms) return;
+	std::vector<UnifiedProfileRuntime::ActionInvocation> actions;
+	std::string error;
+	const auto values = [ms](const std::string& name, std::string& value) {
+		if (name != "video_delay_ms") return false;
+		value = std::to_string(ms);
+		return true;
+	};
+	if (!m_profileRuntime.CollectActionInvocations("renderer.delay_ready", "measured",
+		nullptr, m_profileRuntime.GetSnapshot(), actions, error, values))
+	{
+		DebugLog::Log("renderer.delay_ready action failed: %s", error.c_str());
+		return;
+	}
+	ScheduleUnifiedProfileActions(actions);
+}
+
 void CVideoProcessorDlg::PublishUnifiedProfileEvent(const std::string& event,
 	const std::string& reason,
 	const std::shared_ptr<const UnifiedProfileRuntime::Snapshot>& previous,
@@ -15832,6 +15863,7 @@ void CVideoProcessorDlg::OnTimer(UINT_PTR nIDEvent)
 		}
 
 		UpdateStatsOverlay();
+		if (m_videoDelay.Pending()) PublishSettledVideoDelay();
 		RefreshModernStatus();
 
 
@@ -17040,6 +17072,9 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 		stats.hasPlaybackCounters = libplaceboRenderer && libplaceboRenderer->GetPlaybackCounters(stats);
         if (stats.hasPlaybackCounters)
             libplaceboRenderer->GetDisplayCounters(stats.displayCounters, snapshotBaseline, snapshotBaseline && finishingWarmup);
+        if (snapshotBaseline)
+            m_videoDelay.Arm(finishingWarmup && stats.hasPlaybackCounters &&
+                m_profileRuntime.HasActionForEvent("renderer.delay_ready") ? stats.displayCounters.cutoff : 0);
 		if (libplaceboRenderer && libplaceboRenderer->GetHdrStatus(hdrStatus))
 		{
             stats.hdr10 = HdrOsdFormatting::Static(hdrStatus);

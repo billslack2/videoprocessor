@@ -53,6 +53,7 @@
 #include <microsoft_directshow/DirectShowRendererStartStopTimeMethod.h>
 #include <microsoft_directshow/DirectShowDefines.h>
 #include <microsoft_directshow/video_renderers/DirectShowVideoRenderer.h>
+#include <SettledVideoDelay.h>
 #include <StatsOverlayWindow.h>
 #include <AspectRatioOsd.h>
 #include <CadenceIntervalEstimate.h>
@@ -1058,6 +1059,8 @@ protected:
 	OsdCounters m_statsBaseline;
 	uint64_t m_lastDisplayCountLogTick = 0;
 	OsdPlaybackSession m_osdPlaybackSession;
+	SettledVideoDelay m_videoDelay;
+	void PublishSettledVideoDelay();
 	void PollAspectRatioOsd();
 	void LogMadVRPostStallResetDiagnostics(const StatsData& stats,
 		double measuredCaptureRateHz);
