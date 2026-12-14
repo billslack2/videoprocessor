@@ -4705,7 +4705,8 @@ struct LibplaceboVideoRenderer::Impl
     PassiveDisplayObserver displayObserver;
     std::atomic<int64_t> liveStartCutoff{0}; // UI publishes once per completed live warm-up
     StartupFlipRecovery startupFlip; // render thread only
-    int64_t lastIndependentReturn = 0;
+    StartupFlipRecovery::EarlyReserve earlyReserve; // render thread only
+    int64_t lastFlipChange = 0;
     uint64_t settleSubmission = 0; // one submission serial, never a timer
     const char* settleReason = nullptr;
     uintptr_t submittedChain = 0;
@@ -8982,18 +8983,17 @@ struct LibplaceboVideoRenderer::Impl
         int64_t frequency = 0;
         const bool observed = displayObserver.TrySample(frame, counts, frequency);
         if (observed && record.queueDepthAfterDequeue > reserve &&
-            frame.independentReturn > lastIndependentReturn) {
+            frame.flipChange > lastFlipChange) {
             const auto output = FlipOutput(reserve);
-            if (eligible && frame.mode == 3 && counts.fresh && !counts.error &&
+            if (eligible && counts.fresh && !counts.error &&
                 frequency > 0 && frequency == sample.qpcFrequency &&
-                frame.independentReturn >= counts.cutoff && frame.independentReturn <= frame.screen &&
-                record.swapEndQpc >= frame.screen && record.swapEndQpc - frame.independentReturn <= frequency &&
+                frame.flipChange >= counts.cutoff && frame.flipChange <= frame.screen &&
+                record.swapEndQpc >= frame.screen && record.swapEndQpc - frame.flipChange <= frequency &&
                 frame.source && frame.source <= record.sourceSequence &&
                 frame.MatchesOutput(output.generation, output.epoch, output.revision, output.viewport, output.chain) &&
                 PresentationConfig::MatchedCaptureRate(captureHz, sample.expectedDisplayHz)) {
-                lastIndependentReturn = frame.independentReturn;
-                settleSubmission = renderLoadSubmissionSerial;
-                settleReason = "independent_return";
+                lastFlipChange = frame.flipChange;
+                earlyReserve.Flip(frame.flipChange,frequency);
             }
         }
         using Result = StartupFlipRecovery::Result;
@@ -17301,6 +17301,9 @@ struct LibplaceboVideoRenderer::Impl
 		}
 
 		pl_frame_from_swapchain(&baseTarget, &swapchainFrame);
+        // Read dimensions while the target is owned, before submission releases it.
+        const int submittedWidth = swapchainFrame.fbo->params.w;
+        const int submittedHeight = swapchainFrame.fbo->params.h;
 		// The selected source crop is handed to pl_render_image below, so colour
 		// mapping and peak detection operate on picture pixels only. Clear the
 		// output surface separately before that pass: any area outside target.crop
@@ -22246,6 +22249,8 @@ releaseDriftBaseRetention =
             }
             observerSourceHz = nominalSourceRateHz > 0.0 ? nominalSourceRateHz : captureRateHz;
             const AlphaDxgiPresentationSample sample = ObservePresent(record, sourceRepeat, stages, captureRateHz, cadenceRepeat);
+            earlyReserve.Surface(FlipOutput(desiredQueueDepth),submittedWidth,submittedHeight,
+                record.swapEndQpc,sample.qpcFrequency);
             const auto ticket = liveStartCutoff.load(std::memory_order_acquire);
             // Query the nonblocking observer outside startup only when a
             // source surplus could actually need checking.
@@ -28083,7 +28088,8 @@ void LibplaceboVideoRenderer::RenderLoop()
     uint64_t repeatToCheck = 0;
     AlphaQueuePolicy::RepeatPreview repeatPreview;
 #endif
-    StartupFlipRecovery::EarlyReserve earlyReserve;
+    m_impl->earlyReserve = {};
+    auto& earlyReserve = m_impl->earlyReserve;
     bool presentationPauseLogged=false;
 	try
 	{
@@ -29467,9 +29473,8 @@ void LibplaceboVideoRenderer::RenderLoop()
 								retire=0;
 							}
 						}
-                        // Fullscreen reveal and a return from composition
-                        // can leave a surplus without a slot timeout. Reuse
-                        // the post-prime checks, never trim on the event.
+                        // The end-of-warmup safety check remains independent
+                        // of early local evidence and the scene detector.
                         if (m_impl->settleReason && m_impl->settleSubmission == m_impl->renderLoadSubmissionSerial &&
                             !m_reserveSettlement.remaining && !m_transferStock && !retire &&
                             queueDepthAfterDequeue > recoveryTarget && actuallySubmitted &&
@@ -29544,10 +29549,10 @@ void LibplaceboVideoRenderer::RenderLoop()
                                             !item.cadenceRepeat && !item.frame.IsSourceDiscontinuity() &&
                                             !item.conversionFailed && item.converted;
                                     }
-                                    reserveResult = ready ? (earlyCheck ? "early_signal_excess" : "settle_excess") : "unsafe_head";
+                                    reserveResult = ready ? (earlyCheck ? earlyReserve.Reason() : "settle_excess") : "unsafe_head";
                                     if (earlyCheck) earlyReserve.ClearEvidence();
                                     if (ready) {
-                                        if (earlyCheck) earlyReserve.Complete();
+                                        if (earlyCheck) earlyReserve.Complete(nowQpc);
                                         retire = extra;
                                         settledExcess = true;
                                     }
@@ -29564,6 +29569,7 @@ void LibplaceboVideoRenderer::RenderLoop()
                             !m_startupPrefillPending && actuallySubmitted && !retire &&
                             (!m_reserveSettlement.remaining || GetTickCount64() >= coverUntil))
                             m_reserveCoverUntil.store(0,std::memory_order_release);
+                        if (retire) earlyReserve.Recovered(nowQpc);
                         recoveredBacklog = retire != 0;
 						if (recoveredBacklog)
 						{

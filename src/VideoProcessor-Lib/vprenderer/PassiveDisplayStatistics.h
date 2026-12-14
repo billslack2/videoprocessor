@@ -25,9 +25,9 @@ struct DisplayDelay
     double leadMs = 0, totalMs = 0;
     uint32_t mode = 0;
 
-    // QPC of the last observed Composed Flip -> Independent Flip on this
-    // exact output. A worker publication can combine many display events.
-    int64_t independentReturn = 0;
+    // Latest directly observed flip-mode transition on this output.
+    // A worker publication can combine many display events.
+    int64_t flipChange = 0;
 
     // A sample belongs to exactly one output lifetime. Callers additionally
     // decide which modes, source range and age are appropriate for their use.
@@ -101,7 +101,7 @@ class Meter
     uint32_t earlySize = 0;
     OutputIntent previous{};
     uint32_t mode = 0;
-    int64_t screen = 0, latestMatched = 0;
+    int64_t screen = 0, latestMatched = 0, flipChange = 0;
     DisplayCountersV2 totals{};
     DisplayDelay delay{};
 
@@ -111,7 +111,7 @@ class Meter
             i.start <= static_cast<int64_t>(e.start) && static_cast<int64_t>(e.start) <= i.end;
     }
 
-    void Boundary() { screen = 0; delay = {}; }
+    void Boundary() { screen = flipChange = 0; delay = {}; }
     void Gap() { ++totals.gaps; Boundary(); }
 
     void Observe(const OutputIntent& i, const Event& e, int64_t frequency)
@@ -125,6 +125,7 @@ class Meter
         totals.lastPresent = e.start;
         if (e.disposition == 2) {
             delay = {};
+            flipChange = 0;
             ++totals.discarded;
             return; // The last displayed image can still be on screen.
         }
@@ -142,9 +143,10 @@ class Meter
             // The measured rate can move slightly between publications.
             PresentationConfig::MatchedSourceRate(previous.hz, i.hz) &&
             frequency > 0 && at - screen <= frequency / 4;
-        // PresentMon modes 4 and 3. A first sample, output change, or
-        // unobserved interval is not evidence of a compositor transition.
-        const auto returned = continuous && mode == 4 && e.mode == 3 ? at : int64_t(0);
+        // PresentMon flip paths: legacy, independent, composed and
+        // hardware-composed independent. Copy paths do not supply proof.
+        const auto flip = [](uint32_t m) { return m==1 || m==3 || m==4 || m==8; };
+        const bool switched = continuous && mode != e.mode && flip(mode) && flip(e.mode);
         if (screen && (!sameOutput || mode != e.mode)) Gap();
         if (screen && previous.perRefresh && i.perRefresh && frequency > 0) {
             const double periods = (at - screen) * i.hz / frequency;
@@ -158,9 +160,12 @@ class Meter
                 totals.held += static_cast<uint64_t>(nearest) - 1;
             } else Gap();
         } else if (screen && (!previous.perRefresh || !i.perRefresh)) Gap();
-        const auto marker = returned ? returned : (continuous ? delay.independentReturn : 0);
+        // One missing capture-clock pair only invalidates that delay.
+        // Preserve the actual display event across batched publications.
+        if (switched) flipChange = at;
+        else if (!continuous || mode != e.mode) flipChange = 0;
         delay = MeasureDelay(i, at, frequency, e.mode);
-        if (delay.screen && e.mode == 3) delay.independentReturn = marker;
+        if (delay.screen) delay.flipChange = flipChange;
         previous = i;
         screen = at;
         mode = e.mode;

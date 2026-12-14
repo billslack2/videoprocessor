@@ -354,7 +354,27 @@ public:
         }
     }
 
-    TEST_METHOD(IndependentReturnNeedsAnObservedSwitchOnTheSameOutput)
+    TEST_METHOD(FlipChangeCoversBothDirectionsAndSurvivesAMissingClockPair)
+    {
+        for (unsigned from : {1u,3u,4u,5u,6u,8u}) for(unsigned to : {1u,3u,4u,5u,6u,8u}) {
+            Meter m;
+            for(int n=0;n<3;++n) {
+                const int at=1000+100*n;
+                auto f=Frame(at);
+                auto e=Present(at,at+40);
+                e.mode=n ? to : from;
+                if(n!=1) f.clock={1,50000,100000,at-10,at-10};
+                f.capture=45000; f.source=20+n;
+                m.SubmitIntent(f);
+                m.ObserveEvent(e);
+                m.Drain(6000);
+                const bool flip=from!=to && from!=5 && from!=6 && to!=5 && to!=6;
+                Assert::IsTrue(m.LatestDelay().flipChange==(n==2 && flip ? 1140 : 0));
+            }
+        }
+    }
+
+    TEST_METHOD(FlipChangeNeedsAnObservedSwitchOnTheSameOutput)
     {
         for (int kind=0;kind<12;++kind) {
             Meter m;
@@ -380,7 +400,7 @@ public:
                 m.SubmitIntent(f);
                 m.ObserveEvent(e);
                 m.Drain(6000);
-                Assert::IsTrue(m.LatestDelay().independentReturn == ((kind==0 || kind==10) && k ? 1140 : 0));
+                Assert::IsTrue(m.LatestDelay().flipChange == ((kind==0 || kind==10) && k ? 1140 : 0));
             }
         }
     }

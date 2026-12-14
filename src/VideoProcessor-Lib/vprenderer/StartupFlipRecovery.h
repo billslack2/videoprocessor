@@ -28,34 +28,64 @@ public:
         unsigned slots;
         bool eligible;
     };
-    // Render-loop local. Re-acquisition can reuse the same renderer, queue
-    // and format. Only a new input signal (or a new loop) opens this window.
-    // No display observer, scene decision or UI update is required.
+    // First submitted source after input acquisition, a real surface
+    // replacement/resize or an observed flip-mode change. An OSD reset,
+    // queue edit, crop or same-size resize notification cannot re-arm it.
     class EarlyReserve
     {
         uint64_t signal = 0, lastSource = 0;
-        int64_t first = 0, frequency = 0;
+        int64_t first = 0, frequency = 0, closed = 0;
         Output output{};
         double referenceHz = 0;
         unsigned streak = 0;
+        uintptr_t chain = 0, monitor = 0;
+        int width = 0, height = 0;
+        const char* reason = nullptr;
+        int64_t signalUntil = 0;
 
     public:
+        void Surface(const Output& o, int w, int h, int64_t now, int64_t ticks)
+        {
+            if (!o.chain || !o.monitor || w <= 0 || h <= 0) return;
+            if (chain && (chain != o.chain || monitor != o.monitor || width != w || height != h))
+                Begin("surface_change",now,ticks);
+            chain=o.chain; monitor=o.monitor; width=w; height=h;
+        }
+
+        void Flip(int64_t at, int64_t ticks)
+        {
+            if (at > first && at > closed) Begin("flip_change",at,ticks);
+        }
+
+        void Begin(const char* why, int64_t now, int64_t ticks)
+        {
+            reason = why;
+            first = now;
+            frequency = ticks;
+            ClearEvidence();
+        }
+
         bool Active(uint64_t input, int64_t now, int64_t ticks, bool enabled)
         {
             if (input > signal) {
-                *this = {};
                 signal = input;
-                first = now;
-                frequency = ticks;
+                Begin("signal_start",now,ticks);
+                signalUntil = now + 5 * ticks;
             }
-            if (!input || input != signal || !first) return false;
-            if (!enabled || ticks <= 0 || frequency != ticks || now < first || now - first >= 5 * ticks)
-                first = 0;
+            if (input != signal || !first) return false;
+            if (!enabled || ticks <= 0 || frequency != ticks || now < first ||
+                (now >= signalUntil && now - first >= ticks))
+                Complete(now);
             return first != 0;
         }
 
+        const char* Reason() const { return reason; }
         void ClearEvidence() { streak = 0; }
-        void Complete() { first = 0; }
+        // A prime or stall repair can precede fullscreen reveal. Discard
+        // its evidence and late mode notifications without losing the rest
+        // of the signal window. Only an early repair spends that window.
+        void Recovered(int64_t now) { closed = now; ClearEvidence(); }
+        void Complete(int64_t now) { first = signalUntil = 0; Recovered(now); }
 
         // Five queued at a reserve of four can be capture phase alone.
         // Require at least half a period of excess age at DEQUEUE on four

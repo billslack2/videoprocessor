@@ -714,6 +714,7 @@ namespace Tests
                     Assert::IsTrue(s.Active(signal,now,1000000,true));
                     for (int n=0;n<10;++n)
                         Assert::IsFalse(s.Observe(a.i.output,100+n,hz,5,4.03*1000/hz,true));
+                    s.Recovered(now+200000); // early prime completed before reveal
                     Assert::IsTrue(s.Active(signal,now+3300000,1000000,true));
                     // Replayed oldest-at-dequeue from the Epson, sources 5293..5296.
                     uint64_t source=5293;
@@ -721,12 +722,40 @@ namespace Tests
                         Assert::IsTrue(s.Observe(a.i.output,source,hz,5,ms*59.94/hz,true)==(source==5296));
                         ++source;
                     }
-                    s.Complete();
+                    s.Complete(now+3500000);
                     ++a.i.output.generation;
                     Assert::IsFalse(s.Active(signal,now+3600000,1000000,true));
                     Assert::IsFalse(s.Active(signal-1,now+3700000,1000000,true));
                 }
             }
+        }
+        TEST_METHOD(SurfaceAndFlipTransitionsOpenOneShortCheckWithoutSceneOrQueueReset)
+        {
+            Feed a;
+            Policy::EarlyReserve s;
+            auto& o=a.i.output;
+            s.Surface(o,2560,1440,1000,1000);
+            Assert::IsTrue(s.Active(1,1000,1000,true));
+            Assert::IsFalse(s.Active(1,6000,1000,true));
+            ++o.epoch;
+            ++o.revision;
+            s.Surface(o,2560,1440,7000,1000);
+            Assert::IsFalse(s.Active(1,7000,1000,true));
+            for (int n=0;n<5;++n) {
+                const int now=8000+2000*n;
+                if(n==2) ++o.monitor;
+                if(n==3) ++o.chain;
+                if(n==4) s.Flip(now,1000);
+                else s.Surface(o,n==0?640:2560,n==0?360:1440,now,1000);
+                Assert::IsTrue(s.Active(1,now,1000,true));
+                for (int k=0;k<4;++k)
+                    Assert::IsTrue(s.Observe(o,80+k,59.94,5,82,true)==(k==3));
+                s.Complete(now+100);
+                s.Flip(now+10,1000); // late notification of the same incident
+                Assert::IsFalse(s.Active(1,now+130,1000,true));
+            }
+            s.Flip(20000,1000);
+            Assert::IsFalse(s.Active(1,21000,1000,true));
         }
         TEST_METHOD(EarlyReserveRejectsWobbleInterruptedEvidenceAndLateSurplus)
         {
