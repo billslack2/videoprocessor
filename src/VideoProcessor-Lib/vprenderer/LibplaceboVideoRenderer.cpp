@@ -23264,13 +23264,11 @@ releaseDriftBaseRetention =
     bool PresentNativeChecked(IDXGISwapChain* chain, double timeoutSourceHz = 0.0)
     {
         // A checked fallback Present can leave an unconsumed slot even
-        // long after startup. Exclude ordinary slow-refresh waits.
+        // long after startup. Match the actual output, including film rates.
         bool reconcile = false;
         if (timeoutSourceHz > 0 && flipQueue.TimedOut() && settleReserve.load(std::memory_order_acquire) &&
             !temporalRenderer.Active() && !displayVsyncClock.Active()) {
-            const auto raster = displayRefreshRate.OutputRaster();
-            const auto hz = raster.hasMode ? DisplayRefreshRateHz(raster.mode.refreshRate) : 0.0;
-            reconcile = DxgiFlipQueue::LateCredit::Eligible(timeoutSourceHz, hz);
+            reconcile = DxgiFlipQueue::LateCredit::Eligible(timeoutSourceHz, renderLoadDisplayRefreshHz.load());
         }
         const HRESULT result = flipQueue.Present(chain,reconcile);
         if (reconcile)

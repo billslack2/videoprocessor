@@ -23,25 +23,27 @@ public:
     // Only a successful timeout fallback can leave an unmatched signal.
     // One subsequent signal belongs to that submitted frame. Never carry a
     // balance across replacement, failure or a second bypass.
-    static constexpr double WaitBudgetMs = 20.0;
     struct LateCredit
     {
-        // A normal refresh must fit inside the existing interruptible
-        // wait. Otherwise one timeout per frame is not exceptional.
+        // A slow display can take longer than the watchdog on a healthy
+        // refresh. Only an actual, successful uncredited submission can
+        // owe a signal. Never start a loop of timeout -> repay -> timeout.
         static bool Eligible(double sourceHz, double displayHz)
         {
-            return sourceHz * WaitBudgetMs > 1000.0 && displayHz * WaitBudgetMs > 1000.0 &&
-                PresentationConfig::MatchedCaptureRate(sourceHz, displayHz);
+            return PresentationConfig::MatchedCaptureRate(sourceHz, displayHz);
         }
+        bool recovering = false;
         bool owed = false;
         void Submitted(bool reconcile, bool timeout, HRESULT result)
         {
-            owed = reconcile && timeout && result == S_OK;
+            owed = reconcile && timeout && result == S_OK && !recovering;
+            recovering = false;
         }
         bool Consume(DWORD result)
         {
             if (!owed || result != WAIT_OBJECT_0) return false;
             owed = false;
+            recovering = true;
             return true;
         }
     };
@@ -123,7 +125,7 @@ public:
     {
         if (!Same(lease) || reserved) return false;
         const auto now = Now();
-        if (result == WAIT_TIMEOUT && Ms(now - waitStart) < WaitBudgetMs) return false;
+        if (result == WAIT_TIMEOUT && Ms(now - waitStart) < 20.0) return false;
         waitMs = creditMs = Ms(now - waitStart);
         maxLeadMs = 0.0;
         waitStart = 0;
@@ -169,8 +171,10 @@ public:
         const bool timedOut = reserved && TimedOut();
         reserved = false;
         eligible.store(false, std::memory_order_release);
-        lateCredit = {};
-        if (!chain) return E_POINTER;
+        if (!chain) {
+            lateCredit = {};
+            return E_POINTER;
+        }
         HRESULT hr = chain->Present(1, async ? DXGI_PRESENT_DO_NOT_WAIT : 0);
         // A rejected nonblocking call did not transfer ownership. Finish the
         // SAME backbuffer once, without rendering a duplicate or losing its ID.

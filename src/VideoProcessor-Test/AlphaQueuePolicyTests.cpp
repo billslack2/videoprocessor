@@ -681,15 +681,13 @@ namespace Tests
             Assert::IsFalse(CanMaintainReserve((std::numeric_limits<size_t>::max)(),3,8));
         }
 
-        TEST_METHOD(LateSlotSettlementRequiresMatchedFastOutputAndPersistentSurplus)
+        TEST_METHOD(LateSlotSettlementRequiresMatchedOutputAndPersistentSurplus)
         {
             using Credit = DxgiFlipQueue::LateCredit;
-            for (double hz : {23.976,24.0,25.0,29.97,30.0,48.0,50.0})
-                Assert::IsFalse(Credit::Eligible(hz,hz));
-            Assert::IsFalse(Credit::Eligible(50.0,50.001));
-            Assert::IsFalse(Credit::Eligible(59.94,60.0));
+            for (double hz : {23.976,29.97,59.94})
+                Assert::IsFalse(Credit::Eligible(hz,std::round(hz)));
             Assert::IsFalse(Credit::Eligible(0,0));
-            for (double hz : {59.94,60.0,100.0,120.0}) {
+            for (double hz : {10.0,23.976,24.0,25.0,29.97,30.0,48.0,50.0,59.94,60.0,100.0,120.0,240.0}) {
                 Credit credit;
                 credit.Submitted(Credit::Eligible(hz,hz),true,S_OK);
                 AlphaQueuePolicy::ReserveSettlement reserve;
@@ -698,6 +696,28 @@ namespace Tests
                 Assert::IsFalse(credit.Consume(WAIT_OBJECT_0));
                 for (int i=0;i<3;++i) Assert::AreEqual<size_t>(0,reserve.Observe(4,5,5,true));
                 Assert::AreEqual<size_t>(1,reserve.Observe(4,5,5,true));
+                Assert::AreEqual<unsigned>(0,reserve.remaining);
+            }
+        }
+
+        TEST_METHOD(OrdinarySlowRefreshDoesNotChainTimeoutRecoveriesOrDropAHealthySource)
+        {
+            for (double hz : {23.976,24.0,25.0,29.97,30.0,48.0,50.0,59.94,60.0}) {
+                DxgiFlipQueue::LateCredit credit;
+                const bool matched=credit.Eligible(hz,hz);
+                credit.Submitted(matched,true,S_OK);
+                Assert::IsTrue(credit.Consume(WAIT_OBJECT_0));
+                // A second watchdog fallback instead of the next slot
+                // must restore conventional admission, even if successful.
+                credit.Submitted(matched,true,S_OK);
+                Assert::IsFalse(credit.Consume(WAIT_OBJECT_0));
+                credit.Submitted(matched,false,S_OK);
+                Assert::IsFalse(credit.Consume(WAIT_OBJECT_0));
+                credit.Submitted(matched,true,S_OK);
+                Assert::IsTrue(credit.Consume(WAIT_OBJECT_0));
+                AlphaQueuePolicy::ReserveSettlement reserve;
+                reserve.Begin(4,3,8);
+                for (int i=0;i<24;++i) Assert::AreEqual<size_t>(0,reserve.Observe(4,4,5,true));
                 Assert::AreEqual<unsigned>(0,reserve.remaining);
             }
         }
@@ -713,6 +733,7 @@ namespace Tests
                     Assert::IsTrue(credit.Consume(WAIT_OBJECT_0)==(trial && timeout && result==S_OK));
                     Assert::IsFalse(credit.Consume(WAIT_OBJECT_0));
                 }
+            credit={};
             credit.Submitted(true,true,S_OK);
             credit.Submitted(true,true,S_OK);
             Assert::IsTrue(credit.Consume(WAIT_OBJECT_0));
