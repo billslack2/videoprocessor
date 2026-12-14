@@ -866,6 +866,20 @@ namespace Tests
             Assert::AreEqual(size_t(0),retire(801));
         }
 
+        TEST_METHOD(LateSignalObservationPreservesProvenReserveUnlessExcessIsPending)
+        {
+            AlphaQueuePolicy::ReserveSettlement s;
+            s.Begin(4,3,10);
+            Assert::IsFalse(s.BlocksObservedReserve(4));
+            Assert::IsTrue(s.BlocksObservedReserve(3));
+            Assert::IsTrue(s.Observe(4,5,5,true)==0);
+            Assert::IsTrue(s.BlocksObservedReserve(4));
+            Assert::IsTrue(s.Observe(4,4,5,true)==0);
+            Assert::IsFalse(s.BlocksObservedReserve(4));
+            s.BeginPreviewRestore(4,10);
+            Assert::IsTrue(s.BlocksObservedReserve(s.target));
+        }
+
         TEST_METHOD(ReserveSettlementOnlyActsOnPersistentExcessOnce)
         {
             using namespace AlphaQueuePolicy;

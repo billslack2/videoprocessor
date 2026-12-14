@@ -22249,11 +22249,16 @@ releaseDriftBaseRetention =
                 }
             }
             observerSourceHz = nominalSourceRateHz > 0.0 ? nominalSourceRateHz : captureRateHz;
+            // This block follows a successful render and Present. At film
+            // rates a healthy refresh can outlast the slot watchdog. Allow
+            // its actual display event to prove continuity, never its wait
+            // timestamp. Failed waits and failed presents remain ineligible.
             const bool settled = activeSettings.optimizeStartupDelay && desiredQueueDepth >= 2 &&
                 queueDepthAfterDequeue == desiredQueueDepth && sourceRepeat == SourceRepeatKind::NewSource &&
                 record.selectedSourceSequence == sourceSequence && !record.temporalActive &&
                 !videoFrame.IsSourceDiscontinuity() && state.displayMode && !state.displayMode->IsInterlaced() &&
-                !flipQueue.Bypassed() && !cadencePendingActionId && StableFlipOutput();
+                (!flipQueue.Bypassed() || flipQueue.TimedOut()) &&
+                !cadencePendingActionId && StableFlipOutput();
             const AlphaDxgiPresentationSample sample = ObservePresent(record, sourceRepeat, stages,
                 captureRateHz, cadenceRepeat, settled ? desiredQueueDepth : 0);
             earlyReserve.Surface(FlipOutput(desiredQueueDepth),submittedWidth,submittedHeight,
@@ -25748,7 +25753,7 @@ bool LibplaceboVideoRenderer::QueryFullscreenQueue(double& totalMs, bool& reprim
         return false;
     std::unique_lock<std::mutex> guard(m_queueMutex,std::try_to_lock);
     if (!guard || m_stopRequested || m_queueGeneration != frame.generation ||
-        m_startupPrefillPending || m_transferStock || m_reserveSettlement.remaining ||
+        m_startupPrefillPending || m_transferStock || m_reserveSettlement.BlocksObservedReserve(frame.reserve) ||
         !m_impl->settleReserve.load() || m_impl->resizePending.load() ||
         m_impl->outputRenegotiationPending.load() ||
         frame.revision != m_impl->startupReadinessRevision.load() ||

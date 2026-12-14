@@ -234,6 +234,14 @@ namespace AlphaQueuePolicy
         size_t excess = 0;
         bool previewRestore = false;
 
+        // Accounting for a late DXGI signal can re-arm observation even
+        // when the queue never grew. It is safe to leave that check running
+        // on a display-proven steady queue with no pending excess evidence.
+        bool BlocksObservedReserve(size_t observed) const
+        {
+            return remaining && (previewRestore || !observed || target != observed || streak);
+        }
+
         // A composed preview consumes the head at the normal admission
         // depth. Unlike a waitable flip chain, it leaves depth - 1 behind.
         void BeginPreviewRestore(size_t depth, size_t capacity)
