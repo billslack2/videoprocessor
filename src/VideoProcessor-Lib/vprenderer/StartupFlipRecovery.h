@@ -1,6 +1,6 @@
 #pragma once
 #include "PassiveDisplayStatistics.h"
-#include <PresentationConfig.h>
+#include <PresentationRates.h>
 #include <cmath>
 #include <cstddef>
 
@@ -37,8 +37,7 @@ public:
     int64_t Ticket() const { return start; }
     const Submission& Last() const { return last; }
     bool SameRate(double captureHz, double displayHz) const {
-        return PresentationConfig::MatchedCaptureRate(captureHz, displayHz) &&
-            PresentationConfig::MatchedSourceRate(referenceHz, displayHz);
+        return PresentationConfig::SameCaptureMode(captureHz, displayHz, referenceHz);
     }
 
     Result Observe(int64_t ticket, const Submission& i, const Delay& f, const DisplayCountersV1& c)
@@ -148,8 +147,7 @@ private:
     }
     Result Finish(Result r) { open = pending = false; return r; }
     bool Continuous(const DisplayCountersV1& c) const {
-        return c.gaps == counts.gaps && c.discarded == counts.discarded &&
-            c.held == counts.held && c.repeated == counts.repeated &&
+        return DisplayEventsUnchanged(counts, c) &&
             c.displayed >= counts.displayed && c.intervals >= counts.intervals;
     }
     bool Matches(const Delay& f, const DisplayCountersV1& c, int64_t now) const {
@@ -157,10 +155,9 @@ private:
         // PresentMon v2.1 Hardware_Independent_Flip. Composed modes can
         // legitimately carry extra latency with the very same slot depth.
         return c.fresh && !c.error && c.intervals && c.cutoff == start && f.mode == 3 &&
-            f.generation == o.generation && f.epoch == o.epoch && f.revision == o.revision &&
-            f.viewport == o.viewport && f.chain == o.chain && f.source && f.source <= last.source &&
-            f.swapEnd >= stableSince && f.screen > f.swapEnd && f.screen <= now &&
-            now - f.screen <= 3 * last.frequency / 4;
+            f.MatchesOutput(o.generation, o.epoch, o.revision, o.viewport, o.chain) &&
+            f.source && f.source <= last.source && f.swapEnd >= stableSince &&
+            f.screen > f.swapEnd && f.Recent(now, 3 * last.frequency / 4);
     }
     int Band(const Delay& f) const {
         const double scale = last.displayHz / 1000.0;

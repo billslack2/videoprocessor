@@ -24,6 +24,14 @@ struct DisplayCountersV1
     bool fresh = false;
 };
 
+// A gap loses evidence. A drop or repeat may already have changed the delay.
+// The caller must separately check the observation cutoff and counter freshness.
+inline bool DisplayEventsUnchanged(const DisplayCountersV1& previous, const DisplayCountersV1& current)
+{
+    return previous.gaps == current.gaps && previous.discarded == current.discarded &&
+        previous.held == current.held && previous.repeated == current.repeated;
+}
+
 struct DisplayCountersV2 : DisplayCountersV1
 {
     uint64_t plannedRepeats = 0;

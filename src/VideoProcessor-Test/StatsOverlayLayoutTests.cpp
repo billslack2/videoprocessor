@@ -321,6 +321,39 @@ public:
         return e;
     }
 
+    TEST_METHOD(DisplayDelayRejectsEveryStaleOutputAndKeepsConsumerAgeLimits)
+    {
+        PassiveDisplayStatistics::DisplayDelay delay{};
+        Assert::IsFalse(delay.Recent(100,3000));
+        delay.generation=1; delay.epoch=2; delay.revision=3; delay.viewport=4; delay.chain=5;
+        delay.screen=10000;
+        Assert::IsTrue(delay.MatchesOutput(1,2,3,4,5));
+        for (int n=1; n<=5; ++n)
+            Assert::IsFalse(delay.MatchesOutput(1+(n==1),2+(n==2),3+(n==3),4+(n==4),5+(n==5)));
+        Assert::IsFalse(delay.Recent(9999,3000));
+        for (int age : {500,750,1000,3000}) {
+            Assert::IsTrue(delay.Recent(10000+age,age));
+            Assert::IsFalse(delay.Recent(10001+age,age));
+        }
+        Assert::IsFalse(delay.Recent(10800,750));
+        Assert::IsTrue(delay.Recent(10800,3000));
+    }
+
+    TEST_METHOD(DisplayDisruptionsInvalidatePendingCorrectionsEvenWithFreshCounts)
+    {
+        DisplayCountersV1 old{};
+        old.fresh=true;
+        auto next=old;
+        ++next.displayed; ++next.intervals;
+        Assert::IsTrue(DisplayEventsUnchanged(old,next));
+        for (auto member : {&DisplayCountersV1::held, &DisplayCountersV1::repeated,
+                &DisplayCountersV1::discarded, &DisplayCountersV1::gaps}) {
+            auto changed=next;
+            ++(changed.*member);
+            Assert::IsFalse(DisplayEventsUnchanged(old,changed));
+        }
+    }
+
     TEST_METHOD(DisplayDelayUsesSelectedCaptureAndActualScanoutAcrossClockDomains)
     {
         Meter m;

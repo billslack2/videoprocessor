@@ -2,7 +2,7 @@
 
 #include "AlphaCadenceCorrectionPolicy.h"
 #include "PassiveDisplayStatistics.h"
-#include <PresentationConfig.h>
+#include <PresentationRates.h>
 #include <cmath>
 
 // Experimental scene correction. Owns no video or clocks. Observe the age of a displayed
@@ -34,8 +34,7 @@ public:
     bool Recheck(const Sample& s, int64_t now, double captureHz, double displayHz) {
         // A repeat reserves the following slot. Both clocks may have switched
         // together since the cut, even before a new observer sample arrives.
-        if (!PresentationConfig::MatchedCaptureRate(captureHz, displayHz) ||
-            !PresentationConfig::MatchedSourceRate(referenceHz, displayHz)) {
+        if (!PresentationConfig::SameCaptureMode(captureHz, displayHz, referenceHz)) {
             Reset();
             return false;
         }
@@ -44,15 +43,15 @@ public:
         const auto& c = s.counts;
         const auto& f = s.frame;
         const bool eligible = pending != AlphaCadenceAction::None && s.frequency > 0 &&
-            c.fresh && !c.error && c.cutoff == counts.cutoff && c.gaps == counts.gaps &&
-            c.held == counts.held && c.discarded == counts.discarded && c.repeated == counts.repeated &&
-            f.screen >= lastScreen && f.screen <= now && now - f.screen <= s.frequency / 2 &&
-            f.source >= lastObserved && f.generation == actedGeneration && f.epoch == actedEpoch &&
-            f.viewport == viewport && f.revision == revision && f.chain == chain && f.mode == mode &&
-            f.totalMs > 0 && f.totalMs < 500 && f.leadMs >= 0;
+            c.fresh && !c.error && c.cutoff == counts.cutoff &&
+            DisplayEventsUnchanged(counts, c) &&
+            f.screen >= lastScreen && f.Recent(now, s.frequency / 2) &&
+            f.source >= lastObserved && f.mode == mode &&
+            f.MatchesOutput(actedGeneration, actedEpoch, revision, viewport, chain) &&
+            ValidDelay(f);
         const double residual = (base - f.totalMs) * static_cast<int>(pending);
-        if (eligible && residual >= 0.65 * actedPeriod && residual <= 3.5 * actedPeriod &&
-            (pending != AlphaCadenceAction::Drop || f.leadMs >= 1.25 * actedPeriod)) return true;
+        if (eligible && WithinCorrectionRange(residual, actedPeriod) &&
+            (pending != AlphaCadenceAction::Drop || f.leadMs >= MinimumDropLead(actedPeriod))) return true;
         // No submission took place. Do not lock out the session or let the
         // same cut retry. Only fresh post-event measurements can arm a new cut.
         pending = AlphaCadenceAction::None;
@@ -118,12 +117,10 @@ public:
             streak = 0;
             quietUntil = ctx.now + 3 * s.frequency;
         }
-        if (!c.fresh || c.error || !c.intervals || c.cutoff <= 0 || s.frequency <= 0 || !f.screen ||
-            f.generation != ctx.generation || f.epoch != i.presentationGeneration ||
-            f.viewport != viewport || f.revision != revision || f.chain != chain ||
+        if (!c.fresh || c.error || !c.intervals || c.cutoff <= 0 || s.frequency <= 0 ||
+            !f.MatchesOutput(ctx.generation, i.presentationGeneration, revision, viewport, chain) ||
             !f.mode || !f.source || f.source >= i.sourceSequence ||
-            f.screen <= c.cutoff || f.screen > ctx.now || ctx.now - f.screen > s.frequency ||
-            !(f.totalMs > 0 && f.totalMs < 500) || !(f.leadMs >= 0)) {
+            f.screen <= c.cutoff || !f.Recent(ctx.now, s.frequency) || !ValidDelay(f)) {
             streak = 0;
             return d;
         }
@@ -183,7 +180,7 @@ public:
                 const bool normal = i.queueDepth == reserve;
                 const bool excess = i.queueDepth == reserve + 1 &&
                     i.oldestQueuedAgeMs >= (reserve - 0.25) * period &&
-                    f.totalMs > (reserve + 2.0) * period && f.leadMs > 1.25 * period;
+                    f.totalMs > (reserve + 2.0) * period && f.leadMs > MinimumDropLead(period);
                 if (!normal && !excess) {
                     learn = 0;
                     return d;
@@ -230,7 +227,7 @@ public:
         // a cut arrives in either direction. Keep the same plausibility bound
         // for both. Each step still needs its own fresh cut and verification.
         const double drift = std::abs(phase);
-        if (locked || ctx.now < quietUntil || drift < 0.65 || drift > 3.5 || natural) {
+        if (locked || ctx.now < quietUntil || !WithinCorrectionRange(drift, 1.0) || natural) {
             streak = 0;
             return d;
         }
@@ -241,13 +238,13 @@ public:
             if (streak < 3) ++streak;
         }
         if (streak < 3 || candidate != direction || !ctx.readyNext || c.displayed < 10 ||
-            ctx.now - f.screen > s.frequency / 2) return d;
+            !f.Recent(ctx.now, s.frequency / 2)) return d;
         d.due = d.planned = true;
         d.predictedAction = direction;
         d.blockReason = AlphaCadenceBlockReason::WaitingForFreshScene;
         if (!cut) return d;
         if (direction == AlphaCadenceAction::Drop &&
-            (i.queueDepth < reserve || f.leadMs < 1.25 * period)) {
+            (i.queueDepth < reserve || f.leadMs < MinimumDropLead(period))) {
             d.blockReason = AlphaCadenceBlockReason::DropPresentationDebtMissing;
             return d;
         }
@@ -277,6 +274,16 @@ public:
         return d;
     }
 private:
+    static bool ValidDelay(const PassiveDisplayStatistics::DisplayDelay& f) {
+        return f.totalMs > 0 && f.totalMs < 500 && f.leadMs >= 0;
+    }
+    // Evaluation has already normalized the absolute drift to refreshes.
+    // Recheck uses a signed residual in ms, so a reversal must fail here.
+    static bool WithinCorrectionRange(double change, double period) {
+        return change >= 0.65 * period && change <= 3.5 * period;
+    }
+    static double MinimumDropLead(double period) { return 1.25 * period; }
+
     double referenceHz = 0;
     uint64_t generation = 0, revision = 0, viewport = 0, lastInput = 0, lastCut = 0;
     uint64_t actedGeneration = 0, actedEpoch = 0;

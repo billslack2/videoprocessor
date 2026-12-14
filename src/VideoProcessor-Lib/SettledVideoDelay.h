@@ -1,5 +1,6 @@
 #pragma once
 #include "PlaybackCounters.h"
+#include "PresentationRates.h"
 #include <cmath>
 
 // UI timer only. Every vote is an actual, source-correlated display report.
@@ -23,8 +24,7 @@ public:
         }
         if (votes && (!SameOutput(s) || s.screen < last.screen || s.source < last.source ||
             s.screen - last.screen > 3 * s.frequency ||
-            s.counts.gaps != last.counts.gaps || s.counts.discarded != last.counts.discarded ||
-            s.counts.held != last.counts.held || s.counts.repeated != last.counts.repeated ||
+            !DisplayEventsUnchanged(last.counts, s.counts) ||
             s.counts.intervals < last.counts.intervals))
             votes = 0;
         if (votes && (s.screen == last.screen || s.source == last.source)) return 0;
@@ -51,7 +51,7 @@ private:
         return last.generation == s.generation && last.epoch == s.epoch &&
             last.revision == s.revision && last.viewport == s.viewport &&
             last.chain == s.chain && last.monitor == s.monitor && last.mode == s.mode &&
-            last.frequency == s.frequency && std::abs(last.hz - s.hz) <= s.hz * 0.0002;
+            last.frequency == s.frequency && PresentationConfig::MatchedSourceRate(s.hz, last.hz);
     }
     ObservedVideoDelayV1 last{};
     int64_t ticket=0, first=0;

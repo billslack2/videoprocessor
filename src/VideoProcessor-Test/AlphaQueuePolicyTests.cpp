@@ -3,6 +3,7 @@
 
 #include <vprenderer/AlphaQueuePolicy.h>
 #include <vprenderer/PlaybackPreparation.h>
+#include <PresentationRates.h>
 #include <vprenderer/DxgiFlipQueue.h>
 #include <vprenderer/D3D11PlanarStage.h>
 #include <vprenderer/AlphaRecoveryHistory.h>
@@ -41,41 +42,33 @@ namespace Tests
         {
             const auto p=PlaybackPreparation::Read([](const char*) { return '\0'; });
             Assert::IsTrue(p.asyncUpload && p.settleQueue && p.cropHandoff);
-            Assert::IsFalse(p.overlapStartup);
-            Assert::AreEqual(0u,p.earlyDepth);
-            const auto stock=AlphaQueuePolicy::StartupStockForPreview(4,4,3,8,4,p.overlapStartup);
+            const auto stock=AlphaQueuePolicy::StartupStock(4,4,3,8);
             Assert::AreEqual(size_t(7),stock);
             Assert::AreEqual(size_t(5),AlphaQueuePolicy::AdmissionDepth(4,8,3,p.settleQueue));
         }
 
-        TEST_METHOD(PlaybackOverridesKeepIndependentOptOutAndLegacyExperiments)
+        TEST_METHOD(RecoveryMarginCannotEnableMatchedOutputPolicies)
         {
-            const auto options=[](char upload, char settle, char crop, char early, char overlap) {
-                return PlaybackPreparation::Read([=](const char* name) {
-                    if (!strcmp(name,"VP_ASYNC_PLANAR_UPLOAD")) return upload;
-                    if (!strcmp(name,"VP_TRIAL_QUEUE_SETTLE")) return settle;
-                    if (!strcmp(name,"VP_TRIAL_CROP_HANDOFF")) return crop;
-                    if (!strcmp(name,"VP_EARLY_UPLOAD_FRAMES")) return early;
-                    if (!strcmp(name,"VP_TRIAL_STARTUP_OVERLAP")) return overlap;
+            const double ntsc=60000.0/1001;
+            Assert::IsTrue(AlphaQueuePolicy::MatchedFlipSlot(true,true,ntsc,60.0));
+            Assert::IsFalse(PresentationConfig::MatchedSourceRate(ntsc,60.0));
+            Assert::IsFalse(PresentationConfig::SameCaptureMode(ntsc,60.0,60.0));
+        }
+
+        TEST_METHOD(PlaybackPreparationOnlyReadsSupportedOptOuts)
+        {
+            for (unsigned flags=0; flags<8; ++flags) {
+                const auto p=PlaybackPreparation::Read([flags](const char* name) {
+                    if (!strcmp(name,"VP_ASYNC_PLANAR_UPLOAD")) return flags & 1 ? '0' : '1';
+                    if (!strcmp(name,"VP_TRIAL_QUEUE_SETTLE")) return flags & 2 ? '0' : '1';
+                    if (!strcmp(name,"VP_TRIAL_CROP_HANDOFF")) return flags & 4 ? '0' : '1';
                     Assert::Fail(L"Unexpected playback switch");
                     return char(0);
                 });
-            };
-            auto p=options('0','1',0,0,0);
-            Assert::IsTrue(!p.asyncUpload && !p.settleQueue && p.cropHandoff);
-            p=options(0,'0',0,0,0);
-            Assert::IsTrue(p.asyncUpload && !p.settleQueue && p.cropHandoff && !p.overlapStartup);
-            p=options(0,0,'0',0,0);
-            Assert::IsTrue(p.asyncUpload && p.settleQueue && !p.cropHandoff);
-            for (char depth : {'1','2'}) {
-                p=options('1','1','1',depth,0);
-                Assert::IsTrue(!p.asyncUpload && !p.settleQueue && p.cropHandoff);
-                Assert::AreEqual(unsigned(depth-'0'),p.earlyDepth);
+                Assert::IsTrue(p.asyncUpload == !(flags & 1));
+                Assert::IsTrue(p.settleQueue == !(flags & 3));
+                Assert::IsTrue(p.cropHandoff == !(flags & 4));
             }
-            p=options(0,0,0,0,'1');
-            Assert::IsTrue(p.overlapStartup && !p.settleQueue);
-            p=options('1','1','1','0','1');
-            Assert::IsTrue(!p.overlapStartup && p.settleQueue && p.asyncUpload && p.cropHandoff);
         }
 
         TEST_METHOD(PlanarDrawRetryIsSingleUseAndRequiresTheExactCurrentPayload)
@@ -669,28 +662,23 @@ namespace Tests
 			Assert::AreEqual<int64_t>(0,clock.DeadlineNs(2,2,66677,0,1070000000,60,0,false));
 		}
 
-        TEST_METHOD(StartupOverlapKeepsConfiguredPrerollAndFirstPreview)
+        TEST_METHOD(AdmissionSettlementAndRecoveryRespectTheSameHardwareCapacity)
         {
             using namespace AlphaQueuePolicy;
-            Assert::AreEqual<size_t>(7, StartupStockForPreview(4,4,3,8,4,false));
-            Assert::AreEqual<size_t>(6, StartupStockForPreview(4,4,3,8,4,true));
-            Assert::AreEqual<size_t>(7, StartupStockForPreview(4,4,3,8,6,true));
-            Assert::AreEqual<size_t>(6, StartupStockForPreview(4,4,3,6,4,true));
-            Assert::AreEqual<size_t>(5, StartupStockForPreview(4,4,1,8,0,true));
-            Assert::AreEqual<size_t>(4, StartupStockForPreview(4,4,0,8,0,true));
-            for (size_t depth=0;depth<=8;++depth) for (size_t cap=1;cap<=16;++cap)
-            for (size_t preroll=0;preroll<=8;++preroll) for (size_t future=0;future<=8;++future) {
-                const auto base=StartupStock(4,preroll,depth,cap);
-                const auto trial=StartupStockForPreview(4,preroll,depth,cap,future,true);
-                Assert::AreEqual(base,StartupStockForPreview(4,preroll,depth,cap,future,false));
-                Assert::IsTrue(trial<=cap && trial<=base && base-trial<=1);
-                if (trial!=base) {
-                    Assert::IsTrue(trial>=4 && trial>=preroll && trial>future && depth>=2);
-                    Assert::IsTrue(base>=preroll+depth && base>=4+depth);
-                    Assert::IsFalse(CanDequeuePrepared(trial-1,trial,true,true,true,false));
-                    Assert::IsTrue(CanDequeuePrepared(trial,trial,true,true,true,false));
-                }
+            for (size_t reserve=1;reserve<=10;++reserve)
+            for (size_t slots=0;slots<=8;++slots)
+            for (size_t capacity=1;capacity<=16;++capacity) {
+                const bool fits = reserve>=2 && slots>=2 && reserve+slots<=capacity;
+                Assert::IsTrue(CanMaintainReserve(reserve,slots,capacity)==fits);
+                Assert::AreEqual(reserve+size_t(fits),AdmissionDepth(reserve,capacity,slots,true));
+                ReserveSettlement settlement;
+                settlement.Begin(reserve,slots,capacity);
+                Assert::IsTrue(bool(settlement.remaining)==fits);
+                Assert::AreEqual<size_t>(fits ? 1 : 2,RecoveryWithReserve(2,reserve+2,reserve,capacity,slots));
+                Assert::IsTrue(FreshStartEligible(reserve,reserve,slots,capacity,reserve,60,true)==
+                    (fits && slots==3));
             }
+            Assert::IsFalse(CanMaintainReserve((std::numeric_limits<size_t>::max)(),3,8));
         }
 
         TEST_METHOD(StartupTimeoutAccountsOnlyOneSuccessfulUncreditedSubmission)

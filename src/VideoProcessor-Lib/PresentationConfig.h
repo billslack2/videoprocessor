@@ -1,7 +1,7 @@
 #pragma once
 #include "ConfigFile.h"
 #include "ConfigSchema.h"
-#include <cmath>
+#include "PresentationRates.h"
 
 // Device-wide DXGI pending-present cap, independent of the capture FIFO.
 namespace PresentationConfig
@@ -72,20 +72,6 @@ namespace PresentationConfig
             !ConfigSchema::Integer("presentation_queue_depth", 1, MaximumDepth).validator(value))
             return DefaultDepth;
         return std::stoi(value);
-    }
-    // Allow normal oscillator/measurement error while distinguishing 60 from
-    // 60000/1001. This selects a presentation mode; it never adjusts a rate.
-    inline bool MatchedSourceRate(double sourceHz, double displayHz)
-    {
-        constexpr double maxRelativeError = 200.0e-6;
-        return std::isfinite(sourceHz) && sourceHz > 0.0 && std::isfinite(displayHz) &&
-            std::abs(displayHz - sourceHz) <= sourceHz * maxRelativeError;
-    }
-    inline bool MatchedCaptureRate(double captureHz, double displayHz)
-    {
-        return captureHz >= 10.0 && captureHz <= 240.0 &&
-            displayHz >= 10.0 && displayHz <= 500.0 &&
-            MatchedSourceRate(captureHz, displayHz);
     }
     inline bool UseRepeatCadence(bool requested, bool temporalActive, double sourceHz, double displayHz)
     {

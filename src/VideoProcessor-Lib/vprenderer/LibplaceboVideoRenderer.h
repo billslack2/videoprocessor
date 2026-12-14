@@ -230,7 +230,6 @@ private:
     bool PlanarTransferEligible() const;
     void SnapshotPlanarTransferLocked(TransferSnapshot& snapshot);
     bool AdvancePlanarTransfer(TransferSnapshot& snapshot, bool afterSlot);
-    bool PrepareEarlyPlanarUpload(double remainingMs);
     struct CaptureHandoff {
         uint64_t generation = 0, epoch = 0;
         size_t reserve = 0;

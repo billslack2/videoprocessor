@@ -25,9 +25,9 @@ public:
     struct StartupCredit
     {
         bool owed = false;
-        void Submitted(bool trial, bool timeout, HRESULT result)
+        void Submitted(bool reconcile, bool timeout, HRESULT result)
         {
-            owed = trial && timeout && result == S_OK;
+            owed = reconcile && timeout && result == S_OK;
         }
         bool Consume(DWORD result)
         {
@@ -146,7 +146,7 @@ public:
         return Same(lease) && !reserved && startupCredit.Consume(result);
     }
 
-    HRESULT Present(IDXGISwapChain* chain, bool startupTrial = false)
+    HRESULT Present(IDXGISwapChain* chain, bool reconcileStartupCredit = false)
     {
         const bool async = HasCredit();
         const bool timedOut = reserved && TimedOut();
@@ -161,7 +161,7 @@ public:
             ++busyRetries;
             hr = chain->Present(1, 0);
         }
-        startupCredit.Submitted(startupTrial && Active(), timedOut, hr);
+        startupCredit.Submitted(reconcileStartupCredit && Active(), timedOut, hr);
         return hr;
     }
 

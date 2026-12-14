@@ -23,7 +23,22 @@ struct DisplayDelay
     int64_t swapEnd = 0, screen = 0;
     double leadMs = 0, totalMs = 0;
     uint32_t mode = 0;
+
+    // A sample belongs to exactly one output lifetime. Callers additionally
+    // decide which modes, source range and age are appropriate for their use.
+    bool MatchesOutput(uint64_t sourceGeneration, uint64_t outputEpoch,
+        uint64_t outputRevision, uint64_t viewportSerial, uintptr_t swapchain) const
+    {
+        return generation == sourceGeneration && epoch == outputEpoch &&
+            revision == outputRevision && viewport == viewportSerial && chain == swapchain;
+    }
+
+    bool Recent(int64_t now, int64_t maxAge) const
+    {
+        return screen > 0 && screen <= now && now - screen <= maxAge;
+    }
 };
+
 struct OutputIntent
 {
     uintptr_t swapchain;

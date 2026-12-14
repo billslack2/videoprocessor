@@ -620,6 +620,20 @@ namespace Tests
                 Assert::IsFalse(a.Take());
             }
         }
+        TEST_METHOD(MatchedClocksMustAlsoMatchTheRecordedDelayRate) {
+            using PresentationConfig::SameCaptureMode;
+            for (double hz : {24000.0/1001,24.0,25.0,30000.0/1001,30.0,48.0,50.0,
+                    60000.0/1001,60.0,100.0,120.0,144.0,240.0}) {
+                Assert::IsTrue(SameCaptureMode(hz,hz*1.00019,hz));
+                Assert::IsFalse(SameCaptureMode(hz,hz*1.00021,hz));
+                Assert::IsFalse(SameCaptureMode(hz,hz,hz*1.001));
+                Assert::IsFalse(SameCaptureMode(hz,hz,0));
+            }
+            Assert::IsFalse(SameCaptureMode(60,60,60000.0/1001));
+            Assert::IsFalse(SameCaptureMode(24,24,24000.0/1001));
+            Assert::IsFalse(SameCaptureMode(9,9,9));
+            Assert::IsFalse(SameCaptureMode(241,241,241));
+        }
         TEST_METHOD(StartupFlipRateSwitchInvalidatesPendingAndVerification) {
             Feed a;
             a.Request();
@@ -636,7 +650,7 @@ namespace Tests
             Assert::IsTrue(c.Step()==Result::Inconclusive);
         }
         TEST_METHOD(DelayActionsRequireFreshStableDistinctObservationsOnOneOutput) {
-            for (int change=0; change<11; ++change) {
+            for (int change=0; change<14; ++change) {
                 SettledVideoDelay window;
                 ObservedVideoDelayV1 s{};
                 s.counts.cutoff=1000; s.counts.fresh=true; s.counts.intervals=32;
@@ -660,6 +674,9 @@ namespace Tests
                 case 8: ++s.revision; break;
                 case 9: s.hz=24; break;
                 case 10: s.screen+=3000; break;
+                case 11: ++s.counts.held; break;
+                case 12: ++s.counts.repeated; break;
+                case 13: ++s.counts.discarded; break;
                 }
                 Assert::AreEqual(0,next());
                 const int expected=int(s.totalMs);

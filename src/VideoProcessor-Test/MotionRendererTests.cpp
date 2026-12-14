@@ -7,7 +7,7 @@
 #include <vprenderer/DisplayVsyncClock.h>
 #include <vprenderer/InputAnalysisCadence.h>
 #include <vprenderer/SourceUploadBatch.h>
-#include <vprenderer/EarlyPlanarUploads.h>
+#include <vprenderer/PlanarUpload.h>
 #include <vprenderer/PresentationAnalysisBudget.h>
 #include <vprenderer/AnalysisPerformanceWindow.h>
 #include <vprenderer/OptionalAnalysisWorker.h>
@@ -2756,47 +2756,32 @@ TEST_CLASS(MotionRendererTests){public:
 namespace VideoProcessorTest {
 TEST_CLASS(SourceUploadBatchTests) {
 public:
-    TEST_METHOD(EarlyPlanarPairPreservesTwoDistinctSourcesThroughReuseAndReset) {
+    TEST_METHOD(DirectPlanarFallbackUploadsCurrentPixelsAcrossP010AndP210Changes) {
         GpuFixture g;
         const auto gpu = g.device->gpu;
-        EarlyPlanarUploads cache;
-        ActivePictureFrameIdentity a{}, b{}, c{};
-        a.transportGeneration = b.transportGeneration = c.transportGeneration = 1;
-        a.acceptedSequence = 1; b.acceptedSequence = 2; c.acceptedSequence = 3;
-        std::vector<uint16_t> luma(64*64, 900u << 6), uv(64*64, 512u << 6);
-        const auto* y = reinterpret_cast<const uint8_t*>(luma.data());
-        const auto* chroma = reinterpret_cast<const uint8_t*>(uv.data());
-        Assert::IsTrue(cache.Prepare(gpu, a, nullptr, 64, 64, 32, y, chroma));
-        const auto* head = cache.Match(a, 64, 64, 32);
-        Assert::IsNotNull(head);
-        std::fill(luma.begin(), luma.end(), 257u << 4);
-        Assert::IsTrue(cache.Prepare(gpu, b, head, 64, 64, 64, y, chroma));
-        const auto* second = cache.Match(b, 64, 64, 64);
-        Assert::IsNotNull(second);
-        auto readGray = [&](const EarlyPlanarUploads::Entry* e) {
+        std::vector<uint16_t> luma(64*64), uv(64*64, 512u << 6);
+        pl_tex textures[2]{};
+        auto readGray = [&](int level, int chromaHeight) {
+            std::fill(luma.begin(), luma.end(), static_cast<uint16_t>(level << 6));
             pl_frame image = g.input;
             image.num_planes = 2;
             image.repr = pl_color_repr_hdtv;
-            image.planes[0] = e->planes[0]; image.planes[1] = e->planes[1];
+            Assert::IsTrue(UploadPlanarSource(gpu, 64, 64, chromaHeight,
+                reinterpret_cast<const uint8_t*>(luma.data()),
+                reinterpret_cast<const uint8_t*>(uv.data()), textures, image.planes));
+            Assert::AreEqual(chromaHeight, image.planes[1].texture->params.h);
             Assert::IsTrue(pl_render_image(g.renderer, &image, &g.output, &pl_render_default_params));
             std::vector<uint8_t> pixels(64*64*4);
             pl_tex_transfer_params read{}; read.tex = g.target; read.ptr = pixels.data();
             Assert::IsTrue(pl_tex_download(gpu, &read));
             return pixels[0];
         };
-        Assert::IsTrue(readGray(second) < 40);
-        Assert::IsTrue(readGray(head) > 200);
-        Assert::IsNull(cache.Match(b, 64, 64, 32));
-        auto changed = b; ++changed.transportGeneration;
-        Assert::IsNull(cache.Find(changed));
-        changed = b; ++changed.viewportGeneration;
-        Assert::IsNull(cache.Find(changed));
-        Assert::IsTrue(cache.Prepare(gpu, c, second, 64, 64, 32, y, chroma));
-        Assert::IsNull(cache.Find(a));
-        Assert::IsTrue(cache.Find(b) == second);
-        cache.Clear(gpu);
-        Assert::IsNull(cache.Find(b));
-        Assert::IsNull(cache.Find(c));
+        const auto bright = readGray(900, 32);
+        const auto dark = readGray(64, 64);
+        const auto restored = readGray(900, 32);
+        const auto replaced = readGray(64, 32);
+        for (auto& texture : textures) pl_tex_destroy(gpu, &texture);
+        Assert::IsTrue(bright > 200 && dark < 40 && restored == bright && replaced == dark);
     }
     TEST_METHOD(RepeatReusesOnlyPlanesAndPreservesPerOutputMetadata) {
         GpuFixture g;g.Upload(97);

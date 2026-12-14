@@ -140,8 +140,9 @@ namespace AlphaQueuePolicy
 	// The display clock separately decides whether a source timestamp is due.
 	inline bool MatchedFlipSlot(bool slot, bool progressive, double sourceHz, double displayHz)
 	{
-		// Preserve the previous 0.12 Hz at 60 Hz as a relative margin.
-		// This only selects one-to-one vs conversion, never the source rate.
+		// Broader than the 200 ppm mode check. This 0.12 Hz at 60 Hz
+		// allowance only protects an existing credit or a ready queue head.
+		// It cannot enable a repeat clock, scene correction or startup repair.
 		return slot && CaptureFlipSource(progressive, sourceHz) &&
 			std::isfinite(displayHz) && std::abs(displayHz-sourceHz) <= sourceHz * 0.002;
 	}
@@ -156,17 +157,11 @@ namespace AlphaQueuePolicy
 		return reserve + std::min(flipDepth, HardCapacity(capacity) - reserve);
 	}
 
-    // Optional matched-input trial. Start one capture earlier only when both
-    // stages fit, leaving the configured preroll, target and first preview
-    // intact. This never trims an existing queue or changes steady admission.
-    inline size_t StartupStockForPreview(size_t steady, size_t preroll, size_t flipDepth,
-        size_t capacity, size_t lookahead, bool overlap)
+    // These policies require enough room for the future source reserve and
+    // every hardware slot. Test before subtracting to avoid unsigned wrap.
+    inline bool CanMaintainReserve(size_t reserve, size_t slots, size_t capacity)
     {
-        const size_t stock=StartupStock(steady,preroll,flipDepth,capacity);
-        if (!overlap || flipDepth<2 || stock<=flipDepth ||
-            stock-flipDepth<(std::max)(NormalizeDesiredDepth(steady),preroll) ||
-            lookahead>=stock-1) return stock;
-        return stock-1;
+        return reserve >= 2 && slots >= 2 && reserve < capacity && slots <= capacity - reserve;
     }
 
     // Only the matched, progressive 60 Hz worker path uses this policy.
@@ -176,8 +171,8 @@ namespace AlphaQueuePolicy
         size_t capacity, size_t lookahead, double sourceHz, bool settledPath)
     {
         return settledPath && sourceHz >= 59.9 && sourceHz <= 60.1 &&
-            slots == 3 && reserve >= 2 && preroll <= reserve &&
-            lookahead <= reserve && reserve < capacity && capacity - reserve >= slots;
+            slots == 3 && CanMaintainReserve(reserve, slots, capacity) &&
+            preroll <= reserve && lookahead <= reserve;
     }
 
     // The initial Present on a new swapchain consumes a refresh during
@@ -219,13 +214,12 @@ namespace AlphaQueuePolicy
     }
 
     // The ordinary threshold includes the picture about to be removed.
-    // On the matched async trial, protect the requested count of FUTURE
+    // On matched asynchronous playback, protect the requested count of future
     // sources. The existing capture notification releases the queue, with
     // no timer, resampling, or additional capacity.
     inline size_t AdmissionDepth(size_t reserve, size_t capacity, size_t slots, bool matched)
     {
-        return matched && reserve >= 2 && slots >= 2 && reserve < capacity &&
-            slots <= capacity - reserve ? reserve + 1 : reserve;
+        return matched && CanMaintainReserve(reserve, slots, capacity) ? reserve + 1 : reserve;
     }
 
     // Only at a real transition. Count sources left AFTER dequeue, not the
@@ -242,7 +236,7 @@ namespace AlphaQueuePolicy
         void Begin(size_t reserve, size_t slots, size_t capacity)
         {
             *this = {};
-            if (reserve < 2 || slots < 2 || reserve >= capacity || slots > capacity - reserve)
+            if (!CanMaintainReserve(reserve, slots, capacity))
                 return;
             target = reserve;
             remaining = 24;
@@ -279,8 +273,8 @@ namespace AlphaQueuePolicy
     inline size_t RecoveryWithReserve(size_t retire, size_t queued, size_t reserve,
         size_t capacity, size_t slots)
     {
-        if (retire < 2 || retire > queued || slots < 2 || reserve < 2 ||
-            reserve >= capacity || slots > capacity - reserve) return retire;
+        if (retire < 2 || retire > queued || !CanMaintainReserve(reserve, slots, capacity))
+            return retire;
         return queued - retire <= reserve + 2 && queued - retire + 1 < capacity
             ? retire - 1 : retire;
     }
