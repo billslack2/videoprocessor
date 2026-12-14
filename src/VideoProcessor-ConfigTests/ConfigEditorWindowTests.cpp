@@ -4276,20 +4276,12 @@ void testQueueUnitsAndLutControlsUseConsistentRows()
             scroll->ensureWidgetVisible(queueDepth);
             break;
         }
-    const auto laidOut = [&]() {
-        return queueDepth->isVisible() && queueUnit->isVisible() &&
-            queueUnit->mapTo(&window, QPoint()).x() >=
-            queueDepth->mapTo(&window, QPoint(queueDepth->width(), 0)).x();
-    };
-    QElapsedTimer timeout;
-    timeout.start();
-    do {
-        QApplication::processEvents();
-        queueDepth->parentWidget()->layout()->activate();
-        if (laidOut()) break;
-        QThread::msleep(5);
-    } while (timeout.elapsed() < 2000);
-    require(laidOut(), "Queue unit label is not aligned beside its bounded value input");
+    QCoreApplication::processEvents();
+    require(queueDepth->isVisible() && queueUnit->isVisible(),
+        "Expand Queue Advanced before measuring the value and unit row");
+    require(queueUnit->mapTo(&window, QPoint()).x() >=
+        queueDepth->mapTo(&window, QPoint(queueDepth->width(), 0)).x(),
+        "Queue unit label is not aligned beside its bounded value input");
     const auto images = qEnvironmentVariable("VP_CONFIG_REVIEW_IMAGES");
     if (!images.isEmpty())
         require(window.grab().save(QDir(images).filePath("queue-startup.png")), "Cannot capture Queue controls");
@@ -9046,7 +9038,10 @@ int main(int argc, char** argv)
         QStringLiteral("--test"))
         testNameFilter = QString::fromLocal8Bit(argv[2]);
     QApplication application(argc, argv);
-    if (!qEnvironmentVariable("VP_CONFIG_REVIEW_IMAGES").isEmpty())
+    // The offscreen plugin may not discover the system font directory.
+    // Use Config's actual theme font whether or not a screenshot is requested.
+    if (QApplication::platformName() == QStringLiteral("offscreen") ||
+        !qEnvironmentVariable("VP_CONFIG_REVIEW_IMAGES").isEmpty())
         QFontDatabase::addApplicationFont(QStringLiteral("C:/Windows/Fonts/segoeui.ttf"));
     QApplication::setStyle(VpTheme::CreateStyle());
     application.setStyleSheet(VpTheme::StyleSheet());
