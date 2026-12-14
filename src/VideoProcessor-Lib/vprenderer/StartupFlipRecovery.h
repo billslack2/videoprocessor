@@ -2,6 +2,7 @@
 #include "PassiveDisplayStatistics.h"
 #include <PresentationRates.h>
 #include <cmath>
+#include <algorithm>
 #include <cstddef>
 
 // A bounded startup check, not a playback clock. One ticket is issued at the
@@ -42,11 +43,12 @@ public:
         int width = 0, height = 0;
         const char* reason = nullptr;
         int64_t signalUntil = 0;
-        // A recent at-target sample captures where HDMI arrivals land
-        // within a refresh. Never borrow it across an output or rate change.
+        // The last wait before a depth change can already be late. Use
+        // the median of three consecutive at-target ages on this output.
         Output baseline{};
-        double baselineHz = 0, baselineAge = 0;
+        double baselineHz = 0, ages[3]{};
         uint64_t baselineSource = 0;
+        unsigned baselineCount = 0;
 
     public:
         void Surface(const Output& o, int w, int h, int64_t now, int64_t ticks)
@@ -75,6 +77,7 @@ public:
             if (input > signal) {
                 signal = input;
                 baselineSource = 0;
+                baselineCount = 0;
                 Begin("signal_start",now,ticks);
                 signalUntil = now + 5 * ticks;
             }
@@ -90,7 +93,7 @@ public:
         // A prime or stall repair can precede fullscreen reveal. Discard
         // its evidence and late mode notifications without losing the rest
         // of the signal window. Only an early repair spends that window.
-        void Recovered(int64_t now) { closed = now; baselineSource = 0; ClearEvidence(); }
+        void Recovered(int64_t now) { closed = now; baselineSource = 0; baselineCount = 0; ClearEvidence(); }
         void Complete(int64_t now) { first = signalUntil = 0; Recovered(now); }
 
         // A delayed notification can arrive after the source queue grew.
@@ -99,10 +102,17 @@ public:
         {
             const double age = oldestMs * hz / 1000.0;
             if (o.reserve < 2 || !(age >= o.reserve - 1.0 && age <= o.reserve)) return;
-            baseline = o;
+            if (!baselineCount || source != baselineSource+1 || !baseline.Same(o) ||
+                !PresentationConfig::MatchedSourceRate(baselineHz,hz)) {
+                baseline = o;
+                baselineHz = hz;
+                baselineCount = 0;
+            }
             baselineSource = source;
-            baselineHz = hz;
-            baselineAge = age;
+            ages[0] = ages[1];
+            ages[1] = ages[2];
+            ages[2] = age;
+            if (baselineCount < 3) ++baselineCount;
         }
 
         // A full extra frame can land at 4.45 periods instead of 4.95.
@@ -125,9 +135,11 @@ public:
             }
             lastSource = source;
             const double age = oldestMs * hz / 1000.0;
-            const bool recent = baselineSource && source > baselineSource &&
+            const bool recent = baselineCount == 3 && source > baselineSource &&
                 source - baselineSource <= hz && baseline.Same(o) &&
                 PresentationConfig::MatchedSourceRate(baselineHz,hz);
+            const double baselineAge = (std::max)((std::min)(ages[0],ages[1]),
+                (std::min)(ages[2],(std::max)(ages[0],ages[1])));
             if (recent && age < baselineAge + 0.75) {
                 ClearEvidence();
                 return false;
