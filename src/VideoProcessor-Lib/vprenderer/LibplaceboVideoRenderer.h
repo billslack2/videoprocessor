@@ -327,6 +327,7 @@ private:
 	bool m_stopRequested = false;
 	// Protected by m_queueMutex, including the capture admission boundary.
 	bool m_previewSuspended = false;
+	bool m_previewSurfaceStale = false;
 	uint64_t m_suppressedPreviewFrames = 0;
     std::atomic_bool m_captureMmcss{false};
     std::atomic_bool m_captureMmcssLogged{false};

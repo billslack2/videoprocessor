@@ -25058,6 +25058,7 @@ bool LibplaceboVideoRenderer::SetPreviewSuspended(bool suspended)
 		if (suspended)
 		{
 			m_previewSuspended = true;
+			m_previewSurfaceStale |= m_hasPresentedLiveFrame.load(std::memory_order_acquire);
 			m_hasPresentedLiveFrame.store(false, std::memory_order_release);
 		}
 	}
@@ -25074,6 +25075,8 @@ bool LibplaceboVideoRenderer::SetPreviewSuspended(bool suspended)
 		m_suppressedPreviewFrames = 0;
 		m_previewSuspended = false;
 	}
+	if (!suspended)
+		m_queueChanged.notify_all();
 	DebugLog::Log("VP embedded preview: suspended=%d queued_discarded=%zu omitted_inputs=%llu",
 		suspended ? 1 : 0, suspended ? queued : size_t{0}, omitted);
 	return true;
@@ -28486,10 +28489,37 @@ void LibplaceboVideoRenderer::RenderLoop()
 			m_previewEligibleEvent = nullptr;
 			m_previewWaiting = !alreadyReady;
 			if (!alreadyReady)
-				m_queueChanged.wait(previewLock, [this]() { return m_stopRequested || CanDequeueLocked(); });
+				m_queueChanged.wait(previewLock, [this]() {
+					return m_stopRequested || (!m_previewSuspended && m_previewSurfaceStale) || CanDequeueLocked();
+				});
 			const auto resumed = SteadyClockNowNs();
 			m_previewWaiting = false;
 			if (m_stopRequested) break;
+			// A previously visible child can accumulate another refresh of
+			// BitBlt latency on each restore. Renew only that surface, before
+			// selecting a frame. Capture can prefill while DXGI is working.
+			if (m_previewSurfaceStale)
+			{
+				m_previewSurfaceStale = false;
+				previewLock.unlock();
+				bool restored = false;
+				try
+				{
+					std::lock_guard<std::mutex> renderGuard(m_impl->renderMutex);
+					restored = m_impl->actualOutput.presentationModel != LibplaceboOutput::PresentationModel::BITBLT ||
+						m_impl->RebuildPresentation("embedded preview restore");
+				}
+				catch (...) { restored = false; }
+				if (!restored)
+				{
+					DebugLog::Log("VP embedded preview: surface restore failed, requesting renderer reconstruction");
+					std::lock_guard<std::mutex> guard(m_queueMutex);
+					if (!m_stopRequested)
+						SetState(RendererState::RENDERSTATE_FAILED);
+					break;
+				}
+				continue;
+			}
             if (m_startupPrefillPending) {
                 bool eligible = false;
                 const auto stock = QueueAdmissionDepthLocked(&eligible);
@@ -28755,10 +28785,12 @@ void LibplaceboVideoRenderer::RenderLoop()
 			std::unique_lock<std::mutex> lock(m_queueMutex);
 			m_queueChanged.wait(lock, [this]()
 			{
-				return m_stopRequested || CanDequeueLocked();
+				return m_stopRequested || (!m_previewSuspended && m_previewSurfaceStale) || CanDequeueLocked();
 			});
 			if (m_stopRequested)
 				break;
+			if (m_previewSurfaceStale)
+				continue; // visibility changed during lookahead, renew before dequeue
 			dequeueWaitMs = std::chrono::duration<double, std::milli>(
 				SteadyClock::now() - waitStarted).count();
 			if (m_startupPrefillPending)
