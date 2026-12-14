@@ -52,6 +52,7 @@ public:
         uint64_t busyPairs=0, alternate=0, retries=0, retryOffered=0, beforeSlot=0, afterSlot=0;
         uint64_t lockMiss=0, headBefore=0, headAfter=0, missingHead=0, missingNext=0;
         uint64_t lateAttempts=0, lateOffers=0;
+        uint64_t aheadOffers=0, fallbackOffers=0;
         uint64_t peakGeneration=0, peakSequence=0;
         int64_t peakOffer=0, peakWake=0, peakReady=0;
         uint64_t staleGeneration=0, staleSequence=0;
@@ -145,6 +146,13 @@ public:
     ID3D11Texture2D* Plane(int index) const { return output[index].Get(); }
     bool Resident(const Source& src) const { return resident.Same(src); }
 
+    // Readiness does not issue a copy or change the resident planes. A scene
+    // decision may still be cancelled before the renderer spends its credit.
+    bool Ready(const Source& src) const {
+        return Resident(src) || (pending.Same(src) &&
+            state.load(std::memory_order_acquire)==State::Ready);
+    }
+
     // Render thread only. Issue the head first. If the worker is still
     // writing it, do not let an intervening Ready transition discard it.
     // True requests the next bounded opportunity. A hard failure, an
@@ -169,6 +177,17 @@ public:
         return result==OfferResult::Busy;
     }
 
+    // Only while already waiting for DXGI. The normal slot retry still runs
+    // on a miss. Never replace a different worker job or cross a source gap.
+    bool AdvanceWhileWaiting(const Source& head, const Source& next) {
+        if (!head.owner || !next.owner || !next.sequence || next.generation!=head.generation ||
+            next.sequence!=head.sequence+1 || !pending.Same(head) || !Issue(head)) return false;
+        ++stats.beforeSlot;
+        if (TryOffer(next,"ahead")!=OfferResult::Submitted) return false;
+        ++stats.aheadOffers;
+        return true;
+    }
+
     // Diagnostic only. An unready job can finish between Issue and this
     // lookup. It still missed the current source's consumption point.
     const char* FallbackReason(const Source& src) const {
@@ -189,6 +208,18 @@ public:
             if (ms>stats.latePeakMs) stats.latePeakMs=ms;
             if (accepted) ++stats.lateOffers;
             return accepted;
+        });
+    }
+
+    // After a successful direct upload the late copy of this exact source
+    // can be retired. Do not issue it over the resident planes. TryOffer only
+    // reclaims completed mappings and never waits for an active writer.
+    void FinishFallback(const Source& current, Retry& retry) {
+        if (!pending.Same(current) || state.load(std::memory_order_acquire)!=State::Ready) return;
+        retry.Consume(current,[&](const Source& next) {
+            if (TryOffer(next,"fallback")!=OfferResult::Submitted) return false;
+            ++stats.fallbackOffers;
+            return true;
         });
     }
 

@@ -4651,6 +4651,7 @@ struct LibplaceboVideoRenderer::Impl
 	SceneDetector sceneDetector;
 #if defined(VP_SCENE_CORRECTION)
     SceneCutCorrection sceneCut;
+    uint64_t dropTraceGeneration=0, dropTraceSource=0;
     uintptr_t sceneCutChain = 0;
 #else
 	AlphaCadenceCorrectionPolicy cadenceCorrectionPolicy;
@@ -5211,12 +5212,14 @@ struct LibplaceboVideoRenderer::Impl
             " busy_pairs=%llu alternate_maps=%llu retries=%llu retry_offers=%llu after_slot=%llu"
             " early_lock_miss=%llu head_pending_early=%llu head_pending_slot=%llu missing_head=%llu missing_next=%llu"
             " draw_attempts=%llu draw_offers=%llu draw_peak_ms=%.3f wake_peak_ms=%.3f offer_ready_peak_ms=%.3f ready_issue_peak_ms=%.3f"
+            " ahead_offers=%llu fallback_offers=%llu"
             " peak_job_generation=%llu peak_job_source=%llu peak_offer_qpc=%lld peak_wake_qpc=%lld peak_ready_qpc=%lld suppressed_details=%u",
             s.offered,s.copied,s.beforeSlot,s.stale,s.busy,
             s.mapMiss,s.failures,s.workerPeakMs,transferPeakMs,
             s.busyPairs,s.alternate,s.retries,s.retryOffered,s.afterSlot,
             s.lockMiss,s.headBefore,s.headAfter,s.missingHead,s.missingNext,
             s.lateAttempts,s.lateOffers,s.latePeakMs,s.wakePeakMs,s.readyPeakMs,s.waitPeakMs,
+            s.aheadOffers,s.fallbackOffers,
             s.peakGeneration,s.peakSequence,s.peakOffer,s.peakWake,s.peakReady,suppressedDetails);
         detailCount=suppressedDetails=0;
         s={};
@@ -6380,6 +6383,7 @@ struct LibplaceboVideoRenderer::Impl
 		temporalRenderer.ResetHistoryAfterSourceGap();
 #if defined(VP_SCENE_CORRECTION)
         sceneCut.Reset();
+        dropTraceSource=0;
 #else
         cadenceCorrectionPolicy.Reset(queueGeneration);
 #endif
@@ -13942,7 +13946,7 @@ struct LibplaceboVideoRenderer::Impl
 		size_t queueDepthAfterDequeue,
 		size_t desiredQueueDepth,
 #if defined(VP_SCENE_CORRECTION)
-        bool cutReady, bool cutSpace,
+        bool cutReady, bool cutSpace, const D3D11PlanarStage::Source& cutNext,
 #endif
 		double oldestQueuedAgeMs,
 		const AlphaPreRenderTimings& preRenderTimings,
@@ -14842,9 +14846,22 @@ struct LibplaceboVideoRenderer::Impl
                 displayObserver.TrySample(observation.frame, observation.counts, observation.frequency);
             const double priorBase = sceneCut.Baseline();
             const bool credit = flipQueue.HasCredit() && !flipQueue.Bypassed();
+            bool dropPrepared=false, repeatPrepared=false;
+            if (correctionInput.safeSceneBoundary && correctionInput.enabled && credit && cutReady &&
+                !resizePending.load() && !outputRenegotiationPending.load() &&
+                stagedPlanes.textures[0] && stagedPlanes.textures[1] && convertedPayload) {
+                dropPrepared=transfer.Ready(cutNext);
+                repeatPrepared=transfer.Ready({frameGeneration,sourceSequence,convertedPayload,
+                    convertedPayload->pixels.data(),convertedPayload->pixels.size()});
+            }
             correctionDecision = sceneCut.Evaluate(correctionInput, observation,
                 {frameGeneration, startupReadinessRevision.load(std::memory_order_acquire),
-                 viewportRequestSerial, sceneCutChain, dequeueQpc, credit && cutReady, credit && cutSpace});
+                 viewportRequestSerial, sceneCutChain, dequeueQpc, credit && cutReady, credit && cutSpace,
+                 dropPrepared, repeatPrepared});
+            if (correctionDecision.due && correctionDecision.diagnostic.sceneEventFresh &&
+                correctionDecision.blockReason==AlphaCadenceBlockReason::WaitingForFreshScene)
+                DebugLog::Log("VP scene correction deferred: source=%llu scene=%llu action=%d reason=upload_not_ready",
+                    sourceSequence,sceneResult.eventId,static_cast<int>(correctionDecision.predictedAction));
             if (correctionDecision.action == AlphaCadenceAction::Drop) {
                 SceneCutCorrection::Sample latest{};
                 displayObserver.TrySample(latest.frame,latest.counts,latest.frequency);
@@ -14852,6 +14869,10 @@ struct LibplaceboVideoRenderer::Impl
                     correctionDecision = {};
                     DebugLog::Log("VP scene drop cancelled before retirement: source=%llu",sourceSequence);
                 }
+            }
+            if (correctionDecision.action == AlphaCadenceAction::Drop) {
+                dropTraceGeneration=frameGeneration;
+                dropTraceSource=sourceSequence;
             }
             if (sceneDetectionEnabled && sourceSequence % 300 == 0)
                 DebugLog::Log("VP cut evidence: source=%llu enabled=%d live=%d depth=%zu reserve=%zu oldest_ms=%.3f capture_hz=%.6f target_hz=%.6f observed=%llu fresh=%d ready=%d space=%d credit=%d learn=%u base_ms=%.3f age_ms=%.3f evidence_age_ms=%.3f confirmations=%u",
@@ -15352,6 +15373,11 @@ struct LibplaceboVideoRenderer::Impl
                 frameGpuTiming.EndStage();
                 if (!uploaded) return false;
                 if (earlyDepth) ++earlyDirect;
+                if (transferEligible && lateTransfer.next.owner && !resizePending.load() &&
+                    !outputRenegotiationPending.load() && !displayCadenceRecovery.Pending() &&
+                    !displayCadenceRecovery.Fallback())
+                    transfer.FinishFallback({frameGeneration,sourceSequence,convertedPayload,
+                        convertedPayload->pixels.data(),convertedPayload->pixels.size()},lateTransfer);
             }
             for (int i = 0; i < 2; ++i) {
                 image.planes[i].shift_x = image.planes[i].shift_y = 0.0f;
@@ -22105,6 +22131,14 @@ releaseDriftBaseRetention =
 
             const double livePreparationMs=std::chrono::duration<double,std::milli>(renderStart-renderWorkStarted).count();
 #if defined(VP_SCENE_CORRECTION)
+            if (dropTraceSource && !cadenceRepeat && !repeatedTemporalOutput) {
+                const auto delta=sourceSequence-dropTraceSource;
+                if (dropTraceGeneration==frameGeneration && delta>0 && delta<=2)
+                    DebugLog::Log("VP scene drop follow-up: generation=%llu dropped=%llu source=%llu staged=%d pass=%s reason=%s upload_ms=%.3f prep_ms=%.3f render_ms=%.3f",
+                        frameGeneration,dropTraceSource,sourceSequence,int(transferHit),transferTiming.pass,
+                        transferMiss,sourceUploadCpuLastMs,livePreparationMs,renderMs);
+                if (delta!=1 || dropTraceGeneration!=frameGeneration) dropTraceSource=0;
+            }
             if (cadenceRepeat && !repeatedTemporalOutput)
                 DebugLog::Log("VP scene repeat upload: generation=%llu source=%llu resident=%d upload_ms=%.3f prep_ms=%.3f render_ms=%.3f",
                     frameGeneration,sourceSequence,int(repeatResident),sourceUploadCpuLastMs,livePreparationMs,renderMs);
@@ -27800,6 +27834,21 @@ bool LibplaceboVideoRenderer::WaitForDisplaySlot(
                 continue;
             }
             queue.Complete(pending, result);
+#if defined(VP_SCENE_CORRECTION)
+            // A normal worker offer at slot acquisition is too late for a
+            // drop. Reuse an existing wait timeout only when a drop is near.
+            // Refresh the head under the queue lock, then issue outside it.
+            if (result==WAIT_TIMEOUT && retry && !queue.Bypassed() && queue.Same(pending) &&
+                m_sceneDetectionEnabled.load(std::memory_order_acquire) &&
+                m_impl->sceneCut.PreparingDrop() && PlanarTransferEligible()) {
+                TransferSnapshot ahead{};
+                {
+                    std::unique_lock<std::mutex> guard(m_queueMutex,std::try_to_lock);
+                    if (guard) SnapshotPlanarTransferLocked(ahead);
+                }
+                m_impl->transfer.AdvanceWhileWaiting(ahead.head,ahead.next);
+            }
+#endif
             // Recheck shutdown, generation, and replacement even on success.
             continue;
         }
@@ -28058,7 +28107,6 @@ void LibplaceboVideoRenderer::RenderLoop()
             // The final slot check already owns the queue lock. Use that
             // snapshot instead of racing a second try_lock after release.
             if (!WaitForDisplaySlot(renderGuard,0,&handoff,retryTransfer ? &lateTransfer : nullptr)) break;
-            if (retryTransfer && !AdvancePlanarTransfer(lateTransfer,true)) lateTransfer={};
             preRenderTimings.previewSlotReadyQpc = m_impl->flipQueue.ReadyAt();
             auto& output = *m_impl;
 #if defined(VP_SCENE_CORRECTION)
@@ -28079,6 +28127,11 @@ void LibplaceboVideoRenderer::RenderLoop()
                             copy.cadenceActionId,copy.sourceSequence);
                         copy.frame.SourceBufferRelease();
                         m_frameQueue.pop_front();
+                        // The original slot snapshot saw only the repeat.
+                        // Rebuild the handoff for the new head and its successor.
+                        lateTransfer={};
+                        retryTransfer=PlanarTransferEligible();
+                        if (retryTransfer) SnapshotPlanarTransferLocked(lateTransfer);
                         // The original already advanced the source and the
                         // timeline. Leave this credit for the next real input.
                         output.cadencePendingActionId = 0;
@@ -28087,6 +28140,7 @@ void LibplaceboVideoRenderer::RenderLoop()
                 }
             }
 #endif
+            if (retryTransfer && !AdvancePlanarTransfer(lateTransfer,true)) lateTransfer={};
             output.RecoverDisplayCadenceLocked();
             // In source-driven mode, keep the configured FIFO reserve even if
             // Windows grants several presentation slots in a burst.
@@ -28229,6 +28283,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 		size_t desiredQueueDepth = 1;
 #if defined(VP_SCENE_CORRECTION)
         bool cutReady = false, cutSpace = false;
+        D3D11PlanarStage::Source cutNext{};
 #endif
 		double oldestQueuedAgeMs = 0.0;
 		std::vector<QueuedFrame> activePicturePreviewFrames;
@@ -28722,6 +28777,10 @@ void LibplaceboVideoRenderer::RenderLoop()
                     next.activePictureIdentity.sourceFormatGeneration == activePictureIdentity.sourceFormatGeneration &&
                     !next.cadenceRepeat && !next.frame.IsSourceDiscontinuity() &&
                     !next.conversionFailed && next.converted;
+                if (cutReady && m_sceneDetectionEnabled.load(std::memory_order_acquire)) {
+                    const auto& pixels=next.converted;
+                    cutNext={next.generation,next.sourceSequence,pixels,pixels->pixels.data(),pixels->pixels.size()};
+                }
                 cutSpace = remainingDepth + 1 < m_frameQueueMaxSize;
             }
 #endif
@@ -29186,7 +29245,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 					queueDepthAfterDequeue,
 					desiredQueueDepth,
 #if defined(VP_SCENE_CORRECTION)
-                    cutReady, cutSpace,
+                    cutReady, cutSpace, cutNext,
 #endif
 					oldestQueuedAgeMs,
 					preRenderTimings,

@@ -621,6 +621,44 @@ TEST_CLASS(SceneCutCorrectionTests)
         }
     };
 public:
+    TEST_METHOD(SceneCutNeedsTheCorrectPreparedPayloadAndNeverReplaysAMissedCut) {
+        for (int direction:{1,-1}) {
+            Feed f; f.Learn();
+            const double ms=116-direction*13;
+            f.Hold(3,ms);
+            Assert::IsTrue(f.policy.PreparingDrop()==(direction<0));
+            f.ctx.dropPrepared=direction>0;
+            f.ctx.repeatPrepared=direction<0;
+            auto d=f.Step(ms,true);
+            Assert::IsTrue(d.due && d.diagnostic.sceneEventFresh && !d.verificationPending &&
+                d.action==AlphaCadenceAction::None && !f.policy.RepeatQueued());
+            f.ctx.dropPrepared=direction<0;
+            f.ctx.repeatPrepared=direction>0;
+            --f.i.sceneEventId;
+            Assert::IsTrue(f.Step(ms,true).action==AlphaCadenceAction::None);
+            f.Hold(5,ms);
+            Assert::IsTrue(int(f.Step(ms,true).action)==direction);
+            Assert::IsFalse(f.policy.PreparingDrop());
+            Assert::IsTrue(f.policy.Recheck(f.s,f.ctx.now));
+            f.policy.Reset();
+            Assert::IsFalse(f.policy.PreparingDrop());
+        }
+    }
+
+    TEST_METHOD(WindowsDropDuringUploadDeferralStopsPreparationWithoutAnotherStep) {
+        Feed f; f.Learn();
+        f.Hold(5,133);
+        Assert::IsTrue(f.policy.PreparingDrop());
+        f.ctx.dropPrepared=false;
+        Assert::IsTrue(f.Step(133,true).action==AlphaCadenceAction::None);
+        ++f.s.counts.discarded;
+        f.ctx.dropPrepared=true;
+        f.Hold(5,133,true);
+        Assert::IsFalse(f.policy.PreparingDrop());
+        f.Hold(300,116,true);
+        Assert::IsFalse(f.policy.PreparingDrop());
+    }
+
     TEST_METHOD(FourProtectedSourcesAndCloselyMatchedClocksNeverAuthorizeByDepth) {
         Feed f; f.Learn(); f.Hold(36000,116,true);
         f.i.queueDepth=5; f.Hold(1200,116,true);

@@ -174,6 +174,96 @@ namespace Tests
             Assert::IsTrue(stage.Describe(next).offer==0);
         }
 
+        TEST_METHOD(PlanarDropUsesPreparedReplacementThenStagesTheFollowingSource)
+        {
+            using Stage=D3D11PlanarStage;
+            Microsoft::WRL::ComPtr<ID3D11Device> device;
+            Assert::IsTrue(SUCCEEDED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,
+                nullptr,0,D3D11_SDK_VERSION,device.GetAddressOf(),nullptr,nullptr)));
+            for (int chroma:{4,8}) {
+                Stage stage;
+                Assert::IsTrue(stage.Start(device.Get(),16,8,chroma));
+                auto make=[&](uint64_t seq) {
+                    auto data=std::make_shared<std::array<uint8_t,512>>();
+                    data->fill(static_cast<uint8_t>(seq));
+                    return Stage::Source{2,seq,data,data->data(),size_t(32*(8+chroma))};
+                };
+                const auto wait=[&](const Stage::Source& src) {
+                    const auto deadline=GetTickCount64()+2000;
+                    while (!stage.Ready(src)) {
+                        Assert::IsTrue(GetTickCount64()<deadline);
+                        Sleep(1); // only in the test
+                    }
+                };
+                const auto prior=make(832), head=make(833), next=make(834), following=make(835);
+                Assert::IsFalse(stage.Advance(prior,head,true));
+                wait(head);
+                Assert::IsFalse(stage.Ready(next));
+                Assert::IsFalse(stage.AdvanceWhileWaiting(head,following));
+                auto reset=next; ++reset.generation;
+                Assert::IsFalse(stage.AdvanceWhileWaiting(head,reset));
+                Assert::IsFalse(stage.AdvanceWhileWaiting(make(833),next));
+                Assert::IsTrue(stage.Ready(head) && !stage.Resident(head));
+                Assert::IsTrue(stage.AdvanceWhileWaiting(head,next));
+                Assert::IsFalse(stage.AdvanceWhileWaiting(head,next));
+                wait(next);
+                Assert::IsFalse(stage.Advance(head,next,true));
+                Assert::IsTrue(stage.Resident(head) && !stage.Resident(next));
+                Assert::IsTrue(stage.Ready(next) && !stage.Ready(make(834)) && !stage.Ready(reset));
+                // Retire 833. Reuse the same presentation credit for 834.
+                Assert::IsFalse(stage.Advance(next,following,false));
+                Assert::IsTrue(stage.Resident(next) && !stage.Ready(head));
+                Assert::AreEqual("ahead",stage.Describe(next).pass);
+                wait(following);
+                Assert::IsTrue(stage.Issue(following));
+                Assert::IsTrue(stage.stats.aheadOffers==1 && stage.stats.offered==3 &&
+                    stage.stats.copied==3 && !stage.stats.stale);
+                stage.Stop();
+                Assert::IsFalse(stage.Ready(following));
+            }
+        }
+
+        TEST_METHOD(PlanarDirectFallbackHandsOffOnlyItsOwnCompletedJob)
+        {
+            using Stage=D3D11PlanarStage;
+            Microsoft::WRL::ComPtr<ID3D11Device> device;
+            Assert::IsTrue(SUCCEEDED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,
+                nullptr,0,D3D11_SDK_VERSION,device.GetAddressOf(),nullptr,nullptr)));
+            Stage stage;
+            Assert::IsTrue(stage.Start(device.Get(),16,8,8));
+            const auto data=std::make_shared<std::array<uint8_t,512>>();
+            const Stage::Source first{4,89,data,data->data(),data->size()};
+            const Stage::Source head{4,90,data,data->data(),data->size()};
+            const Stage::Source next{4,91,data,data->data(),data->size()};
+            const Stage::Source after{4,92,data,data->data(),data->size()};
+            const auto wait=[&](const Stage::Source& src) {
+                const auto deadline=GetTickCount64()+2000;
+                while (!stage.Ready(src)) {
+                    Assert::IsTrue(GetTickCount64()<deadline);
+                    Sleep(1);
+                }
+            };
+            stage.Advance(first,head,false);
+            wait(head);
+            Stage::Retry wrong{head,after};
+            stage.FinishFallback(head,wrong);
+            Assert::IsTrue(stage.Ready(head) && !stage.Ready(next));
+            Stage::Retry retry{head,next};
+            stage.FinishFallback(next,retry);
+            stage.FinishFallback(head,retry);
+            wait(next);
+            stage.FinishFallback(head,retry);
+            Assert::IsTrue(stage.Ready(next) && !stage.Ready(head));
+            Assert::IsTrue(stage.stats.fallbackOffers==1 && stage.stats.stale==1 && !stage.stats.copied);
+            // A cancelled repeat exposes a real head at the same display slot.
+            Assert::IsFalse(stage.Advance({}, {},true));
+            Assert::IsFalse(stage.Advance(next,after,true));
+            Assert::IsTrue(stage.Resident(next));
+            Assert::AreEqual("fallback",stage.Describe(next).pass);
+            wait(after);
+            Assert::IsTrue(stage.Issue(after) && stage.stats.copied==2 && stage.stats.offered==3);
+        }
+
         TEST_METHOD(PlanarMapSkipsBusyPairAndRotatesFromTheSuccessfulOne)
         {
             using Stage=D3D11PlanarStage;

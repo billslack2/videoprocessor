@@ -19,9 +19,16 @@ public:
         uintptr_t chain;
         int64_t now;
         bool readyNext, spaceForRepeat;
+        bool dropPrepared=true, repeatPrepared=true;
     };
     void Reset() { *this = {}; }
     void Reject() { locked = true; pending = AlphaCadenceAction::None; }
+    // A scheduling hint only. The next observation and a fresh scene must
+    // still authorize a correction. No additional timer or display wait.
+    bool PreparingDrop() const {
+        return !locked && pending==AlphaCadenceAction::None &&
+            candidate==AlphaCadenceAction::Drop && streak>=2;
+    }
     bool RepeatQueued() const { return pending == AlphaCadenceAction::Repeat; }
     bool Recheck(const Sample& s, int64_t now) {
         // No waiting for ETW. Cancel an unsubmitted action if the observer has
@@ -238,6 +245,11 @@ public:
             d.blockReason = AlphaCadenceBlockReason::RepeatQueueNotBelowDesired;
             return d;
         }
+        // A drop immediately consumes the following source on this slot.
+        // A repeat needs the current planes to stay resident. A cold cut is
+        // spent, but ordinary current-source rendering must still proceed.
+        if (direction==AlphaCadenceAction::Drop ? !ctx.dropPrepared : !ctx.repeatPrepared)
+            return d;
         d.action = pending = direction;
         diag.sceneAuthorized = true;
         d.verificationPending = true;
