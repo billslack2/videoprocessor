@@ -232,6 +232,28 @@ namespace AlphaQueuePolicy
         unsigned streak = 0;
         unsigned stable = 0;
         size_t excess = 0;
+        bool previewRestore = false;
+
+        // A composed preview consumes the head at the normal admission
+        // depth. Unlike a waitable flip chain, it leaves depth - 1 behind.
+        void BeginPreviewRestore(size_t depth, size_t capacity)
+        {
+            *this = {};
+            if (depth < 2 || depth >= capacity) return;
+            target = HealthyLowWater(depth);
+            remaining = 24;
+            previewRestore = true;
+        }
+
+        size_t ObservePreview(size_t depth, size_t after, size_t queued, double cycleMs, double periodMs)
+        {
+            if (!previewRestore) return 0;
+            // Ignore the short burst of credits and slow, two-refresh
+            // calls while the compositor is waking up.
+            const bool reliable = periodMs > 0 && cycleMs >= periodMs * 0.5 &&
+                cycleMs <= periodMs * 1.25 && queued > after;
+            return Observe(HealthyLowWater(depth), after, queued, reliable);
+        }
 
         void Begin(size_t reserve, size_t slots, size_t capacity)
         {

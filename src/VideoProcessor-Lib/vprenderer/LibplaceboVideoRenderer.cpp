@@ -25058,7 +25058,6 @@ bool LibplaceboVideoRenderer::SetPreviewSuspended(bool suspended)
 		if (suspended)
 		{
 			m_previewSuspended = true;
-			m_previewSurfaceStale |= m_hasPresentedLiveFrame.load(std::memory_order_acquire);
 			m_hasPresentedLiveFrame.store(false, std::memory_order_release);
 		}
 	}
@@ -25073,10 +25072,10 @@ bool LibplaceboVideoRenderer::SetPreviewSuspended(bool suspended)
 		std::lock_guard<std::mutex> guard(m_queueMutex);
 		omitted = m_suppressedPreviewFrames;
 		m_suppressedPreviewFrames = 0;
+		if (m_useFrameQueue)
+			m_reserveSettlement.BeginPreviewRestore(PrefillTargetLocked(), m_frameQueueMaxSize);
 		m_previewSuspended = false;
 	}
-	if (!suspended)
-		m_queueChanged.notify_all();
 	DebugLog::Log("VP embedded preview: suspended=%d queued_discarded=%zu omitted_inputs=%llu",
 		suspended ? 1 : 0, suspended ? queued : size_t{0}, omitted);
 	return true;
@@ -28489,37 +28488,10 @@ void LibplaceboVideoRenderer::RenderLoop()
 			m_previewEligibleEvent = nullptr;
 			m_previewWaiting = !alreadyReady;
 			if (!alreadyReady)
-				m_queueChanged.wait(previewLock, [this]() {
-					return m_stopRequested || (!m_previewSuspended && m_previewSurfaceStale) || CanDequeueLocked();
-				});
+				m_queueChanged.wait(previewLock, [this]() { return m_stopRequested || CanDequeueLocked(); });
 			const auto resumed = SteadyClockNowNs();
 			m_previewWaiting = false;
 			if (m_stopRequested) break;
-			// A previously visible child can accumulate another refresh of
-			// BitBlt latency on each restore. Renew only that surface, before
-			// selecting a frame. Capture can prefill while DXGI is working.
-			if (m_previewSurfaceStale)
-			{
-				m_previewSurfaceStale = false;
-				previewLock.unlock();
-				bool restored = false;
-				try
-				{
-					std::lock_guard<std::mutex> renderGuard(m_impl->renderMutex);
-					restored = m_impl->actualOutput.presentationModel != LibplaceboOutput::PresentationModel::BITBLT ||
-						m_impl->RebuildPresentation("embedded preview restore");
-				}
-				catch (...) { restored = false; }
-				if (!restored)
-				{
-					DebugLog::Log("VP embedded preview: surface restore failed, requesting renderer reconstruction");
-					std::lock_guard<std::mutex> guard(m_queueMutex);
-					if (!m_stopRequested)
-						SetState(RendererState::RENDERSTATE_FAILED);
-					break;
-				}
-				continue;
-			}
             if (m_startupPrefillPending) {
                 bool eligible = false;
                 const auto stock = QueueAdmissionDepthLocked(&eligible);
@@ -28785,12 +28757,10 @@ void LibplaceboVideoRenderer::RenderLoop()
 			std::unique_lock<std::mutex> lock(m_queueMutex);
 			m_queueChanged.wait(lock, [this]()
 			{
-				return m_stopRequested || (!m_previewSuspended && m_previewSurfaceStale) || CanDequeueLocked();
+				return m_stopRequested || CanDequeueLocked();
 			});
 			if (m_stopRequested)
 				break;
-			if (m_previewSurfaceStale)
-				continue; // visibility changed during lookahead, renew before dequeue
 			dequeueWaitMs = std::chrono::duration<double, std::milli>(
 				SteadyClock::now() - waitStarted).count();
 			if (m_startupPrefillPending)
@@ -29580,8 +29550,11 @@ void LibplaceboVideoRenderer::RenderLoop()
                             !retire && queueDepthAfterDequeue > recoveryTarget && m_impl->StableFlipOutput() &&
                             !m_impl->cadencePendingActionId && correctionDecision.action == AlphaCadenceAction::None;
                         if (!earlyCheck) earlyReserve.ClearEvidence();
-                        const bool checkReserve = (earlyCheck || m_reserveSettlement.remaining || retire) &&
-                            m_impl->settleReserve.load(std::memory_order_acquire);
+                        const bool previewCheck = m_reserveSettlement.remaining && m_reserveSettlement.previewRestore &&
+                            m_impl->activeSettings.optimizeStartupDelay && !m_impl->flipQueue.Active() &&
+                            !m_impl->cadencePendingActionId && correctionDecision.action == AlphaCadenceAction::None;
+                        const bool checkReserve = previewCheck || ((earlyCheck || m_reserveSettlement.remaining || retire) &&
+                            !m_reserveSettlement.previewRestore && m_impl->settleReserve.load(std::memory_order_acquire));
                         if (checkReserve) reserveDisplayHz = m_impl->QueueDisplayRefreshHz();
                         if (checkReserve &&
                             !m_stopRequested && frameGeneration == m_queueGeneration &&
@@ -29607,7 +29580,10 @@ void LibplaceboVideoRenderer::RenderLoop()
                                     retire = AlphaQueuePolicy::RecoveryWithReserve(retire,queueBefore,
                                         recoveryTarget,m_frameQueueMaxSize,slots);
                                 retainedForRefill = original - retire;
-                                m_reserveSettlement.Begin(recoveryTarget,slots,m_frameQueueMaxSize);
+                                if (previewCheck)
+                                    m_reserveSettlement.Observe(m_reserveSettlement.target,0,0,false);
+                                else
+                                    m_reserveSettlement.Begin(recoveryTarget,slots,m_frameQueueMaxSize);
                             } else if ((earlyCheck || m_reserveSettlement.remaining) && !m_transferStock) {
                                 // Require real backpressure and contiguous, converted
                                 // sources. Never trim while credits are freely draining.
@@ -29619,7 +29595,10 @@ void LibplaceboVideoRenderer::RenderLoop()
                                     renderCycleMs < period && queueBefore < m_frameQueueMaxSize &&
                                     (queueDepthAfterDequeue <= recoveryTarget ||
                                         oldestBeforeMs >= recoveryTarget * period);
-                                const size_t extra = earlyCheck ?
+                                const size_t extra = previewCheck ?
+                                    m_reserveSettlement.ObservePreview(recoveryTarget,queueDepthAfterDequeue,
+                                        queueBefore,frame.IsSourceDiscontinuity() ? 0 : renderCycleMs,period) :
+                                    earlyCheck ?
                                     size_t(earlyReserve.Observe(m_impl->FlipOutput(recoveryTarget),sourceSequence,
                                         state->displayMode->RefreshRateHz(),queueDepthAfterDequeue,oldestQueuedAgeMs,
                                         reliable && queueBefore >= queueDepthAfterDequeue &&
@@ -29639,7 +29618,8 @@ void LibplaceboVideoRenderer::RenderLoop()
                                             !item.cadenceRepeat && !item.frame.IsSourceDiscontinuity() &&
                                             !item.conversionFailed && item.converted;
                                     }
-                                    reserveResult = ready ? (earlyCheck ? earlyReserve.Reason() : "settle_excess") : "unsafe_head";
+                                    reserveResult = ready ? (previewCheck ? "preview_restore" :
+                                        earlyCheck ? earlyReserve.Reason() : "settle_excess") : "unsafe_head";
                                     if (earlyCheck) earlyReserve.ClearEvidence();
                                     if (ready) {
                                         if (earlyCheck) earlyReserve.Complete(nowQpc);
@@ -29659,6 +29639,7 @@ void LibplaceboVideoRenderer::RenderLoop()
                             !m_startupPrefillPending && actuallySubmitted && !retire &&
                             (!m_reserveSettlement.remaining || GetTickCount64() >= coverUntil))
                             m_reserveCoverUntil.store(0,std::memory_order_release);
+                        if (previewCheck && !m_reserveSettlement.remaining) m_reserveSettlement.previewRestore = false;
                         if (retire) earlyReserve.Recovered(nowQpc);
                         recoveredBacklog = retire != 0;
 						if (recoveredBacklog)

@@ -681,6 +681,39 @@ namespace Tests
             Assert::IsFalse(CanMaintainReserve((std::numeric_limits<size_t>::max)(),3,8));
         }
 
+        TEST_METHOD(PreviewRestoreSettlesOnceOnlyAfterPersistentExcessAtNormalCadence)
+        {
+            for (double hz : {23.976,24.0,25.0,29.97,30.0,50.0,59.94,60.0,120.0}) {
+                const auto period = 1000.0 / hz;
+                AlphaQueuePolicy::ReserveSettlement s;
+                s.BeginPreviewRestore(4,8);
+                for (double cycle : {0.1,2.0,1.0,1.0,1.0,2.0})
+                    Assert::AreEqual<size_t>(0,s.ObservePreview(4,5,6,period*cycle,period));
+                for (int i=0;i<3;++i)
+                    Assert::AreEqual<size_t>(0,s.ObservePreview(4,5,6,period,period));
+                Assert::AreEqual<size_t>(2,s.ObservePreview(4,5,6,period,period));
+                for (int i=0;i<30;++i)
+                    Assert::AreEqual<size_t>(0,s.ObservePreview(4,5,6,period,period));
+                s.BeginPreviewRestore(4,8);
+                for (int i=0;i<4;++i)
+                    Assert::AreEqual<size_t>(0,s.ObservePreview(4,3,4,period,period));
+                Assert::AreEqual<unsigned>(0,s.remaining);
+                s.BeginPreviewRestore(4,8);
+                for (int i=0;i<24;++i)
+                    Assert::AreEqual<size_t>(0,s.ObservePreview(4,5,5,period,period));
+                Assert::AreEqual<unsigned>(0,s.remaining);
+                s.BeginPreviewRestore(4,8);
+                Assert::AreEqual<size_t>(0,s.ObservePreview(5,6,7,period,period));
+                Assert::AreEqual<unsigned>(0,s.remaining);
+                s.BeginPreviewRestore(4,4);
+                Assert::AreEqual<unsigned>(0,s.remaining);
+                s.BeginPreviewRestore(1,8);
+                Assert::AreEqual<unsigned>(0,s.remaining);
+                s.Begin(4,3,8);
+                Assert::IsFalse(s.previewRestore);
+            }
+        }
+
         TEST_METHOD(LateSlotSettlementRequiresMatchedOutputAndPersistentSurplus)
         {
             using Credit = DxgiFlipQueue::LateCredit;
