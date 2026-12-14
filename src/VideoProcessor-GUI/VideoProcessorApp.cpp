@@ -330,10 +330,10 @@ Options:
 
   /scene_detect
       VP Renderer can drop or repeat one frame at a scene change to correct
-      measured video delay. This experiment requires matched 59.94/60p,
-      presentation queue depth 3, and Smooth Motion off. Other VP modes
-      continue without correction. DirectShow uses its P010 scene timing.
-      The default is off.
+      measured video delay. This experiment requires progressive input,
+      a matching display rate, presentation queue depth 3 and Smooth
+      Motion off. Other VP modes continue without correction. DirectShow
+      uses its P010 scene timing. The default is off.
 
   /newlldv
       Enable the opt-in BT.2020 + SDR LLDV heuristic (requires both LLDV follow modes).

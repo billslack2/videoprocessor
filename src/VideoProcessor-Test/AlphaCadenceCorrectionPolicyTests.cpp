@@ -580,6 +580,8 @@ namespace Tests
 }
 
 #include <vprenderer/SceneCutCorrection.h>
+#include <algorithm>
+#include <limits>
 namespace Tests {
 TEST_CLASS(SceneCutCorrectionTests)
 {
@@ -588,6 +590,15 @@ TEST_CLASS(SceneCutCorrectionTests)
         SceneCutCorrection::Sample s{};
         SceneCutCorrection::Context ctx{7,1,4,123,4000000,true,true};
         AlphaCadenceCorrectionInput i{};
+        int64_t frameTicks = 16683;
+        void SetRate(double hz) {
+            i.displayRateHz = i.captureRateHz = hz;
+            frameTicks = std::llround(s.frequency / hz);
+            s.frame.leadMs = 2.75 * 1000.0 / hz;
+        }
+        bool Recheck() {
+            return policy.Recheck(s, ctx.now, i.captureRateHz, i.displayRateHz);
+        }
         Feed() {
             s.frequency=1000000;
             s.counts.cutoff=1; s.counts.displayed=300; s.counts.intervals=299; s.counts.fresh=true;
@@ -601,7 +612,7 @@ TEST_CLASS(SceneCutCorrectionTests)
         }
         AlphaCadenceCorrectionDecision Step(double ms,bool cut=false,bool sample=true) {
             ++i.sourceSequence; ++i.lastPresentId;
-            ctx.now+=16683;
+            ctx.now+=frameTicks;
             if(sample) {
                 s.frame.source=i.sourceSequence-6; s.frame.screen=ctx.now-60000;
                 s.frame.totalMs=ms;
@@ -621,6 +632,92 @@ TEST_CLASS(SceneCutCorrectionTests)
         }
     };
 public:
+    TEST_METHOD(MatchedProgressiveRatesUseTheirOwnPeriodForBothCutDirections) {
+        for (const double hz : {24000.0/1001, 24.0, 25.0, 30000.0/1001, 30.0,
+                48000.0/1001, 48.0, 50.0, 60000.0/1001, 60.0, 72.0, 100.0,
+                120000.0/1001, 120.0, 144.0, 240.0}) {
+            for (int sign : {-1, 1}) {
+                Feed f;
+                f.SetRate(hz);
+                const double period = 1000.0 / hz;
+                const double base = 7 * period;
+                f.Hold(15, base, true);
+                const auto ready = f.Step(base);
+                Assert::IsTrue(ready.ratesCompatible && ready.timingStatus == AlphaCadenceTimingStatus::Matched);
+                f.Hold(12, base + sign * 0.64 * period, true);
+                const double age = base + sign * 0.80 * period;
+                f.Hold(2, age, true);
+                f.Hold(8, age);
+                const auto action = f.Step(age, true);
+                Assert::IsTrue(static_cast<int>(action.action) == -sign &&
+                    action.diagnostic.sceneAuthorized && !action.deadlineFallback && f.Recheck());
+                const double after = age - sign * period;
+                // Wait through the simulated observer lag before verification.
+                f.Hold((std::max)(6, static_cast<int>(60000 / f.frameTicks)), age);
+                const auto result = f.Step(after);
+                Assert::IsTrue(result.verificationCompleted && result.lastVerificationSucceeded);
+                f.Hold(60, after, true);
+            }
+        }
+    }
+    TEST_METHOD(EpsonFilmRateLearnsWithMeasuredClockNoiseAndNoDrift) {
+        Feed f;
+        f.SetRate(23.976397);
+        f.i.captureRateHz = 23.976418;
+        for (int n = 0; n < 1800; ++n) {
+            f.i.displayRateHz = (n & 1) ? 23.976419 : 23.976397;
+            const auto d = f.Step(274.20 + 0.03 * (n % 3), n % 21 == 0, n % 3 == 0);
+            Assert::IsTrue(d.action == AlphaCadenceAction::None && d.ratesCompatible);
+            if (n > 32) Assert::IsTrue(d.timingStatus == AlphaCadenceTimingStatus::Matched);
+        }
+        f.Hold(4, 310);
+        ++f.s.counts.discarded;
+        f.Hold(4, 310, true);
+        f.Hold(125, 274.2, true);
+    }
+    TEST_METHOD(RateChangesDiscardDelayAndPendingActionsEvenOnTheSameChain) {
+        for (int sign : {-1, 1}) {
+            Feed f;
+            f.SetRate(24);
+            f.Hold(20, 290);
+            f.Hold(4, 290 + sign * 36);
+            Assert::IsTrue(static_cast<int>(f.Step(290 + sign * 36, true).action) == -sign);
+            f.SetRate(24000.0 / 1001);
+            Assert::IsFalse(f.Recheck());
+            Assert::IsTrue(!f.policy.Baseline() && !f.policy.RepeatQueued() && !f.policy.PreparingDrop());
+            f.Hold(20, 275);
+            f.SetRate(50);
+            auto d = f.Step(140, true);
+            Assert::IsTrue(d.timingStatus == AlphaCadenceTimingStatus::Measuring &&
+                d.action == AlphaCadenceAction::None && !f.policy.Baseline());
+            f.Hold(30, 140, true);
+            Assert::IsTrue(std::abs(f.policy.Baseline() - 140) < 0.001);
+        }
+    }
+    TEST_METHOD(UnmatchedFractionalAndInvalidRatesCannotArmSceneCorrection) {
+        for (double display : {24000.0/1001, 25.0, 48.0, 60.0, 24.0 * 1.000201,
+                0.0, -24.0, std::numeric_limits<double>::quiet_NaN(),
+                std::numeric_limits<double>::infinity()}) {
+            Feed f;
+            f.SetRate(24);
+            f.Hold(15, 290);
+            f.i.displayRateHz = display;
+            const auto d = f.Step(330, true);
+            Assert::IsTrue(!d.ratesCompatible && !f.policy.Baseline() &&
+                d.timingStatus == AlphaCadenceTimingStatus::Incompatible);
+            f.Hold(12, 330, true);
+            f.i.displayRateHz = 24;
+            f.i.captureRateHz = display;
+            f.Hold(14, 280, true);
+            Assert::IsTrue(!f.policy.Baseline());
+        }
+        for (double hz : {0.0, 1.0, 501.0}) {
+            Feed f;
+            f.i.captureRateHz = f.i.displayRateHz = hz;
+            f.Hold(20, 110, true);
+            Assert::IsTrue(!f.policy.Baseline());
+        }
+    }
     TEST_METHOD(SceneCutNeedsTheCorrectPreparedPayloadAndNeverReplaysAMissedCut) {
         for (int direction:{1,-1}) {
             Feed f; f.Learn();
@@ -639,7 +736,7 @@ public:
             f.Hold(5,ms);
             Assert::IsTrue(int(f.Step(ms,true).action)==direction);
             Assert::IsFalse(f.policy.PreparingDrop());
-            Assert::IsTrue(f.policy.Recheck(f.s,f.ctx.now));
+            Assert::IsTrue(f.Recheck());
             f.policy.Reset();
             Assert::IsFalse(f.policy.PreparingDrop());
         }
@@ -715,7 +812,7 @@ public:
             case 8: f.s.frame.screen-=600000; break;
             case 9: ++f.s.counts.repeated; break;
             }
-            Assert::IsTrue(f.policy.Recheck(f.s,f.ctx.now)==(fault==0));
+            Assert::IsTrue(f.Recheck()==(fault==0));
             if (fault==0) {
                 f.Hold(6,ms);
                 Assert::IsTrue(f.Step(ms-sign*16.68).lastVerificationSucceeded);

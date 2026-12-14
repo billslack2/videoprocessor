@@ -2,6 +2,7 @@
 
 #include "AlphaCadenceCorrectionPolicy.h"
 #include "PassiveDisplayStatistics.h"
+#include <PresentationConfig.h>
 #include <cmath>
 
 // Experimental scene correction. Owns no video or clocks. Observe the age of a displayed
@@ -30,7 +31,14 @@ public:
             candidate==AlphaCadenceAction::Drop && streak>=2;
     }
     bool RepeatQueued() const { return pending == AlphaCadenceAction::Repeat; }
-    bool Recheck(const Sample& s, int64_t now) {
+    bool Recheck(const Sample& s, int64_t now, double captureHz, double displayHz) {
+        // A repeat reserves the following slot. Both clocks may have switched
+        // together since the cut, even before a new observer sample arrives.
+        if (!MatchedRates(captureHz, displayHz) ||
+            !PresentationConfig::MatchedSourceRate(referenceHz, displayHz)) {
+            Reset();
+            return false;
+        }
         // No waiting for ETW. Cancel an unsubmitted action if the observer has
         // lost continuity, Windows has already acted, or the delay has recovered.
         const auto& c = s.counts;
@@ -77,14 +85,13 @@ public:
         diag.sceneEventId = i.sceneEventId;
         if (!i.enabled || i.presentationEvidence != AlphaPresentationEvidence::Stable ||
             !i.generation || !ctx.generation || !ctx.chain || !i.sourceSequence ||
-            !i.desiredQueueDepth || !(i.displayRateHz >= 59.9 && i.displayRateHz <= 60.1) ||
-            !(i.captureRateHz >= 59.9 && i.captureRateHz <= 60.1) ||
-            !(std::abs(i.captureRateHz / i.displayRateHz - 1) <= 0.0002)) {
+            !i.desiredQueueDepth || !MatchedRates(i.captureRateHz, i.displayRateHz)) {
             Reset();
             return d;
         }
         if (generation != i.generation || revision != ctx.revision || viewport != ctx.viewport ||
             chain != ctx.chain || reserve != i.desiredQueueDepth ||
+            !PresentationConfig::MatchedSourceRate(referenceHz, i.displayRateHz) ||
             (lastInput && i.sourceSequence != lastInput + 1)) {
             Reset();
             generation = i.generation;
@@ -92,6 +99,9 @@ public:
             viewport = ctx.viewport;
             chain = ctx.chain;
             reserve = i.desiredQueueDepth;
+            // Baseline delay is in milliseconds. Never spend a previous
+            // refresh rate's delay or armed cut in a new mode.
+            referenceHz = i.displayRateHz;
         }
         lastInput = i.sourceSequence;
         d.ratesCompatible = true;
@@ -267,6 +277,14 @@ public:
         return d;
     }
 private:
+    static bool MatchedRates(double captureHz, double displayHz) {
+        // Use VP's supported cadence range and the same one-to-one test
+        // used for source presentation. Fractional rates remain distinct.
+        return captureHz >= 10.0 && captureHz <= 240.0 &&
+            displayHz >= 10.0 && displayHz <= 500.0 &&
+            PresentationConfig::MatchedSourceRate(captureHz, displayHz);
+    }
+    double referenceHz = 0;
     uint64_t generation = 0, revision = 0, viewport = 0, lastInput = 0, lastCut = 0;
     uint64_t actedGeneration = 0, actedEpoch = 0;
     int64_t actedFrequency = 0;

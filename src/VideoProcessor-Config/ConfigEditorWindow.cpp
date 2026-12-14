@@ -4846,7 +4846,7 @@ QWidget* ConfigEditorWindow::createStartupPage()
     auto* sceneDetection = bindCheckField(QStringLiteral("Scene detection"),
         QStringLiteral("general"), QStringLiteral("scene_detect"), false);
     sceneDetection->setToolTip(QStringLiteral(
-        "VP Renderer uses experimental scene-cut correction for matched progressive 59.94/60 Hz playback "
+        "VP Renderer uses experimental scene-cut correction for progressive playback at matching input and display rates "
         "with presentation queue depth 3 and Smooth Motion off. It can drop or repeat one frame at a cut "
         "to correct measured video delay. Other VP modes continue without correction. "
         "Changing this setting restarts the renderer. DirectShow uses its existing P010 timing correction."));

@@ -14911,7 +14911,8 @@ struct LibplaceboVideoRenderer::Impl
             if (correctionDecision.action == AlphaCadenceAction::Drop) {
                 SceneCutCorrection::Sample latest{};
                 displayObserver.TrySample(latest.frame,latest.counts,latest.frequency);
-                if (!sceneCut.Recheck(latest,PerformanceCounterNow())) {
+                if (!sceneCut.Recheck(latest, PerformanceCounterNow(), captureRateHz,
+                    renderLoadDisplayRefreshHz.load(std::memory_order_acquire))) {
                     correctionDecision = {};
                     DebugLog::Log("VP scene drop cancelled before retirement: source=%llu",sourceSequence);
                 }
@@ -28237,7 +28238,9 @@ void LibplaceboVideoRenderer::RenderLoop()
                 SceneCutCorrection::Sample latest{};
                 output.displayObserver.TrySample(latest.frame,latest.counts,latest.frequency);
                 if (action != output.cadencePendingActionId || !output.sceneCut.RepeatQueued() ||
-                    !output.sceneCut.Recheck(latest,PerformanceCounterNow())) {
+                    !output.sceneCut.Recheck(latest, PerformanceCounterNow(),
+                        m_measuredFrameRate.load(std::memory_order_relaxed),
+                        output.renderLoadDisplayRefreshHz.load(std::memory_order_acquire))) {
                     std::lock_guard<std::mutex> guard(m_queueMutex);
                     if (!m_frameQueue.empty() && m_frameQueue.front().cadenceRepeat &&
                         m_frameQueue.front().cadenceActionId == action) {
