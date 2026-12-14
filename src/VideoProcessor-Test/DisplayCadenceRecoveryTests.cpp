@@ -757,6 +757,33 @@ namespace Tests
             s.Flip(20000,1000);
             Assert::IsFalse(s.Active(1,21000,1000,true));
         }
+        TEST_METHOD(SuccessiveHeldRefreshesRequireFreshEvidenceWithinOriginalSignalWindow)
+        {
+            for (double hz : {23.976,24.0,25.0,29.97,30.0,50.0,59.94,60.0}) {
+                Feed a;
+                Policy::EarlyReserve s;
+                const auto o=a.i.output;
+                Assert::IsTrue(s.Active(1,1000,1000,true));
+                for (int step=0; step<3; ++step) {
+                    const int64_t now=3500+step*700;
+                    Assert::IsTrue(s.Active(1,now,1000,true));
+                    // Two separate holds 0.68 seconds apart on the Epson.
+                    for (int n=0; n<4; ++n)
+                        Assert::IsTrue(s.Observe(o,140+step*16+n,hz,5,4900/hz,true)==(n==3));
+                    s.Repaired(now);
+                    Assert::IsTrue(s.Active(1,now+1,1000,true)==(step<2));
+                }
+                Assert::IsFalse(s.Active(1,5999,1000,true));
+                Assert::IsTrue(s.Active(2,7000,1000,true));
+                s.Repaired(11900);
+                Assert::IsTrue(s.Active(2,11999,1000,true));
+                Assert::IsFalse(s.Active(2,12000,1000,true));
+                s.Flip(14000,1000);
+                Assert::IsTrue(s.Active(2,14100,1000,true));
+                s.Repaired(14200);
+                Assert::IsFalse(s.Active(2,14300,1000,true));
+            }
+        }
         TEST_METHOD(EpsonPhaseOffsetStillRecoversBeforeWarmupEnds)
         {
             Feed a;

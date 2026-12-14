@@ -43,6 +43,7 @@ public:
         int width = 0, height = 0;
         const char* reason = nullptr;
         int64_t signalUntil = 0;
+        unsigned startupRepairs = 0;
         // The last wait before a depth change can already be late. Use
         // the median of three consecutive at-target ages on this output.
         Output baseline{};
@@ -79,6 +80,7 @@ public:
                 baselineSource = 0;
                 baselineCount = 0;
                 Begin("signal_start",now,ticks);
+                startupRepairs = 0;
                 signalUntil = now + 5 * ticks;
             }
             if (input != signal || !first) return false;
@@ -92,9 +94,20 @@ public:
         void ClearEvidence() { streak = 0; }
         // A prime or stall repair can precede fullscreen reveal. Discard
         // its evidence and late mode notifications without losing the rest
-        // of the signal window. Only an early repair spends that window.
+        // of the signal window. Never reuse evidence across a repair.
         void Recovered(int64_t now) { closed = now; baselineSource = 0; baselineCount = 0; ClearEvidence(); }
         void Complete(int64_t now) { first = signalUntil = 0; Recovered(now); }
+
+        // A second held refresh can arrive after the first correction.
+        // Recheck only inside the original signal window and only from
+        // fresh submissions. A later surface/flip change gets one repair.
+        void Repaired(int64_t now)
+        {
+            if (now < signalUntil && ++startupRepairs < 3)
+                Recovered(now);
+            else
+                Complete(now);
+        }
 
         // A delayed notification can arrive after the source queue grew.
         // Record only at-target samples, never use raw depth after Present.

@@ -29670,7 +29670,6 @@ void LibplaceboVideoRenderer::RenderLoop()
                                         earlyCheck ? earlyReserve.Reason() : "settle_excess") : "unsafe_head";
                                     if (earlyCheck) earlyReserve.ClearEvidence();
                                     if (ready) {
-                                        if (earlyCheck) earlyReserve.Complete(nowQpc);
                                         retire = extra;
                                         settledExcess = true;
                                     }
@@ -29688,7 +29687,10 @@ void LibplaceboVideoRenderer::RenderLoop()
                             (!m_reserveSettlement.remaining || GetTickCount64() >= coverUntil))
                             m_reserveCoverUntil.store(0,std::memory_order_release);
                         if (previewCheck && !m_reserveSettlement.remaining) m_reserveSettlement.previewRestore = false;
-                        if (retire) earlyReserve.Recovered(nowQpc);
+                        if (retire) {
+                            if (earlyCheck && settledExcess) earlyReserve.Repaired(nowQpc);
+                            else earlyReserve.Recovered(nowQpc);
+                        }
                         recoveredBacklog = retire != 0;
 						if (recoveredBacklog)
 						{

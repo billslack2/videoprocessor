@@ -132,7 +132,9 @@ class Meter
         // Both the presentation lead and the end-to-end age must be ordinary.
         const double age = next.totalMs / period - i.settledReserve;
         const double lead = next.leadMs / period;
-        if (!(lead >= 1.75 && lead <= 3.25 && age >= 2.5 && age <= 4.0)) return;
+        // Hardware capture timestamps precede delivery to VP. Normal
+        // callback phase can straddle the four-period boundary.
+        if (!(lead >= 1.75 && lead <= 3.25 && age >= 2.5 && age <= 4.25)) return;
         next.reserve = i.settledReserve;
         const bool same = prior.stableSince && prior.reserve == next.reserve &&
             prior.source + 1 == next.source && next.screen > prior.screen &&
