@@ -371,6 +371,15 @@ defaults to true across profiles. It controls the one-time check for an
 additional refresh in Windows. It leaves the configured source reserve,
 presentation depth and audio settings alone.
 
+On the first eligible submission at the live warm-up boundary, a source
+reserve still above target can reopen the normal bounded settlement check
+once. The initial queue may have settled before fullscreen reveal. Only
+persistent excess under backpressure and ready contiguous input can lead to
+a counted recovery skip. Ordinary phase variation at target depth never
+triggers that check. Resetting the statistics manually does not rearm it.
+Before display measurements arrive, timeout recovery uses the same cached
+output rate as queue admission.
+
 After live warm-up, matched progressive playback with a settled source reserve,
 three presentation slots and Independent Flip can qualify. VP needs at least
 four distinct measurements over three seconds. Both the post-Present delay

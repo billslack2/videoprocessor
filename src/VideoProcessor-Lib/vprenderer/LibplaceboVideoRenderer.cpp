@@ -4706,7 +4706,8 @@ struct LibplaceboVideoRenderer::Impl
     std::atomic<int64_t> liveStartCutoff{0}; // UI publishes once per completed live warm-up
     StartupFlipRecovery startupFlip; // render thread only
     int64_t lastIndependentReturn = 0;
-    uint64_t settleAfterReturn = 0; // one submission serial, never a timer
+    uint64_t settleSubmission = 0; // one submission serial, never a timer
+    const char* settleReason = nullptr;
     uintptr_t submittedChain = 0;
     PassiveDisplayStatistics::ClockPair previousCaptureClock{}; // render thread only
     double observerSourceHz = 0.0;
@@ -8947,6 +8948,17 @@ struct LibplaceboVideoRenderer::Impl
             renderLoadDisplayRefreshHz.load(std::memory_order_acquire));
     }
 
+    // The first slot can expire before the render-load meter publishes.
+    // Use the same cached target raster as admission. Never query a device
+    // or guess the display frequency from the incoming HDMI rate here.
+    double QueueDisplayRefreshHz() const
+    {
+        const auto measured = renderLoadDisplayRefreshHz.load(std::memory_order_acquire);
+        if (measured > 0) return measured;
+        const auto raster = displayRefreshRate.OutputRaster();
+        return raster.hasMode ? DisplayRefreshRateHz(raster.mode.refreshRate) : 0.0;
+    }
+
     bool StableFlipOutput() const
     {
         return settleReserve.load(std::memory_order_acquire) && flipQueue.Depth() == 3 &&
@@ -8980,7 +8992,8 @@ struct LibplaceboVideoRenderer::Impl
                 frame.MatchesOutput(output.generation, output.epoch, output.revision, output.viewport, output.chain) &&
                 PresentationConfig::MatchedCaptureRate(captureHz, sample.expectedDisplayHz)) {
                 lastIndependentReturn = frame.independentReturn;
-                settleAfterReturn = renderLoadSubmissionSerial;
+                settleSubmission = renderLoadSubmissionSerial;
+                settleReason = "independent_return";
             }
         }
         using Result = StartupFlipRecovery::Result;
@@ -8989,6 +9002,11 @@ struct LibplaceboVideoRenderer::Impl
             record.queueDepthAfterDequeue, flipQueue.Depth(), eligible &&
                 (!counts.fresh || frequency == sample.qpcFrequency)}, frame, counts);
         if (status == Result::Waiting) return;
+        if (status == Result::CheckReserve) {
+            settleSubmission = renderLoadSubmissionSerial;
+            settleReason = "live_start_surplus";
+            return;
+        }
         const char* result = status == Result::Normal ? "normal" :
             status == Result::CheckSpare ? "extra_refresh" :
             status == Result::Verified ? "verified" :
@@ -23268,7 +23286,7 @@ releaseDriftBaseRetention =
         bool reconcile = false;
         if (timeoutSourceHz > 0 && flipQueue.TimedOut() && settleReserve.load(std::memory_order_acquire) &&
             !temporalRenderer.Active() && !displayVsyncClock.Active()) {
-            reconcile = DxgiFlipQueue::LateCredit::Eligible(timeoutSourceHz, renderLoadDisplayRefreshHz.load());
+            reconcile = DxgiFlipQueue::LateCredit::Eligible(timeoutSourceHz, QueueDisplayRefreshHz());
         }
         const HRESULT result = flipQueue.Present(chain,reconcile);
         if (reconcile)
@@ -29448,20 +29466,20 @@ void LibplaceboVideoRenderer::RenderLoop()
 								retire=0;
 							}
 						}
-                        // A confirmed return from composition may leave a
-                        // surplus even without a timeout. Reuse the bounded
-                        // post-prime proof, never trim on the event itself.
-                        if (m_impl->settleAfterReturn && m_impl->settleAfterReturn == m_impl->renderLoadSubmissionSerial &&
+                        // Fullscreen reveal and a return from composition
+                        // can leave a surplus without a slot timeout. Reuse
+                        // the post-prime checks, never trim on the event.
+                        if (m_impl->settleReason && m_impl->settleSubmission == m_impl->renderLoadSubmissionSerial &&
                             !m_reserveSettlement.remaining && !m_transferStock && !retire &&
                             queueDepthAfterDequeue > recoveryTarget && actuallySubmitted &&
                             frameGeneration == m_queueGeneration && !m_startupPrefillPending) {
                             m_reserveSettlement.Begin(recoveryTarget, m_impl->flipQueue.Depth(), m_frameQueueMaxSize);
-                            if (m_reserveSettlement.remaining) reserveResult = "independent_return";
+                            if (m_reserveSettlement.remaining) reserveResult = m_impl->settleReason;
                         }
-                        m_impl->settleAfterReturn = 0;
+                        m_impl->settleReason = nullptr;
                         const bool checkReserve = (m_reserveSettlement.remaining || retire) &&
                             m_impl->settleReserve.load(std::memory_order_acquire);
-                        if (checkReserve) reserveDisplayHz = QueueDisplayRefreshHz();
+                        if (checkReserve) reserveDisplayHz = m_impl->QueueDisplayRefreshHz();
                         if (checkReserve &&
                             !m_stopRequested && frameGeneration == m_queueGeneration &&
                             !m_startupPrefillPending && actuallySubmitted && motionDraws == 1 &&
@@ -30233,17 +30251,6 @@ bool LibplaceboVideoRenderer::MatchedFlipSlotLocked() const
 			m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire));
 }
 
-double LibplaceboVideoRenderer::QueueDisplayRefreshHz() const
-{
-	double display = m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire);
-	// The first dequeue can precede the first render-load sample.
-	if (!(display > 0)) {
-		const auto raster = m_impl->displayRefreshRate.OutputRaster();
-		if (raster.hasMode) display = DisplayRefreshRateHz(raster.mode.refreshRate);
-	}
-	return display;
-}
-
 size_t LibplaceboVideoRenderer::QueueAdmissionDepthLocked(bool* freshStart) const
 {
     if (freshStart) *freshStart = false;
@@ -30256,7 +30263,7 @@ size_t LibplaceboVideoRenderer::QueueAdmissionDepthLocked(bool* freshStart) cons
 		head.cadenceRepeat || !m_impl->flipQueue.Depth())
 		return steady;
 	const auto& mode = head.state->displayMode;
-	const double display = QueueDisplayRefreshHz();
+	const double display = m_impl->QueueDisplayRefreshHz();
 	if (mode->IsInterlaced() || !PresentationConfig::MatchedSourceRate(mode->RefreshRateHz(), display))
 		return steady;
 #if defined(VP_SCENE_CORRECTION)

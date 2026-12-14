@@ -694,10 +694,49 @@ namespace Tests
                 Assert::AreEqual(120,next());
             }
         }
+        TEST_METHOD(OnlyLiveBoundarySurplusCanReopenReserveChecks)
+        {
+            for (double hz : {23.976,24.0,25.0,29.97,30.0,48.0,50.0,59.94,60.0,120.0}) {
+                Feed a;
+                a.i.captureHz=a.i.displayHz=hz;
+                a.i.depth=5;
+                a.counts.fresh=false; // the observer has just reset
+                Assert::IsTrue(a.Step()==Result::CheckReserve);
+                Assert::IsFalse(a.policy.Pending());
+                Assert::IsTrue(a.Step()==Result::Waiting);
+                a.i.depth=4; a.counts.fresh=true;
+                const auto p=1000.0/hz;
+                Assert::IsTrue(a.Run(50,2.8*p,7.5*p)==Result::Normal);
+                a.i.depth=5;
+                Assert::IsTrue(a.Step()==Result::Waiting);
+                a.counts.cutoff=a.i.now;
+                Assert::IsTrue(a.Step()==Result::CheckReserve);
+            }
+        }
+        TEST_METHOD(NoReserveCheckOnLateSurplusOrIneligibleWarmup)
+        {
+            for (int kind=0;kind<9;++kind) {
+                Feed a;
+                a.i.depth=5;
+                if (kind==0) a.i.depth=4;
+                if (kind==1) a.i.depth=3;
+                if (kind==2) a.i.eligible=false;
+                if (kind==3) a.i.slots=2;
+                if (kind==4) a.i.captureHz=60;
+                if (kind==5) a.i.output.chain=0;
+                if (kind==6) a.i.output.monitor=0;
+                if (kind==7) a.i.now+=151000;
+                if (kind==8) a.i.displayHz=0;
+                Assert::IsTrue(a.Step()==Result::Waiting);
+                a.i.depth=5;
+                Assert::IsTrue(a.Step()==Result::Waiting);
+            }
+        }
         TEST_METHOD(EpsonSourceSurplusMustClearBeforeOnePresentationAttempt) {
             Feed a;
             a.i.depth=5;
-            Assert::IsTrue(a.Run(84,63,156.1)==Result::Waiting);
+            Assert::IsTrue(a.Step(63,156.1)==Result::CheckReserve);
+            Assert::IsTrue(a.Run(83,63,156.1)==Result::Waiting);
             a.i.depth=4;
             a.i.source++;
             a.Request();

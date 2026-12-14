@@ -261,7 +261,6 @@ private:
 	void BeginQueueGeneration(const char* reason, bool clearStopRequest = false);
 	void ClearQueueLocked(const char* reason);
 	size_t PrefillTargetLocked() const;
-	double QueueDisplayRefreshHz() const;
 	size_t QueueAdmissionDepthLocked(bool* freshStart = nullptr) const;
 	bool MatchedFlipSlotLocked() const;
 	bool CanDequeueLocked() const;

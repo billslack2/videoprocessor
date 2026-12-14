@@ -28,7 +28,7 @@ public:
         unsigned slots;
         bool eligible;
     };
-    enum class Result { Waiting, Normal, CheckSpare, Verified, StillHigh, Inconclusive };
+    enum class Result { Waiting, Normal, CheckReserve, CheckSpare, Verified, StillHigh, Inconclusive };
     bool Pending() const { return pending; }
     bool Active(int64_t ticket) const { return ticket > 0 && (ticket > start || (ticket == start && open)); }
     bool Verifying() const { return open && attempted; }
@@ -43,7 +43,8 @@ public:
     Result Observe(int64_t ticket, const Submission& i, const Delay& f, const DisplayCountersV1& c)
     {
         if (!Active(ticket) || pending) return Result::Waiting;
-        if (start != ticket) {
+        const bool firstAfterWarmup = start != ticket;
+        if (firstAfterWarmup) {
             *this = {};
             start = ticket;
             open = true;
@@ -61,13 +62,19 @@ public:
             return Finish(Result::Inconclusive);
         if (last.source && i.source != last.source + 1) ClearWindow();
         last = i;
-        // Only the measured, matched progressive async path. Keep observing
-        // while a real source surplus is resolved by the existing queue policy.
+        // The initial prime can settle before fullscreen reveal. At the
+        // live boundary only, hand a remaining surplus to the bounded queue
+        // policy. Never turn later drift or a slow startup sample into a trim.
         if (!i.eligible || !o.generation || !o.epoch || !o.monitor || !o.chain || !i.source ||
-            i.slots != 3 || o.reserve < 2 || i.depth != o.reserve ||
+            i.slots != 3 || o.reserve < 2 ||
             !PresentationConfig::MatchedCaptureRate(i.captureHz, i.displayHz)) {
             ClearWindow();
             return Result::Waiting;
+        }
+        if (i.depth != o.reserve) {
+            ClearWindow();
+            return firstAfterWarmup && i.depth > o.reserve && i.now - start <= i.frequency / 4
+                ? Result::CheckReserve : Result::Waiting;
         }
         if (!referenceHz) referenceHz = i.displayHz;
         if (!stableSince) stableSince = i.now;
