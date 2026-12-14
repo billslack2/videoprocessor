@@ -356,7 +356,7 @@ public:
 
     TEST_METHOD(IndependentReturnNeedsAnObservedSwitchOnTheSameOutput)
     {
-        for (int kind=0;kind<10;++kind) {
+        for (int kind=0;kind<12;++kind) {
             Meter m;
             for (int k=0;k<3;++k) {
                 const int at=1000+100*k;
@@ -374,11 +374,13 @@ public:
                     if (kind==7) f.perRefresh=false;
                     if (kind==8) f.hz=24.0;
                     if (kind==9 && k==1) m.RequestReset(at);
+                    if (kind==10) f.hz += k==1 ? 0.0001 : -0.0001;
+                    if (kind==11) f.hz=60.0;
                 }
                 m.SubmitIntent(f);
                 m.ObserveEvent(e);
                 m.Drain(6000);
-                Assert::IsTrue(m.LatestDelay().independentReturn == (kind==0 && k ? 1140 : 0));
+                Assert::IsTrue(m.LatestDelay().independentReturn == ((kind==0 || kind==10) && k ? 1140 : 0));
             }
         }
     }

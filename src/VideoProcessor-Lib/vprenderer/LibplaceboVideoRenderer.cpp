@@ -28083,6 +28083,7 @@ void LibplaceboVideoRenderer::RenderLoop()
     uint64_t repeatToCheck = 0;
     AlphaQueuePolicy::RepeatPreview repeatPreview;
 #endif
+    StartupFlipRecovery::EarlyReserve earlyReserve;
     bool presentationPauseLogged=false;
 	try
 	{
@@ -29477,7 +29478,14 @@ void LibplaceboVideoRenderer::RenderLoop()
                             if (m_reserveSettlement.remaining) reserveResult = m_impl->settleReason;
                         }
                         m_impl->settleReason = nullptr;
-                        const bool checkReserve = (m_reserveSettlement.remaining || retire) &&
+                        const bool early = frameGeneration == m_queueGeneration && actuallySubmitted &&
+                            earlyReserve.Active(frame.InputSignalGeneration(),nowQpc,qpcFrequency.QuadPart,
+                                m_impl->activeSettings.optimizeStartupDelay);
+                        const bool earlyCheck = early && !m_transferStock && !m_reserveSettlement.remaining &&
+                            !retire && queueDepthAfterDequeue > recoveryTarget && m_impl->StableFlipOutput() &&
+                            !m_impl->cadencePendingActionId && correctionDecision.action == AlphaCadenceAction::None;
+                        if (!earlyCheck) earlyReserve.ClearEvidence();
+                        const bool checkReserve = (earlyCheck || m_reserveSettlement.remaining || retire) &&
                             m_impl->settleReserve.load(std::memory_order_acquire);
                         if (checkReserve) reserveDisplayHz = m_impl->QueueDisplayRefreshHz();
                         if (checkReserve &&
@@ -29505,7 +29513,7 @@ void LibplaceboVideoRenderer::RenderLoop()
                                         recoveryTarget,m_frameQueueMaxSize,slots);
                                 retainedForRefill = original - retire;
                                 m_reserveSettlement.Begin(recoveryTarget,slots,m_frameQueueMaxSize);
-                            } else if (m_reserveSettlement.remaining && !m_transferStock) {
+                            } else if ((earlyCheck || m_reserveSettlement.remaining) && !m_transferStock) {
                                 // Require real backpressure and contiguous, converted
                                 // sources. Never trim while credits are freely draining.
                                 const double period = 1000.0 / AlphaQueuePolicy::ValidFrameRateOrDefault(captureRateHz);
@@ -29516,28 +29524,37 @@ void LibplaceboVideoRenderer::RenderLoop()
                                     renderCycleMs < period && queueBefore < m_frameQueueMaxSize &&
                                     (queueDepthAfterDequeue <= recoveryTarget ||
                                         oldestBeforeMs >= recoveryTarget * period);
-                                const size_t extra = m_reserveSettlement.Observe(recoveryTarget,
-                                    queueDepthAfterDequeue,queueBefore,reliable);
-                                if (!m_reserveSettlement.remaining)
+                                const size_t extra = earlyCheck ?
+                                    size_t(earlyReserve.Observe(m_impl->FlipOutput(recoveryTarget),sourceSequence,
+                                        state->displayMode->RefreshRateHz(),queueDepthAfterDequeue,oldestQueuedAgeMs,
+                                        reliable && queueBefore >= queueDepthAfterDequeue &&
+                                        AlphaQueuePolicy::CanMaintainReserve(recoveryTarget,slots,m_frameQueueMaxSize))) :
+                                    m_reserveSettlement.Observe(recoveryTarget,queueDepthAfterDequeue,queueBefore,reliable);
+                                if (!earlyCheck && !m_reserveSettlement.remaining)
                                     reserveResult = m_reserveSettlement.stable >= 4 ? "no_excess" : "expired";
                                 if (extra) {
                                     bool ready = queueBefore > extra;
                                     for (size_t i=0; ready && i<=extra; ++i) {
                                         const auto& item=m_frameQueue[i];
                                         ready = item.generation==frameGeneration &&
+                                            item.frame.InputSignalGeneration()==frame.InputSignalGeneration() &&
                                             item.sourceSequence==sourceSequence+i+1 &&
                                             item.activePictureIdentity.sourceFormatGeneration==
                                                 activePictureIdentity.sourceFormatGeneration &&
                                             !item.cadenceRepeat && !item.frame.IsSourceDiscontinuity() &&
                                             !item.conversionFailed && item.converted;
                                     }
-                                    reserveResult = ready ? "settle_excess" : "unsafe_head";
+                                    reserveResult = ready ? (earlyCheck ? "early_signal_excess" : "settle_excess") : "unsafe_head";
+                                    if (earlyCheck) earlyReserve.ClearEvidence();
                                     if (ready) {
+                                        if (earlyCheck) earlyReserve.Complete();
                                         retire = extra;
                                         settledExcess = true;
                                     }
                                 }
                             }
+                        } else if (earlyCheck) {
+                            earlyReserve.ClearEvidence();
                         } else if (m_reserveSettlement.remaining && frameGeneration == m_queueGeneration && !m_transferStock) {
                             reserveResult = "policy_or_output_change";
                             m_reserveSettlement = {};

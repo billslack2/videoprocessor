@@ -31,6 +31,7 @@ VideoFrame::VideoFrame(const VideoFrame& videoFrame) :
 	m_counter(videoFrame.m_counter),
 	m_timingTimestamp(videoFrame.m_timingTimestamp),
 	m_captureTimingTimestamp(videoFrame.m_captureTimingTimestamp),
+	m_inputSignalGeneration(videoFrame.m_inputSignalGeneration),
 	m_captureArrivalTick(videoFrame.m_captureArrivalTick),
 	m_sourceDiscontinuity(videoFrame.m_sourceDiscontinuity),
 	m_sourceBuffer(videoFrame.m_sourceBuffer)
@@ -64,6 +65,7 @@ VideoFrame& VideoFrame::operator= (const VideoFrame& videoFrame)
 	m_counter = videoFrame.m_counter;
 	m_timingTimestamp = videoFrame.m_timingTimestamp;
 	m_captureTimingTimestamp = videoFrame.m_captureTimingTimestamp;
+	m_inputSignalGeneration = videoFrame.m_inputSignalGeneration;
 	m_captureArrivalTick = videoFrame.m_captureArrivalTick;
 	m_sourceDiscontinuity = videoFrame.m_sourceDiscontinuity;
 	m_sourceBuffer = videoFrame.m_sourceBuffer;

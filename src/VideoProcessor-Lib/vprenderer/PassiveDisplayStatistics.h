@@ -1,5 +1,6 @@
 #pragma once
 #include <PlaybackCounters.h>
+#include <PresentationRates.h>
 #include "PassiveDisplayProtocol.h"
 #include <array>
 #include <atomic>
@@ -137,7 +138,9 @@ class Meter
             i.threadId == previous.threadId && i.generation == previous.generation &&
             i.outputEpoch == previous.outputEpoch && i.viewport == previous.viewport;
         const bool continuous = screen && sameOutput && i.revision == previous.revision &&
-            i.perRefresh && previous.perRefresh && i.hz == previous.hz && at > screen &&
+            i.perRefresh && previous.perRefresh && at > screen &&
+            // The measured rate can move slightly between publications.
+            PresentationConfig::MatchedSourceRate(previous.hz, i.hz) &&
             frequency > 0 && at - screen <= frequency / 4;
         // PresentMon modes 4 and 3. A first sample, output change, or
         // unobserved interval is not evidence of a compositor transition.

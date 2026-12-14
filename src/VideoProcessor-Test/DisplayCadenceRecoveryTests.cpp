@@ -545,6 +545,7 @@ namespace Tests
 
 #include <SettledVideoDelay.h>
 #include <vprenderer/StartupFlipRecovery.h>
+#include <VideoFrame.h>
 
 namespace Tests
 {
@@ -692,6 +693,66 @@ namespace Tests
                 Assert::AreEqual(0,next());
                 Assert::AreEqual(0,next());
                 Assert::AreEqual(120,next());
+            }
+        }
+        TEST_METHOD(InputSignalIdentitySurvivesFrameQueueCopies)
+        {
+            int pixels=0;
+            VideoFrame a(&pixels,1,123,nullptr);
+            a.SetInputSignalGeneration(51);
+            VideoFrame b(a),c;
+            c=b;
+            Assert::IsTrue(b.InputSignalGeneration()==51 && c.InputSignalGeneration()==51);
+        }
+        TEST_METHOD(EarlySignalReserveHandlesStartAndSameFormatReacquireWithoutScene)
+        {
+            for (double hz : {23.976,24.0,25.0,29.97,30.0,48.0,50.0,59.94,60.0,120.0}) {
+                Feed a;
+                Policy::EarlyReserve s;
+                for (uint64_t signal : {1,2}) {
+                    const int64_t now = signal * 10000000;
+                    Assert::IsTrue(s.Active(signal,now,1000000,true));
+                    for (int n=0;n<10;++n)
+                        Assert::IsFalse(s.Observe(a.i.output,100+n,hz,5,4.03*1000/hz,true));
+                    Assert::IsTrue(s.Active(signal,now+3300000,1000000,true));
+                    // Replayed oldest-at-dequeue from the Epson, sources 5293..5296.
+                    uint64_t source=5293;
+                    for (double ms : {82.065,83.044,81.378,83.467}) {
+                        Assert::IsTrue(s.Observe(a.i.output,source,hz,5,ms*59.94/hz,true)==(source==5296));
+                        ++source;
+                    }
+                    s.Complete();
+                    ++a.i.output.generation;
+                    Assert::IsFalse(s.Active(signal,now+3600000,1000000,true));
+                    Assert::IsFalse(s.Active(signal-1,now+3700000,1000000,true));
+                }
+            }
+        }
+        TEST_METHOD(EarlyReserveRejectsWobbleInterruptedEvidenceAndLateSurplus)
+        {
+            for (int kind=0;kind<10;++kind) {
+                Policy::EarlyReserve s;
+                Feed a;
+                Assert::IsFalse(s.Active(0,1000,1000,true));
+                Assert::IsTrue(s.Active(7,1000,1000,true));
+                for(int i=0;i<6;++i) {
+                    if(i==3) {
+                        if(kind==0) ++a.i.output.revision;
+                        if(kind==1) ++a.i.output.generation;
+                        if(kind==2) ++a.i.output.epoch;
+                        if(kind==3) ++a.i.output.chain;
+                        if(kind==4) ++a.i.source;
+                        if(kind==5) a.i.captureHz=60;
+                        if(kind==6) Assert::IsTrue(s.Active(8,2000,1000,true));
+                    }
+                    Assert::IsFalse(s.Observe(a.i.output,++a.i.source,a.i.captureHz,
+                        kind==7 && i==3 ? 4 : 5,kind==8 && i==3 ? 67 : 81,kind!=9 || i!=3));
+                }
+                const uint64_t input=kind==6 ? 8 : 7;
+                Assert::IsFalse(s.Active(input,7000,1000,true));
+                Assert::IsFalse(s.Active(input,7001,1000,true));
+                Assert::IsFalse(s.Active(9,7002,1000,false));
+                Assert::IsFalse(s.Active(9,7003,1000,true));
             }
         }
         TEST_METHOD(OnlyLiveBoundarySurplusCanReopenReserveChecks)

@@ -958,6 +958,7 @@ HRESULT STDMETHODCALLTYPE BlackMagicDeckLinkCaptureDevice::VideoInputFrameArrive
 		VideoFrame vpVideoFrame(
 			data, m_capturedVideoFrameCount,
 			timingClockFrameTime, videoFrame, captureTimingClockFrameTime);
+		vpVideoFrame.SetInputSignalGeneration(InputSignalGeneration());
 
 		m_callback->OnCaptureDeviceVideoFrame(
 			this, captureRunToken, vpVideoFrame);

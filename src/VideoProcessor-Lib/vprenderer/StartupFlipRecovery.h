@@ -28,6 +28,58 @@ public:
         unsigned slots;
         bool eligible;
     };
+    // Render-loop local. Re-acquisition can reuse the same renderer, queue
+    // and format. Only a new input signal (or a new loop) opens this window.
+    // No display observer, scene decision or UI update is required.
+    class EarlyReserve
+    {
+        uint64_t signal = 0, lastSource = 0;
+        int64_t first = 0, frequency = 0;
+        Output output{};
+        double referenceHz = 0;
+        unsigned streak = 0;
+
+    public:
+        bool Active(uint64_t input, int64_t now, int64_t ticks, bool enabled)
+        {
+            if (input > signal) {
+                *this = {};
+                signal = input;
+                first = now;
+                frequency = ticks;
+            }
+            if (!input || input != signal || !first) return false;
+            if (!enabled || ticks <= 0 || frequency != ticks || now < first || now - first >= 5 * ticks)
+                first = 0;
+            return first != 0;
+        }
+
+        void ClearEvidence() { streak = 0; }
+        void Complete() { first = 0; }
+
+        // Five queued at a reserve of four can be capture phase alone.
+        // Require at least half a period of excess age at DEQUEUE on four
+        // consecutive, backpressured submissions. Retire at most one.
+        bool Observe(const Output& o, uint64_t source, double hz, size_t depth,
+            double oldestMs, bool reliable)
+        {
+            if (!first || !reliable || !source || !o.generation || !o.epoch || !o.monitor ||
+                !o.chain || o.reserve < 2 || depth <= o.reserve ||
+                !(oldestMs * hz >= (o.reserve + 0.5) * 1000.0)) {
+                ClearEvidence();
+                return false;
+            }
+            if (!streak || !output.Same(o) || source != lastSource + 1 ||
+                !PresentationConfig::MatchedSourceRate(referenceHz,hz)) {
+                streak = 0;
+                output = o;
+                referenceHz = hz;
+            }
+            lastSource = source;
+            return ++streak >= 4;
+        }
+    };
+
     enum class Result { Waiting, Normal, CheckReserve, CheckSpare, Verified, StillHigh, Inconclusive };
     bool Pending() const { return pending; }
     bool Active(int64_t ticket) const { return ticket > 0 && (ticket > start || (ticket == start && open)); }

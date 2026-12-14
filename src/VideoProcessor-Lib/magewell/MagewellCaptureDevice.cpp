@@ -1720,6 +1720,7 @@ void MagewellCaptureDevice::CaptureThreadBody(CaptureRunToken captureRunToken)
 			captureTimestamp + m_frameOffsetTicks.load(),
 			static_cast<IUnknown*>(buffer),
 			captureTimestamp);
+		videoFrame.SetInputSignalGeneration(InputSignalGeneration());
 
 		if (counter == 1 || counter % 300 == 0)
 			DebugLog::Log("Magewell delivering frame %llu, latency %.1f ms",
