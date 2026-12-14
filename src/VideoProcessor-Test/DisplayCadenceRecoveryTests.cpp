@@ -581,16 +581,15 @@ namespace Tests
                 return result;
             }
             void Request() {
-                Assert::IsTrue(Run()==Result::Recreate && policy.Pending());
+                Assert::IsTrue(Run()==Result::CheckSpare && policy.Pending());
             }
             bool Take(bool eligible=true) {
                 return policy.Take(counts.cutoff,i.now+1000,f,counts,eligible);
             }
-            void Replace(bool success=true) {
+            void CheckSpare(bool success=true) {
                 Request();
                 Assert::IsTrue(Take());
-                ++i.output.epoch; ++i.output.revision;
-                policy.Recreated(success,i.output,i.now+12000);
+                policy.CheckedSpare(success,i.output,i.now+12000);
             }
         };
     public:
@@ -603,10 +602,9 @@ namespace Tests
                 a.i.depth=a.i.output.reserve=hz==50.0 ? 9 : 4;
                 const double p=1000.0/a.i.displayHz;
                 const double total=(a.i.depth+4.35)*p;
-                Assert::IsTrue(a.Run(50,3.78*p,total)==Result::Recreate);
+                Assert::IsTrue(a.Run(50,3.78*p,total)==Result::CheckSpare);
                 Assert::IsTrue(a.policy.SameRate(hz,a.i.displayHz) && a.Take());
-                ++a.i.output.epoch; ++a.i.output.revision;
-                a.policy.Recreated(true,a.i.output,a.i.now+12000);
+                a.policy.CheckedSpare(true,a.i.output,a.i.now+12000);
                 Assert::IsTrue(a.Run(50,2.78*p,total-p)==Result::Verified);
                 Assert::IsFalse(a.policy.Active(a.counts.cutoff));
             }
@@ -641,7 +639,7 @@ namespace Tests
             Assert::IsFalse(a.policy.SameRate(59.94,60.0));
             Assert::IsFalse(a.Take(a.policy.SameRate(24.0,24.0)));
             Feed b;
-            b.Replace();
+            b.CheckSpare();
             b.i.captureHz=b.i.displayHz=50;
             Assert::IsTrue(b.Step()==Result::Inconclusive);
             Feed c;
@@ -704,13 +702,22 @@ namespace Tests
             a.i.source++;
             a.Request();
             Assert::IsTrue(a.Take());
-            // DXGI may reuse the pointer. The epoch must still change.
-            ++a.i.output.epoch; ++a.i.output.revision;
-            a.policy.Recreated(true,a.i.output,a.i.now+13000);
+            a.policy.CheckedSpare(true,a.i.output,a.i.now+13000);
             Assert::IsTrue(a.policy.Verifying());
             Assert::IsTrue(a.Run(45,46.8,124.7)==Result::Verified);
             Assert::IsFalse(a.policy.Active(a.counts.cutoff));
             Assert::IsTrue(a.Run(50)==Result::Waiting && !a.policy.Pending());
+        }
+        TEST_METHOD(StartupCannotVerifyAcrossReplacedChainOrEpoch) {
+            for (int kind=0;kind<2;++kind) {
+                Feed a;
+                a.Request();
+                Assert::IsTrue(a.Take());
+                if (kind) ++a.i.output.epoch;
+                else ++a.i.output.chain;
+                a.policy.CheckedSpare(true,a.i.output,a.i.now+1000);
+                Assert::IsFalse(a.policy.Verifying());
+            }
         }
         TEST_METHOD(HealthyStartupClosesWindowAndIgnoresLaterDrift) {
             Feed a;
@@ -721,10 +728,10 @@ namespace Tests
             a.counts.cutoff=a.i.now;
             a.Request();
         }
-        TEST_METHOD(ReplacementCannotLoopOrClaimUnverifiedSuccess) {
+        TEST_METHOD(SpareCreditCheckCannotLoopOrClaimUnverifiedSuccess) {
             for (int kind=0;kind<5;++kind) {
                 Feed a;
-                a.Replace(kind!=0);
+                a.CheckSpare(kind!=0);
                 if (kind==1) Assert::IsTrue(a.Run()==Result::StillHigh);
                 if (kind==2) Assert::IsTrue(a.Run(44,47.4,130.75)==Result::Inconclusive);
                 if (kind==3) {
@@ -739,7 +746,7 @@ namespace Tests
                 Assert::IsTrue(a.Run(70)==Result::Waiting && !a.policy.Pending());
             }
         }
-        TEST_METHOD(NoStartupRebuildOnWrongPathOrUncorroboratedAge) {
+        TEST_METHOD(NoStartupAdjustmentOnWrongPathOrUncorroboratedAge) {
             for (int kind=0;kind<13;++kind) {
                 Feed a;
                 if (kind==0) a.f.mode=4;

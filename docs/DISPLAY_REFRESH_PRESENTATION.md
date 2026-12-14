@@ -355,7 +355,7 @@ is the Windows display event. It excludes any later projector processing.
 | Consumer | Maximum age of the screen event | Behavior |
 | --- | --- | --- |
 | OSD delay | 3 seconds | Use the latest matching measurement, otherwise try the presentation estimate. |
-| Startup check | 750 ms | Consider one local swapchain recreation if source and presentation evidence agree. |
+| Startup check | 750 ms | Check once for a spare slot if source and presentation evidence agree. |
 | Scene correction | 1 second while learning, 500 ms to act | Recheck the current cut and the latest counters before acting. |
 | Delay action | 750 ms | Publish only a stable measured value after startup, with no estimated fallback. |
 
@@ -378,11 +378,19 @@ and total source age must indicate an extra refresh. Ordinary phase variation
 and Composed Flip do not qualify. A new HDMI session can arm a new check.
 Resetting the OSD counters or changing a viewport cannot.
 
-VP rechecks the monitor, queue head and measurement before rebuilding the
-swapchain at a safe point before dequeue. It verifies the replacement once.
-Look for `VP startup flip` in the log. A successful recreation alone does
-not establish that delay improved. Inconclusive evidence cannot trigger a
-second attempt in that session.
+VP rechecks the monitor, queue head and measurement before dequeue. It can
+retire one already signaled spare slot without waiting or replacing the live
+swapchain. Only a measured improvement in both presentation and total delay
+counts as verified. A missing spare or inconclusive result ends the check.
+Look for `VP startup flip` in the log.
+
+Independent of this setting, a successful timeout fallback in matched
+progressive worker playback above 50 Hz accounts for one late DXGI signal
+inside the existing wait budget. A measured return from Composed Flip to
+Independent Flip on the same output can reopen the bounded reserve check.
+The transition alone cannot retire a source. Existing backpressure,
+continuity, age and conversion checks still apply, and any skipped sources
+are counted as recovery drops.
 
 ### Optional scene correction and delay actions
 

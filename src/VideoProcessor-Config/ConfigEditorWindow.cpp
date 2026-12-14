@@ -9207,9 +9207,9 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             QStringLiteral("general"), QStringLiteral("optimize_startup_delay"), true);
         optimizeStartupDelay->setToolTip(QStringLiteral(
             "VP Renderer only. Applies to all queue profiles. After startup or signal recovery, "
-            "VP can rebuild presentation once if Windows is buffering an extra frame. "
+            "VP can check once for an extra available presentation slot without restarting video. "
             "Requires matched progressive rates, Independent Flip and presentation depth 3. "
-            "This may briefly interrupt video. Audio settings stay unchanged."));
+            "Audio settings stay unchanged."));
         header->insertWidget(header->indexOf(subtitle) + 1, optimizeStartupDelay, 0, Qt::AlignLeft);
     }
     if (noInheritanceNote)

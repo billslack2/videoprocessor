@@ -354,6 +354,35 @@ public:
         }
     }
 
+    TEST_METHOD(IndependentReturnNeedsAnObservedSwitchOnTheSameOutput)
+    {
+        for (int kind=0;kind<10;++kind) {
+            Meter m;
+            for (int k=0;k<3;++k) {
+                const int at=1000+100*k;
+                auto f=Frame(at);
+                auto e=Present(at,at+40);
+                f.clock={1,50000,100000,at-10,at-10};
+                f.capture=45000; f.source=20+k;
+                e.mode=k || kind==1 ? 3 : 4;
+                if (k) {
+                    if (kind==2) ++f.outputEpoch;
+                    if (kind==3) ++f.viewport;
+                    if (kind==4) ++f.revision;
+                    if (kind==5) { ++f.generation; ++f.clock.generation; }
+                    if (kind==6) { ++f.swapchain; ++e.address; }
+                    if (kind==7) f.perRefresh=false;
+                    if (kind==8) f.hz=24.0;
+                    if (kind==9 && k==1) m.RequestReset(at);
+                }
+                m.SubmitIntent(f);
+                m.ObserveEvent(e);
+                m.Drain(6000);
+                Assert::IsTrue(m.LatestDelay().independentReturn == (kind==0 && k ? 1140 : 0));
+            }
+        }
+    }
+
     TEST_METHOD(DisplayDelayUsesSelectedCaptureAndActualScanoutAcrossClockDomains)
     {
         Meter m;

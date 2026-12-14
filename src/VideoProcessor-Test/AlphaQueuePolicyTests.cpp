@@ -681,9 +681,9 @@ namespace Tests
             Assert::IsFalse(CanMaintainReserve((std::numeric_limits<size_t>::max)(),3,8));
         }
 
-        TEST_METHOD(StartupTimeoutAccountsOnlyOneSuccessfulUncreditedSubmission)
+        TEST_METHOD(TimeoutAccountsOnlyOneSuccessfulUncreditedSubmission)
         {
-            DxgiFlipQueue::StartupCredit credit;
+            DxgiFlipQueue::LateCredit credit;
             for (bool trial : {false,true}) for (bool timeout : {false,true})
                 for (HRESULT result : {HRESULT(S_OK), HRESULT(DXGI_STATUS_OCCLUDED), HRESULT(E_FAIL)}) {
                     credit.Submitted(trial,timeout,result);

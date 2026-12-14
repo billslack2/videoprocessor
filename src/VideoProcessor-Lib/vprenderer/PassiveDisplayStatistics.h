@@ -24,6 +24,10 @@ struct DisplayDelay
     double leadMs = 0, totalMs = 0;
     uint32_t mode = 0;
 
+    // QPC of the last observed Composed Flip -> Independent Flip on this
+    // exact output. A worker publication can combine many display events.
+    int64_t independentReturn = 0;
+
     // A sample belongs to exactly one output lifetime. Callers additionally
     // decide which modes, source range and age are appropriate for their use.
     bool MatchesOutput(uint64_t sourceGeneration, uint64_t outputEpoch,
@@ -129,10 +133,16 @@ class Meter
             if (i.plannedRepeat) ++totals.plannedRepeats;
         }
         const auto at = static_cast<int64_t>(e.screen);
-        const bool same = mode == e.mode && i.swapchain == previous.swapchain &&
+        const bool sameOutput = i.swapchain == previous.swapchain &&
             i.threadId == previous.threadId && i.generation == previous.generation &&
             i.outputEpoch == previous.outputEpoch && i.viewport == previous.viewport;
-        if (screen && !same) Gap();
+        const bool continuous = screen && sameOutput && i.revision == previous.revision &&
+            i.perRefresh && previous.perRefresh && i.hz == previous.hz && at > screen &&
+            frequency > 0 && at - screen <= frequency / 4;
+        // PresentMon modes 4 and 3. A first sample, output change, or
+        // unobserved interval is not evidence of a compositor transition.
+        const auto returned = continuous && mode == 4 && e.mode == 3 ? at : int64_t(0);
+        if (screen && (!sameOutput || mode != e.mode)) Gap();
         if (screen && previous.perRefresh && i.perRefresh && frequency > 0) {
             const double periods = (at - screen) * i.hz / frequency;
             const double nearest = std::round(periods);
@@ -145,7 +155,9 @@ class Meter
                 totals.held += static_cast<uint64_t>(nearest) - 1;
             } else Gap();
         } else if (screen && (!previous.perRefresh || !i.perRefresh)) Gap();
+        const auto marker = returned ? returned : (continuous ? delay.independentReturn : 0);
         delay = MeasureDelay(i, at, frequency, e.mode);
+        if (delay.screen && e.mode == 3) delay.independentReturn = marker;
         previous = i;
         screen = at;
         mode = e.mode;

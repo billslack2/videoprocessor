@@ -4705,6 +4705,8 @@ struct LibplaceboVideoRenderer::Impl
     PassiveDisplayObserver displayObserver;
     std::atomic<int64_t> liveStartCutoff{0}; // UI publishes once per completed live warm-up
     StartupFlipRecovery startupFlip; // render thread only
+    int64_t lastIndependentReturn = 0;
+    uint64_t settleAfterReturn = 0; // one submission serial, never a timer
     uintptr_t submittedChain = 0;
     PassiveDisplayStatistics::ClockPair previousCaptureClock{}; // render thread only
     double observerSourceHz = 0.0;
@@ -8960,13 +8962,25 @@ struct LibplaceboVideoRenderer::Impl
             submittedChain, reinterpret_cast<uintptr_t>(negotiatedMonitor), reserve};
     }
 
-    void ObserveStartupFlip(int64_t ticket, const AlphaPresentationRecord& record,
+    void ObserveFlipDelay(int64_t ticket, const AlphaPresentationRecord& record,
         const AlphaDxgiPresentationSample& sample, double captureHz, size_t reserve, bool eligible)
     {
         PassiveDisplayStatistics::DisplayDelay frame{};
         DisplayCountersV1 counts{};
         int64_t frequency = 0;
-        displayObserver.TrySample(frame, counts, frequency);
+        const bool observed = displayObserver.TrySample(frame, counts, frequency);
+        if (observed && frame.independentReturn > lastIndependentReturn) {
+            lastIndependentReturn = frame.independentReturn;
+            const auto output = FlipOutput(reserve);
+            if (eligible && frame.mode == 3 && counts.fresh && !counts.error &&
+                frequency > 0 && frequency == sample.qpcFrequency &&
+                frame.independentReturn >= counts.cutoff && frame.independentReturn <= frame.screen &&
+                record.swapEndQpc >= frame.screen && record.swapEndQpc - frame.independentReturn <= frequency &&
+                frame.source && frame.source <= record.sourceSequence &&
+                frame.MatchesOutput(output.generation, output.epoch, output.revision, output.viewport, output.chain) &&
+                PresentationConfig::MatchedCaptureRate(captureHz, sample.expectedDisplayHz))
+                settleAfterReturn = renderLoadSubmissionSerial;
+        }
         using Result = StartupFlipRecovery::Result;
         const auto status = startupFlip.Observe(ticket, {FlipOutput(reserve), record.sourceSequence,
             record.swapEndQpc, sample.qpcFrequency, captureHz, sample.expectedDisplayHz,
@@ -8974,7 +8988,7 @@ struct LibplaceboVideoRenderer::Impl
                 (!counts.fresh || frequency == sample.qpcFrequency)}, frame, counts);
         if (status == Result::Waiting) return;
         const char* result = status == Result::Normal ? "normal" :
-            status == Result::Recreate ? "extra_refresh" :
+            status == Result::CheckSpare ? "extra_refresh" :
             status == Result::Verified ? "verified" :
             status == Result::StillHigh ? "still_high" : "inconclusive";
         DebugLog::Log("VP startup flip: result=%s generation=%llu epoch=%llu source=%llu reserve=%zu depth=%zu slots=%u display_hz=%.6f present_ms=%.3f total_ms=%.3f",
@@ -21551,7 +21565,7 @@ releaseDriftBaseRetention =
                 DebugLog::Log("VP anamorphic render failure: schema=1 sequence=%llu generation=%llu recovery=%d present_policy=black_clear consume_acquired_frame=1",
                     sourceSequence, frameGeneration, hookRender.retried ? 1 : 0);
             }
-            const double startupSourceHz = flipQueue.TimedOut() && rendered && !cadenceRepeat &&
+            const double timeoutSourceHz = flipQueue.TimedOut() && rendered && !cadenceRepeat &&
                 !repeatedTemporalOutput && statePtr && statePtr->displayMode &&
                 !statePtr->displayMode->IsInterlaced() ? statePtr->displayMode->RefreshRateHz() : 0.0;
             if (handoffDeadline > 0 && rendered) {
@@ -21565,9 +21579,9 @@ releaseDriftBaseRetention =
                 swapStartQpc = PerformanceCounterNow();
                 handoffWaitMs = DxgiFlipQueue::Ms(swapStartQpc - waitStarted);
                 criticalPath.HandoffCompleted(swapStartQpc);
-                submitted = PresentSubmittedLibplaceboFrame(stamp, startupSourceHz);
+                submitted = PresentSubmittedLibplaceboFrame(stamp, timeoutSourceHz);
             } else {
-                submitted = SubmitLibplaceboFrameChecked(stamp, startupSourceHz);
+                submitted = SubmitLibplaceboFrameChecked(stamp, timeoutSourceHz);
             }
         }
 		const int64_t swapEndQpc = PerformanceCounterNow();
@@ -22213,12 +22227,15 @@ releaseDriftBaseRetention =
             observerSourceHz = nominalSourceRateHz > 0.0 ? nominalSourceRateHz : captureRateHz;
             const AlphaDxgiPresentationSample sample = ObservePresent(record, sourceRepeat, stages, captureRateHz, cadenceRepeat);
             const auto ticket = liveStartCutoff.load(std::memory_order_acquire);
-            if (activeSettings.optimizeStartupDelay && startupFlip.Active(ticket)) {
+            // Query the nonblocking observer outside startup only when a
+            // source surplus could actually need checking.
+            const bool startupCheck = activeSettings.optimizeStartupDelay && startupFlip.Active(ticket);
+            if (startupCheck || (record.queueDepthAfterDequeue > desiredQueueDepth && StableFlipOutput())) {
                 const bool eligible = sourceRepeat == SourceRepeatKind::NewSource &&
                     state.displayMode && !state.displayMode->IsInterlaced() &&
                     !videoFrame.IsSourceDiscontinuity() && !record.temporalActive &&
                     !flipQueue.Bypassed() && !cadencePendingActionId && StableFlipOutput();
-                ObserveStartupFlip(ticket, record, sample, captureRateHz, desiredQueueDepth, eligible);
+                ObserveFlipDelay(startupCheck ? ticket : 0, record, sample, captureRateHz, desiredQueueDepth, eligible);
             }
             LogFrameStamp(stamp,record);
             if (AnalysisDiagnosticTrace::FramesActive())
@@ -23242,20 +23259,20 @@ releaseDriftBaseRetention =
     bool lastRenderPresentationPaused=false;
     HRESULT lastUnavailablePresentResult=S_OK;
     uint64_t lastUnavailablePresentLogTick=0;
-    bool PresentNativeChecked(IDXGISwapChain* chain, double startupSourceHz = 0.0)
+    bool PresentNativeChecked(IDXGISwapChain* chain, double timeoutSourceHz = 0.0)
     {
-        // Only the first matched progressive startup burst, never a
-        // conventional path, repeat, or ordinary 24 Hz refresh wait.
+        // A checked fallback Present can leave an unconsumed slot even
+        // long after startup. Exclude ordinary slow-refresh waits.
         bool reconcile = false;
-        if (startupSourceHz > 0 && flipQueue.TimedOut() && settleReserve.load(std::memory_order_acquire) &&
-            renderLoadSubmissionSerial < 24 && !temporalRenderer.Active()) {
+        if (timeoutSourceHz > 0 && flipQueue.TimedOut() && settleReserve.load(std::memory_order_acquire) &&
+            !temporalRenderer.Active() && !displayVsyncClock.Active()) {
             const auto raster = displayRefreshRate.OutputRaster();
             const auto hz = raster.hasMode ? DisplayRefreshRateHz(raster.mode.refreshRate) : 0.0;
-            reconcile = hz >= 55.0 && hz <= 65.0 && PresentationConfig::MatchedSourceRate(startupSourceHz, hz);
+            reconcile = hz > 50.0 && PresentationConfig::MatchedCaptureRate(timeoutSourceHz, hz);
         }
         const HRESULT result = flipQueue.Present(chain,reconcile);
         if (reconcile)
-            DebugLog::Log("VP startup slot: serial=%llu event=timeout_present result=0x%08X wait_ms=%.3f",
+            DebugLog::Log("VP flip slot: serial=%llu event=timeout_present result=0x%08X wait_ms=%.3f",
                 renderLoadSubmissionSerial,static_cast<unsigned>(result),flipQueue.CreditWaitMs());
         presentationAttempt.Presented(result == DXGI_STATUS_OCCLUDED);
         if (result == S_OK) return true;
@@ -23293,18 +23310,18 @@ releaseDriftBaseRetention =
             stamp.generation,stamp.selected,stamp.output,record.presentId,record.sourceSequence,
             record.cadenceRepeat?1:0,stamp.drawn?1:0,stamp.drawTicks);
     }
-    bool SubmitLibplaceboFrameChecked(Stamp& stamp, double startupSourceHz = 0.0)
+    bool SubmitLibplaceboFrameChecked(Stamp& stamp, double timeoutSourceHz = 0.0)
     {
         // submit consumes start_frame's lock/backbuffer even on failure.
-        return pl_swapchain_submit_frame(swapchain) && PresentSubmittedLibplaceboFrame(stamp, startupSourceHz);
+        return pl_swapchain_submit_frame(swapchain) && PresentSubmittedLibplaceboFrame(stamp, timeoutSourceHz);
     }
-    bool PresentSubmittedLibplaceboFrame(Stamp& stamp, double startupSourceHz)
+    bool PresentSubmittedLibplaceboFrame(Stamp& stamp, double timeoutSourceHz)
     {
         CComPtr<IDXGISwapChain> native;
         native.Attach(pl_d3d11_swapchain_unwrap(swapchain));
         // Do not also call pl_swapchain_swap_buffers: D3D11 would Present twice.
         DrawFrameStamp(native,stamp);
-        return PresentNativeChecked(native, startupSourceHz);
+        return PresentNativeChecked(native, timeoutSourceHz);
     }
 
     bool UseMatchedRefresh(const VideoStateComPtr& state) const
@@ -27806,8 +27823,8 @@ bool LibplaceboVideoRenderer::WaitForDisplaySlot(
             renderGuard.unlock();
             const DWORD result = DxgiFlipQueue::Wait(pending, 4);
             renderGuard.lock();
-            if (!sourceGeneration && queue.ReconcileStartupCredit(pending,result)) {
-                DebugLog::Log("VP startup slot: serial=%llu event=late_signal_accounted",
+            if (!sourceGeneration && queue.ReconcileLateCredit(pending,result)) {
+                DebugLog::Log("VP flip slot: serial=%llu event=late_signal_accounted",
                     m_impl->renderLoadSubmissionSerial);
                 continue;
             }
@@ -28013,31 +28030,20 @@ void LibplaceboVideoRenderer::RecoverStartupFlipLocked()
         return;
     }
 
-    const auto before = PerformanceCounterNow();
-    const bool recreated = out.RebuildPresentation("startup extra display refresh");
-    const bool usable = recreated && out.StableFlipOutput() &&
-        SwapchainOutputProbe::Matches(out.swapchain, out.vpOwnedSwapchain, out.negotiatedMonitor);
-    auto replacement = out.FlipOutput(o.reserve);
-    replacement.chain = 0;
-    if (usable) {
-        {
-            CComPtr<IDXGISwapChain> chain;
-            chain.Attach(pl_d3d11_swapchain_unwrap(out.swapchain));
-            replacement.chain = reinterpret_cast<uintptr_t>(chain.p);
-        }
-        // A replacement can release several credits at once. Reuse the
-        // bounded post-transition reserve check without clearing live video.
+    // Do not tear down queued video to change latency. A confirmed high
+    // reading permits one nonblocking check on the existing output only.
+    const bool retired = out.flipQueue.TryRetireSpare();
+    if (retired) {
         std::lock_guard<std::mutex> lock(m_queueMutex);
         if (!m_stopRequested && m_queueGeneration == o.generation && !m_startupPrefillPending)
             m_reserveSettlement.Begin(o.reserve, out.flipQueue.Depth(), m_frameQueueMaxSize);
-    }
 #if defined(VP_SCENE_CORRECTION)
-    out.sceneCut.Reset();
+        out.sceneCut.Reset();
 #endif
-    const auto after = PerformanceCounterNow();
-    check.Recreated(usable && replacement.chain, replacement, after);
-    DebugLog::Log("VP startup flip: result=rebuild attempt=1 source=%llu recreated=%d verifying=%d epoch=%llu elapsed_ms=%.3f hdmi_resync=0",
-        prior.source, int(recreated), int(check.Verifying()), replacement.epoch, DxgiFlipQueue::Ms(after-before));
+    }
+    check.CheckedSpare(retired, out.FlipOutput(o.reserve), PerformanceCounterNow());
+    DebugLog::Log("VP startup flip: result=%s source=%llu verifying=%d epoch=%llu",
+        retired ? "spare_retired" : "no_spare", prior.source, int(check.Verifying()), o.epoch);
 }
 
 void LibplaceboVideoRenderer::RenderLoop()
@@ -29432,8 +29438,17 @@ void LibplaceboVideoRenderer::RenderLoop()
 								retire=0;
 							}
 						}
-                        // Settle once per prime or actual recovery. A single late
-                        // submission or normal phase wobble cannot start this.
+                        // A confirmed return from composition may leave a
+                        // surplus even without a timeout. Reuse the bounded
+                        // post-prime proof, never trim on the event itself.
+                        if (m_impl->settleAfterReturn && m_impl->settleAfterReturn == m_impl->renderLoadSubmissionSerial &&
+                            !m_reserveSettlement.remaining && !m_transferStock && !retire &&
+                            queueDepthAfterDequeue > recoveryTarget && actuallySubmitted &&
+                            frameGeneration == m_queueGeneration && !m_startupPrefillPending) {
+                            m_reserveSettlement.Begin(recoveryTarget, m_impl->flipQueue.Depth(), m_frameQueueMaxSize);
+                            if (m_reserveSettlement.remaining) reserveResult = "independent_return";
+                        }
+                        m_impl->settleAfterReturn = 0;
                         const bool checkReserve = (m_reserveSettlement.remaining || retire) &&
                             m_impl->settleReserve.load(std::memory_order_acquire);
                         if (checkReserve) reserveDisplayHz = QueueDisplayRefreshHz();

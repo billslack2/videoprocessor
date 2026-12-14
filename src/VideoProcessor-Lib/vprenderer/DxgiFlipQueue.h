@@ -22,7 +22,7 @@ public:
     // Only a successful timeout fallback can leave an unmatched signal.
     // One subsequent signal belongs to that submitted frame. Never carry a
     // balance across replacement, failure or a second bypass.
-    struct StartupCredit
+    struct LateCredit
     {
         bool owed = false;
         void Submitted(bool reconcile, bool timeout, HRESULT result)
@@ -44,7 +44,7 @@ public:
         eligible.store(false, std::memory_order_release);
         verifiedDepth.store(0, std::memory_order_release);
         signal.reset();
-        startupCredit = {};
+        lateCredit = {};
         reserved = false;
         waitStart = 0;
         waitMs = creditMs = maxLeadMs = 0.0;
@@ -141,18 +141,26 @@ public:
 
     // Only the interruptible, pre-dequeue loop can account for a late
     // signal. Keep the original wait start and its existing timeout budget.
-    bool ReconcileStartupCredit(const Lease& lease, DWORD result)
+    bool ReconcileLateCredit(const Lease& lease, DWORD result)
     {
-        return Same(lease) && !reserved && startupCredit.Consume(result);
+        return Same(lease) && !reserved && lateCredit.Consume(result);
     }
 
-    HRESULT Present(IDXGISwapChain* chain, bool reconcileStartupCredit = false)
+    // Only after independently confirming an extra refresh. Never wait for
+    // another signal here or spend one assigned to a submitted fallback.
+    bool TryRetireSpare()
+    {
+        auto pending = Pending();
+        return pending && !lateCredit.owed && Wait(pending, 0) == WAIT_OBJECT_0;
+    }
+
+    HRESULT Present(IDXGISwapChain* chain, bool reconcileLateCredit = false)
     {
         const bool async = HasCredit();
         const bool timedOut = reserved && TimedOut();
         reserved = false;
         eligible.store(false, std::memory_order_release);
-        startupCredit = {};
+        lateCredit = {};
         if (!chain) return E_POINTER;
         HRESULT hr = chain->Present(1, async ? DXGI_PRESENT_DO_NOT_WAIT : 0);
         // A rejected nonblocking call did not transfer ownership. Finish the
@@ -161,7 +169,7 @@ public:
             ++busyRetries;
             hr = chain->Present(1, 0);
         }
-        startupCredit.Submitted(reconcileStartupCredit && Active(), timedOut, hr);
+        lateCredit.Submitted(reconcileLateCredit && Active(), timedOut, hr);
         return hr;
     }
 
@@ -189,7 +197,7 @@ public:
     uint64_t waitFailures = 0, busyRetries = 0;
 private:
     Lease signal;
-    StartupCredit startupCredit;
+    LateCredit lateCredit;
     std::atomic<UINT> verifiedDepth{0};
     std::atomic_bool eligible{false};
     bool reserved = false, bypass = false;

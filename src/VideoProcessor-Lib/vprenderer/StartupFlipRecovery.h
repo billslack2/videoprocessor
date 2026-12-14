@@ -28,7 +28,7 @@ public:
         unsigned slots;
         bool eligible;
     };
-    enum class Result { Waiting, Normal, Recreate, Verified, StillHigh, Inconclusive };
+    enum class Result { Waiting, Normal, CheckSpare, Verified, StillHigh, Inconclusive };
     bool Pending() const { return pending; }
     bool Active(int64_t ticket) const { return ticket > 0 && (ticket > start || (ticket == start && open)); }
     bool Verifying() const { return open && attempted; }
@@ -105,7 +105,7 @@ public:
         }
         if (band == 1) return Finish(Result::Normal);
         pending = true;
-        return Result::Recreate;
+        return Result::CheckSpare;
     }
 
     // Consume only at the next pre-dequeue safe point after checking the
@@ -126,15 +126,12 @@ public:
         oldTotal = total;
         return true;
     }
-    void Recreated(bool ok, const Output& replacement, int64_t now)
+    void CheckedSpare(bool retired, const Output& current, int64_t now)
     {
-        if (!attempted || !ok || replacement.epoch == last.output.epoch ||
-            replacement.monitor != last.output.monitor || replacement.generation != last.output.generation ||
-            replacement.reserve != last.output.reserve || replacement.viewport != last.output.viewport) {
+        if (!attempted || !retired || !last.output.Same(current)) {
             Finish(Result::Inconclusive);
             return;
         }
-        last.output = replacement;
         floor = now;
         ClearWindow();
     }
