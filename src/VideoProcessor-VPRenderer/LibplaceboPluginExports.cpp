@@ -80,6 +80,13 @@ VideoProcessorLibplaceboDestroyRenderer(IVideoRenderer* renderer)
 }
 
 extern "C" __declspec(dllexport) bool __cdecl
+VideoProcessorCanKeepFullscreenQueueV1(const IVideoRenderer* renderer, double* totalMs)
+{
+    return renderer && totalMs &&
+        static_cast<const LibplaceboVideoRenderer*>(renderer)->CanKeepFullscreenQueue(*totalMs);
+}
+
+extern "C" __declspec(dllexport) bool __cdecl
 VideoProcessorGetObservedDelayV1(const IVideoRenderer* renderer, ObservedVideoDelayV1* delay)
 {
     return renderer && delay &&

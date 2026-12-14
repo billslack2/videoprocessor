@@ -4663,6 +4663,7 @@ struct LibplaceboVideoRenderer::Impl
 	AlphaPresentationTelemetry presentationTelemetry;
 	std::mutex osdDelayMutex;
 	AlphaOsdDelayEstimate liveDelayEstimate, osdDelayEstimate;
+    size_t latestSettledReserve = 0; // protected by osdDelayMutex
     bool startupDelayPending = false; // protected by osdDelayMutex
 	uint64_t lastFramePacingGeneration = 0;
 	int64_t lastFramePacingSubmitQpc = 0;
@@ -22248,7 +22249,13 @@ releaseDriftBaseRetention =
                 }
             }
             observerSourceHz = nominalSourceRateHz > 0.0 ? nominalSourceRateHz : captureRateHz;
-            const AlphaDxgiPresentationSample sample = ObservePresent(record, sourceRepeat, stages, captureRateHz, cadenceRepeat);
+            const bool settled = activeSettings.optimizeStartupDelay && desiredQueueDepth >= 2 &&
+                queueDepthAfterDequeue == desiredQueueDepth && sourceRepeat == SourceRepeatKind::NewSource &&
+                record.selectedSourceSequence == sourceSequence && !record.temporalActive &&
+                !videoFrame.IsSourceDiscontinuity() && state.displayMode && !state.displayMode->IsInterlaced() &&
+                !flipQueue.Bypassed() && !cadencePendingActionId && StableFlipOutput();
+            const AlphaDxgiPresentationSample sample = ObservePresent(record, sourceRepeat, stages,
+                captureRateHz, cadenceRepeat, settled ? desiredQueueDepth : 0);
             earlyReserve.Surface(FlipOutput(desiredQueueDepth),submittedWidth,submittedHeight,
                 record.swapEndQpc,sample.qpcFrequency);
             const auto ticket = liveStartCutoff.load(std::memory_order_acquire);
@@ -23095,7 +23102,8 @@ releaseDriftBaseRetention =
 	}
 
     AlphaDxgiPresentationSample ObservePresent(AlphaPresentationRecord& record, SourceRepeatKind outputKind,
-        const AlphaRecoveryHistory::Stages& stages = {}, double sourceHz = 0, bool plannedRepeat = false)
+        const AlphaRecoveryHistory::Stages& stages = {}, double sourceHz = 0, bool plannedRepeat = false,
+        size_t settledReserve = 0)
     {
         const int64_t submittedAtNs = SteadyClockNowNs();
         // Both presenters reach this point only after a successful submission.
@@ -23206,7 +23214,9 @@ releaseDriftBaseRetention =
             record.submitQpc, record.swapEndQpc, hz, outputKind == SourceRepeatKind::CadenceRepeat,
             perRefresh, previousDisplay.swapEndQpc, shown.RefreshesSince(previousDisplay, record.swapEndQpc),
             record.selectedSourceSequence, startupReadinessRevision.load(std::memory_order_acquire),
-            record.selectedCaptureTimestamp, previousCaptureClock, plannedRepeat});
+            record.selectedCaptureTimestamp, previousCaptureClock, plannedRepeat,
+            settledReserve && PresentationConfig::MatchedCaptureRate(observerSourceHz,hz)
+                ? settledReserve : 0});
         {
             // FinishPacing can move ReadyAt past the actual waitable wake.
             // Only an unmodified, successful wait can supply phase.
@@ -23236,6 +23246,7 @@ releaseDriftBaseRetention =
             // Never hold the publication lock across a DXGI query or wait for UI sampling.
             std::unique_lock<std::mutex> guard(osdDelayMutex, std::try_to_lock);
             if (guard.owns_lock()) {
+                latestSettledReserve = settledReserve;
                 osdDelayEstimate = liveDelayEstimate;
                 osdDelayEstimate.chain = reinterpret_cast<uintptr_t>(chain);
                 osdDelayEstimate.viewport = record.presentationEpoch;
@@ -25709,6 +25720,44 @@ void LibplaceboVideoRenderer::SetRenderLoadDisplayRefreshRate(
 		validated, std::memory_order_release);
 }
 
+
+// Called once at a standalone host-settle deadline. Never depend on a
+// warmup cutoff or an estimated OSD value. Busy/stale means ordinary reset.
+bool LibplaceboVideoRenderer::CanKeepFullscreenQueue(double& totalMs) const
+{
+    if (!m_impl || m_embeddedPreview || !m_useFrameQueue) return false;
+    PassiveDisplayStatistics::DisplayDelay frame{};
+    DisplayCountersV1 counts{};
+    int64_t frequency = 0;
+    if (!m_impl->displayObserver.TrySample(frame,counts,frequency) ||
+        frequency <= 0 || !counts.fresh || counts.error || !frame.stableSince ||
+        frame.screen - frame.stableSince < frequency) return false;
+    AlphaOsdDelayEstimate output;
+    {
+        std::unique_lock<std::mutex> guard(m_impl->osdDelayMutex,std::try_to_lock);
+        if (!guard || m_impl->latestSettledReserve != frame.reserve) return false;
+        output = m_impl->osdDelayEstimate;
+    }
+    const auto now = PerformanceCounterNow();
+    if (!frame.Recent(now,frequency/2) || now > output.submission.ValidUntilQpc() ||
+        !frame.MatchesOutput(output.generation,output.outputEpoch,output.outputRevision,
+            output.viewport,output.chain) ||
+        !output.monitor || output.monitor != reinterpret_cast<uintptr_t>(
+            MonitorFromWindow(m_videoHwnd,MONITOR_DEFAULTTONULL)) ||
+        !PresentationConfig::MatchedSourceRate(output.refreshHz,m_impl->renderLoadDisplayRefreshHz.load()))
+        return false;
+    std::unique_lock<std::mutex> guard(m_queueMutex,std::try_to_lock);
+    if (!guard || m_stopRequested || m_queueGeneration != frame.generation ||
+        m_startupPrefillPending || m_transferStock || m_reserveSettlement.remaining ||
+        !m_impl->settleReserve.load() || m_impl->resizePending.load() ||
+        m_impl->outputRenegotiationPending.load() ||
+        frame.revision != m_impl->startupReadinessRevision.load() ||
+        frame.viewport != m_viewportRequestSerial.load() ||
+        PrefillTargetLocked() != frame.reserve || m_frameQueue.size() < frame.reserve ||
+        m_frameQueue.size() > frame.reserve + 1) return false;
+    totalMs = frame.totalMs;
+    return true;
+}
 
 // Optional action data. Read the passive observer only after any startup attempt
 // has closed. Never substitute an OSD estimate for a measured screen timestamp.

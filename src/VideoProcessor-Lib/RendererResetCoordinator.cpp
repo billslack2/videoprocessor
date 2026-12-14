@@ -27,6 +27,9 @@ struct RendererResetCoordinator::State
 	RendererBindingToken nextToken = 0;
 	uint64_t nextSequence = 0;
 	bool hasPending = false;
+	// Only a standalone host check can be satisfied by a healthy queue.
+	// Even a lower-priority anonymous request must retain its reset.
+	uint64_t standaloneSequence = 0;
 	RendererResetRequest pending;
 	bool hasPrepared = false;
 	SelectedReset prepared;
@@ -132,6 +135,7 @@ namespace
 
 			receipt.accepted = true;
 			receipt.requestSequence = request.sequence;
+			state->standaloneSequence = state->hasPending ? 0 : request.sequence;
 			if (!state->hasPending)
 			{
 				state->pending = request;
@@ -567,6 +571,27 @@ bool RendererResetCoordinator::DrainReady(
 	{
 		return false;
 	}
+}
+
+
+bool RendererResetCoordinator::ResolveHealthyHost(const SelectedReset& selected) noexcept
+{
+	std::lock_guard<std::mutex> lock(m_state->mutex);
+	const auto& prepared = m_state->prepared;
+	const auto& request = prepared.request;
+	if (m_state->closed || !m_state->hasPrepared || m_state->hasPending ||
+		m_state->restartCoverRequired || m_state->operationActive || m_state->completionPending ||
+		selected.rendererGeneration != prepared.rendererGeneration ||
+		prepared.rendererGeneration != m_state->rendererGeneration ||
+		request.bindingToken != m_state->currentToken || request.bindingToken != selected.request.bindingToken ||
+		request.sequence != selected.request.sequence || request.sequence != m_state->standaloneSequence ||
+		request.reason != RendererResetReason::HostTransition || request.scope != RendererResetScope::LiveQueue ||
+		request.origin != RendererResetOrigin::Unspecified || request.originContributors ||
+		request.deadlineTick <= request.requestedTick)
+		return false;
+	m_state->hasPrepared = false;
+	m_state->prepared = {};
+	return true;
 }
 
 

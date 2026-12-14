@@ -6620,6 +6620,7 @@ LRESULT CVideoProcessorDlg::OnMessageRendererStateChange(WPARAM wParam, LPARAM l
 			m_rendererStartCapturedFrameCount = 0;
 			m_rendererFrameBaselineValid = false;
 		}
+		m_fullscreenSettleRequest = 0;
 		m_osdPlaybackSession.Restart();
 		ResumeRendererIngress();
 		enableButtons = true;
@@ -6746,6 +6747,13 @@ LRESULT CVideoProcessorDlg::OnMessageRendererStateChange(WPARAM wParam, LPARAM l
 					false,
 					delayMs);
 				const bool resetAccepted = resetReceipt.accepted;
+				if (resetAccepted && delayMs && transitionReason == RendererResetReason::HostTransition &&
+					!backendHandoff && !settlingDisplayTransition && m_captureDevice &&
+					m_fullScreenVideoWindow && m_rendererTargetHwnd == m_fullScreenVideoWindow->GetHWND())
+				{
+					m_fullscreenSettleRequest = resetReceipt.requestSequence;
+					m_fullscreenSettleSignal = m_captureDevice->InputSignalGeneration();
+				}
 				if (resetAccepted)
 				{
 					m_videoRenderer->SetPostStallResetTelemetrySuppressedUntil(
@@ -10633,6 +10641,29 @@ void CVideoProcessorDlg::PumpRendererResetMailbox()
 			return;
 		}
 
+#if defined(_WIN64)
+		// A delayed fullscreen reset drains even a healthy flip queue. Check
+		// the actual presented sources once, before entering the reset model.
+		if (selected.request.sequence == m_fullscreenSettleRequest &&
+			selected.request.reason == RendererResetReason::HostTransition &&
+			!m_activeRendererIsDirectShow && !m_rendererResetTransitionActive &&
+			!m_rendererFirstFrameRevealPendingGeneration && !m_rendererRetirementPending &&
+			!m_wantToRestartRenderer && !m_wantToTerminate && !m_displayTransitionAwaitingRenderer &&
+			m_captureDevice && m_captureDeviceVideoState && m_captureDeviceVideoState->valid &&
+			m_fullscreenSettleSignal && m_captureDevice->InputSignalGeneration() == m_fullscreenSettleSignal &&
+			m_fullScreenVideoWindow && m_rendererTargetHwnd == m_fullScreenVideoWindow->GetHWND())
+		{
+			const auto* vp = dynamic_cast<const LibplaceboPluginVideoRenderer*>(m_videoRenderer.get());
+			double totalMs = 0;
+			if (vp && vp->CanKeepFullscreenQueue(totalMs) &&
+				m_rendererResetCoordinator->ResolveHealthyHost(selected))
+			{
+				DebugLog::Log("VP fullscreen settle: generation=%u request=%llu action=keep_queue observed_ms=%.3f",
+					currentGeneration, selected.request.sequence, totalMs);
+				return;
+			}
+		}
+#endif
 		RendererTransitionModel::Actions transitionActions;
 		if (m_rendererTransitionModel.State() ==
 			RendererTransitionState::AwaitingFrame)

@@ -680,6 +680,8 @@ protected:
 	// Fresh Alpha start causes retained until Rendering so reset policy can
 	// preserve refresh cleanup while logging host/backend skips explicitly.
 	bool m_alphaHostTransitionPending = false;
+	uint64_t m_fullscreenSettleRequest = 0;
+	uint64_t m_fullscreenSettleSignal = 0;
 	bool m_alphaBackendHandoffPending = false;
 	// These are deterministic reset boundaries, not post-stall hypotheses.
 	// They are consumed only after the replacement/retarget is rendering so the

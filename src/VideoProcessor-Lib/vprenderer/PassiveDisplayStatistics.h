@@ -29,6 +29,11 @@ struct DisplayDelay
     // A worker publication can combine many display events.
     int64_t flipChange = 0;
 
+    // Consecutive, individually matched sources on one direct output.
+    int64_t stableSince = 0;
+    double stableTotalMs = 0;
+    size_t reserve = 0;
+
     // A sample belongs to exactly one output lifetime. Callers additionally
     // decide which modes, source range and age are appropriate for their use.
     bool MatchesOutput(uint64_t sourceGeneration, uint64_t outputEpoch,
@@ -58,6 +63,7 @@ struct OutputIntent
     int64_t capture = -1;
     ClockPair clock{};
     bool plannedRepeat = false;
+    size_t settledReserve = 0; // zero for ineligible submissions
 };
 
 inline DisplayDelay MeasureDelay(const OutputIntent& i, int64_t screen, int64_t hz, uint32_t mode)
@@ -114,6 +120,28 @@ class Meter
     void Boundary() { screen = flipChange = 0; delay = {}; }
     void Gap() { ++totals.gaps; Boundary(); }
 
+    // This observation cannot schedule a frame. It only lets the host keep
+    // a healthy, freshly built fullscreen queue at its delayed reset deadline.
+    static void TrackReserve(DisplayDelay& next, const DisplayDelay& prior,
+        const OutputIntent& i, int64_t frequency)
+    {
+        if (!i.settledReserve || !i.perRefresh || i.repeat || next.mode != 3 ||
+            !next.screen || !(i.hz >= 10 && i.hz <= 240) || frequency <= 0) return;
+        const double period = 1000.0 / i.hz;
+        // Accept the normal range of capture phases with three DXGI slots.
+        // Both the presentation lead and the end-to-end age must be ordinary.
+        const double age = next.totalMs / period - i.settledReserve;
+        const double lead = next.leadMs / period;
+        if (!(lead >= 1.75 && lead <= 3.25 && age >= 2.5 && age <= 4.0)) return;
+        next.reserve = i.settledReserve;
+        const bool same = prior.stableSince && prior.reserve == next.reserve &&
+            prior.source + 1 == next.source && next.screen > prior.screen &&
+            std::abs((next.screen - prior.screen) * i.hz / frequency - 1.0) <= 0.30 &&
+            std::abs(prior.stableTotalMs - next.totalMs) <= period * 0.30;
+        next.stableSince = same ? prior.stableSince : next.screen;
+        next.stableTotalMs = same ? prior.stableTotalMs : next.totalMs;
+    }
+
     void Observe(const OutputIntent& i, const Event& e, int64_t frequency)
     {
         if (e.flags || !e.mode || (e.disposition != 1 && e.disposition != 2) ||
@@ -164,7 +192,10 @@ class Meter
         // Preserve the actual display event across batched publications.
         if (switched) flipChange = at;
         else if (!continuous || mode != e.mode) flipChange = 0;
-        delay = MeasureDelay(i, at, frequency, e.mode);
+        auto next = MeasureDelay(i, at, frequency, e.mode);
+        if (i.settledReserve && continuous && !switched)
+            TrackReserve(next, delay, i, frequency);
+        delay = next;
         if (delay.screen) delay.flipChange = flipChange;
         previous = i;
         screen = at;

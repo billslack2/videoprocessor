@@ -405,6 +405,39 @@ public:
         }
     }
 
+    TEST_METHOD(StableFullscreenReserveRequiresUninterruptedMatchedSources)
+    {
+        for (int change=0; change<=8; ++change) {
+            Meter meter;
+            for (int n=0; n<=70; ++n) {
+                const int64_t t = 100000 + n*1000;
+                auto i = Frame(t);
+                i.hz=60; i.source=n+1; i.settledReserve=4;
+                i.clock={1,t-20,60000,t-20,t-20};
+                i.capture=t-5000;
+                auto e=Present(t,t+2800);
+                e.mode=3;
+                if (n==70) {
+                    switch (change) {
+                    case 1: i.settledReserve=0; break;
+                    case 2: i.repeat=true; break;
+                    case 3: e.mode=4; break;
+                    case 4: e.screen+=1000; break;
+                    case 5: ++i.source; break;
+                    case 6: i.capture-=1000; break;
+                    case 7: ++i.viewport; break;
+                    case 8: ++i.revision; break;
+                    }
+                }
+                meter.SubmitIntent(i);
+                meter.ObserveEvent(e);
+                meter.Drain(60000);
+            }
+            const auto d=meter.LatestDelay();
+            Assert::IsTrue((d.stableSince && d.screen-d.stableSince>=60000) == (change==0));
+        }
+    }
+
     TEST_METHOD(PreviewRestoreDiscardsOldIntentsAndLateEventsOnTheSameChain)
     {
         Meter m;

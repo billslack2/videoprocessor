@@ -296,6 +296,33 @@ namespace Tests
 				Action::RetainFailedShutdown);
 		}
 
+		TEST_METHOD(OnlyStandaloneDelayedHostCheckCanKeepAdmissionOpen)
+		{
+			for (int scenario=0; scenario<4; ++scenario)
+			{
+				FakeResetClock clock;
+				RendererResetCoordinator coordinator([](){ return true; }, [&clock](){ return clock.Now(); });
+				coordinator.Bind(18);
+				coordinator.GetIngressState()->OpenAdmission();
+				Assert::IsTrue(coordinator.RequestUi(scenario==1 ? RendererResetReason::Manual :
+					RendererResetReason::HostTransition, RendererResetScope::LiveQueue, scenario==2 ? 0 : 5000));
+				if (scenario==3)
+					Assert::IsTrue(coordinator.RequestUi(RendererResetReason::QueuePressure,
+						RendererResetScope::LiveQueue, 5000));
+				RendererResetCoordinator::SelectedReset selected;
+				Assert::IsTrue(coordinator.DrainReady(clock.Now()+5000,selected));
+				auto stale=selected;
+				++stale.request.sequence;
+				Assert::IsFalse(coordinator.ResolveHealthyHost(stale));
+				Assert::IsTrue(coordinator.ResolveHealthyHost(selected) == (scenario==0));
+				if (scenario) continue;
+				Assert::IsFalse(coordinator.ResolveHealthyHost(selected));
+				Assert::IsFalse(coordinator.RequiresLifecycleDeferral());
+				auto lease=coordinator.GetIngressState()->TryAcquire();
+				Assert::IsTrue(static_cast<bool>(lease));
+			}
+		}
+
 		TEST_METHOD(GraphRetargetCarriesTargetAndPreservesIngressBarrier)
 		{
 			FakeResetClock clock;
