@@ -4270,6 +4270,17 @@ void testQueueUnitsAndLutControlsUseConsistentRows()
         queueUnit->text() == QStringLiteral("frames") &&
         recoveryUnit->text() == QStringLiteral("%"),
         "Queue units are still embedded in their value controls");
+    // Qt can defer laying out children that have not yet entered the scroll viewport.
+    for (auto* p = queueDepth->parentWidget(); p; p = p->parentWidget())
+        if (auto* scroll = qobject_cast<QScrollArea*>(p)) {
+            scroll->ensureWidgetVisible(queueDepth);
+            break;
+        }
+    QCoreApplication::processEvents();
+    const auto renderedQueue = window.grab();
+    const auto images = qEnvironmentVariable("VP_CONFIG_REVIEW_IMAGES");
+    if (!images.isEmpty())
+        require(renderedQueue.save(QDir(images).filePath("queue-startup.png")), "Cannot capture Queue controls");
     require(queueDepth->isVisible() && queueUnit->isVisible(),
         "Expand Queue Advanced before measuring the value and unit row");
     require(queueUnit->mapTo(&window, QPoint()).x() >=

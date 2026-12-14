@@ -6266,14 +6266,6 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             "Choose a policy for a complete queue baseline."));
         queuePolicySummary->setObjectName(QStringLiteral("config.queue.policy_summary"));
         form->addRow(QString(), queuePolicySummary);
-        auto* optimizeStartupDelay = bindCheckField(QStringLiteral("Optimize startup delay"),
-            QStringLiteral("general"), QStringLiteral("optimize_startup_delay"), true);
-        optimizeStartupDelay->setToolTip(QStringLiteral(
-            "VP Renderer only. Applies to all queue profiles. After startup or signal recovery, "
-            "VP can rebuild presentation once if Windows is buffering an extra frame. "
-            "Requires matched progressive rates, Independent Flip and presentation depth 3. "
-            "This may briefly interrupt video. Audio settings stay unchanged."));
-        form->addRow(QString(), optimizeStartupDelay);
         form = addCollapsibleSection(QStringLiteral("queueAdvanced"),
             QStringLiteral("Advanced"), QStringLiteral(
                 "Fine-tune individual queue values. Editing one switches this profile to Custom."), false);
@@ -9205,6 +9197,21 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         splitter->addWidget(createCard(QStringLiteral("Tone charts"),
             QStringLiteral("Compare this profile with PQ and other profiles."), toneCharts));
     auto* page=createPage(title, description, splitter);
+    // This is shared across profiles. Keep it outside the selected profile's editor.
+    if (sectionPrefix == QStringLiteral("queue"))
+    {
+        auto* subtitle = page->findChild<QLabel*>(QStringLiteral("pageDescription"));
+        auto* header = subtitle ? qobject_cast<QVBoxLayout*>(subtitle->parentWidget()->layout()) : nullptr;
+        if (!header) return page;
+        auto* optimizeStartupDelay = bindCheckField(QStringLiteral("Optimize startup delay (all profiles)"),
+            QStringLiteral("general"), QStringLiteral("optimize_startup_delay"), true);
+        optimizeStartupDelay->setToolTip(QStringLiteral(
+            "VP Renderer only. Applies to all queue profiles. After startup or signal recovery, "
+            "VP can rebuild presentation once if Windows is buffering an extra frame. "
+            "Requires matched progressive rates, Independent Flip and presentation depth 3. "
+            "This may briefly interrupt video. Audio settings stay unchanged."));
+        header->insertWidget(header->indexOf(subtitle) + 1, optimizeStartupDelay, 0, Qt::AlignLeft);
+    }
     if (noInheritanceNote)
         if (auto* subtitle = page->findChild<QLabel*>(QStringLiteral("pageDescription")))
             if (auto* header = qobject_cast<QVBoxLayout*>(subtitle->parentWidget()->layout()))
