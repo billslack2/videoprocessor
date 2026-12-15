@@ -36,6 +36,12 @@ function Get-VpInstallerBuildPaths($Manifest) {
     }
 }
 
+function Test-VpInstallerRebuildReceipt($Receipt, [string]$CoreVersion) {
+    return ($null -ne $Receipt -and
+        $null -ne $Receipt.PSObject.Properties['buildTarget'] -and $Receipt.buildTarget -ceq 'Rebuild' -and
+        $null -ne $Receipt.PSObject.Properties['coreVersion'] -and $Receipt.coreVersion -ceq $CoreVersion)
+}
+
 function Test-VpInstallerReceiptPaths([string[]]$Expected, $Binaries) {
     $paths = @($Binaries | ForEach-Object { $_.path })
     if ($paths.Count -ne $Expected.Count) { return $false }

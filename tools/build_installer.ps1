@@ -33,29 +33,33 @@ try {
             $MSBuildPath = & $vswhere -latest -products '*' -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1
         }
         if (-not $MSBuildPath) { throw 'Install Visual Studio C++ build tools and Qt as documented.' }
-        & $MSBuildPath VideoProcessor.sln /t:Rebuild /m /p:Configuration=Release /p:Platform=x64 /nologo /v:minimal /fl "/flp:logfile=$artifactRoot\installer-build.log;verbosity=normal"
+        # A failed new attempt must not leave a previous receipt eligible for resume.
+        $buildTarget = 'Rebuild'
+        [ordered]@{ status='started'; commit=$commit } | ConvertTo-Json | Set-Content -LiteralPath $receiptPath -Encoding UTF8
+        & $MSBuildPath VideoProcessor.sln "/t:$buildTarget" /m /p:Configuration=Release /p:Platform=x64 /nologo /v:minimal /fl "/flp:logfile=$artifactRoot\installer-build.log;verbosity=normal"
         if ($LASTEXITCODE -ne 0) { throw 'x64 Release solution rebuild failed. No installer was generated.' }
         $binaries = @(foreach ($relative in $requiredBinaries) {
             $file = Join-Path $root "x64\Release\$relative"
             [ordered]@{ path=$relative; sha256=(Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash }
         })
-        [ordered]@{ commit=$commit; sourceFingerprint=$identity.fingerprint; dirty=$identity.dirty; configuration='Release'; architecture='x64'; binaries=$binaries } |
+        $afterBuild = Get-VpSourceIdentity $root
+        if ($afterBuild.build -ne $identity.build -or $afterBuild.fingerprint -ne $identity.fingerprint) {
+            throw 'Sources changed during the build.'
+        }
+        [ordered]@{ buildTarget=$buildTarget; coreVersion=$CoreVersion; commit=$commit; sourceFingerprint=$identity.fingerprint; dirty=$identity.dirty; configuration='Release'; architecture='x64'; binaries=$binaries } |
             ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $receiptPath -Encoding UTF8
     }
     $receipt = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
-    if (-not $receipt.PSObject.Properties['sourceFingerprint'] -or $receipt.sourceFingerprint -ne $identity.fingerprint -or
+    if (-not (Test-VpInstallerRebuildReceipt $receipt $CoreVersion) -or
+        -not $receipt.PSObject.Properties['sourceFingerprint'] -or $receipt.sourceFingerprint -ne $identity.fingerprint -or
         $receipt.dirty -ne $identity.dirty -or $receipt.commit -ne $commit -or $receipt.configuration -ne 'Release' -or $receipt.architecture -ne 'x64' -or
         -not (Test-VpInstallerReceiptPaths $requiredBinaries $receipt.binaries)) {
-        throw 'No successful x64 Release solution build for these exact sources. Rerun without -SkipBuild.'
+        throw 'No verified x64 Release rebuild for this version and source. Rerun without -SkipBuild.'
     }
     foreach ($binary in $receipt.binaries) {
         if ((Get-FileHash -LiteralPath (Join-Path $root "x64\Release\$($binary.path)") -Algorithm SHA256).Hash -ne $binary.sha256) {
             throw "Build output changed since successful rebuild: $($binary.path)"
         }
-    }
-    $afterBuild = Get-VpSourceIdentity $root
-    if ($afterBuild.build -ne $identity.build -or $afterBuild.fingerprint -ne $identity.fingerprint) {
-        throw 'Sources changed during the build.'
     }
     $supportBuild = Join-Path $artifactRoot 'installer-support\VideoProcessorInstallSupport.exe'
     & (Join-Path $PSScriptRoot 'build_installer_support.ps1') -OutputPath $supportBuild

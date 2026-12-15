@@ -15,6 +15,13 @@ Assert ($expectedPaths -contains 'VideoProcessorOutputProbe.exe' -and (Test-VpIn
 $withoutProbe = @($records | Where-Object { $_.path -ne 'VideoProcessorOutputProbe.exe' })
 Assert (-not (Test-VpInstallerReceiptPaths $expectedPaths $withoutProbe)) 'missing output probe invalidates the receipt'
 Assert (-not (Test-VpInstallerReceiptPaths $expectedPaths ($withoutProbe + $withoutProbe[0]))) 'duplicate output cannot substitute for the probe'
+$rebuilt = [pscustomobject]@{buildTarget='Rebuild';coreVersion='2.0.17-beta'}
+Assert (Test-VpInstallerRebuildReceipt $rebuilt '2.0.17-beta') 'same-version rebuild can resume packaging'
+Assert (-not (Test-VpInstallerRebuildReceipt $rebuilt '2.0.18-beta')) 'new version requires a new rebuild'
+Assert (-not (Test-VpInstallerRebuildReceipt ([pscustomobject]@{status='started'}) '2.0.17-beta')) 'interrupted attempt cannot resume'
+Assert (-not (Test-VpInstallerRebuildReceipt ([pscustomobject]@{binaries=$records}) '2.0.17-beta')) 'legacy receipt lacks rebuild evidence'
+$rebuilt.buildTarget='Build'
+Assert (-not (Test-VpInstallerRebuildReceipt $rebuilt '2.0.17-beta')) 'incremental build cannot qualify for release reuse'
 function Invoke-FixtureGit([string[]]$Arguments){
  & git -C $fixture @Arguments | Out-Null
  if($LASTEXITCODE -ne 0){throw 'Fixture git command failed'}
