@@ -107,7 +107,11 @@ public:
             return;
         m_samples.push_back({m_lastMs, nowMs, captureHz - displayHz});
         m_lastMs = nowMs;
-        const uint64_t cutoff = nowMs > 180000 ? nowMs - 180000 : 0;
+        // VP keeps collecting the same duration of measured clock evidence
+        // through changes in flip mode. Preserve override and madVR behaviour.
+        const uint64_t windowMs = contract.rateSource == 3 && contract.overrideHz == 0.0
+            ? DisplayDelayTrend::WindowSeconds * 1000 : 180000;
+        const uint64_t cutoff = nowMs > windowMs ? nowMs - windowMs : 0;
         while (!m_samples.empty() && m_samples.front().endMs <= cutoff)
             m_samples.pop_front();
         if (!m_samples.empty())

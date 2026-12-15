@@ -12,6 +12,14 @@ enum class RendererQueueLaunchBackend
 };
 
 
+// Publishing unrelated settings for a live VP renderer must preserve its
+// current edit value until the new queue profile is compared against it.
+inline bool PreserveVpQueueControl(bool initialized, bool haveRenderer,
+	bool activeDirectShow, bool selectedDirectShow)
+{
+	return initialized && haveRenderer && !activeDirectShow && !selectedDirectShow;
+}
+
 struct RendererQueueLaunchEffectiveKey
 {
 	RendererQueueLaunchBackend backend =

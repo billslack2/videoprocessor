@@ -47,7 +47,7 @@ namespace Tests
                         if (sec%5==0)
                             Assert::AreEqual(sec<600 ? double(sec) : 600.0,e.TrendSeconds());
                     }
-                    Assert::AreEqual(180.0,e.EvidenceSeconds());
+                    Assert::AreEqual(600.0,e.EvidenceSeconds());
                     Assert::AreEqual(diff,e.EstimatedDifferenceHz(),1e-10);
                     Assert::AreEqual(diff>0 ? L"Drop every 4h0m0s" : L"Repeat every 4h0m0s",e.Text().c_str());
                 }
@@ -78,7 +78,7 @@ namespace Tests
             e.Update(1501000,60,59.999,c,false,&step);
             Assert::IsFalse(e.UsingTrend());
             Assert::AreEqual(0.0,e.TrendSeconds());
-            Assert::AreEqual(180.0,e.EvidenceSeconds());
+            Assert::AreEqual(600.0,e.EvidenceSeconds());
         }
         TEST_METHOD(EpsonTrendRejectsJumpsAndUsesExistingEstimateDuringReacquisition)
         {
@@ -344,6 +344,28 @@ namespace Tests
             Feed(estimate, 181000, 270000, -0.001);
             Assert::AreEqual(180.0, estimate.EvidenceSeconds(), 1e-9);
             Assert::AreEqual(L"Repeat every 16m40s", estimate.Text(true).c_str());
+        }
+        TEST_METHOD(ComposedVpKeepsTenMinutesOfRatesAcrossFlipChanges)
+        {
+            Estimate e;
+            Estimate::Contract c{};
+            c.rateSource=3;
+            for (int sec=0;sec<=900;++sec) {
+                auto s=Observation(sec,0.00007,24);
+                s.mode=sec<=300 ? 3 : 4;
+                e.Update(sec*1000,24+(sec<=300 ? 0.002 : -0.001),24,c,false,&s);
+                if (sec==300) Assert::IsTrue(e.UsingTrend());
+                if (sec==301) Assert::IsFalse(e.UsingTrend());
+                if (sec==600) {
+                    Assert::AreEqual(600.0,e.EvidenceSeconds());
+                    Assert::AreEqual(0.0005,e.MeanDifferenceHz(),1e-12);
+                }
+            }
+            Assert::AreEqual(600.0,e.EvidenceSeconds());
+            Assert::AreEqual(L"Repeat every 16m40s",e.Text().c_str());
+            c.monitor=L"new-output";
+            e.Update(901000,24,24,c);
+            Assert::AreEqual(0.0,e.EvidenceSeconds());
         }
         TEST_METHOD(WeightsElapsedTimeRatherThanUiRefreshCount)
         {

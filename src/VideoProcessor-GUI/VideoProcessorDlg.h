@@ -57,6 +57,7 @@
 #include <StatsOverlayWindow.h>
 #include <AspectRatioOsd.h>
 #include <CadenceIntervalEstimate.h>
+#include <FullscreenFlipRecovery.h>
 #include <ApplicationInterface.h>
 #include <ConfigurationApplyPolicy.h>
 #include <CaptureVideoStatePolicy.h>
@@ -930,6 +931,7 @@ protected:
 	AspectRatioOsd m_aspectRatioOsd;
 	InputLocked m_cadenceInputLocked = InputLocked::UNKNOWN;
 	CadenceIntervalEstimate m_cadenceIntervalEstimate;
+	FullscreenFlipRecovery m_fullscreenFlipRecovery;
 	ULONGLONG m_lastCadenceIntervalLogTick = 0;
 	StatsData* m_lastStatsData = nullptr;
 	// Renderer telemetry getters are deliberately nonblocking. Retain their
@@ -1016,7 +1018,7 @@ protected:
 	bool IsUnifiedActionRendererSelectedFor(
 		const RendererProfileConfig::Model::EventAction& action,
 		int rendererSelectorIndex, bool alphaRenderer) const;
-	void UpdateRendererQueueControl();
+	void UpdateRendererQueueControl(bool directShowSelected);
 	void UpdateSceneCorrectionModeUi();
 	void UpdateRendererBackendUi();
 	void CaptureFixedDialogLayout();

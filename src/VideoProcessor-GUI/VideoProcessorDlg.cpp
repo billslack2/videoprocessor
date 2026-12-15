@@ -5665,8 +5665,16 @@ bool CVideoProcessorDlg::IsUnifiedActionRendererSelectedFor(
 }
 
 
-void CVideoProcessorDlg::UpdateRendererQueueControl()
+void CVideoProcessorDlg::UpdateRendererQueueControl(bool directShowSelected)
 {
+	if (PreserveVpQueueControl(m_queueRendererSelectionInitialized,
+		m_videoRenderer != nullptr, m_activeRendererIsDirectShow, directShowSelected))
+	{
+		DebugLog::Log("Renderer queue control preserved: backend=VP Renderer capacity=%zu",
+			GetRendererVideoFrameQueueSizeMax());
+		return;
+	}
+
 	// The edit is shared by the legacy dialog, but DirectShow construction
 	// state is not.  While Alpha is active its visible queue value belongs to
 	// Alpha and must never overwrite the retained DirectShow capacity during a
@@ -5700,7 +5708,6 @@ void CVideoProcessorDlg::UpdateSceneCorrectionModeUi()
 
 void CVideoProcessorDlg::UpdateRendererBackendUi()
 {
-	UpdateRendererQueueControl();
 	bool directShowSelected = true;
 	const int selection = m_rendererCombo.GetCurSel();
 	if (selection >= 0)
@@ -5710,6 +5717,7 @@ void CVideoProcessorDlg::UpdateRendererBackendUi()
 		directShowSelected =
 			renderer && renderer->backend == RendererBackend::DIRECTSHOW;
 	}
+	UpdateRendererQueueControl(directShowSelected);
 	const VideoConversionOverride conversion = directShowSelected ?
 		m_directShowVideoConversionOverride : m_vpRendererVideoConversionOverride;
 	const ColorSpace containerColorSpace = directShowSelected ?
@@ -16163,6 +16171,83 @@ void CVideoProcessorDlg::PollAspectRatioOsd()
 			pixels.data(), pixels.size(), width, height, stride);
 }
 
+namespace
+{
+	// Inspect the windows above the already-topmost fullscreen host. Abort
+	// on real overlap, including an open taskbar, dialog or profile editor.
+	struct FullscreenStack
+	{
+		HWND host;
+		RECT output;
+		POINT cursor;
+		DWORD shellPid;
+		HWND edge = nullptr;
+		bool reachedHost = false;
+
+		static BOOL CALLBACK Visit(HWND window, LPARAM param)
+		{
+			auto& stack = *reinterpret_cast<FullscreenStack*>(param);
+			if (window == stack.host)
+			{
+				stack.reachedHost = true;
+				return FALSE;
+			}
+			if (!IsWindowVisible(window) || IsIconic(window)) return TRUE;
+			RECT bounds{}, overlap{};
+			if (!GetWindowRect(window, &bounds)) return FALSE;
+			if (!IntersectRect(&overlap, &stack.output, &bounds)) return TRUE;
+			DWORD cloaked = 0;
+			if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
+				cloaked) return TRUE;
+			RECT drawn{};
+			if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS,
+				&drawn, sizeof(drawn))) && !IntersectRect(&overlap, &stack.output, &drawn))
+				return TRUE; // invisible resize border from an adjacent monitor
+			DWORD pid = 0;
+			GetWindowThreadProcessId(window, &pid);
+			wchar_t name[64]{};
+			if (pid != stack.shellPid || !GetClassNameW(window, name, _countof(name)) ||
+				(wcscmp(name, L"Shell_TrayWnd") && wcscmp(name, L"Shell_SecondaryTrayWnd")) ||
+				!FullscreenFlipRecovery::RetractedEdge(stack.output, bounds, stack.cursor))
+				return FALSE;
+			stack.edge = window;
+			return TRUE;
+		}
+	};
+
+	void RecoverFullscreenStack(HWND host, const ObservedVideoDelayV1& sample,
+		FullscreenFlipRecovery& recovery, ULONGLONG now)
+	{
+		DisplayWindowGeometry::PhysicalCoordinates physical;
+		const auto monitor = reinterpret_cast<HMONITOR>(sample.monitor);
+		MONITORINFO info{sizeof(info)};
+		RECT bounds{};
+		POINT cursor{};
+		DWORD shellPid = 0;
+		const HWND shell = GetShellWindow();
+		if (!shell || !GetWindowThreadProcessId(shell, &shellPid) ||
+			!IsWindowVisible(host) || IsIconic(host) ||
+			!(GetWindowLongPtrW(host, GWL_EXSTYLE) & WS_EX_TOPMOST) ||
+			MonitorFromWindow(host, MONITOR_DEFAULTTONULL) != monitor ||
+			!GetMonitorInfo(monitor, &info) || !GetWindowRect(host, &bounds) ||
+			!EqualRect(&bounds, &info.rcMonitor) || !GetCursorPos(&cursor))
+			return;
+		FullscreenStack stack{host, bounds, cursor, shellPid};
+		EnumWindows(FullscreenStack::Visit, reinterpret_cast<LPARAM>(&stack));
+		if (!stack.reachedHost || !stack.edge || GetForegroundWindow() == stack.edge ||
+			!GetWindowRect(stack.edge, &bounds) || !GetCursorPos(&cursor) ||
+			!FullscreenFlipRecovery::RetractedEdge(info.rcMonitor, bounds, cursor))
+			return;
+
+		recovery.Attempted(now);
+		const BOOL raised = SetWindowPos(host, HWND_TOPMOST, 0, 0, 0, 0,
+			SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+		DebugLog::Log("VP fullscreen flip recovery: retracted taskbar=%p host=%p raised=%d error=%lu",
+			reinterpret_cast<void*>(stack.edge), reinterpret_cast<void*>(host),
+			raised ? 1 : 0, raised ? 0UL : GetLastError());
+	}
+}
+
 void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 {
 	HWND displayWindow = nullptr;
@@ -17001,11 +17086,28 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 	// does not select images, alter the scene target or schedule delay actions.
 	ObservedVideoDelayV1 driftSample{};
 	const auto* driftRenderer = dynamic_cast<const LibplaceboPluginVideoRenderer*>(m_videoRenderer.get());
-	const bool observedDrift = driftRenderer && cadenceContract.rateSource == 3 &&
-		cadenceCaptureActive && !cadenceWaitingForRates && !resetCounters &&
-		m_osdPlaybackSession.CurrentPhase() == OsdPlaybackSession::Phase::Counting &&
-		m_captureDeviceVideoState->displayMode && !m_captureDeviceVideoState->displayMode->IsInterlaced() &&
+	// Check window stacking independently of OSD visibility, measured
+	// clock availability and drift overrides. Never run this on a preview.
+	const bool fullscreenPlayback = driftRenderer && cadenceCaptureActive &&
+		!m_wantToTerminate && !m_wantToRestartRenderer && !m_windowedFullScreenMode &&
+		m_fullScreenVideoWindow && displayWindow == m_fullScreenVideoWindow->GetHWND() &&
+		m_rendererFullscreenCheck.GetCheck() == BST_CHECKED;
+	const bool trendEligible = cadenceContract.rateSource == 3 && !cadenceWaitingForRates &&
+		cadenceCaptureActive && m_captureDeviceVideoState->displayMode &&
+		!m_captureDeviceVideoState->displayMode->IsInterlaced();
+	const bool observedDisplay = driftRenderer && (fullscreenPlayback || trendEligible) &&
+		!resetCounters && m_osdPlaybackSession.CurrentPhase() == OsdPlaybackSession::Phase::Counting &&
 		driftRenderer->GetObservedVideoDelay(driftSample);
+	const auto flipTick = GetTickCount64();
+	const auto flipAction = m_fullscreenFlipRecovery.Observe(
+		fullscreenPlayback && observedDisplay ? &driftSample : nullptr, flipTick);
+	if (flipAction == FullscreenFlipRecovery::Action::Inspect)
+		RecoverFullscreenStack(displayWindow, driftSample, m_fullscreenFlipRecovery, flipTick);
+	else if (flipAction == FullscreenFlipRecovery::Action::Restored)
+		DebugLog::Log("VP fullscreen flip recovery: Independent Flip confirmed");
+	else if (flipAction == FullscreenFlipRecovery::Action::Unconfirmed)
+		DebugLog::Log("VP fullscreen flip recovery: still composed after window adjustment");
+	const bool observedDrift = observedDisplay && trendEligible;
 	m_cadenceIntervalEstimate.Update(GetTickCount64(),
 		hasMeasuredCaptureRate && cadenceCaptureActive ? measuredCaptureRate : 0.0,
 		cadenceDisplayRate, cadenceContract, cadenceWaitingForRates, observedDrift ? &driftSample : nullptr);

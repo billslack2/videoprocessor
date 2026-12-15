@@ -1,12 +1,79 @@
 #include "pch.h"
 #include "CppUnitTest.h"
 #include <DisplayWindowGeometry.h>
+#include <FullscreenFlipRecovery.h>
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 namespace Tests
 {
     TEST_CLASS(DisplayWindowGeometryTests)
     {
     public:
+        TEST_METHOD(RetractedShellEdgeRequiresOnlyAThinStripAndNoPointer)
+        {
+            const RECT output{2560,0,6400,2160};
+            const POINT away{1300,400};
+            using Recovery=FullscreenFlipRecovery;
+            Assert::IsTrue(Recovery::RetractedEdge(output,{2560,2158,6400,2198},away));
+            Assert::IsTrue(Recovery::RetractedEdge(output,{2560,-38,6400,2},away));
+            Assert::IsTrue(Recovery::RetractedEdge(output,{2522,0,2562,2160},away));
+            Assert::IsTrue(Recovery::RetractedEdge(output,{6398,0,6438,2160},away));
+            Assert::IsFalse(Recovery::RetractedEdge(output,{2560,2158,6400,2198},{3000,2159}));
+            Assert::IsFalse(Recovery::RetractedEdge(output,{2560,2120,6400,2160},away));
+            Assert::IsFalse(Recovery::RetractedEdge(output,{2560,2140,6400,2180},away));
+            Assert::IsFalse(Recovery::RetractedEdge(output,{2560,2158,3200,2198},away));
+            Assert::IsFalse(Recovery::RetractedEdge(output,{0,1438,2560,1478},away));
+        }
+        TEST_METHOD(ComposedFlipNeedsFreshDistinctSamplesAndObservedRecovery)
+        {
+            FullscreenFlipRecovery r;
+            using A=FullscreenFlipRecovery::Action;
+            ObservedVideoDelayV1 s{};
+            s.chain=s.monitor=1;
+            s.counts.fresh=true;
+            s.mode=4;
+            s.screen=1;
+            Assert::IsTrue(r.Observe(&s,1000)==A::None);
+            Assert::IsTrue(r.Observe(&s,2000)==A::None);
+            ++s.screen;
+            Assert::IsTrue(r.Observe(&s,2001)==A::Inspect);
+            r.Attempted(2001);
+            ++s.screen;
+            Assert::IsTrue(r.Observe(&s,3000)==A::None);
+            ++s.screen;
+            s.mode=3;
+            Assert::IsTrue(r.Observe(&s,4000)==A::Restored);
+            ++s.screen;
+            Assert::IsTrue(r.Observe(&s,5000)==A::None);
+            s.mode=4;
+            ++s.screen;
+            Assert::IsTrue(r.Observe(&s,6000)==A::None);
+            ++s.screen;
+            ++s.chain;
+            Assert::IsTrue(r.Observe(&s,8000)==A::None);
+            ++s.screen;
+            s.counts.fresh=false;
+            Assert::IsTrue(r.Observe(&s,9000)==A::None);
+            Assert::IsTrue(r.Observe(nullptr,10000)==A::None);
+        }
+        TEST_METHOD(RepeatedCompositionCannotFightShellIndefinitely)
+        {
+            FullscreenFlipRecovery r;
+            using A=FullscreenFlipRecovery::Action;
+            ObservedVideoDelayV1 s{};
+            s.chain=s.monitor=1;
+            s.counts.fresh=true;
+            s.mode=4;
+            int attempts=0, unconfirmed=0;
+            for(int i=1;i<=60;++i) {
+                s.screen=i;
+                if (i%10==0) r.Observe(nullptr,i*1000-1);
+                const auto a=r.Observe(&s,i*1000);
+                if (a==A::Inspect) { r.Attempted(i*1000); ++attempts; }
+                if (a==A::Unconfirmed) ++unconfirmed;
+            }
+            Assert::AreEqual(2,attempts);
+            Assert::AreEqual(2,unconfirmed);
+        }
         TEST_METHOD(DisabledScopePreservesThreadContext)
         {
             const auto before=GetThreadDpiAwarenessContext();

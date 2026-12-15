@@ -29,6 +29,9 @@
     <ClInclude Include="DeckLinkShortcutSelection.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="FullscreenFlipRecovery.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="DisplayWindowGeometry.h">
       <Filter>Header Files</Filter>
     </ClInclude>

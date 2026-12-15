@@ -58,6 +58,16 @@ namespace Tests
 	TEST_CLASS(RendererQueueLaunchContractModelTests)
 	{
 	public:
+		TEST_METHOD(ScalingApplyPreservesVpQueueButNotBackendHandoffs)
+		{
+			Assert::IsTrue(PreserveVpQueueControl(true, true, false, false));
+			Assert::IsFalse(PreserveVpQueueControl(true, true, false, true));
+			Assert::IsFalse(PreserveVpQueueControl(true, true, true, false));
+			Assert::IsFalse(PreserveVpQueueControl(true, true, true, true));
+			Assert::IsFalse(PreserveVpQueueControl(false, true, false, false));
+			Assert::IsFalse(PreserveVpQueueControl(true, false, false, false));
+		}
+
 		TEST_METHOD(AuditFormatterKeepsOneExplicitPhaseSchema)
 		{
 			RendererQueueLaunchAuditRecord record;

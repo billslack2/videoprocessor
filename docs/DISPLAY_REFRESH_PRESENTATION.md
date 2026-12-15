@@ -448,10 +448,20 @@ Flip, the UI estimates drift from at least 40 observations of capture-to-screen
 delay spanning at least 60 seconds. It gradually uses up to ten minutes of
 continuous history to smooth small timing fluctuations. Rising delay suggests
 a drop and falling delay suggests a repeat. While the trend is uncertain or
-missing, the UI uses the measured rates from up to the last three minutes.
+missing, VP uses up to ten minutes of measured rates. The rate history
+survives a flip-mode change on the same output. Overrides and madVR keep
+their three-minute rate window.
 A drop, repeat, queue step, mode change or break in observation continuity
 starts a new window. This estimate neither schedules corrections nor predicts
 the time of the next cut. It cannot measure the projector's internal latency.
+
+Windows selects the flip mode. If fullscreen VP remains in Composed Flip,
+the UI checks whether the only overlap above its topmost window is a thin
+edge of a retracted Windows taskbar. It can raise the fullscreen window
+without activation, resizing or restarting playback. It leaves the taskbar
+alone while the pointer is on the edge or another window covers the video.
+After two attempts it stops until the presentation changes. The observer
+confirms a return to Independent Flip, even with the OSD hidden.
 
 An action subscribed to `renderer.delay_ready` can read `${video_delay_ms}`.
 VP requires at least three distinct stable observations across 1.5 seconds
