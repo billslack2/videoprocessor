@@ -344,28 +344,30 @@ above the target plus the current input trips the existing preview backlog
 guard even when the queue depth stays constant. Count those observations
 independently of skips, stale recovery and the asynchronous outward worker.
 
-## OSD headroom
+## Per-frame budget in the OSD
 
-The VP Renderer row shows two independent minima in milliseconds over the
-last 10 seconds of matched display events. Each minimum can come from a
-different frame. The observer receives Windows events in batches.
+**Frame avg (5s)** and **Frame max (5s)** summarize the last five seconds
+of matched Windows display events. For each frame VP measures elapsed work
+from the DXGI slot opening through the later of Present return and the
+matched present packet stop. It subtracts identified queue eligibility and
+deliberate handoff waits. Parallel work is counted only when it extends
+that interval. The GPU and CPU diagnostic rows can overlap this measurement.
 
-- **Work** is one output period less elapsed work from DXGI slot acquisition
-  through the later of Present return and the matched present packet stop.
-  VP subtracts identified queue eligibility and deliberate handoff waits.
-  Preparation that finishes in parallel costs no additional time. A negative
-  value means one output period was exceeded. Buffering may absorb it.
-- **Flip** is the previous displayed frame's screen time plus one output
-  period, less this frame's present packet stop. It includes the presentation
-  queue and can exceed one frame. A negative value means the packet finished
-  after that expected refresh. Windows can still hold a ready frame. The
-  existing drop and repeat counters describe what Windows actually displayed.
+Each frame uses its own output period. At 23.976 Hz a frame has 41.71 ms.
+A 4.00 ms frame uses 9.6% and leaves 37.71 ms of headroom. The average row
+averages each quantity across frames. The maximum row shows all three
+values for the single frame that took the longest. Usage can exceed 100%.
+Buffering may absorb an overrun, so check the actual drop and repeat counts.
 
-The packet stop is an observed Windows queue event, distinct from a GPU
-shader timestamp, flip dequeue or panel response. Neither value controls
-presentation. The row shows dashes without fresh, matched evidence, including
-unmatched rates without Smooth Motion. A new output, gap or reset clears the
-window. The monitor uses the existing observer thread and event providers.
+The observer log retains separate ten-second minima. Its flip margin
+includes queued frames and can exceed one period. It measures time from
+packet completion to the preceding screen event plus one output period.
+It does not measure per-frame capacity or the panel's response time.
+
+The OSD shows dashes without fresh matched evidence, including unmatched
+rates without Smooth Motion. A new output, gap or reset clears the window.
+The observer calculates these statistics in the background as Windows
+delivers events in batches. They never control playback.
 
 ## What the display observer can change
 

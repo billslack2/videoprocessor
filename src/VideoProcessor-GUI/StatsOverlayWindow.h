@@ -102,7 +102,7 @@ struct StatsData : OsdCounters
 {
     bool hasPlaybackCounters = false;
     DisplayCountersV2 displayCounters;
-    PresentationHeadroomV1 headroom;
+    PresentationHeadroomV2 headroom;
     OutputBreakdown OutputByCause() const {
         return SplitOutput(queueDroppedFrames, repeatPresents, sceneDetectCorrectionDrops,
             sceneDetectCorrectionRepeats, displayCounters);

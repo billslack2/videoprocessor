@@ -91,9 +91,10 @@ inline DisplayDelay MeasureDelay(const OutputIntent& i, int64_t screen, int64_t 
 // Measuring from this frame's eventual display would hide a missed refresh.
 class HeadroomWindow
 {
-    struct Point { int64_t at; double work, flip; };
+    struct Point { int64_t at; double used, period, flip; };
     std::array<Point, 5120> points{}; // 10 s at the maximum supported 500 Hz
     size_t first = 0, count = 0;
+    int64_t ticksPerSecond = 0;
 
 public:
     void Clear() { first = count = 0; }
@@ -115,26 +116,48 @@ public:
         // overlapping packet can extend it. Flip includes queued frames and
         // uses packet completion even when Present blocks beyond the refresh.
         const double tail = packet > i.end ? (packet - i.end) * 1000.0 / frequency : 0;
-        const double work = period - i.slotWorkMs - tail;
+        const double used = i.slotWorkMs + tail;
+        if (frequency != ticksPerSecond) {
+            Clear();
+            ticksPerSecond = frequency;
+        }
         const double flip = period + (priorScreen - packet) * 1000.0 / frequency;
         while (count && (count == points.size() ||
                 (at - points[first].at) / frequency >= 10)) {
             first = (first + 1) % points.size();
             --count;
         }
-        points[(first + count) % points.size()] = {at, work, flip};
+        points[(first + count) % points.size()] = {at, used, period, flip};
         ++count;
     }
 
     // Snapshot only on observer publication, never on the render thread.
-    PresentationHeadroomV1 Snapshot() const
+    PresentationHeadroomV2 Snapshot() const
     {
-        PresentationHeadroomV1 result{};
+        PresentationHeadroomV2 result{};
+        if (!count) return result;
+        const auto newest = points[(first + count - 1) % points.size()].at;
+        auto& average = result.average;
         for (size_t n = 0; n < count; ++n) {
             const auto& p = points[(first+n) % points.size()];
-            if (!n || p.work < result.workMs) result.workMs = p.work;
+            const double remaining = p.period - p.used;
+            if (!n || remaining < result.workMs) result.workMs = remaining;
             if (!n || p.flip < result.flipMs) result.flipMs = p.flip;
+            if ((newest - p.at) / ticksPerSecond >= 5) continue;
+
+            // Keep cost, utilization and signed margin paired. Never combine
+            // maxima from different submissions or add time queued for display.
+            const double percent = 100.0 * p.used / p.period;
+            if (!result.frameSamples || p.used > result.peak.usedMs)
+                result.peak = {p.used, percent, remaining};
+            average.usedMs += p.used;
+            average.usedPercent += percent;
+            average.remainingMs += remaining;
+            ++result.frameSamples;
         }
+        average.usedMs /= result.frameSamples;
+        average.usedPercent /= result.frameSamples;
+        average.remainingMs /= result.frameSamples;
         result.samples = static_cast<uint32_t>(count);
         return result;
     }
@@ -305,7 +328,7 @@ public:
         result.hasPlannedRepeats = true;
         return result;
     }
-    PresentationHeadroomV1 Headroom() const { return headroom.Snapshot(); }
+    PresentationHeadroomV2 Headroom() const { return headroom.Snapshot(); }
     DisplayDelay LatestDelay() const { return delay; }
     void ReportGap()
     {

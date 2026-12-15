@@ -17646,10 +17646,12 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 			m_videoRenderer->SetNativeStatsOverlay(
 				pixels.data(), pixels.size(), width, height, stride);
 			if (cadenceLogTick == m_lastCadenceIntervalLogTick)
-				DebugLog::Log("OSD submitted: surface='%S' monitor=%S cadence='%S' headroom_samples=%u work_min_ms=%.3f flip_min_ms=%.3f",
+				DebugLog::Log("OSD submitted: surface='%S' monitor=%S cadence='%S' frame_samples=%u avg_ms=%.3f avg_pct=%.2f avg_left_ms=%.3f max_ms=%.3f max_pct=%.2f max_left_ms=%.3f",
 					displayed.surfaceMode.GetString(), monitorDeviceName.c_str(),
-					displayed.cadenceIntervalEstimate.GetString(), displayed.headroom.samples,
-					displayed.headroom.workMs, displayed.headroom.flipMs);
+					displayed.cadenceIntervalEstimate.GetString(), displayed.headroom.frameSamples,
+					displayed.headroom.average.usedMs, displayed.headroom.average.usedPercent,
+					displayed.headroom.average.remainingMs, displayed.headroom.peak.usedMs,
+					displayed.headroom.peak.usedPercent, displayed.headroom.peak.remainingMs);
 		}
 	}
 	if (nativeSweepBanner)

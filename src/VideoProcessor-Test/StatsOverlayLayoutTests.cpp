@@ -375,10 +375,21 @@ public:
         const auto h = m.Headroom();
         Assert::IsTrue(h.samples == 1);
         Assert::AreEqual(11.0, h.workMs, 0.0001); // 20 - 6 - 3
+        Assert::AreEqual(9.0, h.average.usedMs, 0.0001);
+        Assert::AreEqual(45.0, h.average.usedPercent, 0.0001);
+        Assert::AreEqual(11.0, h.average.remainingMs, 0.0001);
         Assert::AreEqual(56.5, h.flipMs, 0.0001); // Work excludes two queued refreshes
         ObserveMargin(m, 1400, 2000, 1403, 22);
         Assert::AreEqual(-2.0, m.Headroom().workMs, 0.0001); // overlapped Present
         Assert::AreEqual(56.5, m.Headroom().flipMs, 0.0001); // minima can differ
+        const auto pair=m.Headroom();
+        Assert::IsTrue(pair.frameSamples==2);
+        Assert::AreEqual(15.5, pair.average.usedMs, 0.0001);
+        Assert::AreEqual(77.5, pair.average.usedPercent, 0.0001);
+        Assert::AreEqual(4.5, pair.average.remainingMs, 0.0001);
+        Assert::AreEqual(22.0, pair.peak.usedMs, 0.0001);
+        Assert::AreEqual(110.0, pair.peak.usedPercent, 0.0001);
+        Assert::AreEqual(-2.0, pair.peak.remainingMs, 0.0001);
         Assert::IsTrue(m.Snapshot().held == 0);
     }
 
@@ -393,6 +404,14 @@ public:
         for (int n=1; n<=500; ++n) {
             const int at = 1600 + n*200;
             ObserveMargin(m, at-100, at, at-80, 6);
+            if (n == 249) Assert::AreEqual(8.5, m.Headroom().peak.usedMs, 0.0001);
+            if (n == 250) {
+                const auto h=m.Headroom();
+                Assert::IsTrue(h.frameSamples==250);
+                Assert::AreEqual(7.5, h.peak.usedMs, 0.0001);
+                Assert::AreEqual(7.5, h.average.usedMs, 0.0001);
+                Assert::AreEqual(-3.0, h.flipMs, 0.0001);
+            }
             if (n == 499) Assert::AreEqual(-3.0, m.Headroom().flipMs, 0.0001);
         }
         Assert::AreEqual(8.0, m.Headroom().flipMs, 0.0001);
@@ -411,7 +430,7 @@ public:
             else ObserveMargin(m, 1400, n==2 ? 0 : 1600,
                 n==3 ? 0 : n==4 ? 1401 : n==5 ? 1601 : 1440,
                 n==6 ? -1 : 4, n==7 ? 4 : 3, n==8 ? 3 : 2, n!=9, n==10 ? 60 : 50);
-            Assert::IsTrue(m.Headroom().samples == 0);
+            Assert::IsTrue(m.Headroom().samples == 0 && m.Headroom().frameSamples == 0);
         }
     }
 
@@ -423,31 +442,72 @@ public:
             ObserveMargin(m, 980, 1000, 985, 3, 3, 2, true, hz);
             ObserveMargin(m, 1000, 1000 + period, 1005, 3, 3, 2, true, hz);
             Assert::AreEqual(1000/hz - 3.0, m.Headroom().workMs, 0.0001);
+            Assert::AreEqual(3.0*hz/10, m.Headroom().average.usedPercent, 0.0001);
+            Assert::AreEqual(1000/hz - 3.0, m.Headroom().peak.remainingMs, 0.0001);
             Assert::AreEqual(1000/hz - 0.5, m.Headroom().flipMs, 0.0001);
         }
     }
 
-    TEST_METHOD(HeadroomHasOneStableVpRowAndNoInventedZero)
+    TEST_METHOD(FrameUsageIsIndependentOfTheEpsonPresentationQueue)
+    {
+        Meter m;
+        const double hz=24000.0/1001;
+        ObserveMargin(m, 1000, 2195, 1005, 4, 3, 2, true, hz);
+        ObserveMargin(m, 1417, 2612, 1422, 4, 3, 2, true, hz);
+        const auto h=m.Headroom();
+        Assert::AreEqual(119.00833, h.flipMs, 0.0001);
+        Assert::AreEqual(4.0, h.average.usedMs, 0.0001);
+        Assert::AreEqual(9.59041, h.average.usedPercent, 0.0001);
+        Assert::AreEqual(37.70833, h.average.remainingMs, 0.0001);
+        Assert::AreEqual(h.average.remainingMs,h.peak.remainingMs,0.0001);
+    }
+
+    TEST_METHOD(FramePeakPairsTimeUsageAndMarginAtThatFramesRate)
+    {
+        Meter m;
+        ObserveMargin(m, 1000, 1200, 1005, 4);
+        ObserveMargin(m, 1200, 1400, 1205, 4);
+        ObserveMargin(m, 1400, 1600, 1405, 3.9999, 3, 2, true, 50.005);
+        const auto h=m.Headroom();
+        Assert::IsTrue(h.frameSamples == 2);
+        Assert::AreEqual((20.0+3.9999*50.005/10)/2, h.average.usedPercent, 0.000001);
+        Assert::AreEqual(4.0, h.peak.usedMs, 0.000001);
+        Assert::AreEqual(20.0, h.peak.usedPercent, 0.000001);
+        Assert::AreEqual(16.0, h.peak.remainingMs, 0.000001);
+    }
+
+    TEST_METHOD(FrameSummaryKeepsStableRowsAndHidesTheQueueCushion)
     {
         auto s=Example(true); s.renderLoadKnown=true;
         Graphics g;
         const auto rows=[&] { return StatsOverlayLayout::Arrange(g.dc,StatsOverlayWindow::BuildStatsRows(s)); };
         const auto height=StatsOverlayLayout::Height(rows());
-        s.headroom={-101.2,123.4,240};
-        Assert::IsTrue(Find(rows(),L"Headroom:").value==L"---");
+        s.headroom.flipMs=119; s.headroom.samples=240;
+        s.displayCounters.fresh=true;
+        Assert::IsTrue(Find(rows(),L"Frame avg (5s):").value==L"---"); // V4 only
+        s.headroom.frameSamples=120;
+        s.headroom.average={4,9.59,37.708};
+        s.headroom.peak={43.71,104.8,-2};
+        s.displayCounters.fresh=false;
+        Assert::IsTrue(Find(rows(),L"Frame max (5s):").value==L"---");
         s.displayCounters.fresh=true;
         s.playbackPhase=OsdPlaybackSession::Phase::WarmingUp;
-        Assert::IsTrue(Find(rows(),L"Headroom:").value==L"warming...");
+        Assert::IsTrue(Find(rows(),L"Frame avg (5s):").value==L"warming...");
         s.playbackPhase=OsdPlaybackSession::Phase::Counting;
         const auto layout=rows();
-        const auto& row=Find(layout,L"Headroom:");
-        Assert::IsTrue(row.value==L"Work -101.2  Flip 123.4 ms (min 10s)" && !row.wrap);
+        const auto& avg=Find(layout,L"Frame avg (5s):");
+        const auto& peak=Find(layout,L"Frame max (5s):");
+        Assert::IsTrue(avg.value==L"4.00 ms (9.6%)  37.71 ms headroom" && !avg.wrap);
+        Assert::IsTrue(peak.value==L"43.71 ms (104.8%)  2.00 ms over" && !peak.wrap);
         const int available=StatsOverlayLayout::Width-StatsOverlayLayout::Padding-StatsOverlayLayout::ValueX(g.dc);
-        Assert::IsTrue(StatsOverlayLayout::FitText(g.dc,row.value,available)==row.value);
+        for (const auto* row : {&avg,&peak})
+            Assert::IsTrue(StatsOverlayLayout::FitText(g.dc,row->value,available)==row->value);
         Assert::AreEqual(height,StatsOverlayLayout::Height(layout));
         VerifyNative(s);
+        s.headroom.peak={12345.67,123456.7,-12345.67};
+        Assert::AreEqual(height,StatsOverlayLayout::Height(rows()));
         s.isAlphaRenderer=false;
-        for (const auto& r : rows()) Assert::IsFalse(r.label==L"Headroom:");
+        for (const auto& r : rows()) Assert::IsFalse(r.label==L"Frame avg (5s):" || r.label==L"Frame max (5s):");
     }
 
     TEST_METHOD(DisplayDelayRejectsEveryStaleOutputAndKeepsConsumerAgeLimits)

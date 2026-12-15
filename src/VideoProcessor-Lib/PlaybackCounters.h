@@ -46,6 +46,17 @@ struct PresentationHeadroomV1
     uint32_t samples = 0;
 };
 
+// V5 export. Keep the ten-second V4 minima unchanged for older hosts.
+// Compute the fraction for each frame at its own output rate.
+struct PresentationHeadroomV2 : PresentationHeadroomV1
+{
+    struct Frame {
+        double usedMs = 0, usedPercent = 0, remainingMs = 0;
+    };
+    Frame average{}, peak{};
+    uint32_t frameSamples = 0; // newest five seconds of display events
+};
+
 // Optional observer export. No queue-derived or predicted delay values.
 struct ObservedVideoDelayV1
 {
