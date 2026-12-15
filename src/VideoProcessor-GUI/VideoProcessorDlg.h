@@ -752,7 +752,7 @@ protected:
 	// refresh, or the retirement worker has restored it on cancellation.
 	std::shared_ptr<IVideoRenderer> m_refreshHandoff;
 	uint64_t m_refreshCaptureSequence = 0;
-	bool CanContinueRefreshHandoff() const;
+	bool CanContinueRefreshHandoff();
 	void RestorePendingRefresh();
 	RendererRetirementService m_rendererRetirementService;
 	bool m_rendererRetirementPending = false;

@@ -8611,7 +8611,7 @@ void CVideoProcessorDlg::OnRendererActionEvent(const char* event,
 
 
 
-bool CVideoProcessorDlg::CanContinueRefreshHandoff() const
+bool CVideoProcessorDlg::CanContinueRefreshHandoff()
 {
     const HWND preview = m_windowedVideoWindow.GetSafeHwnd();
     const auto previewMonitor = MonitorFromWindow(preview, MONITOR_DEFAULTTONULL);
