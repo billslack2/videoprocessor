@@ -120,9 +120,18 @@ try {
     $lines | Set-Content -LiteralPath $include -Encoding UTF8
     $output = Join-Path $artifactRoot 'installers'
     $flavorArguments = @(); if ($Flavor -eq 'config') { $flavorArguments += '/DConfigOnly' }
+    & (Join-Path $PSScriptRoot 'test_release_defender.ps1') -Path $payload
     & $IsccPath @flavorArguments "/DPayloadRoot=$payload" "/DPayloadInclude=$include" "/DOutputRoot=$output" "/DCoreVersion=$CoreVersion" "/DBuildCommit=$buildLabel" "/DInstallerBaseName=$installerBaseName" "/DFileVersion=$fileVersion" "/DSetupIcon=$root\images\VideoProcessor.ico" (Join-Path $root 'packaging\installer\VideoProcessor.iss')
     if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compilation failed.' }
     $installer = Join-Path $output "$installerBaseName.exe"
+    try {
+        & (Join-Path $PSScriptRoot 'test_release_defender.ps1') -Path $installer
+    } catch {
+        if (Test-Path -LiteralPath $installer -PathType Leaf) {
+            Move-Item -LiteralPath $installer -Destination ($installer + '.invalid-' + [guid]::NewGuid().ToString('N'))
+        }
+        throw
+    }
     "$((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash)  $([IO.Path]::GetFileName($installer))" |
         Set-Content -LiteralPath ($installer + '.sha256') -Encoding ASCII
     $manifestCopy = $installer + '.manifest.json'
@@ -153,9 +162,12 @@ try {
         $zip = Join-Path $output "$portableName-$CoreVersion-$buildLabel-x64-Portable.zip"
         Compress-Archive -Path (Join-Path $portable '*') -DestinationPath $zip -Force
         try {
+            & (Join-Path $PSScriptRoot 'test_release_defender.ps1') -Path $zip
             & (Join-Path $PSScriptRoot 'test_portable_config.ps1') -ZipPath $zip
         } catch {
-            Move-Item -LiteralPath $zip -Destination ($zip + '.invalid-' + [guid]::NewGuid().ToString('N'))
+            if (Test-Path -LiteralPath $zip -PathType Leaf) {
+                Move-Item -LiteralPath $zip -Destination ($zip + '.invalid-' + [guid]::NewGuid().ToString('N'))
+            }
             throw
         }
         "$((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash)  $([IO.Path]::GetFileName($zip))" |
