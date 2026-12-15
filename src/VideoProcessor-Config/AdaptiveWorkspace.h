@@ -401,14 +401,25 @@ private:
         if (expanded && drawerOpen_) closeProfileDrawer(false);
         dock_->setVisible(expanded); rail_->setVisible(!expanded);
         const int editorWidth = width() - (expanded ? dock_->width() : rail_->width()) - root_->spacing();
-        const bool horizontal = !advanced_ || editorWidth >= (stacked_ ? 1120 : 1080);
+        // A splitter can keep the settings pane at its minimum after a resize.
+        // Reserve space for the actual controls and the vertical scrollbar.
+        int settingsWidth = 480;
+        if (advanced_) {
+            auto* settings = static_cast<QScrollArea*>(editors_->widget(0));
+            const auto* form = settings->widget();
+            const int minimum = qMax(form->minimumWidth(), form->minimumSizeHint().width());
+            settingsWidth = qMax(settingsWidth, minimum + settings->verticalScrollBar()->sizeHint().width());
+        }
+        const int splitWidth = qMax(1080, settingsWidth + editors_->handleWidth() + 480);
+        const bool horizontal = !advanced_ || editorWidth >= splitWidth + (stacked_ ? 40 : 0);
         const bool changingOrientation = stacked_ != !horizontal;
         stacked_ = !horizontal;
         editors_->setOrientation(horizontal ? Qt::Horizontal : Qt::Vertical);
         if (editors_->count() > 1) editors_->widget(1)->setVisible(advanced_);
         for (int i = 0; i < editors_->count(); ++i)
         {
-            editors_->widget(i)->setMinimumWidth(advanced_ && horizontal ? 480 : 0);
+            const int paneWidth = i == 0 ? settingsWidth : 480;
+            editors_->widget(i)->setMinimumWidth(advanced_ && horizontal ? paneWidth : 0);
             editors_->widget(i)->setMinimumHeight(advanced_ && !horizontal ? 120 : 70);
         }
         if (changingOrientation) editors_->setSizes({ horizontal ? editorWidth / 2 : 180, horizontal ? editorWidth / 2 : 180 });
