@@ -142,7 +142,7 @@ public:
 	// the outstanding-wakeup flag and selecting work happen under one lock so a
 	// concurrent submit either joins this drain or posts a new wakeup.
 	bool DrainReady(uint64_t now, SelectedReset& selected,
-		uint64_t earlyRefreshSequence = 0) noexcept;
+		uint64_t earlyFullscreenSequence = 0) noexcept;
 
 	// Consume only a verified, unmixed fullscreen check before closing ingress.
 	bool ResolveHealthyFullscreen(const SelectedReset& selected) noexcept;

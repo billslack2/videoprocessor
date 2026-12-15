@@ -542,7 +542,7 @@ RendererResetCoordinator::RequestUiWithReceipt(
 bool RendererResetCoordinator::DrainReady(
 	uint64_t now,
 	SelectedReset& selected,
-	uint64_t earlyRefreshSequence) noexcept
+	uint64_t earlyFullscreenSequence) noexcept
 {
 	try
 	{
@@ -561,9 +561,10 @@ bool RendererResetCoordinator::DrainReady(
 
 		const auto& pending = m_state->pending;
 		if (pending.deadlineTick > now &&
-			(!earlyRefreshSequence || earlyRefreshSequence != pending.sequence ||
-			 earlyRefreshSequence != m_state->standaloneSequence ||
-			 pending.reason != RendererResetReason::RefreshTransition ||
+			(!earlyFullscreenSequence || earlyFullscreenSequence != pending.sequence ||
+			 earlyFullscreenSequence != m_state->standaloneSequence ||
+			 (pending.reason != RendererResetReason::RefreshTransition &&
+			  pending.reason != RendererResetReason::HostTransition) ||
 			 pending.scope != RendererResetScope::LiveQueue ||
 			 pending.origin != RendererResetOrigin::Unspecified || pending.originContributors ||
 			 m_state->restartCoverRequired || now < pending.requestedTick ||

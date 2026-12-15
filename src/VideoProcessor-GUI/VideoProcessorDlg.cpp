@@ -6764,7 +6764,7 @@ LRESULT CVideoProcessorDlg::OnMessageRendererStateChange(WPARAM wParam, LPARAM l
 					m_fullscreenSettleHz = checkRefresh ? currentRate : 0;
 					// One probe inside the existing warm-up. Leave the original
 					// deadline intact on ambiguity or absent display statistics.
-					if (checkRefresh && delayMs > 2500)
+					if (delayMs > 2500)
 						m_fullscreenEarlyCheck = GetTickCount64() + 2300;
 				}
 				if (resetAccepted)
@@ -10633,7 +10633,7 @@ void CVideoProcessorDlg::PumpRendererResetMailbox()
 		UpdateState();
 	}
 
-	uint64_t earlyRefreshSequence = 0;
+	uint64_t earlyFullscreenSequence = 0;
 #if defined(_WIN64)
 	double totalMs = 0;
 	bool reprime = false;
@@ -10662,12 +10662,14 @@ void CVideoProcessorDlg::PumpRendererResetMailbox()
 	};
 	if (m_fullscreenEarlyCheck && now >= m_fullscreenEarlyCheck) {
 		m_fullscreenEarlyCheck = 0;
-		if (queryQueue(RendererResetReason::RefreshTransition) && reprime)
-			earlyRefreshSequence = m_fullscreenSettleRequest;
+		const auto reason = m_fullscreenSettleHz > 0 ?
+			RendererResetReason::RefreshTransition : RendererResetReason::HostTransition;
+		if (queryQueue(reason) && reprime)
+			earlyFullscreenSequence = m_fullscreenSettleRequest;
 	}
 #endif
 	RendererResetCoordinator::SelectedReset selected;
-	if (m_rendererResetCoordinator->DrainReady(now, selected, earlyRefreshSequence))
+	if (m_rendererResetCoordinator->DrainReady(now, selected, earlyFullscreenSequence))
 	{
 		if (selected.rendererGeneration != currentGeneration ||
 			!m_videoRenderer ||
@@ -10825,7 +10827,9 @@ void CVideoProcessorDlg::PumpRendererResetMailbox()
 		uint64_t delay =
 			diagnostics.pendingDeadlineTick > now ?
 			diagnostics.pendingDeadlineTick - now : 1;
-		if (m_fullscreenEarlyCheck > now && diagnostics.pendingReason == RendererResetReason::RefreshTransition)
+		if (m_fullscreenEarlyCheck > now &&
+			(diagnostics.pendingReason == RendererResetReason::RefreshTransition ||
+			 diagnostics.pendingReason == RendererResetReason::HostTransition))
 			delay = std::min<uint64_t>(delay, m_fullscreenEarlyCheck - now);
 		SetTimer(
 			RENDERER_RESET_MAILBOX_TIMER_ID,
