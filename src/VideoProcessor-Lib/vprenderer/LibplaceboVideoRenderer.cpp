@@ -1082,6 +1082,7 @@ namespace
 		RefreshRateSwitchMode refreshRateSwitchMode =
 			RefreshRateSwitchMode::FullscreenOnly;
 		bool outputDisplayAdvanced = false;
+        bool outputDisplayNative = false;
 		bool restorePreviousDisplayMode = true;
 		std::vector<DisplayOutputMode> allowedDisplayModes;
 		std::string outputDisplayProfile;
@@ -1239,7 +1240,7 @@ namespace
 			<< settings.optimizeStartupDelay << '|'
             << settings.scheduling.playback << '|' << settings.scheduling.gpu << '|'
             << settings.scheduling.capture << '|' << settings.scheduling.conversion << '|'
-            << settings.outputDisplayAdvanced << '|'
+            << settings.outputDisplayAdvanced << '|' << settings.outputDisplayNative << '|'
 			<< settings.restorePreviousDisplayMode << '|' << settings.outputDisplayMonitor << '|';
 		for (const DisplayOutputMode& mode : settings.allowedDisplayModes)
 			stream << mode.width << 'x' << mode.height << 'p'
@@ -1538,7 +1539,9 @@ namespace
 					const auto policy = values.find("mode_policy");
 					settings.outputDisplayAdvanced = policy != values.end() &&
 						ConfigFile::NormalizeName(policy->second) == "advanced";
-					const auto modes = values.find("allowed_modes");
+					settings.outputDisplayNative = policy != values.end() &&
+                        ConfigFile::NormalizeName(policy->second) == "native";
+                    const auto modes = values.find("allowed_modes");
 					settings.allowedDisplayModes.clear();
 					if (modes != values.end())
 					{
@@ -1549,7 +1552,7 @@ namespace
 								profileName.c_str(), parseError.c_str());
 					}
 					const auto restore = values.find("restore_previous_mode");
-					settings.restorePreviousDisplayMode = restore == values.end() ||
+					settings.restorePreviousDisplayMode = settings.outputDisplayNative || restore == values.end() ||
 						ConfigFile::NormalizeName(restore->second) == "true" ||
 						ConfigFile::NormalizeName(restore->second) == "yes" ||
 						ConfigFile::NormalizeName(restore->second) == "on" ||
@@ -3875,6 +3878,7 @@ namespace
 		DisplayModeTarget m_modeTarget;
         DisplayRefreshRational m_input{};
         DISPLAYCONFIG_RATIONAL m_applied{};
+        CurrentDisplayMode m_appliedNative{};
 		DISPLAYCONFIG_RATIONAL m_originalRefreshRate{};
 		CurrentDisplayMode m_originalDisplayMode{};
 		bool m_advancedModeActive = false;
@@ -3943,6 +3947,15 @@ namespace
 
 		bool HasPendingRestore() const { return m_changed; }
 
+        bool NativeModeStillActive() const
+        {
+            if (!m_refreshCommandSettings.outputDisplayNative) return true;
+            CurrentDisplayMode current{};
+            return m_appliedNative.hasTargetMode &&
+                ReadCurrentDisplayMode(m_displayDeviceName, current, &m_modeTarget) &&
+                DisplayModesEquivalentForRestore(m_appliedNative, current);
+        }
+
         bool CanHandOff() const
         {
             const auto& settings = m_refreshCommandSettings;
@@ -3951,7 +3964,7 @@ namespace
                 MayKeepDedicatedRefresh(settings.refreshRateSwitchMode, settings.outputDisplayAdvanced,
                     !settings.outputDisplayMonitor.empty(), settings.restorePreviousDisplayMode) &&
                 GetCurrentRefreshRate(observed) &&
-                RefreshRatesEqual(observed, m_applied);
+                RefreshRatesEqual(observed, m_applied) && NativeModeStillActive();
         }
 
         // Called once on the successor's initialization thread before a fresh
@@ -3963,6 +3976,7 @@ namespace
             if (!m_changed || !state.displayMode || !settings.switchRefreshRate ||
                 !MayKeepDedicatedRefresh(settings.refreshRateSwitchMode, settings.outputDisplayAdvanced,
                     !settings.outputDisplayMonitor.empty(), settings.restorePreviousDisplayMode) ||
+                settings.outputDisplayNative != m_refreshCommandSettings.outputDisplayNative ||
                 settings.outputDisplayMonitor != m_refreshCommandSettings.outputDisplayMonitor ||
                 settings.outputDisplayProfile != m_refreshCommandSettings.outputDisplayProfile ||
                 state.displayMode->IsInterlaced()) return false;
@@ -3985,7 +3999,7 @@ namespace
                 {static_cast<uint32_t>(state.displayMode->TimeScale()),
                  static_cast<uint32_t>(state.displayMode->FrameDuration())},
                 {m_applied.Numerator,m_applied.Denominator}, {observed.Numerator,observed.Denominator},
-                _wcsicmp(current.c_str(),selected->gdiName.c_str()) == 0)) return false;
+                _wcsicmp(current.c_str(),selected->gdiName.c_str()) == 0) || !NativeModeStillActive()) return false;
             m_displayDeviceName = current;
             m_refreshCommandSettings = settings;
             DebugLog::Log("VP refresh retained: surface=%s output=%ls actual=%.6f original=%.6f",
@@ -4050,6 +4064,23 @@ namespace
 			DebugLog::Log("libplacebo refresh-rate policy: input=%.6f Hz interlaced=%d policy=%s preferred=%.6f Hz",
 				contentRate, interlaced ? 1 : 0,
 				interlaced ? "field-rate" : "native-first", RefreshRateHz(targetRefreshRate));
+            if (settings.outputDisplayNative)
+            {
+                const auto& target = paths[pathIndex].targetInfo;
+                uint32_t width = 0, height = 0;
+                if (DisplayMonitorInventory::PreferredResolution(target.adapterId, target.id, width, height))
+                {
+                    if (target.rotation == DISPLAYCONFIG_ROTATION_ROTATE90 ||
+                        target.rotation == DISPLAYCONFIG_ROTATION_ROTATE270)
+                        std::swap(width, height);
+                    DebugLog::Log("VP native output: device=%ls target=%u preferred=%ux%u",
+                        m_displayDeviceName.c_str(), target.id, width, height);
+                    SwitchOutputMode(contentRate, inputRefreshRate, interlaced,
+                        state.displayMode->FrameWidth(), state.displayMode->FrameHeight(), settings, width, height);
+                    return;
+                }
+                DebugLog::Log("VP native output: preferred raster unavailable, keeping desktop resolution");
+            }
 			if (!settings.outputDisplayAdvanced &&
 				RefreshRatesEqual(m_originalRefreshRate, targetRefreshRate))
 			{
@@ -4225,7 +4256,7 @@ namespace
 		void SwitchOutputMode(double contentRate,
 			const DISPLAYCONFIG_RATIONAL& inputRefreshRate, bool interlaced,
 			uint32_t sourceWidth, uint32_t sourceHeight,
-			const RendererSettings& settings)
+			const RendererSettings& settings, uint32_t nativeWidth = 0, uint32_t nativeHeight = 0)
 		{
 			std::vector<DisplayOutputMode> dxgiModes, gdiModes, availableModes;
 			const bool dxgiAvailable = QueryDxgiSupportedOutputModes(
@@ -4262,22 +4293,32 @@ namespace
 				DebugLog::Log("libplacebo output-mode switch: DXGI and GDI progressive mode enumeration returned no modes; retaining current display mode");
 				return;
 			}
-			for (const DisplayOutputMode& configured : settings.allowedDisplayModes)
-				if (std::none_of(availableModes.begin(), availableModes.end(),
-					[&configured](const DisplayOutputMode& mode)
-					{ return DisplayOutputModesExactlyEqual(configured, mode); }))
-					DebugLog::Log("libplacebo output-mode unavailable: configured=%s enumerated={%s}",
-						FormatDisplayOutputMode(configured).c_str(), enumeratedText.c_str());
-			const bool dciSource = sourceWidth == 4096 && sourceHeight == 2160;
-			const bool dciConfigured = std::any_of(settings.allowedDisplayModes.begin(),
-				settings.allowedDisplayModes.end(), [](const DisplayOutputMode& mode)
-				{ return mode.width == 4096 && mode.height == 2160; });
-			if (dciSource && !dciConfigured)
-				DebugLog::Log("libplacebo output-mode DCI note: 4096x2160 source at %.6f Hz has no full 4096x2160 entry in the configured allowed-mode list; selection follows the remaining configured modes", contentRate);
-			const std::vector<DisplayOutputModeChoice> rankedModes =
-				RankDisplayOutputModesForInput(
-					{ inputRefreshRate.Numerator, inputRefreshRate.Denominator },
-					interlaced, settings.allowedDisplayModes, availableModes);
+            std::vector<DisplayOutputModeChoice> rankedModes;
+            if (settings.outputDisplayNative)
+            {
+                rankedModes = RankNativeDisplayModes(
+                    {inputRefreshRate.Numerator, inputRefreshRate.Denominator}, interlaced,
+                    {m_originalRefreshRate.Numerator, m_originalRefreshRate.Denominator},
+                    nativeWidth, nativeHeight, availableModes);
+            }
+            else
+            {
+				for (const DisplayOutputMode& configured : settings.allowedDisplayModes)
+					if (std::none_of(availableModes.begin(), availableModes.end(),
+						[&configured](const DisplayOutputMode& mode)
+						{ return DisplayOutputModesExactlyEqual(configured, mode); }))
+						DebugLog::Log("libplacebo output-mode unavailable: configured=%s enumerated={%s}",
+							FormatDisplayOutputMode(configured).c_str(), enumeratedText.c_str());
+				const bool dciSource = sourceWidth == 4096 && sourceHeight == 2160;
+				const bool dciConfigured = std::any_of(settings.allowedDisplayModes.begin(),
+					settings.allowedDisplayModes.end(), [](const DisplayOutputMode& mode)
+					{ return mode.width == 4096 && mode.height == 2160; });
+				if (dciSource && !dciConfigured)
+					DebugLog::Log("libplacebo output-mode DCI note: 4096x2160 source at %.6f Hz has no full 4096x2160 entry in the configured allowed-mode list; selection follows the remaining configured modes", contentRate);
+				rankedModes = RankDisplayOutputModesForInput(
+						{ inputRefreshRate.Numerator, inputRefreshRate.Denominator },
+						interlaced, settings.allowedDisplayModes, availableModes);
+            }
 			if (rankedModes.empty())
 			{
 				DebugLog::Log("libplacebo output-mode switch: no permitted mode is eligible for source=%ux%u cadence=%.6f Hz interlaced=%d configured=%zu enumerated={%s}; retaining current mode",
@@ -4319,9 +4360,10 @@ namespace
 					currentMode.sourceHeight == candidate.mode.height &&
 					currentMode.targetWidth == candidate.mode.width &&
 					currentMode.targetHeight == candidate.mode.height &&
-					RefreshRatesEqual(currentMode.refreshRate,
-						{ candidate.mode.refreshRate.numerator,
-						  candidate.mode.refreshRate.denominator }))
+                    (settings.outputDisplayNative ?
+                        DisplayRefreshRatesEquivalentForRestore(ModeState(currentMode).refreshRate, candidate.mode.refreshRate) :
+                        RefreshRatesEqual(currentMode.refreshRate,
+                            { candidate.mode.refreshRate.numerator, candidate.mode.refreshRate.denominator })))
 				{
 					m_changed = !DisplayModesEquivalentForRestore(
 						currentMode, m_originalDisplayMode);
@@ -4363,6 +4405,12 @@ namespace
 						m_hasOriginalDisplayMode = false;
 					}
 					m_restoreOnStop = settings.restorePreviousDisplayMode;
+                    if (settings.outputDisplayNative && m_changed && !interlaced)
+                    {
+                        m_input = { inputRefreshRate.Numerator, inputRefreshRate.Denominator };
+                        m_applied = actual.refreshRate;
+                        m_appliedNative = actual;
+                    }
 					DebugLog::Log("libplacebo output-mode switch verified: input=%.6f Hz mode=%s previous=%ux%u@%.6f actual=%ux%u@%.6f restore_on_stop=%d",
 						contentRate, FormatDisplayOutputMode(candidate.mode).c_str(),
 						currentMode.targetWidth,
@@ -9875,7 +9923,7 @@ struct LibplaceboVideoRenderer::Impl
 		if (ShouldSwitchRefreshRateForPresentationTarget(embeddedPreview,
 			settings.refreshRateSwitchMode))
 		{
-            if (!displayRefreshRate.HasPendingRestore())
+            if (!displayRefreshRate.HasPendingRestore() && !(embeddedPreview && settings.outputDisplayNative))
                 displayRefreshRate.Switch(videoHwnd, *state, settings);
 		}
 		else if (settings.refreshRateSwitchMode == RefreshRateSwitchMode::FullscreenOnly)

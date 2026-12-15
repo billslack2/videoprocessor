@@ -5381,6 +5381,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
 	QLineEdit* hdrAnalysisHeight = nullptr;
 	QComboBox* hdrAnalysisPosition = nullptr;
 	QRadioButton* outputDisplayAuto = nullptr;
+    QRadioButton* outputDisplayNative = nullptr;
 	QRadioButton* outputDisplayAdvanced = nullptr;
 	QWidget* outputDisplayAdvancedFields = nullptr;
 	QListWidget* outputDisplayModesList = nullptr;
@@ -5756,9 +5757,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             });
         form->addRow(QStringLiteral("Presentation queue depth"), presentationDepth);
         form->addRow(QString(), helpLabel(QStringLiteral(
-            "Controls whether VP may change display timing during playback. "
-            "Auto matches refresh rate only. Advanced also chooses an allowed "
-            "progressive resolution.")));
+            "Select the resolution and refresh rate VP requests during playback.")));
 
         auto* policyRow = new QWidget;
         auto* policyLayout = new QHBoxLayout(policyRow);
@@ -5766,21 +5765,27 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         policyLayout->setSpacing(24);
         outputDisplayAuto = new QRadioButton(QStringLiteral("Match refresh rate"));
         outputDisplayAuto->setObjectName(QStringLiteral("config.output_display.mode_policy.auto"));
+        outputDisplayNative = new QRadioButton(QStringLiteral("Native resolution"));
+        outputDisplayNative->setObjectName(QStringLiteral("config.output_display.mode_policy.native"));
+        outputDisplayNative->setToolTip(QStringLiteral(
+            "Use the fullscreen display's preferred resolution and match the input refresh rate. "
+            "Restore the previous desktop and signal mode when VP closes."));
         outputDisplayAdvanced = new QRadioButton(QStringLiteral("Advanced"));
         outputDisplayAdvanced->setObjectName(QStringLiteral("config.output_display.mode_policy.advanced"));
         auto* modePolicyGroup = new QButtonGroup(policyRow);
         modePolicyGroup->addButton(outputDisplayAuto);
+        modePolicyGroup->addButton(outputDisplayNative);
         modePolicyGroup->addButton(outputDisplayAdvanced);
         policyLayout->addWidget(outputDisplayAuto);
+        policyLayout->addWidget(outputDisplayNative);
         policyLayout->addWidget(outputDisplayAdvanced);
         policyLayout->addStretch();
         form->addRow(QStringLiteral("Mode selection"), policyRow);
         form->addRow(QString(), helpLabel(QStringLiteral(
-            "Auto keeps the current desktop resolution and selects a safe "
-            "refresh rate. Advanced chooses the first available mode from "
-            "your ordered list that matches the source cadence. Exact cadence "
-            "multiples and divisors follow, then other available allowed modes "
-            "in list order. One entry means fixed output.")));
+            "Match refresh rate keeps the desktop size. Native resolution also requests "
+            "the fullscreen display's preferred size and restores the previous mode on exit. "
+            "Advanced uses your list in order of matching rate, exact multiples or divisors, "
+            "then remaining allowed modes. One entry fixes the output.")));
 
         outputDisplayAdvancedFields = new QWidget;
         auto* advancedLayout = new QVBoxLayout(outputDisplayAdvancedFields);
@@ -5972,6 +5977,14 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             }
         };
 
+        connect(outputDisplayNative, &QRadioButton::toggled, this,
+            [this, state, refreshOutputDisplayPresentation](bool checked)
+        {
+            if (state->loading || !checked || state->section.isEmpty() || !document_) return;
+            document_->SetKnown(state->section.toStdString(), "mode_policy", "native");
+            markDirty();
+            refreshOutputDisplayPresentation();
+        });
         connect(outputDisplayAuto, &QRadioButton::toggled, this,
             [this, state, outputDisplayAdvanced, refreshOutputDisplayPresentation](bool checked)
         {
@@ -8001,7 +8014,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
 		hdrAnalysisMode, pictureOnlyHdrAnalysis,
 		motionCompensatedHdrAnalysis, hdrAnalysisHeight, hdrAnalysisPosition,
         deprecatedViewportAlias, queuePolicy, updateQueuePolicyFromValues, updateOutputCompatibility, updateToneControls, dvModeControls, dvLldvMode, updateDvModeControls,
-        outputDisplayAuto, outputDisplayAdvanced, outputDisplayAdvancedFields,
+        outputDisplayAuto, outputDisplayNative, outputDisplayAdvanced, outputDisplayAdvancedFields,
         outputDisplayModesList, outputDisplayRestore, refreshOutputDisplayPresentation, requestOutputDisplayAvailability](QListWidgetItem* current)
     {
         state->loading = true;
@@ -8017,6 +8030,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         if (sectionPrefix == QStringLiteral("output_display"))
         {
             outputDisplayAuto->setEnabled(available);
+            outputDisplayNative->setEnabled(available);
             outputDisplayAdvanced->setEnabled(available);
             outputDisplayAdvancedFields->setEnabled(available);
         }
@@ -8073,10 +8087,13 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                 QStringLiteral("mode_policy"), QStringLiteral("auto"));
             {
                 const QSignalBlocker autoBlocker(outputDisplayAuto);
+                const QSignalBlocker nativeBlocker(outputDisplayNative);
                 const QSignalBlocker advancedBlocker(outputDisplayAdvanced);
                 const bool advanced = modePolicy.compare(QStringLiteral("advanced"),
                     Qt::CaseInsensitive) == 0;
-                outputDisplayAuto->setChecked(!advanced);
+                const bool nativeMode = modePolicy.compare(QStringLiteral("native"), Qt::CaseInsensitive) == 0;
+                outputDisplayAuto->setChecked(!advanced && !nativeMode);
+                outputDisplayNative->setChecked(nativeMode);
                 outputDisplayAdvanced->setChecked(advanced);
             }
             outputDisplayRestore->setChecked(configuredBooleanValue(

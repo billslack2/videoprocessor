@@ -137,6 +137,11 @@ std::vector<DisplayOutputModeChoice> RankDisplayOutputModesForInput(
 	const DisplayRefreshRational& input, bool interlaced,
 	const std::vector<DisplayOutputMode>& configured,
 	const std::vector<DisplayOutputMode>& available);
+// Native mode follows only the bound target's preferred dimensions.
+// Never substitute a larger virtual resolution or a mode from another output.
+std::vector<DisplayOutputModeChoice> RankNativeDisplayModes(
+    DisplayRefreshRational input, bool interlaced, DisplayRefreshRational current,
+    uint32_t width, uint32_t height, const std::vector<DisplayOutputMode>& available);
 // Platform-independent read-back contract used by the Windows mode transaction.
 enum class DisplayOutputScan { Unknown, Progressive, InterlacedUpper, InterlacedLower };
 struct DisplayOutputModeState

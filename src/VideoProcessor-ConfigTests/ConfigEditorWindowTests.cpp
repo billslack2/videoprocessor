@@ -8595,6 +8595,30 @@ void testSubtitleRetiredTemporalFillPreservesSavedProfiles()
     }
 }
 
+void testNativeDisplayPolicyRoundTrip()
+{
+    QTemporaryDir dir;
+    const QString path = dir.filePath("VideoProcessor.cfg");
+    QFile file(path);
+    require(file.open(QIODevice::WriteOnly), "Cannot write native display fixture");
+    file.write("[general]\nrenderer: VP Renderer\nswitch_refresh_rate: always\n"
+        "[output_display.Default]\nmonitor: EPSON PJ\nmode_policy: auto\n"
+        "restore_previous_mode: true\nallowed_modes: 2560x1440p75\n");
+    file.close();
+    ConfigEditorWindow window(path, 0, true);
+    const char* nativeKey = "config.output_display.mode_policy.native";
+    auto* nativeMode = requireControl<QAbstractButton>(window, nativeKey);
+    require(!nativeMode->isChecked(), "An existing auto profile was changed");
+    nativeMode->setChecked(true);
+    save(window);
+    ConfigEditorWindow reopened(path, 0, true);
+    require(requireControl<QAbstractButton>(reopened, nativeKey)->isChecked(), "Native mode did not persist");
+    require(file.open(QIODevice::ReadOnly), "Cannot read native display result");
+    const auto saved = file.readAll();
+    require(saved.contains("mode_policy: native") && saved.contains("monitor: EPSON PJ") &&
+        saved.contains("allowed_modes: 2560x1440p75"), "Native mode changed other display settings");
+}
+
 void testDisplayRefreshPresentationDefaultAndRoundTrip()
 {
     QTemporaryDir dir;
@@ -9175,6 +9199,7 @@ int main(int argc, char** argv)
 	failures += run("General input Apply preserves backend overrides",
 		testGeneralInputApplyPreservesBackendOverrides);
     failures += run("DirectShow-only input persists and General can be cleared", testDirectShowOnlyInputPersistsAndGeneralCanBeCleared);
+    failures += run("native display policy round trip", testNativeDisplayPolicyRoundTrip);
     failures += run("display refresh presentation defaults and round trip", testDisplayRefreshPresentationDefaultAndRoundTrip);
     failures += run("Rendering profiles show individual State rules", testRenderingProfileRulesShownOnEachProfile);
     failures += run("Actions State editing round trip", testActionsStateEditingRoundTrip);

@@ -364,6 +364,23 @@ A different 2,000 ppm margin is used only in queue recovery and to judge
 an existing hardware credit. It cannot select a new cadence. A change of
 both clocks together invalidates the previous delay reference.
 
+### Native resolution
+
+Select **Native resolution** in Output Display or set `mode_policy: native`
+in that profile. Enable refresh switching for fullscreen playback. VP asks
+Windows for the preferred pixel dimensions of the physical output hosting
+the video. It ranks progressive modes at that size using the input rate. If
+the display lacks a compatible movie rate, VP tries the current refresh at
+the preferred resolution. Embedded previews cannot request a native switch.
+
+VP verifies both the desktop and the outgoing signal, even when the refresh
+already matches. It saves the previous desktop size, signal and timing for
+restoration on exit. A separate preview can retain an unchanged dedicated
+output with switching set to Always. An unavailable target, a shared source
+or missing mode can prevent a switch. Check the Surface and Resolution rows
+in the OSD. A GPU scaling line means the desktop and signal sizes differ.
+The Auto and Advanced policies retain their existing behavior.
+
 ### Optimize startup delay
 
 Queue's **Optimize startup delay** setting (`[general] optimize_startup_delay`)

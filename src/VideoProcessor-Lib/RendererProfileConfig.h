@@ -771,7 +771,7 @@ namespace RendererProfileConfig
 		{
             if (key == "monitor") return !ConfigFile::Trim(value).empty() && value.size() <= 1024 &&
                 std::none_of(value.begin(), value.end(), [](unsigned char c) { return c < 32; });
-			if (key == "mode_policy") return IsChoice(value, { "auto", "advanced" });
+			if (key == "mode_policy") return IsChoice(value, { "auto", "native", "advanced" });
 			if (key == "restore_previous_mode") return IsBoolean(value);
 			if (key == "allowed_modes")
 			{

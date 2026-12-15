@@ -13,6 +13,44 @@ namespace Tests
 	TEST_CLASS(DisplayRefreshRatePolicyTests)
 	{
 	public:
+        TEST_METHOD(NativeOutputUsesTheBoundDisplayPreferenceAtTvAndFilmRates)
+        {
+            const std::vector<DisplayOutputMode> modes{
+                {7680,4320,{60,1}}, {4096,2160,{24000,1001}}, {2560,1440,{75,1}},
+                {3840,2160,{60,1}}, {3840,2160,{59941,1000}}, {3840,2160,{24000,1001}},
+                {2560,1440,{59951,1000}}};
+            const DisplayRefreshRational current{59941,1000};
+            for (auto rate : {DisplayRefreshRational{60000,1001}, DisplayRefreshRational{24000,1001}})
+            {
+                const auto choices = RankNativeDisplayModes(rate, false, current, 3840, 2160, modes);
+                Assert::IsTrue(!choices.empty());
+                for (const auto& choice : choices)
+                    Assert::IsTrue(choice.mode.width == 3840 && choice.mode.height == 2160);
+                Assert::IsTrue(DisplayRefreshRatesEquivalentForRestore(choices.front().mode.refreshRate, rate));
+            }
+            const auto lg = RankNativeDisplayModes({24000,1001}, false, {59951,1000}, 2560, 1440, modes);
+            Assert::IsTrue(lg.size()==1 && lg.front().mode.width==2560 &&
+                lg.front().mode.refreshRate.numerator==59951);
+            Assert::IsTrue(RankNativeDisplayModes(current,false,current,0,0,modes).empty());
+            Assert::IsTrue(RankNativeDisplayModes(current,false,current,1920,1080,modes).empty());
+            Assert::IsTrue(RankNativeDisplayModes({24000,1001},false,current,3840,2160,
+                {{3840,2160,{75,1}}}).empty());
+        }
+
+        TEST_METHOD(NativeOutputRequiresMatchingDesktopAndWireEvenWhenRefreshAlreadyMatches)
+        {
+            const DisplayOutputModeState scaled{2560,1440,3840,2160,{59941,1000},DisplayOutputScan::Progressive,true};
+            const DisplayOutputModeState nativeMode{3840,2160,3840,2160,{60000,1001},DisplayOutputScan::Progressive,true};
+            Assert::IsTrue(DisplayOutputModePrefersGdi(scaled, nativeMode));
+            Assert::IsFalse(DisplayOutputModePrefersGdi(nativeMode, scaled));
+            Assert::IsFalse(DisplayOutputModeMatches(nativeMode, scaled));
+            Assert::IsFalse(DisplayOutputModeMatches(scaled, nativeMode));
+            DisplayOutputModeVerifier verifier(nativeMode);
+            Assert::IsFalse(verifier.Observe(true, scaled));
+            Assert::IsFalse(verifier.Observe(true, nativeMode));
+            Assert::IsTrue(verifier.Observe(true, nativeMode));
+        }
+
         TEST_METHOD(KeepOnlyDedicatedAutomaticRefreshWithRestoreOwnership)
         {
             using Mode = RefreshRateSwitchMode;

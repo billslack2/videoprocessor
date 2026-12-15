@@ -478,6 +478,30 @@ bool DisplayOutputModesExactlyEqual(const DisplayOutputMode& first,
 		DisplayRefreshRatesExactlyEqual(first.refreshRate, second.refreshRate);
 }
 
+std::vector<DisplayOutputModeChoice> RankNativeDisplayModes(
+    DisplayRefreshRational input, bool interlaced, DisplayRefreshRational current,
+    uint32_t width, uint32_t height, const std::vector<DisplayOutputMode>& available)
+{
+    if (width < 100 || height < 100 || !input.numerator || !input.denominator) return {};
+    std::vector<DisplayRefreshRational> rates;
+    for (const auto& mode : available)
+        if (mode.width == width && mode.height == height &&
+            mode.refreshRate.numerator && mode.refreshRate.denominator)
+            rates.push_back(mode.refreshRate);
+    std::vector<DisplayOutputModeChoice> result;
+    for (const auto& choice : RankDisplayRefreshModesForInput(input, interlaced, rates))
+        result.push_back({{width,height,choice.selected},choice.path,choice.doubledRate});
+    // A monitor without a film rate can still draw native pixels at its
+    // existing refresh. Do not select a different unrelated desktop rate.
+    if (result.empty() && current.numerator && current.denominator)
+    {
+        const auto fallback = SelectDisplayRefreshMode(current, rates);
+        if (fallback.path == DisplayRefreshModeSelectionPath::ExactOrClose)
+            result.push_back({{width,height,fallback.selected},fallback.path});
+    }
+    return result;
+}
+
 std::vector<DisplayOutputModeChoice> RankDisplayOutputModesForInput(
 	const DisplayRefreshRational& input, bool interlaced,
 	const std::vector<DisplayOutputMode>& configured,
