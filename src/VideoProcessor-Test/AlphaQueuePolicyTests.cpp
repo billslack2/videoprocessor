@@ -1503,6 +1503,26 @@ namespace Tests
             Assert::IsFalse(AlphaQueuePolicy::ShouldRecoverBacklog(5, 5, 1000.0, 1000.0, hz));
         }
 
+        TEST_METHOD(StartupUsesMoviePeriodBeforeFirstCaptureMeasurement)
+        {
+            using namespace AlphaQueuePolicy;
+            struct Entry { bool cadenceRepeat=false; };
+            const std::deque<Entry> queue(5);
+            const auto age=[](const Entry&){ return 173.713; };
+            const double film=24000.0/1001.0;
+            const double rate=BacklogSourceRate(0,film,true);
+            Assert::AreEqual(208.542,StaleBacklogAgeThresholdMs(rate,4),0.001);
+            // Epson cold start, source 3. A 60 Hz fallback discarded source 4.
+            Assert::AreEqual<size_t>(0,RecoveryDropCount(queue,4,16.980,rate,age));
+            Assert::AreEqual<size_t>(1,RecoveryDropCount(queue,4,16.980,60.0,age));
+            Assert::AreEqual<size_t>(1,RecoveryDropCount(queue,4,90.0,rate,age));
+            Assert::AreEqual<size_t>(1,RecoveryDropCount(queue,4,16.980,rate,
+                [](const Entry&){return 209.0;}));
+            Assert::AreEqual(23.9764,BacklogSourceRate(23.9764,film,true),0.00001);
+            Assert::AreEqual(0.0,BacklogSourceRate(0,film,false),0.00001);
+            Assert::AreEqual(0.0,BacklogSourceRate(0,0,true),0.00001);
+        }
+
         TEST_METHOD(StaleAgeAccountsForReserveAtAllSourceRates)
         {
             Assert::AreEqual(125.125, AlphaQueuePolicy::StaleBacklogAgeThresholdMs(24000.0/1001.0, 2), 0.001);

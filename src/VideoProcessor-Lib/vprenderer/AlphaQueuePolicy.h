@@ -351,6 +351,14 @@ namespace AlphaQueuePolicy
 			(!requiresConversion || converted || conversionFailed);
 	}
 
+	// At startup the measured capture window is empty. Age video against
+	// its own progressive input period, independent of the output monitor.
+	inline double BacklogSourceRate(double measuredHz, double inputHz, bool progressive)
+	{
+		if (measuredHz >= 10.0 && measuredHz <= 240.0) return measuredHz;
+		return progressive && inputHz >= 10.0 && inputHz <= 240.0 ? inputHz : measuredHz;
+	}
+
 	inline double ValidFrameRateOrDefault(double frameRateHz)
 	{
 		return frameRateHz >= 10.0 && frameRateHz <= 240.0 ?

@@ -29500,6 +29500,9 @@ void LibplaceboVideoRenderer::RenderLoop()
 				if (rendered &&
 					correctionDecision.action != AlphaCadenceAction::Drop)
 				{
+					const double backlogHz = AlphaQueuePolicy::BacklogSourceRate(captureRateHz,
+						state && state->displayMode ? state->displayMode->RefreshRateHz() : 0.0,
+						state && state->displayMode && !state->displayMode->IsInterlaced());
 					size_t queueBefore = 0;
 					size_t queueAfter = 0;
 					size_t recoveryTarget = 0;
@@ -29540,16 +29543,16 @@ void LibplaceboVideoRenderer::RenderLoop()
 						// A reset while rendering cannot evict entries of the new generation.
 						size_t retire = !m_stopRequested && m_queueGeneration == frameGeneration ?
 							AlphaQueuePolicy::RecoveryDropCount(m_frameQueue, recoveryTarget,
-								renderCycleMs, captureRateHz, queuedAgeMs) : 0;
+								renderCycleMs, backlogHz, queuedAgeMs) : 0;
 						if (retire == 1 && actuallySubmitted && motionDraws == 1 &&
 						    !cadenceRepeat && !m_startupPrefillPending && m_impl->flipQueue.Active() &&
-						    captureRateHz >= 10 && captureRateHz <= 240 &&
-						    renderCycleMs < AlphaQueuePolicy::RenderStallThresholdMs(captureRateHz) &&
+						    backlogHz >= 10 && backlogHz <= 240 &&
+						    renderCycleMs < AlphaQueuePolicy::RenderStallThresholdMs(backlogHz) &&
 						    !m_frameQueue.front().cadenceRepeat && !m_frameQueue.front().conversionFailed &&
 						    m_frameQueue.front().sourceSequence == sourceSequence + 1 && CanDequeueLocked())
 						{
 							const auto& head=m_frameQueue.front();
-							const auto period=1000.0/captureRateHz;
+							const auto period=1000.0/backlogHz;
 							auto& history=m_impl->recoveryHistory;
 							const auto epoch=m_impl->displayCadenceOutputEpoch;
 							const auto serial=m_impl->renderLoadSubmissionSerial;
@@ -29560,8 +29563,8 @@ void LibplaceboVideoRenderer::RenderLoop()
 								!m_impl->resizePending.load() && !m_impl->outputRenegotiationPending.load() &&
 								head.state && head.state->displayMode &&
 								AlphaQueuePolicy::MatchedFlipSlot(true,!head.state->displayMode->IsInterlaced(),
-									captureRateHz,m_impl->renderLoadDisplayRefreshHz.load());
-							const double threshold=AlphaQueuePolicy::StaleBacklogAgeThresholdMs(captureRateHz,recoveryTarget);
+									backlogHz,m_impl->renderLoadDisplayRefreshHz.load());
+							const double threshold=AlphaQueuePolicy::StaleBacklogAgeThresholdMs(backlogHz,recoveryTarget);
 							const bool steady=history.CanKeepReadyHead(frameGeneration,epoch,serial,
 								head.sourceSequence,queueBefore,recoveryTarget,m_frameQueueMaxSize,
 								oldestBeforeMs,period,renderCycleMs,matchedSource ? threshold : 0.0);
@@ -29641,7 +29644,7 @@ void LibplaceboVideoRenderer::RenderLoop()
                             } else if ((earlyCheck || m_reserveSettlement.remaining) && !m_transferStock) {
                                 // Require real backpressure and contiguous, converted
                                 // sources. Never trim while credits are freely draining.
-                                const double period = 1000.0 / AlphaQueuePolicy::ValidFrameRateOrDefault(captureRateHz);
+                                const double period = 1000.0 / AlphaQueuePolicy::ValidFrameRateOrDefault(backlogHz);
                                 const bool reliable = !keptHead && slots >= 2 &&
                                     !m_impl->flipQueue.Bypassed() && !frame.IsSourceDiscontinuity() &&
                                     m_impl->flipQueue.CreditWaitMs() >= period * 0.125 &&
@@ -29740,7 +29743,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 					    m_impl->nextKeptHeadLogMs = GetTickCount64() + 5000;
 					    DebugLog::Log("VP recovery keep: source=%llu next=%llu depth=%zu target=%zu age_ms=%.3f period_ms=%.3f cycle_ms=%.3f reason=%s software_wait_ms=%.3f",
 					        sourceSequence, keptHead, queueBefore, recoveryTarget,
-					        oldestBeforeMs, 1000.0 / captureRateHz, renderCycleMs,
+					        oldestBeforeMs, 1000.0 / backlogHz, renderCycleMs,
                             coveredGap?"covered_slot_timeout":recoveredRepeat?"single_repeat":"steady_progress",m_impl->flipQueue.SoftwareWaitMs());
                         if (coveredGap || recoveredRepeat)
                             m_impl->recoveryHistory.Mark(frameGeneration,m_impl->renderLoadSubmissionSerial,
@@ -29757,7 +29760,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 						displayedFrame = {};
 						correctionDecision = {};
 						const bool renderStall = renderCycleMs >=
-							AlphaQueuePolicy::RenderStallThresholdMs(captureRateHz);
+							AlphaQueuePolicy::RenderStallThresholdMs(backlogHz);
                         const char* trigger = settledExcess ? "reserve_settlement" :
                             renderStall ? "render_stall" : "stale_age";
 						const std::string shaderName =
@@ -29769,10 +29772,10 @@ void LibplaceboVideoRenderer::RenderLoop()
 							static_cast<unsigned long long>(sourceSequence),
 							trigger,
 							renderCycleMs,
-							AlphaQueuePolicy::RenderStallThresholdMs(captureRateHz),
-                            AlphaQueuePolicy::StaleBacklogAgeThresholdMs(captureRateHz, recoveryTarget),
+							AlphaQueuePolicy::RenderStallThresholdMs(backlogHz),
+                            AlphaQueuePolicy::StaleBacklogAgeThresholdMs(backlogHz, recoveryTarget),
                             static_cast<int>(motionDraws),
-                            1000.0 / AlphaQueuePolicy::ValidFrameRateOrDefault(captureRateHz),
+                            1000.0 / AlphaQueuePolicy::ValidFrameRateOrDefault(backlogHz),
 							queueBefore,
 							recoveryTarget,
 							oldestBeforeMs,
