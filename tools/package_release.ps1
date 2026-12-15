@@ -197,6 +197,7 @@ foreach ($item in $copyPlan) {
 $runtimeRequirement | ConvertTo-Json -Depth 8 | Set-Content `
     -LiteralPath (Join-Path $StageRoot $runtimeMetadataPath) -Encoding UTF8
 
+& (Join-Path $PSScriptRoot 'test_release_defender.ps1') -Path $StageRoot
 $actual = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 Get-ChildItem -LiteralPath $StageRoot -Recurse -File | ForEach-Object {
     $relative = $_.FullName.Substring($StageRoot.TrimEnd('\').Length + 1)

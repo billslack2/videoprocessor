@@ -118,7 +118,7 @@ Inno Setup **6.7.3**. Obtain the compiler from the official
 (Pyrsys B.V.) and official checksum. The compiler installer SHA-256 used here is
 9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732.
 
-For a release, use a clean checkout of the selected source commit:
+Start each new release in a fresh checkout of the selected commit. Keep incremental builds for development.
 
 ~~~powershell
 .\tools\build_installer.ps1 -CoreVersion '1.3.005-beta' -VcRedistPath 'C:\path\vc_redist.x64.exe' -IsccPath 'C:\path\ISCC.exe' -PortableZip
@@ -130,7 +130,7 @@ For a release, use a clean checkout of the selected source commit:
 ~~~
 
 The command completes a full x64 Release solution rebuild, records the exact
-commit, source fingerprint and four VP binary hashes, invokes the runtime-aware
+commit, version, build target, source fingerprint and the hashes of all VP binaries in the manifest, invokes the runtime-aware
 manifest packager, resolves private runtime dependencies with dumpbin, then
 compiles setup. Licensed Visual Studio Release CRT/MFC redistributable folders
 are discovered automatically; -RuntimeDirectories may specify them explicitly.
@@ -138,9 +138,20 @@ Runtime copies are checked for x64 architecture, valid Microsoft signatures,
 hashes and the recorded toolset/policy minimums. MFC uses its consumers' MFC
 toolset floor; CRT must satisfy the newest shipped dependency's floor.
 -VcRedistPath is currently a build-only input required by the legacy staging
-validator. Its EXE and central-runtime helper are excluded from distribution. -SkipBuild requires the same successful
-build receipt, exact source contents/dirty status and binary hashes. Source changes
-during build or packaging reject the result. Never fabricate a receipt.
+validator. Its EXE and central-runtime helper are excluded from distribution.
+
+Use -SkipBuild only to resume packaging the same version after a successful
+full rebuild. The receipt must match the Rebuild target, version, commit,
+source fingerprint, dirty status, binary inventory and hashes. A new build
+attempt invalidates the previous receipt. Source changes during build or
+packaging reject the result. Never fabricate a receipt.
+
+Packaging requires Microsoft Defender with current security intelligence and
+real-time protection on the build machine. It scans the staged files, final
+payload, installer and requested portable ZIP, including on resume. A detection,
+failed scan or change to the scanned files blocks packaging. Investigate any
+alert before distributing a build. A passing scan only covers the files and
+security intelligence checked at that time.
 
 Setup and uninstall use images/VideoProcessor.ico, the player's existing icon.
 Clean installer filenames are VideoProcessorSetup-<version>-<commit-sha12>.exe, for example
