@@ -17095,7 +17095,8 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 	const bool trendEligible = cadenceContract.rateSource == 3 && !cadenceWaitingForRates &&
 		cadenceCaptureActive && m_captureDeviceVideoState->displayMode &&
 		!m_captureDeviceVideoState->displayMode->IsInterlaced();
-	const bool observedDisplay = driftRenderer && (fullscreenPlayback || trendEligible) &&
+	const bool showPresentMode = m_statsOverlayRequestedVisible && cadenceCaptureActive;
+	const bool observedDisplay = driftRenderer && (fullscreenPlayback || trendEligible || showPresentMode) &&
 		!resetCounters && m_osdPlaybackSession.CurrentPhase() == OsdPlaybackSession::Phase::Counting &&
 		driftRenderer->GetObservedPresentation(driftSample);
 	const auto flipTick = GetTickCount64();
@@ -17417,6 +17418,8 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
         if (stats.hasPlaybackCounters)
             libplaceboRenderer->GetDisplayCounters(stats.displayCounters, snapshotBaseline,
                 snapshotBaseline && finishingWarmup, &stats.headroom);
+        if (observedDisplay && !snapshotBaseline && presentedLiveFrame)
+            stats.SetObservedPresentMode(driftSample);
         if (snapshotBaseline)
             m_videoDelay.Arm(finishingWarmup && stats.hasPlaybackCounters &&
                 m_profileRuntime.HasActionForEvent("renderer.delay_ready") ? stats.displayCounters.cutoff : 0);
@@ -17646,12 +17649,13 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 			m_videoRenderer->SetNativeStatsOverlay(
 				pixels.data(), pixels.size(), width, height, stride);
 			if (cadenceLogTick == m_lastCadenceIntervalLogTick)
-				DebugLog::Log("OSD submitted: surface='%S' monitor=%S cadence='%S' frame_samples=%u avg_ms=%.3f avg_pct=%.2f avg_left_ms=%.3f max_ms=%.3f max_pct=%.2f max_left_ms=%.3f",
+				DebugLog::Log("OSD submitted: surface='%S' monitor=%S cadence='%S' frame_samples=%u avg_ms=%.3f avg_pct=%.2f avg_left_ms=%.3f max_ms=%.3f max_pct=%.2f max_left_ms=%.3f observed_mode=%u present='%S'",
 					displayed.surfaceMode.GetString(), monitorDeviceName.c_str(),
 					displayed.cadenceIntervalEstimate.GetString(), displayed.headroom.frameSamples,
 					displayed.headroom.average.usedMs, displayed.headroom.average.usedPercent,
 					displayed.headroom.average.remainingMs, displayed.headroom.peak.usedMs,
-					displayed.headroom.peak.usedPercent, displayed.headroom.peak.remainingMs);
+					displayed.headroom.peak.usedPercent, displayed.headroom.peak.remainingMs,
+					displayed.observedPresentMode, displayed.ObservedPresentName());
 		}
 	}
 	if (nativeSweepBanner)

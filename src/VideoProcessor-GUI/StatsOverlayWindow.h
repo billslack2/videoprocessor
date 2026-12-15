@@ -103,6 +103,16 @@ struct StatsData : OsdCounters
     bool hasPlaybackCounters = false;
     DisplayCountersV2 displayCounters;
     PresentationHeadroomV2 headroom;
+    uint32_t observedPresentMode = 0;
+    const wchar_t* ObservedPresentName() const;
+    void SetObservedPresentMode(const ObservedVideoDelayV1& sample)
+    {
+        // The observer can reset or cross a mode boundary between UI reads.
+        observedPresentMode = displayCounters.fresh && !displayCounters.error &&
+            sample.counts.fresh && !sample.counts.error && sample.counts.cutoff &&
+            sample.counts.cutoff == displayCounters.cutoff && sample.counts.gaps == displayCounters.gaps
+            ? sample.mode : 0;
+    }
     OutputBreakdown OutputByCause() const {
         return SplitOutput(queueDroppedFrames, repeatPresents, sceneDetectCorrectionDrops,
             sceneDetectCorrectionRepeats, displayCounters);

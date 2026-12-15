@@ -344,6 +344,19 @@ above the target plus the current input trips the existing preview backlog
 guard even when the queue depth stays constant. Count those observations
 independently of skips, stale recovery and the asynchronous outward worker.
 
+## Observed presentation in the OSD
+
+The **Present** row shows the most recent Windows presentation mode for
+the live VP Renderer output. An Independent Flip can become Composed Flip
+while **Surface** still says Fullscreen. An embedded window normally uses
+Composed Copy (GPU). If the observer lacks a fresh match, the row shows
+only the swapchain model, for example **Flip (swapchain)**. The separate
+**- Present** timing under Delay is measured in milliseconds.
+
+**Signal** reports NVIDIA BT.2020 signaling, including pending requests
+and failures. VP hides the row when the driver status is blank or no
+signaling was requested. Driver acceptance cannot verify the HDMI wire.
+
 ## Per-frame budget in the OSD
 
 **Frame (5s)** shows average and maximum work in milliseconds and percent

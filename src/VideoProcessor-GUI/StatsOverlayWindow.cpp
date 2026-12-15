@@ -534,6 +534,23 @@ bool StatsOverlayWindow::RenderSweepSummaryBgra(
 	return true;
 }
 
+// PresentMon PresentMode values from the display observer. A flip-model
+// swapchain alone cannot tell us how Windows actually showed the picture.
+const wchar_t* StatsData::ObservedPresentName() const
+{
+    if (!isAlphaRenderer) return L"";
+    switch (observedPresentMode) {
+    case 1: return L"Legacy Flip";
+    case 2: return L"Legacy Copy";
+    case 3: return L"Independent Flip";
+    case 4: return L"Composed Flip";
+    case 5: return L"Composed Copy (GPU)";
+    case 6: return L"Composed Copy (CPU)";
+    case 8: return L"Hardware Composed Independent Flip";
+    default: return L"";
+    }
+}
+
 std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const StatsData& stats)
 {
     std::vector<StatsOverlayLayout::Row> rows;
@@ -615,9 +632,18 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
         const auto addDetail = [&](const wchar_t* label, const wchar_t* marker) {
             const CString value = detail(marker); if (!value.IsEmpty()) add(label, value, false);
         };
-        addDetail(L"Signal:", L" | SIGNAL: ");
+        CString signal = detail(L" | SIGNAL: ");
+        signal.Trim();
+        if (!signal.IsEmpty() && signal != L"---" && signal.CompareNoCase(L"not requested") != 0)
+            add(L"Signal:", signal, false);
         addDetail(L"Swapchain:", L" | SWAPCHAIN: ");
-        add(L"Present:", presentation);
+        const auto observed = stats.ObservedPresentName();
+        if (*observed)
+            add(L"Present:", observed, false);
+        else if (stats.isAlphaRenderer && (presentation == L"Flip" || presentation == L"Blt"))
+            add(L"Present:", presentation + L" (swapchain)", false);
+        else
+            add(L"Present:", presentation, false);
         addDetail(L"Presenter:", L" | PRESENTER: ");
         addDetail(L"Contract:", L" | CONTRACT: ");
         addDetail(L"Display:", L" | DISPLAY: ");

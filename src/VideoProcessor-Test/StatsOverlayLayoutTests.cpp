@@ -1156,6 +1156,76 @@ public:
             VerifyNative(stats);
         }
     }
+    TEST_METHOD(PresentRowFollowsMeasuredWindowsModeWithoutAddingLines)
+    {
+        auto s=Example(true);
+        Graphics g;
+        const auto rows=[&]{ return StatsOverlayLayout::Arrange(g.dc,StatsOverlayWindow::BuildStatsRows(s)); };
+        const int height=StatsOverlayLayout::Height(rows());
+        const int available=StatsOverlayLayout::Width-StatsOverlayLayout::Padding-StatsOverlayLayout::ValueX(g.dc);
+        Assert::IsTrue(Find(rows(),L"Present:").value==L"Flip (swapchain)");
+        s.displayCounters.fresh=true; s.displayCounters.cutoff=11;
+        ObservedVideoDelayV1 sample{};
+        sample.counts=s.displayCounters;
+        struct Case { unsigned mode; const wchar_t* name; };
+        const Case modes[]={{3,L"Independent Flip"},{4,L"Composed Flip"},{3,L"Independent Flip"},
+            {8,L"Hardware Composed Independent Flip"},{1,L"Legacy Flip"},{2,L"Legacy Copy"},
+            {5,L"Composed Copy (GPU)"},{6,L"Composed Copy (CPU)"},{0,L"Blt (swapchain)"},{77,L"Blt (swapchain)"}};
+        for (const auto& item:modes) {
+            if (item.mode==5) {
+                s.surfaceMode=L"Windowed / LG HDR QHD";
+                s.outputMode.Replace(L" -> Flip/",L" -> Blt/");
+            }
+            sample.mode=item.mode;
+            s.SetObservedPresentMode(sample);
+            const auto layout=rows();
+            const auto& row=Find(layout,L"Present:");
+            Assert::IsTrue(row.value==item.name && !row.wrap);
+            Assert::IsTrue(StatsOverlayLayout::FitText(g.dc,row.value,available)==row.value);
+            Assert::AreEqual(height,StatsOverlayLayout::Height(layout));
+            VerifyNative(s);
+        }
+        s.isAlphaRenderer=false;
+        sample.mode=3; s.SetObservedPresentMode(sample);
+        Assert::IsTrue(Find(rows(),L"Present:").value==L"Blt");
+    }
+
+    TEST_METHOD(PresentRowRejectsStaleOrResetObserverSamples)
+    {
+        for (int k=0;k<7;++k) {
+            auto s=Example(true);
+            s.displayCounters.fresh=true; s.displayCounters.cutoff=10;
+            ObservedVideoDelayV1 sample{};
+            sample.mode=3; sample.counts=s.displayCounters;
+            s.SetObservedPresentMode(sample);
+            Assert::IsTrue(s.observedPresentMode==3);
+            if(k==0) s.displayCounters.fresh=false;
+            if(k==1) sample.counts.fresh=false;
+            if(k==2) ++s.displayCounters.cutoff;
+            if(k==3) ++s.displayCounters.gaps;
+            if(k==4) ++s.displayCounters.error;
+            if(k==5) ++sample.counts.error;
+            if(k==6) sample.counts.cutoff=s.displayCounters.cutoff=0;
+            s.SetObservedPresentMode(sample);
+            Assert::IsTrue(Find(StatsOverlayWindow::BuildStatsRows(s),L"Present:").value==L"Flip (swapchain)");
+        }
+    }
+
+    TEST_METHOD(SignalRowOnlyShowsMeaningfulDriverStatus)
+    {
+        for (const auto* text : {L"",L"   ",L"  ---  ",L"not requested",L" Not Requested ",
+                L"BT.2020 (FAILED; wire unverified)",L"BT.2020 target unavailable",L"BT.2020 (pending; wire unverified)"}) {
+            auto s=Example(true);
+            s.outputMode.Replace(L"SIGNAL: native", CString(L"SIGNAL: ")+text);
+            const auto rows=StatsOverlayWindow::BuildStatsRows(s);
+            const auto it=std::find_if(rows.begin(),rows.end(),[](const auto& row){return row.label==L"Signal:";});
+            if (text[0]==L'B') Assert::IsTrue(it!=rows.end() && it->value==text && !it->wrap);
+            else Assert::IsTrue(it==rows.end());
+            Assert::IsTrue(Find(rows,L"Swapchain:").value==L"R10G10B10A2");
+            VerifyNative(s);
+        }
+    }
+
     TEST_METHOD(MissingAndEmptyOutputDetailsDoNotAllocatePhantomRows)
     {
         for (const bool alpha : {false, true})
