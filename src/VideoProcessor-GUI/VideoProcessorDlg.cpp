@@ -17097,7 +17097,7 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 		!m_captureDeviceVideoState->displayMode->IsInterlaced();
 	const bool observedDisplay = driftRenderer && (fullscreenPlayback || trendEligible) &&
 		!resetCounters && m_osdPlaybackSession.CurrentPhase() == OsdPlaybackSession::Phase::Counting &&
-		driftRenderer->GetObservedVideoDelay(driftSample);
+		driftRenderer->GetObservedPresentation(driftSample);
 	const auto flipTick = GetTickCount64();
 	const auto flipAction = m_fullscreenFlipRecovery.Observe(
 		fullscreenPlayback && observedDisplay ? &driftSample : nullptr, flipTick);
@@ -17107,7 +17107,9 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 		DebugLog::Log("VP fullscreen flip recovery: Independent Flip confirmed");
 	else if (flipAction == FullscreenFlipRecovery::Action::Unconfirmed)
 		DebugLog::Log("VP fullscreen flip recovery: still composed after window adjustment");
-	const bool observedDrift = observedDisplay && trendEligible;
+	// During startup the renderer can already see composition, but its
+	// delay may still change. Never use a mode-only report as drift evidence.
+	const bool observedDrift = observedDisplay && trendEligible && driftSample.totalMs > 0;
 	m_cadenceIntervalEstimate.Update(GetTickCount64(),
 		hasMeasuredCaptureRate && cadenceCaptureActive ? measuredCaptureRate : 0.0,
 		cadenceDisplayRate, cadenceContract, cadenceWaitingForRates, observedDrift ? &driftSample : nullptr);

@@ -3,6 +3,8 @@
 #include <IRenderer.h>
 #include <PlaybackCounters.h>
 static constexpr const char* VP_PLAYBACK_COUNTERS_EXPORT = "VideoProcessorGetPlaybackCountersV1";
+// Optional. During startup qualification only the mode is usable (totalMs=0).
+static constexpr const char* VP_OBSERVED_PRESENTATION_EXPORT = "VideoProcessorGetObservedPresentationV1";
 static constexpr const char* VP_OBSERVED_DELAY_EXPORT = "VideoProcessorGetObservedDelayV1";
 // Optional. Older plugins continue to restore on every retirement.
 static constexpr const char* VP_REFRESH_HANDOFF_EXPORT = "VideoProcessorRefreshHandoffV1";

@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "CppUnitTest.h"
 #include <CadenceIntervalEstimate.h>
+#include <SettledVideoDelay.h>
 #include <limits>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -344,6 +345,24 @@ namespace Tests
             Feed(estimate, 181000, 270000, -0.001);
             Assert::AreEqual(180.0, estimate.EvidenceSeconds(), 1e-9);
             Assert::AreEqual(L"Repeat every 16m40s", estimate.Text(true).c_str());
+        }
+        TEST_METHOD(ModeOnlySamplesCannotEstablishDelayOrDrift)
+        {
+            Estimate e;
+            Estimate::Contract c{};
+            c.rateSource=3;
+            SettledVideoDelay action;
+            action.Arm(1);
+            for (int sec=0;sec<=90;++sec) {
+                auto s=Observation(sec,0.00007);
+                s.totalMs=0;
+                Assert::AreEqual(0,action.Observe(s));
+                e.Update(sec*1000,60,59.999,c,false,&s);
+            }
+            Assert::IsTrue(action.Pending());
+            Assert::IsFalse(e.UsingTrend());
+            Assert::AreEqual(0.0,e.TrendSeconds());
+            Assert::AreEqual(90.0,e.EvidenceSeconds());
         }
         TEST_METHOD(ComposedVpKeepsTenMinutesOfRatesAcrossFlipChanges)
         {

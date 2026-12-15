@@ -1023,6 +1023,41 @@ public:
             Assert::AreEqual((alpha ? 3 : 4) * StatsOverlayLayout::SectionGap, gaps);
         }
     }
+    TEST_METHOD(LiveTimingDigitsNeverChangeTheNativePanelHeight)
+    {
+        Graphics graphics;
+        const int available=StatsOverlayLayout::Width-StatsOverlayLayout::Padding-
+            StatsOverlayLayout::ValueX(graphics.dc);
+        for (bool vp : {false,true}) {
+            auto s=Example(vp);
+            s.renderLoadKnown=true;
+            auto rows=[&] { return StatsOverlayLayout::Arrange(graphics.dc,StatsOverlayWindow::BuildStatsRows(s)); };
+            const int original=StatsOverlayLayout::Height(rows());
+            s.renderLoadGpuValid=true;
+            s.processingPerformance.available=true;
+            s.processingPerformance.windowMilliseconds=2000;
+            for (size_t count : {9,99,240,600,1200,2400}) {
+                s.renderLoadGpuFrames=count-1;
+                s.renderLoadFrames=count;
+                s.renderLoadGpuAvgMs=12.34;
+                s.renderLoadGpuPeakMs=123.45;
+                s.processingPerformance.preparationCalls=count;
+                s.processingPerformance.preparationCpu.peak=123.45;
+                const auto layout=rows();
+                Assert::AreEqual(original,StatsOverlayLayout::Height(layout));
+                const auto& gpu=Find(layout,L"GPU frame:");
+                Assert::IsFalse(gpu.wrap);
+                Assert::IsTrue(StatsOverlayLayout::FitText(graphics.dc,gpu.value,available)==gpu.value);
+            }
+            s.renderLoadGpuPeakMs=1234567890.0;
+            s.renderLoadFrames=1234567890;
+            const auto layout=rows();
+            Assert::AreEqual(original,StatsOverlayLayout::Height(layout));
+            const auto& gpu=Find(layout,L"GPU frame:");
+            Assert::IsTrue(StatsOverlayLayout::FitText(graphics.dc,gpu.value,available).find(L"...")!=std::wstring::npos);
+            VerifyNative(s);
+        }
+    }
     TEST_METHOD(ProcessingRowsKeepTwoSecondCpuCountsSeparateFromAsyncGpuCoverage)
     {
         auto stats=Example(true);stats.renderLoadKnown=true;stats.renderLoadGpuValid=true;
@@ -1032,7 +1067,7 @@ public:
         timing.sourceDraws=48;timing.sourceDrawCpu.average=12;timing.sourceDrawCpu.peak=20;
         timing.reusedDraws=72;timing.reusedDrawCpu.average=0.5;timing.reusedDrawCpu.peak=1;
         const auto rows=StatsOverlayWindow::BuildStatsRows(stats);
-        Assert::IsTrue(Find(rows,L"GPU frame:").value.find(L"50/120 async (10 s)")!=std::wstring::npos);
+        Assert::IsTrue(Find(rows,L"GPU frame:").value.find(L"50/120 async 10s")!=std::wstring::npos);
         Assert::IsTrue(Find(rows,L"Prep CPU/wait:").value.find(L"n=48 (2.0 s)")!=std::wstring::npos);
         Assert::IsTrue(Find(rows,L"New CPU/wait:").value.find(L"12.00 / 20.00")!=std::wstring::npos);
         Assert::IsTrue(Find(rows,L"Reuse CPU/wait:").value.find(L"n=72 (2.0 s)")!=std::wstring::npos);
@@ -1073,7 +1108,7 @@ public:
                 Find(rows, L"Input frames:"); Find(rows, L"Output frames:"); Find(rows, L"D/R estimate:");
                 if (available)
                 {
-                    Assert::IsTrue(Find(rows,L"GPU frame:").value.find(L"50/120 async (10 s)") != std::wstring::npos);
+                    Assert::IsTrue(Find(rows,L"GPU frame:").value.find(L"50/120 async 10s") != std::wstring::npos);
                     Assert::IsTrue(Find(rows,L"10s avg/max:").value == L"CPU 12/34%, GPU output load 16/20%");
                     Assert::IsTrue(Find(rows,L"Source interval:").value.find(L"59.940 fps") != std::wstring::npos);
                     Assert::IsTrue(Find(rows,L"Render budget:").value.find(L"16.68 ms") != std::wstring::npos);

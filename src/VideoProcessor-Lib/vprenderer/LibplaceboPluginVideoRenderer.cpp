@@ -42,6 +42,7 @@ namespace
 		RefreshHandoffFn refreshHandoff = nullptr;
 		QueryFullscreenQueueFn queryFullscreenQueue = nullptr;
 		GetObservedDelayFn getObservedDelay = nullptr;
+		GetObservedDelayFn getObservedPresentation = nullptr;
 		GetDisplayCountersV3Fn getDisplayCountersV3 = nullptr;
 		GetDisplayCountersV2Fn getDisplayCountersV2 = nullptr;
 		GetDisplayCountersFn getDisplayCounters = nullptr;
@@ -170,6 +171,8 @@ namespace
 			GetProcAddress(result.module, VP_REFRESH_HANDOFF_EXPORT));
 		result.queryFullscreenQueue = reinterpret_cast<QueryFullscreenQueueFn>(
 			GetProcAddress(result.module, VP_QUERY_FULLSCREEN_QUEUE_EXPORT));
+		result.getObservedPresentation = reinterpret_cast<GetObservedDelayFn>(
+			GetProcAddress(result.module, VP_OBSERVED_PRESENTATION_EXPORT));
 		result.getObservedDelay = reinterpret_cast<GetObservedDelayFn>(
 			GetProcAddress(result.module, VP_OBSERVED_DELAY_EXPORT));
 		result.getDisplayCountersV3 = reinterpret_cast<GetDisplayCountersV3Fn>(
@@ -285,6 +288,7 @@ LibplaceboPluginVideoRenderer::LibplaceboPluginVideoRenderer(
 	m_scenePlugin = sceneCorrection;
 	m_queryFullscreenQueue = plugin.queryFullscreenQueue;
 	m_getObservedDelay = plugin.getObservedDelay;
+	m_getObservedPresentation = plugin.getObservedPresentation;
 	m_getDisplayCountersV3 = plugin.getDisplayCountersV3;
 	m_getDisplayCountersV2 = plugin.getDisplayCountersV2;
 	m_getDisplayCounters = plugin.getDisplayCounters;
@@ -694,6 +698,12 @@ bool LibplaceboPluginVideoRenderer::GetPlaybackCounters(PlaybackCountersV1& coun
 bool LibplaceboPluginVideoRenderer::QueryFullscreenQueue(double& totalMs, bool& reprime) const
 {
 	return m_queryFullscreenQueue && m_queryFullscreenQueue(m_renderer, &totalMs, &reprime);
+}
+
+bool LibplaceboPluginVideoRenderer::GetObservedPresentation(ObservedVideoDelayV1& sample) const
+{
+	return m_getObservedPresentation ? m_getObservedPresentation(m_renderer, &sample)
+		: GetObservedVideoDelay(sample);
 }
 
 bool LibplaceboPluginVideoRenderer::GetObservedVideoDelay(ObservedVideoDelayV1& delay) const

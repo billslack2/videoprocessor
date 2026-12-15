@@ -25946,13 +25946,16 @@ bool LibplaceboVideoRenderer::QueryFullscreenQueue(double& totalMs, bool& reprim
 
 // Optional action data. Read the passive observer only after any startup attempt
 // has closed. Never substitute an OSD estimate for a measured screen timestamp.
-bool LibplaceboVideoRenderer::GetObservedVideoDelay(ObservedVideoDelayV1& delay) const
+bool LibplaceboVideoRenderer::GetObservedVideoDelay(ObservedVideoDelayV1& delay, bool allowPendingMode) const
 {
     if (!m_impl) return false;
     AlphaOsdDelayEstimate output;
+    bool pending = false;
     {
         std::unique_lock<std::mutex> guard(m_impl->osdDelayMutex, std::try_to_lock);
-        if (!guard || m_impl->startupDelayPending) return false;
+        if (!guard) return false;
+        pending = m_impl->startupDelayPending;
+        if (pending && !allowPendingMode) return false;
         output = m_impl->osdDelayEstimate;
     }
     PassiveDisplayStatistics::DisplayDelay f{};
@@ -25979,7 +25982,7 @@ bool LibplaceboVideoRenderer::GetObservedVideoDelay(ObservedVideoDelayV1& delay)
         if (!guard || m_stopRequested || f.generation != m_queueGeneration) return false;
     }
     delay = {counts, f.generation, f.epoch, f.revision, f.viewport, f.source,
-        f.chain, output.monitor, frequency, f.screen, f.mode, output.refreshHz, f.totalMs};
+        f.chain, output.monitor, frequency, f.screen, f.mode, output.refreshHz, pending ? 0.0 : f.totalMs};
     return true;
 }
 

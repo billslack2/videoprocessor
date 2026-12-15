@@ -671,10 +671,12 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
     {
         CString gpuTime(L"measuring...");
         if (OsdTimingPolicy::WarmingEnabled && stats.renderLoadSettling) gpuTime = L"settling...";
-        else if (stats.renderLoadGpuValid) gpuTime = format(L"avg/max %.2f / %.2f ms; %zu/%zu async (10 s)",
+        else if (stats.renderLoadGpuValid) gpuTime = format(L"avg/max %.2f/%.2f ms %zu/%zu async 10s",
             stats.renderLoadGpuAvgMs, stats.renderLoadGpuPeakMs,
             stats.renderLoadGpuFrames, stats.renderLoadFrames);
-        add(L"GPU frame:", gpuTime);
+        // Live timings and sample counts can gain a digit at any refresh.
+        // Keep one line per metric and let the native text fitter trim extremes.
+        add(L"GPU frame:", gpuTime, false);
         if (stats.isAlphaRenderer)
         {
             const auto& timing=stats.processingPerformance;
@@ -684,15 +686,15 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
                 return format(L"avg/max %.2f / %.2f ms; n=%llu (%.1f s)",cost.average,cost.peak,
                     static_cast<unsigned long long>(count),timing.windowMilliseconds/1000.0);
             };
-            add(L"Prep CPU/wait:",cpuTiming(timing.preparationCpu,timing.preparationCalls));
-            add(L"New CPU/wait:",cpuTiming(timing.sourceDrawCpu,timing.sourceDraws));
-            add(L"Reuse CPU/wait:",cpuTiming(timing.reusedDrawCpu,timing.reusedDraws));
+            add(L"Prep CPU/wait:",cpuTiming(timing.preparationCpu,timing.preparationCalls),false);
+            add(L"New CPU/wait:",cpuTiming(timing.sourceDrawCpu,timing.sourceDraws),false);
+            add(L"Reuse CPU/wait:",cpuTiming(timing.reusedDrawCpu,timing.reusedDraws),false);
         }
         const CString cpuLoad = stats.cpuUsageKnown ? format(L"%.0f/%.0f%%", stats.cpuUsageAvgPercent,
             stats.cpuUsagePeakPercent) : CString(L"measuring");
         const CString gpuLoad = stats.renderLoadGpuPercentValid ? format(L"%.0f/%.0f%%",
             stats.renderLoadGpuAvgPercent, stats.renderLoadGpuPercent) : CString(L"measuring");
-        add(L"10s avg/max:", format(L"CPU %s, GPU output load %s", cpuLoad.GetString(), gpuLoad.GetString()));
+        add(L"10s avg/max:", format(L"CPU %s, GPU output load %s", cpuLoad.GetString(), gpuLoad.GetString()), false);
         const double sourceRate = OsdTimingPolicy::FrameBudgetRate(stats.measuredRefreshRate, stats.theoreticalRefreshRate);
         add(L"Source interval:", sourceRate > 0.0 ? format(L"%.2f ms @ %.3f fps", 1000.0 / sourceRate,
             sourceRate) : CString(L"unavailable"));
