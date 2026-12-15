@@ -126,7 +126,8 @@ public:
 	bool GetObservedVideoDelay(ObservedVideoDelayV1& delay) const;
 	bool GetObservedPresentation(ObservedVideoDelayV1& sample) const;
 	bool QueryFullscreenQueue(double& totalMs, bool& reprime) const;
-	bool GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart = false) const;
+	bool GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart = false,
+        PresentationHeadroomV1* headroom = nullptr) const;
 	bool GetEstimatedPresentationDelay(double& leadMs, double& totalMs) const;
 	bool GetHdrStatus(RendererHdrStatus& status) const;
 
@@ -136,6 +137,7 @@ private:
 	bool (__cdecl *m_queryFullscreenQueue)(const IVideoRenderer*, double*, bool*) = nullptr;
 	bool (__cdecl *m_getObservedPresentation)(const IVideoRenderer*, ObservedVideoDelayV1*) = nullptr;
 	bool (__cdecl *m_getObservedDelay)(const IVideoRenderer*, ObservedVideoDelayV1*) = nullptr;
+	bool (__cdecl *m_getDisplayCountersV4)(const IVideoRenderer*, DisplayCountersV2*, bool, bool, PresentationHeadroomV1*) = nullptr;
 	bool (__cdecl *m_getDisplayCountersV3)(const IVideoRenderer*, DisplayCountersV2*, bool, bool) = nullptr;
 	bool (__cdecl *m_getDisplayCountersV2)(const IVideoRenderer*, DisplayCountersV2*, bool) = nullptr;
 	bool (__cdecl *m_getDisplayCounters)(const IVideoRenderer*, DisplayCountersV1*, bool) = nullptr;

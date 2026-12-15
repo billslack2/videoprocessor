@@ -33,6 +33,7 @@ struct Options
 {
     uint32_t targetPid = 0;
     uint64_t seconds = 0;
+    uint64_t packetTime = 0;
     HANDLE parentHandle = nullptr;
     HANDLE externalStopHandle = nullptr;
     std::wstring sessionName;
@@ -94,6 +95,7 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
     uint64_t parentPid = 0;
     if (!ReadIntegerOption(argc, argv, L"--pid", pid, 10, true) ||
         !ReadIntegerOption(argc, argv, L"--seconds", options.seconds, 10, true) ||
+        !ReadIntegerOption(argc, argv, L"--packet-time", options.packetTime, 10, false) || options.packetTime > 1 ||
         !ReadIntegerOption(argc, argv, L"--parent-handle", parentHandleValue, 0, false) ||
         !ReadIntegerOption(argc, argv, L"--stop-handle", stopHandleValue, 0, false) ||
         !ReadIntegerOption(argc, argv, L"--parent-pid", parentPid, 10, false) ||
@@ -182,17 +184,18 @@ void EmitStatus(HANDLE stopEvent, ULONG winError, int64_t eventsLost,
         static_cast<unsigned long long>(completedRingOverflows));
 }
 
-void EmitEvents(HANDLE stopEvent, PMTraceConsumer& consumer, uint32_t targetPid,
+void EmitEvents(HANDLE stopEvent, PMTraceConsumer& consumer, const Options& options,
                 std::vector<std::shared_ptr<PresentEvent>>& events)
 {
     consumer.DequeuePresentEvents(events);
     for (const auto& event : events)
     {
-        if (!event || event->ProcessId != targetPid) continue;
+        if (!event || event->ProcessId != options.targetPid) continue;
         const auto flags = (event->IsLost ? 1u : 0u) |
                            (event->PresentFailed ? 2u : 0u);
         if (!EmitLine(stopEvent,
-            "EVENT %u %u 0x%llX %llu %llu %u %u 0x%02X\n",
+            options.packetTime ? "EVENT2 %u %u 0x%llX %llu %llu %u %u 0x%02X %llu\n"
+                              : "EVENT %u %u 0x%llX %llu %llu %u %u 0x%02X\n",
             event->ProcessId,
             event->ThreadId,
             static_cast<unsigned long long>(event->SwapChainAddress),
@@ -200,7 +203,7 @@ void EmitEvents(HANDLE stopEvent, PMTraceConsumer& consumer, uint32_t targetPid,
             static_cast<unsigned long long>(event->ScreenTime),
             static_cast<unsigned>(event->FinalState),
             static_cast<unsigned>(event->PresentMode),
-            flags))
+            flags, static_cast<unsigned long long>(event->PresentPacketEnd)))
         {
             break;
         }
@@ -254,7 +257,7 @@ int wmain(int argc, wchar_t** argv)
     {
         std::fprintf(stderr,
             "usage: VideoProcessorDisplayObserver --pid N --seconds N "
-            "[--parent-handle H --stop-handle H --session-name NAME]\n"
+            "[--packet-time 0|1] [--parent-handle H --stop-handle H --session-name NAME]\n"
             "       seconds=0 requires parent, stop, and session-name handles/options\n");
         return 2;
     }
@@ -362,7 +365,7 @@ int wmain(int argc, wchar_t** argv)
         inputThread = std::thread(WatchInputPipe, input, localStopEvent);
     }
 
-    EmitLine(localStopEvent, "HELLO 1 %llu\n",
+    EmitLine(localStopEvent, "HELLO %u %llu\n", options.packetTime ? 2u : 1u,
         static_cast<unsigned long long>(session.mTimestampFrequency.QuadPart));
 
     HANDLE waitHandles[3]{};
@@ -390,7 +393,7 @@ int wmain(int argc, wchar_t** argv)
 
     for (;;)
     {
-        EmitEvents(localStopEvent, consumer, options.targetPid, events);
+        EmitEvents(localStopEvent, consumer, options, events);
         const auto now = std::chrono::steady_clock::now();
         if (now >= stopAt) break;
 
@@ -460,7 +463,7 @@ int wmain(int argc, wchar_t** argv)
     // Stop only the session handle this helper successfully created.
     session.Stop();
     if (consumerThread.joinable()) consumerThread.join();
-    EmitEvents(localStopEvent, consumer, options.targetPid, events);
+    EmitEvents(localStopEvent, consumer, options, events);
 
     const auto finalOverflow = consumer.mCompletedPresentRingOverflowCount.load(
         std::memory_order_relaxed);

@@ -4912,7 +4912,7 @@ struct LibplaceboVideoRenderer::Impl
             w.nonadvancing,w.hadWindowStats ? static_cast<long long>(w.refreshGaps) : -1LL,w.overBudget,w.maxWork,w.maxGap);
         flipWindow = {};
     }
-    void ObserveFlip(const AlphaPresentationRecord& record, const AlphaDxgiPresentationSample& sample,
+    double ObserveFlip(const AlphaPresentationRecord& record, const AlphaDxgiPresentationSample& sample,
         const AlphaDisplayedFrame& previousDisplay, IDXGISwapChain* chain,
         const AlphaRecoveryHistory::Stages& stages, double sourceHz)
     {
@@ -5023,7 +5023,7 @@ struct LibplaceboVideoRenderer::Impl
         if (!flipActive) {
             w.previousSubmit = record.submitQpc;
             if (!row.repeat) w.lastSource = row.source;
-            return;
+            return -1.0;
         }
         w.maxGap = (std::max)(w.maxGap,gap);
         w.previousSubmit = record.submitQpc;
@@ -5101,7 +5101,9 @@ struct LibplaceboVideoRenderer::Impl
                 twoRefresh.fetch_add(1, std::memory_order_relaxed);
             }
         }
-        if (now-w.start < 5000) return;
+        const double slotWorkMs = !row.bypass && row.readyQpc > 0 &&
+            row.readyQpc <= record.submitQpc ? adjusted : -1.0;
+        if (now-w.start < 5000) return slotWorkMs;
         const double syncHz = w.firstSync && w.lastSync > w.firstSync ?
             (w.lastSyncRefresh - w.firstSyncRefresh) * static_cast<double>(sample.qpcFrequency) /
             (w.lastSync - w.firstSync) : -1.0;
@@ -5155,6 +5157,7 @@ struct LibplaceboVideoRenderer::Impl
         w.maxSoftwareWait=w.maxAvoidedWait=0;
         w.low=SIZE_MAX; w.high=0;
         w.maxSlotWait=w.maxPresent=w.maxWork=w.maxAge=w.maxGap=w.maxSourceGap=0;
+        return slotWorkMs;
     }
     bool CreatePresentationChain(pl_d3d11_swapchain_params& params)
     {
@@ -23358,7 +23361,7 @@ releaseDriftBaseRetention =
         const auto previousDisplay = presentationTelemetry.DisplayedFrame();
         presentationTelemetry.RecordSubmission(record);
         presentationTelemetry.Observe(sample);
-        ObserveFlip(record, sample, previousDisplay, nativeSwapchain.p, stages, sourceHz);
+        const double slotWorkMs = ObserveFlip(record, sample, previousDisplay, nativeSwapchain.p, stages, sourceHz);
         // Use the existing submission and qualified DXGI sample. No additional
         // device calls, queries, allocation, logging or waits on this path.
         const auto& shown = presentationTelemetry.DisplayedFrame();
@@ -23369,6 +23372,7 @@ releaseDriftBaseRetention =
         const bool perRefresh = hz >= 10.0 && hz <= 500.0 &&
             (record.temporalActive || (observerSourceHz > 0.0 &&
                 std::abs(hz - observerSourceHz) <= 0.005 * hz));
+        const bool matchedCapture = PresentationConfig::MatchedCaptureRate(observerSourceHz, hz);
         submittedChain = reinterpret_cast<uintptr_t>(chain);
         displayObserver.Submit({reinterpret_cast<uintptr_t>(chain), GetCurrentThreadId(),
             record.generation, displayCadenceOutputEpoch, record.presentationEpoch,
@@ -23376,8 +23380,8 @@ releaseDriftBaseRetention =
             perRefresh, previousDisplay.swapEndQpc, shown.RefreshesSince(previousDisplay, record.swapEndQpc),
             record.selectedSourceSequence, startupReadinessRevision.load(std::memory_order_acquire),
             record.selectedCaptureTimestamp, previousCaptureClock, plannedRepeat,
-            settledReserve && PresentationConfig::MatchedCaptureRate(observerSourceHz,hz)
-                ? settledReserve : 0});
+            matchedCapture ? settledReserve : 0,
+            record.temporalActive || matchedCapture ? slotWorkMs : -1.0});
         {
             // FinishPacing can move ReadyAt past the actual waitable wake.
             // Only an unmodified, successful wait can supply phase.
@@ -25875,10 +25879,10 @@ bool LibplaceboVideoRenderer::GetPlaybackCounters(PlaybackCountersV1& counts) co
     return true;
 }
 
-bool LibplaceboVideoRenderer::GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart) const
+bool LibplaceboVideoRenderer::GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart, PresentationHeadroomV1* headroom) const
 {
     if (!m_impl) return false;
-    counts = m_impl->displayObserver.Snapshot(reset);
+    counts = m_impl->displayObserver.Snapshot(reset, headroom);
     if (reset) m_impl->liveStartCutoff.store(liveStart ? counts.cutoff : 0, std::memory_order_release);
     return true;
 }

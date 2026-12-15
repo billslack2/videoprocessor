@@ -12,6 +12,7 @@ struct Message {
     uint32_t version=0, status=0, processId=0, threadId=0, disposition=0, mode=0, flags=0;
     uint64_t frequency=0, eventsLost=0, buffersLost=0, overflows=0, address=0, start=0, screen=0;
     bool lossKnown=true;
+    uint64_t packetEnd=0;
 };
 class Reader {
     const char* cursor;
@@ -60,6 +61,7 @@ inline bool Parse(const char* line, Message& out) {
     if(!size || size==256) return false;
     Message next;
     Reader hello(line), status(line), event(line), error(line);
+    const bool withPacket=event.Word("EVENT2");
     if(hello.Word("HELLO")) {
         next.kind=Kind::Hello;
         if(!hello.Number(next.version) || !hello.Number(next.frequency) || !hello.End() || !next.frequency || next.frequency>INT64_MAX) return false;
@@ -67,11 +69,13 @@ inline bool Parse(const char* line, Message& out) {
         next.kind=Kind::Status;
         if(!status.Number(next.status) || !status.Loss(next.eventsLost,next.lossKnown) ||
             !status.Loss(next.buffersLost,next.lossKnown) || !status.Loss(next.overflows,next.lossKnown) || !status.End()) return false;
-    } else if(event.Word("EVENT")) {
+    } else if(withPacket || event.Word("EVENT")) {
         next.kind=Kind::Event;
         if(!event.Number(next.processId) || !event.Number(next.threadId) || !event.Number(next.address,16) ||
             !event.Number(next.start) || !event.Number(next.screen) || !event.Number(next.disposition) ||
-            !event.Number(next.mode) || !event.Number(next.flags,16) || !event.End() || next.start>INT64_MAX ||
+            !event.Number(next.mode) || !event.Number(next.flags,16) ||
+            (withPacket && (!event.Number(next.packetEnd) || next.packetEnd>INT64_MAX)) ||
+            !event.End() || next.start>INT64_MAX ||
             next.screen>INT64_MAX || next.disposition>2) return false;
     } else if(error.Word("ERROR")) {
         next.kind=Kind::Error;

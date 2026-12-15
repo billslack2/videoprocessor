@@ -38,6 +38,14 @@ struct DisplayCountersV2 : DisplayCountersV1
     bool hasPlannedRepeats = false;
 };
 
+// Optional V4 export, reported alongside the original V2 counters. Each
+// minimum is over the same eligible presentations, possibly different frames.
+struct PresentationHeadroomV1
+{
+    double workMs = 0, flipMs = 0;
+    uint32_t samples = 0;
+};
+
 // Optional observer export. No queue-derived or predicted delay values.
 struct ObservedVideoDelayV1
 {

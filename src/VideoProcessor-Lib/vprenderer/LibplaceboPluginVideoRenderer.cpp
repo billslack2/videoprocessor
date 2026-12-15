@@ -43,6 +43,7 @@ namespace
 		QueryFullscreenQueueFn queryFullscreenQueue = nullptr;
 		GetObservedDelayFn getObservedDelay = nullptr;
 		GetObservedDelayFn getObservedPresentation = nullptr;
+		GetDisplayCountersV4Fn getDisplayCountersV4 = nullptr;
 		GetDisplayCountersV3Fn getDisplayCountersV3 = nullptr;
 		GetDisplayCountersV2Fn getDisplayCountersV2 = nullptr;
 		GetDisplayCountersFn getDisplayCounters = nullptr;
@@ -175,6 +176,8 @@ namespace
 			GetProcAddress(result.module, VP_OBSERVED_PRESENTATION_EXPORT));
 		result.getObservedDelay = reinterpret_cast<GetObservedDelayFn>(
 			GetProcAddress(result.module, VP_OBSERVED_DELAY_EXPORT));
+		result.getDisplayCountersV4 = reinterpret_cast<GetDisplayCountersV4Fn>(
+			GetProcAddress(result.module, VP_DISPLAY_COUNTERS_V4_EXPORT));
 		result.getDisplayCountersV3 = reinterpret_cast<GetDisplayCountersV3Fn>(
 			GetProcAddress(result.module, VP_DISPLAY_COUNTERS_V3_EXPORT));
 		result.getDisplayCountersV2 = reinterpret_cast<GetDisplayCountersV2Fn>(
@@ -289,6 +292,7 @@ LibplaceboPluginVideoRenderer::LibplaceboPluginVideoRenderer(
 	m_queryFullscreenQueue = plugin.queryFullscreenQueue;
 	m_getObservedDelay = plugin.getObservedDelay;
 	m_getObservedPresentation = plugin.getObservedPresentation;
+	m_getDisplayCountersV4 = plugin.getDisplayCountersV4;
 	m_getDisplayCountersV3 = plugin.getDisplayCountersV3;
 	m_getDisplayCountersV2 = plugin.getDisplayCountersV2;
 	m_getDisplayCounters = plugin.getDisplayCounters;
@@ -711,9 +715,11 @@ bool LibplaceboPluginVideoRenderer::GetObservedVideoDelay(ObservedVideoDelayV1& 
 	return m_getObservedDelay && m_getObservedDelay(m_renderer, &delay);
 }
 
-bool LibplaceboPluginVideoRenderer::GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart) const
+bool LibplaceboPluginVideoRenderer::GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart, PresentationHeadroomV1* headroom) const
 {
     counts = {};
+    if (headroom) *headroom = {};
+    if (m_getDisplayCountersV4) return m_getDisplayCountersV4(m_renderer, &counts, reset, liveStart, headroom);
     if (m_getDisplayCountersV3) return m_getDisplayCountersV3(m_renderer, &counts, reset, liveStart);
     if (m_getDisplayCountersV2) return m_getDisplayCountersV2(m_renderer, &counts, reset);
     return m_getDisplayCounters && m_getDisplayCounters(m_renderer, &counts, reset);

@@ -145,7 +145,8 @@ public:
 	bool GetPlaybackCounters(PlaybackCountersV1& counts) const;
 	bool GetObservedVideoDelay(ObservedVideoDelayV1& delay, bool allowPendingMode = false) const;
 	bool QueryFullscreenQueue(double& totalMs, bool& reprime) const;
-	bool GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart = false) const;
+	bool GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart = false,
+        PresentationHeadroomV1* headroom = nullptr) const;
 	bool GetEstimatedPresentationDelay(double& leadMs, double& totalMs) const;
 	bool GetHdrStatus(RendererHdrStatus& status) const;
 	void SetRenderLoadDisplayRefreshRate(double refreshRateHz) override;

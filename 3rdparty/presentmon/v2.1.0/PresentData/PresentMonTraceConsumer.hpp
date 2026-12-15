@@ -156,6 +156,7 @@ struct PresentEvent {
     uint32_t ThreadId;          // ID of the thread that presented
     uint64_t TimeInPresent;     // The QPC duration of the Present call (only applicable for D3D9/DXGI)
     uint64_t GPUStartTime;      // QPC value when the frame's first DMA packet started
+    uint64_t PresentPacketEnd = 0; // QPC of matched DxgKrnl present queue packet completion.
     uint64_t ReadyTime;         // QPC value when the frame's last DMA packet completed
     uint64_t GPUDuration;       // QPC duration during which a frame's DMA packet was running on
                                 // ... any node (if mTrackGPUVideo==false) or non-video nodes (if mTrackGPUVideo==true)

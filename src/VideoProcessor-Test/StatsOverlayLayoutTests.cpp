@@ -341,6 +341,115 @@ public:
         return e;
     }
 
+    TEST_METHOD(HeadroomObserverReadsNewAndLegacyPacketsWithoutChangingCounts)
+    {
+        PassiveDisplayProtocol::Message e{};
+        Assert::IsTrue(PassiveDisplayProtocol::Parse("EVENT2 4 45 0x7b 1002 1100 1 3 0x00 1007", e));
+        Assert::IsTrue(e.packetEnd == 1007 && e.screen == 1100 && e.address == 123);
+        Assert::IsTrue(PassiveDisplayProtocol::Parse("EVENT 4 45 0x7b 1002 1100 1 3 0x00", e));
+        Assert::IsTrue(e.packetEnd == 0 && e.screen == 1100);
+        for (auto line : {"EVENT2 4 45 0x7b 1002 1100 1 3 0x00",
+            "EVENT2 4 45 0x7b 1002 1100 1 3 0x00 9223372036854775808",
+            "EVENT2 4 45 0x7b 1002 1100 1 3 0x00 1007 1"})
+            Assert::IsFalse(PassiveDisplayProtocol::Parse(line, e));
+    }
+
+    static void ObserveMargin(Meter& m, int64_t start, int64_t at, int64_t packet,
+        double cost, uint32_t mode=3, uint64_t epoch=2, bool matched=true, double hz=50)
+    {
+        auto f = Frame(start);
+        f.hz = hz; f.perRefresh = matched; f.outputEpoch = epoch; f.slotWorkMs = cost;
+        auto e = Present(start, at);
+        e.packetEnd = packet; e.mode = mode;
+        m.ObserveEvent(e);  // batched delivery can precede Present return
+        Assert::IsTrue(m.SubmitIntent(f));
+        m.Drain(10000);
+    }
+
+    TEST_METHOD(HeadroomCountsOnlyThePacketTailAndKeepsRealQueueCushion)
+    {
+        Meter m;
+        ObserveMargin(m, 1000, 1600, 1040, 4);
+        Assert::IsTrue(m.Headroom().samples == 0);
+        ObserveMargin(m, 1200, 1800, 1235, 6);
+        const auto h = m.Headroom();
+        Assert::IsTrue(h.samples == 1);
+        Assert::AreEqual(11.0, h.workMs, 0.0001); // 20 - 6 - 3
+        Assert::AreEqual(56.5, h.flipMs, 0.0001); // Work excludes two queued refreshes
+        ObserveMargin(m, 1400, 2000, 1403, 22);
+        Assert::AreEqual(-2.0, m.Headroom().workMs, 0.0001); // overlapped Present
+        Assert::AreEqual(56.5, m.Headroom().flipMs, 0.0001); // minima can differ
+        Assert::IsTrue(m.Snapshot().held == 0);
+    }
+
+    TEST_METHOD(HeadroomDetectsALatePacketWithoutMovingItsDeadlineToALaterRefresh)
+    {
+        Meter m;
+        ObserveMargin(m, 1000, 1200, 1040, 4);
+        ObserveMargin(m, 1390, 1600, 1430, 5);
+        Assert::AreEqual(-3.0, m.Headroom().flipMs, 0.0001);
+        Assert::IsTrue(m.Snapshot().held == 1);
+        // The next interval starts from the actual display without carrying debt.
+        for (int n=1; n<=500; ++n) {
+            const int at = 1600 + n*200;
+            ObserveMargin(m, at-100, at, at-80, 6);
+            if (n == 499) Assert::AreEqual(-3.0, m.Headroom().flipMs, 0.0001);
+        }
+        Assert::AreEqual(8.0, m.Headroom().flipMs, 0.0001);
+        Assert::IsTrue(m.Headroom().samples == 500);
+    }
+
+    TEST_METHOD(HeadroomRejectsDiscontinuousAndUnavailableEvidence)
+    {
+        for (int n=0; n<11; ++n) {
+            Meter m;
+            ObserveMargin(m, 1000, 1200, 1040, 4);
+            ObserveMargin(m, 1200, 1400, 1240, 4);
+            Assert::IsTrue(m.Headroom().samples == 1);
+            if (n==0) m.ReportGap();
+            else if (n==1) { m.RequestReset(1401); m.Drain(10000); }
+            else ObserveMargin(m, 1400, n==2 ? 0 : 1600,
+                n==3 ? 0 : n==4 ? 1401 : n==5 ? 1601 : 1440,
+                n==6 ? -1 : 4, n==7 ? 4 : 3, n==8 ? 3 : 2, n!=9, n==10 ? 60 : 50);
+            Assert::IsTrue(m.Headroom().samples == 0);
+        }
+    }
+
+    TEST_METHOD(HeadroomUsesOutputPeriodsAtFilmAndHighRefreshRates)
+    {
+        for (double hz : {24000.0/1001, 24., 25., 30., 50., 60000.0/1001, 60., 120.}) {
+            Meter m;
+            const auto period = static_cast<int64_t>(std::llround(10000 / hz));
+            ObserveMargin(m, 980, 1000, 985, 3, 3, 2, true, hz);
+            ObserveMargin(m, 1000, 1000 + period, 1005, 3, 3, 2, true, hz);
+            Assert::AreEqual(1000/hz - 3.0, m.Headroom().workMs, 0.0001);
+            Assert::AreEqual(1000/hz - 0.5, m.Headroom().flipMs, 0.0001);
+        }
+    }
+
+    TEST_METHOD(HeadroomHasOneStableVpRowAndNoInventedZero)
+    {
+        auto s=Example(true); s.renderLoadKnown=true;
+        Graphics g;
+        const auto rows=[&] { return StatsOverlayLayout::Arrange(g.dc,StatsOverlayWindow::BuildStatsRows(s)); };
+        const auto height=StatsOverlayLayout::Height(rows());
+        s.headroom={-101.2,123.4,240};
+        Assert::IsTrue(Find(rows(),L"Headroom:").value==L"---");
+        s.displayCounters.fresh=true;
+        s.playbackPhase=OsdPlaybackSession::Phase::WarmingUp;
+        Assert::IsTrue(Find(rows(),L"Headroom:").value==L"warming...");
+        s.playbackPhase=OsdPlaybackSession::Phase::Counting;
+        const auto layout=rows();
+        const auto& row=Find(layout,L"Headroom:");
+        Assert::IsTrue(row.value==L"Work -101.2  Flip 123.4 ms (min 10s)" && !row.wrap);
+        const int available=StatsOverlayLayout::Width-StatsOverlayLayout::Padding-StatsOverlayLayout::ValueX(g.dc);
+        Assert::IsTrue(StatsOverlayLayout::FitText(g.dc,row.value,available)==row.value);
+        Assert::AreEqual(height,StatsOverlayLayout::Height(layout));
+        VerifyNative(s);
+        s.isAlphaRenderer=false;
+        for (const auto& r : rows()) Assert::IsFalse(r.label==L"Headroom:");
+    }
+
     TEST_METHOD(DisplayDelayRejectsEveryStaleOutputAndKeepsConsumerAgeLimits)
     {
         PassiveDisplayStatistics::DisplayDelay delay{};

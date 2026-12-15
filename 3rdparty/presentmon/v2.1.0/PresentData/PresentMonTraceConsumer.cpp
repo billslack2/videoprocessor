@@ -394,6 +394,8 @@ void PMTraceConsumer::HandleDxgkQueueComplete(uint64_t timestamp, uint64_t hCont
         if (jj != presentsBySubmitSequence->end()) {
             auto pEvent = jj->second;
 
+            pEvent->PresentPacketEnd = timestamp;
+
             // Stop tracking GPU work for this present.
             //
             // Note: there is a potential race here because QueuePacket_Stop

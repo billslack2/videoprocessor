@@ -17415,7 +17415,8 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 		RendererHdrStatus hdrStatus;
 		stats.hasPlaybackCounters = libplaceboRenderer && libplaceboRenderer->GetPlaybackCounters(stats);
         if (stats.hasPlaybackCounters)
-            libplaceboRenderer->GetDisplayCounters(stats.displayCounters, snapshotBaseline, snapshotBaseline && finishingWarmup);
+            libplaceboRenderer->GetDisplayCounters(stats.displayCounters, snapshotBaseline,
+                snapshotBaseline && finishingWarmup, &stats.headroom);
         if (snapshotBaseline)
             m_videoDelay.Arm(finishingWarmup && stats.hasPlaybackCounters &&
                 m_profileRuntime.HasActionForEvent("renderer.delay_ready") ? stats.displayCounters.cutoff : 0);
@@ -17645,9 +17646,10 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 			m_videoRenderer->SetNativeStatsOverlay(
 				pixels.data(), pixels.size(), width, height, stride);
 			if (cadenceLogTick == m_lastCadenceIntervalLogTick)
-				DebugLog::Log("OSD submitted: surface='%S' monitor=%S cadence='%S'",
+				DebugLog::Log("OSD submitted: surface='%S' monitor=%S cadence='%S' headroom_samples=%u work_min_ms=%.3f flip_min_ms=%.3f",
 					displayed.surfaceMode.GetString(), monitorDeviceName.c_str(),
-					displayed.cadenceIntervalEstimate.GetString());
+					displayed.cadenceIntervalEstimate.GetString(), displayed.headroom.samples,
+					displayed.headroom.workMs, displayed.headroom.flipMs);
 		}
 	}
 	if (nativeSweepBanner)

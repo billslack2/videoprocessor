@@ -344,6 +344,29 @@ above the target plus the current input trips the existing preview backlog
 guard even when the queue depth stays constant. Count those observations
 independently of skips, stale recovery and the asynchronous outward worker.
 
+## OSD headroom
+
+The VP Renderer row shows two independent minima in milliseconds over the
+last 10 seconds of matched display events. Each minimum can come from a
+different frame. The observer receives Windows events in batches.
+
+- **Work** is one output period less elapsed work from DXGI slot acquisition
+  through the later of Present return and the matched present packet stop.
+  VP subtracts identified queue eligibility and deliberate handoff waits.
+  Preparation that finishes in parallel costs no additional time. A negative
+  value means one output period was exceeded. Buffering may absorb it.
+- **Flip** is the previous displayed frame's screen time plus one output
+  period, less this frame's present packet stop. It includes the presentation
+  queue and can exceed one frame. A negative value means the packet finished
+  after that expected refresh. Windows can still hold a ready frame. The
+  existing drop and repeat counters describe what Windows actually displayed.
+
+The packet stop is an observed Windows queue event, distinct from a GPU
+shader timestamp, flip dequeue or panel response. Neither value controls
+presentation. The row shows dashes without fresh, matched evidence, including
+unmatched rates without Smooth Motion. A new output, gap or reset clears the
+window. The monitor uses the existing observer thread and event providers.
+
 ## What the display observer can change
 
 The observer correlates VP submissions with Windows display events off the

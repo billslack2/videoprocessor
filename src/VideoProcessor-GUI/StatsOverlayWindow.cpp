@@ -704,6 +704,16 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
                 ? format(L"%.2f ms @ %.3f fps", stats.renderLoadFramePeriodMs, 1000.0 / stats.renderLoadFramePeriodMs)
                 : CString(L"cadence unavailable");
         add(L"Render budget:", outputInterval);
+        if (stats.isAlphaRenderer)
+        {
+            CString margin(L"---");
+            if (stats.playbackPhase != OsdPlaybackSession::Phase::Counting)
+                margin = L"warming...";
+            else if (stats.displayCounters.fresh && stats.headroom.samples)
+                margin = format(L"Work %.1f  Flip %.1f ms (min 10s)",
+                    stats.headroom.workMs, stats.headroom.flipMs);
+            add(L"Headroom:", margin, false);
+        }
     }
     gap = StatsOverlayLayout::SectionGap;
     // Only the elapsed clock and counters rebased by OsdCounters::Subtract

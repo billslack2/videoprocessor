@@ -65,6 +65,7 @@ struct OutputIntent
     ClockPair clock{};
     bool plannedRepeat = false;
     size_t settledReserve = 0; // zero for ineligible submissions
+    double slotWorkMs = -1; // qualified work through swap return, less intentional waits
 };
 
 inline DisplayDelay MeasureDelay(const OutputIntent& i, int64_t screen, int64_t hz, uint32_t mode)
@@ -84,6 +85,60 @@ inline DisplayDelay MeasureDelay(const OutputIntent& i, int64_t screen, int64_t 
         i.end, screen, screen > i.end ? (screen - i.end) * 1000.0 / hz : 0.0,
         toSubmit + (screen - i.start) * 1000.0 / hz, mode};
 }
+
+// Worker-only. One sample per matched presentation, including any refresh
+// that ran late. The previous display event anchors the expected refresh.
+// Measuring from this frame's eventual display would hide a missed refresh.
+class HeadroomWindow
+{
+    struct Point { int64_t at; double work, flip; };
+    std::array<Point, 5120> points{}; // 10 s at the maximum supported 500 Hz
+    size_t first = 0, count = 0;
+
+public:
+    void Clear() { first = count = 0; }
+
+    void Record(const OutputIntent& i, const PassiveDisplayProtocol::Message& e,
+        int64_t priorScreen, int64_t frequency)
+    {
+        const auto at = static_cast<int64_t>(e.screen);
+        const auto packet = static_cast<int64_t>(e.packetEnd);
+        if (frequency <= 0 || priorScreen <= 0 || at <= priorScreen ||
+            !(i.hz >= 10 && i.hz <= 500) || !(i.slotWorkMs >= 0) ||
+            !std::isfinite(i.slotWorkMs) || !e.packetEnd || packet < static_cast<int64_t>(e.start) ||
+            packet > at || at - packet > frequency) {
+            Clear();
+            return;
+        }
+        const double period = 1000.0 / i.hz;
+        // Work already includes the CPU Present call. Only the tail of an
+        // overlapping packet can extend it. Flip includes queued frames and
+        // uses packet completion even when Present blocks beyond the refresh.
+        const double tail = packet > i.end ? (packet - i.end) * 1000.0 / frequency : 0;
+        const double work = period - i.slotWorkMs - tail;
+        const double flip = period + (priorScreen - packet) * 1000.0 / frequency;
+        while (count && (count == points.size() ||
+                (at - points[first].at) / frequency >= 10)) {
+            first = (first + 1) % points.size();
+            --count;
+        }
+        points[(first + count) % points.size()] = {at, work, flip};
+        ++count;
+    }
+
+    // Snapshot only on observer publication, never on the render thread.
+    PresentationHeadroomV1 Snapshot() const
+    {
+        PresentationHeadroomV1 result{};
+        for (size_t n = 0; n < count; ++n) {
+            const auto& p = points[(first+n) % points.size()];
+            if (!n || p.work < result.workMs) result.workMs = p.work;
+            if (!n || p.flip < result.flipMs) result.flipMs = p.flip;
+        }
+        result.samples = static_cast<uint32_t>(count);
+        return result;
+    }
+};
 
 // One render producer and one observer worker. A full queue loses evidence,
 // never video. The UI publishes only a reset boundary, never a ring index.
@@ -111,6 +166,7 @@ class Meter
     int64_t screen = 0, latestMatched = 0, flipChange = 0;
     DisplayCountersV2 totals{};
     DisplayDelay delay{};
+    HeadroomWindow headroom;
 
     static bool Matches(const OutputIntent& i, const Event& e)
     {
@@ -118,7 +174,7 @@ class Meter
             i.start <= static_cast<int64_t>(e.start) && static_cast<int64_t>(e.start) <= i.end;
     }
 
-    void Boundary() { screen = flipChange = 0; delay = {}; }
+    void Boundary() { screen = flipChange = 0; delay = {}; headroom.Clear(); }
     void Gap() { ++totals.gaps; Boundary(); }
 
     // Classify a fresh fullscreen queue without scheduling any frame.
@@ -163,6 +219,7 @@ class Meter
         if (e.disposition == 2) {
             delay = {};
             flipChange = 0;
+            headroom.Clear();
             ++totals.discarded;
             return; // The last displayed image can still be on screen.
         }
@@ -197,6 +254,10 @@ class Meter
                 totals.held += static_cast<uint64_t>(nearest) - 1;
             } else Gap();
         } else if (screen && (!previous.perRefresh || !i.perRefresh)) Gap();
+        if (screen && continuous && mode == e.mode && flip(mode))
+            headroom.Record(i, e, screen, frequency);
+        else
+            headroom.Clear();
         // One missing capture-clock pair only invalidates that delay.
         // Preserve the actual display event across batched publications.
         if (switched) flipChange = at;
@@ -244,6 +305,7 @@ public:
         result.hasPlannedRepeats = true;
         return result;
     }
+    PresentationHeadroomV1 Headroom() const { return headroom.Snapshot(); }
     DisplayDelay LatestDelay() const { return delay; }
     void ReportGap()
     {

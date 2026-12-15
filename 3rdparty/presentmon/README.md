@@ -16,7 +16,7 @@ C++14 toolchain. GPU tracking, input tracking, and frame-type tracking are off.
 
 ## Local instrumentation
 
-Two small changes keep coverage status truthful:
+Local changes to the pinned consumer and session include the following.
 
 1. PresentMonTraceConsumer exposes an atomic
    mCompletedPresentRingOverflowCount. It increments when a completed
@@ -25,6 +25,11 @@ Two small changes keep coverage status truthful:
 2. PMTraceSession retains the ControlTraceW(QUERY) and ControlTraceW(STOP)
    result codes. If querying ETW counters fails, the observer reports -1 for
    unavailable loss counts rather than presenting zero as measured evidence.
+
+3. PresentEvent retains the QPC of the matched present queue packet stop.
+   The original ReadyTime can be overwritten at MMIO flip dequeue. That
+   event can follow the work by several refreshes. This additional field
+   does not change ReadyTime, ETW providers or GPU tracking.
 
 The observer never calls StopNamedTraceSession; it stops only the session
 handle it successfully created. A unique parent-provided session name lets the
