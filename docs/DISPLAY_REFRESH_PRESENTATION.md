@@ -444,9 +444,11 @@ VP leaves the next cut alone.
 
 The OSD drop/repeat estimate describes how long the clocks would take to
 drift apart by one frame. For matched progressive VP playback in Independent
-Flip, the UI fits the change in observed capture-to-screen delay over 60 to
-180 seconds. Rising delay suggests a drop and falling delay suggests a repeat.
-The estimate uses the measured rates while the trend is uncertain or missing.
+Flip, the UI estimates drift from at least 40 observations of capture-to-screen
+delay spanning at least 60 seconds. It gradually uses up to ten minutes of
+continuous history to smooth small timing fluctuations. Rising delay suggests
+a drop and falling delay suggests a repeat. While the trend is uncertain or
+missing, the UI uses the measured rates from up to the last three minutes.
 A drop, repeat, queue step, mode change or break in observation continuity
 starts a new window. This estimate neither schedules corrections nor predicts
 the time of the next cut. It cannot measure the projector's internal latency.

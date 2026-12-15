@@ -38,18 +38,47 @@ namespace Tests
                     Estimate e;
                     Estimate::Contract c{};
                     c.rateSource=3;
-                    for(int sec=0;sec<=370;++sec) {
+                    for(int sec=0;sec<=720;++sec) {
                         auto s=Observation(sec,diff,hz);
                         if (sec%5==4) continue;
                         e.Update(sec*1000,hz,hz-0.0002,c,false,&s);
                         e.Update(sec*1000+1,hz,hz-0.0002,c,false,&s);
                         Assert::IsTrue(e.UsingTrend()==(sec>=60));
+                        if (sec%5==0)
+                            Assert::AreEqual(sec<600 ? double(sec) : 600.0,e.TrendSeconds());
                     }
-                    Assert::IsTrue(e.TrendSeconds()<=180.0);
+                    Assert::AreEqual(180.0,e.EvidenceSeconds());
                     Assert::AreEqual(diff,e.EstimatedDifferenceHz(),1e-10);
                     Assert::AreEqual(diff>0 ? L"Drop every 4h0m0s" : L"Repeat every 4h0m0s",e.Text().c_str());
                 }
             }
+        }
+        TEST_METHOD(LongTrendSmoothsTimestampVariationAndExpiresOldObservations)
+        {
+            Estimate e;
+            Estimate::Contract c{};
+            c.rateSource=3;
+            constexpr double drift=1.0/28800;
+            for (int sec=0;sec<=1500;++sec) {
+                auto s=Observation(sec,drift);
+                // A 20 microsecond oscillation can distort a three-minute fit.
+                // Stop it at a zero crossing so the last window is noise free.
+                if (sec<900)
+                    s.totalMs+=0.020*std::sin(2.0*3.141592653589793*sec/180.0);
+                e.Update(sec*1000,60,59.999,c,false,&s);
+                if (sec>=600 && sec<=900) {
+                    Assert::IsTrue(e.UsingTrend());
+                    Assert::AreEqual(drift,e.EstimatedDifferenceHz(),5e-7);
+                }
+            }
+            Assert::AreEqual(600.0,e.TrendSeconds());
+            Assert::AreEqual(drift,e.EstimatedDifferenceHz(),1e-10);
+            auto step=Observation(1501,drift);
+            ++step.counts.held;
+            e.Update(1501000,60,59.999,c,false,&step);
+            Assert::IsFalse(e.UsingTrend());
+            Assert::AreEqual(0.0,e.TrendSeconds());
+            Assert::AreEqual(180.0,e.EvidenceSeconds());
         }
         TEST_METHOD(EpsonTrendRejectsJumpsAndUsesExistingEstimateDuringReacquisition)
         {

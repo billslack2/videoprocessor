@@ -10,6 +10,9 @@
 // Never feed this fit back into playback or interpret a queue step as drift.
 class DisplayDelayTrend
 {
+    // Grow the UI history after qualification so small clock differences
+    // are less sensitive to short-term variation in screen timestamps.
+    static constexpr int64_t WindowSeconds = 10 * 60;
     struct Point { int64_t screen; double ms; };
     std::deque<Point> points;
     ObservedVideoDelayV1 last{};
@@ -90,7 +93,7 @@ public:
         // UI redraws must not give a burst of observations extra weight.
         if (!points.empty() && s.screen - points.back().screen < s.frequency / 2) return;
         points.push_back({s.screen, s.totalMs});
-        while (s.screen - points.front().screen > 180 * s.frequency) points.pop_front();
+        while (s.screen - points.front().screen > WindowSeconds * s.frequency) points.pop_front();
         Fit(captureHz);
     }
 };
