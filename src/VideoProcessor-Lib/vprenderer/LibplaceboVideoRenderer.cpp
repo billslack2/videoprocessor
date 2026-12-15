@@ -3983,7 +3983,8 @@ namespace
             const CString name(settings.outputDisplayMonitor.c_str());
             const auto monitors = DisplayMonitorInventory::Enumerate();
             const auto* selected = DisplayMonitorInventory::Resolve(monitors, name.GetString());
-            const auto surface = MonitorFromWindow(window, MONITOR_DEFAULTTONULL);
+            const auto surface = preview ? DisplayWindowGeometry::PreviewMonitor(window) :
+                MonitorFromWindow(window, MONITOR_DEFAULTTONULL);
             if (!selected || !surface) return false;
             const bool onOutput = selected->handle == surface;
             if (preview ? onOutput : !onOutput) return false;

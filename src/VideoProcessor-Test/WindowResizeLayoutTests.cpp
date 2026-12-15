@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "CppUnitTest.h"
 #include <WindowResizeLayout.h>
+#include <DisplayWindowGeometry.h>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -79,6 +80,26 @@ namespace Tests
 	TEST_CLASS(WindowResizeLayoutTests)
 	{
 	public:
+        TEST_METHOD(MinimizedPreviewUsesRestoreMonitorOnlyWhileIconic)
+        {
+            using DisplayWindowGeometry::PreviewMonitor;
+            Assert::IsTrue(PreviewMonitor(nullptr) == nullptr);
+            const HWND root = CreateWindowExW(0, L"STATIC", L"", WS_POPUP,
+                10, 10, 300, 200, nullptr, nullptr, GetModuleHandle(nullptr), nullptr);
+            Assert::IsTrue(root != nullptr);
+            struct Cleanup { HWND window; ~Cleanup() { DestroyWindow(window); } } cleanup{root};
+            const HWND child = CreateWindowExW(0, L"STATIC", L"", WS_CHILD,
+                -31000, -31000, 0, 0, root, nullptr, GetModuleHandle(nullptr), nullptr);
+            Assert::IsTrue(child != nullptr);
+            Assert::IsTrue(PreviewMonitor(child) == nullptr);
+            const auto style = GetWindowLongPtrW(root, GWL_STYLE);
+            SetWindowLongPtrW(root, GWL_STYLE, style | WS_MINIMIZE);
+            const auto monitor = MonitorFromWindow(root, MONITOR_DEFAULTTONULL);
+            Assert::IsTrue(IsIconic(root) && monitor != nullptr && PreviewMonitor(child) == monitor);
+            SetWindowLongPtrW(root, GWL_STYLE, style);
+            Assert::IsTrue(PreviewMonitor(child) == nullptr);
+        }
+
 		TEST_METHOD(PreviewVisibilityRequiresTheActualVpChild)
 		{
 			ResizeHost host;

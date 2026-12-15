@@ -8631,7 +8631,7 @@ bool CVideoProcessorDlg::CanContinueRefreshHandoff()
 {
     if (m_wantToTerminate || m_fullscreenMonitorName.IsEmpty()) return false;
     const HWND preview = m_windowedVideoWindow.GetSafeHwnd();
-    const auto previewMonitor = MonitorFromWindow(preview, MONITOR_DEFAULTTONULL);
+    const auto previewMonitor = DisplayWindowGeometry::PreviewMonitor(preview);
     const auto monitors = DisplayMonitorInventory::Enumerate();
     const auto* target = DisplayMonitorInventory::Resolve(monitors, m_fullscreenMonitorName.GetString());
     const bool separate = target && previewMonitor &&
