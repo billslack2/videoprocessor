@@ -887,6 +887,94 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
         key.scriptHint=static_cast<SubtitleScriptHint>(script);key.sharedPicture.required=true;
         key.sharedPicture.identity=id;key.sharedPicture.bounds={0,top,w,bottom,w,h};
     }
+    TEST_METHOD(ConnectedThinEndStrokesRequireCurrentInkOnBothSidesOfTheBar) {
+        // A slanted connector between two blocks can fall entirely between
+        // samples at the picture edge. Vary its width and the grid phase.
+        auto f=std::make_unique<TerminalCrossingFixture>();
+        auto& pixels=f->words;
+        std::fill(pixels.begin(),pixels.begin()+3840*2160,uint16_t(32));
+        for(int y=262;y<1898;++y)for(int x=0;x<3840;++x)
+            pixels[y*3840+x]=uint16_t(14000+3*x);
+        auto fill=[&](int l,int t,int r,int b,int code=36000) {
+            for(int y=t;y<b;++y)std::fill(pixels.begin()+y*3840+l,pixels.begin()+y*3840+r,uint16_t(code));
+        };
+        fill(996,1832,2844,1898,0);
+        for(int x=1160;x<2660;x+=54) {
+            fill(x,1872,x+36,1972);fill(x+7,1879,x+29,1965,0);
+        }
+        auto source=f->Source();source.range=AnalysisLumaRange::Full;
+        source.format=AnalysisLumaFormat::DecodedDolbyVision422;
+        auto check=[&](bool expected) {
+            SubtitleBoxDetector detector;detector.SetNearBarDistance(20);
+            const auto text=detector.Analyze(source,262,1898,1,0,false,true);
+            const auto ink=detector.InkSnapshot();
+            Assert::IsTrue(text.detected && bool(ink));
+            const auto proof=ProveCurrentSubtitleGlyphBacking(source,text,ink.get());
+            Assert::IsTrue(proof.accepted==expected);
+        };
+        for(int width:{1,2,3})for(int phase=0;phase<4;++phase) {
+            for(int start:{1050,2740}) {
+                const int left=start+phase;
+                fill(start-6,1860,start+74,1980,0);
+                for(int y=1877;y<1945;++y) {
+                    const int x=left+41-(y-1877)/5;
+                    fill(x,y,x+(y<1896?5:width),y+1);
+                }
+                fill(left+41,1877,left+57,1884);fill(left+52,1884,left+58,1892);
+                fill(left,1929,left+34,1945);
+            }
+            check(true);
+            if(width==2 && phase==0) {
+                // A separate bright mark below a broken stem is not connected.
+                fill(2738,1893,2810,1898,0);check(false);
+            }
+        }
+    }
+
+    TEST_METHOD(NativeCrossingEndStrokesSurviveCurrentProofAndComposition) {
+        char* path=nullptr;size_t length=0;
+        _dupenv_s(&path,&length,"VP_NATIVE_CROSSING_EDGES");
+        const std::string root=path?path:"";std::free(path);
+        if(root.empty()){Logger::WriteMessage("Set VP_NATIVE_CROSSING_EDGES to replay the private UHD capture.");return;}
+        SubtitleMeasurementSampler sampler;SubtitleBoxPresentation tracker;
+        SubtitleCutPastePresentation cutter;SubtitleLayoutAnchor anchor;
+        SubtitleCutPasteGeometry first;uint64_t cue=0,last=0;unsigned distinct=0;
+        for(int frame=1;frame<=64;++frame) {
+            std::vector<uint8_t> bytes;AnalysisLumaSource source;SubtitleBoxObservation key;
+            LoadCapturedSource(root,frame,bytes,source,key);
+            source.generation=key.identity.transportGeneration;
+            const auto current=sampler.Measure(source,key,{},23.976);
+            Assert::AreEqual(key.identity.acceptedSequence,current.identity.acceptedSequence);
+            Assert::AreEqual(key.identity.sourceFrameNumber,current.identity.sourceFrameNumber);
+            Assert::AreEqual(262,current.pictureTop);Assert::AreEqual(1898,current.pictureBottom);
+            Assert::IsTrue(current.text.detected && current.ink &&
+                SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(current));
+            Assert::IsTrue(ProveCurrentSubtitleGlyphBacking(source,current.text,current.ink.get()).accepted);
+            const auto& ink=*current.ink;
+            for(const int x:{1084,2776}) {
+                const int y=x==1084?1904:1898;
+                const auto row=std::lower_bound(ink.sourceRows.begin(),ink.sourceRows.end(),y);
+                Assert::IsTrue(row!=ink.sourceRows.end() && *row==y &&
+                    ink.Get(x/ink.step,int(row-ink.sourceRows.begin()),true));
+            }
+            const auto preview=CurrentExtractionFixture::Preview(current);
+            auto text=tracker.Consume(preview,250,1000.0/23.976);
+            const auto move=CurrentExtractionFixture::Compose(cutter,anchor,text,preview);
+            Assert::IsTrue(text.detected && move.valid && text.lineCount==1);
+            Assert::IsTrue(text.lineBounds[0].left<=1052 && text.lineBounds[0].right>=2802);
+            Assert::IsTrue(move.destination.top>=262 && move.destination.bottom<=1898);
+            if(frame==1)first=move;
+            // Three missing source identities between packets 2 and 3
+            // require reacquisition. Placement must stay fixed even then.
+            if(!last || current.identity.acceptedSequence>last+1)cue=text.cue;
+            Assert::AreEqual(cue,text.cue,(std::wstring(L"packet ")+std::to_wstring(frame)).c_str());
+            Assert::IsTrue(CurrentExtractionFixture::SameRect(first.destination,move.destination));
+            if(last!=current.identity.acceptedSequence)++distinct;
+            last=current.identity.acceptedSequence;
+        }
+        Assert::AreEqual(35u,distinct);
+    }
+
     TEST_METHOD(BacklogRetirementRejectsPriorContinuityIncludingExactPositiveHandoff) {
         // Way-of-Life S132670 kept the frame identity and accepted planes
         // while its worker and consumer saw continuity 2 and 4 respectively.

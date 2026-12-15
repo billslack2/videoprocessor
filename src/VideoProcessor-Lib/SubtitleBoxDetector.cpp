@@ -2539,9 +2539,7 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
             }
             return index;
         };
-        auto inspect=[&](int x,int y) {
-            const int origin=read(x,y);
-            if(origin<0 || m_nativeCardState[origin]!=2)return;
+        auto inspectRecovery=[&](int origin,int x,int y,bool boundaryProbe) {
             SubtitleBoxRect component{x,y,x+1,y+1};
             bool attached=false,hasCore=false,boundary=false,complete=true;
             m_flood.clear();m_flood.push_back(origin);m_nativeCardState[origin]=3;
@@ -2669,15 +2667,23 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
             // interior. Apply the same glyph, palette, dark-ring and unique-line
             // checks when a black-backed caption crosses the accepted AR edge;
             // that edge does not decide ownership of a terminal character.
+            // A finite card can end partway through a stroke. A longer
+            // extension or a gap inside the line needs actual connected
+            // ink on both sides of that edge, never proximity alone.
+            const bool crossesCardEdge=completedCard.Valid() &&
+                (component.left<seed.left+seedHeight || component.right>seed.right-seedHeight) &&
+                ((component.top<pictureBottom && component.bottom>pictureBottom && completedCard.bottom>=pictureBottom) ||
+                 (component.top<pictureTop && component.bottom>pictureTop && completedCard.top<=pictureTop));
+            const bool ordinaryTerminal=(extendsLeft!=extendsRight) && terminalExtension>0 &&
+                terminalExtension<=(std::max)(2*step,seedHeight/4);
             bool terminalAttachedGlyph=!compactSidecarPhase && !strongSearch && attached &&
-                (extendsLeft!=extendsRight) && terminalExtension>0 &&
-                terminalExtension<=(std::max)(2*step,seedHeight/4) &&
+                (ordinaryTerminal || crossesCardEdge) &&
                 component.top>=seed.top && component.bottom<=seed.bottom &&
                 cw<=seedHeight && ch<=seedHeight && rowOverlap>=ch/2 &&
                 m_flood.size()>=size_t((std::max)(3,ch/2)) &&
                 m_flood.size()*100>=size_t(cw)*ch*2 &&
                 m_flood.size()*100<=size_t(cw)*ch*75;
-            unsigned ringSamples=0,ringBlack=0,matchingColor=0;
+            unsigned ringSamples=0,ringBlack=0,matchingColor=0,cardSupport=0,barSupport=0;
             if(terminalAttachedGlyph) {
                 for(int index:m_flood) {
                     const auto& value=m_nativeCardSamples[index];
@@ -2689,6 +2695,14 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
                     if(row==evidence.sourceRows.end() || *row!=sy)continue;
                     const size_t pixel=size_t(row-evidence.sourceRows.begin())*w+sx/step;
                     const auto label=m_labels[pixel];
+                    if(!ordinaryTerminal && crossesCardEdge) {
+                        const int iy=int(row-evidence.sourceRows.begin());
+                        if(sy>=pictureTop && sy<pictureBottom && sx>=seed.left && sx<seed.right &&
+                            sy>=completedCard.top && sy<completedCard.bottom &&
+                            evidence.Get(sx/step,iy,true))++cardSupport;
+                        if((sy<pictureTop || sy>=pictureBottom) && evidence.Get(sx/step,iy) &&
+                            (!label || componentOwners[label]!=lineIndices[selected]+1))++barSupport;
+                    }
                     if(recoveredOwners[pixel] && recoveredOwners[pixel]!=selected+1) {
                         terminalAttachedGlyph=false;
                     }
@@ -2701,7 +2715,8 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
                         terminalAttachedGlyph=false;
                 }
                 terminalAttachedGlyph=terminalAttachedGlyph &&
-                    matchingColor*100>=m_flood.size()*90;
+                    matchingColor*100>=m_flood.size()*90 &&
+                    (ordinaryTerminal || (cardSupport>=2 && barSupport>=2));
                 constexpr int halo=2;
                 for(int yy=component.top-halo;yy<component.bottom+halo && terminalAttachedGlyph;++yy)
                     for(int xx=component.left-halo;xx<component.right+halo;++xx) {
@@ -2729,6 +2744,7 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
                         terminalAttachedGlyph=false;
                 }
             }
+            if(boundaryProbe && !terminalAttachedGlyph)return;
             if((strongSearch || compactSidecarPhase) && !strongGlyph)return;
             // Standalone marks need surrounding black and a bounded footprint.
             // Strong local evidence may override the usual 1.5x height / 2x
@@ -2773,6 +2789,13 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
                 }
             }
         };
+        // Most fringe samples are dark or already visited. Keep this
+        // frequent check separate from the connected-component walk.
+        auto inspect=[&](int x,int y,bool boundaryProbe=false) {
+            const int origin=read(x,y);
+            if(origin>=0 && m_nativeCardState[origin]==2)
+                inspectRecovery(origin,x,y,boundaryProbe);
+        };
         if(compactSidecarSearch) for(const auto& candidate:sidecarNominations) {
             const int fringe=step+2;
             const int scanLeft=(std::max)(roi.left,candidate.coarseBounds.left-fringe);
@@ -2782,6 +2805,32 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
             for(int yy=scanTop;yy<scanBottom && nativeSamples<NativeSampleLimit;++yy)
                 for(int xx=scanLeft;xx<scanRight && nativeSamples<NativeSampleLimit;++xx)
                     inspect(xx,yy);
+        }
+        // A narrow stroke inside the line can fall between grid samples
+        // where the measured panel meets the bar. Follow only unresolved
+        // end samples, sharing this pass's flood state and native budget.
+        if(!compactSidecarPhase && !strongSearch && completedCard.Valid()) {
+            auto completeEdge=[&](int iy,int direction) {
+                const int span=Height(coarse);
+                const int depth=(std::max)(1,span/4);
+                for(int n=0;n<depth && iy>=coarse.top && iy<coarse.bottom && iy>=0 && iy<h;++n,iy+=direction) {
+                    auto probe=[&](int first,int last) {
+                        for(int ix=first;ix<last && nativeSamples<NativeSampleLimit;++ix) {
+                            if(!evidence.Get(ix,iy) || evidence.Get(ix,iy,true))continue;
+                            const auto label=m_labels[iy*w+ix];
+                            if(!label || componentOwners[label]!=lineIndices[selected]+1)
+                                inspect(ix*step,evidence.sourceRows[iy],true);
+                        }
+                    };
+                    const int leftEnd=(std::min)(coarse.right,coarse.left+span);
+                    probe(coarse.left,leftEnd);
+                    probe((std::max)(leftEnd,coarse.right-span),coarse.right);
+                }
+            };
+            if(seed.top<pictureBottom && seed.bottom>pictureBottom &&
+                completedCard.bottom>=pictureBottom)completeEdge(bottom,1);
+            if(seed.top<pictureTop && seed.bottom>pictureTop &&
+                completedCard.top<=pictureTop)completeEdge(top-1,-1);
         }
         if(!sidecarOnlySearch) for(int pass=0;pass<4 && nativeSamples<NativeSampleLimit;++pass) {
             const auto previous=nativeCapture[selected];
