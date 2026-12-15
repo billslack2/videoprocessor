@@ -4,6 +4,10 @@
 #include <PlaybackCounters.h>
 static constexpr const char* VP_PLAYBACK_COUNTERS_EXPORT = "VideoProcessorGetPlaybackCountersV1";
 static constexpr const char* VP_OBSERVED_DELAY_EXPORT = "VideoProcessorGetObservedDelayV1";
+// Optional. Older plugins continue to restore on every retirement.
+static constexpr const char* VP_REFRESH_HANDOFF_EXPORT = "VideoProcessorRefreshHandoffV1";
+enum class RefreshHandoffOp : uint32_t { Prepare, Pending, Transfer };
+using RefreshHandoffFn = bool (__cdecl *)(IVideoRenderer*, RefreshHandoffOp, IVideoRenderer*);
 static constexpr const char* VP_QUERY_FULLSCREEN_QUEUE_EXPORT = "VideoProcessorQueryFullscreenQueueV1";
 using QueryFullscreenQueueFn = bool (__cdecl *)(const IVideoRenderer*, double*, bool*);
 using GetObservedDelayFn = bool (__cdecl *)(const IVideoRenderer*, ObservedVideoDelayV1*);

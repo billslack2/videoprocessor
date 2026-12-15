@@ -80,6 +80,20 @@ VideoProcessorLibplaceboDestroyRenderer(IVideoRenderer* renderer)
 }
 
 extern "C" __declspec(dllexport) bool __cdecl
+VideoProcessorRefreshHandoffV1(IVideoRenderer* renderer, RefreshHandoffOp op, IVideoRenderer* successor)
+{
+    if (!renderer) return false;
+    auto& vp = *static_cast<LibplaceboVideoRenderer*>(renderer);
+    switch (op) {
+    case RefreshHandoffOp::Prepare: vp.PrepareRefreshHandoff(); return true;
+    case RefreshHandoffOp::Pending: return vp.HasRefreshHandoff();
+    case RefreshHandoffOp::Transfer:
+        return successor && vp.TransferRefreshTo(*static_cast<LibplaceboVideoRenderer*>(successor));
+    }
+    return false;
+}
+
+extern "C" __declspec(dllexport) bool __cdecl
 VideoProcessorQueryFullscreenQueueV1(const IVideoRenderer* renderer, double* totalMs, bool* reprime)
 {
     return renderer && totalMs && reprime &&

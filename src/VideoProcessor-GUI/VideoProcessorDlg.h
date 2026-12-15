@@ -748,6 +748,12 @@ protected:
 	std::shared_ptr<IVideoRenderer> m_videoRenderer;
 	std::shared_ptr<IVideoRenderer> m_failedRendererRetirement;
 	ULONGLONG m_failedRendererRetirementNextRetryTick = 0;
+	// Retained only until the successor has accepted the original desktop
+	// refresh, or the retirement worker has restored it on cancellation.
+	std::shared_ptr<IVideoRenderer> m_refreshHandoff;
+	uint64_t m_refreshCaptureSequence = 0;
+	bool CanContinueRefreshHandoff() const;
+	void RestorePendingRefresh();
 	RendererRetirementService m_rendererRetirementService;
 	bool m_rendererRetirementPending = false;
 	bool m_rendererRetirementRetryActive = false;

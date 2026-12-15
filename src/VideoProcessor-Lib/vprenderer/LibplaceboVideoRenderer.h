@@ -71,6 +71,9 @@ public:
 	void Stop() override;
 	void StopWithIngressDrain(
 		const std::function<void()>& drainAfterGraphStop) override;
+	void PrepareRefreshHandoff() noexcept { m_keepRefreshOnRetire = true; }
+	bool HasRefreshHandoff() const noexcept { return m_heldRefresh != nullptr; }
+	bool TransferRefreshTo(LibplaceboVideoRenderer& next) noexcept;
 	void Retire() noexcept override;
 	bool RetirementSucceeded() const override
 	{
@@ -340,6 +343,9 @@ private:
 	std::thread m_stopWorker;
 	std::atomic_bool m_stopWorkerStarted{false};
 
+	struct RefreshOwner;
+	std::unique_ptr<RefreshOwner> m_heldRefresh;
+	bool m_keepRefreshOnRetire = false;
 	std::unique_ptr<Impl> m_impl;
 	std::shared_ptr<const ConfigFile> m_rendererConfiguration;
 	std::shared_ptr<const ConfigFile> m_applicationConfiguration;

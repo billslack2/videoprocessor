@@ -3883,6 +3883,11 @@ namespace
 			m_eventSink = eventSink;
 		}
 
+        void TakeEventSink(ScopedDisplayRefreshRate& from) noexcept
+        {
+            m_eventSink = std::move(from.m_eventSink);
+        }
+
 		bool RestoreNow()
 		{
 			m_finalRestoreAttempted = true;
@@ -3904,6 +3909,56 @@ namespace
 		}
 
 		bool HasPendingRestore() const { return m_changed; }
+
+        bool CanHandOff() const
+        {
+            const auto& settings = m_refreshCommandSettings;
+            DISPLAYCONFIG_RATIONAL observed{};
+            return m_changed && m_applied.Numerator && !m_finalRestoreAttempted &&
+                MayKeepDedicatedRefresh(settings.refreshRateSwitchMode, settings.outputDisplayAdvanced,
+                    !settings.outputDisplayMonitor.empty(), settings.restorePreviousDisplayMode) &&
+                GetCurrentRefreshRate(observed) &&
+                RefreshRatesEqual(observed, m_applied);
+        }
+
+        // Called once on the successor's initialization thread before a fresh
+        // switch can overwrite the original desktop rate. Never use a preview
+        // HWND as evidence of the projector's current timing.
+        bool ContinueOn(HWND window, bool preview, const VideoState& state,
+            const RendererSettings& settings)
+        {
+            if (!m_changed || !state.displayMode || !settings.switchRefreshRate ||
+                !MayKeepDedicatedRefresh(settings.refreshRateSwitchMode, settings.outputDisplayAdvanced,
+                    !settings.outputDisplayMonitor.empty(), settings.restorePreviousDisplayMode) ||
+                settings.outputDisplayMonitor != m_refreshCommandSettings.outputDisplayMonitor ||
+                settings.outputDisplayProfile != m_refreshCommandSettings.outputDisplayProfile ||
+                state.displayMode->IsInterlaced()) return false;
+            const CString name(settings.outputDisplayMonitor.c_str());
+            const auto monitors = DisplayMonitorInventory::Enumerate();
+            const auto* selected = DisplayMonitorInventory::Resolve(monitors, name.GetString());
+            const auto surface = MonitorFromWindow(window, MONITOR_DEFAULTTONULL);
+            if (!selected || !surface || (selected->handle == surface) == preview) return false;
+            std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+            std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+            UINT32 count = 0, modeCount = 0;
+            size_t index = 0;
+            std::wstring current;
+            if (!QueryDisplayPath(m_displayDeviceName, paths, modes, count, modeCount,
+                index, &m_modeTarget, &current)) return false;
+            const auto observed = paths[index].targetInfo.refreshRate;
+            if (!SameRefreshSession(m_input,
+                {static_cast<uint32_t>(state.displayMode->TimeScale()),
+                 static_cast<uint32_t>(state.displayMode->FrameDuration())},
+                {m_applied.Numerator,m_applied.Denominator}, {observed.Numerator,observed.Denominator},
+                _wcsicmp(current.c_str(),selected->gdiName.c_str()) == 0)) return false;
+            m_displayDeviceName = current;
+            m_refreshCommandSettings = settings;
+            DebugLog::Log("VP refresh retained: surface=%s output=%ls actual=%.6f original=%.6f",
+                preview ? "preview" : "fullscreen", current.c_str(), RefreshRateHz(observed),
+                RefreshRateHz(m_originalRefreshRate));
+            return true;
+        }
+
 
 		void Switch(HWND hwnd, const VideoState& state, const RendererSettings& settings)
 		{
@@ -4055,6 +4110,10 @@ namespace
 				if (VerifyCurrentRefreshRate(candidate.refreshRate, actualRefreshRate))
 				{
 					m_changed = true;
+                    if (!interlaced) {
+                        m_input = {inputRefreshRate.Numerator,inputRefreshRate.Denominator};
+                        m_applied = actualRefreshRate;
+                    }
 					DebugLog::Log(
 						"libplacebo refresh-rate switch verified: input=%.6f Hz target=%.6f Hz previous=%.6f Hz actual=%.6f Hz attempt=%zu/%zu",
 						contentRate, RefreshRateHz(candidate.refreshRate),
@@ -4497,6 +4556,8 @@ namespace
 
 		std::wstring m_displayDeviceName;
 		DisplayModeTarget m_modeTarget;
+        DisplayRefreshRational m_input{};
+        DISPLAYCONFIG_RATIONAL m_applied{};
 		DISPLAYCONFIG_RATIONAL m_originalRefreshRate{};
 		CurrentDisplayMode m_originalDisplayMode{};
 		bool m_advancedModeActive = false;
@@ -4651,6 +4712,8 @@ private:
 
 struct LibplaceboVideoRenderer::TransferSnapshot : D3D11PlanarStage::Retry {};
 
+struct LibplaceboVideoRenderer::RefreshOwner : ScopedDisplayRefreshRate {};
+
 struct LibplaceboVideoRenderer::Impl
 {
 	SceneDetector sceneDetector;
@@ -4673,7 +4736,7 @@ struct LibplaceboVideoRenderer::Impl
 	uint32_t lastFramePacingStatsPresentCount = 0;
 	uint32_t lastFramePacingStatsPresentRefresh = 0;
 	uint64_t nextFramePacingTraceTick = 0;
-	ScopedDisplayRefreshRate displayRefreshRate;
+	std::unique_ptr<RefreshOwner> displayRefreshRate = std::make_unique<RefreshOwner>();
 	pl_log log = nullptr;
 	enum pl_log_level activeLogLevel = PL_LOG_WARN;
 	pl_d3d11 d3d11 = nullptr;
@@ -6456,8 +6519,9 @@ struct LibplaceboVideoRenderer::Impl
 		return load;
 	}
 
-	bool RetireOutput()
+	bool RetireOutput(std::unique_ptr<RefreshOwner>* handoff = nullptr)
 	{
+        if (outputResourcesRetired && !displayRefreshRate) return true;
 		osdTelemetry.Retire();
         InvalidateHdrStatus(true);
 		if (!outputResourcesRetired)
@@ -6520,15 +6584,20 @@ struct LibplaceboVideoRenderer::Impl
 				"before display-global restoration");
 		}
 
-		const bool refreshRestored = displayRefreshRate.RestoreNow();
+        const bool keep = handoff && displayRefreshRate->CanHandOff();
+		const bool refreshRestored = keep || displayRefreshRate->RestoreNow();
 		// Refresh and InfoFrame state are independent external mutations. A
 		// missing refresh path must not suppress the final NVIDIA cleanup attempt.
 		const bool nvidiaRestored = nvidiaBt2020Reporter.Restore();
 		DebugLog::Log(
 			"VP Renderer retirement: external state refresh=%s nvidia=%s",
-			refreshRestored ? "restored" : "pending",
+			keep ? "retained" : refreshRestored ? "restored" : "pending",
 			nvidiaRestored ? "restored" : "pending");
-        displayRefreshRate.InvalidateOutputRaster();
+        displayRefreshRate->InvalidateOutputRaster();
+        if (keep && nvidiaRestored) {
+            displayRefreshRate->SetEventSink({});
+            *handoff = std::move(displayRefreshRate);
+        }
 		return refreshRestored && nvidiaRestored;
 	}
 
@@ -6541,7 +6610,7 @@ struct LibplaceboVideoRenderer::Impl
 				"local output resources remain owned");
 			return false;
 		}
-		displayRefreshRate.AbandonPendingRestoreForShutdown();
+		displayRefreshRate->AbandonPendingRestoreForShutdown();
 		nvidiaBt2020Reporter.AbandonPendingRestoreForShutdown();
 		externalStateAbandonedForShutdown = true;
 		DebugLog::Log(
@@ -8957,7 +9026,7 @@ struct LibplaceboVideoRenderer::Impl
     {
         const auto measured = renderLoadDisplayRefreshHz.load(std::memory_order_acquire);
         if (measured > 0) return measured;
-        const auto raster = displayRefreshRate.OutputRaster();
+        const auto raster = displayRefreshRate->OutputRaster();
         return raster.hasMode ? DisplayRefreshRateHz(raster.mode.refreshRate) : 0.0;
     }
 
@@ -9070,7 +9139,7 @@ struct LibplaceboVideoRenderer::Impl
 	{
         InvalidateDisplayCadence();
 		osdTelemetry.InvalidateOutput();
-        displayRefreshRate.ForgetDrawnRaster();
+        displayRefreshRate->ForgetDrawnRaster();
 		temporalRenderer.Clear();
         flipQueue.Reset();
         pl_swapchain_destroy(&swapchain);
@@ -9149,7 +9218,7 @@ struct LibplaceboVideoRenderer::Impl
 				height);
 			return false;
 		}
-        displayRefreshRate.RecordDrawnRaster(width,height);
+        displayRefreshRate->RecordDrawnRaster(width,height);
 		ConfigureSwapchainOutput(trigger);
 		return true;
 	}
@@ -9767,10 +9836,21 @@ struct LibplaceboVideoRenderer::Impl
 		// the desktop timing. Query and select the content rate only after that
 		// transition has completed; an earlier verified no-op could otherwise
 		// leave this newly initialized renderer running at the restored rate.
+        if (displayRefreshRate->HasPendingRestore() &&
+            !displayRefreshRate->ContinueOn(videoHwnd, embeddedPreview, *state, settings))
+        {
+            DebugLog::Log("VP refresh handoff cancelled: output, input or policy changed");
+            if (!displayRefreshRate->RestoreNow())
+                throw std::runtime_error("Previous output refresh could not be restored");
+            auto fresh = std::make_unique<RefreshOwner>();
+            fresh->TakeEventSink(*displayRefreshRate);
+            displayRefreshRate = std::move(fresh);
+        }
 		if (ShouldSwitchRefreshRateForPresentationTarget(embeddedPreview,
 			settings.refreshRateSwitchMode))
 		{
-			displayRefreshRate.Switch(videoHwnd, *state, settings);
+            if (!displayRefreshRate->HasPendingRestore())
+                displayRefreshRate->Switch(videoHwnd, *state, settings);
 		}
 		else if (settings.refreshRateSwitchMode == RefreshRateSwitchMode::FullscreenOnly)
 		{
@@ -9786,12 +9866,12 @@ struct LibplaceboVideoRenderer::Impl
                 throw std::runtime_error("Failed to resize libplacebo swapchain after display-mode selection");
             DebugLog::Log("libplacebo post-mode geometry: client=%ldx%ld swapchain=%dx%d",
                 settledClient.right - settledClient.left, settledClient.bottom - settledClient.top, width, height);
-            displayRefreshRate.RecordDrawnRaster(width,height);
+            displayRefreshRate->RecordDrawnRaster(width,height);
         }
 		// Negotiate only after libplacebo has applied its hint and completed the
 		// initial ResizeBuffers operation; either may otherwise replace DXGI state.
 		ConfigureAndFallback("initialize");
-        displayRefreshRate.ObserveOutputRaster(videoHwnd);
+        displayRefreshRate->ObserveOutputRaster(videoHwnd);
         if (state) InitializeTransfer(*state,videoConversionOverride);
         const bool statsStarted=statsOverlayStage.Start(d3d11);
         DebugLog::Log("VP stats stage: enabled=%d service=after_present",int(statsStarted));
@@ -17024,7 +17104,7 @@ struct LibplaceboVideoRenderer::Impl
                         sourceSequence,videoFrame.GetCounter(),incidentAttempt,4,3,0,GetTickCount64());
                 return true;
             }
-            displayRefreshRate.RecordDrawnRaster(temporalOutputWidth,temporalOutputHeight);
+            displayRefreshRate->RecordDrawnRaster(temporalOutputWidth,temporalOutputHeight);
             const auto foldContract=[&](uint64_t value) {
                 temporalOutputContract^=value; temporalOutputContract*=1099511628211ULL;
             };
@@ -23526,7 +23606,7 @@ releaseDriftBaseRetention =
 		if (!swapchain)
 			return;
 
-        displayRefreshRate.ForgetDrawnRaster();
+        displayRefreshRate->ForgetDrawnRaster();
 		RECT client{};
 		if (!DisplayWindowGeometry::ClientRect(videoHwnd, &client))
 			return;
@@ -23538,7 +23618,7 @@ releaseDriftBaseRetention =
 		{
             DebugLog::Log("libplacebo resize geometry: client=%ldx%ld swapchain=%dx%d",
                 client.right - client.left, client.bottom - client.top, width, height);
-            displayRefreshRate.RecordDrawnRaster(width,height);
+            displayRefreshRate->RecordDrawnRaster(width,height);
 			ConfigureAndFallback("resize");
 		}
 	}
@@ -23552,7 +23632,7 @@ releaseDriftBaseRetention =
 		resizePending.store(true, std::memory_order_release);
 		osdTelemetry.InvalidateOutput();
         // A failed/deferred resize must not retain the previous DRAWN raster.
-        displayRefreshRate.ForgetDrawnRaster();
+        displayRefreshRate->ForgetDrawnRaster();
         InvalidateHdrStatus();
 	}
 
@@ -24109,7 +24189,7 @@ void LibplaceboVideoRenderer::Build()
         m_impl->cropHandoffEnabled=m_impl->cropHandoffWorker.StartBeforePlayback();
     DebugLog::Log("VP crop preparation: enabled=%d",int(m_impl->cropHandoffEnabled));
     m_impl->startupRendererGeneration=m_callbackGeneration;
-	m_impl->displayRefreshRate.SetEventSink(
+	m_impl->displayRefreshRate->SetEventSink(
 		[this](const std::string& event, double actualRefreshRate,
 			double requestedRefreshRate, double previousRefreshRate)
 		{
@@ -24670,10 +24750,28 @@ void LibplaceboVideoRenderer::StopInternal(
 }
 
 
+// The old renderer has joined its workers. The new one is built but not
+// started. Only display ownership crosses the boundary, never GPU state.
+bool LibplaceboVideoRenderer::TransferRefreshTo(LibplaceboVideoRenderer& next) noexcept
+{
+    if (!m_heldRefresh || !next.m_impl || next.m_renderThread.joinable() ||
+        next.m_impl->displayRefreshRate->HasPendingRestore()) return false;
+    m_heldRefresh->TakeEventSink(*next.m_impl->displayRefreshRate);
+    next.m_impl->displayRefreshRate = std::move(m_heldRefresh);
+    return true;
+}
+
 void LibplaceboVideoRenderer::Retire() noexcept
 {
 	try
 	{
+        if (m_heldRefresh) {
+            // Close, signal loss or a failed successor in the handoff gap.
+            const bool restored = m_heldRefresh->RestoreNow();
+            if (restored) m_heldRefresh.reset();
+            m_retirementSucceeded.store(restored, std::memory_order_release);
+            return;
+        }
 		if (m_stopWorker.joinable())
 			m_stopWorker.join();
 		{
@@ -24699,13 +24797,14 @@ void LibplaceboVideoRenderer::Retire() noexcept
 			std::lock_guard<std::mutex> renderGuard(m_impl->renderMutex);
 			if (!m_impl->outputResourcesRetired)
 				blackPresented = m_impl->PresentBlackFrame();
-			externalStateRestored = m_impl->RetireOutput();
+			externalStateRestored = m_impl->RetireOutput(m_keepRefreshOnRetire ? &m_heldRefresh : nullptr);
+            m_keepRefreshOnRetire = false;
 		}
 		DebugLog::Log(
 			"VP Renderer retirement: terminal black present=%d "
 			"before swapchain release external_state=%s",
 			blackPresented ? 1 : 0,
-			externalStateRestored ? "restored" : "pending");
+			m_heldRefresh ? "retained" : externalStateRestored ? "restored" : "pending");
 		m_retirementSucceeded.store(
 			externalStateRestored, std::memory_order_release);
 		if (externalStateRestored)
@@ -24714,7 +24813,7 @@ void LibplaceboVideoRenderer::Retire() noexcept
 		DebugLog::Log(
 			"VP Renderer retired: render thread stopped and presentation "
 			"swapchain released external_state=%s",
-			externalStateRestored ? "restored" : "pending-retry");
+			m_heldRefresh ? "retained" : externalStateRestored ? "restored" : "pending-retry");
 	}
 	catch (const std::exception& error)
 	{
@@ -24733,6 +24832,10 @@ bool LibplaceboVideoRenderer::FinalizeRetirementForShutdown() noexcept
 {
 	try
 	{
+        if (m_heldRefresh) {
+            m_heldRefresh->AbandonPendingRestoreForShutdown();
+            m_heldRefresh.reset();
+        }
 		if (!m_impl)
 			return true;
 		bool releaseSafe = false;
@@ -25115,7 +25218,7 @@ void LibplaceboVideoRenderer::OnDisplayChange()
 {
 	if (m_impl)
     {
-        m_impl->displayRefreshRate.InvalidateOutputRaster();
+        m_impl->displayRefreshRate->InvalidateOutputRaster();
 		m_impl->RenegotiateOutput();
         m_impl->Resize(m_videoHwnd);
     }
@@ -25293,7 +25396,7 @@ bool LibplaceboVideoRenderer::GetOutputModeInfo(CString& details) const
             CString output;
             FormatOutputModeInfoLocked(output);
             return CStringA(output).GetString();
-        }, [&]() { return m_impl->displayRefreshRate.OutputRaster(); });
+        }, [&]() { return m_impl->displayRefreshRate->OutputRaster(); });
     details = CString(CStringA(value.c_str()));
     // Empty means invalidated/unknown, and must clear the host's previous row.
     return true;
@@ -29140,7 +29243,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 				std::memory_order_acq_rel))
 			{
 				m_impl->RetryAutoLimitedCandidate("deferred display change");
-                m_impl->displayRefreshRate.ObserveOutputRaster(m_videoHwnd);
+                m_impl->displayRefreshRate->ObserveOutputRaster(m_videoHwnd);
 			}
 			m_impl->ApplyPendingProfileSettingsLocked();
             m_impl->ApplyPendingDisplayLutReloadLocked();

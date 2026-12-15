@@ -39,6 +39,7 @@ namespace
 		VideoProcessorLibplaceboGetStartupReadinessFn startupReadiness = nullptr;
 		GetEstimatedDelayFn getEstimatedDelay = nullptr;
 		GetPlaybackCountersFn getPlaybackCounters = nullptr;
+		RefreshHandoffFn refreshHandoff = nullptr;
 		QueryFullscreenQueueFn queryFullscreenQueue = nullptr;
 		GetObservedDelayFn getObservedDelay = nullptr;
 		GetDisplayCountersV3Fn getDisplayCountersV3 = nullptr;
@@ -165,6 +166,8 @@ namespace
 			GetProcAddress(result.module, VP_ESTIMATED_DELAY_EXPORT));
 		result.getPlaybackCounters = reinterpret_cast<GetPlaybackCountersFn>(
 			GetProcAddress(result.module, VP_PLAYBACK_COUNTERS_EXPORT));
+		result.refreshHandoff = reinterpret_cast<RefreshHandoffFn>(
+			GetProcAddress(result.module, VP_REFRESH_HANDOFF_EXPORT));
 		result.queryFullscreenQueue = reinterpret_cast<QueryFullscreenQueueFn>(
 			GetProcAddress(result.module, VP_QUERY_FULLSCREEN_QUEUE_EXPORT));
 		result.getObservedDelay = reinterpret_cast<GetObservedDelayFn>(
@@ -278,6 +281,8 @@ LibplaceboPluginVideoRenderer::LibplaceboPluginVideoRenderer(
 	m_startupReadiness = plugin.startupReadiness;
 	m_getEstimatedDelay = plugin.getEstimatedDelay;
 	m_getPlaybackCounters = plugin.getPlaybackCounters;
+	m_refreshHandoff = plugin.refreshHandoff;
+	m_scenePlugin = sceneCorrection;
 	m_queryFullscreenQueue = plugin.queryFullscreenQueue;
 	m_getObservedDelay = plugin.getObservedDelay;
 	m_getDisplayCountersV3 = plugin.getDisplayCountersV3;
@@ -373,6 +378,24 @@ void LibplaceboPluginVideoRenderer::StopWithIngressDrain(
 	m_renderer->StopWithIngressDrain(drainAfterGraphStop);
 }
 
+
+bool LibplaceboPluginVideoRenderer::PrepareRefreshHandoff(bool sceneCorrection)
+{
+	return m_scenePlugin == sceneCorrection && m_refreshHandoff &&
+		m_refreshHandoff(m_renderer, RefreshHandoffOp::Prepare, nullptr);
+}
+
+bool LibplaceboPluginVideoRenderer::HasRefreshHandoff() const
+{
+	return m_refreshHandoff && m_refreshHandoff(m_renderer, RefreshHandoffOp::Pending, nullptr);
+}
+
+bool LibplaceboPluginVideoRenderer::TransferRefreshTo(LibplaceboPluginVideoRenderer& successor)
+{
+	// A token allocated by the scene DLL must never be consumed by the normal DLL.
+	return m_refreshHandoff && m_refreshHandoff == successor.m_refreshHandoff &&
+		m_refreshHandoff(m_renderer, RefreshHandoffOp::Transfer, successor.m_renderer);
+}
 
 void LibplaceboPluginVideoRenderer::Retire() noexcept
 {

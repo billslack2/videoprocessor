@@ -13,6 +13,37 @@ namespace Tests
 	TEST_CLASS(DisplayRefreshRatePolicyTests)
 	{
 	public:
+        TEST_METHOD(KeepOnlyDedicatedAutomaticRefreshWithRestoreOwnership)
+        {
+            using Mode = RefreshRateSwitchMode;
+            Assert::IsTrue(MayKeepDedicatedRefresh(Mode::Always, false, true, true));
+            Assert::IsFalse(MayKeepDedicatedRefresh(Mode::Never, false, true, true));
+            Assert::IsFalse(MayKeepDedicatedRefresh(Mode::FullscreenOnly, false, true, true));
+            Assert::IsFalse(MayKeepDedicatedRefresh(Mode::Always, true, true, true));
+            Assert::IsFalse(MayKeepDedicatedRefresh(Mode::Always, false, false, true));
+            Assert::IsFalse(MayKeepDedicatedRefresh(Mode::Always, false, true, false));
+        }
+
+        TEST_METHOD(ShutdownOrLostContinuityAlwaysRestoresRefresh)
+        {
+            Assert::IsTrue(IsTemporaryDisplayHandoff(true,true,true,true,false));
+            Assert::IsFalse(IsTemporaryDisplayHandoff(true,true,true,true,true));
+            Assert::IsFalse(IsTemporaryDisplayHandoff(false,true,true,true,false));
+            Assert::IsFalse(IsTemporaryDisplayHandoff(true,false,true,true,false));
+            Assert::IsFalse(IsTemporaryDisplayHandoff(true,true,false,true,false));
+            Assert::IsFalse(IsTemporaryDisplayHandoff(true,true,true,false,false));
+        }
+
+        TEST_METHOD(RefreshHandoffKeepsExactSourceAndVerifiedPhysicalOutput)
+        {
+            const DisplayRefreshRational film{24000,1001}, actual{23976,1000}, desktop{59941,1000};
+            Assert::IsTrue(SameRefreshSession(film,{48000,2002},actual,{2997,125},true));
+            Assert::IsFalse(SameRefreshSession(film,{24,1},actual,actual,true));
+            Assert::IsFalse(SameRefreshSession(film,film,actual,desktop,true));
+            Assert::IsFalse(SameRefreshSession(film,film,actual,actual,false));
+            Assert::IsFalse(SameRefreshSession(film,film,{}, {},true));
+        }
+
 		static DisplayRefreshRateInput StableInput(
 			double candidateRateHz,
 			double nominalRateHz)

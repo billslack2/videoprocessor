@@ -7003,6 +7003,8 @@ bool CVideoProcessorDlg::TryFinalizeRendererRetirement(
 	{
 		m_rendererRetirementRetryActive = false;
 		m_failedRendererRetirement = std::move(completion.renderer);
+        if (m_refreshHandoff == m_failedRendererRetirement)
+            m_refreshHandoff.reset();
 		m_failedRendererRetirementNextRetryTick = GetTickCount64() + 1000;
 		const RendererRetirementService::IncompleteAction action =
 			RendererRetirementService::ClassifyIncompleteCompletion(
@@ -8609,6 +8611,38 @@ void CVideoProcessorDlg::OnRendererActionEvent(const char* event,
 
 
 
+bool CVideoProcessorDlg::CanContinueRefreshHandoff() const
+{
+    const HWND preview = m_windowedVideoWindow.GetSafeHwnd();
+    const auto previewMonitor = MonitorFromWindow(preview, MONITOR_DEFAULTTONULL);
+    const auto monitors = DisplayMonitorInventory::Enumerate();
+    const auto* target = DisplayMonitorInventory::Resolve(monitors, m_fullscreenMonitorName.GetString());
+    const bool separate = !m_fullscreenMonitorName.IsEmpty() && target && previewMonitor &&
+        previewMonitor != target->handle && !videoProcessorApp.OwnsDisplayTopology();
+    const bool sameInput = m_captureDevice && m_desiredCaptureDevice.IsEqualObject(m_captureDevice) &&
+        m_currentCaptureInputId == m_desiredCaptureInputId && m_captureDeviceVideoState &&
+        m_captureDeviceVideoState->valid && m_refreshCaptureSequence &&
+        m_refreshCaptureSequence == m_rendererIngressState->LatestCaptureSequence();
+    return IsTemporaryDisplayHandoff(m_alphaHostTransitionPending, separate, sameInput,
+        !m_activeRendererIsDirectShow && m_activeRendererSelectorIndex == m_rendererCombo.GetCurSel() + 1,
+        m_wantToTerminate || m_wantToRestartCapture || m_queueLaunchContractTerminalFailure ||
+        m_rendererState == RendererState::RENDERSTATE_FAILED);
+}
+
+void CVideoProcessorDlg::RestorePendingRefresh()
+{
+    // The previous worker already released the swapchain. A close or input
+    // change can still arrive before the new renderer is built.
+    DebugLog::Log("VP refresh handoff cancelled: scheduling original display restore");
+    m_rendererRetirementPending = true;
+    ++m_rendererRetirementToken;
+    if (!m_rendererRetirementService.Retire(std::move(m_refreshHandoff),
+        m_rendererRetirementToken, GetSafeHwnd(), WM_MESSAGE_RENDERER_RETIRED,
+        m_wantToTerminate ? RendererRetirementService::Purpose::ApplicationShutdown :
+            RendererRetirementService::Purpose::ReplacementHandoff))
+        throw std::runtime_error("Renderer retirement service is closed");
+}
+
 void CVideoProcessorDlg::UpdateState()
 {
 	DbgLog((LOG_TRACE, 1, TEXT("CVideoProcessorDlg::UpdateState()")));
@@ -8623,6 +8657,20 @@ void CVideoProcessorDlg::UpdateState()
 			TEXT("CVideoProcessorDlg::UpdateState(): waiting for renderer retirement")));
 		return;
 	}
+#if defined(_WIN64)
+    if (m_refreshHandoff && !m_rendererConstructionActive)
+    {
+        // Read worker-owned state only after consuming its completion.
+        auto& previous = static_cast<LibplaceboPluginVideoRenderer&>(*m_refreshHandoff);
+        if (!previous.HasRefreshHandoff())
+            m_refreshHandoff.reset();
+        else if (!CanContinueRefreshHandoff())
+        {
+            RestorePendingRefresh();
+            return;
+        }
+    }
+#endif
 	if (m_failedRendererRetirement)
 	{
 		if (m_shutdownRendererRetirementBlocked)
@@ -9437,6 +9485,15 @@ void CVideoProcessorDlg::RenderStart()
 	if (!selectedRenderer)
 		return;
 
+#if defined(_WIN64)
+    // A profile reload can redirect the target during RenderStart itself.
+    if (m_refreshHandoff && (!selectedRenderer || selectedRenderer->backend != RendererBackend::LIBPLACEBO ||
+        !CanContinueRefreshHandoff()))
+    {
+        RestorePendingRefresh();
+        return;
+    }
+#endif
 	const CString previousRendererName = m_activeRendererName;
 	const bool previousRendererWasDirectShow = m_activeRendererIsDirectShow;
 	m_activeRendererName = selectedRenderer->name;
@@ -9665,6 +9722,15 @@ void CVideoProcessorDlg::RenderStart()
 			// must be forwarded before the first queued frame is accepted.
 			m_videoRenderer->SetSceneAwareTimingCorrection(
 				m_sceneAwareTimingCorrection);
+
+            if (m_refreshHandoff)
+            {
+                auto& previous = static_cast<LibplaceboPluginVideoRenderer&>(*m_refreshHandoff);
+                auto& next = static_cast<LibplaceboPluginVideoRenderer&>(*m_videoRenderer);
+                if (!previous.TransferRefreshTo(next))
+                    throw std::runtime_error("VP display handoff could not be accepted");
+                m_refreshHandoff.reset();
+            }
 			// Prime visibility before opening capture admission. A renderer-only
 			// restart must not undo a user's deliberate off-screen drag.
 			m_previewRestorePending = firstRendererConstruction || m_alphaHostTransitionPending;
@@ -10134,6 +10200,16 @@ void CVideoProcessorDlg::DestroyVideoRenderer()
 		return;
 	if (m_fullscreenRetargetPending)
 		ClearFullscreenRetarget(true);
+#if defined(_WIN64)
+    if (m_alphaHostTransitionPending && !m_refreshHandoff &&
+        m_rendererState == RendererState::RENDERSTATE_STOPPED)
+    {
+        m_refreshCaptureSequence = m_rendererCaptureVideoStateNotificationSequence;
+        auto* vp = dynamic_cast<LibplaceboPluginVideoRenderer*>(m_videoRenderer.get());
+        if (vp && CanContinueRefreshHandoff() && vp->PrepareRefreshHandoff(m_sceneAwareTimingCorrection))
+            m_refreshHandoff = m_videoRenderer;
+    }
+#endif
 	m_rendererCaptureVideoStateNotificationSequence = 0;
 	m_rendererIngressState->AcknowledgeCaptureSequence(0);
 

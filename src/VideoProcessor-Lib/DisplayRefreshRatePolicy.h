@@ -200,6 +200,29 @@ bool DisplayRefreshRatesEquivalentForRestore(
 	const DisplayRefreshRational& first,
 	const DisplayRefreshRational& second);
 
+// A named output separate from the preview may keep its verified automatic
+// refresh through a host-only replacement. Full mode changes have a different
+// restore contract and fullscreen-only policies must release on exit.
+inline bool MayKeepDedicatedRefresh(RefreshRateSwitchMode policy, bool advanced,
+    bool namedOutput, bool restoreOnStop)
+{
+    return policy == RefreshRateSwitchMode::Always && !advanced && namedOutput && restoreOnStop;
+}
+
+inline bool IsTemporaryDisplayHandoff(bool hostChange, bool separatePreview, bool sameInput,
+    bool sameRenderer, bool leavingSession)
+{
+    return hostChange && separatePreview && sameInput && sameRenderer && !leavingSession;
+}
+
+inline bool SameRefreshSession(DisplayRefreshRational input, DisplayRefreshRational next,
+    DisplayRefreshRational applied, DisplayRefreshRational observed, bool sameOutput)
+{
+    return sameOutput && input.numerator && applied.numerator &&
+        DisplayRefreshRatesExactlyEqual(input, next) &&
+        DisplayRefreshRatesExactlyEqual(applied, observed);
+}
+
 // Refresh switching is display-global. Only a top-level presentation surface
 // may own that transition; an embedded preview must not change desktop timing
 // while a fullscreen renderer is being retired or replaced.

@@ -7,6 +7,8 @@
 #include <VideoConversionOverride.h>
 
 
+enum class RefreshHandoffOp : uint32_t;
+
 // Core-side proxy for the optional VideoProcessorLibplacebo.dll plugin. The
 // main executable has no import from either the plugin or libplacebo itself.
 class LibplaceboPluginVideoRenderer final : public IVideoRenderer
@@ -40,6 +42,9 @@ public:
 	void Stop() override;
 	void StopWithIngressDrain(
 		const std::function<void()>& drainAfterGraphStop) override;
+	bool PrepareRefreshHandoff(bool sceneCorrection);
+	bool HasRefreshHandoff() const;
+	bool TransferRefreshTo(LibplaceboPluginVideoRenderer& successor);
 	void Retire() noexcept override;
 	bool RetirementSucceeded() const override;
 	bool FinalizeRetirementForShutdown() noexcept override;
@@ -131,6 +136,8 @@ private:
 	bool (__cdecl *m_getDisplayCountersV3)(const IVideoRenderer*, DisplayCountersV2*, bool, bool) = nullptr;
 	bool (__cdecl *m_getDisplayCountersV2)(const IVideoRenderer*, DisplayCountersV2*, bool) = nullptr;
 	bool (__cdecl *m_getDisplayCounters)(const IVideoRenderer*, DisplayCountersV1*, bool) = nullptr;
+	bool (__cdecl *m_refreshHandoff)(IVideoRenderer*, RefreshHandoffOp, IVideoRenderer*) = nullptr;
+	bool m_scenePlugin = false;
 	IVideoRenderer* m_renderer = nullptr;
 	void (__cdecl *m_destroyRenderer)(IVideoRenderer*) = nullptr;
 	uint32_t (__cdecl *m_startupReadiness)(IVideoRenderer*, StartupPresentation::SnapshotV1*) = nullptr;
