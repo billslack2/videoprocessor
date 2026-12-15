@@ -21,8 +21,24 @@ public:
         int64_t now;
         bool readyNext, spaceForRepeat;
         bool dropPrepared=true, repeatPrepared=true;
+        uintptr_t monitor=0;
+        uint64_t format=0;
+        int64_t liveStart=0;
     };
     void Reset() { *this = {}; }
+    // Only the queue owner can account for a hole in input sequence. Preserve
+    // the measured target, never a cut, confirmation or outstanding correction.
+    void AfterRecovery(uint64_t submitted, size_t removed, uint64_t retained)
+    {
+        if (!base || !submitted || lastInput != submitted || !removed ||
+            retained <= submitted || retained - submitted - 1 != removed) {
+            Reset();
+            return;
+        }
+        PauseForEvidence();
+        lastInput = retained - 1;
+        recoveryFloor = retained;
+    }
     void Reject() { locked = true; pending = AlphaCadenceAction::None; }
     // A scheduling hint only. The next observation and a fresh scene must
     // still authorize a correction. No additional timer or display wait.
@@ -89,11 +105,17 @@ public:
             return d;
         }
         if (generation != i.generation || revision != ctx.revision || viewport != ctx.viewport ||
+            queueGeneration != ctx.generation || epoch != i.presentationGeneration ||
+            monitor != ctx.monitor || format != ctx.format ||
             chain != ctx.chain || reserve != i.desiredQueueDepth ||
             !PresentationConfig::MatchedSourceRate(referenceHz, i.displayRateHz) ||
             (lastInput && i.sourceSequence != lastInput + 1)) {
             Reset();
             generation = i.generation;
+            queueGeneration = ctx.generation;
+            epoch = i.presentationGeneration;
+            monitor = ctx.monitor;
+            format = ctx.format;
             revision = ctx.revision;
             viewport = ctx.viewport;
             chain = ctx.chain;
@@ -125,10 +147,25 @@ public:
             return d;
         }
         const double period = 1000.0 / i.displayRateHz;
-        if (lastScreen && (c.cutoff != counts.cutoff || f.screen < lastScreen ||
+        // A manual stats clear changes the observation cutoff alone. A real
+        // acquisition issues a positive live-start ticket, even at the same Hz.
+        const bool clearStats = lastScreen && c.cutoff > counts.cutoff && !ctx.liveStart;
+        if (lastScreen && ((!clearStats && c.cutoff != counts.cutoff) || f.screen < lastScreen ||
             f.source < lastObserved)) {
             Reset();
             return d;
+        }
+        if (clearStats) {
+            PauseForEvidence();
+            counts = c;
+            quietUntil = ctx.now + 3 * s.frequency;
+        }
+        // Windows publishes in batches. Do not start the quiet period or vote
+        // on the old frames that were in flight when we retired the backlog.
+        if (recoveryFloor) {
+            if (f.source < recoveryFloor) return d;
+            recoveryFloor = 0;
+            quietUntil = ctx.now + 3 * s.frequency;
         }
         // A composition detour can add a whole frame without moving
         // the FIFO. Never correct in the other mode. On a short return to
@@ -148,11 +185,8 @@ public:
         // Do not replace an established delay with accumulated drift.
         const bool interrupted = lastScreen && f.screen - lastScreen > 3 * s.frequency;
         if (lastScreen && (interrupted || detour || c.gaps != counts.gaps || mode != f.mode)) {
-            if (pending != AlphaCadenceAction::None) locked = true;
-            pending = AlphaCadenceAction::None;
+            PauseForEvidence();
             detour = 0;
-            streak = 0;
-            learn = 0;
             quietUntil = ctx.now + 3 * s.frequency;
         }
         const bool natural = lastScreen && (c.held != counts.held || c.discarded != counts.discarded ||
@@ -274,6 +308,11 @@ public:
         return d;
     }
 private:
+    void PauseForEvidence() {
+        if (pending != AlphaCadenceAction::None) locked = true;
+        candidate = pending = AlphaCadenceAction::None;
+        streak = learn = 0;
+    }
     static bool ValidDelay(const PassiveDisplayStatistics::DisplayDelay& f) {
         return f.totalMs > 0 && f.totalMs < 500 && f.leadMs >= 0;
     }
@@ -286,6 +325,8 @@ private:
 
     double referenceHz = 0;
     uint64_t generation = 0, revision = 0, viewport = 0, lastInput = 0, lastCut = 0;
+    uint64_t queueGeneration = 0, epoch = 0, format = 0, recoveryFloor = 0;
+    uintptr_t monitor = 0;
     uint64_t actedGeneration = 0, actedEpoch = 0;
     int64_t actedFrequency = 0;
     double actedPeriod = 0;

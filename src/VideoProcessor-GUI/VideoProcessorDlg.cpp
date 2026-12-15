@@ -16980,9 +16980,18 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 		m_captureDeviceVideoState && m_captureDeviceVideoState->valid;
 	const bool cadenceWaitingForRates = cadenceCaptureActive &&
 		(!hasMeasuredCaptureRate || cadenceDisplayRate <= 0.0);
+	// One read of the observer's nonblocking snapshot. This UI-only trend
+	// does not select images, alter the scene target or schedule delay actions.
+	ObservedVideoDelayV1 driftSample{};
+	const auto* driftRenderer = dynamic_cast<const LibplaceboPluginVideoRenderer*>(m_videoRenderer.get());
+	const bool observedDrift = driftRenderer && cadenceContract.rateSource == 3 &&
+		cadenceCaptureActive && !cadenceWaitingForRates && !resetCounters &&
+		m_osdPlaybackSession.CurrentPhase() == OsdPlaybackSession::Phase::Counting &&
+		m_captureDeviceVideoState->displayMode && !m_captureDeviceVideoState->displayMode->IsInterlaced() &&
+		driftRenderer->GetObservedVideoDelay(driftSample);
 	m_cadenceIntervalEstimate.Update(GetTickCount64(),
 		hasMeasuredCaptureRate && cadenceCaptureActive ? measuredCaptureRate : 0.0,
-		cadenceDisplayRate, cadenceContract, cadenceWaitingForRates);
+		cadenceDisplayRate, cadenceContract, cadenceWaitingForRates, observedDrift ? &driftSample : nullptr);
 	const ULONGLONG cadenceLogTick = GetTickCount64();
 	if (cadenceCaptureActive &&
 		cadenceLogTick - m_lastCadenceIntervalLogTick >= 10000)
@@ -16990,12 +16999,16 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 		m_lastCadenceIntervalLogTick = cadenceLogTick;
 		DebugLog::Log(
 			"OSD cadence interval: capture_hz=%.9f display_hz=%.9f "
-			"source=%d evidence_s=%.1f mean_difference_hz=%.9f holding=%d status=%S",
+			"source=%d evidence_s=%.1f mean_difference_hz=%.9f holding=%d "
+			"method=%s trend_s=%.1f estimate_hz=%.9f status=%S",
 			hasMeasuredCaptureRate ? measuredCaptureRate : 0.0,
 			cadenceDisplayRate, cadenceContract.rateSource,
 			m_cadenceIntervalEstimate.EvidenceSeconds(),
 			m_cadenceIntervalEstimate.MeanDifferenceHz(),
 			m_cadenceIntervalEstimate.HoldingMeasurements() ? 1 : 0,
+			m_cadenceIntervalEstimate.UsingTrend() ? "presentmon" : "rates",
+			m_cadenceIntervalEstimate.TrendSeconds(),
+			m_cadenceIntervalEstimate.EstimatedDifferenceHz(),
 			m_cadenceIntervalEstimate.Text().c_str());
 	}
 

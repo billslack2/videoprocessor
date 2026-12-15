@@ -17,6 +17,97 @@ namespace Tests
                 estimate.Update(ms, 24.0 + difference, 24.0, contract);
         }
     public:
+        static ObservedVideoDelayV1 Observation(int sec, double deltaHz, double hz=60)
+        {
+            ObservedVideoDelayV1 s{};
+            s.counts.fresh=true;
+            s.counts.cutoff=1;
+            s.generation=s.epoch=s.revision=s.viewport=s.chain=s.monitor=1;
+            s.mode=3;
+            s.hz=hz;
+            s.frequency=10000000;
+            s.screen=(sec+10)*s.frequency;
+            s.source=s.counts.intervals=s.counts.displayed=uint64_t((sec+10)*hz);
+            s.totalMs=130+sec*1000.0*deltaHz/hz;
+            return s;
+        }
+        TEST_METHOD(TrendUsesRealTimeAndCorrectSignAcrossMatchedRates)
+        {
+            for (double hz : {24000.0/1001, 25.0, 50.0, 59.941, 120.0}) {
+                for (double diff : {1.0/14400, -1.0/14400}) {
+                    Estimate e;
+                    Estimate::Contract c{};
+                    c.rateSource=3;
+                    for(int sec=0;sec<=370;++sec) {
+                        auto s=Observation(sec,diff,hz);
+                        if (sec%5==4) continue;
+                        e.Update(sec*1000,hz,hz-0.0002,c,false,&s);
+                        e.Update(sec*1000+1,hz,hz-0.0002,c,false,&s);
+                        Assert::IsTrue(e.UsingTrend()==(sec>=60));
+                    }
+                    Assert::IsTrue(e.TrendSeconds()<=180.0);
+                    Assert::AreEqual(diff,e.EstimatedDifferenceHz(),1e-10);
+                    Assert::AreEqual(diff>0 ? L"Drop every 4h0m0s" : L"Repeat every 4h0m0s",e.Text().c_str());
+                }
+            }
+        }
+        TEST_METHOD(EpsonTrendRejectsJumpsAndUsesExistingEstimateDuringReacquisition)
+        {
+            Estimate::Contract c{};
+            c.rateSource=3;
+            for(int fault=0;fault<=20;++fault) {
+                Estimate e;
+                for(int sec=0;sec<=180;++sec) {
+                    auto s=Observation(sec,0.0000729);
+                    s.totalMs+=0.012*std::sin(2.0*sec);
+                    e.Update(sec*1000,60,59.999,c,false,&s);
+                }
+                Assert::IsTrue(e.UsingTrend());
+                Assert::AreEqual(0.0000729,e.EstimatedDifferenceHz(),0.000003);
+                auto s=Observation(181,0.0000729);
+                switch(fault) {
+                case 0: s.totalMs+=16.68; break;
+                case 1: ++s.source; break;
+                case 2: ++s.counts.held; break;
+                case 3: ++s.counts.repeated; break;
+                case 4: ++s.counts.discarded; break;
+                case 5: ++s.counts.gaps; break;
+                case 6: ++s.counts.cutoff; break;
+                case 7: ++s.revision; break;
+                case 8: ++s.generation; break;
+                case 9: ++s.chain; break;
+                case 10: ++s.epoch; break;
+                case 11: ++s.viewport; break;
+                case 12: ++s.monitor; break;
+                case 13: s.mode=4; break;
+                case 14: s.counts.fresh=false; break;
+                case 15: s.counts.error=1; break;
+                case 16: s.screen-=5*s.frequency; break;
+                case 17: s.screen+=5*s.frequency; break;
+                case 18: s.hz=60000.0/1001; break;
+                case 19: s.totalMs=std::numeric_limits<double>::quiet_NaN(); break;
+                case 20: break;
+                }
+                e.Update(181000,60,59.999,c,false,fault==20?nullptr:&s);
+                Assert::IsFalse(e.UsingTrend());
+                Assert::AreEqual(L"Drop every 16m40s",e.Text().c_str());
+            }
+        }
+        TEST_METHOD(NoiseOrNonVpRatesNeverOverrideFallback)
+        {
+            for(int k=0;k<5;++k) {
+                Estimate e;
+                Estimate::Contract c{};
+                c.rateSource=k==1 ? 2 : 3;
+                if(k==2) c.overrideHz=60.0;
+                for(int sec=0;sec<=180;++sec) {
+                    auto s=Observation(sec, k==0 ? 0 : 0.00008);
+                    if (!k) s.totalMs+=sec%2 ? 0.02 : -0.02;
+                    e.Update(sec*1000,k==3?24:60,59.999,c,false,k==4?nullptr:&s);
+                }
+                Assert::IsFalse(e.UsingTrend());
+            }
+        }
         TEST_METHOD(ValidatedStartupFeedsEstimateBeforeScenePhaseIsReady)
         {
             DisplayRefreshRateInput input;

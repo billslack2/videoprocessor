@@ -6465,13 +6465,18 @@ struct LibplaceboVideoRenderer::Impl
 				"caller_release_pending");
 	}
 
-	void ResetTimingAfterBacklogRecovery(uint64_t queueGeneration)
+	void ResetTimingAfterBacklogRecovery(uint64_t queueGeneration, uint64_t submitted,
+        size_t removed, uint64_t retained)
 	{
         displayRepeatValid = false;
         displayVsyncClock.Reset();
 		temporalRenderer.ResetHistoryAfterSourceGap();
 #if defined(VP_SCENE_CORRECTION)
-        sceneCut.Reset();
+        const double prior = sceneCut.Baseline();
+        sceneCut.AfterRecovery(submitted, removed, retained);
+        if (prior)
+            DebugLog::Log("VP scene recovery: submitted=%llu removed=%zu retained=%llu prior_ms=%.3f target_ms=%.3f",
+                submitted, removed, retained, prior, sceneCut.Baseline());
         dropTraceSource=0;
 #else
         cadenceCorrectionPolicy.Reset(queueGeneration);
@@ -15032,7 +15037,8 @@ struct LibplaceboVideoRenderer::Impl
             correctionDecision = sceneCut.Evaluate(correctionInput, observation,
                 {frameGeneration, startupReadinessRevision.load(std::memory_order_acquire),
                  viewportRequestSerial, submittedChain, dequeueQpc, credit && cutReady, credit && cutSpace,
-                 dropPrepared, repeatPrepared});
+                 dropPrepared, repeatPrepared, reinterpret_cast<uintptr_t>(negotiatedMonitor),
+                 activePictureIdentity.sourceFormatGeneration, liveStartCutoff.load(std::memory_order_acquire)});
             if (correctionDecision.due && correctionDecision.diagnostic.sceneEventFresh &&
                 correctionDecision.blockReason==AlphaCadenceBlockReason::WaitingForFreshScene)
                 DebugLog::Log("VP scene correction deferred: source=%llu scene=%llu action=%d reason=upload_not_ready",
@@ -25903,8 +25909,11 @@ bool LibplaceboVideoRenderer::GetObservedVideoDelay(ObservedVideoDelayV1& delay)
     PassiveDisplayStatistics::DisplayDelay f{};
     DisplayCountersV1 counts{};
     int64_t frequency = 0;
+    // F12 resets observer counters without starting another startup check.
+    // The action subscriber separately verifies its exact live-start ticket.
+    const auto liveStart = m_impl->liveStartCutoff.load(std::memory_order_acquire);
     if (!m_impl->displayObserver.TrySample(f, counts, frequency) || frequency <= 0 ||
-        !counts.cutoff || counts.cutoff != m_impl->liveStartCutoff.load() ||
+        !counts.cutoff || (liveStart && counts.cutoff != liveStart) ||
         f.swapEnd < counts.cutoff || f.screen <= f.swapEnd ||
         !f.MatchesOutput(output.generation, output.outputEpoch, output.outputRevision,
             output.viewport, output.chain)) return false;
@@ -29635,6 +29644,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 					double oldestBeforeMs = 0.0;
 					double oldestAfterMs = 0.0;
 					bool recoveredBacklog = false;
+                    bool continuousRecovery = false;
                     bool settledExcess = false;
                     const char* reserveResult = nullptr;
                     double reserveDisplayHz = 0.0;
@@ -29828,9 +29838,19 @@ void LibplaceboVideoRenderer::RenderLoop()
 						if (recoveredBacklog)
 						{
 							m_presentationTimingValidUntilQpc = 0;
+#if defined(VP_SCENE_CORRECTION)
+                            continuousRecovery = actuallySubmitted && !cadenceRepeat &&
+                                !frame.IsSourceDiscontinuity() && activePictureIdentity.sourceFormatGeneration;
+#endif
 							while (droppedFrames < retire)
 							{
 								const auto& head = m_frameQueue.front();
+#if defined(VP_SCENE_CORRECTION)
+                                continuousRecovery = continuousRecovery && head.generation == frameGeneration &&
+                                    head.sourceSequence == sourceSequence + droppedFrames + 1 &&
+                                    !head.cadenceRepeat && !head.frame.IsSourceDiscontinuity() &&
+                                    head.activePictureIdentity.sourceFormatGeneration == activePictureIdentity.sourceFormatGeneration;
+#endif
 								lastRemoved = head.sourceSequence;
 								lastRemovedMs = queuedAgeMs(head);
 								if (!droppedFrames) firstRemoved = lastRemoved;
@@ -29880,7 +29900,8 @@ void LibplaceboVideoRenderer::RenderLoop()
 								droppedFrames, std::memory_order_relaxed) +
 							droppedFrames;
 						m_recoveryDrops.fetch_add(droppedFrames, std::memory_order_relaxed);
-						m_impl->ResetTimingAfterBacklogRecovery(frameGeneration);
+						m_impl->ResetTimingAfterBacklogRecovery(frameGeneration, sourceSequence,
+                            continuousRecovery ? droppedFrames : 0, retainedSource);
 						displayedFrame = {};
 						correctionDecision = {};
 						const bool renderStall = renderCycleMs >=

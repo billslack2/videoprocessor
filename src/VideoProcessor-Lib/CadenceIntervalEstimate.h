@@ -2,6 +2,7 @@
 
 #include "DisplayRefreshRatePolicy.h"
 #include "OsdTimingPolicy.h"
+#include "DisplayDelayTrend.h"
 
 #include <algorithm>
 #include <cmath>
@@ -48,6 +49,7 @@ public:
 
     void Reset()
     {
+        m_trend.Reset();
         m_samples.clear();
         m_started = false;
         m_waitingForRates = false;
@@ -56,7 +58,8 @@ public:
     }
 
     void Update(uint64_t nowMs, double captureHz, double displayHz,
-        const Contract& contract, bool waitingForRates = false)
+        const Contract& contract, bool waitingForRates = false,
+        const ObservedVideoDelayV1* observed = nullptr)
     {
         // Contract changes and actual restarts invalidate old measurements.
         // A reset merely pauses fresh evidence while the timing trackers recover.
@@ -65,6 +68,7 @@ public:
         if (!std::isfinite(captureHz) || !std::isfinite(displayHz) ||
             captureHz <= 0.0 || displayHz <= 0.0)
         {
+            m_trend.Reset();
             if (waitingForRates && m_started)
             {
                 m_ratesPaused = true;
@@ -74,6 +78,13 @@ public:
             m_waitingForRates = waitingForRates;
             return;
         }
+        // Preserve the rate estimate in parallel. An override or another renderer
+        // always wins. A missed UI read falls back immediately and never votes.
+        if (observed && contract.rateSource == 3 && contract.overrideHz == 0.0 &&
+            PresentationConfig::SameCaptureMode(captureHz, displayHz, observed->hz))
+            m_trend.Observe(*observed, captureHz);
+        else
+            m_trend.Reset();
         if (m_started && (m_ratesPaused || nowMs - m_lastMs > 5000))
         {
             m_lastMs = nowMs;
@@ -110,6 +121,12 @@ public:
 
     bool HoldingMeasurements() const { return m_ratesPaused; }
 
+    bool UsingTrend() const { return m_trend.Ready(); }
+    double TrendSeconds() const { return m_trend.Seconds(); }
+    double EstimatedDifferenceHz() const {
+        return UsingTrend() ? m_trend.DifferenceHz() : MeanDifferenceHz();
+    }
+
     double MeanDifferenceHz() const
     {
         double weighted = 0.0;
@@ -129,7 +146,7 @@ public:
             return warmingEnabled && m_waitingForRates ? L"Warming" : L"Unavailable";
         if (warmingEnabled && EvidenceSeconds() < 30.0)
             return L"Warming";
-        const double difference = MeanDifferenceHz();
+        const double difference = EstimatedDifferenceHz();
         if (std::fabs(difference) <= 1e-12)
             return L"None";
         const double seconds = 1.0 / std::fabs(difference);
@@ -156,6 +173,7 @@ public:
 
 private:
     struct Sample { uint64_t startMs; uint64_t endMs; double differenceHz; };
+    DisplayDelayTrend m_trend;
     std::deque<Sample> m_samples;
     Contract m_contract;
     uint64_t m_lastMs = 0;

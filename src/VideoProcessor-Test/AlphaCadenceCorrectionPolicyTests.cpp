@@ -847,6 +847,105 @@ public:
         f.i.enabled=true; f.i.captureRateHz=24; f.Hold(200,129,true);
         f.i.captureRateHz=59.95; f.i.displayRateHz=60; f.Hold(200,129,true);
     }
+    TEST_METHOD(EpsonBacklogKeepsDelayAcrossSixTrimsAndCorrectsOnceAtAFreshCut) {
+        // 21:22:10..16. Three composition excursions, seven retired sources.
+        // The final age and steady reference are the observed VP values.
+        Feed f;
+        f.i.sourceSequence=59300;
+        f.Hold(20,129.018);
+        f.Hold(80,129.805);
+        struct Gap { uint64_t submitted, retained; };
+        for (const auto& gap : {Gap{59436,59438},Gap{59552,59555},Gap{59596,59598},
+                              Gap{59598,59600},Gap{59603,59605},Gap{59813,59815}}) {
+            const bool change = gap.submitted==59436 || gap.submitted==59596 || gap.submitted==59813;
+            while (f.i.sourceSequence<gap.submitted) {
+                f.s.frame.mode=change && f.i.sourceSequence+6>=gap.submitted ? 4 : 3;
+                f.Hold(1,f.s.frame.mode==4 ? 137.26 : 146.522,true);
+            }
+            f.policy.AfterRecovery(gap.submitted,size_t(gap.retained-gap.submitted-1),gap.retained);
+            f.i.sourceSequence=gap.retained-1;
+            Assert::IsTrue(std::abs(f.policy.Baseline()-129.018)<0.001 && !f.policy.PreparingDrop());
+        }
+        f.s.frame.mode=3;
+        ++f.s.counts.gaps;
+        // Late observer publications must not use old data to start the timer.
+        for(int n=0;n<60;++n) Assert::IsTrue(f.Step(163.169,true,false).action==AlphaCadenceAction::None);
+        f.Hold(170,146.522,true);
+        Assert::IsFalse(f.policy.PreparingDrop());
+        f.Hold(30,146.522);
+        Assert::IsTrue(f.policy.PreparingDrop());
+        --f.i.sceneEventId; // the previous cut cannot be reused
+        Assert::IsTrue(f.Step(146.522,true).action==AlphaCadenceAction::None);
+        auto d=f.Step(146.522,true);
+        Assert::IsTrue(d.action==AlphaCadenceAction::Drop && d.diagnostic.sceneAuthorized && f.Recheck());
+        f.Hold(6,146.522,true);
+        Assert::IsTrue(f.Step(129.839).lastVerificationSucceeded);
+        f.Hold(1200,129.839,true);
+    }
+    TEST_METHOD(RecoveryRequiresNewEvidenceAndNeverRepeatsAWindowsCorrection) {
+        for (const int sign : {-1,1}) {
+            Feed f; f.Learn();
+            const double age=116+sign*16.68;
+            f.Hold(5,age);
+            f.policy.AfterRecovery(f.i.sourceSequence,1,f.i.sourceSequence+2);
+            ++f.i.sourceSequence;
+            f.Hold(160,age,true);
+            ++f.s.counts.held;
+            f.Hold(120,age,true);
+            f.Hold(340,116,true);
+            Assert::IsTrue(f.policy.Baseline()==116 && !f.policy.PreparingDrop());
+            f.Hold(6,age);
+            Assert::IsTrue(int(f.Step(age,true).action)==-sign);
+            ++f.s.counts.discarded;
+            Assert::IsFalse(f.Recheck());
+            f.Hold(480,116,true);
+        }
+    }
+    TEST_METHOD(RecoveryRejectsChangedContextIncompleteGapAndUnverifiedAction) {
+        for (int fault=0; fault<=13; ++fault) {
+            Feed f; f.Learn();
+            const auto before=f.i.sourceSequence;
+            f.policy.AfterRecovery(before,1,before+2);
+            ++f.i.sourceSequence;
+            switch(fault) {
+            case 0: ++f.i.sourceSequence; break;
+            case 1: ++f.ctx.monitor; break;
+            case 2: ++f.ctx.format; break;
+            case 3: ++f.ctx.generation; ++f.s.frame.generation; break;
+            case 4: ++f.ctx.chain; ++f.s.frame.chain; break;
+            case 5: ++f.ctx.viewport; ++f.s.frame.viewport; break;
+            case 6: ++f.ctx.revision; ++f.s.frame.revision; break;
+            case 7: ++f.i.presentationGeneration; ++f.s.frame.epoch; break;
+            case 8: ++f.i.desiredQueueDepth; ++f.i.queueDepth; break;
+            case 9: f.ctx.liveStart=++f.s.counts.cutoff; break;
+            case 10: f.SetRate(24); break;
+            case 11: f.i.presentationEvidence=AlphaPresentationEvidence::Unavailable; break;
+            case 12: ++f.i.generation; break;
+            case 13: f.i.enabled=false; break;
+            }
+            f.Hold(1,133,true);
+            Assert::IsTrue(!f.policy.Baseline() && !f.policy.PreparingDrop());
+        }
+        Feed f; f.Learn();
+        f.policy.AfterRecovery(f.i.sourceSequence,1,f.i.sourceSequence+3);
+        Assert::IsTrue(!f.policy.Baseline());
+        f.Learn();
+        f.Hold(6,133);
+        Assert::IsTrue(f.Step(133,true).action==AlphaCadenceAction::Drop);
+        f.policy.AfterRecovery(f.i.sourceSequence,1,f.i.sourceSequence+2);
+        ++f.i.sourceSequence;
+        f.Hold(600,133,true);
+        Assert::IsFalse(f.policy.PreparingDrop());
+    }
+    TEST_METHOD(StatsClearPreservesTargetButCancelsEvidenceWithoutArmingStartup) {
+        Feed f; f.Learn();
+        f.Hold(6,133);
+        f.s.counts.cutoff=f.ctx.now-50000;
+        f.Hold(160,133,true);
+        Assert::IsTrue(f.policy.Baseline()==116 && !f.policy.PreparingDrop());
+        f.Hold(80,133);
+        Assert::IsTrue(f.Step(133,true).action==AlphaCadenceAction::Drop);
+    }
     TEST_METHOD(ShortCompositionDetourDoesNotTurnExtraRefreshIntoANewReference) {
         Feed f; f.Learn(); f.Hold(80,118.48);
         ++f.s.counts.gaps; f.s.frame.mode=4; f.Hold(80,123.06,true);
