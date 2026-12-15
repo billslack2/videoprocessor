@@ -96,8 +96,16 @@ namespace Tests
             SetWindowLongPtrW(root, GWL_STYLE, style | WS_MINIMIZE);
             const auto monitor = MonitorFromWindow(root, MONITOR_DEFAULTTONULL);
             Assert::IsTrue(IsIconic(root) && monitor != nullptr && PreviewMonitor(child) == monitor);
-            SetWindowLongPtrW(root, GWL_STYLE, style);
-            Assert::IsTrue(PreviewMonitor(child) == nullptr);
+            // Clearing WS_MINIMIZE with SetWindowLongPtr does not restore an
+            // iconic window. Move this same child to another hidden host so
+            // the test never activates a real window on the user's desktop.
+            const HWND restored = CreateWindowExW(0, L"STATIC", L"", WS_POPUP,
+                10, 10, 300, 200, nullptr, nullptr, GetModuleHandle(nullptr), nullptr);
+            Assert::IsTrue(restored != nullptr);
+            Cleanup second{restored};
+            Assert::IsTrue(SetParent(child, restored) == root);
+            SetWindowPos(child, nullptr, -31000, -31000, 0, 0, SWP_NOZORDER | SWP_NOACTIVATE);
+            Assert::IsTrue(!IsIconic(restored) && PreviewMonitor(child) == nullptr);
         }
 
 		TEST_METHOD(PreviewVisibilityRequiresTheActualVpChild)
