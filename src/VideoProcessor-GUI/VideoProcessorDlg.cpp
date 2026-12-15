@@ -8613,11 +8613,12 @@ void CVideoProcessorDlg::OnRendererActionEvent(const char* event,
 
 bool CVideoProcessorDlg::CanContinueRefreshHandoff()
 {
+    if (m_wantToTerminate || m_fullscreenMonitorName.IsEmpty()) return false;
     const HWND preview = m_windowedVideoWindow.GetSafeHwnd();
     const auto previewMonitor = MonitorFromWindow(preview, MONITOR_DEFAULTTONULL);
     const auto monitors = DisplayMonitorInventory::Enumerate();
     const auto* target = DisplayMonitorInventory::Resolve(monitors, m_fullscreenMonitorName.GetString());
-    const bool separate = !m_fullscreenMonitorName.IsEmpty() && target && previewMonitor &&
+    const bool separate = target && previewMonitor &&
         previewMonitor != target->handle && !videoProcessorApp.OwnsDisplayTopology();
     const bool sameInput = m_captureDevice && m_desiredCaptureDevice.IsEqualObject(m_captureDevice) &&
         m_currentCaptureInputId == m_desiredCaptureInputId && m_captureDeviceVideoState &&
@@ -8634,6 +8635,8 @@ void CVideoProcessorDlg::RestorePendingRefresh()
     // The previous worker already released the swapchain. A close or input
     // change can still arrive before the new renderer is built.
     DebugLog::Log("VP refresh handoff cancelled: scheduling original display restore");
+    m_retiringRendererName = m_activeRendererName;
+    m_retiringRendererGeneration = m_rendererGeneration.load(std::memory_order_acquire);
     m_rendererRetirementPending = true;
     ++m_rendererRetirementToken;
     if (!m_rendererRetirementService.Retire(std::move(m_refreshHandoff),
@@ -9476,24 +9479,19 @@ void CVideoProcessorDlg::RenderStart()
 
 	i = m_rendererCombo.GetCurSel();
 
-	// No renderer picked yet, ignore
-	if (i < 0)
-		return;
-
-	RendererId* selectedRenderer =
+	RendererId* selectedRenderer = i < 0 ? nullptr :
 		reinterpret_cast<RendererId*>(m_rendererCombo.GetItemData(i));
-	if (!selectedRenderer)
-		return;
-
 #if defined(_WIN64)
     // A profile reload can redirect the target during RenderStart itself.
     if (m_refreshHandoff && (!selectedRenderer || selectedRenderer->backend != RendererBackend::LIBPLACEBO ||
+        !static_cast<LibplaceboPluginVideoRenderer&>(*m_refreshHandoff).UsesScenePlugin(m_sceneAwareTimingCorrection) ||
         !CanContinueRefreshHandoff()))
     {
         RestorePendingRefresh();
         return;
     }
 #endif
+	if (!selectedRenderer) return;
 	const CString previousRendererName = m_activeRendererName;
 	const bool previousRendererWasDirectShow = m_activeRendererIsDirectShow;
 	m_activeRendererName = selectedRenderer->name;
