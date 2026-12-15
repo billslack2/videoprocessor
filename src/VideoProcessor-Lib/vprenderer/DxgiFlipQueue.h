@@ -6,6 +6,7 @@
 #include <cmath>
 #include <atomic>
 #include <memory>
+#include <PresentationRates.h>
 
 // DXGI owns the FIFO of immutable submitted backbuffers. Only the render thread
 // touches the immediate context or submits. A slot is capacity, never a clock,
@@ -19,6 +20,34 @@ public:
     };
     using Lease = std::shared_ptr<Signal>;
 
+    // Only a successful timeout fallback can leave an unmatched signal.
+    // One subsequent signal belongs to that submitted frame. Never carry a
+    // balance across replacement, failure or a second bypass.
+    struct LateCredit
+    {
+        // A slow display can take longer than the watchdog on a healthy
+        // refresh. Only an actual, successful uncredited submission can
+        // owe a signal. Never start a loop of timeout -> repay -> timeout.
+        static bool Eligible(double sourceHz, double displayHz)
+        {
+            return PresentationConfig::MatchedCaptureRate(sourceHz, displayHz);
+        }
+        bool recovering = false;
+        bool owed = false;
+        void Submitted(bool reconcile, bool timeout, HRESULT result)
+        {
+            owed = reconcile && timeout && result == S_OK && !recovering;
+            recovering = false;
+        }
+        bool Consume(DWORD result)
+        {
+            if (!owed || result != WAIT_OBJECT_0) return false;
+            owed = false;
+            recovering = true;
+            return true;
+        }
+    };
+
     // Access under renderMutex except the published depth and eligibility bit. A waiter
     // retains only the signal (never the old swapchain or a backbuffer).
     void Reset()
@@ -26,6 +55,7 @@ public:
         eligible.store(false, std::memory_order_release);
         verifiedDepth.store(0, std::memory_order_release);
         signal.reset();
+        lateCredit = {};
         reserved = false;
         waitStart = 0;
         waitMs = creditMs = maxLeadMs = 0.0;
@@ -120,12 +150,31 @@ public:
         }
     }
 
-    HRESULT Present(IDXGISwapChain* chain)
+    // Only the interruptible, pre-dequeue loop can account for a late
+    // signal. Keep the original wait start and its existing timeout budget.
+    bool ReconcileLateCredit(const Lease& lease, DWORD result)
+    {
+        return Same(lease) && !reserved && lateCredit.Consume(result);
+    }
+
+    // Only after independently confirming an extra refresh. Never wait for
+    // another signal here or spend one assigned to a submitted fallback.
+    bool TryRetireSpare()
+    {
+        auto pending = Pending();
+        return pending && !lateCredit.owed && Wait(pending, 0) == WAIT_OBJECT_0;
+    }
+
+    HRESULT Present(IDXGISwapChain* chain, bool reconcileLateCredit = false)
     {
         const bool async = HasCredit();
+        const bool timedOut = reserved && TimedOut();
         reserved = false;
         eligible.store(false, std::memory_order_release);
-        if (!chain) return E_POINTER;
+        if (!chain) {
+            lateCredit = {};
+            return E_POINTER;
+        }
         HRESULT hr = chain->Present(1, async ? DXGI_PRESENT_DO_NOT_WAIT : 0);
         // A rejected nonblocking call did not transfer ownership. Finish the
         // SAME backbuffer once, without rendering a duplicate or losing its ID.
@@ -133,6 +182,7 @@ public:
             ++busyRetries;
             hr = chain->Present(1, 0);
         }
+        lateCredit.Submitted(reconcileLateCredit && Active(), timedOut, hr);
         return hr;
     }
 
@@ -160,6 +210,7 @@ public:
     uint64_t waitFailures = 0, busyRetries = 0;
 private:
     Lease signal;
+    LateCredit lateCredit;
     std::atomic<UINT> verifiedDepth{0};
     std::atomic_bool eligible{false};
     bool reserved = false, bypass = false;

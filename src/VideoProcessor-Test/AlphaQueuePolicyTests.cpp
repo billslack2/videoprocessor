@@ -2,12 +2,18 @@
 #include "CppUnitTest.h"
 
 #include <vprenderer/AlphaQueuePolicy.h>
+#include <vprenderer/PlaybackPreparation.h>
+#include <PresentationRates.h>
+#include <vprenderer/DxgiFlipQueue.h>
+#include <vprenderer/D3D11PlanarStage.h>
 #include <vprenderer/AlphaRecoveryHistory.h>
 #include <vprenderer/DisplayVsyncClock.h>
 #include <vprenderer/AlphaConversionTimingWindow.h>
 
 #include <limits>
 #include <deque>
+
+#pragma comment(lib,"d3d11.lib")
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -16,6 +22,287 @@ namespace Tests
 	TEST_CLASS(AlphaQueuePolicyTests)
 	{
 	public:
+        TEST_METHOD(SceneRepeatAllowsReadyPreviewOnlyForItsOwnContinuousSurplus)
+        {
+            const AlphaQueuePolicy::RepeatPreview trial{1,92916,10,11,4};
+            auto p=trial;
+            for (uint64_t n=92916;n<93216;++n)
+                Assert::IsTrue(p.Accept(1,n,10,11,4,6,true));
+            Assert::IsFalse(p.Accept(1,93216,10,11,4,5,true));
+            Assert::IsFalse(p.Accept(1,93217,10,11,4,6,true));
+            for (unsigned i=0;i<7;++i) {
+                p=trial;
+                Assert::IsFalse(p.Accept(i==0?2:1,i==1?92917:92916,i==2?12:10,
+                    i==3?12:11,i==4?3:4,i==5?7:6,i!=6));
+                Assert::IsFalse(p.Accept(1,92916,10,11,4,6,true));
+            }
+        }
+
+        TEST_METHOD(DefaultPlaybackPreparationUsesWorkerAndSettlesToConfiguredReserve)
+        {
+            const auto p=PlaybackPreparation::Read([](const char*) { return '\0'; });
+            Assert::IsTrue(p.asyncUpload && p.settleQueue && p.cropHandoff);
+            const auto stock=AlphaQueuePolicy::StartupStock(4,4,3,8);
+            Assert::AreEqual(size_t(7),stock);
+            Assert::AreEqual(size_t(5),AlphaQueuePolicy::AdmissionDepth(4,8,3,p.settleQueue));
+        }
+
+        TEST_METHOD(RecoveryMarginCannotEnableMatchedOutputPolicies)
+        {
+            const double ntsc=60000.0/1001;
+            Assert::IsTrue(AlphaQueuePolicy::MatchedFlipSlot(true,true,ntsc,60.0));
+            Assert::IsFalse(PresentationConfig::MatchedSourceRate(ntsc,60.0));
+            Assert::IsFalse(PresentationConfig::SameCaptureMode(ntsc,60.0,60.0));
+        }
+
+        TEST_METHOD(PlaybackPreparationOnlyReadsSupportedOptOuts)
+        {
+            for (unsigned flags=0; flags<8; ++flags) {
+                const auto p=PlaybackPreparation::Read([flags](const char* name) {
+                    if (!strcmp(name,"VP_ASYNC_PLANAR_UPLOAD")) return flags & 1 ? '0' : '1';
+                    if (!strcmp(name,"VP_TRIAL_QUEUE_SETTLE")) return flags & 2 ? '0' : '1';
+                    if (!strcmp(name,"VP_TRIAL_CROP_HANDOFF")) return flags & 4 ? '0' : '1';
+                    Assert::Fail(L"Unexpected playback switch");
+                    return char(0);
+                });
+                Assert::IsTrue(p.asyncUpload == !(flags & 1));
+                Assert::IsTrue(p.settleQueue == !(flags & 3));
+                Assert::IsTrue(p.cropHandoff == !(flags & 4));
+            }
+        }
+
+        TEST_METHOD(PlanarDrawRetryIsSingleUseAndRequiresTheExactCurrentPayload)
+        {
+            using Stage=D3D11PlanarStage;
+            const auto data=std::make_shared<std::array<uint8_t,256>>();
+            const Stage::Source head{1,10,data,data->data(),data->size()};
+            const Stage::Source next{1,11,data,data->data(),data->size()};
+            unsigned offers=0;
+            const auto offer=[&](const Stage::Source& src) { ++offers; return src.Same(next); };
+            Stage::Retry retry{head,next};
+            Assert::IsTrue(retry.Consume(head,offer));
+            Assert::IsFalse(retry.Consume(head,offer));
+            for (int i=0;i<7;++i) {
+                auto current=head;
+                Stage::Retry invalid{head,next};
+                if (i==0) ++current.generation;
+                if (i==1) ++current.sequence;
+                if (i==2) current.owner=std::make_shared<int>(7);
+                if (i==3) ++current.pixels;
+                if (i==4) --current.bytes;
+                if (i==5) ++invalid.next.generation;
+                if (i==6) ++invalid.next.sequence;
+                Assert::IsFalse(invalid.Consume(current,offer));
+                Assert::IsFalse(invalid.Consume(head,offer));
+            }
+            Assert::IsTrue(offers==1);
+        }
+
+        TEST_METHOD(PlanarRetryStopsOnMissingOrRejectedInput)
+        {
+            using Stage=D3D11PlanarStage;
+            Stage stage;
+            const auto data=std::make_shared<std::array<uint8_t,64>>();
+            const Stage::Source head{1,10,data,data->data(),data->size()};
+            const Stage::Source next{1,11,data,data->data(),data->size()};
+            Assert::IsTrue(stage.Advance({}, {},false));
+            Assert::IsFalse(stage.Advance({}, {},true));
+            Assert::IsTrue(stage.Advance(head, {},false));
+            Assert::IsFalse(stage.Advance(head, {},true));
+            Assert::IsFalse(stage.Advance(head,next,false)); // no live device
+            Assert::IsTrue(stage.stats.missingHead==2 && stage.stats.missingNext==2);
+            Assert::IsTrue(stage.stats.offered==0 && stage.stats.retries==2);
+        }
+
+        TEST_METHOD(PlanarWorkerIssuesExactSourceAndHandsOffOnceWithOrderedTiming)
+        {
+            using Stage=D3D11PlanarStage;
+            Microsoft::WRL::ComPtr<ID3D11Device> device;
+            Assert::IsTrue(SUCCEEDED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,
+                nullptr,0,D3D11_SDK_VERSION,device.GetAddressOf(),nullptr,nullptr)));
+            Stage stage;
+            Assert::IsTrue(stage.Start(device.Get(),16,8,8));
+            const auto data=std::make_shared<std::array<uint8_t,512>>();
+            const Stage::Source first{2,90,data,data->data(),data->size()};
+            const Stage::Source head{2,91,data,data->data(),data->size()};
+            const Stage::Source next{2,92,data,data->data(),data->size()};
+            Assert::IsFalse(stage.Advance(first,head,false));
+            Assert::IsFalse(stage.Advance(first,head,true));
+            Assert::IsTrue(stage.stats.offered==1);
+            const auto issue=[&](const Stage::Source& src) {
+                const auto deadline=GetTickCount64()+2000;
+                while (!stage.Issue(src)) {
+                    Assert::IsTrue(GetTickCount64()<deadline);
+                    Sleep(1); // test harness only
+                }
+                const auto t=stage.Describe(src);
+                Assert::IsTrue(t.offer>0 && t.offer<=t.wake && t.wake<=t.ready && t.ready<=t.issue);
+                return t.pass;
+            };
+            Assert::AreEqual("early",issue(head));
+            Stage::Retry retry{head,next};
+            stage.FinishHandoff(head,retry);
+            stage.FinishHandoff(head,retry);
+            Assert::IsTrue(stage.Resident(head) && !stage.Resident(next));
+            Assert::IsTrue(stage.stats.lateAttempts==1 && stage.stats.lateOffers==1);
+            // The next staging write cannot replace the resident GPU planes.
+            const auto y=stage.Plane(0), uv=stage.Plane(1);
+            Assert::IsTrue(stage.Matches(16,8,8) && !stage.Matches(16,8,4));
+            for (int i=0;i<5;++i) {
+                auto other=head;
+                if (i==0) ++other.generation;
+                if (i==1) ++other.sequence;
+                if (i==2) other.owner=std::make_shared<int>(1);
+                if (i==3) ++other.pixels;
+                if (i==4) --other.bytes;
+                Assert::IsFalse(stage.Resident(other));
+            }
+            Assert::IsTrue(stage.Resident(head) && stage.Plane(0)==y && stage.Plane(1)==uv);
+            Assert::IsTrue(stage.stats.copied==1);
+            Assert::AreEqual("draw",issue(next));
+            Assert::IsFalse(stage.Resident(head));
+            Assert::IsTrue(stage.stats.copied==2 && stage.stats.stale==0 && stage.stats.offered==2);
+            stage.Stop();
+            Assert::IsFalse(stage.Resident(next));
+            Assert::IsTrue(stage.Describe(next).offer==0);
+        }
+
+        TEST_METHOD(PlanarDropUsesPreparedReplacementThenStagesTheFollowingSource)
+        {
+            using Stage=D3D11PlanarStage;
+            Microsoft::WRL::ComPtr<ID3D11Device> device;
+            Assert::IsTrue(SUCCEEDED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,
+                nullptr,0,D3D11_SDK_VERSION,device.GetAddressOf(),nullptr,nullptr)));
+            for (int chroma:{4,8}) {
+                Stage stage;
+                Assert::IsTrue(stage.Start(device.Get(),16,8,chroma));
+                auto make=[&](uint64_t seq) {
+                    auto data=std::make_shared<std::array<uint8_t,512>>();
+                    data->fill(static_cast<uint8_t>(seq));
+                    return Stage::Source{2,seq,data,data->data(),size_t(32*(8+chroma))};
+                };
+                const auto wait=[&](const Stage::Source& src) {
+                    const auto deadline=GetTickCount64()+2000;
+                    while (!stage.Ready(src)) {
+                        Assert::IsTrue(GetTickCount64()<deadline);
+                        Sleep(1); // only in the test
+                    }
+                };
+                const auto prior=make(832), head=make(833), next=make(834), following=make(835);
+                Assert::IsFalse(stage.Advance(prior,head,true));
+                wait(head);
+                Assert::IsFalse(stage.Ready(next));
+                Assert::IsFalse(stage.AdvanceWhileWaiting(head,following));
+                auto reset=next; ++reset.generation;
+                Assert::IsFalse(stage.AdvanceWhileWaiting(head,reset));
+                Assert::IsFalse(stage.AdvanceWhileWaiting(make(833),next));
+                Assert::IsTrue(stage.Ready(head) && !stage.Resident(head));
+                Assert::IsTrue(stage.AdvanceWhileWaiting(head,next));
+                Assert::IsFalse(stage.AdvanceWhileWaiting(head,next));
+                wait(next);
+                Assert::IsFalse(stage.Advance(head,next,true));
+                Assert::IsTrue(stage.Resident(head) && !stage.Resident(next));
+                Assert::IsTrue(stage.Ready(next) && !stage.Ready(make(834)) && !stage.Ready(reset));
+                // Retire 833. Reuse the same presentation credit for 834.
+                Assert::IsFalse(stage.Advance(next,following,false));
+                Assert::IsTrue(stage.Resident(next) && !stage.Ready(head));
+                Assert::AreEqual("ahead",stage.Describe(next).pass);
+                wait(following);
+                Assert::IsTrue(stage.Issue(following));
+                Assert::IsTrue(stage.stats.aheadOffers==1 && stage.stats.offered==3 &&
+                    stage.stats.copied==3 && !stage.stats.stale);
+                stage.Stop();
+                Assert::IsFalse(stage.Ready(following));
+            }
+        }
+
+        TEST_METHOD(PlanarDirectFallbackHandsOffOnlyItsOwnCompletedJob)
+        {
+            using Stage=D3D11PlanarStage;
+            Microsoft::WRL::ComPtr<ID3D11Device> device;
+            Assert::IsTrue(SUCCEEDED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,
+                nullptr,0,D3D11_SDK_VERSION,device.GetAddressOf(),nullptr,nullptr)));
+            Stage stage;
+            Assert::IsTrue(stage.Start(device.Get(),16,8,8));
+            const auto data=std::make_shared<std::array<uint8_t,512>>();
+            const Stage::Source first{4,89,data,data->data(),data->size()};
+            const Stage::Source head{4,90,data,data->data(),data->size()};
+            const Stage::Source next{4,91,data,data->data(),data->size()};
+            const Stage::Source after{4,92,data,data->data(),data->size()};
+            const auto wait=[&](const Stage::Source& src) {
+                const auto deadline=GetTickCount64()+2000;
+                while (!stage.Ready(src)) {
+                    Assert::IsTrue(GetTickCount64()<deadline);
+                    Sleep(1);
+                }
+            };
+            stage.Advance(first,head,false);
+            wait(head);
+            Stage::Retry wrong{head,after};
+            stage.FinishFallback(head,wrong);
+            Assert::IsTrue(stage.Ready(head) && !stage.Ready(next));
+            Stage::Retry retry{head,next};
+            stage.FinishFallback(next,retry);
+            stage.FinishFallback(head,retry);
+            wait(next);
+            stage.FinishFallback(head,retry);
+            Assert::IsTrue(stage.Ready(next) && !stage.Ready(head));
+            Assert::IsTrue(stage.stats.fallbackOffers==1 && stage.stats.stale==1 && !stage.stats.copied);
+            // A cancelled repeat exposes a real head at the same display slot.
+            Assert::IsFalse(stage.Advance({}, {},true));
+            Assert::IsFalse(stage.Advance(next,after,true));
+            Assert::IsTrue(stage.Resident(next));
+            Assert::AreEqual("fallback",stage.Describe(next).pass);
+            wait(after);
+            Assert::IsTrue(stage.Issue(after) && stage.stats.copied==2 && stage.stats.offered==3);
+        }
+
+        TEST_METHOD(PlanarMapSkipsBusyPairAndRotatesFromTheSuccessfulOne)
+        {
+            using Stage=D3D11PlanarStage;
+            size_t cursor=Stage::PoolSize-1;
+            size_t probes=0;
+            HRESULT hr=Stage::MapAvailable(cursor,[&](size_t i) {
+                ++probes;
+                return i==0 ? S_OK : DXGI_ERROR_WAS_STILL_DRAWING;
+            });
+            Assert::IsTrue(hr==S_OK && cursor==1 && probes==2);
+            hr=Stage::MapAvailable(cursor,[&](size_t i) {
+                ++probes;
+                return i==1 ? S_OK : E_FAIL;
+            });
+            Assert::IsTrue(hr==S_OK && cursor==2 && probes==3);
+        }
+
+        TEST_METHOD(PlanarMapAllBusyHasOneBoundedPassAndCanRecoverAfterCredit)
+        {
+            using Stage=D3D11PlanarStage;
+            size_t cursor=1;
+            unsigned visited=0;
+            auto hr=Stage::MapAvailable(cursor,[&](size_t index) {
+                const unsigned bit=1u<<index;
+                Assert::IsTrue((visited&bit)==0);
+                visited|=bit;
+                return DXGI_ERROR_WAS_STILL_DRAWING;
+            });
+            Assert::IsTrue(hr==DXGI_ERROR_WAS_STILL_DRAWING && cursor==1);
+            Assert::IsTrue(visited==(1u<<Stage::PoolSize)-1);
+            hr=Stage::MapAvailable(cursor,[](size_t i) {
+                return i==1 ? S_OK : E_FAIL;
+            });
+            Assert::IsTrue(hr==S_OK && cursor==2);
+        }
+
+        TEST_METHOD(PlanarMapStopsImmediatelyOnDeviceFailure)
+        {
+            size_t cursor=0, probes=0;
+            auto hr=D3D11PlanarStage::MapAvailable(cursor,[&](size_t) {
+                ++probes;
+                return probes==1 ? DXGI_ERROR_WAS_STILL_DRAWING : DXGI_ERROR_DEVICE_REMOVED;
+            });
+            Assert::IsTrue(hr==DXGI_ERROR_DEVICE_REMOVED && probes==2 && cursor==0);
+        }
+
 		TEST_METHOD(ConversionTimingWindowReportsWorkerCostAndExpiresOldFrames)
 		{
 			AlphaConversionTimingWindow timing;
@@ -375,6 +662,277 @@ namespace Tests
 			Assert::AreEqual<int64_t>(0,clock.DeadlineNs(2,2,66677,0,1070000000,60,0,false));
 		}
 
+        TEST_METHOD(AdmissionSettlementAndRecoveryRespectTheSameHardwareCapacity)
+        {
+            using namespace AlphaQueuePolicy;
+            for (size_t reserve=1;reserve<=10;++reserve)
+            for (size_t slots=0;slots<=8;++slots)
+            for (size_t capacity=1;capacity<=16;++capacity) {
+                const bool fits = reserve>=2 && slots>=2 && reserve+slots<=capacity;
+                Assert::IsTrue(CanMaintainReserve(reserve,slots,capacity)==fits);
+                Assert::AreEqual(reserve+size_t(fits),AdmissionDepth(reserve,capacity,slots,true));
+                ReserveSettlement settlement;
+                settlement.Begin(reserve,slots,capacity);
+                Assert::IsTrue(bool(settlement.remaining)==fits);
+                Assert::AreEqual<size_t>(fits ? 1 : 2,RecoveryWithReserve(2,reserve+2,reserve,capacity,slots));
+                Assert::IsTrue(FreshStartEligible(reserve,reserve,slots,capacity,reserve,60,true)==
+                    (fits && slots==3));
+            }
+            Assert::IsFalse(CanMaintainReserve((std::numeric_limits<size_t>::max)(),3,8));
+        }
+
+        TEST_METHOD(PreviewRestoreSettlesOnceOnlyAfterPersistentExcessAtNormalCadence)
+        {
+            for (double hz : {23.976,24.0,25.0,29.97,30.0,50.0,59.94,60.0,120.0}) {
+                const auto period = 1000.0 / hz;
+                AlphaQueuePolicy::ReserveSettlement s;
+                s.BeginPreviewRestore(4,8);
+                for (double cycle : {0.1,2.0,1.0,1.0,1.0,2.0})
+                    Assert::AreEqual<size_t>(0,s.ObservePreview(4,5,6,period*cycle,period));
+                for (int i=0;i<3;++i)
+                    Assert::AreEqual<size_t>(0,s.ObservePreview(4,5,6,period,period));
+                Assert::AreEqual<size_t>(2,s.ObservePreview(4,5,6,period,period));
+                for (int i=0;i<30;++i)
+                    Assert::AreEqual<size_t>(0,s.ObservePreview(4,5,6,period,period));
+                s.BeginPreviewRestore(4,8);
+                for (int i=0;i<4;++i)
+                    Assert::AreEqual<size_t>(0,s.ObservePreview(4,3,4,period,period));
+                Assert::AreEqual<unsigned>(0,s.remaining);
+                s.BeginPreviewRestore(4,8);
+                for (int i=0;i<24;++i)
+                    Assert::AreEqual<size_t>(0,s.ObservePreview(4,5,5,period,period));
+                Assert::AreEqual<unsigned>(0,s.remaining);
+                s.BeginPreviewRestore(4,8);
+                Assert::AreEqual<size_t>(0,s.ObservePreview(5,6,7,period,period));
+                Assert::AreEqual<unsigned>(0,s.remaining);
+                s.BeginPreviewRestore(4,4);
+                Assert::AreEqual<unsigned>(0,s.remaining);
+                s.BeginPreviewRestore(1,8);
+                Assert::AreEqual<unsigned>(0,s.remaining);
+                s.Begin(4,3,8);
+                Assert::IsFalse(s.previewRestore);
+            }
+        }
+
+        TEST_METHOD(LateSlotSettlementRequiresMatchedOutputAndPersistentSurplus)
+        {
+            using Credit = DxgiFlipQueue::LateCredit;
+            for (double hz : {23.976,29.97,59.94})
+                Assert::IsFalse(Credit::Eligible(hz,std::round(hz)));
+            Assert::IsFalse(Credit::Eligible(0,0));
+            for (double hz : {10.0,23.976,24.0,25.0,29.97,30.0,48.0,50.0,59.94,60.0,100.0,120.0,240.0}) {
+                Credit credit;
+                credit.Submitted(Credit::Eligible(hz,hz),true,S_OK);
+                AlphaQueuePolicy::ReserveSettlement reserve;
+                Assert::IsTrue(credit.Consume(WAIT_OBJECT_0));
+                reserve.Begin(4,3,8);
+                Assert::IsFalse(credit.Consume(WAIT_OBJECT_0));
+                for (int i=0;i<3;++i) Assert::AreEqual<size_t>(0,reserve.Observe(4,5,5,true));
+                Assert::AreEqual<size_t>(1,reserve.Observe(4,5,5,true));
+                Assert::AreEqual<unsigned>(0,reserve.remaining);
+            }
+        }
+
+        TEST_METHOD(OrdinarySlowRefreshDoesNotChainTimeoutRecoveriesOrDropAHealthySource)
+        {
+            for (double hz : {23.976,24.0,25.0,29.97,30.0,48.0,50.0,59.94,60.0}) {
+                DxgiFlipQueue::LateCredit credit;
+                const bool matched=credit.Eligible(hz,hz);
+                credit.Submitted(matched,true,S_OK);
+                Assert::IsTrue(credit.Consume(WAIT_OBJECT_0));
+                // A second watchdog fallback instead of the next slot
+                // must restore conventional admission, even if successful.
+                credit.Submitted(matched,true,S_OK);
+                Assert::IsFalse(credit.Consume(WAIT_OBJECT_0));
+                credit.Submitted(matched,false,S_OK);
+                Assert::IsFalse(credit.Consume(WAIT_OBJECT_0));
+                credit.Submitted(matched,true,S_OK);
+                Assert::IsTrue(credit.Consume(WAIT_OBJECT_0));
+                AlphaQueuePolicy::ReserveSettlement reserve;
+                reserve.Begin(4,3,8);
+                for (int i=0;i<24;++i) Assert::AreEqual<size_t>(0,reserve.Observe(4,4,5,true));
+                Assert::AreEqual<unsigned>(0,reserve.remaining);
+            }
+        }
+
+        TEST_METHOD(TimeoutAccountsOnlyOneSuccessfulUncreditedSubmission)
+        {
+            DxgiFlipQueue::LateCredit credit;
+            for (bool trial : {false,true}) for (bool timeout : {false,true})
+                for (HRESULT result : {HRESULT(S_OK), HRESULT(DXGI_STATUS_OCCLUDED), HRESULT(E_FAIL)}) {
+                    credit.Submitted(trial,timeout,result);
+                    Assert::IsFalse(credit.Consume(WAIT_TIMEOUT));
+                    Assert::IsFalse(credit.Consume(WAIT_FAILED));
+                    Assert::IsTrue(credit.Consume(WAIT_OBJECT_0)==(trial && timeout && result==S_OK));
+                    Assert::IsFalse(credit.Consume(WAIT_OBJECT_0));
+                }
+            credit={};
+            credit.Submitted(true,true,S_OK);
+            credit.Submitted(true,true,S_OK);
+            Assert::IsTrue(credit.Consume(WAIT_OBJECT_0));
+            Assert::IsFalse(credit.Consume(WAIT_OBJECT_0));
+            credit.Submitted(true,true,S_OK);
+            credit={};
+            Assert::IsFalse(credit.Consume(WAIT_OBJECT_0));
+        }
+
+        TEST_METHOD(MatchedSourceAdmissionLeavesConfiguredFutureReserve)
+        {
+            using namespace AlphaQueuePolicy;
+            Assert::AreEqual<size_t>(4,AdmissionDepth(4,8,3,false));
+            Assert::AreEqual<size_t>(1,AdmissionDepth(1,8,3,true));
+            Assert::AreEqual<size_t>(4,AdmissionDepth(4,6,3,true));
+            Assert::AreEqual<size_t>(4,AdmissionDepth(4,8,1,true));
+            for (size_t slots : {2u,3u,4u}) {
+                const size_t threshold = AdmissionDepth(4,8,slots,true);
+                Assert::AreEqual<size_t>(5,threshold);
+                for (int epoch=0;epoch<5;++epoch) {
+                    size_t depth=StartupStock(4,4,slots,8);
+                    for (int burst=0; burst<8; ++burst)
+                        if (CanDequeuePrepared(depth,threshold,false,true,true,false)) --depth;
+                    Assert::AreEqual<size_t>(4,depth);
+                    for (int n=0; n<1000; ++n) {
+                        Assert::IsFalse(CanDequeuePrepared(depth,threshold,false,true,true,false));
+                        ++depth;
+                        Assert::IsTrue(CanDequeuePrepared(depth,threshold,false,true,true,false));
+                        --depth;
+                    }
+                }
+            }
+        }
+
+        TEST_METHOD(FreshStartPreservesLookaheadAndExplicitQueuePolicies)
+        {
+            using AlphaQueuePolicy::FreshStartEligible;
+            Assert::IsTrue(FreshStartEligible(4,4,3,8,4,60000.0/1001,true));
+            Assert::IsTrue(FreshStartEligible(4,4,3,7,4,60,true));
+            for (auto rate : {23.976,24.0,50.0,120.0})
+                Assert::IsFalse(FreshStartEligible(4,4,3,8,4,rate,true));
+            Assert::IsFalse(FreshStartEligible(4,4,3,8,4,60,false));
+            Assert::IsFalse(FreshStartEligible(4,5,3,8,4,60,true));
+            Assert::IsFalse(FreshStartEligible(4,4,2,8,4,60,true));
+            Assert::IsFalse(FreshStartEligible(4,4,3,8,5,60,true));
+            Assert::IsFalse(FreshStartEligible(4,4,3,6,4,60,true));
+        }
+
+        TEST_METHOD(ReprimeChangesOnlyFirstReleaseAndPreservesSteadyReserve)
+        {
+            using namespace AlphaQueuePolicy;
+            for (size_t reserve=2;reserve<=8;++reserve) {
+                const size_t cap=reserve+3;
+                for (bool reuse : {false,true}) {
+                    const auto start=FreshStartStock(reserve,reuse);
+                    Assert::IsTrue(start<=StartupStock(reserve,reserve,3,cap));
+                    Assert::AreEqual(reserve+(reuse?3u:2u),start);
+                    Assert::IsFalse(CanDequeue(start-1,start,true,true));
+                    Assert::IsTrue(CanDequeue(start,start,true,false));
+                    Assert::AreEqual(reserve+1,AdmissionDepth(reserve,cap,3,true));
+                }
+            }
+        }
+
+        TEST_METHOD(StartupRetiresOnlyAProvenStalePrefixBeforeFirstPreview)
+        {
+            struct Sample {
+                struct { uint64_t sourceFormatGeneration=3; } activePictureIdentity;
+                struct { bool gap=false; bool IsSourceDiscontinuity() const { return gap; } } frame;
+                uint64_t generation=4, sourceSequence=0;
+                bool cadenceRepeat=false, conversionFailed=false, converted=true;
+                int64_t callbackQpc=0;
+            };
+            std::deque<Sample> q;
+            const auto retire=[&](int64_t now) {
+                return AlphaQueuePolicy::StaleStartupPrefix(q,6,4,60,now,6000,true);
+            };
+            for (int n=1;n<=8;++n) {
+                q.emplace_back();
+                q.back().sourceSequence=n;
+                q.back().callbackQpc=n*100;
+                Assert::AreEqual(size_t(n>6?n-6:0),retire(n*100+1));
+            }
+            Assert::AreEqual(size_t(0),retire(901));
+            Assert::AreEqual(size_t(0),retire(799));
+            const auto original=q;
+            auto reject=[&]() { Assert::AreEqual(size_t(0),retire(801)); q=original; };
+            q[2].converted=false; reject();
+            q[1].sourceSequence++; reject();
+            q[1].conversionFailed=true; reject();
+            q[2].frame.gap=true; reject();
+            q[4].activePictureIdentity.sourceFormatGeneration++; reject();
+            q[6].generation++; reject();
+            q[7].cadenceRepeat=true; reject();
+            q[3].callbackQpc=399-60; reject();
+            for (int i=0;i<8;++i) q[i].callbackQpc=200+i*85;
+            Assert::AreEqual(size_t(0),retire(801));
+        }
+
+        TEST_METHOD(LateSignalObservationPreservesProvenReserveUnlessExcessIsPending)
+        {
+            AlphaQueuePolicy::ReserveSettlement s;
+            s.Begin(4,3,10);
+            Assert::IsFalse(s.BlocksObservedReserve(4));
+            Assert::IsTrue(s.BlocksObservedReserve(3));
+            Assert::IsTrue(s.Observe(4,5,5,true)==0);
+            Assert::IsTrue(s.BlocksObservedReserve(4));
+            Assert::IsTrue(s.Observe(4,4,5,true)==0);
+            Assert::IsFalse(s.BlocksObservedReserve(4));
+            s.BeginPreviewRestore(4,10);
+            Assert::IsTrue(s.BlocksObservedReserve(s.target));
+        }
+
+        TEST_METHOD(ReserveSettlementOnlyActsOnPersistentExcessOnce)
+        {
+            using namespace AlphaQueuePolicy;
+            ReserveSettlement s;
+            for (size_t after : {3u,4u,5u,6u}) {
+                s.Begin(4,3,8);
+                for (unsigned i=0; i<3; ++i)
+                    Assert::AreEqual<size_t>(0,s.Observe(4,after,after+1,true));
+                Assert::AreEqual<size_t>(after>4 ? after-4 : 0,s.Observe(4,after,after,true));
+                for (int i=0; i<120; ++i)
+                    Assert::AreEqual<size_t>(0,s.Observe(4,6,6,true));
+            }
+        }
+
+        TEST_METHOD(ReserveSettlementExpiresOnWobbleAndResetsOnNewTarget)
+        {
+            using namespace AlphaQueuePolicy;
+            ReserveSettlement s;
+            s.Begin(4,3,8);
+            for (int i=0; i<90; ++i)
+                Assert::AreEqual<size_t>(0,s.Observe(4,i<24 && i%3==1 ? 4 : 5,5,true));
+            Assert::AreEqual<unsigned>(0,s.remaining);
+            s.Begin(4,3,8);
+            for (int i=0; i<4; ++i)
+                Assert::AreEqual<size_t>(0,s.Observe(4,5,5,i!=2));
+            Assert::AreEqual<size_t>(0,s.Observe(3,5,5,true));
+            Assert::AreEqual<unsigned>(0,s.remaining);
+            s.Begin(4,3,8);
+            for (size_t depth : {6u,5u,6u})
+                Assert::AreEqual<size_t>(0,s.Observe(4,depth,depth,true));
+            Assert::AreEqual<size_t>(1,s.Observe(4,6,6,true));
+            s.Begin(4,3,6);
+            Assert::AreEqual<unsigned>(0,s.remaining);
+            s.Begin(1,3,8);
+            Assert::AreEqual<unsigned>(0,s.remaining);
+        }
+
+        TEST_METHOD(ReserveRecoveryProtectsOneSourceDuringDxgiRefill)
+        {
+            using namespace AlphaQueuePolicy;
+            // Recorded post-stall sizes and original stale-age / stall decisions.
+            Assert::AreEqual<size_t>(1,RecoveryWithReserve(2,8,4,8,3));
+            Assert::AreEqual<size_t>(1,RecoveryWithReserve(2,6,4,8,3));
+            Assert::AreEqual<size_t>(1,RecoveryWithReserve(1,5,4,8,3));
+            Assert::AreEqual<size_t>(0,RecoveryWithReserve(0,5,4,8,3));
+            Assert::AreEqual<size_t>(2,RecoveryWithReserve(2,6,4,6,3));
+            Assert::AreEqual<size_t>(2,RecoveryWithReserve(2,6,4,8,1));
+            for (size_t n=1;n<=16;++n) for (size_t retire=0;retire<=n;++retire) {
+                const auto keep=RecoveryWithReserve(retire,n,4,16,3);
+                Assert::IsTrue(keep<=retire && retire-keep<=1 && (!retire || keep));
+            }
+        }
+
 		TEST_METHOD(StartupStocksBothStagesOnceWithinHardCapacity)
 		{
 			using namespace AlphaQueuePolicy;
@@ -662,6 +1220,125 @@ namespace Tests
             }
         }
 
+        TEST_METHOD(OnlyVerifiedQueueEligibilityCanExplainAnExceededSlotBudget)
+        {
+            AlphaRecoveryHistory::Stages s{};
+            const double period=1000.0/59.941;
+            Assert::IsFalse(s.WithinBudgetWithoutQueueWait(17.1,period));
+            s.previewWait=11.419; s.eligibility=11.411; s.resume=0.007;
+            Assert::AreEqual(5.689,s.WithoutQueueWait(17.1),0.00001);
+            Assert::AreEqual(22.769,s.WithoutQueueWait(34.180),0.00001);
+            Assert::AreEqual(10.0,s.WithoutQueueWait(10.0),0.00001);
+            Assert::IsTrue(s.WithinBudgetWithoutQueueWait(17.1,period));
+            Assert::IsFalse(s.WithinBudgetWithoutQueueWait(34.180,period));
+            Assert::IsFalse(s.WithinBudgetWithoutQueueWait(15.0,period));
+            s.eligibility=0; s.resume=11.411;
+            Assert::IsFalse(s.WithinBudgetWithoutQueueWait(17.1,period));
+            s.eligibility=12.0;
+            Assert::IsFalse(s.WithinBudgetWithoutQueueWait(17.1,period));
+        }
+
+        TEST_METHOD(SubmitGapHistoryDoesNotRequireSoftwarePacing)
+        {
+            const double period = 1000.0 / 59.941;
+            using History = AlphaRecoveryHistory;
+            Assert::IsTrue(History::TraceSubmitGap(31.079, period, false, true, false, false));
+            Assert::IsFalse(History::TraceSubmitGap(1.5 * period, period, false, true, false, false));
+            Assert::IsFalse(History::TraceSubmitGap(41.71, period, false, false, false, false));
+            Assert::IsFalse(History::TraceSubmitGap(33.37, period, false, true, true, false));
+            Assert::IsFalse(History::TraceSubmitGap(33.37, period, false, true, false, true));
+            Assert::IsFalse(History::TraceSubmitGap(33.37, 0.0, true, true, false, false));
+            Assert::IsTrue(History::TraceSubmitGap(33.37, period, true, false, false, true));
+        }
+
+        TEST_METHOD(IncidentStagesSurviveLateGpuTimingAndQueueRecovery)
+        {
+            AlphaRecoveryHistory history;
+            AlphaRecoveryHistory::Row row{};
+            row.generation=1; row.epoch=3; row.serial=14575; row.source=14575;
+            row.selectedSource=14575; row.qpcHz=10000000;
+            row.gap=55.707; row.credit=21.014; row.work=34.484;
+            row.stages.render=0.417; row.stages.previewWait=0.001;
+            row.stages.transferFallback=true;
+            row.submitQpc=4327892851258;
+            row.readyQpc=row.submitQpc-343680;
+            row.swapEndQpc=row.submitQpc+1160;
+            size_t emitted=0;
+            auto check=[&](const AlphaRecoveryHistory::Row& saved) {
+                ++emitted;
+                Assert::IsTrue(saved.serial==14575 && saved.selectedSource==14575);
+                Assert::AreEqual("stale_age",saved.reason);
+                Assert::AreEqual(0.417,saved.stages.render,0.00001);
+                Assert::IsTrue(saved.stages.transferFallback && !saved.stages.transferHit);
+                Assert::AreEqual(-1.0,saved.stages.preparation,0.00001);
+                Assert::AreEqual(3.591,saved.gpu,0.00001);
+                Assert::AreEqual(saved.work,
+                    (saved.swapEndQpc-saved.readyQpc)*1000.0/saved.qpcHz,0.00001);
+            };
+            history.Push(row,check);
+            Assert::IsTrue(history.Mark(1,14575,3000,"slot_bypass",false));
+            Assert::IsTrue(history.Mark(1,14575,3000,"stale_age",true));
+            history.Resolve(1,14575,14575,3.591,0.825);
+            history.Resolve(2,14575,14575,99,99);
+            Assert::IsTrue(emitted==0);
+            history.Flush(check);
+            history.Flush(check);
+            Assert::IsTrue(emitted==1);
+        }
+
+        TEST_METHOD(MatchedRecoveryDoesNotDependOnCaptureWinningTheQueueLock)
+        {
+            // Dec 12, 13:46:43. Source 48242 was ready, with six older
+            // intervals of steady progress. Replay both capture orderings.
+            const double gaps[] = {17.013,16.459,17.830,15.535,16.882,16.001,18.700};
+            const double ages[] = {93.062,93.055,93.420,93.103,93.065,93.140,93.263};
+            const double period = 1000.0 / 59.941054;
+            const double threshold = AlphaQueuePolicy::StaleBacklogAgeThresholdMs(59.941054,4);
+            AlphaRecoveryHistory history;
+            AlphaRecoveryHistory::Row row{};
+            row.generation=1; row.epoch=3; row.depth=6;
+            for (size_t i=0; i<7; ++i) {
+                row.serial=row.source=48235+i;
+                row.oldest=ages[i]; row.gap=gaps[i];
+                history.Push(row, [](const auto&) {});
+            }
+            auto keep = [&](size_t depth, double age, double cycle, double matchedThreshold) {
+                return history.CanKeepReadyHead(1,3,row.serial,row.source+1,depth,4,8,
+                    age,period,cycle,matchedThreshold);
+            };
+            Assert::IsTrue(keep(6,100.048,6.783,threshold));
+            Assert::IsTrue(keep(7,100.048,6.783,threshold));
+            Assert::IsFalse(keep(6,100.048,6.783,0));
+            Assert::IsFalse(keep(6,100.048,period,threshold));
+            Assert::IsFalse(keep(6,103.0,6.783,threshold));
+            Assert::IsFalse(keep(8,100.048,6.783,threshold));
+            Assert::IsFalse(history.CanKeepReadyHead(1,3,48241,48242,6,4,7,100.048,period,6.783,threshold));
+            Assert::IsFalse(history.CanKeepReadyHead(1,4,48241,48242,6,4,8,100.048,period,6.783,threshold));
+
+            // The next head must earn its own keep. A slow or growing FIFO
+            // must still drain even when the age is close to the boundary.
+            ++row.serial; ++row.source;
+            row.oldest=99.4; row.gap=period;
+            history.Push(row, [](const auto&) {});
+            Assert::IsFalse(keep(6,100.2,6.0,threshold));
+        }
+
+        TEST_METHOD(MatchedRecoveryStillTrimsTheRecordedSlowPresent)
+        {
+            // Dec 12, 13:52:18. A 19.294 ms Present left source 68313 stale.
+            const double gaps[] = {16.980,17.183,16.165,17.318,16.799,16.118,22.773};
+            const double ages[] = {76.707,77.052,76.684,76.757,76.654,76.776,82.098};
+            AlphaRecoveryHistory history;
+            for (size_t i=0; i<7; ++i) {
+                AlphaRecoveryHistory::Row row{};
+                row.generation=1; row.epoch=3; row.depth=5;
+                row.serial=68305+i; row.source=68306+i;
+                row.oldest=ages[i]; row.gap=gaps[i];
+                history.Push(row, [](const auto&) {});
+            }
+            Assert::IsFalse(history.CanKeepReadyHead(1,3,68311,68313,7,4,8,107.617,16.683,25.516,100));
+        }
+
         TEST_METHOD(ReadyHeadSurvivesLiveTv134430WithoutDelayingSubmissions)
         {
             using namespace AlphaQueuePolicy;
@@ -824,6 +1501,26 @@ namespace Tests
             Assert::IsTrue(AlphaQueuePolicy::ShouldRecoverBacklog(6, 5, 210.0,
                 AlphaQueuePolicy::RenderStallThresholdMs(hz), hz));
             Assert::IsFalse(AlphaQueuePolicy::ShouldRecoverBacklog(5, 5, 1000.0, 1000.0, hz));
+        }
+
+        TEST_METHOD(StartupUsesMoviePeriodBeforeFirstCaptureMeasurement)
+        {
+            using namespace AlphaQueuePolicy;
+            struct Entry { bool cadenceRepeat=false; };
+            const std::deque<Entry> queue(5);
+            const auto age=[](const Entry&){ return 173.713; };
+            const double film=24000.0/1001.0;
+            const double rate=BacklogSourceRate(0,film,true);
+            Assert::AreEqual(208.542,StaleBacklogAgeThresholdMs(rate,4),0.001);
+            // Epson cold start, source 3. A 60 Hz fallback discarded source 4.
+            Assert::AreEqual<size_t>(0,RecoveryDropCount(queue,4,16.980,rate,age));
+            Assert::AreEqual<size_t>(1,RecoveryDropCount(queue,4,16.980,60.0,age));
+            Assert::AreEqual<size_t>(1,RecoveryDropCount(queue,4,90.0,rate,age));
+            Assert::AreEqual<size_t>(1,RecoveryDropCount(queue,4,16.980,rate,
+                [](const Entry&){return 209.0;}));
+            Assert::AreEqual(23.9764,BacklogSourceRate(23.9764,film,true),0.00001);
+            Assert::AreEqual(0.0,BacklogSourceRate(0,film,false),0.00001);
+            Assert::AreEqual(0.0,BacklogSourceRate(0,0,true),0.00001);
         }
 
         TEST_METHOD(StaleAgeAccountsForReserveAtAllSourceRates)

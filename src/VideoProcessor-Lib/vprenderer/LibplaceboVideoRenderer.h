@@ -1,7 +1,9 @@
 struct AnalysisDiagnosticRecordV1;
 #pragma once
 #include <PlaybackCounters.h>
+#include <vprenderer/AlphaQueuePolicy.h>
 #include "PreparedPictureEvidence.h"
+#include "PreparedCropHandoff.h"
 #include "PreparedOutwardWindow.h"
 
 #include <IRenderer.h>
@@ -69,6 +71,9 @@ public:
 	void Stop() override;
 	void StopWithIngressDrain(
 		const std::function<void()>& drainAfterGraphStop) override;
+	void PrepareRefreshHandoff() noexcept { m_keepRefreshOnRetire = true; }
+	bool HasRefreshHandoff() const noexcept { return m_heldRefresh != nullptr; }
+	bool TransferRefreshTo(LibplaceboVideoRenderer& next) noexcept;
 	void Retire() noexcept override;
 	bool RetirementSucceeded() const override
 	{
@@ -80,6 +85,7 @@ public:
 	void SetPostStallResetTelemetrySuppressedUntil(
 		uint64_t tick) override;
 	void OnSize() override;
+	bool SetPreviewSuspended(bool suspended) override;
 	void OnPaint() override;
 	void OnDisplayChange() override;
 	void SetFrameQueueMaxSize(size_t size) override;
@@ -137,6 +143,10 @@ public:
 	bool GetRenderLoad(RendererRenderLoad& load) const override;
 	// Reached through the plugin's HDR status export, not IRenderer.
 	bool GetPlaybackCounters(PlaybackCountersV1& counts) const;
+	bool GetObservedVideoDelay(ObservedVideoDelayV1& delay, bool allowPendingMode = false) const;
+	bool QueryFullscreenQueue(double& totalMs, bool& reprime) const;
+	bool GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart = false,
+        PresentationHeadroomV2* headroom = nullptr) const;
 	bool GetEstimatedPresentationDelay(double& leadMs, double& totalMs) const;
 	bool GetHdrStatus(RendererHdrStatus& status) const;
 	void SetRenderLoadDisplayRefreshRate(double refreshRateHz) override;
@@ -180,6 +190,8 @@ private:
             AlphaSourceCrop::AsyncOutwardWindowContext outwardContext;
             bool outwardRequested=false;
             PreparedPictureEvidenceCache pictureProof;
+            // Only the render loop accesses the handle. The CPU job owns its slot.
+            std::shared_ptr<PreparedCropHandoff::Worker::Slot> prospectiveCrop;
             std::atomic<uint32_t> subtitleTraceVisits{0};
             std::mutex mutex;
             std::shared_ptr<const void> nativeOwner;
@@ -220,15 +232,19 @@ private:
 	};
 
 	void RenderLoop();
-    bool PrepareEarlyPlanarUpload(double remainingMs);
+    struct TransferSnapshot;
+    bool PlanarTransferEligible() const;
+    void SnapshotPlanarTransferLocked(TransferSnapshot& snapshot);
+    bool AdvancePlanarTransfer(TransferSnapshot& snapshot, bool afterSlot);
     struct CaptureHandoff {
         uint64_t generation = 0, epoch = 0;
         size_t reserve = 0;
     };
     bool WaitForRenderedHandoff(std::unique_lock<std::mutex>& renderGuard, int64_t deadline,
         uint64_t generation, uint64_t epoch, uint64_t revision);
+    void RecoverStartupFlipLocked();
     bool WaitForDisplaySlot(std::unique_lock<std::mutex>& renderGuard, uint64_t sourceGeneration,
-        CaptureHandoff* handoff = nullptr);
+        CaptureHandoff* handoff = nullptr, TransferSnapshot* retry = nullptr);
 	void ConversionLoop();
 	bool HasConversionWorkLocked() const;
 	std::shared_ptr<QueuedFrame::ConvertedPayload> AcquireConversionPayload();
@@ -246,12 +262,12 @@ private:
 		std::vector<QueuedFrame>& previewFrames,
 		size_t queuedFutureFrames,
 		uint64_t lookaheadPolicyGeneration,
-		uint64_t continuityGeneration, int64_t deadlineQpc);
+		uint64_t continuityGeneration, int64_t deadlineQpc, bool repeatSurplus);
 	void ClearQueue(const char* reason = "queue clear");
 	void BeginQueueGeneration(const char* reason, bool clearStopRequest = false);
 	void ClearQueueLocked(const char* reason);
 	size_t PrefillTargetLocked() const;
-	size_t StartupStockLocked() const;
+	size_t QueueAdmissionDepthLocked(bool* freshStart = nullptr) const;
 	bool MatchedFlipSlotLocked() const;
 	bool CanDequeueLocked() const;
 	void ObservePreviewEligibilityLocked(const char* event);
@@ -271,6 +287,7 @@ private:
 	IRendererCallback& m_callback;
 	const uint32_t m_callbackGeneration;
 	HWND m_videoHwnd = nullptr;
+	const bool m_embeddedPreview;
 	ITimingClock* m_timingClock = nullptr;
 	bool m_useFrameQueue = true;
 	VideoConversionOverride m_videoConversionOverride =
@@ -295,16 +312,27 @@ private:
 	size_t m_frameQueueDesiredDepth = 1;
 	size_t m_sourcePreroll = 0;
 	size_t m_transferStock = 0;
+	AlphaQueuePolicy::ReserveSettlement m_reserveSettlement; // m_queueMutex
+    // A prior-generation snapshot can be invalid before the first new
+    // submission. Publish the bounded cover separately from that snapshot.
+    std::atomic<uint64_t> m_reserveCoverUntil{0};
 	size_t m_frameQueueMaxSize = 1;
 	uint64_t m_queueGeneration = 0;
 	uint64_t m_overflowLoggedGeneration = 0;
 	bool m_startupPrefillPending = false;
+#if defined(VP_SCENE_CORRECTION)
+    uint64_t m_sceneCutReadySource = 0; // under m_queueMutex, never carried over a reset
+#endif
+    bool m_reprimeLiveOutput = false; // sampled under m_queueMutex at generation start
 	int64_t m_queueDepthWindowStartNs = 0;
 	size_t m_queueDepthWindowMin = 0;
 	size_t m_queueDepthWindowMax = 0;
 	uint64_t m_queueDepthWindowDequeues = 0;
 	bool m_queueDepthWindowHasSamples = false;
 	bool m_stopRequested = false;
+	// Protected by m_queueMutex, including the capture admission boundary.
+	bool m_previewSuspended = false;
+	uint64_t m_suppressedPreviewFrames = 0;
     std::atomic_bool m_captureMmcss{false};
     std::atomic_bool m_captureMmcssLogged{false};
 	std::thread m_renderThread;
@@ -316,6 +344,9 @@ private:
 	std::thread m_stopWorker;
 	std::atomic_bool m_stopWorkerStarted{false};
 
+	struct RefreshOwner;
+	std::unique_ptr<RefreshOwner> m_heldRefresh;
+	bool m_keepRefreshOnRetire = false;
 	std::unique_ptr<Impl> m_impl;
 	std::shared_ptr<const ConfigFile> m_rendererConfiguration;
 	std::shared_ptr<const ConfigFile> m_applicationConfiguration;

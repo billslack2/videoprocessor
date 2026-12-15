@@ -251,6 +251,7 @@ namespace ConfigurationApplyPolicy
 			return Action::ApplyInterface;
         if (NormalizeSection(change.section) == "general" &&
             (NormalizeSection(change.key) == "present_every_vsync" ||
+             NormalizeSection(change.key) == "optimize_startup_delay" ||
              NormalizeSection(change.key) == "presentation_queue_depth" ||
              NormalizeSection(change.key) == "vp_render_mmcss" ||
              NormalizeSection(change.key) == "vp_capture_mmcss" ||

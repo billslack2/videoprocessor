@@ -83,6 +83,147 @@ namespace Tests
             Assert::AreEqual(5.0, submit(1000, 2, 3, 100.0));
         }
 
+        TEST_METHOD(WaitableDelayCountsOutstandingPresentsOnceAndKeepsSelectedCapture)
+        {
+            for (double rate : { 24000.0/1001, 50.0, 60000.0/1001, 120.0 }) {
+                for (unsigned depth : { 1u, 2u, 3u, 5u }) {
+                    AlphaOsdDelayEstimate estimate;
+                    auto record=Record(90);
+                    record.selectedSourceSequence=87;
+                    record.selectedCaptureTimestamp=1000000;
+                    record.captureTimestamp=1090000;
+                    const double period=1000.0/rate;
+                    const int64_t ticks=static_cast<int64_t>(period*1000.0+0.5);
+                    const int64_t work=ticks/5;
+                    for (int i=0;i<8;++i) {
+                        const int64_t ready=2000000+i*ticks;
+                        record.submitQpc=ready+work-200;
+                        record.swapEndQpc=ready+work;
+                        estimate.Submitted(record,1000000,rate,depth,3,7,ready,period*0.8,5);
+                        Assert::IsTrue(estimate.slotEstimate==(i>0));
+                        double lead=0,total=0;
+                        Assert::IsTrue(estimate.DelayAt(1091000,1000000,record.swapEndQpc+1000,
+                            record.swapEndQpc+1000,lead,total));
+                        Assert::AreEqual(i==0 ? period/2 : depth*period-work*0.001,lead,0.001);
+                        Assert::AreEqual(90.0+lead,total,0.001);
+                        Assert::IsTrue(estimate.submission.selectedSource==87);
+                    }
+                }
+            }
+        }
+
+        TEST_METHOD(OsdCountNeedsFreshConsistentPresentIdsAndNeverAddsAFrameUnconditionally)
+        {
+            AlphaOsdDelayEstimate e;
+            auto r=Record(100);
+            r.selectedCaptureTimestamp=1;
+            r.swapEndQpc=1000000;
+            const auto submit=[&](uint32_t count, double cost=0.002, uint64_t epoch=1) {
+                ++r.presentId;
+                r.swapEndQpc+=20000;
+                r.submitQpc=r.swapEndQpc-100;
+                e.Submitted(r,1000000,50.0,3,2,7,r.swapEndQpc-5000,15.0,epoch);
+                if (e.NeedsCount()) e.ObserveCount(count ? r.presentId-count : 0,cost);
+            };
+            const auto run=[&](unsigned n, unsigned count) { while(n--) submit(count); };
+            run(2,4);
+            Assert::AreEqual(55.0,e.presentMs);
+            Assert::AreEqual(0u,e.pending);
+            run(13,4);
+            Assert::AreEqual(75.0,e.presentMs);
+            Assert::AreEqual(4u,e.pending);
+            run(12,4);
+            Assert::AreEqual(75.0,e.presentMs);
+            submit(3);
+            Assert::AreEqual(0u,e.pending);
+            Assert::AreEqual(55.0,e.presentMs);
+            run(13,3);
+            Assert::AreEqual(3u,e.pending);
+            Assert::AreEqual(55.0,e.presentMs);
+            run(26,6);
+            Assert::AreEqual(0u,e.pending);
+            run(26,4);
+            Assert::AreEqual(4u,e.pending);
+            run(13,0);
+            Assert::AreEqual(0u,e.pending);
+            run(26,4);
+            Assert::AreEqual(4u,e.pending);
+            ++r.presentId;
+            submit(4);
+            Assert::AreEqual(0u,e.pending);
+            run(26,4);
+            Assert::AreEqual(4u,e.pending);
+            submit(4,0.002,2);
+            Assert::IsFalse(e.slotEstimate);
+            Assert::AreEqual(0u,e.pending);
+            submit(4,0.7,2);
+            Assert::IsTrue(e.probeDisabled);
+            for (unsigned i=0;i<80;++i) submit(4,0.002,2);
+            Assert::AreEqual(0u,e.pending);
+            Assert::AreEqual(55.0,e.presentMs);
+            submit(4);
+            Assert::IsFalse(e.probeDisabled);
+            run(15,4);
+            Assert::AreEqual(4u,e.pending);
+            for (unsigned i=0;i<51;++i) {
+                ++r.presentId;
+                r.swapEndQpc+=20000;
+                r.submitQpc=r.swapEndQpc-100;
+                e.Submitted(r,1000000,50.0,3,2,7,r.swapEndQpc-5000,15.0,1);
+            }
+            Assert::AreEqual(0u,e.pending);
+            Assert::AreEqual(55.0,e.presentMs);
+        }
+
+        TEST_METHOD(WaitableDelayNeedsRealPressureAndRejectsStaleOrReplacedSlots)
+        {
+            AlphaOsdDelayEstimate estimate;
+            auto record=Record(1);
+            record.selectedCaptureTimestamp=0;
+            record.swapEndQpc=1000000;
+            const auto submit=[&](double wait=15.0,int64_t work=5000,int64_t elapsed=20000,
+                uint64_t epoch=1,unsigned depth=3,uintptr_t monitor=7,uint64_t revision=2,double rate=50.0) {
+                record.swapEndQpc+=elapsed;
+                record.submitQpc=record.swapEndQpc-400;
+                estimate.Submitted(record,1000000,rate,depth,revision,monitor,
+                    record.swapEndQpc-work,wait,epoch);
+                return estimate.slotEstimate;
+            };
+            for (int i=0;i<8;++i) Assert::IsFalse(submit(0.01));
+            Assert::AreEqual(10.0,estimate.presentMs);
+            Assert::IsFalse(submit());
+            Assert::IsTrue(submit());
+            Assert::AreEqual(55.0,estimate.presentMs);
+            Assert::IsFalse(submit(0.0,5000,100000)); // drained
+            Assert::AreEqual(10.0,estimate.presentMs);
+            Assert::IsFalse(submit());
+            Assert::IsFalse(submit(15,100)); // slot timestamp after submit
+            Assert::IsFalse(submit());
+            Assert::IsFalse(submit(15,22000)); // work exceeded a period
+            Assert::IsFalse(submit());
+            Assert::IsFalse(submit(15,5000,34000)); // irregular vacancy
+            Assert::IsFalse(submit(15,5000,20000,2));
+            Assert::IsTrue(submit(15,5000,20000,2));
+            Assert::IsFalse(submit(15,5000,20000,2,2));
+            Assert::IsFalse(submit(15,5000,20000,2,2,8));
+            Assert::IsFalse(submit(15,5000,20000,2,2,8,4));
+            Assert::IsFalse(submit(15,5000,20000,2,2,8,4,60));
+            ++record.generation;
+            Assert::IsFalse(submit());
+            Assert::IsTrue(submit());
+            record.frameStatsDisjoint=true;
+            Assert::IsFalse(submit());
+            Assert::AreEqual(10.0,estimate.presentMs);
+            record.frameStatsDisjoint=false;
+            Assert::IsFalse(submit());
+            Assert::IsFalse(submit(30.0));
+            Assert::IsFalse(submit());
+            Assert::IsFalse(submit(15,5000,20000,1,0));
+            Assert::IsFalse(submit(15,5000,20000,1,0));
+            Assert::IsFalse(submit());
+            Assert::IsFalse(submit(15,5000,300000)); // stale estimate
+        }
+
         TEST_METHOD(DelayEstimateRequiresFreshSubmissionSelectedCaptureAndTarget)
         {
             AlphaOsdDelayEstimate estimate;
@@ -174,6 +315,39 @@ namespace Tests
 				telemetry.Observe(Flip(last.presentCount - back, last.syncRefreshCount - back,
 					last.syncQpc - 166667LL * back));
 			telemetry.Observe(last);
+		}
+
+		TEST_METHOD(OnlyAdjacentVerifiedPresentsGiveDisplayIntervals)
+		{
+			AlphaPresentationTelemetry telemetry;
+			Warm(telemetry, Flip(40, 100, 10000000));
+			auto present = [&](uint32_t id, uint32_t refresh, int64_t qpc) {
+				auto record = Record(id);
+				record.selectedSourceSequence = id + 100;
+				record.selectedCaptureTimestamp = id;
+				record.submitQpc = qpc - 20000;
+				record.swapEndQpc = qpc - 10000;
+				telemetry.RecordSubmission(record);
+				telemetry.Observe(Flip(id, refresh, qpc));
+				return telemetry.DisplayedFrame();
+			};
+			const auto first = present(41,101,10166667);
+			const auto second = present(42,103,10500001);
+			Assert::AreEqual<uint64_t>(141,first.selectedSource);
+			Assert::AreEqual(2u,second.RefreshesSince(first,10500002));
+			Assert::AreEqual(0u,second.RefreshesSince(first,10500000)); // future
+			Assert::AreEqual(0u,second.RefreshesSince(first,14000000)); // stale
+			telemetry.Observe(Flip(42,103,10500001));
+			Assert::AreEqual(0u,telemetry.DisplayedFrame().RefreshesSince(second,10500002));
+			const auto fourth = present(44,105,10833335);
+			Assert::AreEqual(0u,fourth.RefreshesSince(second,10833336)); // polling hole
+			const auto fifth = present(45,106,11000002);
+			Assert::AreEqual(1u,fifth.RefreshesSince(fourth,11000003));
+			AlphaDxgiPresentationSample filtered;
+			filtered.generation=1;
+			filtered.timingStatus=AlphaPresentationTimingStatus::UnverifiedOutput;
+			telemetry.Observe(filtered);
+			Assert::AreEqual(0u,telemetry.DisplayedFrame().RefreshesSince(fifth,11166669));
 		}
 
 		TEST_METHOD(ExactFootballFlipsIncludeAllQueuedRefreshes)

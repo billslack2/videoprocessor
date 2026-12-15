@@ -79,7 +79,7 @@ namespace DisplayRuleExpression
 			return true;
 		}
 		if (name == "source_rate" || name == "cadence" ||
-			name == "width" || name == "height" ||
+			name == "width" || name == "height" || name == "video_delay_ms" ||
 			name == "actual_refresh" || name == "requested_refresh" ||
 			name == "previous_refresh" || name == "screen_aspect" ||
 			name == "anamorphic_scale" ||
@@ -114,7 +114,7 @@ namespace DisplayRuleExpression
 			return false;
 		return current != "key" && current != "renderer" &&
 			current != "range" && current != "actual_refresh" &&
-			current != "requested_refresh" &&
+			current != "video_delay_ms" && current != "requested_refresh" &&
 			current != "previous_refresh";
 	}
 

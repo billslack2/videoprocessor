@@ -272,6 +272,7 @@ struct ActivePictureRelativeContinuationEvidence
     uint64_t policyGeneration = 0, continuityGeneration = 0;
     double newScore = 0.0, oldScore = 0.0;
     size_t extraSamples = 0;
+    int crossingTopDepth = 0, crossingBottomDepth = 0;
     const char* reason = "not-requested";
 };
 

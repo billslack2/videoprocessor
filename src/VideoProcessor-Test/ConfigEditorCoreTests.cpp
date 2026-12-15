@@ -146,6 +146,10 @@ namespace VideoProcessorTest
                 Assert::IsFalse(ConfigEditorCore::ValidateCandidate(document,error));
             }
             document.SetKnown("general","presentation_queue_depth","4");
+            document.SetKnown("general","optimize_startup_delay","invalid");
+            Assert::IsFalse(ConfigEditorCore::ValidateCandidate(document,error));
+            document.SetKnown("general","optimize_startup_delay","false");
+            Assert::IsTrue(ConfigEditorCore::ValidateCandidate(document,error),error.c_str());
             ConfigEditorCore::SaveResult saved;
             Assert::IsTrue(ConfigEditorCore::SaveSafely(document,saved,error),error.c_str());
             ConfigEditorCore::ConfigDocument reopened;
@@ -154,6 +158,9 @@ namespace VideoProcessorTest
             Assert::AreEqual(std::string("3"),reopened.Get("queue.Normal","target_frames"));
             Assert::IsTrue(ReadBytes(path).find("# presentation comment")!=std::string::npos);
             using ConfigurationApplyPolicy::Action;
+            Assert::AreEqual(std::string("false"),reopened.Get("general","optimize_startup_delay"));
+            Assert::AreEqual(int(Action::RestartRenderer),int(ConfigurationApplyPolicy::ClassifyChange({"general","optimize_startup_delay"},false)));
+            Assert::AreEqual(int(Action::SaveOnly),int(ConfigurationApplyPolicy::ClassifyChange({"general","optimize_startup_delay"},true)));
             Assert::AreEqual(int(Action::RestartRenderer),int(ConfigurationApplyPolicy::ClassifyChange({"general","presentation_queue_depth"},false)));
             Assert::AreEqual(int(Action::SaveOnly),int(ConfigurationApplyPolicy::ClassifyChange({"general","presentation_queue_depth"},true)));
             DeleteFileW(path.c_str());

@@ -124,6 +124,17 @@ namespace DisplayMonitorInventory
                 uint64_t(candidate.refreshRate.numerator) * mode.refreshRate.denominator) return;
         if (modes.size() < 16384) modes.push_back(candidate);
     }
+    inline bool PreferredResolution(LUID adapter, UINT32 target, uint32_t& width, uint32_t& height)
+    {
+        DISPLAYCONFIG_TARGET_PREFERRED_MODE preferred{};
+        preferred.header = { DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE,
+            sizeof(preferred), adapter, target };
+        if (DisplayConfigGetDeviceInfo(&preferred.header) != ERROR_SUCCESS ||
+            preferred.width < 100 || preferred.height < 100) return false;
+        width = preferred.width;
+        height = preferred.height;
+        return true;
+    }
     inline Inventory Query(const std::wstring& name)
     {
         Inventory result;
@@ -137,17 +148,8 @@ namespace DisplayMonitorInventory
         result.monitor = monitor->label;
         if (monitor->hasTarget)
         {
-            DISPLAYCONFIG_TARGET_PREFERRED_MODE preferred{};
-            preferred.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE;
-            preferred.header.size = sizeof(preferred);
-            preferred.header.adapterId = monitor->targetAdapter;
-            preferred.header.id = monitor->targetId;
-            if (DisplayConfigGetDeviceInfo(&preferred.header) == ERROR_SUCCESS &&
-                preferred.width >= 100 && preferred.height >= 100)
-            {
-                result.preferredWidth = preferred.width;
-                result.preferredHeight = preferred.height;
-            }
+            PreferredResolution(monitor->targetAdapter, monitor->targetId,
+                result.preferredWidth, result.preferredHeight);
         }
         bool queried = false;
         const HRESULT initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);

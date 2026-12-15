@@ -3437,6 +3437,16 @@ void testSceneDetectionDefaultsOffAndHidesManualOverrides()
     save(window);
     require(readBytes(path).contains("scene_detect: true"),
         "Enabling scene detection did not persist its configured value");
+    ConfigEditorWindow reopened(path, 0, true);
+    auto* enabled = requireControl<QCheckBox>(reopened, QStringLiteral("config.general.scene_detect"));
+    require(enabled->isChecked() && enabled->toolTip().contains(QStringLiteral("experimental")),
+        "The existing checkbox should identify and reload experimental scene correction");
+    require(enabled->toolTip().contains(QStringLiteral("matching input and display rates")) &&
+        enabled->toolTip().contains(QStringLiteral("Smooth Motion off")),
+        "Scene correction should explain matched playback at any supported rate");
+    enabled->setChecked(false);
+    save(reopened);
+    require(readBytes(path).contains("scene_detect: false"), "Disabling scene correction was not persisted");
 }
 
 void testVirtualShaderOffOptionPersistsWhenConfigured()
@@ -4223,6 +4233,13 @@ void testQueueUnitsAndLutControlsUseConsistentRows()
     window.show();
     QCoreApplication::processEvents();
 
+    auto* optimize = requireControl<QCheckBox>(window, "config.general.optimize_startup_delay");
+    require(optimize->isVisible() && optimize->isEnabled(),
+        "Startup delay checkbox must be available on Queue outside Advanced");
+    auto* advanced = requireControl<QToolButton>(window, "rendererSection.queueAdvanced");
+    if (!advanced->isChecked()) advanced->click();
+    QCoreApplication::processEvents();
+
     QSpinBox* queueDepth = requireControl<QSpinBox>(window,
         QStringLiteral("config.queue.queue_size"));
     QLabel* queueUnit = requireControl<QLabel>(window,
@@ -4253,9 +4270,21 @@ void testQueueUnitsAndLutControlsUseConsistentRows()
         queueUnit->text() == QStringLiteral("frames") &&
         recoveryUnit->text() == QStringLiteral("%"),
         "Queue units are still embedded in their value controls");
+    // Qt can defer laying out children that have not yet entered the scroll viewport.
+    for (auto* p = queueDepth->parentWidget(); p; p = p->parentWidget())
+        if (auto* scroll = qobject_cast<QScrollArea*>(p)) {
+            scroll->ensureWidgetVisible(queueDepth);
+            break;
+        }
+    QCoreApplication::processEvents();
+    require(queueDepth->isVisible() && queueUnit->isVisible(),
+        "Expand Queue Advanced before measuring the value and unit row");
     require(queueUnit->mapTo(&window, QPoint()).x() >=
         queueDepth->mapTo(&window, QPoint(queueDepth->width(), 0)).x(),
         "Queue unit label is not aligned beside its bounded value input");
+    const auto images = qEnvironmentVariable("VP_CONFIG_REVIEW_IMAGES");
+    if (!images.isEmpty())
+        require(window.grab().save(QDir(images).filePath("queue-startup.png")), "Cannot capture Queue controls");
 
     window.selectPage(16);
 	QToolButton* lutSection = requireControl<QToolButton>(window,
@@ -8566,6 +8595,30 @@ void testSubtitleRetiredTemporalFillPreservesSavedProfiles()
     }
 }
 
+void testNativeDisplayPolicyRoundTrip()
+{
+    QTemporaryDir dir;
+    const QString path = dir.filePath("VideoProcessor.cfg");
+    QFile file(path);
+    require(file.open(QIODevice::WriteOnly), "Cannot write native display fixture");
+    file.write("[general]\nrenderer: VP Renderer\nswitch_refresh_rate: always\n"
+        "[output_display.Default]\nmonitor: EPSON PJ\nmode_policy: auto\n"
+        "restore_previous_mode: true\nallowed_modes: 2560x1440p75\n");
+    file.close();
+    ConfigEditorWindow window(path, 0, true);
+    const char* nativeKey = "config.output_display.mode_policy.native";
+    auto* nativeMode = requireControl<QAbstractButton>(window, nativeKey);
+    require(!nativeMode->isChecked(), "An existing auto profile was changed");
+    nativeMode->setChecked(true);
+    save(window);
+    ConfigEditorWindow reopened(path, 0, true);
+    require(requireControl<QAbstractButton>(reopened, nativeKey)->isChecked(), "Native mode did not persist");
+    require(file.open(QIODevice::ReadOnly), "Cannot read native display result");
+    const auto saved = file.readAll();
+    require(saved.contains("mode_policy: native") && saved.contains("monitor: EPSON PJ") &&
+        saved.contains("allowed_modes: 2560x1440p75"), "Native mode changed other display settings");
+}
+
 void testDisplayRefreshPresentationDefaultAndRoundTrip()
 {
     QTemporaryDir dir;
@@ -8578,6 +8631,9 @@ void testDisplayRefreshPresentationDefaultAndRoundTrip()
     file.close();
     ConfigEditorWindow window(path, 0, true);
     auto* refresh = requireControl<QCheckBox>(window, "config.general.present_every_vsync");
+    auto* optimize = requireControl<QCheckBox>(window, "config.general.optimize_startup_delay");
+    require(optimize->isChecked() && optimize->toolTip().contains("Audio"), "Missing default-on startup setting");
+    optimize->setChecked(false);
     require(!refresh->isChecked(), "Every-refresh presentation must be off for existing configurations");
     require(refresh->text() == "Present on every display refresh", "Display control has an unexpected label");
     require(refresh->toolTip().contains("VP Renderer only"), "Display presentation scope is not explained");
@@ -8588,6 +8644,8 @@ void testDisplayRefreshPresentationDefaultAndRoundTrip()
     refresh->setChecked(true);
     save(window);
     ConfigEditorWindow reopened(path, 0, true);
+    require(!requireControl<QCheckBox>(reopened, "config.general.optimize_startup_delay")->isChecked(),
+        "Startup optimization opt-out did not persist");
     require(requireControl<QCheckBox>(reopened, "config.general.present_every_vsync")->isChecked(),
         "Every-refresh presentation did not persist");
     require(requireControl<QSpinBox>(reopened,"config.general.presentation_queue_depth")->value()==4,
@@ -9004,7 +9062,10 @@ int main(int argc, char** argv)
         QStringLiteral("--test"))
         testNameFilter = QString::fromLocal8Bit(argv[2]);
     QApplication application(argc, argv);
-    if (!qEnvironmentVariable("VP_CONFIG_REVIEW_IMAGES").isEmpty())
+    // The offscreen plugin may not discover the system font directory.
+    // Use Config's actual theme font whether or not a screenshot is requested.
+    if (QApplication::platformName() == QStringLiteral("offscreen") ||
+        !qEnvironmentVariable("VP_CONFIG_REVIEW_IMAGES").isEmpty())
         QFontDatabase::addApplicationFont(QStringLiteral("C:/Windows/Fonts/segoeui.ttf"));
     QApplication::setStyle(VpTheme::CreateStyle());
     application.setStyleSheet(VpTheme::StyleSheet());
@@ -9138,6 +9199,7 @@ int main(int argc, char** argv)
 	failures += run("General input Apply preserves backend overrides",
 		testGeneralInputApplyPreservesBackendOverrides);
     failures += run("DirectShow-only input persists and General can be cleared", testDirectShowOnlyInputPersistsAndGeneralCanBeCleared);
+    failures += run("native display policy round trip", testNativeDisplayPolicyRoundTrip);
     failures += run("display refresh presentation defaults and round trip", testDisplayRefreshPresentationDefaultAndRoundTrip);
     failures += run("Rendering profiles show individual State rules", testRenderingProfileRulesShownOnEachProfile);
     failures += run("Actions State editing round trip", testActionsStateEditingRoundTrip);

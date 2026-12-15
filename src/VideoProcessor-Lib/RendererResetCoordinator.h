@@ -141,7 +141,11 @@ public:
 	// Called on the UI/control thread after a wakeup or deadline timer. Clearing
 	// the outstanding-wakeup flag and selecting work happen under one lock so a
 	// concurrent submit either joins this drain or posts a new wakeup.
-	bool DrainReady(uint64_t now, SelectedReset& selected) noexcept;
+	bool DrainReady(uint64_t now, SelectedReset& selected,
+		uint64_t earlyFullscreenSequence = 0) noexcept;
+
+	// Consume only a verified, unmixed fullscreen check before closing ingress.
+	bool ResolveHealthyFullscreen(const SelectedReset& selected) noexcept;
 
 	// DrainReady reserves one request. The host first establishes the black
 	// cover, then acknowledges that success here to close ingress and enqueue

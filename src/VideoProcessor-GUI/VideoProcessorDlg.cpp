@@ -9,6 +9,7 @@
 #include <pch.h>
 #include <OsdTelemetryText.h>
 #include <DisplayMonitorInventory.h>
+#include <PresentationRates.h>
 #include <DisplayWindowGeometry.h>
 #include "BackendInputConfig.h"
 #include <ApplicationShutdownPolicy.h>
@@ -1471,7 +1472,7 @@ std::wstring GetMonitorDeviceName(HWND hwnd)
 // dmDisplayFrequency.  It is a configured display-mode diagnostic, not a
 // physical-vblank measurement, but is a useful independent source when DWM
 // and DXGI timing disagree.
-double GetActiveTargetRefreshRate(HWND hwnd)
+double GetActiveTargetRefreshRate(HWND hwnd, DISPLAYCONFIG_TARGET_DEVICE_NAME* targetName = nullptr)
 {
 	const HMONITOR monitor = hwnd ?
 		MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
@@ -1511,6 +1512,22 @@ double GetActiveTargetRefreshRate(HWND hwnd)
 			continue;
 		}
 
+		// Reuse the timing path for the actual window. Resolve a friendly name
+		// once per target, never from the preference or the primary desktop.
+		if (targetName)
+		{
+			const auto& target = path.targetInfo;
+			const auto& h = targetName->header;
+			if (!h.size || h.id != target.id || h.adapterId.LowPart != target.adapterId.LowPart ||
+				h.adapterId.HighPart != target.adapterId.HighPart)
+			{
+				*targetName = {};
+				targetName->header = { DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+					sizeof(*targetName), target.adapterId, target.id };
+				if (DisplayConfigGetDeviceInfo(&targetName->header) != ERROR_SUCCESS)
+					targetName->monitorFriendlyDeviceName[0] = 0;
+			}
+		}
 		const DISPLAYCONFIG_RATIONAL& refreshRate = path.targetInfo.refreshRate;
 		if (refreshRate.Numerator > 0 && refreshRate.Denominator > 0)
 		{
@@ -2025,6 +2042,7 @@ BEGIN_MESSAGE_MAP(CVideoProcessorDlg, CDialog)
 	ON_WM_PAINT()
 	ON_WM_SIZE()
 	ON_WM_MOVE()
+	ON_WM_WINDOWPOSCHANGED()
 	ON_WM_QUERYDRAGICON()
 	ON_WM_GETMINMAXINFO()
 	ON_WM_SETFOCUS()
@@ -5647,8 +5665,16 @@ bool CVideoProcessorDlg::IsUnifiedActionRendererSelectedFor(
 }
 
 
-void CVideoProcessorDlg::UpdateRendererQueueControl()
+void CVideoProcessorDlg::UpdateRendererQueueControl(bool directShowSelected)
 {
+	if (PreserveVpQueueControl(m_queueRendererSelectionInitialized,
+		m_videoRenderer != nullptr, m_activeRendererIsDirectShow, directShowSelected))
+	{
+		DebugLog::Log("Renderer queue control preserved: backend=VP Renderer capacity=%zu",
+			GetRendererVideoFrameQueueSizeMax());
+		return;
+	}
+
 	// The edit is shared by the legacy dialog, but DirectShow construction
 	// state is not.  While Alpha is active its visible queue value belongs to
 	// Alpha and must never overwrite the retained DirectShow capacity during a
@@ -5670,7 +5696,7 @@ void CVideoProcessorDlg::UpdateRendererQueueControl()
 void CVideoProcessorDlg::UpdateSceneCorrectionModeUi()
 {
 	const bool p010Selected = IsP010VideoConversionSelected();
-	m_rendererSceneCorrectionModeCombo.EnableWindow(p010Selected);
+	m_rendererSceneCorrectionModeCombo.EnableWindow(p010Selected || IsAlphaRendererSelected());
 
 	// Correction method is deliberately not a UI choice.  Alpha has one native
 	// method; DirectShow normally uses the advanced upstream-sample method and
@@ -5682,7 +5708,6 @@ void CVideoProcessorDlg::UpdateSceneCorrectionModeUi()
 
 void CVideoProcessorDlg::UpdateRendererBackendUi()
 {
-	UpdateRendererQueueControl();
 	bool directShowSelected = true;
 	const int selection = m_rendererCombo.GetCurSel();
 	if (selection >= 0)
@@ -5692,6 +5717,7 @@ void CVideoProcessorDlg::UpdateRendererBackendUi()
 		directShowSelected =
 			renderer && renderer->backend == RendererBackend::DIRECTSHOW;
 	}
+	UpdateRendererQueueControl(directShowSelected);
 	const VideoConversionOverride conversion = directShowSelected ?
 		m_directShowVideoConversionOverride : m_vpRendererVideoConversionOverride;
 	const ColorSpace containerColorSpace = directShowSelected ?
@@ -5762,14 +5788,15 @@ void CVideoProcessorDlg::OnBnClickedRendererVideoFrameUseQueueCheck()
 
 void CVideoProcessorDlg::OnRendererSceneCorrectionModeSelected()
 {
-	if (!IsP010VideoConversionSelected())
+	if (!IsAlphaRendererSelected() && !IsP010VideoConversionSelected())
 		return;
 
 	const int selection = m_rendererSceneCorrectionModeCombo.GetCurSel();
 	m_sceneAwareTimingCorrection = selection != 0;
 	if (m_videoRenderer)
 	{
-		// Scene Detect changes the presentation timestamp generator. Start it on
+		// VP selects a separate renderer at construction. DirectShow changes
+		// its presentation timestamp generator and must start on
 		// a fresh DirectShow segment instead of switching timestamp domains while
 		// madVR still owns queued samples from the previous cadence.
 		OnBnClickedRendererRestart();
@@ -6029,6 +6056,8 @@ LRESULT CVideoProcessorDlg::OnMessageCaptureDeviceCardStateChange(WPARAM wParam,
 		cardState->inputDisplayMode ? cardState->inputDisplayMode->ToString() : TEXT("")
 		));
 
+	if (cardState->inputLocked == InputLocked::NO)
+		m_osdPlaybackSession.Restart();
 	m_cadenceInputLocked = cardState->inputLocked;
 	if (cardState->inputLocked != InputLocked::YES)
 	{
@@ -6616,9 +6645,9 @@ LRESULT CVideoProcessorDlg::OnMessageRendererStateChange(WPARAM wParam, LPARAM l
 			m_rendererStartCapturedFrameCount = 0;
 			m_rendererFrameBaselineValid = false;
 		}
-		m_statsBaseline = {};
-		m_statsBaseline.capturedDroppedFrames = m_captureDevice ? m_captureDevice->VideoFrameMissedCount() : 0;
-		m_statsStarted = GetTickCount64();
+		m_fullscreenSettleRequest = 0;
+		m_fullscreenEarlyCheck = 0;
+		m_osdPlaybackSession.Restart();
 		ResumeRendererIngress();
 		enableButtons = true;
 		m_rendererTransitionWindow.KeepOnTop();
@@ -6744,6 +6773,24 @@ LRESULT CVideoProcessorDlg::OnMessageRendererStateChange(WPARAM wParam, LPARAM l
 					false,
 					delayMs);
 				const bool resetAccepted = resetReceipt.accepted;
+				// A completed refresh switch can also schedule this second,
+				// queue-only reset. Never bypass the mode switch or graph work.
+				const bool checkHost = transitionReason == RendererResetReason::HostTransition &&
+					!settlingDisplayTransition;
+				const bool checkRefresh = transitionReason == RendererResetReason::RefreshTransition &&
+					currentRate > 0;
+				if (resetAccepted && delayMs && (checkHost || checkRefresh) &&
+					!backendHandoff && m_captureDevice &&
+					m_fullScreenVideoWindow && m_rendererTargetHwnd == m_fullScreenVideoWindow->GetHWND())
+				{
+					m_fullscreenSettleRequest = resetReceipt.requestSequence;
+					m_fullscreenSettleSignal = m_captureDevice->InputSignalGeneration();
+					m_fullscreenSettleHz = checkRefresh ? currentRate : 0;
+					// One probe inside the existing warm-up. Leave the original
+					// deadline intact on ambiguity or absent display statistics.
+					if (delayMs > 2500)
+						m_fullscreenEarlyCheck = GetTickCount64() + 2300;
+				}
 				if (resetAccepted)
 				{
 					m_videoRenderer->SetPostStallResetTelemetrySuppressedUntil(
@@ -6980,6 +7027,8 @@ bool CVideoProcessorDlg::TryFinalizeRendererRetirement(
 	{
 		m_rendererRetirementRetryActive = false;
 		m_failedRendererRetirement = std::move(completion.renderer);
+        if (m_refreshHandoff == m_failedRendererRetirement)
+            m_refreshHandoff.reset();
 		m_failedRendererRetirementNextRetryTick = GetTickCount64() + 1000;
 		const RendererRetirementService::IncompleteAction action =
 			RendererRetirementService::ClassifyIncompleteCompletion(
@@ -8586,6 +8635,41 @@ void CVideoProcessorDlg::OnRendererActionEvent(const char* event,
 
 
 
+bool CVideoProcessorDlg::CanContinueRefreshHandoff()
+{
+    if (m_wantToTerminate || m_fullscreenMonitorName.IsEmpty()) return false;
+    const HWND preview = m_windowedVideoWindow.GetSafeHwnd();
+    const auto previewMonitor = DisplayWindowGeometry::PreviewMonitor(preview);
+    const auto monitors = DisplayMonitorInventory::Enumerate();
+    const auto* target = DisplayMonitorInventory::Resolve(monitors, m_fullscreenMonitorName.GetString());
+    const bool separate = target && previewMonitor &&
+        previewMonitor != target->handle && !videoProcessorApp.OwnsDisplayTopology();
+    const bool sameInput = m_captureDevice && m_desiredCaptureDevice.IsEqualObject(m_captureDevice) &&
+        m_currentCaptureInputId == m_desiredCaptureInputId && m_captureDeviceVideoState &&
+        m_captureDeviceVideoState->valid && m_refreshCaptureSequence &&
+        m_refreshCaptureSequence == m_rendererIngressState->LatestCaptureSequence();
+    return IsTemporaryDisplayHandoff(m_alphaHostTransitionPending, separate, sameInput,
+        !m_activeRendererIsDirectShow && m_activeRendererSelectorIndex == m_rendererCombo.GetCurSel() + 1,
+        m_wantToTerminate || m_wantToRestartCapture || m_queueLaunchContractTerminalFailure ||
+        m_rendererState == RendererState::RENDERSTATE_FAILED);
+}
+
+void CVideoProcessorDlg::RestorePendingRefresh()
+{
+    // The previous worker already released the swapchain. A close or input
+    // change can still arrive before the new renderer is built.
+    DebugLog::Log("VP refresh handoff cancelled: scheduling original display restore");
+    m_retiringRendererName = m_activeRendererName;
+    m_retiringRendererGeneration = m_rendererGeneration.load(std::memory_order_acquire);
+    m_rendererRetirementPending = true;
+    ++m_rendererRetirementToken;
+    if (!m_rendererRetirementService.Retire(std::move(m_refreshHandoff),
+        m_rendererRetirementToken, GetSafeHwnd(), WM_MESSAGE_RENDERER_RETIRED,
+        m_wantToTerminate ? RendererRetirementService::Purpose::ApplicationShutdown :
+            RendererRetirementService::Purpose::ReplacementHandoff))
+        throw std::runtime_error("Renderer retirement service is closed");
+}
+
 void CVideoProcessorDlg::UpdateState()
 {
 	DbgLog((LOG_TRACE, 1, TEXT("CVideoProcessorDlg::UpdateState()")));
@@ -8600,6 +8684,20 @@ void CVideoProcessorDlg::UpdateState()
 			TEXT("CVideoProcessorDlg::UpdateState(): waiting for renderer retirement")));
 		return;
 	}
+#if defined(_WIN64)
+    if (m_refreshHandoff && !m_rendererConstructionActive)
+    {
+        // Read worker-owned state only after consuming its completion.
+        auto& previous = static_cast<LibplaceboPluginVideoRenderer&>(*m_refreshHandoff);
+        if (!previous.HasRefreshHandoff())
+            m_refreshHandoff.reset();
+        else if (!CanContinueRefreshHandoff())
+        {
+            RestorePendingRefresh();
+            return;
+        }
+    }
+#endif
 	if (m_failedRendererRetirement)
 	{
 		if (m_shutdownRendererRetirementBlocked)
@@ -9405,15 +9503,19 @@ void CVideoProcessorDlg::RenderStart()
 
 	i = m_rendererCombo.GetCurSel();
 
-	// No renderer picked yet, ignore
-	if (i < 0)
-		return;
-
-	RendererId* selectedRenderer =
+	RendererId* selectedRenderer = i < 0 ? nullptr :
 		reinterpret_cast<RendererId*>(m_rendererCombo.GetItemData(i));
-	if (!selectedRenderer)
-		return;
-
+#if defined(_WIN64)
+    // A profile reload can redirect the target during RenderStart itself.
+    if (m_refreshHandoff && (!selectedRenderer || selectedRenderer->backend != RendererBackend::LIBPLACEBO ||
+        !static_cast<LibplaceboPluginVideoRenderer&>(*m_refreshHandoff).UsesScenePlugin(m_sceneAwareTimingCorrection) ||
+        !CanContinueRefreshHandoff()))
+    {
+        RestorePendingRefresh();
+        return;
+    }
+#endif
+	if (!selectedRenderer) return;
 	const CString previousRendererName = m_activeRendererName;
 	const bool previousRendererWasDirectShow = m_activeRendererIsDirectShow;
 	m_activeRendererName = selectedRenderer->name;
@@ -9619,7 +9721,8 @@ void CVideoProcessorDlg::RenderStart()
 				timingClock,
 				GetRendererVideoFrameUseQueue(),
 				alphaQueueCapacity,
-				videoConversionOverride);
+				videoConversionOverride,
+				m_sceneAwareTimingCorrection);
 			BindRendererResetSink();
 
 			ApplyUnifiedProfileSnapshot(profileSnapshot, false);
@@ -9641,6 +9744,19 @@ void CVideoProcessorDlg::RenderStart()
 			// must be forwarded before the first queued frame is accepted.
 			m_videoRenderer->SetSceneAwareTimingCorrection(
 				m_sceneAwareTimingCorrection);
+
+            if (m_refreshHandoff)
+            {
+                auto& previous = static_cast<LibplaceboPluginVideoRenderer&>(*m_refreshHandoff);
+                auto& next = static_cast<LibplaceboPluginVideoRenderer&>(*m_videoRenderer);
+                if (!previous.TransferRefreshTo(next))
+                    throw std::runtime_error("VP display handoff could not be accepted");
+                m_refreshHandoff.reset();
+            }
+			// Prime visibility before opening capture admission. A renderer-only
+			// restart must not undo a user's deliberate off-screen drag.
+			m_previewRestorePending = firstRendererConstruction || m_alphaHostTransitionPending;
+			UpdateEmbeddedPreview();
 			m_videoRenderer->Start();
 			m_freshRendererProfileConstruction = profileSnapshot &&
 				!profileSnapshot->queue.profile.empty();
@@ -10106,6 +10222,16 @@ void CVideoProcessorDlg::DestroyVideoRenderer()
 		return;
 	if (m_fullscreenRetargetPending)
 		ClearFullscreenRetarget(true);
+#if defined(_WIN64)
+    if (m_alphaHostTransitionPending && !m_refreshHandoff &&
+        m_rendererState == RendererState::RENDERSTATE_STOPPED)
+    {
+        m_refreshCaptureSequence = m_rendererCaptureVideoStateNotificationSequence;
+        auto* vp = dynamic_cast<LibplaceboPluginVideoRenderer*>(m_videoRenderer.get());
+        if (vp && CanContinueRefreshHandoff() && vp->PrepareRefreshHandoff(m_sceneAwareTimingCorrection))
+            m_refreshHandoff = m_videoRenderer;
+    }
+#endif
 	m_rendererCaptureVideoStateNotificationSequence = 0;
 	m_rendererIngressState->AcknowledgeCaptureSequence(0);
 
@@ -10318,6 +10444,9 @@ void CVideoProcessorDlg::PumpRendererResetMailbox()
 					RendererTransitionState::AwaitingFrame :
 				m_rendererTransitionModel.State() ==
 					RendererTransitionState::FailedCovered);
+        if (currentSuccess && modelAccepted && !m_activeRendererIsDirectShow &&
+            RestartsPlaybackStatistics(completion.request.reason))
+            m_osdPlaybackSession.Restart();
 		const bool expectedLifecycleCancellation = !currentSuccess &&
 			completion.failure == "renderer selection is no longer usable" &&
 			(completion.staleGeneration || !m_videoRenderer ||
@@ -10602,8 +10731,43 @@ void CVideoProcessorDlg::PumpRendererResetMailbox()
 		UpdateState();
 	}
 
+	uint64_t earlyFullscreenSequence = 0;
+#if defined(_WIN64)
+	double totalMs = 0;
+	bool reprime = false;
+	const auto queryQueue = [&](RendererResetReason reason) {
+		if (m_videoRenderer && m_rendererState == RendererState::RENDERSTATE_RENDERING &&
+			!m_activeRendererIsDirectShow && !m_rendererResetTransitionActive &&
+			!m_rendererRetirementPending && !m_fullscreenRetargetPending &&
+			(!m_rendererFirstFrameRevealPendingGeneration ||
+			 (reason == RendererResetReason::RefreshTransition &&
+			  m_rendererFirstFrameRevealPendingGeneration == currentGeneration &&
+			  m_rendererFirstFrameRevealTargetHwnd == m_rendererTargetHwnd &&
+			  !m_rendererTransitionWindow.IsVisible() && m_videoRenderer->HasPresentedLiveFrame())) &&
+			!m_wantToRestartRenderer && !m_wantToTerminate && !m_displayTransitionAwaitingRenderer &&
+			m_captureDevice && m_captureDeviceVideoState && m_captureDeviceVideoState->valid &&
+			m_fullscreenSettleSignal && m_captureDevice->InputSignalGeneration() == m_fullscreenSettleSignal &&
+			m_fullScreenVideoWindow && m_rendererTargetHwnd == m_fullScreenVideoWindow->GetHWND())
+		{
+			const auto* vp = dynamic_cast<const LibplaceboPluginVideoRenderer*>(m_videoRenderer.get());
+			const auto& input = m_captureDeviceVideoState->displayMode;
+			const bool outputReady = reason == RendererResetReason::HostTransition ||
+				(input && PresentationConfig::SameCaptureMode(input->RefreshRateHz(),
+					GetActiveTargetRefreshRate(m_rendererTargetHwnd), m_fullscreenSettleHz));
+			return vp && outputReady && vp->QueryFullscreenQueue(totalMs, reprime);
+		}
+		return false;
+	};
+	if (m_fullscreenEarlyCheck && now >= m_fullscreenEarlyCheck) {
+		m_fullscreenEarlyCheck = 0;
+		const auto reason = m_fullscreenSettleHz > 0 ?
+			RendererResetReason::RefreshTransition : RendererResetReason::HostTransition;
+		if (queryQueue(reason) && reprime)
+			earlyFullscreenSequence = m_fullscreenSettleRequest;
+	}
+#endif
 	RendererResetCoordinator::SelectedReset selected;
-	if (m_rendererResetCoordinator->DrainReady(now, selected))
+	if (m_rendererResetCoordinator->DrainReady(now, selected, earlyFullscreenSequence))
 	{
 		if (selected.rendererGeneration != currentGeneration ||
 			!m_videoRenderer ||
@@ -10623,6 +10787,28 @@ void CVideoProcessorDlg::PumpRendererResetMailbox()
 			return;
 		}
 
+#if defined(_WIN64)
+		if (selected.request.sequence == m_fullscreenSettleRequest) {
+			m_fullscreenEarlyCheck = 0;
+			const bool early = selected.request.deadlineTick > now;
+			if (early)
+				DebugLog::Log("VP fullscreen settle: generation=%u request=%llu action=early_reprime observed_ms=%.3f refresh_hz=%.6f",
+					currentGeneration, selected.request.sequence, totalMs, m_fullscreenSettleHz);
+			if (!early && (selected.request.reason == RendererResetReason::HostTransition ||
+				selected.request.reason == RendererResetReason::RefreshTransition) &&
+				queryQueue(selected.request.reason) && !reprime &&
+				m_rendererResetCoordinator->ResolveHealthyFullscreen(selected))
+			{
+				DebugLog::Log("VP fullscreen settle: generation=%u request=%llu action=keep_queue observed_ms=%.3f refresh_hz=%.6f",
+					currentGeneration, selected.request.sequence, totalMs, m_fullscreenSettleHz);
+				// A pending refresh reset itself blocks first-frame notification.
+				// Now run the standard reveal checks, including startup geometry.
+				if (m_rendererFirstFrameRevealPendingGeneration == currentGeneration)
+					TryRevealRendererTransition(currentGeneration);
+				return;
+			}
+		}
+#endif
 		RendererTransitionModel::Actions transitionActions;
 		if (m_rendererTransitionModel.State() ==
 			RendererTransitionState::AwaitingFrame)
@@ -10736,9 +10922,13 @@ void CVideoProcessorDlg::PumpRendererResetMailbox()
 		m_rendererResetCoordinator->GetDiagnostics();
 	if (diagnostics.hasPending)
 	{
-		const uint64_t delay =
+		uint64_t delay =
 			diagnostics.pendingDeadlineTick > now ?
 			diagnostics.pendingDeadlineTick - now : 1;
+		if (m_fullscreenEarlyCheck > now &&
+			(diagnostics.pendingReason == RendererResetReason::RefreshTransition ||
+			 diagnostics.pendingReason == RendererResetReason::HostTransition))
+			delay = std::min<uint64_t>(delay, m_fullscreenEarlyCheck - now);
 		SetTimer(
 			RENDERER_RESET_MAILBOX_TIMER_ID,
 			static_cast<UINT>(std::min<uint64_t>(
@@ -11141,6 +11331,7 @@ void CVideoProcessorDlg::RefreshPresentationLayoutAfterSessionToggle(
 		!RendererResetOperationInProgress();
 	if (rendererNotified)
 		m_videoRenderer->OnSize();
+	UpdateEmbeddedPreview();
 	if (m_windowedVideoWindow.GetSafeHwnd())
 		m_windowedVideoWindow.RedrawWindow(nullptr, nullptr,
 			RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
@@ -13457,6 +13648,37 @@ void CVideoProcessorDlg::ScheduleUnifiedProfileActionsForRenderer(
 }
 
 
+// Run on the existing one-second timer, independent of overlay visibility.
+// An unsubscribed session never polls the plugin or schedules any actions.
+void CVideoProcessorDlg::PublishSettledVideoDelay()
+{
+	const auto* renderer = dynamic_cast<const LibplaceboPluginVideoRenderer*>(m_videoRenderer.get());
+	if (!renderer || m_osdPlaybackSession.CurrentPhase() != OsdPlaybackSession::Phase::Counting ||
+		!m_captureDevice || !m_captureDeviceVideoState)
+	{
+		m_videoDelay.Arm(0);
+		return;
+	}
+	ObservedVideoDelayV1 sample{};
+	if (!renderer->GetObservedVideoDelay(sample)) return;
+	const int ms = m_videoDelay.Observe(sample);
+	if (!ms) return;
+	std::vector<UnifiedProfileRuntime::ActionInvocation> actions;
+	std::string error;
+	const auto values = [ms](const std::string& name, std::string& value) {
+		if (name != "video_delay_ms") return false;
+		value = std::to_string(ms);
+		return true;
+	};
+	if (!m_profileRuntime.CollectActionInvocations("renderer.delay_ready", "measured",
+		nullptr, m_profileRuntime.GetSnapshot(), actions, error, values))
+	{
+		DebugLog::Log("renderer.delay_ready action failed: %s", error.c_str());
+		return;
+	}
+	ScheduleUnifiedProfileActions(actions);
+}
+
 void CVideoProcessorDlg::PublishUnifiedProfileEvent(const std::string& event,
 	const std::string& reason,
 	const std::shared_ptr<const UnifiedProfileRuntime::Snapshot>& previous,
@@ -14775,9 +14997,14 @@ void CVideoProcessorDlg::OnSize(UINT nType, int cx, int cy)
 			}
 		}, [this]()
 		{
-			if (m_videoRenderer &&
-				!RendererResetOperationInProgress())
-				m_videoRenderer->OnSize();
+			if (m_videoRenderer && !RendererResetOperationInProgress())
+			{
+				const HWND fullscreenHost = m_fullScreenVideoWindow ?
+					m_fullScreenVideoWindow->GetHWND() : nullptr;
+				if (WindowResizeLayout::ShouldNotifyOnDialogSize(
+					m_activeRendererIsDirectShow, m_rendererTargetHwnd, fullscreenHost))
+					m_videoRenderer->OnSize();
+			}
 			m_rendererTransitionWindow.KeepOnTop();
 			m_shaderLoadingWindow.UpdatePosition();
 		});
@@ -14810,6 +15037,9 @@ void CVideoProcessorDlg::OnSize(UINT nType, int cx, int cy)
 	}
 
 	lastSize = currentSize;
+	const bool restoring = m_previewWasMinimized && nType == SIZE_RESTORED;
+	m_previewWasMinimized = nType == SIZE_MINIMIZED;
+	UpdateEmbeddedPreview(restoring);
 	CDialog::OnSize(nType, cx, cy);
 }
 
@@ -14818,6 +15048,42 @@ void CVideoProcessorDlg::OnMove(int x, int y)
 {
 	CDialog::OnMove(x, y);
 	m_shaderLoadingWindow.UpdatePosition();
+	UpdateEmbeddedPreview();
+}
+
+
+void CVideoProcessorDlg::OnWindowPosChanged(WINDOWPOS* position)
+{
+	const bool visibilityChanged = (position->flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW)) != 0;
+	CDialog::OnWindowPosChanged(position);
+	if (visibilityChanged)
+		UpdateEmbeddedPreview();
+}
+
+
+void CVideoProcessorDlg::UpdateEmbeddedPreview(bool restorePlacement)
+{
+	const HWND preview = m_windowedVideoWindow.GetSafeHwnd();
+	if (m_wantToTerminate || !m_videoRenderer ||
+		!WindowResizeLayout::IsEmbeddedVpTarget(m_activeRendererIsDirectShow, m_rendererTargetHwnd, preview))
+		return;
+	// Only the dialog thread measures HWND geometry. Never query the desktop
+	// on a capture, conversion or presentation thread.
+	if (restorePlacement)
+		m_previewRestorePending = true;
+	if (m_previewRestorePending && !IsIconic() && ::IsWindowVisible(preview))
+	{
+		m_previewRestorePending = false; // SetWindowPos can synchronously send WM_MOVE.
+		if (WindowResizeLayout::RestorePreview(GetSafeHwnd(), preview))
+			DebugLog::Log("VP embedded preview: repositioned lost window on restore");
+	}
+	const bool suspended = WindowResizeLayout::PreviewSuspended(GetSafeHwnd(), preview);
+	if (m_videoRenderer->SetPreviewSuspended(suspended))
+	{
+		m_osdPlaybackSession.Restart();
+		m_videoDelay.Arm(0);
+		m_cadenceIntervalEstimate.Reset();
+	}
 }
 
 
@@ -14864,6 +15130,7 @@ void CVideoProcessorDlg::OnSetFocus(CWnd* pOldWnd)
 
 void CVideoProcessorDlg::OnDisplayChange(UINT bitsPerPixel, int width, int height)
 {
+	m_osdTargetName = {};
 	if (m_wantToTerminate)
 	{
 		DebugLog::Log(
@@ -14906,13 +15173,15 @@ void CVideoProcessorDlg::OnDisplayChange(UINT bitsPerPixel, int width, int heigh
 		displayWindow = m_fullScreenVideoWindow->GetHWND();
 	else if (m_windowedVideoWindow.GetSafeHwnd())
 		displayWindow = m_windowedVideoWindow.GetSafeHwnd();
+	const double previousRefreshRate = m_lastTargetRefreshRateHz;
 	const double configuredRefreshRate = GetActiveTargetRefreshRate(displayWindow);
 	RefreshUnifiedProfilesForRuleContext("display-refresh-change");
-	const double previousRefreshRate = m_lastAlphaTargetRefreshRateHz;
 	const bool materiallyDifferentRefreshFamily =
 		previousRefreshRate > 0.0 && configuredRefreshRate > 0.0 &&
 		std::fabs(previousRefreshRate - configuredRefreshRate) /
 			std::max(previousRefreshRate, configuredRefreshRate) >= 0.01;
+	if (materiallyDifferentRefreshFamily)
+		m_osdPlaybackSession.Restart();
 	m_alphaRefreshTransitionPending =
 		m_videoRenderer && !m_activeRendererIsDirectShow &&
 		materiallyDifferentRefreshFamily;
@@ -14967,6 +15236,7 @@ void CVideoProcessorDlg::OnDisplayChange(UINT bitsPerPixel, int width, int heigh
 		SetTimer(FULLSCREEN_FOCUS_TIMER_ID, 1000, nullptr);
 	}
 	CDialog::OnDisplayChange(bitsPerPixel, width, height);
+	UpdateEmbeddedPreview(true);
 }
 
 
@@ -15654,6 +15924,9 @@ void CVideoProcessorDlg::OnTimer(UINT_PTR nIDEvent)
 	// Handle regular 1-second timer for UI updates
 	if (nIDEvent == TIMER_ID_1SECOND)
 	{
+		// Recover missed child visibility notifications, including startup
+		// before the dialog is first shown. Ordinary moves use WM_MOVE.
+		UpdateEmbeddedPreview();
 		if (m_failedRendererRetirement)
 			UpdateState();
 		UpdateActiveOutputSweep(uiNow);
@@ -15820,6 +16093,7 @@ void CVideoProcessorDlg::OnTimer(UINT_PTR nIDEvent)
 		}
 
 		UpdateStatsOverlay();
+		if (m_videoDelay.Pending()) PublishSettledVideoDelay();
 		RefreshModernStatus();
 
 
@@ -15887,7 +16161,7 @@ void CVideoProcessorDlg::PollAspectRatioOsd()
 
 	m_lastStatsData->aspectRatio = label.ratio.c_str();
 	m_lastStatsData->aspectName = label.name.c_str();
-	m_statsOverlay->UpdateStats(*m_lastStatsData);
+	m_statsOverlay->UpdateAspectRatio(m_lastStatsData->aspectRatio, m_lastStatsData->aspectName);
 	std::vector<uint8_t> pixels;
 	int width = 0;
 	int height = 0;
@@ -15895,6 +16169,83 @@ void CVideoProcessorDlg::PollAspectRatioOsd()
 	if (m_statsOverlay->RenderBgra(pixels, width, height, stride))
 		m_videoRenderer->SetNativeStatsOverlay(
 			pixels.data(), pixels.size(), width, height, stride);
+}
+
+namespace
+{
+	// Inspect the windows above the already-topmost fullscreen host. Abort
+	// on real overlap, including an open taskbar, dialog or profile editor.
+	struct FullscreenStack
+	{
+		HWND host;
+		RECT output;
+		POINT cursor;
+		DWORD shellPid;
+		HWND edge = nullptr;
+		bool reachedHost = false;
+
+		static BOOL CALLBACK Visit(HWND window, LPARAM param)
+		{
+			auto& stack = *reinterpret_cast<FullscreenStack*>(param);
+			if (window == stack.host)
+			{
+				stack.reachedHost = true;
+				return FALSE;
+			}
+			if (!IsWindowVisible(window) || IsIconic(window)) return TRUE;
+			RECT bounds{}, overlap{};
+			if (!GetWindowRect(window, &bounds)) return FALSE;
+			if (!IntersectRect(&overlap, &stack.output, &bounds)) return TRUE;
+			DWORD cloaked = 0;
+			if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
+				cloaked) return TRUE;
+			RECT drawn{};
+			if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS,
+				&drawn, sizeof(drawn))) && !IntersectRect(&overlap, &stack.output, &drawn))
+				return TRUE; // invisible resize border from an adjacent monitor
+			DWORD pid = 0;
+			GetWindowThreadProcessId(window, &pid);
+			wchar_t name[64]{};
+			if (pid != stack.shellPid || !GetClassNameW(window, name, _countof(name)) ||
+				(wcscmp(name, L"Shell_TrayWnd") && wcscmp(name, L"Shell_SecondaryTrayWnd")) ||
+				!FullscreenFlipRecovery::RetractedEdge(stack.output, bounds, stack.cursor))
+				return FALSE;
+			stack.edge = window;
+			return TRUE;
+		}
+	};
+
+	void RecoverFullscreenStack(HWND host, const ObservedVideoDelayV1& sample,
+		FullscreenFlipRecovery& recovery, ULONGLONG now)
+	{
+		DisplayWindowGeometry::PhysicalCoordinates physical;
+		const auto monitor = reinterpret_cast<HMONITOR>(sample.monitor);
+		MONITORINFO info{sizeof(info)};
+		RECT bounds{};
+		POINT cursor{};
+		DWORD shellPid = 0;
+		const HWND shell = GetShellWindow();
+		if (!shell || !GetWindowThreadProcessId(shell, &shellPid) ||
+			!IsWindowVisible(host) || IsIconic(host) ||
+			!(GetWindowLongPtrW(host, GWL_EXSTYLE) & WS_EX_TOPMOST) ||
+			MonitorFromWindow(host, MONITOR_DEFAULTTONULL) != monitor ||
+			!GetMonitorInfo(monitor, &info) || !GetWindowRect(host, &bounds) ||
+			!EqualRect(&bounds, &info.rcMonitor) || !GetCursorPos(&cursor))
+			return;
+		FullscreenStack stack{host, bounds, cursor, shellPid};
+		EnumWindows(FullscreenStack::Visit, reinterpret_cast<LPARAM>(&stack));
+		if (!stack.reachedHost || !stack.edge || GetForegroundWindow() == stack.edge ||
+			!GetWindowRect(stack.edge, &bounds) || !GetCursorPos(&cursor) ||
+			!FullscreenFlipRecovery::RetractedEdge(info.rcMonitor, bounds, cursor))
+			return;
+
+		recovery.Attempted(now);
+		const BOOL raised = SetWindowPos(host, HWND_TOPMOST, 0, 0, 0, 0,
+			SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+		DebugLog::Log("VP fullscreen flip recovery: retracted taskbar=%p host=%p raised=%d error=%lu",
+			reinterpret_cast<void*>(stack.edge), reinterpret_cast<void*>(host),
+			raised ? 1 : 0, raised ? 0UL : GetLastError());
+	}
 }
 
 void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
@@ -15909,12 +16260,9 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 	// only while enabled; otherwise it remains on its low-overhead cadence.
 	g_displayRefreshRateSampler->SetWindow(displayWindow);
 	const double activeTargetRefreshRate =
-		GetActiveTargetRefreshRate(displayWindow);
-	if (m_videoRenderer && !m_activeRendererIsDirectShow &&
-		activeTargetRefreshRate > 0.0)
-	{
-		m_lastAlphaTargetRefreshRateHz = activeTargetRefreshRate;
-	}
+		GetActiveTargetRefreshRate(displayWindow, &m_osdTargetName);
+	if (m_videoRenderer && activeTargetRefreshRate > 0.0)
+		m_lastTargetRefreshRateHz = activeTargetRefreshRate;
 	// Seed interval compensation from the configured path family. The selected
 	// value still comes only from measured DXGI samples after validation.
 	g_displayRefreshRateSampler->SetNominalRate(activeTargetRefreshRate);
@@ -16734,9 +17082,38 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 		m_captureDeviceVideoState && m_captureDeviceVideoState->valid;
 	const bool cadenceWaitingForRates = cadenceCaptureActive &&
 		(!hasMeasuredCaptureRate || cadenceDisplayRate <= 0.0);
+	// One read of the observer's nonblocking snapshot. This UI-only trend
+	// does not select images, alter the scene target or schedule delay actions.
+	ObservedVideoDelayV1 driftSample{};
+	const auto* driftRenderer = dynamic_cast<const LibplaceboPluginVideoRenderer*>(m_videoRenderer.get());
+	// Check window stacking independently of OSD visibility, measured
+	// clock availability and drift overrides. Never run this on a preview.
+	const bool fullscreenPlayback = driftRenderer && cadenceCaptureActive &&
+		!m_wantToTerminate && !m_wantToRestartRenderer && !m_windowedFullScreenMode &&
+		m_fullScreenVideoWindow && displayWindow == m_fullScreenVideoWindow->GetHWND() &&
+		m_rendererFullscreenCheck.GetCheck() == BST_CHECKED;
+	const bool trendEligible = cadenceContract.rateSource == 3 && !cadenceWaitingForRates &&
+		cadenceCaptureActive && m_captureDeviceVideoState->displayMode &&
+		!m_captureDeviceVideoState->displayMode->IsInterlaced();
+	const bool showPresentMode = m_statsOverlayRequestedVisible && cadenceCaptureActive;
+	const bool observedDisplay = driftRenderer && (fullscreenPlayback || trendEligible || showPresentMode) &&
+		!resetCounters && m_osdPlaybackSession.CurrentPhase() == OsdPlaybackSession::Phase::Counting &&
+		driftRenderer->GetObservedPresentation(driftSample);
+	const auto flipTick = GetTickCount64();
+	const auto flipAction = m_fullscreenFlipRecovery.Observe(
+		fullscreenPlayback && observedDisplay ? &driftSample : nullptr, flipTick);
+	if (flipAction == FullscreenFlipRecovery::Action::Inspect)
+		RecoverFullscreenStack(displayWindow, driftSample, m_fullscreenFlipRecovery, flipTick);
+	else if (flipAction == FullscreenFlipRecovery::Action::Restored)
+		DebugLog::Log("VP fullscreen flip recovery: Independent Flip confirmed");
+	else if (flipAction == FullscreenFlipRecovery::Action::Unconfirmed)
+		DebugLog::Log("VP fullscreen flip recovery: still composed after window adjustment");
+	// During startup the renderer can already see composition, but its
+	// delay may still change. Never use a mode-only report as drift evidence.
+	const bool observedDrift = observedDisplay && trendEligible && driftSample.totalMs > 0;
 	m_cadenceIntervalEstimate.Update(GetTickCount64(),
 		hasMeasuredCaptureRate && cadenceCaptureActive ? measuredCaptureRate : 0.0,
-		cadenceDisplayRate, cadenceContract, cadenceWaitingForRates);
+		cadenceDisplayRate, cadenceContract, cadenceWaitingForRates, observedDrift ? &driftSample : nullptr);
 	const ULONGLONG cadenceLogTick = GetTickCount64();
 	if (cadenceCaptureActive &&
 		cadenceLogTick - m_lastCadenceIntervalLogTick >= 10000)
@@ -16744,12 +17121,16 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 		m_lastCadenceIntervalLogTick = cadenceLogTick;
 		DebugLog::Log(
 			"OSD cadence interval: capture_hz=%.9f display_hz=%.9f "
-			"source=%d evidence_s=%.1f mean_difference_hz=%.9f holding=%d status=%S",
+			"source=%d evidence_s=%.1f mean_difference_hz=%.9f holding=%d "
+			"method=%s trend_s=%.1f estimate_hz=%.9f status=%S",
 			hasMeasuredCaptureRate ? measuredCaptureRate : 0.0,
 			cadenceDisplayRate, cadenceContract.rateSource,
 			m_cadenceIntervalEstimate.EvidenceSeconds(),
 			m_cadenceIntervalEstimate.MeanDifferenceHz(),
 			m_cadenceIntervalEstimate.HoldingMeasurements() ? 1 : 0,
+			m_cadenceIntervalEstimate.UsingTrend() ? "presentmon" : "rates",
+			m_cadenceIntervalEstimate.TrendSeconds(),
+			m_cadenceIntervalEstimate.EstimatedDifferenceHz(),
 			m_cadenceIntervalEstimate.Text().c_str());
 	}
 
@@ -16802,7 +17183,16 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 	}
 	// Preserve the requested visibility through renderer handoff. The next
 	// refresh submits to the native API once ready; never create a desktop OSD.
-	if (!m_statsOverlay || (!nativeOverlay && !nativeSweepBanner && !resetCounters) || !m_lastStatsData)
+	if (!m_statsOverlay || !m_lastStatsData)
+		return;
+	const auto statsTick = GetTickCount64();
+	const bool presentedLiveFrame = cadenceCaptureActive && m_videoRenderer &&
+		m_videoRenderer->HasPresentedLiveFrame();
+	const bool finishingWarmup = m_osdPlaybackSession.CurrentPhase() == OsdPlaybackSession::Phase::WarmingUp;
+	const bool snapshotBaseline = m_osdPlaybackSession.Update(statsTick, cadenceCaptureActive, presentedLiveFrame,
+		m_captureDevice ? m_captureDevice->InputSignalGeneration() : 0, resetCounters,
+        !m_activeRendererIsDirectShow && m_rendererFirstFrameRevealPendingGeneration != 0);
+	if (!nativeOverlay && !nativeSweepBanner && !snapshotBaseline)
 		return;
 
 	StatsData stats;
@@ -16812,6 +17202,11 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 	stats.surfaceMode = m_fullScreenVideoWindow &&
 		::IsWindow(m_fullScreenVideoWindow->GetHWND()) ?
 		TEXT("Fullscreen") : TEXT("Windowed");
+	if (activeTargetRefreshRate > 0 && m_osdTargetName.monitorFriendlyDeviceName[0])
+	{
+		stats.surfaceMode += L" / ";
+		stats.surfaceMode += m_osdTargetName.monitorFriendlyDeviceName;
+	}
 	const bool sameStatsTelemetryGeneration = statsRenderer != nullptr &&
 		statsRenderer == m_lastStatsTelemetryRenderer &&
 		m_transitionGeneration == m_lastStatsTelemetryGeneration;
@@ -16881,12 +17276,9 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 		{
 			std::string name = RendererProfileConfig::FormatSelection(display->second);
 			std::string label;
-			if (snapshot->configuration &&
-				snapshot->configuration->TryGetString(
-					"vprenderer." + name, "label", label) &&
-				!ConfigFile::Trim(label).empty())
-				name = ConfigFile::Trim(label);
-			stats.dtmProfile = CString(name.c_str());
+			if (snapshot->configuration)
+				snapshot->configuration->TryGetString("vprenderer." + name, "label", label);
+			stats.dtmProfile = StatsData::DtmDisplayName(CString(name.c_str()), CString(label.c_str()));
 		}
 	}
 
@@ -16941,8 +17333,8 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 			stats.sceneDetectMode);
 	else
 		stats.sceneDetectMode = TEXT("Off");
-	// Keep the configured user choice (Off/Basic/Advanced) as the mode label.
-	// Renderer-native detector lifecycle is readiness, not a replacement mode.
+	if (m_sceneAwareTimingCorrection && IsAlphaRendererSelected())
+		stats.sceneDetectMode = TEXT("Correction");
 
 	// Queue stats
 	if (m_rendererState == RendererState::RENDERSTATE_RENDERING && m_videoRenderer)
@@ -17020,6 +17412,14 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 		// run beside them.
 		RendererHdrStatus hdrStatus;
 		stats.hasPlaybackCounters = libplaceboRenderer && libplaceboRenderer->GetPlaybackCounters(stats);
+        if (stats.hasPlaybackCounters)
+            libplaceboRenderer->GetDisplayCounters(stats.displayCounters, snapshotBaseline,
+                snapshotBaseline && finishingWarmup, &stats.headroom);
+        if (observedDisplay && !snapshotBaseline && presentedLiveFrame)
+            stats.SetObservedPresentMode(driftSample);
+        if (snapshotBaseline)
+            m_videoDelay.Arm(finishingWarmup && stats.hasPlaybackCounters &&
+                m_profileRuntime.HasActionForEvent("renderer.delay_ready") ? stats.displayCounters.cutoff : 0);
 		if (libplaceboRenderer && libplaceboRenderer->GetHdrStatus(hdrStatus))
 		{
             stats.hdr10 = HdrOsdFormatting::Static(hdrStatus);
@@ -17205,19 +17605,35 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 	LogDroppedCounterChanges(stats);
 
 	// Update overlay
-	const auto now = GetTickCount64();
-	if (resetCounters)
+	if (snapshotBaseline)
 	{
 		m_statsBaseline = stats;
-		m_statsStarted = now;
-		DebugLog::Log("OSD playback statistics reset: capture_missed=%llu renderer_dropped=%llu overflow=%llu recovery=%llu submit_gaps=%llu two_refresh=%llu repeats=%llu",
+		DebugLog::Log("OSD playback statistics reset: capture_missed=%llu renderer_dropped=%llu overflow=%llu recovery=%llu submit_gaps=%llu two_refresh=%llu repeats=%llu reason=%s",
 			stats.capturedDroppedFrames, stats.queueDroppedFrames, stats.overflowDrops,
-			stats.recoveryDrops, stats.longSubmissions, stats.twoRefresh, stats.repeatPresents);
+			stats.recoveryDrops, stats.longSubmissions, stats.twoRefresh, stats.repeatPresents,
+			resetCounters ? "manual" : "live-warmup-complete");
 	}
 	// Preserve raw data for monitoring and diagnostics, including while hidden.
 	StatsData displayed = stats;
-	displayed.Subtract(m_statsBaseline);
-	displayed.playbackSeconds = m_statsStarted ? (now - m_statsStarted) / 1000 : 0;
+	displayed.playbackPhase = m_osdPlaybackSession.CurrentPhase();
+	if (displayed.playbackPhase == OsdPlaybackSession::Phase::Counting)
+		displayed.Subtract(m_statsBaseline);
+	displayed.playbackSeconds = m_osdPlaybackSession.ElapsedSeconds(statsTick);
+    if (displayed.hasPlaybackCounters && displayed.playbackPhase == OsdPlaybackSession::Phase::Counting &&
+        (snapshotBaseline || statsTick - m_lastDisplayCountLogTick >= 5000))
+    {
+        m_lastDisplayCountLogTick = statsTick;
+        const auto split = displayed.OutputByCause();
+        const auto output = displayed.OutputFrames();
+        const auto& d = displayed.displayCounters;
+        DebugLog::Log("OSD output counts: cutoff=%lld first_qpc=%lld last_qpc=%lld shown=%llu discarded=%llu held=%llu repeated_presents=%llu intervals=%llu gaps=%llu fresh=%d error=%u dxgi_held=%llu vp_drops=%llu vp_repeats=%llu dropped=%llu repeated=%llu coverage=%s planned_drops=%llu planned_repeats=%llu unplanned_drops=%llu unplanned_repeats=%llu",
+            d.cutoff, d.firstPresent, d.lastPresent, d.displayed, d.discarded, d.held, d.repeated,
+            d.intervals, d.gaps, int(d.fresh), d.error, d.dxgiHeld, displayed.queueDroppedFrames,
+            displayed.repeatPresents, output.dropped, output.repeated,
+            output.coverage == OutputTotals::Coverage::Observed ? "observed" :
+            output.coverage == OutputTotals::Coverage::Partial ? "partial" : "vp",
+            split.plannedDrops, split.plannedRepeats, split.unplannedDrops, split.unplannedRepeats);
+    }
 	m_statsOverlay->UpdateStats(displayed);
 	if (nativeOverlay)
 	{
@@ -17226,8 +17642,18 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 		int height = 0;
 		int stride = 0;
 		if (m_statsOverlay->RenderBgra(pixels, width, height, stride))
+		{
 			m_videoRenderer->SetNativeStatsOverlay(
 				pixels.data(), pixels.size(), width, height, stride);
+			if (cadenceLogTick == m_lastCadenceIntervalLogTick)
+				DebugLog::Log("OSD submitted: surface='%S' monitor=%S cadence='%S' frame_samples=%u avg_ms=%.3f avg_pct=%.2f avg_left_ms=%.3f max_ms=%.3f max_pct=%.2f max_left_ms=%.3f observed_mode=%u present='%S'",
+					displayed.surfaceMode.GetString(), monitorDeviceName.c_str(),
+					displayed.cadenceIntervalEstimate.GetString(), displayed.headroom.frameSamples,
+					displayed.headroom.average.usedMs, displayed.headroom.average.usedPercent,
+					displayed.headroom.average.remainingMs, displayed.headroom.peak.usedMs,
+					displayed.headroom.peak.usedPercent, displayed.headroom.peak.remainingMs,
+					displayed.observedPresentMode, displayed.ObservedPresentName());
+		}
 	}
 	if (nativeSweepBanner)
 	{

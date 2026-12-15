@@ -24,6 +24,17 @@ namespace
 	}
 }
 
+uint32_t AlphaDisplayedFrame::RefreshesSince(const AlphaDisplayedFrame& previous, int64_t nowQpc) const
+{
+	if (!previous.presentId || !presentId || presentId != previous.presentId + 1 ||
+		!previous.refresh || refresh <= previous.refresh ||
+		qpcFrequency != previous.qpcFrequency || previous.displayQpc <= 0 ||
+		displayQpc <= previous.displayQpc || displayQpc > nowQpc ||
+		displayQpc > previous.ValidUntilQpc() || nowQpc > ValidUntilQpc())
+		return 0;
+	return refresh - previous.refresh;
+}
+
 int64_t AlphaDisplayedFrame::ValidUntilQpc() const
 {
 	// The OSD shows a recent flip, including between source submissions.
@@ -55,7 +66,7 @@ bool AlphaDisplayedFrame::DelayAt(int64_t hardwareNow, int64_t hardwareFrequency
 
 void AlphaOsdDelayEstimate::Submitted(const AlphaPresentationRecord& record,
 	int64_t frequency, double targetHz, unsigned queueDepth, uint64_t revision,
-	uintptr_t targetMonitor)
+	uintptr_t targetMonitor, int64_t slotReadyQpc, double slotWaitMs, uint64_t epoch)
 {
 	if (!targetMonitor || !std::isfinite(targetHz) || targetHz < 10.0 || targetHz > 500.0 ||
 		record.selectedCaptureTimestamp < 0 || record.swapEndQpc <= 0 || frequency <= 0)
@@ -68,10 +79,12 @@ void AlphaOsdDelayEstimate::Submitted(const AlphaPresentationRecord& record,
 	const unsigned capacity = (std::max)(1u, queueDepth);
 	// Without display phase the average wait to the next refresh is half a period.
 	double leadMs = 0.5 * periodMs;
-	if (monitor == targetMonitor && generation == record.generation && outputRevision == revision &&
+	const bool continuous = monitor == targetMonitor && generation == record.generation &&
+		outputRevision == revision && outputEpoch == epoch && !record.frameStatsDisjoint &&
 		submission.qpcFrequency == frequency && depth == capacity &&
 		std::abs(targetHz - refreshHz) <= targetHz * 0.001 &&
-		record.swapEndQpc >= submission.swapEndQpc && record.swapEndQpc <= submission.ValidUntilQpc())
+		record.swapEndQpc > submission.swapEndQpc && record.swapEndQpc <= submission.ValidUntilQpc();
+	if (continuous)
 	{
 		// Each submitted buffer consumes a refresh. Elapsed time drains the
 		// modeled queue, and the negotiated queue capacity bounds its lead.
@@ -79,15 +92,84 @@ void AlphaOsdDelayEstimate::Submitted(const AlphaPresentationRecord& record,
 		const double queuedMs = (std::min)(presentMs + periodMs - elapsedMs, capacity * periodMs);
 		leadMs = (std::max)(leadMs, queuedMs);
 	}
+	if (!continuous)
+	{
+		probeDisabled = false;
+		probePeakMs = 0;
+		lastQueryQpc = 0;
+	}
+	// A steady one-in/one-out FIFO can be full indefinitely without a burst.
+	// Two successive waits a refresh apart suggest that each newly freed
+	// slot replaces one of capacity pending presents. A free slot at startup,
+	// an expired wait or a source stall cannot establish this phase.
+	const bool waited = queueDepth && !record.frameStatsDisjoint &&
+		slotReadyQpc > 0 && slotReadyQpc <= record.submitQpc && record.submitQpc <= record.swapEndQpc &&
+		slotWaitMs >= periodMs * 0.125 && slotWaitMs <= periodMs * 1.25 &&
+		(!continuous || slotReadyQpc > submission.swapEndQpc);
+	const double workMs = waited ? (record.swapEndQpc - slotReadyQpc) * 1000.0 / frequency : 0.0;
+	const bool usableSlot = waited && workMs < periodMs;
+	slotEstimate = false;
+	if (continuous && usableSlot && lastWaitQpc > 0 && slotReadyQpc > lastWaitQpc)
+	{
+		const double spacingMs = (slotReadyQpc - lastWaitQpc) * 1000.0 / frequency;
+		if (std::abs(spacingMs - periodMs) <= periodMs * 0.25)
+		{
+			// Count from the slot wake, subtracting all time through Present
+			// exactly once. Never add queue capacity to the prior estimate.
+			leadMs = capacity * periodMs - workMs;
+			slotEstimate = true;
+		}
+	}
+	// A source stall, new chain, skipped submission or missed slot ends
+	// the run of consecutive presents on which the count was based.
+	if (!slotEstimate || !record.presentId || !submission.presentId ||
+		record.presentId != submission.presentId + 1 ||
+		record.swapEndQpc - lastSampleQpc > frequency)
+	{
+		pending = lastPending = lastSampleId = 0;
+		lastSampleQpc = 0;
+	}
+	if (slotEstimate && pending)
+		leadMs += (static_cast<double>(pending) - capacity) * periodMs;
+	lastWaitQpc = usableSlot ? slotReadyQpc : 0;
+	outputEpoch = epoch;
 	// Reuse the clock-pair conversion at the measured end of Present. Add
 	// the unobserved wait separately so a prediction is never a DXGI timestamp.
 	submission = {record.selectedCaptureTimestamp, record.swapEndQpc, record.swapEndQpc, frequency};
+	submission.selectedSource = record.selectedSourceSequence;
+	submission.presentId = record.presentId;
 	generation = record.generation;
 	outputRevision = revision;
 	monitor = targetMonitor;
 	refreshHz = targetHz;
 	depth = capacity;
 	presentMs = leadMs;
+}
+
+bool AlphaOsdDelayEstimate::NeedsCount() const
+{
+	return slotEstimate && submission.presentId && !probeDisabled &&
+		(!lastQueryQpc || submission.swapEndQpc - lastQueryQpc >= submission.qpcFrequency / 4);
+}
+
+void AlphaOsdDelayEstimate::ObserveCount(uint32_t displayedId, double queryMs)
+{
+	if (!NeedsCount()) return;
+	probePeakMs = (std::max)(probePeakMs, queryMs);
+	probeDisabled = !std::isfinite(queryMs) || queryMs < 0 || queryMs > 0.5;
+	const uint32_t id = submission.presentId;
+	const unsigned count = id - displayedId;
+	const bool valid = !probeDisabled && displayedId && displayedId < id &&
+		count >= depth && count <= depth + 1;
+	// Require two samples with identical occupancy and forward progress.
+	// Absence, disagreement and stale counts revert to the waitable estimate.
+	const unsigned next = valid && lastPending == count && id > lastSampleId ? count : 0;
+	presentMs += (static_cast<double>(next ? next : depth) -
+		(pending ? pending : depth)) * 1000.0 / refreshHz;
+	pending = next;
+	lastPending = valid ? count : 0;
+	lastQueryQpc = lastSampleQpc = submission.swapEndQpc;
+	lastSampleId = id;
 }
 
 bool AlphaOsdDelayEstimate::DelayAt(int64_t hardwareNow, int64_t hardwareFrequency,
@@ -279,7 +361,8 @@ void AlphaPresentationTelemetry::Observe(
 				const int64_t displayQpc = sample.syncQpc + offset;
 				if (displayQpc >= exact->submitQpc)
 					m_displayedFrame = {exact->selectedCaptureTimestamp, exact->swapEndQpc,
-						displayQpc, m_qpcFrequency};
+						displayQpc, m_qpcFrequency, exact->presentId, sample.presentRefreshCount,
+						exact->selectedSourceSequence};
 			}
 		}
 	}

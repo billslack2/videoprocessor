@@ -12,6 +12,26 @@ class AlphaRecoveryHistory
 public:
     static constexpr size_t Capacity = 16;
     static constexpr size_t Before = 6, After = 4;
+    // Diagnostic only. Durations are wall time. Lookahead is within preRender,
+    // upload within preparation. A cached repeat has no new source stages.
+    struct Stages {
+        double previewWait=-1, dequeueWait=-1, preRender=-1, lookahead=-1, renderLock=-1;
+        double preparation=-1, upload=-1, render=-1;
+        double eligibility=-1, resume=-1;
+        bool transferHit=false, transferFallback=false;
+        const char* transferMiss="none"; // static reason, never a source reference
+        // Subset of the raw over-budget counter only. Count neither lock
+        // contention nor time to wake after becoming eligible as queue wait.
+        double WithoutQueueWait(double work) const
+        {
+            return eligibility > 0 && eligibility <= previewWait && previewWait <= work
+                ? work - eligibility : work;
+        }
+        bool WithinBudgetWithoutQueueWait(double work, double budget) const
+        {
+            return budget > 0 && work > budget && WithoutQueueWait(work) <= budget;
+        }
+    };
     struct Row {
         uint64_t generation = 0, epoch = 0, serial = 0, source = 0, frame = 0;
         uint64_t trigger = 0;
@@ -25,6 +45,9 @@ public:
         double gpu = -1, core = -1;
         bool slotTimeout = false;
         double softwareMs = 0;
+        int64_t readyQpc=0, swapEndQpc=0, qpcHz=0;
+        uint64_t selectedSource=0;
+        Stages stages{};
     };
 
     template<class Emit>
@@ -52,17 +75,29 @@ public:
     // No wait, timer, or dependency on optional DXGI statistics.
     bool CanKeepReadyHead(uint64_t gen, uint64_t outputEpoch, uint64_t serial,
         uint64_t head, size_t depth, size_t target, size_t capacity,
-        double ageMs, double periodMs, double cycleMs) const
+        double ageMs, double periodMs, double cycleMs, double matchedThresholdMs = 0) const
     {
         if (gen != generation || outputEpoch != epoch || serial != last ||
             count < Before + 1 || depth <= target || depth >= capacity ||
             depth - target > 3 || !(periodMs > 0) ||
             !(cycleMs > 0 && cycleMs < 1.5 * periodMs) ||
-            !(ageMs > 0 && ageMs <= (depth - 1 + 0.125) * periodMs))
-            return false;
+            !(ageMs > 0)) return false;
         const auto& current = rows[last % Capacity];
         if (current.source + 1 != head || current.depth + 2 < depth ||
             current.depth > depth || !(current.oldest > 0)) return false;
+
+        // At the capture boundary the same head can be six periods old with
+        // six or seven entries, depending on which thread took the lock first.
+        // Treat the still-pending arrival like the arrived one only near the
+        // stale threshold, with room for it and a sub-period render cycle.
+        if (ageMs > (depth - 1 + 0.125) * periodMs) {
+            if (!(matchedThresholdMs > 0 && ageMs >= matchedThresholdMs &&
+                  ageMs <= matchedThresholdMs + periodMs / 8 &&
+                  ageMs >= (depth - 0.125) * periodMs && ageMs <= (depth + 0.125) * periodMs &&
+                  current.depth == depth && capacity - depth >= 2 &&
+                  cycleMs < periodMs && current.oldest <= ageMs &&
+                  ageMs - current.oldest < periodMs)) return false;
+        }
         const auto& first = rows[(last - Before) % Capacity];
         // Reject a growing backlog even when each individual gap is small.
         if (current.oldest > first.oldest + 0.25 * periodMs ||
@@ -168,6 +203,15 @@ public:
             row.gpu = total;
             row.core = core;
         }
+    }
+
+    // Keep incident recording independent of the optional refresh clock.
+    // A slow source on a faster output has intentional gaps between presents.
+    static bool TraceSubmitGap(double gapMs, double displayPeriodMs, bool refreshClock,
+        bool matchedSource, bool temporal, bool repeat)
+    {
+        return displayPeriodMs > 0 && gapMs > 1.5 * displayPeriodMs &&
+            (refreshClock || (matchedSource && !temporal && !repeat));
     }
 
     // The ordinary gap throttle must never hide a subsequent recovery.

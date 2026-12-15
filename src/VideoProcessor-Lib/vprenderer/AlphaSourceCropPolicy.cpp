@@ -1034,6 +1034,67 @@ namespace AlphaSourceCrop
 			candidateGeometry.bottom > trustedGeometry.bottom;
 	}
 
+    // A full-height pillarbox can disprove both old horizontal mattes even
+    // while its left/right coordinates vary. The reverse uses the same rule.
+    // Count only the old pair. The new bars receive no confirmation credit.
+    static bool OppositeBarPairs(const ActivePictureBounds& base, const ActivePictureBounds& next)
+    {
+        using Axes = ActivePictureBounds::BarAxes;
+        const int w = base.rasterWidth, h = base.rasterHeight;
+        if (!ValidBounds(base,w,h) || !ValidBounds(next,w,h)) return false;
+        const auto vertical = [=](const ActivePictureBounds& b) {
+            return b.trustedBarAxes == Axes::TOP_BOTTOM && b.top > 0 && b.bottom < h &&
+                b.left == 0 && b.right == w;
+        };
+        const auto horizontal = [=](const ActivePictureBounds& b) {
+            return b.trustedBarAxes == Axes::LEFT_RIGHT && b.left > 0 && b.right < w &&
+                b.top == 0 && b.bottom == h;
+        };
+        return (vertical(base) && horizontal(next)) || (horizontal(base) && vertical(next));
+    }
+
+    static void ObserveDisprovedPair(const TransitionAdmissionInput& input,
+        OutwardPictureConfirmationDecision& decision)
+    {
+        const auto& pixels = input.retention;
+        const auto& raw = pixels.activePicture;
+        const auto& base = input.presentationBeforeObservation;
+        const auto& next = input.outwardCandidate;
+        const auto& id = input.sourceIdentity;
+        if (!decision.broadOpposingPicture || !input.sourceSequence ||
+            id.transportGeneration != input.sourceGeneration || id.acceptedSequence != input.sourceSequence ||
+            !input.policyGeneration || !input.continuityGeneration ||
+            !pixels.expansionStripsAvailable || pixels.globalNearBlack || pixels.relocatedOverlayExclusionEvaluated ||
+            !SameTrustedCropContract(pixels.expansionBase,base) ||
+            !SameTrustedCropContract(pixels.expansionCandidate,next) ||
+            !raw.available || raw.authorityOrigin != ActivePictureAuthorityOrigin::NATIVE ||
+            raw.classification != ActivePictureClassification::BAR_CROP_TRUSTED ||
+            raw.axisEvidence.HasFailedBar() || raw.axisEvidence.verticalCropGlyphExclusions ||
+            !SameTrustedCropContract(raw.trustedBounds,next) || !OppositeBarPairs(base,next) ||
+            ActivePictureTransitionModel::WithinStableAspectDeadband(base,next))
+            return;
+        const auto& previous = input.previousOutward;
+        auto& state = decision.state;
+        state.pairPolicy = input.policyGeneration;
+        state.pairContinuity = input.continuityGeneration;
+        state.pairViewport = id.viewportGeneration;
+        state.pairDomain = id.analysisDomainKey;
+        state.pairFormat = id.sourceFormatGeneration;
+        state.pairRenderer = id.rendererGeneration;
+        state.disprovedPairSamples = 1;
+        if (!previous.disprovedPairSamples || previous.sourceGeneration != input.sourceGeneration ||
+            !SameTrustedCropContract(previous.base,base) || previous.pairPolicy != state.pairPolicy ||
+            previous.pairContinuity != state.pairContinuity || previous.pairViewport != state.pairViewport ||
+            previous.pairDomain != state.pairDomain || previous.pairFormat != state.pairFormat ||
+            previous.pairRenderer != state.pairRenderer)
+            return;
+        if (previous.lastObservedSourceSequence == input.sourceSequence)
+            state.disprovedPairSamples = previous.disprovedPairSamples;
+        else if (previous.lastObservedSourceSequence + 1 == input.sourceSequence)
+            state.disprovedPairSamples = std::min(OUTWARD_PICTURE_CONFIRMATIONS_REQUIRED,
+                previous.disprovedPairSamples + 1);
+    }
+
     static bool CurrentPixelsDisproveSidePair(const TransitionAdmissionInput& input)
     {
         const auto& base = input.trustedGeometry;
@@ -1082,6 +1143,7 @@ namespace AlphaSourceCrop
 			? ConfirmOutwardPictureTransition(input.previousOutward, input.presentationBeforeObservation,
 				input.outwardCandidate, input.retention, input.sourceGeneration, input.sourceSequence)
 			: OutwardPictureConfirmationDecision{};
+        ObserveDisprovedPair(input, decision.outward);
 		const bool continuingEpisode = decision.outward.state.confirmations != 0 &&
 			input.previousOutward.confirmations != 0 &&
 			input.previousOutward.sourceGeneration == input.sourceGeneration &&
@@ -1104,6 +1166,28 @@ namespace AlphaSourceCrop
 			decision.observation.classification = decision.deferPresentation || decision.deferOutward
 				? ActivePictureClassification::PROVISIONAL : input.evidence.classification;
 		}
+        // A delayed or mismatched worker result cannot withdraw a crop. This
+        // is negative evidence only, for the exact old line tested on this source.
+        const auto& checked=input.retention.relativeContinuation;
+        if ((checked.crossingTopDepth || checked.crossingBottomDepth) &&
+            decision.observation.classification==ActivePictureClassification::PROVISIONAL &&
+            input.compatiblePresentation && input.trustedGeometryAvailable &&
+            input.evidence.available && input.evidence.authorityOrigin==ActivePictureAuthorityOrigin::NATIVE &&
+            (input.evidence.classification==ActivePictureClassification::FULL_RASTER_TRUSTED ||
+             input.evidence.classification==ActivePictureClassification::PROVISIONAL) &&
+            input.trustedGeneration==input.sourceGeneration && input.sourceGeneration && input.sourceSequence &&
+            input.sourceIdentity.transportGeneration==input.sourceGeneration &&
+            input.sourceIdentity.acceptedSequence==input.sourceSequence &&
+            input.policyGeneration && input.continuityGeneration &&
+            checked.policyGeneration==input.policyGeneration && checked.continuityGeneration==input.continuityGeneration &&
+            SameAnalysisFrameIdentity(checked.identity,input.sourceIdentity) &&
+            SameTrustedCropContract(checked.base,input.trustedGeometry) &&
+            SameTrustedCropContract(checked.base,input.presentationBeforeObservation) &&
+            checked.candidate.SameRectangleAndAxes(input.outwardCandidate)) {
+            auto& axis=decision.observation.axisEvidence;
+            if (checked.crossingTopDepth) axis.pictureTopDepth=checked.crossingTopDepth;
+            if (checked.crossingBottomDepth) axis.pictureBottomDepth=checked.crossingBottomDepth;
+        }
 		const auto& proposed = input.evidence.proposedBounds;
 		const auto axes = input.evidence.trustedBounds.trustedBarAxes;
 		auto coherentMargin = [](const ActivePictureEdgeEvidence& edge) {
@@ -1131,11 +1215,15 @@ namespace AlphaSourceCrop
 		// the unresolved horizontal pixels and grants no horizontal crop authority.
 		decision.observation.transitionDeferred = decision.observation.transitionDeferred ||
 			decision.deferPartialComposition;
-        if (decision.deferOutward && !decision.deferPresentation && !decision.deferPartialComposition &&
-            CurrentPixelsDisproveSidePair(input))
+        const bool pairDisproved = input.allowPairWithdrawal &&
+            decision.outward.state.disprovedPairSamples >= OUTWARD_PICTURE_CONFIRMATIONS_REQUIRED &&
+            input.trustedGeometryAvailable && input.trustedGeneration == input.sourceGeneration &&
+            SameTrustedCropContract(input.trustedGeometry,input.presentationBeforeObservation);
+        if (decision.deferOutward && !decision.deferPartialComposition &&
+            (pairDisproved || (!decision.deferPresentation && CurrentPixelsDisproveSidePair(input))))
         {
-            decision.observation.disprovedSideBase = input.trustedGeometry;
-            decision.observation.disprovedSideSequence = input.sourceSequence;
+            decision.observation.disprovedMatteBase = input.trustedGeometry;
+            decision.observation.disprovedMatteSequence = input.sourceSequence;
         }
         const char* spatialRejection = decision.deferPartialComposition ? "partial-composition" :
             CurrentSpatialExpansionRejection(input,decision.currentSpatialRelative);
@@ -3176,6 +3264,10 @@ namespace AlphaSourceCrop
 		const auto& proof = input.currentNativeOutwardProof;
 		const auto& entry = episode.entryTrustedCrop;
 		const auto& candidate = input.currentObservation;
+        const bool changedPair = proof.disprovedPairSamples != 0 &&
+            proof.proofRoute == OutwardPictureProofRoute::BROAD_OCCUPANCY &&
+            OppositeBarPairs(entry,candidate) &&
+            !ActivePictureTransitionModel::WithinStableAspectDeadband(entry,candidate);
 		if (episode.mode != NearBlackPresentationMode::FULL_RASTER ||
 			!episode.entryTrustedCropAvailable ||
 			episode.entryTrustedCropOrigin != ActivePictureAuthorityOrigin::NATIVE ||
@@ -3184,8 +3276,8 @@ namespace AlphaSourceCrop
 			input.sceneBoundary || input.cadenceRepeat ||
 			!input.measurementCurrent || !input.nearBlackEvaluated ||
 			input.globalNearBlack || input.fullRasterAuthorityAvailable ||
-			!input.trustedCropAvailable ||
-			input.trustedCropOrigin != ActivePictureAuthorityOrigin::NATIVE ||
+            (!input.trustedCropAvailable && !changedPair) ||
+            (input.trustedCropAvailable && input.trustedCropOrigin != ActivePictureAuthorityOrigin::NATIVE) ||
 			!input.currentObservationAvailable ||
 			input.currentObservationClassification != ActivePictureClassification::BAR_CROP_TRUSTED ||
 			input.currentObservationOrigin != ActivePictureAuthorityOrigin::NATIVE ||
@@ -3195,11 +3287,11 @@ namespace AlphaSourceCrop
 			!input.retentionEvaluated || input.retentionSafe ||
 			input.retentionSourceGeneration != input.sourceGeneration ||
 			input.retentionSourceSequence != input.sourceSequence ||
-			!SameTrustedCropContract(input.trustedCrop, entry) ||
+            (input.trustedCropAvailable && !SameTrustedCropContract(input.trustedCrop, entry)) ||
 			!SameTrustedCropContract(input.retentionBounds, entry) ||
 			!ValidBounds(candidate, entry.rasterWidth, entry.rasterHeight) ||
-			candidate.trustedBarAxes != entry.trustedBarAxes ||
-			!ContainedBounds(candidate, entry) || SameBounds(candidate, entry))
+            (!changedPair && (candidate.trustedBarAxes != entry.trustedBarAxes ||
+                !ContainedBounds(candidate, entry) || SameBounds(candidate, entry))))
 			return false;
 
 		// Bind the producer sample and both exact contracts to this frame.
@@ -3580,7 +3672,9 @@ namespace AlphaSourceCrop
 			if (decision.state.nativeOutwardReleaseSamples >=
 					OUTWARD_PICTURE_CONFIRMATIONS_REQUIRED &&
 				input.currentNativeOutwardProof.confirmations >=
-					OUTWARD_PICTURE_CONFIRMATIONS_REQUIRED)
+					OUTWARD_PICTURE_CONFIRMATIONS_REQUIRED &&
+                (!OppositeBarPairs(decision.state.entryTrustedCrop,input.currentObservation) ||
+                 input.currentNativeOutwardProof.disprovedPairSamples >= OUTWARD_PICTURE_CONFIRMATIONS_REQUIRED))
 			{
 				decision.state = {};
 				decision.bootstrapReleased = true;

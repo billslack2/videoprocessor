@@ -2,6 +2,7 @@
 #include "CppUnitTest.h"
 
 #include <DisplayRefreshRatePolicy.h>
+#include <DisplayModeTarget.h>
 
 #include <limits>
 
@@ -12,6 +13,75 @@ namespace Tests
 	TEST_CLASS(DisplayRefreshRatePolicyTests)
 	{
 	public:
+        TEST_METHOD(NativeOutputUsesTheBoundDisplayPreferenceAtTvAndFilmRates)
+        {
+            const std::vector<DisplayOutputMode> modes{
+                {7680,4320,{60,1}}, {4096,2160,{24000,1001}}, {2560,1440,{75,1}},
+                {3840,2160,{60,1}}, {3840,2160,{59941,1000}}, {3840,2160,{24000,1001}},
+                {2560,1440,{59951,1000}}};
+            const DisplayRefreshRational current{59941,1000};
+            for (auto rate : {DisplayRefreshRational{60000,1001}, DisplayRefreshRational{24000,1001}})
+            {
+                const auto choices = RankNativeDisplayModes(rate, false, current, 3840, 2160, modes);
+                Assert::IsTrue(!choices.empty());
+                for (const auto& choice : choices)
+                    Assert::IsTrue(choice.mode.width == 3840 && choice.mode.height == 2160);
+                Assert::IsTrue(DisplayRefreshRatesEquivalentForRestore(choices.front().mode.refreshRate, rate));
+            }
+            const auto lg = RankNativeDisplayModes({24000,1001}, false, {59951,1000}, 2560, 1440, modes);
+            Assert::IsTrue(lg.size()==1 && lg.front().mode.width==2560 &&
+                lg.front().mode.refreshRate.numerator==59951);
+            Assert::IsTrue(RankNativeDisplayModes(current,false,current,0,0,modes).empty());
+            Assert::IsTrue(RankNativeDisplayModes(current,false,current,1920,1080,modes).empty());
+            Assert::IsTrue(RankNativeDisplayModes({24000,1001},false,current,3840,2160,
+                {{3840,2160,{75,1}}}).empty());
+        }
+
+        TEST_METHOD(NativeOutputRequiresMatchingDesktopAndWireEvenWhenRefreshAlreadyMatches)
+        {
+            const DisplayOutputModeState scaled{2560,1440,3840,2160,{59941,1000},DisplayOutputScan::Progressive,true};
+            const DisplayOutputModeState nativeMode{3840,2160,3840,2160,{60000,1001},DisplayOutputScan::Progressive,true};
+            Assert::IsTrue(DisplayOutputModePrefersGdi(scaled, nativeMode));
+            Assert::IsFalse(DisplayOutputModePrefersGdi(nativeMode, scaled));
+            Assert::IsFalse(DisplayOutputModeMatches(nativeMode, scaled));
+            Assert::IsFalse(DisplayOutputModeMatches(scaled, nativeMode));
+            DisplayOutputModeVerifier verifier(nativeMode);
+            Assert::IsFalse(verifier.Observe(true, scaled));
+            Assert::IsFalse(verifier.Observe(true, nativeMode));
+            Assert::IsTrue(verifier.Observe(true, nativeMode));
+        }
+
+        TEST_METHOD(KeepOnlyDedicatedAutomaticRefreshWithRestoreOwnership)
+        {
+            using Mode = RefreshRateSwitchMode;
+            Assert::IsTrue(MayKeepDedicatedRefresh(Mode::Always, false, true, true));
+            Assert::IsFalse(MayKeepDedicatedRefresh(Mode::Never, false, true, true));
+            Assert::IsFalse(MayKeepDedicatedRefresh(Mode::FullscreenOnly, false, true, true));
+            Assert::IsFalse(MayKeepDedicatedRefresh(Mode::Always, true, true, true));
+            Assert::IsFalse(MayKeepDedicatedRefresh(Mode::Always, false, false, true));
+            Assert::IsFalse(MayKeepDedicatedRefresh(Mode::Always, false, true, false));
+        }
+
+        TEST_METHOD(ShutdownOrLostContinuityAlwaysRestoresRefresh)
+        {
+            Assert::IsTrue(IsTemporaryDisplayHandoff(true,true,true,true,false));
+            Assert::IsFalse(IsTemporaryDisplayHandoff(true,true,true,true,true));
+            Assert::IsFalse(IsTemporaryDisplayHandoff(false,true,true,true,false));
+            Assert::IsFalse(IsTemporaryDisplayHandoff(true,false,true,true,false));
+            Assert::IsFalse(IsTemporaryDisplayHandoff(true,true,false,true,false));
+            Assert::IsFalse(IsTemporaryDisplayHandoff(true,true,true,false,false));
+        }
+
+        TEST_METHOD(RefreshHandoffKeepsExactSourceAndVerifiedPhysicalOutput)
+        {
+            const DisplayRefreshRational film{24000,1001}, actual{23976,1000}, desktop{59941,1000};
+            Assert::IsTrue(SameRefreshSession(film,{48000,2002},actual,{2997,125},true));
+            Assert::IsFalse(SameRefreshSession(film,{24,1},actual,actual,true));
+            Assert::IsFalse(SameRefreshSession(film,film,actual,desktop,true));
+            Assert::IsFalse(SameRefreshSession(film,film,actual,actual,false));
+            Assert::IsFalse(SameRefreshSession(film,film,{}, {},true));
+        }
+
 		static DisplayRefreshRateInput StableInput(
 			double candidateRateHz,
 			double nominalRateHz)
@@ -340,6 +410,85 @@ namespace Tests
 			Assert::IsTrue(RankDisplayRefreshModesForInput({0,1},false,{{60,1}}).empty());
 			Assert::IsTrue(RankDisplayRefreshModesForInput({30,0},false,{{60,1}}).empty());
 			Assert::IsTrue(RankDisplayRefreshModesForInput({UINT32_MAX,1},true,{{60,1}}).empty());
+		}
+
+		// Synthetic CCD snapshots. Target 30 is the re-enumerated Epson,
+		// target 20 is a desktop monitor, and target 40 has no usable identity.
+		static LONG WINAPI QueryTestDisplay(DISPLAYCONFIG_DEVICE_INFO_HEADER* header)
+		{
+			if (header->type == DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME)
+			{
+				auto& name = *reinterpret_cast<DISPLAYCONFIG_TARGET_DEVICE_NAME*>(header);
+				if (header->id != 10 && header->id != 20 && header->id != 30) return ERROR_NOT_FOUND;
+				wcscpy_s(name.monitorDevicePath, header->id == 20 ? L"desktop-monitor" : L"epson-projector");
+				return ERROR_SUCCESS;
+			}
+			if (header->type == DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME)
+			{
+				auto& name = *reinterpret_cast<DISPLAYCONFIG_SOURCE_DEVICE_NAME*>(header);
+				swprintf_s(name.viewGdiDeviceName, L"DISPLAY%u", header->id);
+				return ERROR_SUCCESS;
+			}
+			return ERROR_NOT_SUPPORTED;
+		}
+
+		static DISPLAYCONFIG_PATH_INFO ActivePath(UINT32 source, UINT32 target, UINT32 rate)
+		{
+			DISPLAYCONFIG_PATH_INFO path{};
+			path.sourceInfo.id = source;
+			path.targetInfo.id = target;
+			path.targetInfo.refreshRate = {rate, 1000};
+			return path;
+		}
+
+		TEST_METHOD(RestoreFollowsReturningProjectorAndVerifiesItsRateAfterGdiRenumbering)
+		{
+			auto original = ActivePath(1, 10, 24000);
+			const DisplayRefreshRational originalRate{original.targetInfo.refreshRate.Numerator, 1000};
+			DisplayModeTarget target;
+			Assert::IsTrue(target.Bind(&original, 1, 0, QueryTestDisplay));
+			auto desktop = ActivePath(1, 20, 59951);
+			size_t index = 99;
+			std::wstring source;
+			Assert::IsFalse(target.Find(&desktop, 1, index, &source, QueryTestDisplay));
+			Assert::AreEqual(size_t(99), index);
+			DISPLAYCONFIG_PATH_INFO returned[] = {desktop, ActivePath(3, 30, 59941)};
+			Assert::IsTrue(target.Find(returned, 2, index, &source, QueryTestDisplay));
+			Assert::AreEqual(size_t(1), index);
+			Assert::AreEqual(L"DISPLAY3", source.c_str());
+			returned[index].targetInfo.refreshRate = {24000, 1000};
+			Assert::AreEqual(UINT32(59951), returned[0].targetInfo.refreshRate.Numerator);
+			DisplayRefreshRestoreVerifier verifier(originalRate);
+			const auto observe = [&] {
+				DISPLAYCONFIG_RATIONAL rate{};
+				const bool found = target.Find(returned, 2, index, nullptr, QueryTestDisplay);
+				if (found) rate = returned[index].targetInfo.refreshRate;
+				return verifier.Observe(found, {rate.Numerator, rate.Denominator});
+			};
+			Assert::IsFalse(observe());
+			// A different panel at exactly 24 Hz cannot complete verification.
+			returned[0].targetInfo.refreshRate = {24000, 1000};
+			returned[1].targetInfo.id = 40;
+			Assert::IsFalse(observe());
+			returned[1].targetInfo.id = 30;
+			Assert::IsFalse(observe());
+			Assert::IsTrue(observe());
+		}
+
+		TEST_METHOD(ModeChangeDeclinesUnidentifiedAndAmbiguousTargets)
+		{
+			DISPLAYCONFIG_PATH_INFO paths[] = {ActivePath(1, 10, 24000), ActivePath(1, 20, 59951)};
+			DisplayModeTarget target;
+			Assert::IsFalse(target.Bind(paths, 2, 0, QueryTestDisplay));
+			Assert::IsTrue(target.Bind(paths, 1, 0, QueryTestDisplay));
+			size_t index = 99;
+			Assert::IsFalse(target.Find(paths, 2, index, nullptr, QueryTestDisplay));
+			paths[1] = ActivePath(3, 30, 24000);
+			Assert::IsFalse(target.Find(paths, 2, index, nullptr, QueryTestDisplay));
+			paths[1] = ActivePath(1, 20, 24000);
+			Assert::IsFalse(target.Bind(paths + 1, 1, 0, QueryTestDisplay));
+			auto unknown = ActivePath(1, 40, 24000);
+			Assert::IsFalse(target.Bind(&unknown, 1, 0, QueryTestDisplay));
 		}
 
 		TEST_METHOD(RestoreEquivalenceAllowsTightDriverRoundingOnly)

@@ -23,6 +23,7 @@ public:
 	virtual int ExitInstance();
 	BOOL PreTranslateMessage(MSG* message) override;
 	bool RestoreDisplayTopology(const char* reason);
+	bool OwnsDisplayTopology() const { return m_targetOnlyDisplaySessionActive; }
 
 	// DirectShow startup priming remains automatic. The public queue controls
 	// are the timestamp lead and maintained VP queue target, both expressed as

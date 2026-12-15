@@ -771,7 +771,7 @@ namespace RendererProfileConfig
 		{
             if (key == "monitor") return !ConfigFile::Trim(value).empty() && value.size() <= 1024 &&
                 std::none_of(value.begin(), value.end(), [](unsigned char c) { return c < 32; });
-			if (key == "mode_policy") return IsChoice(value, { "auto", "advanced" });
+			if (key == "mode_policy") return IsChoice(value, { "auto", "native", "advanced" });
 			if (key == "restore_previous_mode") return IsBoolean(value);
 			if (key == "allowed_modes")
 			{
@@ -1398,7 +1398,7 @@ namespace RendererProfileConfig
 	{
 		if (event == "refresh.applied" || event == "refresh.confirmed" ||
 			event == "refresh.restored" || event == "state.committed" ||
-			event == "profile.changed" || event == "renderer.ready")
+			event == "profile.changed" || event == "renderer.ready" || event == "renderer.delay_ready")
 			return true;
 		const std::string changed = ".changed";
 		const std::string source = "source.";
@@ -1444,6 +1444,9 @@ namespace RendererProfileConfig
 				variable.substr(9) : variable;
 			return !model || FindGroup(*model, group);
 		}
+		if (variable == "video_delay_ms")
+			return !events.empty() && std::all_of(events.begin(), events.end(),
+				[](const std::string& event) { return event == "renderer.delay_ready"; });
 		if (events.empty())
 			return IsActionSnapshotVariable(variable);
 		for (const std::string& event : events)
@@ -2299,6 +2302,7 @@ namespace RendererProfileConfig
 		const std::vector<ConfigSchema::KeyRule> generalRules = {
 			ConfigSchema::Boolean("persist_profile_selection"),
 			ConfigSchema::Boolean("present_every_vsync"),
+			ConfigSchema::Boolean("optimize_startup_delay"),
             ConfigSchema::Integer("presentation_queue_depth", 1, PresentationConfig::MaximumDepth),
             ConfigSchema::Integer("vp_render_mmcss", 0, 2),
             PresentationConfig::SchedulingSwitch("vp_capture_mmcss"),

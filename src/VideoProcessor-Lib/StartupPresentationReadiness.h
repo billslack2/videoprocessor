@@ -8,12 +8,13 @@
 namespace StartupPresentation
 {
     constexpr uint32_t SnapshotVersion = 1;
+    constexpr uint64_t MaximumReserveCoverMs = 450;
     constexpr uint64_t MaximumGeometryWaitMs = 3000;
     constexpr uint64_t StableGeometryMs = 250;
     constexpr uint32_t StableGeometrySources = 3;
 
     enum class QueryStatus : uint32_t { Unsupported = 0, Available = 1, Busy = 2 };
-    enum Flag : uint32_t { Required = 1, ActualSubmission = 2, Ready = 4 };
+    enum Flag : uint32_t { Required = 1, ActualSubmission = 2, Ready = 4, ReservePending = 8 };
     enum class Reason : uint32_t
     {
         AwaitingSubmission, AwaitingGeometry, AwaitingOwner,
@@ -39,6 +40,14 @@ namespace StartupPresentation
     };
     static_assert(std::is_standard_layout<SnapshotV1>::value &&
         std::is_trivially_copyable<SnapshotV1>::value, "Readiness export requires a fixed-layout copy");
+
+    inline SnapshotV1 PendingReserve(uint32_t rendererGeneration)
+    {
+        SnapshotV1 snapshot;
+        snapshot.rendererGeneration = rendererGeneration;
+        snapshot.flags = ReservePending;
+        return snapshot;
+    }
 
     struct Context
     {
@@ -122,7 +131,7 @@ namespace StartupPresentation
     {
         ExistingPrerequisites, StaleRenderer, QueryBusy, AwaitingSubmission,
         AwaitingGeometry, AwaitingOwner, Ready, NotRequired, LegacyRenderer,
-        GeometryTimeout, AlreadyReleased
+        GeometryTimeout, AlreadyReleased, AwaitingReserve
     };
     struct RevealInput
     {
@@ -156,6 +165,14 @@ namespace StartupPresentation
         {
             RevealDecision result;
             if (!input.existingFrameReady) return result;
+            // This method runs only for an existing transition. Never arm
+            // a new shield, reset the geometry deadline or hold the renderer.
+            if (input.queryStatus == QueryStatus::Available && Supported(input.snapshot) &&
+                input.snapshot.rendererGeneration == input.rendererGeneration &&
+                (input.snapshot.flags & ReservePending)) {
+                result.reason = RevealReason::AwaitingReserve;
+                return result;
+            }
             if (!m_armed) {
                 result.release = true; result.reason = RevealReason::AlreadyReleased; return result;
             }

@@ -3,9 +3,22 @@
 #include <IRenderer.h>
 #include <PlaybackCounters.h>
 static constexpr const char* VP_PLAYBACK_COUNTERS_EXPORT = "VideoProcessorGetPlaybackCountersV1";
+// Optional. During startup qualification only the mode is usable (totalMs=0).
+static constexpr const char* VP_OBSERVED_PRESENTATION_EXPORT = "VideoProcessorGetObservedPresentationV1";
+static constexpr const char* VP_OBSERVED_DELAY_EXPORT = "VideoProcessorGetObservedDelayV1";
+// Optional. Older plugins continue to restore on every retirement.
+static constexpr const char* VP_REFRESH_HANDOFF_EXPORT = "VideoProcessorRefreshHandoffV1";
+enum class RefreshHandoffOp : uint32_t { Prepare, Pending, Transfer };
+using RefreshHandoffFn = bool (__cdecl *)(IVideoRenderer*, RefreshHandoffOp, IVideoRenderer*);
+static constexpr const char* VP_QUERY_FULLSCREEN_QUEUE_EXPORT = "VideoProcessorQueryFullscreenQueueV1";
+using QueryFullscreenQueueFn = bool (__cdecl *)(const IVideoRenderer*, double*, bool*);
+using GetObservedDelayFn = bool (__cdecl *)(const IVideoRenderer*, ObservedVideoDelayV1*);
 static constexpr const char* VP_ESTIMATED_DELAY_EXPORT = "VideoProcessorGetEstimatedDelayV1";
 using GetEstimatedDelayFn = bool (__cdecl *)(const IVideoRenderer*, double*, double*);
 using GetPlaybackCountersFn = bool (__cdecl *)(const IVideoRenderer*, PlaybackCountersV1*);
+// V5 is the first shipped display-counter interface. Versions 1-4 were local trials.
+static constexpr const char* VP_DISPLAY_COUNTERS_V5_EXPORT = "VideoProcessorGetDisplayCountersV5";
+using GetDisplayCountersV5Fn = bool (__cdecl *)(const IVideoRenderer*, DisplayCountersV2*, bool, bool, PresentationHeadroomV2*);
 #include <StartupPresentationReadiness.h>
 #include <AnalysisDiagnosticTrace.h>
 #include <ITimingClock.h>
@@ -18,11 +31,12 @@ using GetPlaybackCountersFn = bool (__cdecl *)(const IVideoRenderer*, PlaybackCo
 // Increment whenever the factory signature or any shared interface vtable
 // or shared snapshot layout changes. The executable and optional renderer DLL are deployed separately,
 // so this is the fail-closed ABI boundary for a mismatched pair.
-static constexpr uint32_t VP_LIBPLACEBO_PLUGIN_API_VERSION = 34;
+static constexpr uint32_t VP_LIBPLACEBO_PLUGIN_API_VERSION = 36; // IVideoRenderer::SetPreviewSuspended
 inline bool IsCompatibleLibplaceboPluginApiVersion(uint32_t actual) noexcept
 {
 	return actual == VP_LIBPLACEBO_PLUGIN_API_VERSION;
 }
+static constexpr const char* VP_SCENE_CORRECTION_EXPORT = "VideoProcessorSceneCorrectionV1";
 static constexpr const char* VP_LIBPLACEBO_FLAVOR_EXPORT = "VideoProcessorLibplaceboIsBeta";
 static constexpr const char* VP_LIBPLACEBO_VERSION_EXPORT =
 	"VideoProcessorLibplaceboGetApiVersion";

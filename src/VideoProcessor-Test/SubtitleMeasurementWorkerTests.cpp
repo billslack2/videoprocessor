@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <mutex>
+#include <malloc.h>
 #include <thread>
 #include <vector>
 #include <fstream>
@@ -2929,6 +2930,50 @@ public:
             Assert::IsFalse(SubtitleBoxLookahead::RebindCompletedIndependentScanAfterBacklog(
                 scan,22,true));
         }
+    }
+    struct PendingStackTrial {
+        SubtitlePendingMeasurementGuard guard;
+        SubtitleBoxPreview preview;
+        AnalysisLumaSource source;
+    };
+    static DWORD WINAPI RunPendingStackTrial(void* context) {
+        // RenderLoop and RenderLocked already own much of the 1 MiB stack.
+        // Keep fixtures on the calling thread and exercise accepted and rejected seeds.
+        auto& trial=*static_cast<PendingStackTrial*>(context);
+        __try {
+            for (int iteration=0;iteration<20;++iteration) {
+                const bool oversized=(iteration%2)==0;
+                auto& current=trial.preview.current.text;
+                current.lineBounds[0]=oversized ? SubtitleBoxRect{0,0,1280,720} : SubtitleBoxRect{40,40,120,70};
+                trial.preview.text=current;
+                const bool accepted=trial.guard.RememberAccepted(trial.preview,current,trial.source,16.68,250);
+                if (accepted==oversized) return 1;
+                if (oversized && strcmp(trial.guard.DecisionReason(),"seed-sample-unavailable")!=0) return 2;
+            }
+            trial.guard.Reset();
+            return 0;
+        } __except(GetExceptionCode()==EXCEPTION_STACK_OVERFLOW ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+            _resetstkoflw();
+            return 3;
+        }
+    }
+    TEST_METHOD(PendingSeedRejectionFitsRemainingRenderStackAndAcceptsNextCue) {
+        auto trial=std::make_unique<PendingStackTrial>();
+        std::vector<uint16_t> pixels(1280*720*3/2,512<<6);
+        auto& s=trial->source;
+        s.width=1280;s.height=720;s.rowBytes=s.chromaRowBytes=2560;
+        s.format=AnalysisLumaFormat::P010;s.generation=1;
+        s.data=reinterpret_cast<const uint8_t*>(pixels.data());s.dataBytes=pixels.size()*sizeof(uint16_t);
+        auto& p=trial->preview;p.available=true;
+        auto& k=p.current;k.width=s.width;k.height=s.height;k.barAuthority=k.analyzed=true;
+        k.text.detected=true;k.text.lineCount=1;k.text.cue=1;
+        HANDLE thread=CreateThread(nullptr,128*1024,RunPendingStackTrial,trial.get(),STACK_SIZE_PARAM_IS_A_RESERVATION,nullptr);
+        Assert::IsNotNull(thread);
+        const DWORD wait=WaitForSingleObject(thread,INFINITE);
+        DWORD code=STILL_ACTIVE;
+        const bool read=GetExitCodeThread(thread,&code)!=0;
+        CloseHandle(thread);
+        Assert::IsTrue(wait==WAIT_OBJECT_0 && read && code==0,L"Pending rejection must leave enough render stack for the next valid cue.");
     }
     TEST_METHOD(AcceptedCompleteExtractionSeedsCurrentPixelPendingFallback) {
         auto pixels=PixelsWithCurrentBars();SubtitlePendingMeasurementGuard guard;auto ready=Ready(1);

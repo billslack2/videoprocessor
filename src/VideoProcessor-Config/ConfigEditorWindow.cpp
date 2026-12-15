@@ -4843,8 +4843,14 @@ QWidget* ConfigEditorWindow::createStartupPage()
     // opt-in: an absent value means off, and clearing the checkbox writes the
     // explicit false value. The basic correction and feature-disable switches
     // are retained for manual compatibility editing only.
-    behaviorLayout->addWidget(bindCheckField(QStringLiteral("Scene detection"),
-        QStringLiteral("general"), QStringLiteral("scene_detect"), false));
+    auto* sceneDetection = bindCheckField(QStringLiteral("Scene detection"),
+        QStringLiteral("general"), QStringLiteral("scene_detect"), false);
+    sceneDetection->setToolTip(QStringLiteral(
+        "VP Renderer uses experimental scene-cut correction for progressive playback at matching input and display rates "
+        "with presentation queue depth 3 and Smooth Motion off. It can drop or repeat one frame at a cut "
+        "to correct measured video delay. Other VP modes continue without correction. "
+        "Changing this setting restarts the renderer. DirectShow uses its existing P010 timing correction."));
+    behaviorLayout->addWidget(sceneDetection);
 
     auto* source = new QWidget;
     auto* sourceForm = new QFormLayout(source);
@@ -5375,6 +5381,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
 	QLineEdit* hdrAnalysisHeight = nullptr;
 	QComboBox* hdrAnalysisPosition = nullptr;
 	QRadioButton* outputDisplayAuto = nullptr;
+    QRadioButton* outputDisplayNative = nullptr;
 	QRadioButton* outputDisplayAdvanced = nullptr;
 	QWidget* outputDisplayAdvancedFields = nullptr;
 	QListWidget* outputDisplayModesList = nullptr;
@@ -5725,9 +5732,9 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             QStringLiteral("Present on every display refresh"),
             QStringLiteral("general"), QStringLiteral("present_every_vsync"));
         everyRefresh->setToolTip(QStringLiteral(
-            "VP Renderer only. Present at the display refresh rate, repeating the processed image "
-            "when no new source frame is due. Does not blend frames or change source speed. "
-            "Disabled by default. Apply restarts VP Renderer."));
+            "VP Renderer only. With matching progressive input and display rates, repeat the last "
+            "processed image when needed. With different rates, video follows the source. "
+            "Smooth Motion controls blending separately. Apply restarts VP Renderer."));
         form->addRow(QStringLiteral("Presentation"), everyRefresh);
         auto* presentationDepth = new QSpinBox;
         presentationDepth->setObjectName(QStringLiteral("config.general.presentation_queue_depth"));
@@ -5750,9 +5757,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             });
         form->addRow(QStringLiteral("Presentation queue depth"), presentationDepth);
         form->addRow(QString(), helpLabel(QStringLiteral(
-            "Controls whether VP may change display timing during playback. "
-            "Auto matches refresh rate only. Advanced also chooses an allowed "
-            "progressive resolution.")));
+            "Select the resolution and refresh rate VP requests during playback.")));
 
         auto* policyRow = new QWidget;
         auto* policyLayout = new QHBoxLayout(policyRow);
@@ -5760,21 +5765,27 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         policyLayout->setSpacing(24);
         outputDisplayAuto = new QRadioButton(QStringLiteral("Match refresh rate"));
         outputDisplayAuto->setObjectName(QStringLiteral("config.output_display.mode_policy.auto"));
+        outputDisplayNative = new QRadioButton(QStringLiteral("Native resolution"));
+        outputDisplayNative->setObjectName(QStringLiteral("config.output_display.mode_policy.native"));
+        outputDisplayNative->setToolTip(QStringLiteral(
+            "Use the fullscreen display's preferred resolution and match the input refresh rate. "
+            "Restore the previous desktop and signal mode when VP closes."));
         outputDisplayAdvanced = new QRadioButton(QStringLiteral("Advanced"));
         outputDisplayAdvanced->setObjectName(QStringLiteral("config.output_display.mode_policy.advanced"));
         auto* modePolicyGroup = new QButtonGroup(policyRow);
         modePolicyGroup->addButton(outputDisplayAuto);
+        modePolicyGroup->addButton(outputDisplayNative);
         modePolicyGroup->addButton(outputDisplayAdvanced);
         policyLayout->addWidget(outputDisplayAuto);
+        policyLayout->addWidget(outputDisplayNative);
         policyLayout->addWidget(outputDisplayAdvanced);
         policyLayout->addStretch();
         form->addRow(QStringLiteral("Mode selection"), policyRow);
         form->addRow(QString(), helpLabel(QStringLiteral(
-            "Auto keeps the current desktop resolution and selects a safe "
-            "refresh rate. Advanced chooses the first available mode from "
-            "your ordered list that matches the source cadence. Exact cadence "
-            "multiples and divisors follow, then other available allowed modes "
-            "in list order. One entry means fixed output.")));
+            "Match refresh rate keeps the desktop size. Native resolution also requests "
+            "the fullscreen display's preferred size and restores the previous mode on exit. "
+            "Advanced uses your list in order of matching rate, exact multiples or divisors, "
+            "then remaining allowed modes. One entry fixes the output.")));
 
         outputDisplayAdvancedFields = new QWidget;
         auto* advancedLayout = new QVBoxLayout(outputDisplayAdvancedFields);
@@ -5966,6 +5977,14 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             }
         };
 
+        connect(outputDisplayNative, &QRadioButton::toggled, this,
+            [this, state, refreshOutputDisplayPresentation](bool checked)
+        {
+            if (state->loading || !checked || state->section.isEmpty() || !document_) return;
+            document_->SetKnown(state->section.toStdString(), "mode_policy", "native");
+            markDirty();
+            refreshOutputDisplayPresentation();
+        });
         connect(outputDisplayAuto, &QRadioButton::toggled, this,
             [this, state, outputDisplayAdvanced, refreshOutputDisplayPresentation](bool checked)
         {
@@ -7995,7 +8014,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
 		hdrAnalysisMode, pictureOnlyHdrAnalysis,
 		motionCompensatedHdrAnalysis, hdrAnalysisHeight, hdrAnalysisPosition,
         deprecatedViewportAlias, queuePolicy, updateQueuePolicyFromValues, updateOutputCompatibility, updateToneControls, dvModeControls, dvLldvMode, updateDvModeControls,
-        outputDisplayAuto, outputDisplayAdvanced, outputDisplayAdvancedFields,
+        outputDisplayAuto, outputDisplayNative, outputDisplayAdvanced, outputDisplayAdvancedFields,
         outputDisplayModesList, outputDisplayRestore, refreshOutputDisplayPresentation, requestOutputDisplayAvailability](QListWidgetItem* current)
     {
         state->loading = true;
@@ -8011,6 +8030,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         if (sectionPrefix == QStringLiteral("output_display"))
         {
             outputDisplayAuto->setEnabled(available);
+            outputDisplayNative->setEnabled(available);
             outputDisplayAdvanced->setEnabled(available);
             outputDisplayAdvancedFields->setEnabled(available);
         }
@@ -8067,10 +8087,13 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                 QStringLiteral("mode_policy"), QStringLiteral("auto"));
             {
                 const QSignalBlocker autoBlocker(outputDisplayAuto);
+                const QSignalBlocker nativeBlocker(outputDisplayNative);
                 const QSignalBlocker advancedBlocker(outputDisplayAdvanced);
                 const bool advanced = modePolicy.compare(QStringLiteral("advanced"),
                     Qt::CaseInsensitive) == 0;
-                outputDisplayAuto->setChecked(!advanced);
+                const bool nativeMode = modePolicy.compare(QStringLiteral("native"), Qt::CaseInsensitive) == 0;
+                outputDisplayAuto->setChecked(!advanced && !nativeMode);
+                outputDisplayNative->setChecked(nativeMode);
                 outputDisplayAdvanced->setChecked(advanced);
             }
             outputDisplayRestore->setChecked(configuredBooleanValue(
@@ -9191,6 +9214,21 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         splitter->addWidget(createCard(QStringLiteral("Tone charts"),
             QStringLiteral("Compare this profile with PQ and other profiles."), toneCharts));
     auto* page=createPage(title, description, splitter);
+    // This is shared across profiles. Keep it outside the selected profile's editor.
+    if (sectionPrefix == QStringLiteral("queue"))
+    {
+        auto* subtitle = page->findChild<QLabel*>(QStringLiteral("pageDescription"));
+        auto* header = subtitle ? qobject_cast<QVBoxLayout*>(subtitle->parentWidget()->layout()) : nullptr;
+        if (!header) return page;
+        auto* optimizeStartupDelay = bindCheckField(QStringLiteral("Optimize startup delay (all profiles)"),
+            QStringLiteral("general"), QStringLiteral("optimize_startup_delay"), true);
+        optimizeStartupDelay->setToolTip(QStringLiteral(
+            "VP Renderer only. Applies to all queue profiles. After startup or signal recovery, "
+            "VP can check once for an extra available presentation slot without restarting video. "
+            "Requires matched progressive rates, Independent Flip and presentation depth 3. "
+            "Audio settings stay unchanged."));
+        header->insertWidget(header->indexOf(subtitle) + 1, optimizeStartupDelay, 0, Qt::AlignLeft);
+    }
     if (noInheritanceNote)
         if (auto* subtitle = page->findChild<QLabel*>(QStringLiteral("pageDescription")))
             if (auto* header = qobject_cast<QVBoxLayout*>(subtitle->parentWidget()->layout()))
@@ -10358,6 +10396,7 @@ QWidget* ConfigEditorWindow::createActionsPage()
     };
     const ActionEventChoice supportedEvents[] = {
         { "state.committed", "Any VP state update", "Runs once after VP accepts a complete source and profile snapshot." },
+        { "renderer.delay_ready", "Video delay measured", "VP Renderer reports a stable capture-to-display delay after live warm-up. Use ${video_delay_ms} in milliseconds. Excludes panel processing." },
         { "renderer.ready", "Renderer is ready", "Runs when the selected renderer reaches Ready, including after a rebuild." },
         { "profile.changed", "Any active profile changed", "Runs once when one or more effective profile selections change." },
         { "profile.display.changed", "VP Renderer profile changed", "Runs when the selected VP Renderer rendering profile changes." },

@@ -23,6 +23,17 @@ enum class RendererResetReason
 	OutputReadiness,
 };
 
+// A restarted output gets its own warm-up. Queue pressure and recovery
+// during uninterrupted viewing must remain visible in the current session.
+constexpr bool RestartsPlaybackStatistics(RendererResetReason reason)
+{
+    return reason == RendererResetReason::PostRendererStart ||
+        reason == RendererResetReason::HostTransition ||
+        reason == RendererResetReason::RendererSwitch ||
+        reason == RendererResetReason::RefreshTransition ||
+        reason == RendererResetReason::DisplayTransition;
+}
+
 constexpr int RendererResetPriority(RendererResetReason reason)
 {
 	switch (reason)

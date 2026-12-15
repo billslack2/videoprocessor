@@ -1116,7 +1116,7 @@ public:
         bool backlogReassociated=false;
         int expectedTop=0, expectedBottom=0, measuredTop=0, measuredBottom=0;
     };
-    void Reset() { m_reference={};m_samples.clear();m_elapsed=0;m_last={};m_diagnostics={};
+    void Reset() { ClearReference();m_diagnostics={};
         m_certifiedSeed={};m_certifiedPolicy=m_certifiedContinuity=0;m_consumedCertificate={}; }
     const char* DecisionReason() const { return m_reason; }
     const Diagnostics& DecisionDiagnostics() const { return m_diagnostics; }
@@ -1184,8 +1184,8 @@ public:
             // Replaying the same exported certificate cannot renew the lease.
             m_reason="accepted-certificate-already-consumed";return false;
         }
-        auto seed=preview;seed.current.text=accepted;seed.text=accepted;
-        Resolve(seed,source,frameMs,holdMs);
+        m_diagnostics={};
+        Seed(preview,accepted,source,accepted);
         if(!m_samples.empty() && !resolvedCovers && certifiedExistingCue) {
             m_certifiedSeed=now;m_certifiedPolicy=preview.policyGeneration;
             m_certifiedContinuity=preview.continuityGeneration;
@@ -1199,44 +1199,12 @@ public:
         const ActivePictureFrameIdentity* backlogTemplateIdentity=nullptr,
         bool backlogRetirementOnly=false) {
         m_diagnostics={};
-        auto key=preview.current;
-        if(!key.analyzed)SubtitleBoxLookahead::BindNativeGeometryHint(key);
         if(preview.available) {
-            if(key.pendingRefresh)return false; // A repeated presentation cannot renew the budget.
-            const bool localSeed=SubtitleBoxLookahead::CanSeedSharedLocalBarGlyphs(key);
-            if(key.analyzed && (localSeed || (!key.glyphLocalTop && !key.glyphLocalBottom && key.barAuthority)) &&
-                key.text.detected && !key.text.workLimit) {
-                m_reference=preview;m_samples.clear();m_elapsed=0;m_last=key.identity;
-                const int step=SubtitleBoxDetector::SamplingStep(source.width,source.height);
-                if(localSeed) {
-                    const auto& roi=key.glyphLocalVerifiedBounds;
-                    if(!key.ink || key.ink->step!=step || key.ink->sourceRows.size()!=size_t(key.ink->height))
-                        return Reject("seed-local-grid-unavailable");
-                    int priorY=-1;
-                    for(int y:key.ink->sourceRows) {
-                        if(y<=priorY || y<0 || y>=source.height)return Reject("seed-local-grid-unavailable");
-                        priorY=y;
-                        if(y<roi.top || y>=roi.bottom)continue;
-                        for(int x=((roi.left+step-1)/step)*step;x<roi.right;x+=step) {
-                            AnalysisLumaSample value;
-                            if(m_samples.size()>=32768 || !source.Sample(x,y,value))return Reject("seed-sample-unavailable");
-                            m_samples.push_back({x,y,value});
-                        }
-                    }
-                    if(m_samples.empty())return Reject("seed-local-grid-unavailable");
-                } else for(int line=0;line<key.text.lineCount && line<3;++line) {
-                    const auto r=key.text.lineBounds[line];
-                    for(int y=(std::max)(0,r.top-step);y<(std::min)(source.height,r.bottom+step);y+=step)
-                        for(int x=(std::max)(0,r.left-step);x<(std::min)(source.width,r.right+step);x+=step) {
-                            AnalysisLumaSample value;
-                            if(m_samples.size()>=32768 || !source.Sample(x,y,value)) return Reject("seed-sample-unavailable");
-                            m_samples.push_back({x,y,value});
-                        }
-                }
-                m_reason="accepted-seed";
-            } else Reject("seed-not-detected");
+            Seed(preview,preview.current.text,source,preview.text);
             return false;
         }
+        auto key=preview.current;
+        if(!key.analyzed)SubtitleBoxLookahead::BindNativeGeometryHint(key);
         const auto& old=m_reference.current;
         const auto& a=m_last;const auto& b=key.identity;
         frameMs=std::isfinite(frameMs)&&frameMs>0?frameMs:1000.0/60;
@@ -1400,21 +1368,60 @@ public:
         preview.current.incomingBarTrackingReference={};
         preview.current.subtitleArProof={};preview.current.subtitleArDarkness={};
         preview.current.barStripClearance={};
-        preview.futureAvailable=false;preview.following={};preview.followingCount=0;preview.matchingFrames=1;
+        preview.futureAvailable=false;preview.following=SubtitleBoxPreview::Empty().following;preview.followingCount=0;preview.matchingFrames=1;
         preview.currentLinesConfirmed=false;preview.newScanMs=0;preview.newScanFrames=0;
         m_diagnostics.backlogReassociated=backlogReassociation;
         m_reason=backlogReassociation ? "backlog-verified-current-pixels" : "verified-current-pixels";
         return true;
     }
 private:
+    bool Seed(const SubtitleBoxPreview& preview,const SubtitleBoxResult& accepted,
+        const AnalysisLumaSource& source,const SubtitleBoxResult& resolved) {
+        if(preview.current.pendingRefresh)return false; // A repeated presentation cannot renew the budget.
+        m_reference=preview;
+        m_reference.current.text=accepted;
+        m_reference.text=resolved;
+        const auto& key=m_reference.current;
+        const bool localSeed=SubtitleBoxLookahead::CanSeedSharedLocalBarGlyphs(key);
+        if(key.analyzed && (localSeed || (!key.glyphLocalTop && !key.glyphLocalBottom && key.barAuthority)) &&
+            accepted.detected && !accepted.workLimit) {
+            m_samples.clear();m_elapsed=0;m_last=key.identity;
+            const int step=SubtitleBoxDetector::SamplingStep(source.width,source.height);
+            if(localSeed) {
+                const auto& roi=key.glyphLocalVerifiedBounds;
+                if(!key.ink || key.ink->step!=step || key.ink->sourceRows.size()!=size_t(key.ink->height))
+                    return Reject("seed-local-grid-unavailable");
+                int priorY=-1;
+                for(int y:key.ink->sourceRows) {
+                    if(y<=priorY || y<0 || y>=source.height)return Reject("seed-local-grid-unavailable");
+                    priorY=y;
+                    if(y<roi.top || y>=roi.bottom)continue;
+                    for(int x=((roi.left+step-1)/step)*step;x<roi.right;x+=step) {
+                        AnalysisLumaSample value;
+                        if(m_samples.size()>=32768 || !source.Sample(x,y,value))return Reject("seed-sample-unavailable");
+                        m_samples.push_back({x,y,value});
+                    }
+                }
+                if(m_samples.empty())return Reject("seed-local-grid-unavailable");
+            } else for(int line=0;line<accepted.lineCount && line<3;++line) {
+                const auto r=accepted.lineBounds[line];
+                for(int y=(std::max)(0,r.top-step);y<(std::min)(source.height,r.bottom+step);y+=step)
+                    for(int x=(std::max)(0,r.left-step);x<(std::min)(source.width,r.right+step);x+=step) {
+                        AnalysisLumaSample value;
+                        if(m_samples.size()>=32768 || !source.Sample(x,y,value)) return Reject("seed-sample-unavailable");
+                        m_samples.push_back({x,y,value});
+                    }
+            }
+            m_reason="accepted-seed";
+        } else Reject("seed-not-detected");
+        return !m_samples.empty();
+    }
+    void ClearReference() {
+        m_reference=SubtitleBoxPreview::Empty();
+        m_samples.clear();m_elapsed=0;m_last={};
+    }
     bool Reject(const char* reason) {
-        const auto diagnostics=m_diagnostics;
-        const auto certified=m_certifiedSeed;const auto policy=m_certifiedPolicy,continuity=m_certifiedContinuity;
-        const auto certificate=m_consumedCertificate;
-        Reset();
-        m_certifiedSeed=certified;m_certifiedPolicy=policy;m_certifiedContinuity=continuity;
-        m_consumedCertificate=certificate;
-        m_diagnostics=diagnostics;
+        ClearReference();
         m_reason=reason;
         return false;
     }

@@ -171,6 +171,7 @@
     <ClInclude Include="FullscreenActivation.h" />
     <ClInclude Include="StartupPresentationReadiness.h" />
     <ClInclude Include="PresentationConfig.h" />
+    <ClInclude Include="PresentationRates.h" />
     <ClInclude Include="vprenderer\DisplayVsyncClock.h" />
     <ClInclude Include="vprenderer\DisplayCadenceHealth.h" />
     <ClInclude Include="vprenderer\DisplayCadenceRecovery.h" />
@@ -214,10 +215,12 @@
     <ClInclude Include="DisplayMonitorInventory.h" />
     <ClInclude Include="DeckLinkShortcutSelection.h" />
     <ClInclude Include="DisplayWindowGeometry.h" />
+    <ClInclude Include="FullscreenFlipRecovery.h" />
     <ClInclude Include="DisplayRasterInfo.h" />
 	<ClInclude Include="DisplayRefreshRateEstimator.h" />
 	<ClInclude Include="DisplayRefreshRateWindow.h" />
 	<ClInclude Include="CadenceIntervalEstimate.h" />
+	<ClInclude Include="DisplayDelayTrend.h" />
 	<ClInclude Include="OsdTimingPolicy.h" />
 	<ClInclude Include="DisplayTopologySession.h" />
 	<ClInclude Include="DirectShowFrameDeliverer.h" />

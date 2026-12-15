@@ -678,6 +678,45 @@ namespace VideoProcessorTest
             return model.Observe(obs);
         }
 
+        TEST_METHOD(OppositeBarsFromCurrentP210ReleaseOnlyTheObsoleteMatte)
+        {
+            using namespace AlphaSourceCrop;
+            using Axes=ActivePictureBounds::BarAxes;
+            for (bool taller : {true,false}) {
+                TransitionAdmissionInput in;
+                const ActivePictureBounds scope{0,380,3840,1788,3840,2160,3840./1408,Axes::TOP_BOTTOM};
+                const ActivePictureBounds sides{438,0,3402,2160,3840,2160,2964./2160,Axes::LEFT_RIGHT};
+                in.trustedGeometry=in.presentationBeforeObservation=taller?scope:sides;
+                in.sourceGeneration=in.trustedGeneration=in.sourceIdentity.transportGeneration=1;
+                in.policyGeneration=in.continuityGeneration=2;
+                in.allowPairWithdrawal=in.compatiblePresentation=in.trustedGeometryAvailable=true;
+                ActivePictureTransitionModel model;
+                for (unsigned n=1;n<=4;++n)
+                    model.Observe({in.trustedGeometry,n,true,ActivePictureClassification::BAR_CROP_TRUSTED,60});
+                for (unsigned n=5;n<=7;++n) {
+                    P010Frame frame(3840,2160,0,true);
+                    const int edge=n==7?4:0;
+                    if (taller) frame.BlackOutside(478+edge,0,3358-edge,2160);
+                    else frame.BlackOutside(0,120+edge,3840,2044-edge);
+                    auto source=frame.P210Source();
+                    source.range=AnalysisLumaRange::Limited;
+                    source.generation=1;
+                    in.sourceIdentity.acceptedSequence=in.sourceSequence=n;
+                    in.evidence=ExtractActivePictureEvidence(source);
+                    in.outwardCandidate=in.evidence.trustedBounds;
+                    const auto global=EvaluateActivePictureGlobalNearBlack(source);
+                    const auto dark=EvaluateActivePictureArDarkness(source,in.evidence,global);
+                    in.retention=EvaluateActivePicturePresentationRetention(source,in.trustedGeometry,in.evidence,global,dark);
+                    const auto admission=EvaluateTransitionAdmission(in);
+                    Assert::AreEqual(n-4,admission.outward.state.disprovedPairSamples);
+                    const auto result=model.Observe(admission.observation);
+                    Assert::AreEqual(n==7,result.withdrewInvalidMatte);
+                    Assert::IsFalse(result.publish);
+                    in.previousOutward=admission.outward.state;
+                }
+            }
+        }
+
         TEST_METHOD(CurrentPictureDisprovesUnpairedSideCropWithoutInventingAspect)
         {
             for (bool left : {false,true}) {
@@ -6105,6 +6144,107 @@ namespace VideoProcessorTest
             const auto unchanged=SelectSubtitleAssistedPictureEvidence(source,measured,stale,proof,47,23,SubtitleScriptHint::Latin,true);
             Assert::IsFalse(unchanged.subtitlePresentationGuardAvailable);
             Assert::AreEqual(276,unchanged.trustedBounds.top);
+        }
+
+        TEST_METHOD(WideTextInsideOrAcrossGenuineBarsCannotDisproveTheMovieBoundaries)
+        {
+            const int w=1920,h=1080,top=138,bottom=h-top;
+            const ActivePictureBounds base{0,top,w,bottom,w,h,double(w)/(bottom-top),
+                ActivePictureBounds::BarAxes::TOP_BOTTOM};
+            std::vector<uint16_t> pixels(w*h*3/2,512u<<6);
+            AnalysisLumaSource source{reinterpret_cast<const uint8_t*>(pixels.data()),pixels.size()*2,
+                w,h,w*2,w*2,AnalysisLumaFormat::P010,VideoFrameEncoding::UNKNOWN,ColorSpace::REC_709,1};
+            source.range=AnalysisLumaRange::Limited;
+            AnalysisEvaluationBudget budget(nullptr,nullptr);
+            for (bool upper : {false,true}) for (bool both : {false,true})
+                for (bool backed : {false,true}) for (int placement : {-14,0,14,32}) {
+                for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
+                    int luma=64;
+                    if (y>=top && y<bottom)
+                        luma+=y<top+40 || y>bottom-40 ? 4 : 130+(y/70+x/90)%60;
+                    auto drawCaption=[&](int center) {
+                        const int dy=y-center;
+                        if (std::abs(x-w/2)>=800 || std::abs(dy)>14) return;
+                        if (backed) luma=88+(luma-64)/4;
+                        if ((x/61)%4!=3 && std::abs(dy)<=11 && (x%17<5 || (dy+20)%13<3))
+                            luma=730;
+                    };
+                    if (upper || both) drawCaption(top-placement);
+                    if (!upper || both) drawCaption(bottom+placement);
+                    pixels[y*w+x]=static_cast<uint16_t>(luma<<6);
+                }
+                auto measured=ExperimentalAspect::Measure(w,h,64,[&](int x,int y,ExperimentalAspect::Pixel& p) {
+                    AnalysisLumaSample sample;
+                    if (!source.Sample(x,y,sample)) return false;
+                    p={sample.luma,sample.chromaU,sample.chromaV};
+                    return true;
+                },[]{return true;});
+                auto raw=ExperimentalAspect::EvidenceFromMeasurement(source,measured);
+                if (!raw.available) raw=ExperimentalAspect::CurrentFallback(source,measured);
+                const auto global=EvaluateActivePictureGlobalNearBlack(source);
+                const auto dark=EvaluateActivePictureArDarkness(source,raw,global);
+                const auto retention=EvaluateActivePicturePresentationRetention(source,base,raw,global,dark,nullptr,&budget);
+                Assert::AreEqual(0,raw.axisEvidence.pictureTopDepth);
+                Assert::AreEqual(0,raw.axisEvidence.pictureBottomDepth);
+                Assert::AreEqual(0,retention.relativeContinuation.crossingTopDepth);
+                Assert::AreEqual(0,retention.relativeContinuation.crossingBottomDepth);
+            }
+        }
+
+        TEST_METHOD(CurrentObjectsCrossingHeldMatteRequireExactFrameBaseAndWorkerContext)
+        {
+            using namespace AlphaSourceCrop;
+            P010Frame frame(1920,1080);
+            frame.Fill(64,512,512);
+            // Separate objects cross the old top line against black. The lower
+            // half stays quiet so an outward change still needs confirmation.
+            for (int x : {50, 480, 990, 1580}) frame.FillRectangle(x,56,x+100,104,300);
+            for (int x : {70, 550, 1050, 1610}) frame.FillRectangle(x,1032,x+100,1054,220);
+            auto source=frame.P010Source();
+            source.range=AnalysisLumaRange::Limited;
+            const ActivePictureBounds base{0,80,1920,1000,1920,1080,1920./920,
+                ActivePictureBounds::BarAxes::TOP_BOTTOM};
+            ActivePictureEvidence raw;
+            raw.available=true;raw.classification=ActivePictureClassification::FULL_RASTER_TRUSTED;
+            raw.proposedBounds=raw.trustedBounds={0,0,1920,1080,1920,1080,1920./1080};
+            const auto global=EvaluateActivePictureGlobalNearBlack(source);
+            const auto darkness=EvaluateActivePictureArDarkness(source,raw,global);
+            AnalysisEvaluationBudget budget(nullptr,nullptr);
+            const auto measure=[&](const AnalysisEvaluationBudget* optional) {
+                return EvaluateActivePicturePresentationRetention(source,base,raw,global,darkness,nullptr,optional);
+            };
+            TransitionAdmissionInput input;
+            input.sourceIdentity=MakeSubtitleProofIdentity(source,5);
+            input.retention=measure(&budget);
+            auto& proof=input.retention.relativeContinuation;
+            Assert::IsTrue(proof.crossingTopDepth>0 && proof.crossingTopDepth<=base.top);
+            Assert::AreEqual(0,measure(nullptr).relativeContinuation.crossingTopDepth);
+            AnalysisEvaluationBudget expired([](void*){return true;},nullptr);
+            Assert::AreEqual(0,measure(&expired).relativeContinuation.crossingTopDepth);
+            proof.identity=input.sourceIdentity;
+            proof.policyGeneration=input.policyGeneration=47;
+            proof.continuityGeneration=input.continuityGeneration=23;
+            input.trustedGeneration=input.sourceGeneration=source.generation;
+            input.sourceSequence=5;input.framesPerSecond=60;input.evidence=raw;
+            input.outwardCandidate=raw.trustedBounds;
+            input.trustedGeometry=input.presentationBeforeObservation=base;
+            input.compatiblePresentation=input.trustedGeometryAvailable=true;
+            input.presentation.action=VerticalBarPresentationAction::TRANSLATE;
+            input.presentation.translationPixels=80;input.translationDriftActive=true;
+            input.presentationEvidenceGeneration=source.generation;
+            for (int fault=0;fault<=6;++fault) {
+                auto current=input;
+                auto& checked=current.retention.relativeContinuation;
+                if (fault==1) ++checked.identity.acceptedSequence;
+                if (fault==2) ++checked.policyGeneration;
+                if (fault==3) ++checked.continuityGeneration;
+                if (fault==4) ++checked.base.top;
+                if (fault==5) --checked.candidate.bottom;
+                if (fault==6) current.retention.relativeContinuation={};
+                const auto admitted=EvaluateTransitionAdmission(current);
+                Assert::IsTrue(admitted.observation.transitionDeferred);
+                Assert::IsTrue((admitted.observation.axisEvidence.pictureTopDepth>0)==(fault==0));
+            }
         }
 
         TEST_METHOD(RelativeContinuationExpansionPreservesUnownedCaptionAndCurrentSource)

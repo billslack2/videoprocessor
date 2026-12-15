@@ -578,3 +578,516 @@ namespace Tests
 		}
 	};
 }
+
+#include <vprenderer/SceneCutCorrection.h>
+#include <algorithm>
+#include <limits>
+namespace Tests {
+TEST_CLASS(SceneCutCorrectionTests)
+{
+    struct Feed {
+        SceneCutCorrection policy;
+        SceneCutCorrection::Sample s{};
+        SceneCutCorrection::Context ctx{7,1,4,123,4000000,true,true};
+        AlphaCadenceCorrectionInput i{};
+        int64_t frameTicks = 16683;
+        void SetRate(double hz) {
+            i.displayRateHz = i.captureRateHz = hz;
+            frameTicks = std::llround(s.frequency / hz);
+            s.frame.leadMs = 2.75 * 1000.0 / hz;
+        }
+        bool Recheck() {
+            return policy.Recheck(s, ctx.now, i.captureRateHz, i.displayRateHz);
+        }
+        Feed() {
+            s.frequency=1000000;
+            s.counts.cutoff=1; s.counts.displayed=300; s.counts.intervals=299; s.counts.fresh=true;
+            s.frame.generation=7; s.frame.chain=123; s.frame.epoch=1; s.frame.revision=1;
+            s.frame.mode=3; s.frame.viewport=4; s.frame.leadMs=44;
+            i.enabled=true; i.generation=7; i.detectorGeneration=1; i.presentationGeneration=1;
+            i.presentationEvidence=AlphaPresentationEvidence::Stable;
+            i.queueDepth=i.desiredQueueDepth=4;
+            i.displayRateHz=59.94098; i.captureRateHz=59.94108;
+            i.sourceSequence=500;
+        }
+        AlphaCadenceCorrectionDecision Step(double ms,bool cut=false,bool sample=true) {
+            ++i.sourceSequence; ++i.lastPresentId;
+            ctx.now+=frameTicks;
+            if(sample) {
+                s.frame.source=i.sourceSequence-6; s.frame.screen=ctx.now-60000;
+                s.frame.totalMs=ms;
+                ++s.counts.displayed;
+                ++s.counts.intervals;
+            }
+            i.safeSceneBoundary=cut;
+            if(cut) ++i.sceneEventId;
+            return policy.Evaluate(i,s,ctx);
+        }
+        void Hold(int n,double ms,bool cut=false) {
+            for(int j=0;j<n;++j) Assert::IsTrue(Step(ms,cut).action==AlphaCadenceAction::None);
+        }
+        void Learn() {
+            Hold(20,116);
+            Assert::IsTrue(std::abs(policy.Baseline()-116)<0.001);
+        }
+    };
+public:
+    TEST_METHOD(MatchedProgressiveRatesUseTheirOwnPeriodForBothCutDirections) {
+        for (const double hz : {24000.0/1001, 24.0, 25.0, 30000.0/1001, 30.0,
+                48000.0/1001, 48.0, 50.0, 60000.0/1001, 60.0, 72.0, 100.0,
+                120000.0/1001, 120.0, 144.0, 240.0}) {
+            for (int sign : {-1, 1}) {
+                Feed f;
+                f.SetRate(hz);
+                const double period = 1000.0 / hz;
+                const double base = 7 * period;
+                f.Hold(15, base, true);
+                const auto ready = f.Step(base);
+                Assert::IsTrue(ready.ratesCompatible && ready.timingStatus == AlphaCadenceTimingStatus::Matched);
+                f.Hold(12, base + sign * 0.64 * period, true);
+                const double age = base + sign * 0.80 * period;
+                f.Hold(2, age, true);
+                f.Hold(8, age);
+                const auto action = f.Step(age, true);
+                Assert::IsTrue(static_cast<int>(action.action) == -sign &&
+                    action.diagnostic.sceneAuthorized && !action.deadlineFallback && f.Recheck());
+                const double after = age - sign * period;
+                // Wait through the simulated observer lag before verification.
+                f.Hold((std::max)(6, static_cast<int>(60000 / f.frameTicks)), age);
+                const auto result = f.Step(after);
+                Assert::IsTrue(result.verificationCompleted && result.lastVerificationSucceeded);
+                f.Hold(60, after, true);
+            }
+        }
+    }
+    TEST_METHOD(EpsonFilmRateLearnsWithMeasuredClockNoiseAndNoDrift) {
+        Feed f;
+        f.SetRate(23.976397);
+        f.i.captureRateHz = 23.976418;
+        for (int n = 0; n < 1800; ++n) {
+            f.i.displayRateHz = (n & 1) ? 23.976419 : 23.976397;
+            const auto d = f.Step(274.20 + 0.03 * (n % 3), n % 21 == 0, n % 3 == 0);
+            Assert::IsTrue(d.action == AlphaCadenceAction::None && d.ratesCompatible);
+            if (n > 32) Assert::IsTrue(d.timingStatus == AlphaCadenceTimingStatus::Matched);
+        }
+        f.Hold(4, 310);
+        ++f.s.counts.discarded;
+        f.Hold(4, 310, true);
+        f.Hold(125, 274.2, true);
+    }
+    TEST_METHOD(RateChangesDiscardDelayAndPendingActionsEvenOnTheSameChain) {
+        for (int sign : {-1, 1}) {
+            Feed f;
+            f.SetRate(24);
+            f.Hold(20, 290);
+            f.Hold(4, 290 + sign * 36);
+            Assert::IsTrue(static_cast<int>(f.Step(290 + sign * 36, true).action) == -sign);
+            f.SetRate(24000.0 / 1001);
+            Assert::IsFalse(f.Recheck());
+            Assert::IsTrue(!f.policy.Baseline() && !f.policy.RepeatQueued() && !f.policy.PreparingDrop());
+            f.Hold(20, 275);
+            f.SetRate(50);
+            auto d = f.Step(140, true);
+            Assert::IsTrue(d.timingStatus == AlphaCadenceTimingStatus::Measuring &&
+                d.action == AlphaCadenceAction::None && !f.policy.Baseline());
+            f.Hold(30, 140, true);
+            Assert::IsTrue(std::abs(f.policy.Baseline() - 140) < 0.001);
+        }
+    }
+    TEST_METHOD(UnmatchedFractionalAndInvalidRatesCannotArmSceneCorrection) {
+        for (double display : {24000.0/1001, 25.0, 48.0, 60.0, 24.0 * 1.000201,
+                0.0, -24.0, std::numeric_limits<double>::quiet_NaN(),
+                std::numeric_limits<double>::infinity()}) {
+            Feed f;
+            f.SetRate(24);
+            f.Hold(15, 290);
+            f.i.displayRateHz = display;
+            const auto d = f.Step(330, true);
+            Assert::IsTrue(!d.ratesCompatible && !f.policy.Baseline() &&
+                d.timingStatus == AlphaCadenceTimingStatus::Incompatible);
+            f.Hold(12, 330, true);
+            f.i.displayRateHz = 24;
+            f.i.captureRateHz = display;
+            f.Hold(14, 280, true);
+            Assert::IsTrue(!f.policy.Baseline());
+        }
+        for (double hz : {0.0, 1.0, 501.0}) {
+            Feed f;
+            f.i.captureRateHz = f.i.displayRateHz = hz;
+            f.Hold(20, 110, true);
+            Assert::IsTrue(!f.policy.Baseline());
+        }
+    }
+    TEST_METHOD(SceneCutNeedsTheCorrectPreparedPayloadAndNeverReplaysAMissedCut) {
+        for (int direction:{1,-1}) {
+            Feed f; f.Learn();
+            const double ms=116-direction*13;
+            f.Hold(3,ms);
+            Assert::IsTrue(f.policy.PreparingDrop()==(direction<0));
+            f.ctx.dropPrepared=direction>0;
+            f.ctx.repeatPrepared=direction<0;
+            auto d=f.Step(ms,true);
+            Assert::IsTrue(d.due && d.diagnostic.sceneEventFresh && !d.verificationPending &&
+                d.action==AlphaCadenceAction::None && !f.policy.RepeatQueued());
+            f.ctx.dropPrepared=direction<0;
+            f.ctx.repeatPrepared=direction>0;
+            --f.i.sceneEventId;
+            Assert::IsTrue(f.Step(ms,true).action==AlphaCadenceAction::None);
+            f.Hold(5,ms);
+            Assert::IsTrue(int(f.Step(ms,true).action)==direction);
+            Assert::IsFalse(f.policy.PreparingDrop());
+            Assert::IsTrue(f.Recheck());
+            f.policy.Reset();
+            Assert::IsFalse(f.policy.PreparingDrop());
+        }
+    }
+
+    TEST_METHOD(WindowsDropDuringUploadDeferralStopsPreparationWithoutAnotherStep) {
+        Feed f; f.Learn();
+        f.Hold(5,133);
+        Assert::IsTrue(f.policy.PreparingDrop());
+        f.ctx.dropPrepared=false;
+        Assert::IsTrue(f.Step(133,true).action==AlphaCadenceAction::None);
+        ++f.s.counts.discarded;
+        f.ctx.dropPrepared=true;
+        f.Hold(5,133,true);
+        Assert::IsFalse(f.policy.PreparingDrop());
+        f.Hold(300,116,true);
+        Assert::IsFalse(f.policy.PreparingDrop());
+    }
+
+    TEST_METHOD(FourProtectedSourcesAndCloselyMatchedClocksNeverAuthorizeByDepth) {
+        Feed f; f.Learn(); f.Hold(36000,116,true);
+        f.i.queueDepth=5; f.Hold(1200,116,true);
+        f.i.queueDepth=4; f.Hold(1200,125,true);
+    }
+    TEST_METHOD(BothDirectionsNeedThreeNewSamplesAndANewCut) {
+        for(int sign:{1,-1}) {
+            Feed f; f.Learn();
+            const double aged=116+sign*12;
+            f.Hold(2,aged,true);
+            for(int j=0;j<12;++j) Assert::IsTrue(f.Step(aged,true,false).action==AlphaCadenceAction::None);
+            f.Hold(20,aged);
+            auto a=f.Step(aged,true);
+            Assert::IsTrue(static_cast<int>(a.action)==-sign && !a.deadlineFallback && a.diagnostic.sceneAuthorized);
+            f.Hold(6,aged,true);
+            auto v=f.Step(aged-sign*16.68,true);
+            Assert::IsTrue(v.verificationCompleted && v.lastVerificationSucceeded);
+            f.Hold(900,aged-sign*16.68,true);
+            f.Hold(5,aged);
+            Assert::IsTrue(static_cast<int>(f.Step(aged,true).action)==-sign);
+        }
+    }
+    TEST_METHOD(VerificationFailureLocksOutFurtherActions) {
+        Feed f; f.Learn(); f.Hold(4,129);
+        Assert::IsTrue(f.Step(129,true).action==AlphaCadenceAction::Drop);
+        f.Hold(1500,129,true);
+        ++f.ctx.generation; ++f.i.generation; ++f.s.frame.generation;
+        f.Hold(30,129,true); Assert::IsTrue(f.policy.Baseline()==129);
+    }
+    TEST_METHOD(ReserveContinuityCapacityAndPresentationLeadAreRequired) {
+        Feed f; f.Learn();
+        f.ctx.readyNext=false; f.Hold(160,130,true);
+        f.ctx.readyNext=true; f.i.queueDepth=3; f.Hold(60,130,true);
+        f.i.queueDepth=4; f.s.frame.leadMs=16; f.Hold(90,130,true);
+        f.s.frame.leadMs=44; f.ctx.spaceForRepeat=false; f.Hold(60,102,true);
+        f.ctx.spaceForRepeat=true; f.i.queueDepth=5; f.Hold(60,102,true);
+        f.i.queueDepth=4; f.Hold(90,180,true);
+    }
+    TEST_METHOD(RepeatOrDropIsRecheckedAgainstTheLatestObserverReportBeforeConsumption) {
+        for (int sign:{-1,1}) for (int fault=0;fault<=9;++fault) {
+            Feed f; f.Learn();
+            double ms=116+sign*12;
+            f.Hold(5,ms);
+            Assert::IsTrue(static_cast<int>(f.Step(ms,true).action)==-sign);
+            Assert::IsTrue(f.policy.RepeatQueued()==(sign<0));
+            switch(fault) {
+            case 1: ++f.s.counts.held; break;
+            case 2: ++f.s.counts.discarded; break;
+            case 3: ++f.s.counts.gaps; break;
+            case 4: f.s.frame.totalMs=116; break;
+            case 5: f.s.counts.fresh=false; break;
+            case 6: ++f.s.frame.revision; break;
+            case 7: ++f.s.counts.cutoff; break;
+            case 8: f.s.frame.screen-=600000; break;
+            case 9: ++f.s.counts.repeated; break;
+            }
+            Assert::IsTrue(f.Recheck()==(fault==0));
+            if (fault==0) {
+                f.Hold(6,ms);
+                Assert::IsTrue(f.Step(ms-sign*16.68).lastVerificationSucceeded);
+            }
+            if (fault==1 || fault==2) {
+                f.Hold(100,ms,true);
+                f.Hold(260,116,true);
+                f.Hold(8,ms);
+                Assert::IsTrue(static_cast<int>(f.Step(ms,true).action)==-sign);
+            }
+        }
+    }
+    TEST_METHOD(MismatchedOutputDoesNotCorrectByTimerOrAtEveryCut) {
+        Feed f;
+        for (const double hz : {59.8,60.0,50.0,120.0}) {
+            f.i.displayRateHz=hz;
+            f.Hold(400,116,true);
+            f.Hold(400,98,true);
+            Assert::IsTrue(!f.policy.Baseline());
+        }
+    }
+    TEST_METHOD(WindowsAlreadyCorrectedAndUnavailableEvidenceCannotDoubleCorrect) {
+        Feed f; f.Learn(); f.Hold(20,129);
+        ++f.s.counts.discarded; f.Hold(20,129,true); f.Hold(240,112,true);
+        f.Hold(5,102); ++f.s.counts.held; f.Hold(20,102,true); f.Hold(240,119,true);
+        f.s.counts.fresh=false; f.Hold(40,129,true); f.s.counts.fresh=true;
+        f.s.frame.epoch=3; f.Hold(30,129,true);
+        f.s.frame.epoch=1; f.s.frame.chain=999; f.Hold(30,129,true);
+        f.s.frame.chain=123; f.s.frame.viewport=11; f.Hold(30,129,true);
+        f.s.frame.viewport=4; f.s.frame.revision=22; f.Hold(30,129,true);
+        f.s.frame.revision=1; f.i.enabled=false; f.Hold(50,129,true);
+        f.i.enabled=true; f.i.captureRateHz=24; f.Hold(200,129,true);
+        f.i.captureRateHz=59.95; f.i.displayRateHz=60; f.Hold(200,129,true);
+    }
+    TEST_METHOD(EpsonBacklogKeepsDelayAcrossSixTrimsAndCorrectsOnceAtAFreshCut) {
+        // 21:22:10..16. Three composition excursions, seven retired sources.
+        // The final age and steady reference are the observed VP values.
+        Feed f;
+        f.i.sourceSequence=59300;
+        f.Hold(20,129.018);
+        f.Hold(80,129.805);
+        struct Gap { uint64_t submitted, retained; };
+        for (const auto& gap : {Gap{59436,59438},Gap{59552,59555},Gap{59596,59598},
+                              Gap{59598,59600},Gap{59603,59605},Gap{59813,59815}}) {
+            while (f.i.sourceSequence<gap.submitted) {
+                const auto observed=f.i.sourceSequence+1-6;
+                const bool composed=(observed>=59426 && observed<59431) ||
+                    (observed>=59572 && observed<59579) || (observed>=59772 && observed<59813);
+                f.s.frame.mode=composed ? 4 : 3;
+                const double ms = observed<59426 ? 129.806 : observed<59431 ? 137.264 :
+                    observed<59494 ? 146.514 : observed<59572 ? 129.810 : observed<59579 ? 136.868 :
+                    observed<59642 ? 163.184 : observed<59772 ? 146.522 : 153.030;
+                f.Hold(1,ms,true);
+            }
+            f.policy.AfterRecovery(gap.submitted,size_t(gap.retained-gap.submitted-1),gap.retained);
+            f.i.sourceSequence=gap.retained-1;
+            Assert::IsTrue(std::abs(f.policy.Baseline()-129.018)<0.001 && !f.policy.PreparingDrop());
+        }
+        f.s.frame.mode=3;
+        ++f.s.counts.gaps;
+        // Late observer publications must not use old data to start the timer.
+        for(int n=0;n<60;++n) Assert::IsTrue(f.Step(163.169,true,false).action==AlphaCadenceAction::None);
+        f.Hold(170,146.522,true);
+        Assert::IsFalse(f.policy.PreparingDrop());
+        f.Hold(30,146.522);
+        Assert::IsTrue(f.policy.PreparingDrop());
+        --f.i.sceneEventId; // the previous cut cannot be reused
+        Assert::IsTrue(f.Step(146.522,true).action==AlphaCadenceAction::None);
+        auto d=f.Step(146.522,true);
+        Assert::IsTrue(d.action==AlphaCadenceAction::Drop && d.diagnostic.sceneAuthorized && f.Recheck());
+        f.Hold(6,146.522,true);
+        Assert::IsTrue(f.Step(129.839).lastVerificationSucceeded);
+        f.Hold(1200,129.839,true);
+    }
+    TEST_METHOD(RecoveryRequiresNewEvidenceAndNeverRepeatsAWindowsCorrection) {
+        for (const int sign : {-1,1}) {
+            Feed f; f.Learn();
+            const double age=116+sign*16.68;
+            f.Hold(5,age);
+            f.policy.AfterRecovery(f.i.sourceSequence,1,f.i.sourceSequence+2);
+            ++f.i.sourceSequence;
+            f.Hold(160,age,true);
+            ++f.s.counts.held;
+            f.Hold(120,age,true);
+            f.Hold(340,116,true);
+            Assert::IsTrue(f.policy.Baseline()==116 && !f.policy.PreparingDrop());
+            f.Hold(6,age);
+            Assert::IsTrue(int(f.Step(age,true).action)==-sign);
+            ++f.s.counts.discarded;
+            Assert::IsFalse(f.Recheck());
+            f.Hold(480,116,true);
+        }
+    }
+    TEST_METHOD(RecoveryRejectsChangedContextIncompleteGapAndUnverifiedAction) {
+        for (int fault=0; fault<=13; ++fault) {
+            Feed f; f.Learn();
+            const auto before=f.i.sourceSequence;
+            f.policy.AfterRecovery(before,1,before+2);
+            ++f.i.sourceSequence;
+            switch(fault) {
+            case 0: ++f.i.sourceSequence; break;
+            case 1: ++f.ctx.monitor; break;
+            case 2: ++f.ctx.format; break;
+            case 3: ++f.ctx.generation; ++f.s.frame.generation; break;
+            case 4: ++f.ctx.chain; ++f.s.frame.chain; break;
+            case 5: ++f.ctx.viewport; ++f.s.frame.viewport; break;
+            case 6: ++f.ctx.revision; ++f.s.frame.revision; break;
+            case 7: ++f.i.presentationGeneration; ++f.s.frame.epoch; break;
+            case 8: ++f.i.desiredQueueDepth; ++f.i.queueDepth; break;
+            case 9: f.ctx.liveStart=++f.s.counts.cutoff; break;
+            case 10: f.SetRate(24); break;
+            case 11: f.i.presentationEvidence=AlphaPresentationEvidence::Unavailable; break;
+            case 12: ++f.i.generation; break;
+            case 13: f.i.enabled=false; break;
+            }
+            f.Hold(1,133,true);
+            Assert::IsTrue(!f.policy.Baseline() && !f.policy.PreparingDrop());
+        }
+        Feed f; f.Learn();
+        f.policy.AfterRecovery(f.i.sourceSequence,1,f.i.sourceSequence+3);
+        Assert::IsTrue(!f.policy.Baseline());
+        f.Learn();
+        f.Hold(6,133);
+        Assert::IsTrue(f.Step(133,true).action==AlphaCadenceAction::Drop);
+        f.policy.AfterRecovery(f.i.sourceSequence,1,f.i.sourceSequence+2);
+        ++f.i.sourceSequence;
+        f.Hold(600,133,true);
+        Assert::IsFalse(f.policy.PreparingDrop());
+    }
+    TEST_METHOD(StatsClearPreservesTargetButCancelsEvidenceWithoutArmingStartup) {
+        Feed f; f.Learn();
+        f.Hold(6,133);
+        f.s.counts.cutoff=f.ctx.now-50000;
+        f.Hold(160,133,true);
+        Assert::IsTrue(f.policy.Baseline()==116 && !f.policy.PreparingDrop());
+        f.Hold(80,133);
+        Assert::IsTrue(f.Step(133,true).action==AlphaCadenceAction::Drop);
+    }
+    TEST_METHOD(ShortCompositionDetourDoesNotTurnExtraRefreshIntoANewReference) {
+        Feed f; f.Learn(); f.Hold(80,118.48);
+        ++f.s.counts.gaps; f.s.frame.mode=4; f.Hold(80,123.06,true);
+        ++f.s.counts.gaps; f.s.frame.mode=3; f.Hold(160,135.29,true);
+        f.Hold(70,135.29);
+        Assert::IsTrue(f.Step(135.29,true).action==AlphaCadenceAction::Drop);
+        f.Hold(6,135.29);
+        Assert::IsTrue(f.Step(118.60).lastVerificationSucceeded);
+        f.Hold(600,118.60,true);
+    }
+    TEST_METHOD(StartupAtFiveDoesNotStallLearningOrSpendTheFourFrameReserve) {
+        Feed f;
+        f.i.queueDepth=5; f.i.oldestQueuedAgeMs=56;
+        f.Hold(180,150.17,true);
+        Assert::IsTrue(!f.policy.Baseline());
+        f.i.oldestQueuedAgeMs=78;
+        f.Hold(100,150.18,true);
+        Assert::IsTrue(!f.policy.Baseline());
+        f.Hold(90,150.19);
+        Assert::IsTrue(std::abs(f.policy.Baseline()-133.5)<0.1);
+        Assert::IsTrue(f.Step(150.2,true).action==AlphaCadenceAction::Drop);
+        f.Hold(6,150.2);
+        f.i.queueDepth=4; f.i.oldestQueuedAgeMs=59;
+        Assert::IsTrue(f.Step(133.52).lastVerificationSucceeded);
+        f.Hold(1500,133.6,true);
+    }
+    TEST_METHOD(LgLongShotStillAllowsTheFirstFreshCutAfterCrossingOneAndAQuarterFrames) {
+        Feed f;
+        f.i.displayRateHz=59.95055;
+        f.i.captureRateHz=59.94103;
+        f.Hold(20,122.402);
+        // LG 17:47:16..17:48:42. The last cut was too early. The next one
+        // followed a continuous shot through -1.25 frames at source 27300.
+        f.Hold(1,115.1,true);
+        for (int n=1;n<=5120;++n)
+            Assert::IsTrue(f.Step(115.1-(115.1-101.579)*n/5120.0).action==AlphaCadenceAction::None);
+        f.Hold(85,101.4);
+        const auto cut=f.Step(101.35,true);
+        Assert::IsTrue(cut.phaseFrames < -1.25 && cut.action==AlphaCadenceAction::Repeat &&
+            !cut.deadlineFallback && cut.diagnostic.sceneAuthorized);
+        f.Hold(6,101.35,true);
+        Assert::IsTrue(f.Step(118.03).lastVerificationSucceeded);
+        f.Hold(640,118.03,true);
+    }
+    TEST_METHOD(RepeatCatchupRequiresANewVerifiedCutPerStepAndHonoursNaturalHolds) {
+        Feed f; f.Hold(20,122.402);
+        f.Hold(30,76.2);
+        ++f.s.counts.held;
+        f.Hold(160,92.88,true);
+        f.Hold(80,92.88);
+        f.ctx.spaceForRepeat=false;
+        f.Hold(5,92.88,true);
+        f.ctx.spaceForRepeat=true;
+        f.i.queueDepth=5;
+        f.Hold(5,92.88,true);
+        f.i.queueDepth=4;
+        Assert::IsTrue(f.Step(92.88,true).action==AlphaCadenceAction::Repeat);
+        f.Hold(6,92.88,true);
+        Assert::IsTrue(f.Step(109.56).lastVerificationSucceeded);
+        f.Hold(280,109.56,true);
+        f.Hold(50,109.56);
+        --f.i.sceneEventId; // reuse the last cut after the cooldown
+        f.Hold(1,109.56,true);
+        Assert::IsTrue(f.Step(109.56,true).action==AlphaCadenceAction::Repeat);
+        f.Hold(6,109.56,true);
+        Assert::IsTrue(f.Step(126.24).lastVerificationSucceeded);
+        f.Hold(400,126.24,true);
+    }
+    TEST_METHOD(ImplausibleDriftAndUnverifiedRepeatsDoNotAuthorizeMoreSteps) {
+        Feed f; f.Learn();
+        f.Hold(400,56,true);
+        f.Hold(400,176,true);
+        f.Hold(2,78,true);
+        Assert::IsTrue(f.Step(78,true).action==AlphaCadenceAction::Repeat);
+        f.Hold(480,78,true);
+        f.Hold(480,104,true);
+    }
+    TEST_METHOD(AccumulatedWholeFramesRequireDistinctCutsAndAPositiveVerificationForEach) {
+        Feed f; f.Learn();
+        f.Hold(180,118.478);
+        f.s.frame.mode=4; ++f.s.counts.gaps; f.Hold(80,123.059,true);
+        f.s.frame.mode=3; ++f.s.counts.gaps; f.Hold(280,135.286);
+        f.s.frame.mode=4; ++f.s.counts.gaps; ++f.s.counts.held; f.Hold(45,149.058,true);
+        f.s.frame.mode=3; ++f.s.counts.gaps; f.Hold(240,152.467);
+        f.s.frame.mode=4; ++f.s.counts.gaps; ++f.s.counts.held; f.Hold(290,165.017,true);
+        f.s.frame.mode=3; ++f.s.counts.gaps; f.Hold(260,169.34);
+        double age=169.34;
+        for(int step=0; step<3; ++step) {
+            Assert::IsTrue(f.Step(age,true).action==AlphaCadenceAction::Drop);
+            f.Hold(6,age,true);
+            age-=16.683;
+            Assert::IsTrue(f.Step(age).lastVerificationSucceeded);
+            f.Hold(290,age,true);
+            f.Hold(24,age);
+        }
+        f.Hold(2000,age,true);
+    }
+    TEST_METHOD(BatchedReportsDoNotRebaseDriftOrAllowAnOldCut) {
+        Feed f; f.Learn(); f.Hold(4,129);
+        // Stop publishing for four seconds while sources keep advancing.
+        for(int n=0;n<240;++n) {
+            auto a=f.Step(129,n>=30,false);
+            Assert::IsTrue(a.action==AlphaCadenceAction::None);
+        }
+        Assert::IsTrue(std::abs(f.policy.Baseline()-116)<0.01);
+        f.Hold(160,129,true);
+        f.Hold(90,129);
+        Assert::IsTrue(std::abs(f.policy.Baseline()-116)<0.01);
+        Assert::IsTrue(f.Step(129,true).action==AlphaCadenceAction::Drop);
+        f.Hold(6,129);
+        Assert::IsTrue(f.Step(112.32).lastVerificationSucceeded);
+        f.Hold(600,112.32,true);
+    }
+    TEST_METHOD(DriftCanAccumulateOverAnHourWithIntermittentReports) {
+        Feed f; f.Learn();
+        for (int n=0;n<216000;++n) {
+            // One 16.68 ms period of clock error per hour. A new
+            // observation every eight sources and a cut every two seconds.
+            const double age=116+16.68*n/216000.0;
+            auto d=f.Step(age,n%120==0,n%8==0);
+            if (d.action != AlphaCadenceAction::None) {
+                Assert::IsTrue(d.action==AlphaCadenceAction::Drop && n>=140400 && n<=140640);
+                f.Hold(6,age);
+                Assert::IsTrue(f.Step(age-16.68).lastVerificationSucceeded);
+                f.Hold(900,age-16.68,true);
+                return;
+            }
+        }
+        Assert::Fail(L"No correction at a cut after measured drift.");
+    }
+    TEST_METHOD(PersistentModeChangeOrNewLiveStartRelearns) {
+        Feed f; f.Learn();
+        f.s.frame.mode=4; f.Hold(600,133,true);
+        Assert::IsTrue(f.policy.Baseline()==133);
+        f.ctx.liveStart=f.s.counts.cutoff=f.ctx.now;
+        f.Hold(200,116,true);
+        Assert::IsTrue(f.policy.Baseline()==116);
+    }
+};
+}

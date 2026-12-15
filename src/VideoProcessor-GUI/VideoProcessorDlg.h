@@ -53,9 +53,11 @@
 #include <microsoft_directshow/DirectShowRendererStartStopTimeMethod.h>
 #include <microsoft_directshow/DirectShowDefines.h>
 #include <microsoft_directshow/video_renderers/DirectShowVideoRenderer.h>
+#include <SettledVideoDelay.h>
 #include <StatsOverlayWindow.h>
 #include <AspectRatioOsd.h>
 #include <CadenceIntervalEstimate.h>
+#include <FullscreenFlipRecovery.h>
 #include <ApplicationInterface.h>
 #include <ConfigurationApplyPolicy.h>
 #include <CaptureVideoStatePolicy.h>
@@ -618,6 +620,8 @@ protected:
 	bool m_rendererFullScreenStart = false;
 	bool m_windowedFullScreenMode = false;
 	CString m_fullscreenMonitorName;
+	// Friendly name resolved on the UI thread from the active target path.
+	DISPLAYCONFIG_TARGET_DEVICE_NAME m_osdTargetName{};
 	ULONGLONG m_lastFullscreenMonitorSelectionLogTick = 0;
 	bool m_hideUI = false;
 	bool m_alwaysWarnPci = false;
@@ -674,11 +678,15 @@ protected:
 	// The last configured Windows target rate seen while Alpha is active. A
 	// WM_DISPLAYCHANGE only earns a delayed Alpha re-prime when this crosses a
 	// material refresh family boundary; 59.94/60 and 23.976/24 remain families.
-	double m_lastAlphaTargetRefreshRateHz = 0.0;
+	double m_lastTargetRefreshRateHz = 0.0;
 	bool m_alphaRefreshTransitionPending = false;
 	// Fresh Alpha start causes retained until Rendering so reset policy can
 	// preserve refresh cleanup while logging host/backend skips explicitly.
 	bool m_alphaHostTransitionPending = false;
+	uint64_t m_fullscreenSettleRequest = 0;
+	uint64_t m_fullscreenSettleSignal = 0;
+	double m_fullscreenSettleHz = 0;
+	uint64_t m_fullscreenEarlyCheck = 0;
 	bool m_alphaBackendHandoffPending = false;
 	// These are deterministic reset boundaries, not post-stall hypotheses.
 	// They are consumed only after the replacement/retarget is rendering so the
@@ -743,6 +751,12 @@ protected:
 	std::shared_ptr<IVideoRenderer> m_videoRenderer;
 	std::shared_ptr<IVideoRenderer> m_failedRendererRetirement;
 	ULONGLONG m_failedRendererRetirementNextRetryTick = 0;
+	// Retained only until the successor has accepted the original desktop
+	// refresh, or the retirement worker has restored it on cancellation.
+	std::shared_ptr<IVideoRenderer> m_refreshHandoff;
+	uint64_t m_refreshCaptureSequence = 0;
+	bool CanContinueRefreshHandoff();
+	void RestorePendingRefresh();
 	RendererRetirementService m_rendererRetirementService;
 	bool m_rendererRetirementPending = false;
 	bool m_rendererRetirementRetryActive = false;
@@ -917,6 +931,7 @@ protected:
 	AspectRatioOsd m_aspectRatioOsd;
 	InputLocked m_cadenceInputLocked = InputLocked::UNKNOWN;
 	CadenceIntervalEstimate m_cadenceIntervalEstimate;
+	FullscreenFlipRecovery m_fullscreenFlipRecovery;
 	ULONGLONG m_lastCadenceIntervalLogTick = 0;
 	StatsData* m_lastStatsData = nullptr;
 	// Renderer telemetry getters are deliberately nonblocking. Retain their
@@ -1003,7 +1018,7 @@ protected:
 	bool IsUnifiedActionRendererSelectedFor(
 		const RendererProfileConfig::Model::EventAction& action,
 		int rendererSelectorIndex, bool alphaRenderer) const;
-	void UpdateRendererQueueControl();
+	void UpdateRendererQueueControl(bool directShowSelected);
 	void UpdateSceneCorrectionModeUi();
 	void UpdateRendererBackendUi();
 	void CaptureFixedDialogLayout();
@@ -1056,7 +1071,10 @@ protected:
 	void ClearRendererCombo();
 	void UpdateStatsOverlay(bool resetCounters = false);
 	OsdCounters m_statsBaseline;
-	ULONGLONG m_statsStarted = 0;
+	uint64_t m_lastDisplayCountLogTick = 0;
+	OsdPlaybackSession m_osdPlaybackSession;
+	SettledVideoDelay m_videoDelay;
+	void PublishSettledVideoDelay();
 	void PollAspectRatioOsd();
 	void LogMadVRPostStallResetDiagnostics(const StatsData& stats,
 		double measuredCaptureRateHz);
@@ -1193,6 +1211,10 @@ protected:
 	afx_msg void OnPaint();
 	afx_msg void OnSize(UINT nType, int cx, int cy);
 	afx_msg void OnMove(int x, int y);
+	afx_msg void OnWindowPosChanged(WINDOWPOS* position);
+	void UpdateEmbeddedPreview(bool restorePlacement = false);
+	bool m_previewRestorePending = false;
+	bool m_previewWasMinimized = false;
 	afx_msg void OnSetFocus(CWnd* pOldWnd);
 	afx_msg void OnClose();
 	afx_msg void OnSysCommand(UINT command, LPARAM lParam);

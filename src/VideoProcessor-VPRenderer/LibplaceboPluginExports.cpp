@@ -80,6 +80,41 @@ VideoProcessorLibplaceboDestroyRenderer(IVideoRenderer* renderer)
 }
 
 extern "C" __declspec(dllexport) bool __cdecl
+VideoProcessorRefreshHandoffV1(IVideoRenderer* renderer, RefreshHandoffOp op, IVideoRenderer* successor)
+{
+    if (!renderer) return false;
+    auto& vp = *static_cast<LibplaceboVideoRenderer*>(renderer);
+    switch (op) {
+    case RefreshHandoffOp::Prepare: vp.PrepareRefreshHandoff(); return true;
+    case RefreshHandoffOp::Pending: return vp.HasRefreshHandoff();
+    case RefreshHandoffOp::Transfer:
+        return successor && vp.TransferRefreshTo(*static_cast<LibplaceboVideoRenderer*>(successor));
+    }
+    return false;
+}
+
+extern "C" __declspec(dllexport) bool __cdecl
+VideoProcessorQueryFullscreenQueueV1(const IVideoRenderer* renderer, double* totalMs, bool* reprime)
+{
+    return renderer && totalMs && reprime &&
+        static_cast<const LibplaceboVideoRenderer*>(renderer)->QueryFullscreenQueue(*totalMs, *reprime);
+}
+
+extern "C" __declspec(dllexport) bool __cdecl
+VideoProcessorGetObservedPresentationV1(const IVideoRenderer* renderer, ObservedVideoDelayV1* sample)
+{
+    return renderer && sample &&
+        static_cast<const LibplaceboVideoRenderer*>(renderer)->GetObservedVideoDelay(*sample, true);
+}
+
+extern "C" __declspec(dllexport) bool __cdecl
+VideoProcessorGetObservedDelayV1(const IVideoRenderer* renderer, ObservedVideoDelayV1* delay)
+{
+    return renderer && delay &&
+        static_cast<const LibplaceboVideoRenderer*>(renderer)->GetObservedVideoDelay(*delay);
+}
+
+extern "C" __declspec(dllexport) bool __cdecl
 VideoProcessorGetEstimatedDelayV1(const IVideoRenderer* renderer, double* leadMs, double* totalMs)
 {
 	return renderer && leadMs && totalMs &&
@@ -93,6 +128,14 @@ VideoProcessorGetPlaybackCountersV1(const IVideoRenderer* renderer, PlaybackCoun
         static_cast<const LibplaceboVideoRenderer*>(renderer)->GetPlaybackCounters(*counts);
 }
 
+extern "C" __declspec(dllexport) bool __cdecl
+VideoProcessorGetDisplayCountersV5(const IVideoRenderer* renderer, DisplayCountersV2* counts, bool reset,
+    bool liveStart, PresentationHeadroomV2* headroom)
+{
+    return renderer && counts &&
+        static_cast<const LibplaceboVideoRenderer*>(renderer)->GetDisplayCounters(*counts, reset, liveStart, headroom);
+}
+
 // Every renderer this plugin creates is a LibplaceboVideoRenderer.
 extern "C" __declspec(dllexport) bool __cdecl
 VideoProcessorLibplaceboGetHdrStatus(
@@ -103,6 +146,13 @@ VideoProcessorLibplaceboGetHdrStatus(
 		return false;
 	return static_cast<const LibplaceboVideoRenderer*>(renderer)->GetHdrStatus(*status);
 }
+
+#if defined(VP_SCENE_CORRECTION)
+extern "C" __declspec(dllexport) bool __cdecl VideoProcessorSceneCorrectionV1()
+{
+    return true;
+}
+#endif
 
 extern "C" __declspec(dllexport) bool __cdecl VideoProcessorLibplaceboIsBeta()
 {

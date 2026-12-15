@@ -47,10 +47,79 @@ struct OsdCounters : PlaybackCountersV1
     }
 };
 
+class OsdPlaybackSession
+{
+public:
+    enum class Phase { WaitingForVideo, WarmingUp, Counting };
+
+    static constexpr uint64_t WarmupSeconds = 5;
+
+    void Restart() { m_phase = Phase::WaitingForVideo; }
+
+    // UI thread, including the ordinary one-second update while the OSD is hidden.
+    // True requests a snapshot of all raw counters for the new display baseline.
+    bool Update(uint64_t now, bool inputActive, bool presentedLiveFrame,
+        uint64_t signalGeneration, bool manualReset, bool awaitingReveal = false)
+    {
+        if (!inputActive || signalGeneration != m_signalGeneration)
+            Restart();
+        m_signalGeneration = signalGeneration;
+        if (!inputActive)
+            return false;
+        if (m_phase != Phase::Counting && (!presentedLiveFrame || awaitingReveal))
+        {
+            Restart();
+            return false;
+        }
+        if (m_phase == Phase::WaitingForVideo)
+        {
+            m_phase = Phase::WarmingUp;
+            m_started = now;
+            return false;
+        }
+        if (m_phase == Phase::WarmingUp && now - m_started < WarmupSeconds * 1000)
+            return false;
+        if (m_phase == Phase::Counting && !manualReset)
+            return false;
+        m_phase = Phase::Counting;
+        m_started = now;
+        return true;
+    }
+
+    Phase CurrentPhase() const { return m_phase; }
+    uint64_t ElapsedSeconds(uint64_t now) const
+    {
+        return m_phase == Phase::Counting ? (now - m_started) / 1000 : 0;
+    }
+
+private:
+    Phase m_phase = Phase::WaitingForVideo;
+    uint64_t m_started = 0;
+    uint64_t m_signalGeneration = 0;
+};
+
 struct StatsData : OsdCounters
 {
     bool hasPlaybackCounters = false;
+    DisplayCountersV2 displayCounters;
+    PresentationHeadroomV2 headroom;
+    uint32_t observedPresentMode = 0;
+    const wchar_t* ObservedPresentName() const;
+    void SetObservedPresentMode(const ObservedVideoDelayV1& sample)
+    {
+        // The observer can reset or cross a mode boundary between UI reads.
+        observedPresentMode = displayCounters.fresh && !displayCounters.error &&
+            sample.counts.fresh && !sample.counts.error && sample.counts.cutoff &&
+            sample.counts.cutoff == displayCounters.cutoff && sample.counts.gaps == displayCounters.gaps
+            ? sample.mode : 0;
+    }
+    OutputBreakdown OutputByCause() const {
+        return SplitOutput(queueDroppedFrames, repeatPresents, sceneDetectCorrectionDrops,
+            sceneDetectCorrectionRepeats, displayCounters);
+    }
+    OutputTotals OutputFrames() const { return DisplayTotals(queueDroppedFrames, repeatPresents, displayCounters); }
     bool enhancedLogging = false;
+    OsdPlaybackSession::Phase playbackPhase = OsdPlaybackSession::Phase::Counting;
     uint64_t playbackSeconds = 0;
 	// Video format info
 	CString resolution;        // e.g., "3840x2160"
@@ -62,6 +131,7 @@ struct StatsData : OsdCounters
 	CString displayRefreshRateStatus; // warming, quarantined, or unavailable
 	CString eotf;              // e.g., "PQ"
 	CString colorspace;        // e.g., "BT.2020"
+	static CString DtmDisplayName(CString identifier, CString label);
 	CString dtmProfile;        // active Rendering / DTM profile, e.g., "Rich"
 	CString hdr10;             // static metadata of the rendered frame, or "DV | M min-max"
 	CString measuredHdr;       // libplacebo peak detection, e.g., "peak 612 / avg 38 nits",
@@ -261,6 +331,7 @@ public:
 
 	// Data update
 	void UpdateStats(const StatsData& stats);
+	void UpdateAspectRatio(const CString& ratio, const CString& name);
 	bool RenderBgra(std::vector<uint8_t>& pixels, int& width,
 		int& height, int& stride);
 	bool RenderSweepBannerBgra(const CString& status, SweepBannerState state,

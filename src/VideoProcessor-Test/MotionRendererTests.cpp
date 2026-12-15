@@ -7,7 +7,7 @@
 #include <vprenderer/DisplayVsyncClock.h>
 #include <vprenderer/InputAnalysisCadence.h>
 #include <vprenderer/SourceUploadBatch.h>
-#include <vprenderer/EarlyPlanarUploads.h>
+#include <vprenderer/PlanarUpload.h>
 #include <vprenderer/PresentationAnalysisBudget.h>
 #include <vprenderer/AnalysisPerformanceWindow.h>
 #include <vprenderer/OptionalAnalysisWorker.h>
@@ -706,13 +706,13 @@ TEST_CLASS(MotionRendererTests){public:
     TEST_METHOD(EveryRefreshDefersToActualMixingIncludingAutoTransitions) {
         MotionConfig::Settings settings;settings.smoothMotion="auto";
         TemporalRenderer temporal;
-        const double displays[]={120,60,120,60,0};
+        const double displays[]={120,24,60,24,0};
         for(size_t i=0;i<5;++i) {
             const bool predicted=TemporalRenderer::WillMix(settings,24,displays[i],false,0);
             temporal.Begin(settings,24,displays[i],false,0,1,i+1,i/24.0,false);
             Assert::AreEqual(predicted,temporal.Mixing());
-            Assert::AreEqual(!temporal.Mixing(),PresentationConfig::UseRepeatCadence(true,predicted));
-            Assert::IsFalse(PresentationConfig::UseRepeatCadence(false,predicted));
+            Assert::AreEqual(displays[i]==24.0,PresentationConfig::UseRepeatCadence(true,predicted,24,displays[i]));
+            Assert::IsFalse(PresentationConfig::UseRepeatCadence(false,predicted,24,displays[i]));
         }
         settings.smoothMotion="off";
         Assert::IsFalse(TemporalRenderer::WillMix(settings,24,60,false,0));
@@ -722,7 +722,7 @@ TEST_CLASS(MotionRendererTests){public:
         // Deinterlacing uses a 50 Hz field clock; 100 Hz needs no mixing.
         temporal.Begin(settings,25,100,true,1,2,1,0,false);
         Assert::IsTrue(temporal.Active());Assert::IsFalse(temporal.Mixing());
-        Assert::IsTrue(PresentationConfig::UseRepeatCadence(true,temporal.Mixing()));
+        Assert::IsFalse(PresentationConfig::UseRepeatCadence(true,temporal.Active(),50,100));
         Assert::AreEqual(temporal.Mixing(),TemporalRenderer::WillMix(settings,25,100,true,1));
     }
     TEST_METHOD(EngagedSmoothMotionOutputIsUnchangedByEveryRefreshPreference) {
@@ -734,9 +734,9 @@ TEST_CLASS(MotionRendererTests){public:
         for(uint64_t sequence=1;sequence<20;++sequence) {
             const double pts=sequence/24.0;
             const bool mixing=TemporalRenderer::WillMix(settings,24,60,false,0);
-            Assert::IsFalse(PresentationConfig::UseRepeatCadence(true,mixing));
+            Assert::IsFalse(PresentationConfig::UseRepeatCadence(true,mixing,24,60));
             const double selected=sourceClock.Select(
-                PresentationConfig::UseRepeatCadence(true,mixing),pts,sequence,24,1,false);
+                PresentationConfig::UseRepeatCadence(true,mixing,24,60),pts,sequence,24,1,false);
             Assert::AreEqual(pts,selected,1e-12);
             Assert::IsFalse(sourceClock.Synthetic());
             baseline.Begin(settings,24,60,false,0,1,sequence,pts,false);
@@ -746,11 +746,11 @@ TEST_CLASS(MotionRendererTests){public:
             for(size_t i=0;i<baseline.outputs.size();++i)
                 Assert::AreEqual(baseline.outputs[i],candidate.outputs[i],1e-12);
         }
-        // Auto bypass can resume repeats with a fresh, anchored source domain.
+        // Auto bypass at an integer multiple keeps the raw source timestamp.
         const bool bypassed=TemporalRenderer::WillMix(settings,24,120,false,0);
         Assert::IsFalse(bypassed);
         Assert::AreEqual(20.0,sourceClock.Select(
-            PresentationConfig::UseRepeatCadence(true,bypassed),20.0,100,24,1,false),1e-12);
+            PresentationConfig::UseRepeatCadence(true,bypassed,24,120),20.0,100,24,1,false),1e-12);
         Assert::IsFalse(sourceClock.Synthetic());
     }
     TEST_METHOD(DisplayRefreshUsesNominalDeinterlacingWithoutEnablingBlending) {
@@ -761,8 +761,41 @@ TEST_CLASS(MotionRendererTests){public:
         Assert::IsFalse(temporal.Mixing());
         Assert::AreEqual(40.0,temporal.ScheduledOutputRateHz(),1e-9);
         Assert::AreEqual(size_t(2),temporal.outputs.size());
-        // Presentation repeats final pixels between these field outputs rather
-        // than generating 18 expensive temporal outputs and hitting its cap.
+        // The display holds each field until the next presentation.
+    }
+    TEST_METHOD(EveryRefreshPreferenceOnlyAppliesToMatchingRates) {
+        using PresentationConfig::UseRepeatCadence;
+        const double ntsc = 60000.0 / 1001.0;
+        Assert::IsTrue(UseRepeatCadence(true, false, 24, 24));
+        Assert::IsTrue(UseRepeatCadence(true, false, ntsc, 59.941));
+        Assert::IsFalse(UseRepeatCadence(false, false, ntsc, 59.941));
+        Assert::IsFalse(UseRepeatCadence(true, true, ntsc, 59.941));
+        for (const double displayHz : {24.0, 50.0, 60.0, 120.0, 0.0})
+            Assert::IsFalse(UseRepeatCadence(true, false, ntsc, displayHz));
+        Assert::IsFalse(UseRepeatCadence(true, false, 24, 60));
+        Assert::IsFalse(UseRepeatCadence(true, false, 24, 120));
+        Assert::IsFalse(UseRepeatCadence(true, false, 60, ntsc));
+    }
+    TEST_METHOD(SmoothMotionOffPreservesSourceCadenceAcrossDifferentDisplayRates) {
+        MotionConfig::Settings settings;
+        settings.smoothMotion = "off";
+        for (const double displayHz : {24.0, 50.0, 60.0, 120.0}) {
+            for (const double sourceHz : {24.0, 60.0}) {
+                TemporalRenderer renderer;
+                for (uint64_t sequence = 1; sequence <= 8; ++sequence) {
+                    const double pts = 10.0 + (sequence - 1) / sourceHz;
+                    renderer.Begin(settings, sourceHz, displayHz, false, 0, 1, sequence, pts, false);
+                    Assert::IsFalse(renderer.Mixing());
+                    Assert::AreEqual(size_t(1), renderer.outputs.size());
+                    Assert::AreEqual(pts, renderer.outputs.front(), 1e-12);
+                }
+            }
+            TemporalRenderer fields;
+            fields.Begin(settings, 30.0, displayHz, true, 1, 1, 1, 0.0, false);
+            Assert::IsFalse(fields.Mixing());
+            Assert::AreEqual(60.0, fields.ScheduledOutputRateHz(), 1e-9);
+            Assert::AreEqual(size_t(2), fields.outputs.size());
+        }
     }
     TEST_METHOD(AnalysisUsesInputSequenceAndAlternatesOnlyAboveThirty) {
         for(double hz:{23.976,24.0,25.0,29.97,30.0,50.0,59.94,60.0,120.0}) {
@@ -2723,47 +2756,32 @@ TEST_CLASS(MotionRendererTests){public:
 namespace VideoProcessorTest {
 TEST_CLASS(SourceUploadBatchTests) {
 public:
-    TEST_METHOD(EarlyPlanarPairPreservesTwoDistinctSourcesThroughReuseAndReset) {
+    TEST_METHOD(DirectPlanarFallbackUploadsCurrentPixelsAcrossP010AndP210Changes) {
         GpuFixture g;
         const auto gpu = g.device->gpu;
-        EarlyPlanarUploads cache;
-        ActivePictureFrameIdentity a{}, b{}, c{};
-        a.transportGeneration = b.transportGeneration = c.transportGeneration = 1;
-        a.acceptedSequence = 1; b.acceptedSequence = 2; c.acceptedSequence = 3;
-        std::vector<uint16_t> luma(64*64, 900u << 6), uv(64*64, 512u << 6);
-        const auto* y = reinterpret_cast<const uint8_t*>(luma.data());
-        const auto* chroma = reinterpret_cast<const uint8_t*>(uv.data());
-        Assert::IsTrue(cache.Prepare(gpu, a, nullptr, 64, 64, 32, y, chroma));
-        const auto* head = cache.Match(a, 64, 64, 32);
-        Assert::IsNotNull(head);
-        std::fill(luma.begin(), luma.end(), 257u << 4);
-        Assert::IsTrue(cache.Prepare(gpu, b, head, 64, 64, 64, y, chroma));
-        const auto* second = cache.Match(b, 64, 64, 64);
-        Assert::IsNotNull(second);
-        auto readGray = [&](const EarlyPlanarUploads::Entry* e) {
+        std::vector<uint16_t> luma(64*64), uv(64*64, 512u << 6);
+        pl_tex textures[2]{};
+        auto readGray = [&](int level, int chromaHeight) {
+            std::fill(luma.begin(), luma.end(), static_cast<uint16_t>(level << 6));
             pl_frame image = g.input;
             image.num_planes = 2;
             image.repr = pl_color_repr_hdtv;
-            image.planes[0] = e->planes[0]; image.planes[1] = e->planes[1];
+            Assert::IsTrue(UploadPlanarSource(gpu, 64, 64, chromaHeight,
+                reinterpret_cast<const uint8_t*>(luma.data()),
+                reinterpret_cast<const uint8_t*>(uv.data()), textures, image.planes));
+            Assert::AreEqual(chromaHeight, image.planes[1].texture->params.h);
             Assert::IsTrue(pl_render_image(g.renderer, &image, &g.output, &pl_render_default_params));
             std::vector<uint8_t> pixels(64*64*4);
             pl_tex_transfer_params read{}; read.tex = g.target; read.ptr = pixels.data();
             Assert::IsTrue(pl_tex_download(gpu, &read));
             return pixels[0];
         };
-        Assert::IsTrue(readGray(second) < 40);
-        Assert::IsTrue(readGray(head) > 200);
-        Assert::IsNull(cache.Match(b, 64, 64, 32));
-        auto changed = b; ++changed.transportGeneration;
-        Assert::IsNull(cache.Find(changed));
-        changed = b; ++changed.viewportGeneration;
-        Assert::IsNull(cache.Find(changed));
-        Assert::IsTrue(cache.Prepare(gpu, c, second, 64, 64, 32, y, chroma));
-        Assert::IsNull(cache.Find(a));
-        Assert::IsTrue(cache.Find(b) == second);
-        cache.Clear(gpu);
-        Assert::IsNull(cache.Find(b));
-        Assert::IsNull(cache.Find(c));
+        const auto bright = readGray(900, 32);
+        const auto dark = readGray(64, 64);
+        const auto restored = readGray(900, 32);
+        const auto replaced = readGray(64, 32);
+        for (auto& texture : textures) pl_tex_destroy(gpu, &texture);
+        Assert::IsTrue(bright > 200 && dark < 40 && restored == bright && replaced == dark);
     }
     TEST_METHOD(RepeatReusesOnlyPlanesAndPreservesPerOutputMetadata) {
         GpuFixture g;g.Upload(97);

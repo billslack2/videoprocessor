@@ -52,6 +52,33 @@ namespace VideoProcessorTest
     TEST_CLASS(StartupPresentationReadinessTests)
     {
     public:
+        TEST_METHOD(ExistingTransitionCanCoverReserveWithoutRearmingGeometry)
+        {
+            RevealGate gate; gate.Arm(7);
+            auto snapshot=AfterSubmission({},Submitted(true));
+            Assert::IsTrue(Settle(gate,snapshot).release);
+            gate.MarkRevealed();
+            const auto empty = PendingReserve(7);
+            Assert::IsTrue(Supported(empty));
+            Assert::IsTrue(!empty.sourceGeneration && !empty.selectedSequence && !empty.submissionSerial);
+            Assert::AreEqual<unsigned>(ReservePending, empty.flags);
+            auto oldBusy=Query(empty); oldBusy.queryStatus=QueryStatus::Busy;
+            Assert::IsTrue(gate.Evaluate(oldBusy).release);
+            const auto pending=gate.Evaluate(Query(empty));
+            snapshot.flags |= ReservePending;
+            Assert::IsFalse(pending.release);
+            Assert::AreEqual(unsigned(RevealReason::AwaitingReserve),unsigned(pending.reason));
+            auto stale=Query(snapshot); stale.rendererGeneration=8;
+            Assert::IsTrue(gate.Evaluate(stale).release);
+            snapshot.flags &= ~ReservePending;
+            Assert::IsTrue(gate.Evaluate(Query(snapshot)).release);
+            gate.BeginSession(); gate.Arm(7);
+            snapshot.flags |= ReservePending;
+            Assert::IsFalse(gate.Evaluate(Query(snapshot)).release);
+            snapshot.flags &= ~ReservePending;
+            Assert::IsFalse(gate.Evaluate(Query(snapshot)).release);
+            Assert::IsTrue(Settle(gate,snapshot).release);
+        }
         TEST_METHOD(StartupWaitsForConsistentSubmittedShapeThroughInitialFlashes)
         {
             auto input=Submitted(true);
@@ -277,7 +304,7 @@ namespace VideoProcessorTest
             query.queryStatus = QueryStatus::Busy; query.now = 10000;
             Assert::IsFalse(gate.Evaluate(query).release);
             Assert::AreEqual(unsigned(QueryStatus::Unsupported),unsigned(QueryOptionalStartupReadiness(FutureQuery,unused,snapshot)));
-            Assert::AreEqual(uint32_t(34),VP_LIBPLACEBO_PLUGIN_API_VERSION);
+            Assert::AreEqual(uint32_t(36),VP_LIBPLACEBO_PLUGIN_API_VERSION);
         }
         TEST_METHOD(WaitingGeometryDoesNotAdvanceCoordinatedShieldReleaseState)
         {

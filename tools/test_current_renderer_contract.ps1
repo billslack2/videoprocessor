@@ -49,6 +49,12 @@ Require ($buildArtifacts -contains 'vprenderer-beta/VideoProcessorVPRendererBeta
     'The x64 Release identity does not hash the 388 plugin.'
 Require (-not @($buildArtifacts | Where-Object { $_ -eq 'vprenderer/VideoProcessorVPRenderer.dll' }).Count) `
     'The x64 Release identity still hashes the retired plugin.'
+$observerFiles = @('VideoProcessorDisplayObserver.exe', 'VideoProcessorVPRendererScene.dll', 'VideoProcessorSceneObserver.exe')
+foreach ($file in $observerFiles) {
+    $relative = "vprenderer-beta/$file"
+    Require ($destinations -contains $relative -and $buildArtifacts -contains $relative) "Missing renderer runtime or build identity for $file"
+}
+Require ($destinations -contains 'vprenderer-beta/third_party_licenses/PresentMon-LICENSE.txt') 'Missing PresentMon license.'
 $cachePaths = @($manifest.mutableArtifacts | Where-Object { $_.path -match 'VideoProcessorShaderCache\.bin$' } |
     ForEach-Object { $_.path })
 Require ($cachePaths.Count -eq 1 -and $cachePaths[0] -eq 'vprenderer-beta/VideoProcessorShaderCache.bin') `

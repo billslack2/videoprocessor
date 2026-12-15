@@ -12,3 +12,93 @@ struct PlaybackCountersV1
     bool flipActive = false;
     bool statsAvailable = false;
 };
+
+// Optional, separate export. These totals use the OSD's QPC cutoff, including
+// when late Windows events arrive after a manual or HDMI reset.
+struct DisplayCountersV1
+{
+    int64_t cutoff = 0, firstPresent = 0, lastPresent = 0;
+    uint64_t displayed = 0, discarded = 0, repeated = 0, held = 0;
+    uint64_t intervals = 0, gaps = 0, dxgiHeld = 0, dxgiIntervals = 0;
+    uint32_t error = 0;
+    bool fresh = false;
+};
+
+// A gap loses evidence. A drop or repeat may already have changed the delay.
+// The caller must separately check the observation cutoff and counter freshness.
+inline bool DisplayEventsUnchanged(const DisplayCountersV1& previous, const DisplayCountersV1& current)
+{
+    return previous.gaps == current.gaps && previous.discarded == current.discarded &&
+        previous.held == current.held && previous.repeated == current.repeated;
+}
+
+struct DisplayCountersV2 : DisplayCountersV1
+{
+    uint64_t plannedRepeats = 0;
+    bool hasPlannedRepeats = false;
+};
+
+// Ten-second minima may come from different presentations.
+struct PresentationHeadroomV1
+{
+    double workMs = 0, flipMs = 0;
+    uint32_t samples = 0;
+};
+
+// Five-second frame statistics follow the legacy minima in the V5 layout.
+// Compute the fraction for each frame at its own output rate.
+struct PresentationHeadroomV2 : PresentationHeadroomV1
+{
+    struct Frame {
+        double usedMs = 0, usedPercent = 0, remainingMs = 0;
+    };
+    Frame average{}, peak{};
+    uint32_t frameSamples = 0; // newest five seconds of display events
+};
+
+// Optional observer export. No queue-derived or predicted delay values.
+struct ObservedVideoDelayV1
+{
+    DisplayCountersV1 counts{};
+    uint64_t generation=0, epoch=0, revision=0, viewport=0, source=0;
+    uintptr_t chain=0, monitor=0;
+    int64_t frequency=0, screen=0;
+    uint32_t mode=0;
+    double hz=0, totalMs=0;
+};
+
+struct OutputBreakdown
+{
+    uint64_t plannedDrops, plannedRepeats, unplannedDrops, unplannedRepeats;
+};
+
+struct OutputTotals
+{
+    uint64_t dropped, repeated;
+    enum class Coverage { VP, Partial, Observed } coverage;
+};
+
+inline OutputTotals DisplayTotals(uint64_t vpDrops, uint64_t vpRepeats, const DisplayCountersV1& d)
+{
+    // Never add DXGI and ETW for the same refresh. A missing Present ID alone
+    // cannot prove a discard. DXGI can only witness individual adjacent holds.
+    if (!d.displayed && !d.discarded)
+        return {vpDrops, vpRepeats + d.dxgiHeld, d.dxgiIntervals ?
+            OutputTotals::Coverage::Partial : OutputTotals::Coverage::VP};
+    return {vpDrops + d.discarded, d.repeated + d.held,
+        d.fresh && !d.gaps && d.intervals ? OutputTotals::Coverage::Observed : OutputTotals::Coverage::Partial};
+}
+
+inline OutputBreakdown SplitOutput(uint64_t vpDrops, uint64_t vpRepeats,
+    uint64_t sceneDrops, uint64_t sceneRepeats, const DisplayCountersV2& d)
+{
+    // Subtract like from like. A delayed/discarded scene presentation cannot
+    // consume a Windows hold. The V1 fallback can only classify VP repeats.
+    const auto totals = DisplayTotals(vpDrops, vpRepeats, d);
+    const auto pd = sceneDrops < vpDrops ? sceneDrops : vpDrops;
+    const bool observed = d.displayed || d.discarded;
+    const auto repeats = observed ? d.repeated : vpRepeats;
+    const auto planned = observed && d.hasPlannedRepeats ? d.plannedRepeats : sceneRepeats;
+    const auto pr = planned < repeats ? planned : repeats;
+    return {pd, pr, totals.dropped - pd, totals.repeated - pr};
+}

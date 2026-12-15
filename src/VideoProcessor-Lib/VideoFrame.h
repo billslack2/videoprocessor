@@ -39,6 +39,10 @@ public:
 	// VideoState::BytesPerFrame() which you should get before this gets delivered.
 	const void* const GetData() const { return m_data; }
 
+	// Capture signal identity survives a return to the same video format.
+	uint64_t InputSignalGeneration() const { return m_inputSignalGeneration; }
+	void SetInputSignalGeneration(uint64_t generation) { m_inputSignalGeneration = generation; }
+
 	// Get counter, this is monotoncally increasing from the capture source
 	uint64_t GetCounter() const { return m_counter; }
 
@@ -80,6 +84,7 @@ private:
 	uint64_t m_counter;
 	timingclocktime_t m_timingTimestamp;
 	timingclocktime_t m_captureTimingTimestamp = TIMING_CLOCK_TIME_INVALID;
+	uint64_t m_inputSignalGeneration = 0;
 	uint64_t m_captureArrivalTick = 0;
 	bool m_sourceDiscontinuity = false;
 	IUnknown* m_sourceBuffer;

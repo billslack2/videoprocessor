@@ -1,0 +1,101 @@
+#pragma once
+
+#include "PlaybackCounters.h"
+#include "PresentationRates.h"
+#include <cmath>
+#include <deque>
+
+// OSD only. Sample the observer's published capture-to-screen delay from the
+// existing UI timer. A drift of +1 ms per second at 60 Hz is +0.060 frames/s.
+// Never feed this fit back into playback or interpret a queue step as drift.
+class DisplayDelayTrend
+{
+public:
+    // Grow the UI history after qualification so small clock differences
+    // are less sensitive to short-term variation in screen timestamps.
+    static constexpr int64_t WindowSeconds = 10 * 60;
+private:
+    struct Point { int64_t screen; double ms; };
+    std::deque<Point> points;
+    ObservedVideoDelayV1 last{};
+    double differenceHz = 0;
+    bool qualified = false;
+
+    bool Continuous(const ObservedVideoDelayV1& s) const
+    {
+        return last.counts.cutoff == s.counts.cutoff && last.generation == s.generation &&
+            last.epoch == s.epoch && last.revision == s.revision && last.viewport == s.viewport &&
+            last.chain == s.chain && last.monitor == s.monitor && last.frequency == s.frequency &&
+            PresentationConfig::MatchedSourceRate(last.hz, s.hz) &&
+            DisplayEventsUnchanged(last.counts, s.counts) &&
+            s.counts.intervals >= last.counts.intervals &&
+            s.counts.displayed >= last.counts.displayed && s.source >= last.source &&
+            s.source - last.source == s.counts.displayed - last.counts.displayed &&
+            ((s.source == last.source) == (s.screen == last.screen)) &&
+            s.screen >= last.screen && s.screen - last.screen <= 3 * s.frequency &&
+            std::abs(s.totalMs - last.totalMs) < 200.0 / s.hz;
+    }
+
+    void Fit(double captureHz)
+    {
+        qualified = false;
+        if (points.size() < 40 || Seconds() < 60) return;
+        const double start = points.front().ms;
+        const auto time = [&](const Point& p) {
+            return double(p.screen - points.front().screen) / last.frequency;
+        };
+        double sx = 0, sy = 0, xx = 0, xy = 0;
+        for (const auto& p : points) {
+            const double x = time(p), y = p.ms - start;
+            sx += x;
+            sy += y;
+            xx += x*x;
+            xy += x*y;
+        }
+        const double n = double(points.size());
+        const double spread = xx - sx*sx/n;
+        if (!(spread > 0)) return;
+        const double slope = (xy - sx*sy/n) / spread;
+        const double offset = (sy - slope*sx) / n;
+        double error = 0;
+        for (const auto& p : points) {
+            const double residual = p.ms - start - offset - slope*time(p);
+            error += residual*residual;
+        }
+        // Require a resolved direction above timestamp noise. This is a
+        // quality check on the fit, not a confidence interval for a future cut.
+        if (std::abs(slope) > 0.20 || slope*slope*spread <= 9*error/(n - 2)) return;
+        differenceHz = slope * captureHz / 1000.0;
+        qualified = true;
+    }
+public:
+    void Reset() { points.clear(); last = {}; qualified = false; }
+    // A failed try-lock cannot supply evidence. Keep the points until the
+    // next publication proves continuity or invalidates the whole window.
+    void Miss() { qualified = false; }
+    double Seconds() const {
+        return points.empty() ? 0.0 :
+            double(points.back().screen - points.front().screen) / last.frequency;
+    }
+    bool Ready() const { return qualified; }
+    double DifferenceHz() const { return qualified ? differenceHz : 0.0; }
+    void Observe(const ObservedVideoDelayV1& s, double captureHz)
+    {
+        if (!s.counts.fresh || s.counts.error || !s.counts.intervals || !s.counts.displayed ||
+            s.counts.cutoff <= 0 || s.frequency <= 0 || s.screen <= s.counts.cutoff ||
+            !s.source || !s.generation || !s.epoch || !s.chain || !s.monitor || s.mode != 3 ||
+            !(s.totalMs > 0 && s.totalMs < 2000) ||
+            !PresentationConfig::MatchedCaptureRate(captureHz, s.hz)) {
+            Reset();
+            return;
+        }
+        if (!points.empty() && !Continuous(s)) Reset();
+        if (!points.empty() && (s.source == last.source || s.screen == last.screen)) return;
+        last = s;
+        // UI redraws must not give a burst of observations extra weight.
+        if (!points.empty() && s.screen - points.back().screen < s.frequency / 2) return;
+        points.push_back({s.screen, s.totalMs});
+        while (s.screen - points.front().screen > WindowSeconds * s.frequency) points.pop_front();
+        Fit(captureHz);
+    }
+};

@@ -27,6 +27,9 @@ struct RendererResetCoordinator::State
 	RendererBindingToken nextToken = 0;
 	uint64_t nextSequence = 0;
 	bool hasPending = false;
+	// Only a standalone fullscreen check can be satisfied by a healthy queue.
+	// Even a lower-priority anonymous request must retain its reset.
+	uint64_t standaloneSequence = 0;
 	RendererResetRequest pending;
 	bool hasPrepared = false;
 	SelectedReset prepared;
@@ -132,6 +135,7 @@ namespace
 
 			receipt.accepted = true;
 			receipt.requestSequence = request.sequence;
+			state->standaloneSequence = state->hasPending ? 0 : request.sequence;
 			if (!state->hasPending)
 			{
 				state->pending = request;
@@ -537,7 +541,8 @@ RendererResetCoordinator::RequestUiWithReceipt(
 
 bool RendererResetCoordinator::DrainReady(
 	uint64_t now,
-	SelectedReset& selected) noexcept
+	SelectedReset& selected,
+	uint64_t earlyFullscreenSequence) noexcept
 {
 	try
 	{
@@ -549,11 +554,22 @@ bool RendererResetCoordinator::DrainReady(
 			m_state->operationActive ||
 			m_state->completionPending ||
 			!m_state->hasPending ||
-			m_state->pending.bindingToken != m_state->currentToken ||
-			m_state->pending.deadlineTick > now)
+			m_state->pending.bindingToken != m_state->currentToken)
 		{
 			return false;
 		}
+
+		const auto& pending = m_state->pending;
+		if (pending.deadlineTick > now &&
+			(!earlyFullscreenSequence || earlyFullscreenSequence != pending.sequence ||
+			 earlyFullscreenSequence != m_state->standaloneSequence ||
+			 (pending.reason != RendererResetReason::RefreshTransition &&
+			  pending.reason != RendererResetReason::HostTransition) ||
+			 pending.scope != RendererResetScope::LiveQueue ||
+			 pending.origin != RendererResetOrigin::Unspecified || pending.originContributors ||
+			 m_state->restartCoverRequired || now < pending.requestedTick ||
+			 now - pending.requestedTick < 2000))
+			return false;
 
 		selected.request = m_state->pending;
 		selected.rendererGeneration = m_state->rendererGeneration;
@@ -567,6 +583,29 @@ bool RendererResetCoordinator::DrainReady(
 	{
 		return false;
 	}
+}
+
+
+bool RendererResetCoordinator::ResolveHealthyFullscreen(const SelectedReset& selected) noexcept
+{
+	std::lock_guard<std::mutex> lock(m_state->mutex);
+	const auto& prepared = m_state->prepared;
+	const auto& request = prepared.request;
+	if (m_state->closed || !m_state->hasPrepared || m_state->hasPending ||
+		m_state->restartCoverRequired || m_state->operationActive || m_state->completionPending ||
+		selected.rendererGeneration != prepared.rendererGeneration ||
+		prepared.rendererGeneration != m_state->rendererGeneration ||
+		request.bindingToken != m_state->currentToken || request.bindingToken != selected.request.bindingToken ||
+		request.sequence != selected.request.sequence || request.sequence != m_state->standaloneSequence ||
+		(request.reason != RendererResetReason::HostTransition &&
+			request.reason != RendererResetReason::RefreshTransition) ||
+		request.scope != RendererResetScope::LiveQueue ||
+		request.origin != RendererResetOrigin::Unspecified || request.originContributors ||
+		request.deadlineTick <= request.requestedTick)
+		return false;
+	m_state->hasPrepared = false;
+	m_state->prepared = {};
+	return true;
 }
 
 

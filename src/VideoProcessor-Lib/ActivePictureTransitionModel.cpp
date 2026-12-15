@@ -387,6 +387,22 @@ bool ActivePictureTransitionModel::WithinStableGeometryDeadband(
 		std::abs(stableHeight - observationHeight) <= verticalLimit;
 }
 
+bool ActivePictureTransitionModel::WithinStableAspectDeadband(
+    const ActivePictureBounds& stable, const ActivePictureBounds& bounds)
+{
+	const int width = bounds.right - bounds.left;
+	const int height = bounds.bottom - bounds.top;
+	const int stableWidth = stable.right - stable.left;
+	const int stableHeight = stable.bottom - stable.top;
+	if (width <= 0 || height <= 0 || stableWidth <= 0 || stableHeight <= 0)
+		return false;
+	// Cached aspectRatio can be temporally smoothed; dimensions are authoritative.
+	const double relativeAspect = static_cast<double>(width) * stableHeight /
+		(static_cast<double>(height) * stableWidth);
+	const double aspectChangePercent = std::abs(relativeAspect - 1.0) * 100.0;
+    return aspectChangePercent > 1e-9 && aspectChangePercent <= STABLE_ASPECT_DEADBAND_PERCENT + 1e-9;
+}
+
 ActivePicturePublicationAdmission ActivePictureTransitionModel::StableRetentionAdmission(
 	const ActivePictureBounds& bounds,
 	ActivePictureClassification classification,
@@ -405,18 +421,8 @@ ActivePicturePublicationAdmission ActivePictureTransitionModel::StableRetentionA
 		bounds.rasterWidth != m_stable.rasterWidth ||
 		bounds.rasterHeight != m_stable.rasterHeight)
 		return ActivePicturePublicationAdmission::ACCEPTED;
-	const int width = bounds.right - bounds.left;
-	const int height = bounds.bottom - bounds.top;
-	const int stableWidth = m_stable.right - m_stable.left;
-	const int stableHeight = m_stable.bottom - m_stable.top;
-	if (width <= 0 || height <= 0 || stableWidth <= 0 || stableHeight <= 0)
-		return ActivePicturePublicationAdmission::ACCEPTED;
-	// Cached aspectRatio can be temporally smoothed; dimensions are authoritative.
-	const double relativeAspect = static_cast<double>(width) * stableHeight /
-		(static_cast<double>(height) * stableWidth);
-	const double aspectChangePercent = std::abs(relativeAspect - 1.0) * 100.0;
-	if (aspectChangePercent > 1e-9 && aspectChangePercent <= STABLE_ASPECT_DEADBAND_PERCENT + 1e-9)
-		return ActivePicturePublicationAdmission::STABLE_ASPECT_RETAINED;
+    if (WithinStableAspectDeadband(m_stable,bounds))
+        return ActivePicturePublicationAdmission::STABLE_ASPECT_RETAINED;
 	// A fully contained inset may be an inner composition. Replacing an
 	// established crop requires current opposing matte on both measured axes.
 	// The candidate still goes through ordinary temporal confirmation.
@@ -1211,11 +1217,12 @@ ActivePictureTransitionDecision ActivePictureTransitionModel::Observe(
 		decision.reason = "experimental startup cannot replace established authority";
 		return decision;
 	}
-    const bool sideDisproved = observation.disprovedSideSequence != 0 &&
-        observation.disprovedSideSequence == observation.frameNumber &&
+    const bool pairDisproved = observation.disprovedMatteSequence != 0 &&
+        observation.disprovedMatteSequence == observation.frameNumber &&
         observation.available && observation.classification == ActivePictureClassification::PROVISIONAL &&
-        m_stable.trustedBarAxes == ActivePictureBounds::BarAxes::LEFT_RIGHT &&
-        ExactSparseBounds(m_stable, observation.disprovedSideBase);
+        (m_stable.trustedBarAxes == ActivePictureBounds::BarAxes::LEFT_RIGHT ||
+         m_stable.trustedBarAxes == ActivePictureBounds::BarAxes::TOP_BOTTOM) &&
+        ExactSparseBounds(m_stable, observation.disprovedMatteBase);
     // A failed opposing pair carries no replacement aspect. If the known
     // picture reaches the raster edge excluded by our sole accepted bar pair,
     // withdraw that obsolete crop. No ratio or orthogonal crop is inferred.
@@ -1231,7 +1238,13 @@ ActivePictureTransitionDecision ActivePictureTransitionModel::Observe(
             excludesColor(observation.axisEvidence.horizontal, m_stable.left, m_stable.rasterWidth - m_stable.right);
         const bool rowConflict = m_stable.trustedBarAxes == ActivePictureBounds::BarAxes::TOP_BOTTOM &&
             excludesColor(observation.axisEvidence.vertical, m_stable.top, m_stable.rasterHeight - m_stable.bottom);
-        if (sideDisproved || (!observation.transitionDeferred && (sideConflict || rowConflict))) {
+        const auto& axis = observation.axisEvidence;
+        const bool excludesMeasuredRows = observation.available &&
+            observation.classification == ActivePictureClassification::PROVISIONAL &&
+            m_stable.trustedBarAxes == ActivePictureBounds::BarAxes::TOP_BOTTOM &&
+            ((axis.pictureTopDepth > 0 && m_stable.top >= axis.pictureTopDepth) ||
+             (axis.pictureBottomDepth > 0 && m_stable.rasterHeight-m_stable.bottom >= axis.pictureBottomDepth));
+        if (pairDisproved || excludesMeasuredRows || (!observation.transitionDeferred && (sideConflict || rowConflict))) {
             const ActivePictureBounds raster{0, 0, m_stable.rasterWidth, m_stable.rasterHeight,
                 m_stable.rasterWidth, m_stable.rasterHeight, double(m_stable.rasterWidth) / m_stable.rasterHeight};
             if (StableRetentionAdmission(raster, ActivePictureClassification::FULL_RASTER_TRUSTED, nullptr)
@@ -1245,7 +1258,8 @@ ActivePictureTransitionDecision ActivePictureTransitionModel::Observe(
                 decision = {};
                 decision.clearTransition = decision.withdrewInvalidMatte = true;
                 decision.diagnostic = true;
-                decision.reason = sideDisproved ? "current picture crosses the retained side matte" :
+                decision.reason = excludesMeasuredRows ? "current picture inside the retained top/bottom matte" :
+                    pairDisproved ? "current picture crosses the retained matte" :
                     "current raster-edge color disproves the retained matte";
                 return decision;
             }

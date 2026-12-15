@@ -421,10 +421,9 @@ public:
             if(requested.smoothMotion=="off"&&!inputInterlaced)status="Motion: Off";
             previousPts=pts;lastSequence=sequence;lastSourceDiscontinuity=discontinuity;return;
         }
-        // Without a measured display rate, deinterlacing uses its own nominal
-        // field/frame clock. Mixing never guesses the display cadence.
-        const double outputHz=mixing?displayHz:
-            (displayHz>0?(std::min)(nominalHz,displayHz):nominalHz);
+        // Only Smooth Motion converts to the display rate. Deinterlacing
+        // produces the configured number of fields or frames per source.
+        const double outputHz = mixing ? displayHz : nominalHz;
         displayDuration=1.0/outputHz;
         const double start=pts-delay*sourceDuration;
         if(!initialized){nextOutput=start;initialized=true;}

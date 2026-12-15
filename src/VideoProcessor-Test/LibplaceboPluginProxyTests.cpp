@@ -55,10 +55,10 @@ namespace VideoProcessorTest
 	public:
         TEST_METHOD(PluginApiVersionCompatibilityFailsClosed)
         {
-            Assert::AreEqual(uint32_t(34), VP_LIBPLACEBO_PLUGIN_API_VERSION);
-            Assert::IsTrue(IsCompatibleLibplaceboPluginApiVersion(34));
-            Assert::IsFalse(IsCompatibleLibplaceboPluginApiVersion(33));
+            Assert::AreEqual(uint32_t(36), VP_LIBPLACEBO_PLUGIN_API_VERSION);
+            Assert::IsTrue(IsCompatibleLibplaceboPluginApiVersion(36));
             Assert::IsFalse(IsCompatibleLibplaceboPluginApiVersion(35));
+            Assert::IsFalse(IsCompatibleLibplaceboPluginApiVersion(37));
             Assert::IsFalse(IsCompatibleLibplaceboPluginApiVersion(0));
         }
 
@@ -68,6 +68,8 @@ namespace VideoProcessorTest
             Assert::IsTrue(PluginPath(L"C:\\VP") == L"C:\\VP\\vprenderer-beta\\VideoProcessorVPRendererBeta.dll");
             Assert::AreEqual(L"vprenderer-beta", DirectoryName());
             Assert::AreEqual(L"VideoProcessorVPRendererBeta.dll", PluginFileName());
+            Assert::AreEqual(L"VideoProcessorVPRendererScene.dll", PluginFileName(true));
+            Assert::IsTrue(PluginPath(L"C:\\VP", true) == L"C:\\VP\\vprenderer-beta\\VideoProcessorVPRendererScene.dll");
             Assert::AreEqual(L"libplacebo-388.dll", PrivateDependencies()[3]);
         }
 		TEST_METHOD(AspectOsdMapsEveryNamedFormat)

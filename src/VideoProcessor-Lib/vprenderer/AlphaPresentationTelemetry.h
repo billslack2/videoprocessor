@@ -46,6 +46,7 @@ struct AlphaPreviewQueueState
 
 struct AlphaPreRenderTimings
 {
+	int64_t previewSlotReadyQpc = 0;
 	double previewWaitMs = 0.0;
 	uint64_t previewSource = 0;
 	double previewLockMs = 0.0;
@@ -59,6 +60,8 @@ struct AlphaPreRenderTimings
     double lookaheadBudgetMs = 0.0;
     bool lookaheadPhaseKnown = false;
     bool lookaheadCompleted = false;
+    size_t previewAvailable = 0;
+    bool previewBacklog = false, lookaheadAttempted = false;
 	double renderLockWaitMs = 0.0;
 	double activeMs = 0.0;
 };
@@ -130,7 +133,12 @@ struct AlphaDisplayedFrame
 	int64_t swapEndQpc = 0;
 	int64_t displayQpc = 0;
 	int64_t qpcFrequency = 0;
+	uint32_t presentId = 0, refresh = 0;
+	uint64_t selectedSource = 0;
 
+	// Only adjacent, individually attributed presents resolve an interval.
+	// Polling can skip IDs even when Windows displayed every one of them.
+	uint32_t RefreshesSince(const AlphaDisplayedFrame& previous, int64_t nowQpc) const;
 	bool DelayAt(int64_t hardwareNow, int64_t hardwareFrequency,
 		int64_t beforeClockReadQpc, int64_t afterClockReadQpc,
 		double& presentMs, double& totalMs) const;
@@ -144,11 +152,27 @@ struct AlphaOsdDelayEstimate
 	AlphaDisplayedFrame submission;
 	uint64_t generation = 0, outputRevision = 0;
 	uintptr_t monitor = 0;
+    uintptr_t chain = 0;
+    uint64_t viewport = 0;
 	double refreshHz = 0.0, presentMs = 0.0;
 	unsigned depth = 0;
+	// A waitable slot is an estimate of queue pressure, never display evidence.
+	int64_t lastWaitQpc = 0;
+	uint64_t outputEpoch = 0;
+	bool slotEstimate = false;
+	// A flip may already have left the latency queue but still await scanout.
+	// Use only advancing present IDs, never a shared desktop's refresh clock.
+	unsigned pending = 0, lastPending = 0;
+	uint32_t lastSampleId = 0;
+	int64_t lastSampleQpc = 0, lastQueryQpc = 0;
+	double probePeakMs = 0;
+	bool probeDisabled = false;
+	bool NeedsCount() const;
+	void ObserveCount(uint32_t displayedId, double queryMs);
 
 	void Submitted(const AlphaPresentationRecord& record, int64_t frequency,
-		double targetHz, unsigned queueDepth, uint64_t revision, uintptr_t targetMonitor);
+		double targetHz, unsigned queueDepth, uint64_t revision, uintptr_t targetMonitor,
+		int64_t slotReadyQpc = 0, double slotWaitMs = 0, uint64_t epoch = 0);
 	bool DelayAt(int64_t hardwareNow, int64_t hardwareFrequency,
 		int64_t beforeClockReadQpc, int64_t afterClockReadQpc,
 		double& leadMs, double& totalMs) const;

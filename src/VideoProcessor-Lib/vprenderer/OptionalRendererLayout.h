@@ -9,9 +9,9 @@
 namespace OptionalRendererLayout
 {
 	inline const wchar_t* DirectoryName() { return L"vprenderer-beta"; }
-	inline const wchar_t* PluginFileName()
+	inline const wchar_t* PluginFileName(bool sceneCorrection = false)
 	{
-		return L"VideoProcessorVPRendererBeta.dll";
+		return sceneCorrection ? L"VideoProcessorVPRendererScene.dll" : L"VideoProcessorVPRendererBeta.dll";
 	}
 	inline const std::array<const wchar_t*, 9>& PrivateDependencies()
 	{
@@ -35,9 +35,9 @@ namespace OptionalRendererLayout
 		return Join(executableDirectory, DirectoryName());
 	}
 
-	inline std::wstring PluginPath(const std::wstring& executableDirectory)
+	inline std::wstring PluginPath(const std::wstring& executableDirectory, bool sceneCorrection = false)
 	{
-		return Join(Directory(executableDirectory), PluginFileName());
+		return Join(Directory(executableDirectory), PluginFileName(sceneCorrection));
 	}
 
 	inline bool IsFile(const std::wstring& path)
@@ -48,11 +48,17 @@ namespace OptionalRendererLayout
 	}
 
 	inline bool FindMissingRuntimeFile(
-		const std::wstring& executableDirectory, std::wstring& missingPath)
+		const std::wstring& executableDirectory, std::wstring& missingPath, bool sceneCorrection = false)
 	{
-		missingPath = PluginPath(executableDirectory);
+		missingPath = PluginPath(executableDirectory, sceneCorrection);
 		if (!IsFile(missingPath))
 			return true;
+		if (sceneCorrection)
+		{
+			missingPath = Join(Directory(executableDirectory), L"VideoProcessorSceneObserver.exe");
+			if (!IsFile(missingPath))
+				return true;
+		}
 		for (const wchar_t* dependency : PrivateDependencies())
 		{
 			missingPath = Join(Directory(executableDirectory), dependency);

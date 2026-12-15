@@ -224,6 +224,15 @@ public:
 
 	// Optional measured throughput; unsupported backends keep their existing OSD.
 	virtual bool GetCaptureDeliveryStats(CaptureDeliveryStats& stats) const { return false; }
+
+	// The UI may miss a brief signal loss followed by the same HDMI format.
+	uint64_t InputSignalGeneration() const { return m_inputSignalGeneration.load(std::memory_order_relaxed); }
+
+protected:
+	void NoteInputSignalAcquired() { m_inputSignalGeneration.fetch_add(1, std::memory_order_relaxed); }
+
+private:
+	std::atomic<uint64_t> m_inputSignalGeneration{0};
 };
 
 

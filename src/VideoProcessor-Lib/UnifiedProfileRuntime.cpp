@@ -964,6 +964,15 @@ namespace UnifiedProfileRuntime
 	}
 
 
+	bool Runtime::HasActionForEvent(const std::string& event) const
+	{
+		std::lock_guard<std::mutex> guard(m_mutex);
+		return m_initialized && std::any_of(m_model.actions.begin(), m_model.actions.end(),
+			[&](const auto& action) {
+				return std::find(action.events.begin(), action.events.end(), event) != action.events.end();
+			});
+	}
+
 	bool Runtime::CollectActionInvocations(const std::string& event,
 		const std::string& reason,
 		const std::shared_ptr<const Snapshot>& previous,

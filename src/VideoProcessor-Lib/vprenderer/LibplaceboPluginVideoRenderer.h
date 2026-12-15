@@ -7,6 +7,8 @@
 #include <VideoConversionOverride.h>
 
 
+enum class RefreshHandoffOp : uint32_t;
+
 // Core-side proxy for the optional VideoProcessorLibplacebo.dll plugin. The
 // main executable has no import from either the plugin or libplacebo itself.
 class LibplaceboPluginVideoRenderer final : public IVideoRenderer
@@ -22,7 +24,8 @@ public:
 		ITimingClock* timingClock,
 		bool useFrameQueue,
 		size_t frameQueueMaxSize,
-		VideoConversionOverride videoConversionOverride);
+		VideoConversionOverride videoConversionOverride,
+		bool sceneCorrection = false);
 	~LibplaceboPluginVideoRenderer() override;
 
 	size_t GetConvertedQueueSize() override;
@@ -39,12 +42,17 @@ public:
 	void Stop() override;
 	void StopWithIngressDrain(
 		const std::function<void()>& drainAfterGraphStop) override;
+	bool UsesScenePlugin(bool enabled) const { return m_scenePlugin == enabled; }
+	bool PrepareRefreshHandoff(bool sceneCorrection);
+	bool HasRefreshHandoff() const;
+	bool TransferRefreshTo(LibplaceboPluginVideoRenderer& successor);
 	void Retire() noexcept override;
 	bool RetirementSucceeded() const override;
 	bool FinalizeRetirementForShutdown() noexcept override;
 	void Reset() override;
 	void ResetLiveQueue() override;
 	void OnSize() override;
+	bool SetPreviewSuspended(bool suspended) override;
 	void OnPaint() override;
 	void OnDisplayChange() override;
 	void SetFrameQueueMaxSize(size_t size) override;
@@ -115,12 +123,23 @@ public:
 	// HDR luminance for the stats OSD, through the plugin's optional export.
 	// False when the plugin lacks it or has not rendered a frame yet.
 	bool GetPlaybackCounters(PlaybackCountersV1& counts) const;
+	bool GetObservedVideoDelay(ObservedVideoDelayV1& delay) const;
+	bool GetObservedPresentation(ObservedVideoDelayV1& sample) const;
+	bool QueryFullscreenQueue(double& totalMs, bool& reprime) const;
+	bool GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart = false,
+        PresentationHeadroomV2* headroom = nullptr) const;
 	bool GetEstimatedPresentationDelay(double& leadMs, double& totalMs) const;
 	bool GetHdrStatus(RendererHdrStatus& status) const;
 
 private:
 	bool (__cdecl *m_getEstimatedDelay)(const IVideoRenderer*, double*, double*) = nullptr;
 	bool (__cdecl *m_getPlaybackCounters)(const IVideoRenderer*, PlaybackCountersV1*) = nullptr;
+	bool (__cdecl *m_queryFullscreenQueue)(const IVideoRenderer*, double*, bool*) = nullptr;
+	bool (__cdecl *m_getObservedPresentation)(const IVideoRenderer*, ObservedVideoDelayV1*) = nullptr;
+	bool (__cdecl *m_getObservedDelay)(const IVideoRenderer*, ObservedVideoDelayV1*) = nullptr;
+	bool (__cdecl *m_getDisplayCountersV5)(const IVideoRenderer*, DisplayCountersV2*, bool, bool, PresentationHeadroomV2*) = nullptr;
+	bool (__cdecl *m_refreshHandoff)(IVideoRenderer*, RefreshHandoffOp, IVideoRenderer*) = nullptr;
+	bool m_scenePlugin = false;
 	IVideoRenderer* m_renderer = nullptr;
 	void (__cdecl *m_destroyRenderer)(IVideoRenderer*) = nullptr;
 	uint32_t (__cdecl *m_startupReadiness)(IVideoRenderer*, StartupPresentation::SnapshotV1*) = nullptr;

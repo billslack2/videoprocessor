@@ -28,6 +28,18 @@ namespace DisplayWindowGeometry
         DPI_AWARENESS_CONTEXT previous_ = nullptr;
     };
 
+    // A minimized VP host parks its empty child outside all monitors. Only
+    // the iconic root has a Windows restore position. Never guess a nearest
+    // monitor for an ordinary off-screen preview or the fullscreen output.
+    inline HMONITOR PreviewMonitor(HWND preview)
+    {
+        if (!preview || !IsWindow(preview)) return nullptr;
+        const HWND root = GetAncestor(preview, GA_ROOT);
+        if (root && root != preview && IsIconic(root))
+            return MonitorFromWindow(root, MONITOR_DEFAULTTONULL);
+        return MonitorFromWindow(preview, MONITOR_DEFAULTTONULL);
+    }
+
     inline BOOL ClientRect(HWND window, RECT* rect)
     {
         using GetContext = DPI_AWARENESS_CONTEXT(WINAPI*)(HWND);

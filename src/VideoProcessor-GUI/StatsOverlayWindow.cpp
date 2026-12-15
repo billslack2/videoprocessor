@@ -65,6 +65,13 @@ void StatsOverlayWindow::UpdateStats(const StatsData& stats)
 	m_stats = stats;
 }
 
+void StatsOverlayWindow::UpdateAspectRatio(const CString& ratio, const CString& name)
+{
+	std::lock_guard<std::mutex> lock(m_statsMutex);
+	m_stats.aspectRatio = ratio;
+	m_stats.aspectName = name;
+}
+
 bool StatsOverlayWindow::RenderBgra(
 	std::vector<uint8_t>& pixels, int& width, int& height, int& stride)
 {
@@ -527,6 +534,46 @@ bool StatsOverlayWindow::RenderSweepSummaryBgra(
 	return true;
 }
 
+CString StatsData::DtmDisplayName(CString identifier, CString label)
+{
+    label.Trim();
+    if (!label.IsEmpty()) return label;
+
+    // Runtime keys are lowercase. Config encodes spaces as _ and literal underscores as __.
+    CString result;
+    bool wordStart = true;
+    for (int i = 0; i < identifier.GetLength(); ++i) {
+        wchar_t ch = identifier[i];
+        if (ch == L'_') {
+            if (i + 1 < identifier.GetLength() && identifier[i + 1] == L'_')
+                ++i;
+            else
+                ch = L' ';
+        }
+        if (wordStart && ch >= L'a' && ch <= L'z') ch -= L'a' - L'A';
+        result += ch;
+        wordStart = ch == L' ' || ch == L'|';
+    }
+    return result;
+}
+
+// PresentMon PresentMode values from the display observer. A flip-model
+// swapchain alone cannot tell us how Windows actually showed the picture.
+const wchar_t* StatsData::ObservedPresentName() const
+{
+    if (!isAlphaRenderer) return L"";
+    switch (observedPresentMode) {
+    case 1: return L"Legacy Flip";
+    case 2: return L"Legacy Copy";
+    case 3: return L"Independent Flip";
+    case 4: return L"Composed Flip";
+    case 5: return L"Composed Copy (GPU)";
+    case 6: return L"Composed Copy (CPU)";
+    case 8: return L"Hardware Composed Independent Flip";
+    default: return L"";
+    }
+}
+
 std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const StatsData& stats)
 {
     std::vector<StatsOverlayLayout::Row> rows;
@@ -608,9 +655,18 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
         const auto addDetail = [&](const wchar_t* label, const wchar_t* marker) {
             const CString value = detail(marker); if (!value.IsEmpty()) add(label, value, false);
         };
-        addDetail(L"Signal:", L" | SIGNAL: ");
+        CString signal = detail(L" | SIGNAL: ");
+        signal.Trim();
+        if (!signal.IsEmpty() && signal != L"---" && signal.CompareNoCase(L"not requested") != 0)
+            add(L"Signal:", signal, false);
         addDetail(L"Swapchain:", L" | SWAPCHAIN: ");
-        add(L"Present:", presentation);
+        const auto observed = stats.ObservedPresentName();
+        if (*observed)
+            add(L"Present:", observed, false);
+        else if (stats.isAlphaRenderer && (presentation == L"Flip" || presentation == L"Blt"))
+            add(L"Present:", presentation + L" (swapchain)", false);
+        else
+            add(L"Present:", presentation, false);
         addDetail(L"Presenter:", L" | PRESENTER: ");
         addDetail(L"Contract:", L" | CONTRACT: ");
         addDetail(L"Display:", L" | DISPLAY: ");
@@ -640,8 +696,7 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
     }
     gap = StatsOverlayLayout::SectionGap;
     const bool delayKnown = stats.isAlphaRenderer ? stats.presentationTargetTimingKnown : stats.scheduledLatencyKnown;
-    const auto delayFormat = !stats.isAlphaRenderer ? L"%.0f ms" :
-        stats.presentationTargetTimingEstimated ? L"~%.0f ms (est.)" : L"~%.0f ms (DXGI)";
+    constexpr auto delayFormat = L"%.0f ms";
     add(L"Delay:", delayKnown ? format(delayFormat, stats.isAlphaRenderer
         ? stats.captureToPresentationTargetMs : stats.scheduledLatencyMs) : CString(L"---"));
     const bool matchedDelay = stats.isAlphaRenderer && delayKnown;
@@ -665,10 +720,12 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
     {
         CString gpuTime(L"measuring...");
         if (OsdTimingPolicy::WarmingEnabled && stats.renderLoadSettling) gpuTime = L"settling...";
-        else if (stats.renderLoadGpuValid) gpuTime = format(L"avg/max %.2f / %.2f ms; %zu/%zu async (10 s)",
+        else if (stats.renderLoadGpuValid) gpuTime = format(L"avg/max %.2f/%.2f ms %zu/%zu async 10s",
             stats.renderLoadGpuAvgMs, stats.renderLoadGpuPeakMs,
             stats.renderLoadGpuFrames, stats.renderLoadFrames);
-        add(L"GPU frame:", gpuTime);
+        // Live timings and sample counts can gain a digit at any refresh.
+        // Keep one line per metric and let the native text fitter trim extremes.
+        add(L"GPU frame:", gpuTime, false);
         if (stats.isAlphaRenderer)
         {
             const auto& timing=stats.processingPerformance;
@@ -678,15 +735,15 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
                 return format(L"avg/max %.2f / %.2f ms; n=%llu (%.1f s)",cost.average,cost.peak,
                     static_cast<unsigned long long>(count),timing.windowMilliseconds/1000.0);
             };
-            add(L"Prep CPU/wait:",cpuTiming(timing.preparationCpu,timing.preparationCalls));
-            add(L"New CPU/wait:",cpuTiming(timing.sourceDrawCpu,timing.sourceDraws));
-            add(L"Reuse CPU/wait:",cpuTiming(timing.reusedDrawCpu,timing.reusedDraws));
+            add(L"Prep CPU/wait:",cpuTiming(timing.preparationCpu,timing.preparationCalls),false);
+            add(L"New CPU/wait:",cpuTiming(timing.sourceDrawCpu,timing.sourceDraws),false);
+            add(L"Reuse CPU/wait:",cpuTiming(timing.reusedDrawCpu,timing.reusedDraws),false);
         }
         const CString cpuLoad = stats.cpuUsageKnown ? format(L"%.0f/%.0f%%", stats.cpuUsageAvgPercent,
             stats.cpuUsagePeakPercent) : CString(L"measuring");
         const CString gpuLoad = stats.renderLoadGpuPercentValid ? format(L"%.0f/%.0f%%",
             stats.renderLoadGpuAvgPercent, stats.renderLoadGpuPercent) : CString(L"measuring");
-        add(L"10s avg/max:", format(L"CPU %s, GPU output load %s", cpuLoad.GetString(), gpuLoad.GetString()));
+        add(L"10s avg/max:", format(L"CPU %s, GPU output load %s", cpuLoad.GetString(), gpuLoad.GetString()), false);
         const double sourceRate = OsdTimingPolicy::FrameBudgetRate(stats.measuredRefreshRate, stats.theoreticalRefreshRate);
         add(L"Source interval:", sourceRate > 0.0 ? format(L"%.2f ms @ %.3f fps", 1000.0 / sourceRate,
             sourceRate) : CString(L"unavailable"));
@@ -696,9 +753,29 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
                 ? format(L"%.2f ms @ %.3f fps", stats.renderLoadFramePeriodMs, 1000.0 / stats.renderLoadFramePeriodMs)
                 : CString(L"cadence unavailable");
         add(L"Render budget:", outputInterval);
+        if (stats.isAlphaRenderer)
+        {
+            CString frameCost(L"---");
+            if (stats.playbackPhase != OsdPlaybackSession::Phase::Counting)
+                frameCost = L"warming...";
+            else if (stats.displayCounters.fresh && stats.headroom.frameSamples)
+                frameCost = format(L"avg %.2f ms (%.1f%%)  max %.2f ms (%.1f%%)",
+                    stats.headroom.average.usedMs, stats.headroom.average.usedPercent,
+                    stats.headroom.peak.usedMs, stats.headroom.peak.usedPercent);
+            add(L"Frame (5s):", frameCost, false);
+        }
     }
     gap = StatsOverlayLayout::SectionGap;
-    add(L"Stats elapsed:", format(L"%02llu:%02llu:%02llu", stats.playbackSeconds / 3600,
+    // Only the elapsed clock and counters rebased by OsdCounters::Subtract
+    // depend on the five-second baseline. Live and rolling readings stay visible.
+    const auto formatCounter = [&](const wchar_t* pattern, auto... values) {
+        if (stats.playbackPhase == OsdPlaybackSession::Phase::WaitingForVideo)
+            return CString(L"Waiting for video");
+        if (stats.playbackPhase == OsdPlaybackSession::Phase::WarmingUp)
+            return CString(L"Warming up");
+        return format(pattern, values...);
+    };
+    add(L"Stats elapsed:", formatCounter(L"%02llu:%02llu:%02llu", stats.playbackSeconds / 3600,
         stats.playbackSeconds / 60 % 60, stats.playbackSeconds % 60));
     if (stats.captureDeliverySupported)
     {
@@ -710,28 +787,40 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
             : CString(L"unavailable"));
         if(capture.losslessRgb24Capture) add(L"Capture packing:",L"RGB24 -> BGRA (lossless)");
     }
-    add(L"Input frames:", format(L"%llu captured, %llu missed",
+    add(L"Input frames:", formatCounter(L"%llu captured, %llu missed",
         stats.rendererCapturedFrames, stats.capturedDroppedFrames));
-    // Only the flip presenter reports VP cadence repeats. DXGI refresh
-    // deltas are a separate diagnostic and may describe another monitor.
-    add(L"Output frames:", stats.hasPlaybackCounters && stats.flipActive
-        ? format(L"%llu dropped, %llu repeated", stats.queueDroppedFrames, stats.repeatPresents)
-        : format(L"%llu dropped", stats.queueDroppedFrames));
+    const bool sceneEnabled = !stats.sceneDetectMode.IsEmpty() && stats.sceneDetectMode.CompareNoCase(L"Off") != 0;
+    if (sceneEnabled || stats.sceneDetectCorrectionDrops || stats.sceneDetectCorrectionRepeats)
+    {
+        const auto counts = stats.OutputByCause();
+        add(L"Planned:", formatCounter(L"%llu dropped, %llu repeated", counts.plannedDrops,
+            stats.hasPlaybackCounters ? counts.plannedRepeats : stats.sceneDetectCorrectionRepeats));
+        add(L"Unplanned:", stats.hasPlaybackCounters
+            ? formatCounter(L"%llu dropped, %llu repeated", counts.unplannedDrops, counts.unplannedRepeats)
+            : formatCounter(L"%llu dropped, repeats N/A", counts.unplannedDrops));
+    }
+    else
+    {
+        const auto output = stats.OutputFrames();
+        add(L"Output frames:", stats.hasPlaybackCounters
+            ? formatCounter(L"%llu dropped, %llu repeated", output.dropped, output.repeated)
+            : formatCounter(L"%llu dropped, repeats N/A", stats.queueDroppedFrames));
+    }
     if (stats.hasPlaybackCounters && stats.enhancedLogging)
     {
-        add(L"Drop detail:", format(L"%llu overflow, %llu recovery", stats.overflowDrops, stats.recoveryDrops));
-        add(L"Submit gaps:", format(L"%llu", stats.longSubmissions));
+        add(L"Drop detail:", formatCounter(L"%llu overflow, %llu recovery", stats.overflowDrops, stats.recoveryDrops));
+        add(L"Submit gaps:", formatCounter(L"%llu", stats.longSubmissions));
     }
     add(L"D/R estimate:", present(stats.cadenceIntervalEstimate, L"Unavailable"));
     add(L"Scene Mode:", present(stats.sceneDetectMode, L"Off"));
     CString sceneStatus;
-    if (stats.sceneDetectMode.IsEmpty() || stats.sceneDetectMode.CompareNoCase(L"Off") == 0) sceneStatus = L"None";
+    if (!sceneEnabled) sceneStatus = L"None";
     else if (!stats.sceneTimingStatus.IsEmpty()) sceneStatus = OsdTimingPolicy::Status(stats.sceneTimingStatus.GetString()).c_str();
     else if (!stats.sceneTimingReady) sceneStatus = OsdTimingPolicy::WarmingEnabled ? L"Warming" : L"Measuring";
     else sceneStatus = stats.sceneTimingRatesCompatible ? L"Ready" : L"Unavailable";
     add(L"- Status:", sceneStatus);
-    add(L"- Action D/R:", format(L"%llu / %llu", stats.sceneDetectCorrectionDrops, stats.sceneDetectCorrectionRepeats));
-    add(L"- Detected:", format(L"%llu", stats.sceneDetectDetected));
+    if (sceneEnabled)
+        add(L"- Detected:", formatCounter(L"%llu", stats.sceneDetectDetected));
     return rows;
 }
 

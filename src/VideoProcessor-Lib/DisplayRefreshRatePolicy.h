@@ -137,6 +137,11 @@ std::vector<DisplayOutputModeChoice> RankDisplayOutputModesForInput(
 	const DisplayRefreshRational& input, bool interlaced,
 	const std::vector<DisplayOutputMode>& configured,
 	const std::vector<DisplayOutputMode>& available);
+// Native mode follows only the bound target's preferred dimensions.
+// Never substitute a larger virtual resolution or a mode from another output.
+std::vector<DisplayOutputModeChoice> RankNativeDisplayModes(
+    DisplayRefreshRational input, bool interlaced, DisplayRefreshRational current,
+    uint32_t width, uint32_t height, const std::vector<DisplayOutputMode>& available);
 // Platform-independent read-back contract used by the Windows mode transaction.
 enum class DisplayOutputScan { Unknown, Progressive, InterlacedUpper, InterlacedLower };
 struct DisplayOutputModeState
@@ -199,6 +204,29 @@ bool DisplayRefreshRatesExactlyEqual(
 bool DisplayRefreshRatesEquivalentForRestore(
 	const DisplayRefreshRational& first,
 	const DisplayRefreshRational& second);
+
+// A named output separate from the preview may keep its verified automatic
+// refresh through a host-only replacement. Full mode changes have a different
+// restore contract and fullscreen-only policies must release on exit.
+inline bool MayKeepDedicatedRefresh(RefreshRateSwitchMode policy, bool advanced,
+    bool namedOutput, bool restoreOnStop)
+{
+    return policy == RefreshRateSwitchMode::Always && !advanced && namedOutput && restoreOnStop;
+}
+
+inline bool IsTemporaryDisplayHandoff(bool hostChange, bool separatePreview, bool sameInput,
+    bool sameRenderer, bool leavingSession)
+{
+    return hostChange && separatePreview && sameInput && sameRenderer && !leavingSession;
+}
+
+inline bool SameRefreshSession(DisplayRefreshRational input, DisplayRefreshRational next,
+    DisplayRefreshRational applied, DisplayRefreshRational observed, bool sameOutput)
+{
+    return sameOutput && input.numerator && applied.numerator &&
+        DisplayRefreshRatesExactlyEqual(input, next) &&
+        DisplayRefreshRatesExactlyEqual(applied, observed);
+}
 
 // Refresh switching is display-global. Only a top-level presentation surface
 // may own that transition; an embedded preview must not change desktop timing

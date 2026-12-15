@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "CppUnitTest.h"
 #include <WindowResizeLayout.h>
+#include <DisplayWindowGeometry.h>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -18,6 +19,8 @@ namespace Tests
 		public:
 			HWND container = nullptr, window = nullptr, child = nullptr;
 			unsigned notifications = 0;
+			bool directShow = false;
+			HWND rendererTarget = nullptr, fullscreenHost = nullptr;
 			bool notificationSawCompletedLayout = true;
 			ResizeHost()
 			{
@@ -53,6 +56,8 @@ namespace Tests
 								SWP_NOACTIVATE | SWP_NOZORDER);
 						}, [self, hwnd]()
 						{
+							if (!WindowResizeLayout::ShouldNotifyOnDialogSize(self->directShow,
+								self->rendererTarget, self->fullscreenHost)) return;
 							++self->notifications;
 							if (!self->child) return;
 							RECT outer{}, inner{};
@@ -75,6 +80,75 @@ namespace Tests
 	TEST_CLASS(WindowResizeLayoutTests)
 	{
 	public:
+        TEST_METHOD(MinimizedPreviewUsesRestoreMonitorOnlyWhileIconic)
+        {
+            using DisplayWindowGeometry::PreviewMonitor;
+            Assert::IsTrue(PreviewMonitor(nullptr) == nullptr);
+            const HWND root = CreateWindowExW(0, L"STATIC", L"", WS_POPUP,
+                10, 10, 300, 200, nullptr, nullptr, GetModuleHandle(nullptr), nullptr);
+            Assert::IsTrue(root != nullptr);
+            struct Cleanup { HWND window; ~Cleanup() { DestroyWindow(window); } } cleanup{root};
+            const HWND child = CreateWindowExW(0, L"STATIC", L"", WS_CHILD,
+                -31000, -31000, 0, 0, root, nullptr, GetModuleHandle(nullptr), nullptr);
+            Assert::IsTrue(child != nullptr);
+            Assert::IsTrue(PreviewMonitor(child) == nullptr);
+            const auto style = GetWindowLongPtrW(root, GWL_STYLE);
+            SetWindowLongPtrW(root, GWL_STYLE, style | WS_MINIMIZE);
+            const auto monitor = MonitorFromWindow(root, MONITOR_DEFAULTTONULL);
+            Assert::IsTrue(IsIconic(root) && monitor != nullptr && PreviewMonitor(child) == monitor);
+            // Clearing WS_MINIMIZE with SetWindowLongPtr does not restore an
+            // iconic window. Move this same child to another hidden host so
+            // the test never activates a real window on the user's desktop.
+            const HWND restored = CreateWindowExW(0, L"STATIC", L"", WS_POPUP,
+                10, 10, 300, 200, nullptr, nullptr, GetModuleHandle(nullptr), nullptr);
+            Assert::IsTrue(restored != nullptr);
+            Cleanup second{restored};
+            Assert::IsTrue(SetParent(child, restored) == root);
+            SetWindowPos(child, nullptr, -31000, -31000, 0, 0, SWP_NOZORDER | SWP_NOACTIVATE);
+            Assert::IsTrue(!IsIconic(restored) && PreviewMonitor(child) == nullptr);
+        }
+
+		TEST_METHOD(PreviewVisibilityRequiresTheActualVpChild)
+		{
+			ResizeHost host;
+			using WindowResizeLayout::IsEmbeddedVpTarget;
+			Assert::IsTrue(IsEmbeddedVpTarget(false, host.child, host.child));
+			Assert::IsFalse(IsEmbeddedVpTarget(false, host.container, host.child));
+			Assert::IsFalse(IsEmbeddedVpTarget(true, host.child, host.child));
+			Assert::IsFalse(IsEmbeddedVpTarget(false, nullptr, nullptr));
+			Assert::IsTrue(WindowResizeLayout::PreviewSuspended(host.window, host.child));
+		}
+		TEST_METHOD(PreviewClipsToParentAndKeepsPartialPlacement)
+		{
+			ResizeHost host;
+			RECT client{}, picture{};
+			GetClientRect(host.window, &client);
+			SetWindowPos(host.child, nullptr, 0, client.bottom - 1, 80, 30, SWP_NOZORDER | SWP_NOACTIVATE);
+			Assert::IsTrue(WindowResizeLayout::PreviewRect(host.window, host.child, picture));
+			Assert::AreEqual(LONG{1}, picture.bottom - picture.top);
+			SetWindowPos(host.child, nullptr, 0, client.bottom, 80, 30, SWP_NOZORDER | SWP_NOACTIVATE);
+			Assert::IsTrue(WindowResizeLayout::PreviewRect(host.window, host.child, picture));
+			Assert::IsTrue(IsRectEmpty(&picture) != FALSE);
+			Assert::IsFalse(WindowResizeLayout::RestorePreview(host.window, host.child));
+		}
+		TEST_METHOD(PreviewOneVisibleRowCountsButTouchingTheDesktopEdgeDoesNot)
+		{
+			// Use the bottommost physical monitor, including nonzero origins.
+			RECT desktop{};
+			EnumDisplayMonitors(nullptr, nullptr,
+				[](HMONITOR, HDC, LPRECT rect, LPARAM data) -> BOOL {
+					auto& last = *reinterpret_cast<RECT*>(data);
+					if (rect->bottom > last.bottom) last = *rect;
+					return TRUE;
+				}, reinterpret_cast<LPARAM>(&desktop));
+			Assert::IsTrue(desktop.bottom > 0);
+			RECT row{desktop.left, desktop.bottom - 1, desktop.right, desktop.bottom + 8};
+			Assert::IsTrue(WindowResizeLayout::IntersectsMonitor(row));
+			++row.top;
+			Assert::IsFalse(WindowResizeLayout::IntersectsMonitor(row));
+			row.top = row.bottom;
+			Assert::IsFalse(WindowResizeLayout::IntersectsMonitor(row));
+		}
 		TEST_METHOD(ResizePreservesRequestedWindowBounds)
 		{
 			ResizeHost host;
@@ -123,6 +197,34 @@ namespace Tests
 			host.Place(200, 200, 1400, 900);
 			Assert::IsTrue(host.notifications > before);
 			Assert::IsTrue(host.notificationSawCompletedLayout);
+		}
+		TEST_METHOD(DialogSizeLeavesSeparateFullscreenVpTargetAlone)
+		{
+			ResizeHost host;
+			host.fullscreenHost = host.rendererTarget = host.container;
+			const auto before = host.notifications;
+			host.Place(150, 150, 1300, 830);
+			Assert::AreEqual(before, host.notifications);
+			RECT client{}, child{};
+			GetClientRect(host.window, &client);
+			GetWindowRect(host.child, &child);
+			Assert::AreEqual(client.right, child.right - child.left);
+			Assert::AreEqual(client.bottom, child.bottom - child.top);
+
+			// Returning to the windowed target must resume notifications even
+			// while the old fullscreen host still exists.
+			host.rendererTarget = host.child;
+			host.Place(150, 150, 1200, 820);
+			Assert::IsTrue(host.notifications > before);
+		}
+		TEST_METHOD(DirectShowStillReceivesDialogSizeWithFullscreenHost)
+		{
+			ResizeHost host;
+			host.directShow = true;
+			host.fullscreenHost = host.rendererTarget = host.container;
+			const auto before = host.notifications;
+			host.Place(150, 150, 1300, 830);
+			Assert::IsTrue(host.notifications > before);
 		}
 		TEST_METHOD(LayoutDoesNotUndoMinimize)
 		{

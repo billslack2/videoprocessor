@@ -1,6 +1,7 @@
 #pragma once
 #include "ConfigFile.h"
 #include "ConfigSchema.h"
+#include "PresentationRates.h"
 
 // Device-wide DXGI pending-present cap, independent of the capture FIFO.
 namespace PresentationConfig
@@ -22,6 +23,7 @@ namespace PresentationConfig
     {
         const std::vector<ConfigSchema::KeyRule> rules = {
             ConfigSchema::Boolean("present_every_vsync"),
+            ConfigSchema::Boolean("optimize_startup_delay"),
             ConfigSchema::Integer("presentation_queue_depth", 1, MaximumDepth),
             ConfigSchema::Integer("vp_render_mmcss", 0, 2),
             PresentationConfig::SchedulingSwitch("vp_capture_mmcss"),
@@ -71,11 +73,9 @@ namespace PresentationConfig
             return DefaultDepth;
         return std::stoi(value);
     }
-    // Active mixing already generates display-rate outputs. Never wrap it in
-    // a second repeat clock; Auto configured but bypassed is still eligible.
-    inline bool UseRepeatCadence(bool requested, bool mixing)
+    inline bool UseRepeatCadence(bool requested, bool temporalActive, double sourceHz, double displayHz)
     {
-        return requested && !mixing;
+        return requested && !temporalActive && MatchedSourceRate(sourceHz, displayHz);
     }
     inline unsigned BufferCount(unsigned appliedDepth, bool blit)
     {

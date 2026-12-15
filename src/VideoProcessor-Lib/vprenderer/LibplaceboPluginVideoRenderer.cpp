@@ -16,16 +16,20 @@ namespace
 {
     std::atomic<unsigned> activeDiagnosticProducers{0};
 	std::mutex loggingOptionsMutex;
-	VideoProcessorLibplaceboSetLogOptionsFn setLogOptions = nullptr;
-	VideoProcessorLibplaceboSetEnhancedLoggingFn setLegacyEnhanced = nullptr;
+    struct PluginLogging
+    {
+        VideoProcessorLibplaceboSetLogOptionsFn options = nullptr;
+        VideoProcessorLibplaceboSetEnhancedLoggingFn legacy = nullptr;
 
-	void PublishLoggingOptionsLocked()
-	{
-		if (setLogOptions)
-			setLogOptions(DebugLog::IsLoggingRequested(), DebugLog::IsEnhancedLoggingEnabled(), DebugLog::AlwaysShowCounter());
-		else if (setLegacyEnhanced)
-			setLegacyEnhanced(DebugLog::IsEnhancedLoggingEnabled());
-	}
+        void Publish() const
+        {
+            if (options)
+                options(DebugLog::IsLoggingRequested(), DebugLog::IsEnhancedLoggingEnabled(), DebugLog::AlwaysShowCounter());
+            else if (legacy)
+                legacy(DebugLog::IsEnhancedLoggingEnabled());
+        }
+    };
+    PluginLogging logging[2]; // guarded by loggingOptionsMutex, one per loaded DLL
 
 	struct PluginExports
 	{
@@ -35,6 +39,11 @@ namespace
 		VideoProcessorLibplaceboGetStartupReadinessFn startupReadiness = nullptr;
 		GetEstimatedDelayFn getEstimatedDelay = nullptr;
 		GetPlaybackCountersFn getPlaybackCounters = nullptr;
+		RefreshHandoffFn refreshHandoff = nullptr;
+		QueryFullscreenQueueFn queryFullscreenQueue = nullptr;
+		GetObservedDelayFn getObservedDelay = nullptr;
+		GetObservedDelayFn getObservedPresentation = nullptr;
+		GetDisplayCountersV5Fn getDisplayCountersV5 = nullptr;
 		VideoProcessorLibplaceboGetHdrStatusFn getHdrStatus = nullptr; // optional
 	};
 
@@ -78,7 +87,7 @@ namespace
 		return directory;
 	}
 
-	PluginExports LoadPlugin()
+	PluginExports LoadPlugin(bool sceneCorrection)
 	{
 		PluginExports result;
 		const std::wstring executableDirectory = ExecutableDirectory();
@@ -86,13 +95,13 @@ namespace
 			return result;
 
 		const std::wstring pluginPath =
-			OptionalRendererLayout::PluginPath(executableDirectory);
+			OptionalRendererLayout::PluginPath(executableDirectory, sceneCorrection);
 		DebugLog::Log(
 			"VP Renderer plugin probe: path=%ls",
 			pluginPath.c_str());
 		std::wstring missingPath;
 		if (OptionalRendererLayout::FindMissingRuntimeFile(
-			executableDirectory, missingPath))
+			executableDirectory, missingPath, sceneCorrection))
 		{
 			DebugLog::Log(
 				"VP Renderer plugin unavailable: missing required file path=%ls",
@@ -126,7 +135,14 @@ namespace
 			return PluginExports{};
 		}
 
-		const auto isBeta = reinterpret_cast<bool (__cdecl*)()>(
+        const auto marker = reinterpret_cast<bool (__cdecl*)()>(
+            GetProcAddress(result.module, VP_SCENE_CORRECTION_EXPORT));
+        if (sceneCorrection ? (!marker || !marker()) : marker != nullptr) {
+            DebugLog::Log("VP Renderer scene correction variant mismatch: path=%ls", pluginPath.c_str());
+            FreeLibrary(result.module);
+            return PluginExports{};
+        }
+        const auto isBeta = reinterpret_cast<bool (__cdecl*)()>(
             GetProcAddress(result.module, VP_LIBPLACEBO_FLAVOR_EXPORT));
         if (!isBeta || !isBeta()) {
             DebugLog::Log("VP Renderer plugin flavor mismatch: path=%ls", pluginPath.c_str());
@@ -149,6 +165,16 @@ namespace
 			GetProcAddress(result.module, VP_ESTIMATED_DELAY_EXPORT));
 		result.getPlaybackCounters = reinterpret_cast<GetPlaybackCountersFn>(
 			GetProcAddress(result.module, VP_PLAYBACK_COUNTERS_EXPORT));
+		result.refreshHandoff = reinterpret_cast<RefreshHandoffFn>(
+			GetProcAddress(result.module, VP_REFRESH_HANDOFF_EXPORT));
+		result.queryFullscreenQueue = reinterpret_cast<QueryFullscreenQueueFn>(
+			GetProcAddress(result.module, VP_QUERY_FULLSCREEN_QUEUE_EXPORT));
+		result.getObservedPresentation = reinterpret_cast<GetObservedDelayFn>(
+			GetProcAddress(result.module, VP_OBSERVED_PRESENTATION_EXPORT));
+		result.getObservedDelay = reinterpret_cast<GetObservedDelayFn>(
+			GetProcAddress(result.module, VP_OBSERVED_DELAY_EXPORT));
+		result.getDisplayCountersV5 = reinterpret_cast<GetDisplayCountersV5Fn>(
+			GetProcAddress(result.module, VP_DISPLAY_COUNTERS_V5_EXPORT));
 		result.getHdrStatus = reinterpret_cast<VideoProcessorLibplaceboGetHdrStatusFn>(
 			GetProcAddress(result.module, VP_LIBPLACEBO_HDR_STATUS_EXPORT));
 
@@ -161,11 +187,12 @@ namespace
         // The renderer DLL has its own logger and forwards messages to the host.
         {
             std::lock_guard<std::mutex> lock(loggingOptionsMutex);
-            setLogOptions = reinterpret_cast<VideoProcessorLibplaceboSetLogOptionsFn>(
+            auto& sink = logging[sceneCorrection ? 1 : 0];
+            sink.options = reinterpret_cast<VideoProcessorLibplaceboSetLogOptionsFn>(
                 GetProcAddress(result.module, VP_LIBPLACEBO_LOG_OPTIONS_EXPORT));
-            setLegacyEnhanced = reinterpret_cast<VideoProcessorLibplaceboSetEnhancedLoggingFn>(
+            sink.legacy = reinterpret_cast<VideoProcessorLibplaceboSetEnhancedLoggingFn>(
                 GetProcAddress(result.module, VP_LIBPLACEBO_ENHANCED_LOG_EXPORT));
-            PublishLoggingOptionsLocked();
+            sink.Publish();
         }
         auto& recorder=AnalysisDiagnosticTrace::Instance();
         const auto configureDolby = reinterpret_cast<ConfigureDolbyBodySinkFn>(
@@ -183,11 +210,16 @@ namespace
 		return result;
 	}
 
-	const PluginExports& GetPlugin()
+	const PluginExports& GetPlugin(bool sceneCorrection = false)
 	{
 		// Keep the validated current plugin loaded for the process lifetime.
 		// Renderer objects and callbacks may remain active until shutdown.
-		static const PluginExports plugin = LoadPlugin();
+		if (sceneCorrection)
+        {
+            static const PluginExports scene = LoadPlugin(true);
+            return scene;
+        }
+        static const PluginExports plugin = LoadPlugin(false);
 		return plugin;
 	}
 }
@@ -196,7 +228,7 @@ namespace
 void LibplaceboPluginVideoRenderer::RefreshLoggingOptions()
 {
 	std::lock_guard<std::mutex> lock(loggingOptionsMutex);
-	PublishLoggingOptionsLocked();
+	for (const auto& sink : logging) sink.Publish();
 }
 
 bool LibplaceboPluginVideoRenderer::IsAvailable()
@@ -212,11 +244,15 @@ LibplaceboPluginVideoRenderer::LibplaceboPluginVideoRenderer(
 	ITimingClock* timingClock,
 	bool useFrameQueue,
 	size_t frameQueueMaxSize,
-	VideoConversionOverride videoConversionOverride)
+	VideoConversionOverride videoConversionOverride,
+	bool sceneCorrection)
 {
-	const PluginExports& plugin = GetPlugin();
+	const PluginExports& plugin = GetPlugin(sceneCorrection);
 	if (!plugin.module)
-		throw std::runtime_error("optional libplacebo renderer plugin is unavailable");
+		throw std::runtime_error(sceneCorrection
+            ? "Scene correction is unavailable. Check the VP Renderer and scene observer files or disable Scene detection."
+            : "optional libplacebo renderer plugin is unavailable");
+    DebugLog::Log("VP Renderer selected: scene_correction=%d", static_cast<int>(sceneCorrection));
 
 	ConfigFile rendererConfig;
 	std::string rendererConfigPath;
@@ -242,6 +278,12 @@ LibplaceboPluginVideoRenderer::LibplaceboPluginVideoRenderer(
 	m_startupReadiness = plugin.startupReadiness;
 	m_getEstimatedDelay = plugin.getEstimatedDelay;
 	m_getPlaybackCounters = plugin.getPlaybackCounters;
+	m_refreshHandoff = plugin.refreshHandoff;
+	m_scenePlugin = sceneCorrection;
+	m_queryFullscreenQueue = plugin.queryFullscreenQueue;
+	m_getObservedDelay = plugin.getObservedDelay;
+	m_getObservedPresentation = plugin.getObservedPresentation;
+	m_getDisplayCountersV5 = plugin.getDisplayCountersV5;
 	m_getHdrStatus = plugin.getHdrStatus;
     activeDiagnosticProducers.fetch_add(1, std::memory_order_relaxed);
     AnalysisDiagnosticTrace::Instance().SetProducerAvailable(true,true);
@@ -333,6 +375,24 @@ void LibplaceboPluginVideoRenderer::StopWithIngressDrain(
 }
 
 
+bool LibplaceboPluginVideoRenderer::PrepareRefreshHandoff(bool sceneCorrection)
+{
+	return m_scenePlugin == sceneCorrection && m_refreshHandoff &&
+		m_refreshHandoff(m_renderer, RefreshHandoffOp::Prepare, nullptr);
+}
+
+bool LibplaceboPluginVideoRenderer::HasRefreshHandoff() const
+{
+	return m_refreshHandoff && m_refreshHandoff(m_renderer, RefreshHandoffOp::Pending, nullptr);
+}
+
+bool LibplaceboPluginVideoRenderer::TransferRefreshTo(LibplaceboPluginVideoRenderer& successor)
+{
+	// A token allocated by the scene DLL must never be consumed by the normal DLL.
+	return m_refreshHandoff && m_refreshHandoff == successor.m_refreshHandoff &&
+		m_refreshHandoff(m_renderer, RefreshHandoffOp::Transfer, successor.m_renderer);
+}
+
 void LibplaceboPluginVideoRenderer::Retire() noexcept
 {
 	if (m_renderer)
@@ -361,6 +421,12 @@ void LibplaceboPluginVideoRenderer::Reset()
 void LibplaceboPluginVideoRenderer::ResetLiveQueue()
 {
 	m_renderer->ResetLiveQueue();
+}
+
+
+bool LibplaceboPluginVideoRenderer::SetPreviewSuspended(bool suspended)
+{
+	return m_renderer->SetPreviewSuspended(suspended);
 }
 
 
@@ -619,6 +685,29 @@ bool LibplaceboPluginVideoRenderer::GetPlaybackCounters(PlaybackCountersV1& coun
 {
     counts = {};
     return m_getPlaybackCounters && m_getPlaybackCounters(m_renderer, &counts);
+}
+
+bool LibplaceboPluginVideoRenderer::QueryFullscreenQueue(double& totalMs, bool& reprime) const
+{
+	return m_queryFullscreenQueue && m_queryFullscreenQueue(m_renderer, &totalMs, &reprime);
+}
+
+bool LibplaceboPluginVideoRenderer::GetObservedPresentation(ObservedVideoDelayV1& sample) const
+{
+	return m_getObservedPresentation ? m_getObservedPresentation(m_renderer, &sample)
+		: GetObservedVideoDelay(sample);
+}
+
+bool LibplaceboPluginVideoRenderer::GetObservedVideoDelay(ObservedVideoDelayV1& delay) const
+{
+	return m_getObservedDelay && m_getObservedDelay(m_renderer, &delay);
+}
+
+bool LibplaceboPluginVideoRenderer::GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart, PresentationHeadroomV2* headroom) const
+{
+    counts = {};
+    if (headroom) *headroom = {};
+    return m_getDisplayCountersV5 && m_getDisplayCountersV5(m_renderer, &counts, reset, liveStart, headroom);
 }
 
 bool LibplaceboPluginVideoRenderer::GetHdrStatus(RendererHdrStatus& status) const
