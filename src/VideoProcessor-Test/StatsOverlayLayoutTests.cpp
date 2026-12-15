@@ -85,6 +85,14 @@ TEST_CLASS(StatsOverlayLayoutTests)
                 Assert::AreEqual(uint8_t(43), pixels[size_t(scan) * stride + x * 4]);
     }
 public:
+    TEST_METHOD(DtmProfileUsesLabelOrReadableIdentifier)
+    {
+        Assert::IsTrue(StatsData::DtmDisplayName(L"standard_scope", L"") == L"Standard Scope");
+        Assert::IsTrue(StatsData::DtmDisplayName(L"bright_cinema_scope", L" ") == L"Bright Cinema Scope");
+        Assert::IsTrue(StatsData::DtmDisplayName(L"test__1", L"") == L"Test_1");
+        Assert::IsTrue(StatsData::DtmDisplayName(L"standard_scope", L"HDR_2.35") == L"HDR_2.35");
+    }
+
     TEST_METHOD(EpsonSurfaceShowsLongIntervalAndTheActualDesktopToSignalPath)
     {
         auto stats = Example(true);

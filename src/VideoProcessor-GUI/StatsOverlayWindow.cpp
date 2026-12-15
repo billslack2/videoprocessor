@@ -534,6 +534,29 @@ bool StatsOverlayWindow::RenderSweepSummaryBgra(
 	return true;
 }
 
+CString StatsData::DtmDisplayName(CString identifier, CString label)
+{
+    label.Trim();
+    if (!label.IsEmpty()) return label;
+
+    // Runtime keys are lowercase. Config encodes spaces as _ and literal underscores as __.
+    CString result;
+    bool wordStart = true;
+    for (int i = 0; i < identifier.GetLength(); ++i) {
+        wchar_t ch = identifier[i];
+        if (ch == L'_') {
+            if (i + 1 < identifier.GetLength() && identifier[i + 1] == L'_')
+                ++i;
+            else
+                ch = L' ';
+        }
+        if (wordStart && ch >= L'a' && ch <= L'z') ch -= L'a' - L'A';
+        result += ch;
+        wordStart = ch == L' ' || ch == L'|';
+    }
+    return result;
+}
+
 // PresentMon PresentMode values from the display observer. A flip-model
 // swapchain alone cannot tell us how Windows actually showed the picture.
 const wchar_t* StatsData::ObservedPresentName() const

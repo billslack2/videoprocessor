@@ -17276,12 +17276,9 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 		{
 			std::string name = RendererProfileConfig::FormatSelection(display->second);
 			std::string label;
-			if (snapshot->configuration &&
-				snapshot->configuration->TryGetString(
-					"vprenderer." + name, "label", label) &&
-				!ConfigFile::Trim(label).empty())
-				name = ConfigFile::Trim(label);
-			stats.dtmProfile = CString(name.c_str());
+			if (snapshot->configuration)
+				snapshot->configuration->TryGetString("vprenderer." + name, "label", label);
+			stats.dtmProfile = StatsData::DtmDisplayName(CString(name.c_str()), CString(label.c_str()));
 		}
 	}
 
