@@ -10,6 +10,8 @@ general.scene_detect	true
 general.scene_detect	false
 general.present_every_vsync	true
 general.present_every_vsync	false
+general.optimize_startup_delay	true
+general.optimize_startup_delay	false
 shortcuts.foreground_only	true
 shortcuts.foreground_only	false
 decklink.rgb_8bit_packing	AUTO
@@ -185,6 +187,7 @@ actions.<name>.on	source.cadence.changed
 actions.<name>.on	source.width.changed
 actions.<name>.on	source.height.changed
 actions.<name>.on	renderer.ready
+actions.<name>.on	renderer.delay_ready
 vprenderer.sdr_adjust_gamma	passthrough
 vprenderer.calibration_lut_input_gamma	display
 vprenderer.calibration_lut_input_gamma	bt1886
@@ -385,6 +388,7 @@ vprenderer.motion.deinterlace_cadence	frame
 vprenderer.motion.deinterlace_skip_spatial	false
 vprenderer.motion.deinterlace_skip_spatial	true
 output_display.mode_policy	auto
+output_display.mode_policy	native
 output_display.mode_policy	advanced
 output_display.restore_previous_mode	true
 output_display.restore_previous_mode	false
