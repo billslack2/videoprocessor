@@ -619,6 +619,8 @@ protected:
 	bool m_rendererFullScreenStart = false;
 	bool m_windowedFullScreenMode = false;
 	CString m_fullscreenMonitorName;
+	// Friendly name resolved on the UI thread from the active target path.
+	DISPLAYCONFIG_TARGET_DEVICE_NAME m_osdTargetName{};
 	ULONGLONG m_lastFullscreenMonitorSelectionLogTick = 0;
 	bool m_hideUI = false;
 	bool m_alwaysWarnPci = false;

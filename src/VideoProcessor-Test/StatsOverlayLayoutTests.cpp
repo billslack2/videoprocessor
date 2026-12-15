@@ -85,6 +85,26 @@ TEST_CLASS(StatsOverlayLayoutTests)
                 Assert::AreEqual(uint8_t(43), pixels[size_t(scan) * stride + x * 4]);
     }
 public:
+    TEST_METHOD(EpsonSurfaceShowsLongIntervalAndTheActualDesktopToSignalPath)
+    {
+        auto stats = Example(true);
+        stats.surfaceMode = L"Fullscreen / EPSON PJ";
+        stats.resolution = L"3840 x 2160";
+        stats.cadenceIntervalEstimate = L"Repeat interval >48h";
+        for (const bool scaled : {false, true})
+        {
+            stats.outputMode = scaled ? L"RGB | WIRE: 3840x2160 | DESKTOP: 2560x1440" :
+                L"RGB | WIRE: 3840x2160";
+            const auto rows = StatsOverlayWindow::BuildStatsRows(stats);
+            Assert::AreEqual(L"Fullscreen / EPSON PJ", Find(rows,L"Surface:").value.c_str());
+            Assert::AreEqual(L"3840 x 2160 -> 3840x2160", Find(rows,L"Resolution:").value.c_str());
+            Assert::AreEqual(L"Repeat interval >48h", Find(rows,L"D/R estimate:").value.c_str());
+            Assert::IsTrue(scaled == std::any_of(rows.begin(), rows.end(), [](const auto& r) {
+                return r.value == L"[GPU-scaled from 2560x1440]";
+            }));
+            VerifyNative(stats);
+        }
+    }
     TEST_METHOD(StatsFramesKeepLatestPaddedBitmapAndClearWithoutReplaying)
     {
         StatsOverlayFrames queue;

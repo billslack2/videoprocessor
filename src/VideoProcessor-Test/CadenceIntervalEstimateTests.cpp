@@ -363,14 +363,14 @@ namespace Tests
             estimate.Update(99000, 24.001, 24.0, {});
             Assert::AreEqual(0.0, estimate.EvidenceSeconds());
         }
-        TEST_METHOD(IntervalsBeyondTwoDaysShowNoneForBothDirections)
+        TEST_METHOD(IntervalsBeyondTwoDaysKeepDirectionForBothDirections)
         {
             Estimate estimate;
             Feed(estimate, 0, 30000, 1.0 / 172801.0);
-            Assert::AreEqual(L"None", estimate.Text(true).c_str());
+            Assert::AreEqual(L"Drop interval >48h", estimate.Text(true).c_str());
             estimate.Reset();
             Feed(estimate, 0, 30000, -1.0 / 172801.0);
-            Assert::AreEqual(L"None", estimate.Text(true).c_str());
+            Assert::AreEqual(L"Repeat interval >48h", estimate.Text(true).c_str());
             estimate.Reset();
             Feed(estimate, 0, 30000, 1.0 / 172799.0);
             Assert::AreEqual(L"Drop every 47h59m59s", estimate.Text(true).c_str());
@@ -385,7 +385,7 @@ namespace Tests
         {
             Estimate estimate;
             Feed(estimate, 0, 180000, 0.0);
-            Assert::AreEqual(L"None", estimate.Text(true).c_str());
+            Assert::AreEqual(L"No drift measured", estimate.Text(true).c_str());
         }
     };
 }

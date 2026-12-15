@@ -1472,7 +1472,7 @@ std::wstring GetMonitorDeviceName(HWND hwnd)
 // dmDisplayFrequency.  It is a configured display-mode diagnostic, not a
 // physical-vblank measurement, but is a useful independent source when DWM
 // and DXGI timing disagree.
-double GetActiveTargetRefreshRate(HWND hwnd)
+double GetActiveTargetRefreshRate(HWND hwnd, DISPLAYCONFIG_TARGET_DEVICE_NAME* targetName = nullptr)
 {
 	const HMONITOR monitor = hwnd ?
 		MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
@@ -1512,6 +1512,22 @@ double GetActiveTargetRefreshRate(HWND hwnd)
 			continue;
 		}
 
+		// Reuse the timing path for the actual window. Resolve a friendly name
+		// once per target, never from the preference or the primary desktop.
+		if (targetName)
+		{
+			const auto& target = path.targetInfo;
+			const auto& h = targetName->header;
+			if (!h.size || h.id != target.id || h.adapterId.LowPart != target.adapterId.LowPart ||
+				h.adapterId.HighPart != target.adapterId.HighPart)
+			{
+				*targetName = {};
+				targetName->header = { DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+					sizeof(*targetName), target.adapterId, target.id };
+				if (DisplayConfigGetDeviceInfo(&targetName->header) != ERROR_SUCCESS)
+					targetName->monitorFriendlyDeviceName[0] = 0;
+			}
+		}
 		const DISPLAYCONFIG_RATIONAL& refreshRate = path.targetInfo.refreshRate;
 		if (refreshRate.Numerator > 0 && refreshRate.Denominator > 0)
 		{
@@ -15106,6 +15122,7 @@ void CVideoProcessorDlg::OnSetFocus(CWnd* pOldWnd)
 
 void CVideoProcessorDlg::OnDisplayChange(UINT bitsPerPixel, int width, int height)
 {
+	m_osdTargetName = {};
 	if (m_wantToTerminate)
 	{
 		DebugLog::Log(
@@ -16158,7 +16175,7 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 	// only while enabled; otherwise it remains on its low-overhead cadence.
 	g_displayRefreshRateSampler->SetWindow(displayWindow);
 	const double activeTargetRefreshRate =
-		GetActiveTargetRefreshRate(displayWindow);
+		GetActiveTargetRefreshRate(displayWindow, &m_osdTargetName);
 	if (m_videoRenderer && activeTargetRefreshRate > 0.0)
 		m_lastTargetRefreshRateHz = activeTargetRefreshRate;
 	// Seed interval compensation from the configured path family. The selected
@@ -17080,6 +17097,11 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 	stats.surfaceMode = m_fullScreenVideoWindow &&
 		::IsWindow(m_fullScreenVideoWindow->GetHWND()) ?
 		TEXT("Fullscreen") : TEXT("Windowed");
+	if (activeTargetRefreshRate > 0 && m_osdTargetName.monitorFriendlyDeviceName[0])
+	{
+		stats.surfaceMode += L" / ";
+		stats.surfaceMode += m_osdTargetName.monitorFriendlyDeviceName;
+	}
 	const bool sameStatsTelemetryGeneration = statsRenderer != nullptr &&
 		statsRenderer == m_lastStatsTelemetryRenderer &&
 		m_transitionGeneration == m_lastStatsTelemetryGeneration;
@@ -17515,8 +17537,14 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 		int height = 0;
 		int stride = 0;
 		if (m_statsOverlay->RenderBgra(pixels, width, height, stride))
+		{
 			m_videoRenderer->SetNativeStatsOverlay(
 				pixels.data(), pixels.size(), width, height, stride);
+			if (cadenceLogTick == m_lastCadenceIntervalLogTick)
+				DebugLog::Log("OSD submitted: surface='%S' monitor=%S cadence='%S'",
+					displayed.surfaceMode.GetString(), monitorDeviceName.c_str(),
+					displayed.cadenceIntervalEstimate.GetString());
+		}
 	}
 	if (nativeSweepBanner)
 	{

@@ -150,13 +150,13 @@ public:
         if (warmingEnabled && EvidenceSeconds() < 30.0)
             return L"Warming";
         const double difference = EstimatedDifferenceHz();
-        if (std::fabs(difference) <= 1e-12)
-            return L"None";
+        if (difference == 0.0)
+            return L"No drift measured";
         const double seconds = 1.0 / std::fabs(difference);
-        // Compare at the displayed one-second precision, avoiding cancellation
-        // error at exactly 48 hours when subtracting the two measured rates.
+        // Very small rate differences do not justify second-level precision.
+        // Preserve the direction even when the interval exceeds two days.
         if (std::round(seconds) > 172800.0)
-            return L"None";
+            return difference > 0.0 ? L"Drop interval >48h" : L"Repeat interval >48h";
         return std::wstring(difference > 0.0 ? L"Drop every " : L"Repeat every ") +
             FormatInterval(seconds);
     }
