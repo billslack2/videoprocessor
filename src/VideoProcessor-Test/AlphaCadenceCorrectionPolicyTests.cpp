@@ -857,10 +857,15 @@ public:
         struct Gap { uint64_t submitted, retained; };
         for (const auto& gap : {Gap{59436,59438},Gap{59552,59555},Gap{59596,59598},
                               Gap{59598,59600},Gap{59603,59605},Gap{59813,59815}}) {
-            const bool change = gap.submitted==59436 || gap.submitted==59596 || gap.submitted==59813;
             while (f.i.sourceSequence<gap.submitted) {
-                f.s.frame.mode=change && f.i.sourceSequence+6>=gap.submitted ? 4 : 3;
-                f.Hold(1,f.s.frame.mode==4 ? 137.26 : 146.522,true);
+                const auto observed=f.i.sourceSequence+1-6;
+                const bool composed=(observed>=59426 && observed<59431) ||
+                    (observed>=59572 && observed<59579) || (observed>=59772 && observed<59813);
+                f.s.frame.mode=composed ? 4 : 3;
+                const double ms = observed<59426 ? 129.806 : observed<59431 ? 137.264 :
+                    observed<59494 ? 146.514 : observed<59572 ? 129.810 : observed<59579 ? 136.868 :
+                    observed<59642 ? 163.184 : observed<59772 ? 146.522 : 153.030;
+                f.Hold(1,ms,true);
             }
             f.policy.AfterRecovery(gap.submitted,size_t(gap.retained-gap.submitted-1),gap.retained);
             f.i.sourceSequence=gap.retained-1;
@@ -1076,11 +1081,12 @@ public:
         }
         Assert::Fail(L"No correction at a cut after measured drift.");
     }
-    TEST_METHOD(ChangingModePersistentlyOrResettingCutoffRelearns) {
+    TEST_METHOD(PersistentModeChangeOrNewLiveStartRelearns) {
         Feed f; f.Learn();
         f.s.frame.mode=4; f.Hold(600,133,true);
         Assert::IsTrue(f.policy.Baseline()==133);
-        f.s.counts.cutoff=f.ctx.now; f.Hold(200,116,true);
+        f.ctx.liveStart=f.s.counts.cutoff=f.ctx.now;
+        f.Hold(200,116,true);
         Assert::IsTrue(f.policy.Baseline()==116);
     }
 };

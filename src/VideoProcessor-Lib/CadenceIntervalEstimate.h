@@ -83,6 +83,9 @@ public:
         if (observed && contract.rateSource == 3 && contract.overrideHz == 0.0 &&
             PresentationConfig::SameCaptureMode(captureHz, displayHz, observed->hz))
             m_trend.Observe(*observed, captureHz);
+        else if (!observed && contract.rateSource == 3 && contract.overrideHz == 0.0 &&
+            PresentationConfig::MatchedCaptureRate(captureHz, displayHz))
+            m_trend.Miss();
         else
             m_trend.Reset();
         if (m_started && (m_ratesPaused || nowMs - m_lastMs > 5000))

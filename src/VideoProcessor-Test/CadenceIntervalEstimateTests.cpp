@@ -93,6 +93,34 @@ namespace Tests
                 Assert::AreEqual(L"Drop every 16m40s",e.Text().c_str());
             }
         }
+        TEST_METHOD(MissedReadCanResumeOnlyWithContinuousFreshEvidence)
+        {
+            Estimate::Contract c{};
+            c.rateSource=3;
+            for (int fault=0; fault<6; ++fault) {
+                Estimate e;
+                auto s=Observation(0,0.00007);
+                for (int sec=0;sec<=70;++sec) {
+                    s=Observation(sec,0.00007);
+                    e.Update(sec*1000,60,59.999,c,false,&s);
+                }
+                Assert::IsTrue(e.UsingTrend());
+                e.Update(71000,60,59.999,c);
+                Assert::IsFalse(e.UsingTrend());
+                e.Update(71001,60,59.999,c,false,&s);
+                Assert::IsFalse(e.UsingTrend());
+                auto next=Observation(fault==1 ? 75 : 72,0.00007);
+                if (fault==2) ++next.counts.discarded;
+                if (fault==3) ++next.counts.cutoff;
+                if (fault==4) next.screen=s.screen;
+                if (fault==5) {
+                    next.source=s.source;
+                    next.counts.displayed=s.counts.displayed;
+                }
+                e.Update(fault==1 ? 75000 : 72000,60,59.999,c,false,&next);
+                Assert::IsTrue(e.UsingTrend()==(fault==0));
+            }
+        }
         TEST_METHOD(NoiseOrNonVpRatesNeverOverrideFallback)
         {
             for(int k=0;k<5;++k) {

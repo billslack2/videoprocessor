@@ -26,6 +26,7 @@ class DisplayDelayTrend
             s.counts.intervals >= last.counts.intervals &&
             s.counts.displayed >= last.counts.displayed && s.source >= last.source &&
             s.source - last.source == s.counts.displayed - last.counts.displayed &&
+            ((s.source == last.source) == (s.screen == last.screen)) &&
             s.screen >= last.screen && s.screen - last.screen <= 3 * s.frequency &&
             std::abs(s.totalMs - last.totalMs) < 200.0 / s.hz;
     }
@@ -64,6 +65,9 @@ class DisplayDelayTrend
     }
 public:
     void Reset() { points.clear(); last = {}; qualified = false; }
+    // A failed try-lock cannot supply evidence. Keep the points until the
+    // next publication proves continuity or invalidates the whole window.
+    void Miss() { qualified = false; }
     double Seconds() const {
         return points.empty() ? 0.0 :
             double(points.back().screen - points.front().screen) / last.frequency;

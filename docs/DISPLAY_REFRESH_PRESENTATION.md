@@ -417,6 +417,23 @@ decision. The renderer verifies the effect before authorizing another step.
 The OSD separates planned corrections from unplanned outcomes. A submit gap
 alone is insufficient evidence of either.
 
+If VP retires a contiguous range of queued sources during a brief disruption,
+scene correction keeps the original delay target on the same input and output.
+It discards earlier votes and waits for observations of the retained sources
+and three quiet seconds before reconsidering a correction. Clearing OSD stats
+also clears the votes. A real resync, rate change, new output or unexplained
+source gap starts a new measurement. If Windows already restored the delay,
+VP leaves the next cut alone.
+
+The OSD drop/repeat estimate describes how long the clocks would take to
+drift apart by one frame. For matched progressive VP playback in Independent
+Flip, the UI fits the change in observed capture-to-screen delay over 60 to
+180 seconds. Rising delay suggests a drop and falling delay suggests a repeat.
+The estimate uses the measured rates while the trend is uncertain or missing.
+A drop, repeat, queue step, mode change or break in observation continuity
+starts a new window. This estimate neither schedules corrections nor predicts
+the time of the next cut. It cannot measure the projector's internal latency.
+
 An action subscribed to `renderer.delay_ready` can read `${video_delay_ms}`.
 VP requires at least three distinct stable observations across 1.5 seconds
 and publishes once per live start. The UI handles the action. Configured
