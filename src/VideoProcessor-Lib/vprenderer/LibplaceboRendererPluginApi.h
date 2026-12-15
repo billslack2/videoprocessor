@@ -16,16 +16,9 @@ using GetObservedDelayFn = bool (__cdecl *)(const IVideoRenderer*, ObservedVideo
 static constexpr const char* VP_ESTIMATED_DELAY_EXPORT = "VideoProcessorGetEstimatedDelayV1";
 using GetEstimatedDelayFn = bool (__cdecl *)(const IVideoRenderer*, double*, double*);
 using GetPlaybackCountersFn = bool (__cdecl *)(const IVideoRenderer*, PlaybackCountersV1*);
-static constexpr const char* VP_DISPLAY_COUNTERS_EXPORT = "VideoProcessorGetDisplayCountersV1";
-using GetDisplayCountersFn = bool (__cdecl *)(const IVideoRenderer*, DisplayCountersV1*, bool);
+// V5 is the first shipped display-counter interface. Versions 1-4 were local trials.
 static constexpr const char* VP_DISPLAY_COUNTERS_V5_EXPORT = "VideoProcessorGetDisplayCountersV5";
 using GetDisplayCountersV5Fn = bool (__cdecl *)(const IVideoRenderer*, DisplayCountersV2*, bool, bool, PresentationHeadroomV2*);
-static constexpr const char* VP_DISPLAY_COUNTERS_V4_EXPORT = "VideoProcessorGetDisplayCountersV4";
-using GetDisplayCountersV4Fn = bool (__cdecl *)(const IVideoRenderer*, DisplayCountersV2*, bool, bool, PresentationHeadroomV1*);
-static constexpr const char* VP_DISPLAY_COUNTERS_V3_EXPORT = "VideoProcessorGetDisplayCountersV3";
-using GetDisplayCountersV3Fn = bool (__cdecl *)(const IVideoRenderer*, DisplayCountersV2*, bool, bool);
-static constexpr const char* VP_DISPLAY_COUNTERS_V2_EXPORT = "VideoProcessorGetDisplayCountersV2";
-using GetDisplayCountersV2Fn = bool (__cdecl *)(const IVideoRenderer*, DisplayCountersV2*, bool);
 #include <StartupPresentationReadiness.h>
 #include <AnalysisDiagnosticTrace.h>
 #include <ITimingClock.h>

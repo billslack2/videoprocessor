@@ -129,41 +129,6 @@ VideoProcessorGetPlaybackCountersV1(const IVideoRenderer* renderer, PlaybackCoun
 }
 
 extern "C" __declspec(dllexport) bool __cdecl
-VideoProcessorGetDisplayCountersV1(const IVideoRenderer* renderer, DisplayCountersV1* counts, bool reset)
-{
-    DisplayCountersV2 snapshot;
-    if (!renderer || !counts ||
-        !static_cast<const LibplaceboVideoRenderer*>(renderer)->GetDisplayCounters(snapshot, reset)) return false;
-    *counts = snapshot;
-    return true;
-}
-
-extern "C" __declspec(dllexport) bool __cdecl
-VideoProcessorGetDisplayCountersV2(const IVideoRenderer* renderer, DisplayCountersV2* counts, bool reset)
-{
-    return renderer && counts &&
-        static_cast<const LibplaceboVideoRenderer*>(renderer)->GetDisplayCounters(*counts, reset);
-}
-
-extern "C" __declspec(dllexport) bool __cdecl
-VideoProcessorGetDisplayCountersV3(const IVideoRenderer* renderer, DisplayCountersV2* counts, bool reset, bool liveStart)
-{
-    return renderer && counts &&
-        static_cast<const LibplaceboVideoRenderer*>(renderer)->GetDisplayCounters(*counts, reset, liveStart);
-}
-
-extern "C" __declspec(dllexport) bool __cdecl
-VideoProcessorGetDisplayCountersV4(const IVideoRenderer* renderer, DisplayCountersV2* counts, bool reset,
-    bool liveStart, PresentationHeadroomV1* headroom)
-{
-    PresentationHeadroomV2 snapshot{};
-    if (!renderer || !counts || !static_cast<const LibplaceboVideoRenderer*>(renderer)
-        ->GetDisplayCounters(*counts, reset, liveStart, &snapshot)) return false;
-    if (headroom) *headroom = snapshot;
-    return true;
-}
-
-extern "C" __declspec(dllexport) bool __cdecl
 VideoProcessorGetDisplayCountersV5(const IVideoRenderer* renderer, DisplayCountersV2* counts, bool reset,
     bool liveStart, PresentationHeadroomV2* headroom)
 {

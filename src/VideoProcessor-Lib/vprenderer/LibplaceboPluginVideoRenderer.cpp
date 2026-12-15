@@ -44,10 +44,6 @@ namespace
 		GetObservedDelayFn getObservedDelay = nullptr;
 		GetObservedDelayFn getObservedPresentation = nullptr;
 		GetDisplayCountersV5Fn getDisplayCountersV5 = nullptr;
-		GetDisplayCountersV4Fn getDisplayCountersV4 = nullptr;
-		GetDisplayCountersV3Fn getDisplayCountersV3 = nullptr;
-		GetDisplayCountersV2Fn getDisplayCountersV2 = nullptr;
-		GetDisplayCountersFn getDisplayCounters = nullptr;
 		VideoProcessorLibplaceboGetHdrStatusFn getHdrStatus = nullptr; // optional
 	};
 
@@ -179,14 +175,6 @@ namespace
 			GetProcAddress(result.module, VP_OBSERVED_DELAY_EXPORT));
 		result.getDisplayCountersV5 = reinterpret_cast<GetDisplayCountersV5Fn>(
 			GetProcAddress(result.module, VP_DISPLAY_COUNTERS_V5_EXPORT));
-		result.getDisplayCountersV4 = reinterpret_cast<GetDisplayCountersV4Fn>(
-			GetProcAddress(result.module, VP_DISPLAY_COUNTERS_V4_EXPORT));
-		result.getDisplayCountersV3 = reinterpret_cast<GetDisplayCountersV3Fn>(
-			GetProcAddress(result.module, VP_DISPLAY_COUNTERS_V3_EXPORT));
-		result.getDisplayCountersV2 = reinterpret_cast<GetDisplayCountersV2Fn>(
-			GetProcAddress(result.module, VP_DISPLAY_COUNTERS_V2_EXPORT));
-		result.getDisplayCounters = reinterpret_cast<GetDisplayCountersFn>(
-			GetProcAddress(result.module, VP_DISPLAY_COUNTERS_EXPORT));
 		result.getHdrStatus = reinterpret_cast<VideoProcessorLibplaceboGetHdrStatusFn>(
 			GetProcAddress(result.module, VP_LIBPLACEBO_HDR_STATUS_EXPORT));
 
@@ -296,10 +284,6 @@ LibplaceboPluginVideoRenderer::LibplaceboPluginVideoRenderer(
 	m_getObservedDelay = plugin.getObservedDelay;
 	m_getObservedPresentation = plugin.getObservedPresentation;
 	m_getDisplayCountersV5 = plugin.getDisplayCountersV5;
-	m_getDisplayCountersV4 = plugin.getDisplayCountersV4;
-	m_getDisplayCountersV3 = plugin.getDisplayCountersV3;
-	m_getDisplayCountersV2 = plugin.getDisplayCountersV2;
-	m_getDisplayCounters = plugin.getDisplayCounters;
 	m_getHdrStatus = plugin.getHdrStatus;
     activeDiagnosticProducers.fetch_add(1, std::memory_order_relaxed);
     AnalysisDiagnosticTrace::Instance().SetProducerAvailable(true,true);
@@ -723,11 +707,7 @@ bool LibplaceboPluginVideoRenderer::GetDisplayCounters(DisplayCountersV2& counts
 {
     counts = {};
     if (headroom) *headroom = {};
-    if (m_getDisplayCountersV5) return m_getDisplayCountersV5(m_renderer, &counts, reset, liveStart, headroom);
-    if (m_getDisplayCountersV4) return m_getDisplayCountersV4(m_renderer, &counts, reset, liveStart, headroom);
-    if (m_getDisplayCountersV3) return m_getDisplayCountersV3(m_renderer, &counts, reset, liveStart);
-    if (m_getDisplayCountersV2) return m_getDisplayCountersV2(m_renderer, &counts, reset);
-    return m_getDisplayCounters && m_getDisplayCounters(m_renderer, &counts, reset);
+    return m_getDisplayCountersV5 && m_getDisplayCountersV5(m_renderer, &counts, reset, liveStart, headroom);
 }
 
 bool LibplaceboPluginVideoRenderer::GetHdrStatus(RendererHdrStatus& status) const

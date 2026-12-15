@@ -138,10 +138,6 @@ private:
 	bool (__cdecl *m_getObservedPresentation)(const IVideoRenderer*, ObservedVideoDelayV1*) = nullptr;
 	bool (__cdecl *m_getObservedDelay)(const IVideoRenderer*, ObservedVideoDelayV1*) = nullptr;
 	bool (__cdecl *m_getDisplayCountersV5)(const IVideoRenderer*, DisplayCountersV2*, bool, bool, PresentationHeadroomV2*) = nullptr;
-	bool (__cdecl *m_getDisplayCountersV4)(const IVideoRenderer*, DisplayCountersV2*, bool, bool, PresentationHeadroomV1*) = nullptr;
-	bool (__cdecl *m_getDisplayCountersV3)(const IVideoRenderer*, DisplayCountersV2*, bool, bool) = nullptr;
-	bool (__cdecl *m_getDisplayCountersV2)(const IVideoRenderer*, DisplayCountersV2*, bool) = nullptr;
-	bool (__cdecl *m_getDisplayCounters)(const IVideoRenderer*, DisplayCountersV1*, bool) = nullptr;
 	bool (__cdecl *m_refreshHandoff)(IVideoRenderer*, RefreshHandoffOp, IVideoRenderer*) = nullptr;
 	bool m_scenePlugin = false;
 	IVideoRenderer* m_renderer = nullptr;

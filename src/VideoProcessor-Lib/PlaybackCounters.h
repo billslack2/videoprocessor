@@ -38,15 +38,14 @@ struct DisplayCountersV2 : DisplayCountersV1
     bool hasPlannedRepeats = false;
 };
 
-// Optional V4 export, reported alongside the original V2 counters. Each
-// minimum is over the same eligible presentations, possibly different frames.
+// Ten-second minima may come from different presentations.
 struct PresentationHeadroomV1
 {
     double workMs = 0, flipMs = 0;
     uint32_t samples = 0;
 };
 
-// V5 export. Keep the ten-second V4 minima unchanged for older hosts.
+// Five-second frame statistics follow the legacy minima in the V5 layout.
 // Compute the fraction for each frame at its own output rate.
 struct PresentationHeadroomV2 : PresentationHeadroomV1
 {
