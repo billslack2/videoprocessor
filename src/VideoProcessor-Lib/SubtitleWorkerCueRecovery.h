@@ -52,12 +52,12 @@ public:
         candidate.text.nearBarEligibilityMeasured=m_reference.text.nearBarEligibilityMeasured;
         candidate.text.nearBarEligible=m_reference.text.nearBarEligible;
         if(!Verify(source,candidate,true))return false;
-        const auto proof=ProveCurrentSubtitleGlyphBacking(source,candidate.text,candidate.ink.get());
-        if(!proof.accepted)return false;
+        candidate.barEvidence=ExtractSubtitleBarEvidence(source);
+        candidate.barAuthority=candidate.barEvidence.available;
+        SubtitleBoxLookahead::CheckCurrentGlyphSupport(source,candidate,true,false);
+        if(!candidate.text.detected)return false;
         candidate.analyzed=true;
-        candidate.glyphLocalVerifiedBounds=proof.verifiedBounds;
-        candidate.glyphLocalBlackFloor=proof.blackFloor;
-        candidate.text.diagnosticReason=candidate.glyphLocalProofReason="current-intervening-glyphs";
+        candidate.text.diagnosticReason="current-intervening-glyphs";
         c=std::move(candidate);
         return true;
     }

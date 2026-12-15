@@ -110,6 +110,8 @@ public:
             auto result=key;
             if(m_cueRecovery.VerifyIntervening(source,result))
                 AttachCanonicalSubtitleContinuityInk(result,source);
+            result.analysisMs=std::chrono::duration<double,std::milli>(
+                std::chrono::steady_clock::now()-started).count();
             return result;
         }
         SubtitleBackedCueShadow::Result sample;

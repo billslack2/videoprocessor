@@ -673,6 +673,46 @@ namespace SubtitleBoxLookahead
         return result;
     }
 
+    // Both a full scan and a verified intervening cue must use this source's
+    // physical edges or its local glyph proof. Neither can borrow prior bars.
+    inline void CheckCurrentGlyphSupport(const AnalysisLumaSource& source,
+        SubtitleBoxObservation& result,bool sharedPictureAvailable,bool discardedBottomOnly)
+    {
+        const int nativeTolerance=(std::max)(1,source.height/180);
+        const bool currentPhysicalBars=!discardedBottomOnly && result.barAuthority && result.barEvidence.top>0 &&
+            result.barEvidence.bottom<source.height &&
+            std::abs(result.barEvidence.top-result.pictureTop)<=nativeTolerance &&
+            std::abs(result.barEvidence.bottom-result.pictureBottom)<=nativeTolerance;
+        const auto& box=result.text.bounds;
+        const bool insideAcceptedBar=sharedPictureAvailable &&
+            (box.bottom<=result.pictureTop || box.top>=result.pictureBottom);
+        const auto proof=currentPhysicalBars ? SubtitleLocalGlyphProof{} :
+            ProveCurrentSubtitleGlyphBacking(source,result.text,result.ink.get(),64000,
+                discardedBottomOnly,insideAcceptedBar);
+        result.glyphLocalProofReason=currentPhysicalBars ? "current-physical-source-support" : proof.reason;
+        result.glyphLocalMismatchX=proof.mismatchX;result.glyphLocalMismatchY=proof.mismatchY;
+        result.glyphLocalMismatchLuma=proof.mismatchLuma;
+        if(currentPhysicalBars || (proof.accepted &&
+            (!discardedBottomOnly || proof.verifiedBounds.top>=result.pictureBottom))) {
+            result.glyphLocalVerifiedBounds=currentPhysicalBars ? result.text.bounds : proof.verifiedBounds;
+            result.sharedNativePhysicalSupport=currentPhysicalBars;
+            result.glyphLocalBlackFloor=proof.blackFloor;
+            result.glyphSupportIdentity=result.identity;
+            result.glyphSupportPolicy=result.policyGeneration;result.glyphSupportContinuity=result.continuityGeneration;
+            result.glyphSupportTop=result.pictureTop;result.glyphSupportBottom=result.pictureBottom;
+            const bool fromTop=result.text.anchor.top+result.text.anchor.bottom<
+                result.pictureTop+result.pictureBottom;
+            result.glyphLocalTop=!currentPhysicalBars && fromTop;
+            result.glyphLocalBottom=!currentPhysicalBars && !fromTop;
+        } else {
+            // Preserve geometry and probe diagnostics, never present
+            // an unverified local capture as subtitle/cleanup pixels.
+            result.text.detected=false;
+            result.text.diagnosticReason=proof.accepted ?
+                "cue-not-in-discarded-bottom-strip" : proof.reason;
+        }
+    }
+
     inline SubtitleBoxObservation Measure(SubtitleBoxDetector& scanner,
         const AnalysisLumaSource& source, const ActivePictureEvidence& raw,
         const ActivePictureFrameIdentity& identity, bool discontinuity,
@@ -739,13 +779,8 @@ namespace SubtitleBoxLookahead
                 // shared planes or veto subtitle geometry when an edge is lost.
                 result.barEvidence=ExtractSubtitleBarEvidence(source);
                 result.barAuthority=result.barEvidence.available;
-                const int nativeTolerance=(std::max)(1,source.height/180);
                 const bool discardedBottomOnly = result.inspectionCandidateUsed &&
                     sharedPicture.inspectionCandidate.discardedBottomOnly;
-                const bool currentPhysicalBars=!discardedBottomOnly && result.barAuthority && result.barEvidence.top>0 &&
-                    result.barEvidence.bottom<source.height &&
-                    std::abs(result.barEvidence.top-result.pictureTop)<=nativeTolerance &&
-                    std::abs(result.barEvidence.bottom-result.pictureBottom)<=nativeTolerance;
                 if(!discardedBottomOnly)scanner.ResetForFreshFrame();
                 result.text=scanner.Analyze(source,discardedBottomOnly?0:result.pictureTop,result.pictureBottom,
                     identity.acceptedSequence,identity.viewportGeneration,discardedBottomOnly,sharedPictureAvailable);
@@ -756,34 +791,7 @@ namespace SubtitleBoxLookahead
                 result.sharedProbeAnchor=result.text.anchor;
                 result.sharedProbeReason=result.text.diagnosticReason;
                 if(result.text.detected && !result.text.held && !result.text.workLimit) {
-                    const auto& box=result.text.bounds;
-                    const bool insideAcceptedBar=sharedPictureAvailable &&
-                        (box.bottom<=scanBounds.top || box.top>=scanBounds.bottom);
-                    const auto proof=currentPhysicalBars ? SubtitleLocalGlyphProof{} :
-                        ProveCurrentSubtitleGlyphBacking(source,result.text,result.ink.get(),64000,
-                            discardedBottomOnly,insideAcceptedBar);
-                    result.glyphLocalProofReason=currentPhysicalBars ? "current-physical-source-support" : proof.reason;
-                    result.glyphLocalMismatchX=proof.mismatchX;result.glyphLocalMismatchY=proof.mismatchY;
-                    result.glyphLocalMismatchLuma=proof.mismatchLuma;
-                    if(currentPhysicalBars || (proof.accepted &&
-                        (!discardedBottomOnly || proof.verifiedBounds.top>=result.pictureBottom))) {
-                        result.glyphLocalVerifiedBounds=currentPhysicalBars ? result.text.bounds : proof.verifiedBounds;
-                        result.sharedNativePhysicalSupport=currentPhysicalBars;
-                        result.glyphLocalBlackFloor=proof.blackFloor;
-                        result.glyphSupportIdentity=identity;
-                        result.glyphSupportPolicy=policyGeneration;result.glyphSupportContinuity=continuityGeneration;
-                        result.glyphSupportTop=result.pictureTop;result.glyphSupportBottom=result.pictureBottom;
-                        const bool fromTop=result.text.anchor.top+result.text.anchor.bottom<
-                            result.pictureTop+result.pictureBottom;
-                        result.glyphLocalTop=!currentPhysicalBars && fromTop;
-                        result.glyphLocalBottom=!currentPhysicalBars && !fromTop;
-                    } else {
-                        // Preserve geometry and probe diagnostics, never present
-                        // an unverified local capture as subtitle/cleanup pixels.
-                        result.text.detected=false;
-                        result.text.diagnosticReason=proof.accepted ?
-                            "cue-not-in-discarded-bottom-strip" : proof.reason;
-                    }
+                    CheckCurrentGlyphSupport(source,result,sharedPictureAvailable,discardedBottomOnly);
                 }
             }
             measureClearance();
