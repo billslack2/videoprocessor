@@ -346,26 +346,29 @@ independently of skips, stale recovery and the asynchronous outward worker.
 
 ## Per-frame budget in the OSD
 
-**Frame avg (5s)** and **Frame max (5s)** summarize the last five seconds
-of matched Windows display events. For each frame VP measures elapsed work
-from the DXGI slot opening through the later of Present return and the
-matched present packet stop. It subtracts identified queue eligibility and
-deliberate handoff waits. Parallel work is counted only when it extends
-that interval. The GPU and CPU diagnostic rows can overlap this measurement.
+**Frame (5s)** shows average and maximum work in milliseconds and percent
+of one frame budget. The maximum and its percentage belong to the same
+frame. Both readings cover the last five seconds of matched display events.
+At 23.976 fps, 4.00 ms uses 9.6% of the 41.71 ms budget. Usage can exceed
+100%. Buffering may absorb an overrun, so check actual drops and repeats.
 
-Each frame uses its own output period. At 23.976 Hz a frame has 41.71 ms.
-A 4.00 ms frame uses 9.6% and leaves 37.71 ms of headroom. The average row
-averages each quantity across frames. The maximum row shows all three
-values for the single frame that took the longest. Usage can exceed 100%.
-Buffering may absorb an overrun, so check the actual drop and repeat counts.
+For flip presentations VP measures from the DXGI slot opening through the
+later of Present return and packet completion. It subtracts identified queue
+eligibility and deliberate handoff waits. A windowed composed copy has no
+waitable slot. VP uses the active draw time from the CPU diagnostic, plus
+submission through the end of the matched copy packet. This excludes any
+subsequent VSync wait inside Present and the desktop composition queue.
+The copy path uses the render budget, including for 24p on a 60 Hz desktop.
+The CPU and GPU diagnostic rows overlap this measurement.
 
 The observer log retains separate ten-second minima. Its flip margin
 includes queued frames and can exceed one period. It measures time from
 packet completion to the preceding screen event plus one output period.
 It does not measure per-frame capacity or the panel's response time.
 
-The OSD shows dashes without fresh matched evidence, including unmatched
-rates without Smooth Motion. A new output, gap or reset clears the window.
+The OSD shows dashes without fresh matched packet evidence. Flip timing
+requires matched rates or Smooth Motion. Copy timing never supplies flip
+minima or correction evidence. Output changes and trace resets clear the window.
 The observer calculates these statistics in the background as Windows
 delivers events in batches. They never control playback.
 

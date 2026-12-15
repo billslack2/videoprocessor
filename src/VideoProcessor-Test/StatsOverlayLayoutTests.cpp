@@ -355,10 +355,12 @@ public:
     }
 
     static void ObserveMargin(Meter& m, int64_t start, int64_t at, int64_t packet,
-        double cost, uint32_t mode=3, uint64_t epoch=2, bool matched=true, double hz=50)
+        double cost, uint32_t mode=3, uint64_t epoch=2, bool matched=true, double hz=50,
+        double drawMs=-1, double renderHz=0, int64_t blockedTicks=5)
     {
         auto f = Frame(start);
         f.hz = hz; f.perRefresh = matched; f.outputEpoch = epoch; f.slotWorkMs = cost;
+        f.drawWorkMs=drawMs; f.renderBudgetHz=renderHz; f.end=start+blockedTicks;
         auto e = Present(start, at);
         e.packetEnd = packet; e.mode = mode;
         m.ObserveEvent(e);  // batched delivery can precede Present return
@@ -476,7 +478,60 @@ public:
         Assert::AreEqual(16.0, h.peak.remainingMs, 0.000001);
     }
 
-    TEST_METHOD(FrameSummaryKeepsStableRowsAndHidesTheQueueCushion)
+    TEST_METHOD(WindowedCopyCountsWorkThroughPacketCompletionWithoutVsyncOrFlipCredit)
+    {
+        for (auto mode : {5u,6u}) {
+            Meter m;
+            ObserveMargin(m,1000,1400,1050,-1,mode,2,true,50,2,50,100);
+            ObserveMargin(m,1200,1600,1250,-1,mode,2,true,50,2,50,100);
+            ObserveMargin(m,1400,1800,1460,-1,mode,2,true,50,3,50,10);
+            const auto h=m.Headroom();
+            Assert::IsTrue(h.frameSamples==2 && !h.samples && !h.flipMs && !h.workMs);
+            Assert::AreEqual(8.0,h.average.usedMs,0.0001); // (2+5 and 3+6)
+            Assert::AreEqual(40.0,h.average.usedPercent,0.0001);
+            Assert::AreEqual(9.0,h.peak.usedMs,0.0001);
+            Assert::IsTrue(m.Snapshot().intervals==2 && !m.Snapshot().held && !m.LatestDelay().flipChange);
+            ObserveMargin(m,1600,2000,1650,4,3);
+            Assert::IsTrue(!m.Headroom().frameSamples);
+            ObserveMargin(m,1800,2200,1805,4,3);
+            Assert::AreEqual(4.0,m.Headroom().peak.usedMs,0.0001);
+            ObserveMargin(m,2000,2400,2050,-1,mode,2,true,50,2,50);
+            Assert::IsTrue(!m.Headroom().frameSamples && !m.LatestDelay().flipChange);
+        }
+    }
+
+    TEST_METHOD(WindowedFilmUsesDrawBudgetAndPreservesUnmatchedCadenceCounters)
+    {
+        Meter m;
+        for (int n=0;n<=121;++n) {
+            const int start=1000+n*417;
+            ObserveMargin(m,start,start+350,start+30,-1,5,2,false,60,n==1?42:1,24,100);
+            if (n==120) Assert::AreEqual(45.0,m.Headroom().peak.usedMs,0.0001);
+        }
+        const auto h=m.Headroom();
+        Assert::IsTrue(h.frameSamples==120 && !h.samples);
+        Assert::AreEqual(4.0,h.peak.usedMs,0.0001);
+        Assert::AreEqual(9.6,h.peak.usedPercent,0.0001);
+        const auto counts=m.Snapshot();
+        Assert::IsTrue(counts.displayed==122 && counts.gaps==121 && !counts.intervals && !counts.held);
+        m.ReportGap();
+        Assert::IsTrue(!m.Headroom().frameSamples);
+    }
+
+    TEST_METHOD(WindowedCopyDropsStaleAndUnprovenReadings)
+    {
+        for (int n=0;n<8;++n) {
+            Meter m;
+            ObserveMargin(m,1000,1400,1050,-1,5,2,true,50,2,50);
+            ObserveMargin(m,1200,1600,1250,-1,5,2,true,50,2,50);
+            Assert::IsTrue(m.Headroom().frameSamples==1);
+            ObserveMargin(m,1400,n==0?0:1800,n==1?0:n==2?1401:n==3?1801:1450,
+                -1,5,n==4?3:2,true,50,n==5?-1:2,n==6?0:n==7?24:50);
+            Assert::IsTrue(!m.Headroom().frameSamples);
+        }
+    }
+
+    TEST_METHOD(FrameSummaryFitsOneStableRowInBothViews)
     {
         auto s=Example(true); s.renderLoadKnown=true;
         Graphics g;
@@ -484,30 +539,36 @@ public:
         const auto height=StatsOverlayLayout::Height(rows());
         s.headroom.flipMs=119; s.headroom.samples=240;
         s.displayCounters.fresh=true;
-        Assert::IsTrue(Find(rows(),L"Frame avg (5s):").value==L"---"); // V4 only
+        Assert::IsTrue(Find(rows(),L"Frame (5s):").value==L"---"); // V4 only
         s.headroom.frameSamples=120;
         s.headroom.average={4,9.59,37.708};
         s.headroom.peak={43.71,104.8,-2};
         s.displayCounters.fresh=false;
-        Assert::IsTrue(Find(rows(),L"Frame max (5s):").value==L"---");
+        Assert::IsTrue(Find(rows(),L"Frame (5s):").value==L"---");
         s.displayCounters.fresh=true;
         s.playbackPhase=OsdPlaybackSession::Phase::WarmingUp;
-        Assert::IsTrue(Find(rows(),L"Frame avg (5s):").value==L"warming...");
+        Assert::IsTrue(Find(rows(),L"Frame (5s):").value==L"warming...");
         s.playbackPhase=OsdPlaybackSession::Phase::Counting;
-        const auto layout=rows();
-        const auto& avg=Find(layout,L"Frame avg (5s):");
-        const auto& peak=Find(layout,L"Frame max (5s):");
-        Assert::IsTrue(avg.value==L"4.00 ms (9.6%)  37.71 ms headroom" && !avg.wrap);
-        Assert::IsTrue(peak.value==L"43.71 ms (104.8%)  2.00 ms over" && !peak.wrap);
         const int available=StatsOverlayLayout::Width-StatsOverlayLayout::Padding-StatsOverlayLayout::ValueX(g.dc);
-        for (const auto* row : {&avg,&peak})
-            Assert::IsTrue(StatsOverlayLayout::FitText(g.dc,row->value,available)==row->value);
-        Assert::AreEqual(height,StatsOverlayLayout::Height(layout));
-        VerifyNative(s);
+        for (bool windowed : {false,true}) {
+            if (windowed) {
+                s.surfaceMode=L"Windowed / LG HDR QHD";
+                s.headroom.samples=0;
+            }
+            const auto layout=rows();
+            const auto& row=Find(layout,L"Frame (5s):");
+            Assert::IsTrue(row.value==L"avg 4.00 ms (9.6%)  max 43.71 ms (104.8%)" && !row.wrap);
+            Assert::IsTrue(StatsOverlayLayout::FitText(g.dc,row.value,available)==row.value);
+            Assert::AreEqual(height,StatsOverlayLayout::Height(layout));
+            VerifyNative(s);
+        }
+        s.headroom.average={41.78,100.2,-0.07};
+        const auto wide=Find(rows(),L"Frame (5s):").value;
+        Assert::IsTrue(StatsOverlayLayout::FitText(g.dc,wide,available)==wide);
         s.headroom.peak={12345.67,123456.7,-12345.67};
         Assert::AreEqual(height,StatsOverlayLayout::Height(rows()));
         s.isAlphaRenderer=false;
-        for (const auto& r : rows()) Assert::IsFalse(r.label==L"Frame avg (5s):" || r.label==L"Frame max (5s):");
+        for (const auto& r : rows()) Assert::IsFalse(r.label==L"Frame (5s):");
     }
 
     TEST_METHOD(DisplayDelayRejectsEveryStaleOutputAndKeepsConsumerAgeLimits)

@@ -66,6 +66,7 @@ struct OutputIntent
     bool plannedRepeat = false;
     size_t settledReserve = 0; // zero for ineligible submissions
     double slotWorkMs = -1; // qualified work through swap return, less intentional waits
+    double drawWorkMs = -1, renderBudgetHz = 0; // active work before submission, for composed copies
 };
 
 inline DisplayDelay MeasureDelay(const OutputIntent& i, int64_t screen, int64_t hz, uint32_t mode)
@@ -86,15 +87,20 @@ inline DisplayDelay MeasureDelay(const OutputIntent& i, int64_t screen, int64_t 
         toSubmit + (screen - i.start) * 1000.0 / hz, mode};
 }
 
-// Worker-only. One sample per matched presentation, including any refresh
-// that ran late. The previous display event anchors the expected refresh.
-// Measuring from this frame's eventual display would hide a missed refresh.
+inline bool ComposedCopy(uint32_t mode)
+{
+    return mode == 5 || mode == 6; // PresentMon Composed_Copy_GPU_GDI / CPU_GDI
+}
+
+// Worker-only. One sample per matched presentation. Only flip margins
+// use the previous display event as the expected refresh anchor.
 class HeadroomWindow
 {
     struct Point { int64_t at; double used, period, flip; };
     std::array<Point, 5120> points{}; // 10 s at the maximum supported 500 Hz
     size_t first = 0, count = 0;
     int64_t ticksPerSecond = 0;
+    bool copyPath = false;
 
 public:
     void Clear() { first = count = 0; }
@@ -104,24 +110,30 @@ public:
     {
         const auto at = static_cast<int64_t>(e.screen);
         const auto packet = static_cast<int64_t>(e.packetEnd);
+        const bool copy = ComposedCopy(e.mode);
+        const double hz = copy ? i.renderBudgetHz : i.hz;
+        const double work = copy ? i.drawWorkMs : i.slotWorkMs;
         if (frequency <= 0 || priorScreen <= 0 || at <= priorScreen ||
-            !(i.hz >= 10 && i.hz <= 500) || !(i.slotWorkMs >= 0) ||
-            !std::isfinite(i.slotWorkMs) || !e.packetEnd || packet < static_cast<int64_t>(e.start) ||
+            !(hz >= 10 && hz <= 500) || !(work >= 0) || !std::isfinite(work) ||
+            !e.packetEnd || packet < static_cast<int64_t>(e.start) ||
             packet > at || at - packet > frequency) {
             Clear();
             return;
         }
-        const double period = 1000.0 / i.hz;
-        // Work already includes the CPU Present call. Only the tail of an
-        // overlapping packet can extend it. Flip includes queued frames and
-        // uses packet completion even when Present blocks beyond the refresh.
-        const double tail = packet > i.end ? (packet - i.end) * 1000.0 / frequency : 0;
-        const double used = i.slotWorkMs + tail;
-        if (frequency != ticksPerSecond) {
+        const double period = 1000.0 / hz;
+        // A composed copy has no waitable flip slot. Start with the same
+        // active draw as the CPU diagnostic and extend it from submission
+        // to packet completion. Present can block beyond that for VSync.
+        // Flip work already includes Present, so only add its uncovered tail.
+        const auto covered = copy ? i.start : i.end;
+        const double tail = packet > covered ? (packet - covered) * 1000.0 / frequency : 0;
+        const double used = work + tail;
+        if (frequency != ticksPerSecond || copy != copyPath) {
             Clear();
             ticksPerSecond = frequency;
+            copyPath = copy;
         }
-        const double flip = period + (priorScreen - packet) * 1000.0 / frequency;
+        const double flip = copy ? 0 : period + (priorScreen - packet) * 1000.0 / frequency;
         while (count && (count == points.size() ||
                 (at - points[first].at) / frequency >= 10)) {
             first = (first + 1) % points.size();
@@ -141,8 +153,12 @@ public:
         for (size_t n = 0; n < count; ++n) {
             const auto& p = points[(first+n) % points.size()];
             const double remaining = p.period - p.used;
-            if (!n || remaining < result.workMs) result.workMs = remaining;
-            if (!n || p.flip < result.flipMs) result.flipMs = p.flip;
+            // The legacy minima require real flip evidence.
+            if (!copyPath) {
+                if (!n || remaining < result.workMs) result.workMs = remaining;
+                if (!n || p.flip < result.flipMs) result.flipMs = p.flip;
+                ++result.samples;
+            }
             if ((newest - p.at) / ticksPerSecond >= 5) continue;
 
             // Keep cost, utilization and signed margin paired. Never combine
@@ -158,7 +174,6 @@ public:
         average.usedMs /= result.frameSamples;
         average.usedPercent /= result.frameSamples;
         average.remainingMs /= result.frameSamples;
-        result.samples = static_cast<uint32_t>(count);
         return result;
     }
 };
@@ -255,13 +270,16 @@ class Meter
         const bool sameOutput = i.swapchain == previous.swapchain &&
             i.threadId == previous.threadId && i.generation == previous.generation &&
             i.outputEpoch == previous.outputEpoch && i.viewport == previous.viewport;
-        const bool continuous = screen && sameOutput && i.revision == previous.revision &&
-            i.perRefresh && previous.perRefresh && at > screen &&
+        const bool sameStream = screen && sameOutput && i.revision == previous.revision && at > screen &&
             // The measured rate can move slightly between publications.
             PresentationConfig::MatchedSourceRate(previous.hz, i.hz) &&
             frequency > 0 && at - screen <= frequency / 4;
-        // PresentMon flip paths: legacy, independent, composed and
-        // hardware-composed independent. Copy paths do not supply proof.
+        const bool continuous = sameStream && i.perRefresh && previous.perRefresh;
+        // Per-draw work remains measurable for 24p in a 60 Hz desktop window.
+        // It supplies no evidence about flip transitions or held refreshes.
+        const bool copyWork = sameStream && mode == e.mode && ComposedCopy(mode) &&
+            PresentationConfig::MatchedSourceRate(previous.renderBudgetHz, i.renderBudgetHz);
+        // PresentMon flip paths: legacy, independent, composed and hardware-composed independent.
         const auto flip = [](uint32_t m) { return m==1 || m==3 || m==4 || m==8; };
         const bool switched = continuous && mode != e.mode && flip(mode) && flip(e.mode);
         if (screen && (!sameOutput || mode != e.mode)) Gap();
@@ -276,8 +294,11 @@ class Meter
                 ++totals.intervals;
                 totals.held += static_cast<uint64_t>(nearest) - 1;
             } else Gap();
-        } else if (screen && (!previous.perRefresh || !i.perRefresh)) Gap();
-        if (screen && continuous && mode == e.mode && flip(mode))
+        } else if (screen && (!previous.perRefresh || !i.perRefresh)) {
+            if (copyWork) ++totals.gaps; // still no cadence evidence across unmatched rates
+            else Gap();
+        }
+        if (screen && (copyWork || (continuous && mode == e.mode && flip(mode))))
             headroom.Record(i, e, screen, frequency);
         else
             headroom.Clear();

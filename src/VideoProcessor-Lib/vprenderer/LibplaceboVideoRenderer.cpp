@@ -22418,8 +22418,15 @@ releaseDriftBaseRetention =
                 !videoFrame.IsSourceDiscontinuity() && state.displayMode && !state.displayMode->IsInterlaced() &&
                 (!flipQueue.Bypassed() || flipQueue.TimedOut()) &&
                 !cadencePendingActionId && StableFlipOutput();
+            // Include live analysis/upload/preparation before the GPU render call.
+            // Charge preview only once when this source produces multiple outputs.
+            const double beforeRenderMs=repeatedTemporalOutput?0:preRenderTimings.activeMs+preRenderTimings.renderLockWaitMs;
+            const double activeSubmissionMs=beforeRenderMs+livePreparationMs+renderMs;
+            const double scheduledOutputHz=temporalRenderer.ScheduledOutputRateHz();
+            const double renderBudgetHz=OsdTimingPolicy::RenderBudgetRate(
+                captureRateHz,nominalSourceRateHz,scheduledOutputHz);
             const AlphaDxgiPresentationSample sample = ObservePresent(record, sourceRepeat, stages,
-                captureRateHz, cadenceRepeat, settled ? desiredQueueDepth : 0);
+                captureRateHz, cadenceRepeat, settled ? desiredQueueDepth : 0, activeSubmissionMs, renderBudgetHz);
             earlyReserve.Surface(FlipOutput(desiredQueueDepth),submittedWidth,submittedHeight,
                 record.swapEndQpc,sample.qpcFrequency);
             const auto ticket = liveStartCutoff.load(std::memory_order_acquire);
@@ -22460,9 +22467,6 @@ releaseDriftBaseRetention =
 			const AlphaPresentationSnapshot presentationSnapshot =
 				presentationTelemetry.Snapshot();
             const uint64_t correlationNow=GetTickCount64();
-            // Include live analysis/upload/preparation before the GPU render call.
-            // Charge preview only once when this source produces multiple outputs.
-            const double beforeRenderMs=repeatedTemporalOutput?0:preRenderTimings.activeMs+preRenderTimings.renderLockWaitMs;
             if (outputTraceEnabled || incidentTraceEnabled) {
                 OutputCorrelationTrace::Record trace{};
                 trace.present=record;
@@ -22609,7 +22613,7 @@ releaseDriftBaseRetention =
                 observed.cueStatus=subtitleBoxResult.detected && !subtitleBoxResult.confirmationPending && !subtitleBoxResult.held?1:
                     currentNoCaptionConfirmed?2:0;
                 observed.cueDecision=temporalRenderer.CompleteCompositionSelected()?temporalRenderer.CueBoundaryDecisionName():"not-complete-path";
-                observed.activeMs=beforeRenderMs+livePreparationMs+renderMs;
+                observed.activeMs=activeSubmissionMs;
                 observed.preRenderMs=repeatedTemporalOutput?0:preRenderTimings.activeMs;
                 observed.renderLockWaitMs=repeatedTemporalOutput?0:preRenderTimings.renderLockWaitMs;
                 observed.preparationMs=livePreparationMs;observed.renderMs=renderMs;observed.swapMs=swapBlockMs;
@@ -22649,13 +22653,12 @@ releaseDriftBaseRetention =
             processingPerformance.RecordDraw({frameGeneration,pictureProcessingEpoch,
                 static_cast<uint64_t>(sourceSubtitleMode) | (temporalRenderer.Mixing()?uint64_t(1)<<32:0) |
                 (temporalRenderer.NativeCompositionRequired()?uint64_t(1)<<33:0)},correlationNow,
-                repeatedTemporalOutput || cadenceRepeat,beforeRenderMs+livePreparationMs+renderMs);
+                repeatedTemporalOutput || cadenceRepeat,activeSubmissionMs);
             analysisWorkBudget.ObserveSubmission(frameGeneration*1315423911ULL+viewportRequestSerial,
                 record.submitQpc, swapEndQpc, qpcFrequency.QuadPart, captureRateHz,
                 renderLoadDisplayRefreshHz.load(std::memory_order_acquire),
                 preRenderTimings.renderLockWaitMs+livePreparationMs+renderMs);
             analysisPerformance.preparation.Add(livePreparationMs);
-            const double activeSubmissionMs=beforeRenderMs+livePreparationMs+renderMs;
             analysisPerformance.Submission(activeSubmissionMs,
                 renderMs,swapBlockMs,captureRateHz,sample.expectedDisplayHz);
             if (traceActiveOverrun)
@@ -23003,9 +23006,6 @@ releaseDriftBaseRetention =
 			const bool framePeriodFromRenderCadence = budgetRateHz > 0.0;
 			resetObservation.framePeriodMs = framePeriodFromRenderCadence ?
 				1000.0 / budgetRateHz : 0.0;
-            const double scheduledOutputHz=temporalRenderer.ScheduledOutputRateHz();
-            const double renderBudgetHz=OsdTimingPolicy::RenderBudgetRate(
-                captureRateHz,nominalSourceRateHz,scheduledOutputHz);
             const double renderLoadFramePeriodMs=renderBudgetHz>0.0?1000.0/renderBudgetHz:0.0;
 			// Every successfully submitted frame enters the render-load window
 			// here, which is what makes the OSD peak trustworthy: the telemetry
@@ -23267,7 +23267,7 @@ releaseDriftBaseRetention =
 
     AlphaDxgiPresentationSample ObservePresent(AlphaPresentationRecord& record, SourceRepeatKind outputKind,
         const AlphaRecoveryHistory::Stages& stages = {}, double sourceHz = 0, bool plannedRepeat = false,
-        size_t settledReserve = 0)
+        size_t settledReserve = 0, double drawWorkMs = -1, double renderBudgetHz = 0)
     {
         const int64_t submittedAtNs = SteadyClockNowNs();
         // Both presenters reach this point only after a successful submission.
@@ -23381,7 +23381,8 @@ releaseDriftBaseRetention =
             record.selectedSourceSequence, startupReadinessRevision.load(std::memory_order_acquire),
             record.selectedCaptureTimestamp, previousCaptureClock, plannedRepeat,
             matchedCapture ? settledReserve : 0,
-            record.temporalActive || matchedCapture ? slotWorkMs : -1.0});
+            record.temporalActive || matchedCapture ? slotWorkMs : -1.0,
+            drawWorkMs, renderBudgetHz});
         {
             // FinishPacing can move ReadyAt past the actual waitable wake.
             // Only an unmodified, successful wait can supply phase.
