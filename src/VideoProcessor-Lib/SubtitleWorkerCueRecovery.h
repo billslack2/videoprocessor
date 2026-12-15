@@ -33,6 +33,34 @@ public:
         m_valid=strong;
         if(strong){m_reference=c;m_last=id;}
     }
+    // A skipped input may only confirm the immediately preceding full scan.
+    // Never advance the reference, carry cleanup proof, or infer absence here.
+    bool VerifyIntervening(const AnalysisLumaSource& source,SubtitleBoxObservation& c) const {
+        const auto& a=m_reference.identity;const auto& b=c.identity;
+        if(!m_valid || !c.cadenceSkipped || c.discontinuity || c.analysisStride!=2 ||
+            m_reference.analysisStride!=2 || b.acceptedSequence!=a.acceptedSequence+1 ||
+            b.sourceFrameNumber!=a.sourceFrameNumber+1 || b.captureTimestamp<=a.captureTimestamp ||
+            c.policyGeneration!=m_reference.policyGeneration || c.continuityGeneration!=m_reference.continuityGeneration ||
+            c.optimizationMode!=m_reference.optimizationMode || !c.sharedPicture.Matches(m_reference.sharedPicture) ||
+            !c.sharedPicture.AvailableFor(b,c.width,c.height) || !SubtitleBoxLookahead::BindNativeGeometryHint(c) ||
+            !SubtitleBoxLookahead::SameContext(m_reference,c) || !m_reference.text.sourcePanel.Valid() ||
+            m_reference.text.lineCount<1 || m_reference.text.lineCount>3 || !source.IsValid())return false;
+        if(source.generation!=b.sourceFormatGeneration && source.generation!=b.transportGeneration)return false;
+        auto candidate=c;
+        candidate.ink=m_reference.ink; // Palette and grid only. Verify rebuilds every sampled mask.
+        candidate.cadenceSkipped=false;candidate.interveningGlyphs=true;
+        candidate.text.nearBarEligibilityMeasured=m_reference.text.nearBarEligibilityMeasured;
+        candidate.text.nearBarEligible=m_reference.text.nearBarEligible;
+        if(!Verify(source,candidate,true))return false;
+        const auto proof=ProveCurrentSubtitleGlyphBacking(source,candidate.text,candidate.ink.get());
+        if(!proof.accepted)return false;
+        candidate.analyzed=true;
+        candidate.glyphLocalVerifiedBounds=proof.verifiedBounds;
+        candidate.glyphLocalBlackFloor=proof.blackFloor;
+        candidate.text.diagnosticReason=candidate.glyphLocalProofReason="current-intervening-glyphs";
+        c=std::move(candidate);
+        return true;
+    }
 private:
     bool NarrowerSameRows(const SubtitleBoxObservation& c) const {
         const auto& current=c.text.bounds;
@@ -53,7 +81,7 @@ private:
         }
         return true;
     }
-    bool Verify(const AnalysisLumaSource& source,SubtitleBoxObservation& c) const {
+    bool Verify(const AnalysisLumaSource& source,SubtitleBoxObservation& c,bool intervening=false) const {
         const auto& prior=m_reference.text;
         const auto& old=*m_reference.ink;
         const auto& cur=*c.ink;
@@ -68,6 +96,12 @@ private:
         auto roi=m_reference.glyphLocalVerifiedBounds;const auto& panel=prior.sourcePanel;
         if(panel.Valid())roi={(std::min)(roi.left,panel.left),(std::min)(roi.top,panel.top),
             (std::max)(roi.right,panel.right),(std::max)(roi.bottom,panel.bottom)};
+        if(intervening) {
+            // Include native capture fringes and a one-cell guard around the panel.
+            const int guard=2*cur.step;
+            roi.left=(std::max)(0,roi.left-guard);roi.right=(std::min)(c.width,roi.right+guard);
+            roi.top=(std::max)(0,roi.top-guard);roi.bottom=(std::min)(c.height,roi.bottom+guard);
+        }
         if(!source.IsValid() || source.width!=c.width || source.height!=c.height ||
             !roi.Valid() || roi.left<0 || roi.top<0 || roi.right>c.width || roi.bottom>c.height ||
             !SubtitleCueContinuation::Contains(roi,prior.capturePanel))return false;
@@ -84,6 +118,12 @@ private:
         const auto last=std::lower_bound(first,cur.sourceRows.end(),roi.bottom);
         if(right<=left || right>cur.width || first==last || uint64_t(right-left)*(last-first)>65536)return false;
         auto ink=std::make_shared<SubtitleInkSnapshot>(cur);
+        if(intervening) {
+            ink->rawTopEnd=0;ink->rawBottomStart=cur.height;
+            std::fill(ink->rawInk.begin(),ink->rawInk.end(),0);
+            std::fill(ink->ownedInk.begin(),ink->ownedInk.end(),0);
+            std::fill(ink->blackBacking.begin(),ink->blackBacking.end(),0);
+        }
         std::array<AnalysisLumaSample,960> row;
         unsigned expected[4]{},darkNow[4]{},addedOutside=0;
         int blackFloor=1024;

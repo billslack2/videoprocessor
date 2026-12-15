@@ -126,6 +126,7 @@ struct SubtitleBoxObservation
     int optimizationMode=0;
     unsigned analysisStride=1;
     bool cadenceSkipped=false;
+    bool interveningGlyphs=false; // Current placement only, never an independent lookahead vote.
     SubtitleScriptHint scriptHint=SubtitleScriptHint::Latin;
     ActivePictureFrameIdentity identity;
     SubtitleBoxResult text;
@@ -1847,7 +1848,8 @@ namespace SubtitleBoxLookahead
     // still count as two observations; a skipped frame never adds a vote.
     inline bool NextIndependentAnalysis(const SubtitleBoxObservation& previous,
         const SubtitleBoxObservation& next) {
-        return (previous.analysisStride==1 || previous.analysisStride==2) &&
+        return !previous.interveningGlyphs && !next.interveningGlyphs &&
+            (previous.analysisStride==1 || previous.analysisStride==2) &&
             previous.analysisStride==next.analysisStride &&
             next.identity.acceptedSequence>previous.identity.acceptedSequence &&
             next.identity.acceptedSequence-previous.identity.acceptedSequence==previous.analysisStride;
@@ -2653,8 +2655,8 @@ namespace SubtitleBoxLookahead
                 stopReason = "not-owned-or-wrong-epoch";
                 break;
             }
-            if(current.cadenceSkipped && current.analysisStride==2 && ready &&
-                !current.analyzed && !current.discontinuity &&
+            if(((current.cadenceSkipped && !current.analyzed) || current.interveningGlyphs) && current.analysisStride==2 && ready &&
+                !current.discontinuity &&
                 independent[ready-1].analysisStride==2 &&
                 current.identity.transportGeneration==independent[ready-1].identity.transportGeneration &&
                 current.identity.sourceFormatGeneration==independent[ready-1].identity.sourceFormatGeneration &&

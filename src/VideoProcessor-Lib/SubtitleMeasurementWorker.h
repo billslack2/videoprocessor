@@ -106,6 +106,12 @@ public:
         const SubtitleBarTrackingReference& prior,double fps,
         const ActivePictureEvidence& nativeEvidence = {}, bool preparePublishedCaption = false) {
         const auto started=std::chrono::steady_clock::now();
+        if(key.cadenceSkipped) {
+            auto result=key;
+            if(m_cueRecovery.VerifyIntervening(source,result))
+                AttachCanonicalSubtitleContinuityInk(result,source);
+            return result;
+        }
         SubtitleBackedCueShadow::Result sample;
         if(m_shadowEnabled) {
             try {sample=m_shadow.Observe(source,key);} catch(...) {m_shadow.Reset();}
@@ -560,7 +566,7 @@ public:
     // Called only for the currently consumed cue. Never wait on the worker;
     // the bounded mailbox is drained and its prior references destroyed there.
     void PublishBackedShadowSeed(const SubtitleBoxPreview& preview,const SubtitleBoxResult& accepted) {
-        if(!BackedShadowEnabled())return;
+        if(!BackedShadowEnabled() || preview.current.interveningGlyphs)return;
         SubtitleBackedCueShadow::Seed seed;
         if(!SubtitleBackedCueShadow::ExtractAccepted(preview,accepted,seed)) {
             m_shadowEpoch.fetch_add(1,std::memory_order_relaxed);m_shadowLastCue=0;return;
@@ -719,6 +725,20 @@ public:
             if(SameKey(ready,requestKey) &&
                 SubtitleBoxLookahead::CanRebindIndependentMeasurement(ready,requestKey.continuityGeneration))
                 return duplicate("ready");
+        // Cadence checks cannot evict real scans. Only enqueue one if the
+        // preceding source is a backed caption or its scan is still in flight.
+        if(requestKey.cadenceSkipped) {
+            if(m_pending.size()>=PendingCapacity)return;
+            const auto precedes=[&](const SubtitleBoxObservation& o) {
+                return o.identity.transportGeneration==requestKey.identity.transportGeneration &&
+                    o.identity.acceptedSequence+1==requestKey.identity.acceptedSequence;
+            };
+            if(!(m_active && precedes(m_activeKey)) &&
+                !std::any_of(m_pending.begin(),m_pending.end(),[&](const Job& j){return precedes(j.key);}) &&
+                !std::any_of(m_ready.begin(),m_ready.end(),[&](const auto& o){
+                    return precedes(o) && o.text.sourcePanel.Valid() && SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(o);
+                }))return;
+        }
         if(m_pending.size()>=PendingCapacity) {
             // Keep the nearest accepted source. A new current-frame request may
             // replace the farthest future; a later future cannot evict the head.
@@ -976,7 +996,7 @@ private:
             Trace(job.key,"worker-start");
             const auto workStart=std::chrono::steady_clock::now();
             const auto shadowRunEpoch=m_shadowEpoch.load(std::memory_order_relaxed);
-            if(BackedShadowEnabled()) {
+            if(!job.key.cadenceSkipped && BackedShadowEnabled()) {
                 SubtitleBackedCueShadow::Seed seed;bool haveSeed=false;uint64_t seedEpoch=0;
                 {
                     std::unique_lock<std::mutex> lock(m_shadowMutex,std::try_to_lock);
@@ -989,7 +1009,7 @@ private:
             }
             const double waited=std::chrono::duration<double,std::milli>(workStart-job.queued).count();
             SubtitleBoxObservation result=job.key;
-            try {result=job.work(scanner,previous);previous=SubtitleBoxLookahead::AdvanceBarTrackingReference(result);} catch(...) {result.analyzed=false;}
+            try {result=job.work(scanner,previous);if(!job.key.cadenceSkipped)previous=SubtitleBoxLookahead::AdvanceBarTrackingReference(result);} catch(...) {result.analyzed=false;}
             const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-workStart).count();
             const auto detector=scanner.TakeDetectorDiagnostics();
             const auto regroup=scanner.TakeRegroupDiagnostics();
@@ -1052,8 +1072,8 @@ private:
                 m_diagnostics.jobElapsedMs+=ms;
                 m_diagnostics.jobPeakMs=(std::max)(m_diagnostics.jobPeakMs,ms);
                 m_diagnostics.queueWaitMs+=waited;m_diagnostics.queueWaitPeakMs=(std::max)(m_diagnostics.queueWaitPeakMs,waited);
-                if(!result.analyzed)++m_diagnostics.failed;
-                else if(result.analysisRefresh){++m_diagnostics.refreshes;m_diagnostics.refreshMs+=ms;m_diagnostics.refreshPeakMs=(std::max)(m_diagnostics.refreshPeakMs,ms);}
+                if(!result.analyzed && !job.key.cadenceSkipped)++m_diagnostics.failed;
+                else if(result.analysisRefresh || job.key.cadenceSkipped){++m_diagnostics.refreshes;m_diagnostics.refreshMs+=ms;m_diagnostics.refreshPeakMs=(std::max)(m_diagnostics.refreshPeakMs,ms);}
                 else {++m_diagnostics.fullScans;m_diagnostics.fullMs+=ms;m_diagnostics.fullPeakMs=(std::max)(m_diagnostics.fullPeakMs,ms);}
                 m_active=false;
                 if(!m_stopping) {

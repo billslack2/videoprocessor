@@ -10546,9 +10546,9 @@ struct LibplaceboVideoRenderer::Impl
         const int stride = fps > 30.0 ? 2 : 1;
         if (subtitleAnalysisStride != stride) {
             subtitleAnalysisStride = stride;
-            DebugLog::Log("VP subtitle analysis cadence: input_hz=%.6f input_stride=%d output_repeats=read_only skipped=unknown", fps, stride);
+            DebugLog::Log("VP subtitle analysis cadence: input_hz=%.6f input_stride=%d output_repeats=read_only intervening=verify-current-backed-cue", fps, stride);
         }
-        if (!allowSubmit || key.cadenceSkipped) {
+        if (!allowSubmit || (key.cadenceSkipped && (key.discontinuity || !key.sharedPicture.AvailableFor(key.identity,key.width,key.height)))) {
             if (key.cadenceSkipped) trace(SubtitleTraceVisit::CadenceSkip, "schedule", "cadence-skip");
             else trace(SubtitleTraceVisit::ReadOnly, "schedule", "read-only-repeat");
             key.text.diagnosticReason = "input-cadence-not-analyzed";
