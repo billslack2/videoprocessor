@@ -1,9 +1,11 @@
 #pragma once
+#include <AnalysisFrame.h>
 #include <SubtitleBoxLookahead.h>
 #include <SubtitleBackedCueShadow.h>
 #include <SubtitleBackingPaddingEstimate.h>
 #include <SubtitleContinuitySampling.h>
 #include <SubtitleWorkerCueRecovery.h>
+#include <SubtitleWorkerPresentation.h>
 #include <AnalysisDiagnosticHooks.h>
 #include <DebugLog.h>
 #include <SubtitleStrokeTrial.h>
@@ -79,6 +81,7 @@ public:
         m_detailedDiagnostics=enabled;
         m_scanner.SetDetailedDiagnostics(enabled);
     }
+    void SetVerifiedReuseForTesting(bool enabled) { m_scanner.SetVerifiedReuseForTesting(enabled); }
     SubtitleBoxDetector::Diagnostics TakeDetectorDiagnostics() {return m_scanner.TakeDiagnostics();}
     struct ShadowDiagnostics {
         uint64_t checks=0,matches=0,changed=0,unknown=0,samples=0,seedBuilds=0,seedFailures=0,maxSeedGap=0;
@@ -91,6 +94,7 @@ public:
         ++m_shadowDiagnostics.seedBuilds;
         if(m_displayedEnabled && !seed.recovered)m_displayed.Learn(seed);
         if(m_strokeEnabled){m_stroke.Learn(seed);m_shadowEpoch=epoch;return;}
+        if(!m_shadowEnabled){m_shadowEpoch=epoch;return;}
         try {if(!m_shadow.SetSeed(std::move(seed)))++m_shadowDiagnostics.seedFailures;}
         catch(...) {m_shadow.Reset();++m_shadowDiagnostics.seedFailures;}
         const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
@@ -101,6 +105,33 @@ public:
     void EnableDisplayedRecovery(bool enable){m_displayedEnabled=enable;}
     void EnableStrokeTrial(bool enabled){m_strokeEnabled=enabled;}
     void EnableShadow(bool enabled){m_shadowEnabled=enabled;}
+    // Prepared inputs are tagged with the format generation. Validate it
+    // before binding the continuation verifier to the transport generation.
+    template<class Publish>
+    SubtitleBoxObservation MeasureForPresentation(const AnalysisLumaSource& source,
+        const SubtitleBoxObservation& key,const SubtitleBarTrackingReference& prior,double fps,
+        const ActivePictureEvidence& nativeEvidence,bool preparePublishedCaption,Publish publish) {
+        const bool eligible=key.sharedPicture.required && source.IsValid() &&
+            source.width==key.width && source.height==key.height &&
+            key.identity.transportGeneration && key.identity.sourceFormatGeneration &&
+            (source.generation==key.identity.sourceFormatGeneration || source.generation==key.identity.transportGeneration);
+        auto native=source;
+        native.generation=key.identity.transportGeneration;
+        const double frameMs=std::isfinite(fps) && fps>0?1000.0/fps:0;
+        if(!eligible)m_presentation.reset();
+        else try {
+            if(!m_presentation)m_presentation=std::make_unique<SubtitleWorkerPresentation>();
+            if(auto proof=m_presentation->Before(native,key,frameMs))publish(std::move(proof));
+        } catch(...) {m_presentation.reset();}
+        auto result=Measure(source,key,prior,fps,nativeEvidence,preparePublishedCaption);
+        if(m_presentation)try {
+            m_presentation->After(native,result,frameMs);
+        } catch(...) {
+            result.workerContinuation.reset();result.workerHasReference=false;
+            result.workerSeedReason="worker-proof-failed";m_presentation.reset();
+        }
+        return result;
+    }
     RegroupDiagnostics TakeRegroupDiagnostics() {auto out=m_regroupDiagnostics;m_regroupDiagnostics={};return out;}
     SubtitleBoxObservation Measure(const AnalysisLumaSource& source,const SubtitleBoxObservation& key,
         const SubtitleBarTrackingReference& prior,double fps,
@@ -490,6 +521,7 @@ public:
         if(m_strokeEnabled)m_stroke.Compare(source,result);
         m_cueRecovery.Apply(source,result,fps);
         if(m_displayedEnabled && m_displayed.Apply(source,result,fps)) {
+            m_cueRecovery.SetInterveningReference(result);
             DEBUGLOG_ENHANCED("VP displayed subtitle recovery: generation=%llu source=%llu current_rows=%d",result.identity.transportGeneration,result.identity.acceptedSequence,result.text.lineCount);
         }
         m_barMissTrace.Observe(source,result);
@@ -510,6 +542,7 @@ private:
     SubtitleBoxObservation m_shadowLastKey{};
     uint64_t m_shadowEpoch=0;
     bool m_shadowEnabled=false;
+    std::unique_ptr<SubtitleWorkerPresentation> m_presentation;
     SubtitleWorkerCueRecovery m_cueRecovery;
     SubtitleBoxDetector m_scanner;
     RegroupDiagnostics m_regroupDiagnostics;
@@ -546,6 +579,7 @@ public:
         uint64_t shadowFullAgree=0,shadowFullMissing=0,shadowFullDifferent=0,shadowFullPanelDifferent=0,shadowApertureUnknown=0;
         uint64_t shadowContextChanges=0,shadowDiscontinuities=0,shadowFirstSource=0,shadowLastSource=0;
         uint64_t topologyReuseHits=0,topologyReuseMisses=0,topologyComparedCells=0,topologyBudgetSkips=0;
+        uint64_t verifiedMaskHits=0,verifiedLayoutHits=0;
         double shadowCheckMs=0,shadowCheckPeakMs=0,shadowSeedMs=0,shadowSeedPeakMs=0;
         size_t pending=0,ready=0;bool active=false;
     };
@@ -558,9 +592,18 @@ public:
         return out;
     }
     static bool StrokeTrialEnabled() {
-        static const bool enabled=[] {char value[2]{};const DWORD n=GetEnvironmentVariableA("VP_SUBTITLE_STROKE_TRIAL",value,sizeof(value));return n==0 || (n==1 && value[0]=='1');}();
+        static const bool enabled=[] {char value[2]{};const DWORD n=GetEnvironmentVariableA("VP_SUBTITLE_STROKE_TRIAL",value,sizeof(value));return n==1 && value[0]=='1';}();
         return enabled;
     }
+    static bool DisplayedRecoveryEnabled() {
+        static const bool enabled=[] {
+            char flag[2]{};
+            const auto size=GetEnvironmentVariableA("VP_SUBTITLE_DISPLAYED_RECOVERY",flag,2);
+            return !size || (size==1 && flag[0]=='1');
+        }();
+        return enabled;
+    }
+    static bool SeedMailboxEnabled() {return DisplayedRecoveryEnabled() || BackedShadowEnabled();}
     static bool BackedShadowEnabled() {
         if(StrokeTrialEnabled())return true;
         static const bool enabled=[] {char value[2]{};return GetEnvironmentVariableA("VP_SUBTITLE_BACKED_SHADOW",value,sizeof(value))==1 && value[0]=='1';}();
@@ -569,7 +612,7 @@ public:
     // Called only for the currently consumed cue. Never wait on the worker;
     // the bounded mailbox is drained and its prior references destroyed there.
     void PublishBackedShadowSeed(const SubtitleBoxPreview& preview,const SubtitleBoxResult& accepted) {
-        if(!BackedShadowEnabled() || preview.current.interveningGlyphs)return;
+        if(!SeedMailboxEnabled() || preview.current.interveningGlyphs)return;
         SubtitleBackedCueShadow::Seed seed;
         if(!SubtitleBackedCueShadow::ExtractAccepted(preview,accepted,seed)) {
             m_shadowEpoch.fetch_add(1,std::memory_order_relaxed);m_shadowLastCue=0;return;
@@ -691,6 +734,51 @@ public:
     bool TryTake(const SubtitleBoxObservation& key,SubtitleBoxObservation& out) {
         return ReadReady(key,out,true,false,nullptr,nullptr);
     }
+    // Keep one immutable proof per bounded lookahead slot. A cadence-only
+    // job has no later full result, so its exact proof must survive dequeue.
+    // The renderer still owns acceptance and expiry. No early proof is ever
+    // returned as a measurement, absence, new cue or AR certificate.
+    bool TryPendingBar(SubtitleBoxPreview& preview,const SubtitleBoxPresentation& tracker,int holdMs) {
+        if(preview.available || holdMs<=0)return false;
+        std::shared_ptr<const SubtitleWorkerPresentation::Early> proof;
+        {
+            std::unique_lock<std::mutex> lock(m_earlyMutex,std::try_to_lock);
+            if(!lock.owns_lock())return false;
+            proof=m_early[preview.current.identity.acceptedSequence%m_early.size()];
+        }
+        if(!proof || proof->elapsedMs>holdMs || !SameKey(preview.current,proof->current) ||
+            (preview.current.analysisStride==2 && !preview.current.cadenceSkipped) ||
+            preview.current.continuityGeneration!=proof->current.continuityGeneration ||
+            preview.continuityGeneration!=proof->current.continuityGeneration ||
+            preview.policyGeneration!=proof->current.policyGeneration ||
+            !preview.current.sharedPicture.Matches(proof->current.sharedPicture))return false;
+        auto current=proof->current;
+        if(!tracker.BindPendingBar(proof->previous,current))return false;
+        preview=SubtitleBoxPreview::Empty();
+        preview.current=std::move(current);preview.text=preview.current.text;
+        preview.policyGeneration=preview.current.policyGeneration;
+        preview.continuityGeneration=preview.current.continuityGeneration;
+        preview.matchingFrames=1;preview.available=true;
+        return true;
+    }
+    void SubmitPrepared(const SubtitleBoxObservation& key,const PreparedAnalysisFrame& prepared,
+        const SubtitleBarTrackingReference& prior,double fps,const ActivePictureEvidence& nativeEvidence,
+        bool preparePublishedCaption) {
+        if(!prepared.IsValid() || prepared.domainKey!=key.identity.analysisDomainKey)return;
+        Submit(key,[this,prepared,key,prior,fps,nativeEvidence,preparePublishedCaption](
+            SubtitleMeasurementSampler& scanner,const SubtitleBarTrackingReference& previous) {
+            const auto& reference=previous.IsImmediatePredecessor(key.identity,key.width,key.height,
+                key.policyGeneration,key.continuityGeneration,key.scriptHint)?previous:prior;
+            return scanner.MeasureForPresentation(prepared.source,key,reference,fps,nativeEvidence,
+                preparePublishedCaption,[this](std::shared_ptr<const SubtitleWorkerPresentation::Early> proof) {
+                    std::unique_lock<std::mutex> lock(m_earlyMutex,std::try_to_lock);
+                    if(lock.owns_lock()) {
+                        const auto slot=proof->current.identity.acceptedSequence%m_early.size();
+                        m_early[slot].swap(proof);
+                    }
+                });
+        });
+    }
     void Submit(const SubtitleBoxObservation& key,Work work) {
         LifecycleEvents<2> events;
         auto requestKey=key;
@@ -739,7 +827,7 @@ public:
             if(!(m_active && precedes(m_activeKey)) &&
                 !std::any_of(m_pending.begin(),m_pending.end(),[&](const Job& j){return precedes(j.key);}) &&
                 !std::any_of(m_ready.begin(),m_ready.end(),[&](const auto& o){
-                    return precedes(o) && o.text.sourcePanel.Valid() && SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(o);
+                    return precedes(o) && SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(o);
                 }))return;
         }
         if(m_pending.size()>=PendingCapacity) {
@@ -976,9 +1064,7 @@ private:
             return GetEnvironmentVariableA("VP_OUTPUT_STALL_TRACE",value,sizeof(value))==1 && value[0]=='1';
         }();
         scanner.SetDetailedDiagnostics(detailed);
-        char recoveryFlag[2]{};
-        const DWORD recoveryLength=GetEnvironmentVariableA("VP_SUBTITLE_DISPLAYED_RECOVERY",recoveryFlag,2);
-        const bool displayed=StrokeTrialEnabled() && (recoveryLength==0 || (recoveryLength==1 && recoveryFlag[0]=='1'));
+        const bool displayed=DisplayedRecoveryEnabled();
         scanner.EnableDisplayedRecovery(displayed);
         if(displayed)DebugLog::Log("VP displayed subtitle recovery: enabled=1");
         scanner.EnableStrokeTrial(StrokeTrialEnabled());
@@ -999,7 +1085,7 @@ private:
             Trace(job.key,"worker-start");
             const auto workStart=std::chrono::steady_clock::now();
             const auto shadowRunEpoch=m_shadowEpoch.load(std::memory_order_relaxed);
-            if(!job.key.cadenceSkipped && BackedShadowEnabled()) {
+            if(!job.key.cadenceSkipped && SeedMailboxEnabled()) {
                 SubtitleBackedCueShadow::Seed seed;bool haveSeed=false;uint64_t seedEpoch=0;
                 {
                     std::unique_lock<std::mutex> lock(m_shadowMutex,std::try_to_lock);
@@ -1021,6 +1107,11 @@ private:
                 shadow.unknown+=shadow.matches;shadow.matches=0;
                 shadow.fullAgree=shadow.fullMissing=shadow.fullDifferent=shadow.fullPanelDifferent=0;
                 ++shadow.contextChanges;
+            }
+            if(!job.key.cadenceSkipped || result.analyzed) {
+                std::lock_guard<std::mutex> lock(m_earlyMutex);
+                auto& slot=m_early[job.key.identity.acceptedSequence%m_early.size()];
+                if(slot && SameAnalysisFrameIdentity(slot->current.identity,job.key.identity))slot.reset();
             }
             Trace(result,"worker-complete",result.analyzed?result.text.diagnosticReason:"analysis-failed");
             {
@@ -1056,6 +1147,8 @@ private:
                 m_diagnostics.overlapPasses+=detector.overlapPasses;
                 m_diagnostics.widenedPasses+=detector.widenedPasses;
                 m_diagnostics.finiteCardReuses+=detector.finiteCardReuses;
+                m_diagnostics.verifiedMaskHits+=detector.verifiedMaskHits;
+                m_diagnostics.verifiedLayoutHits+=detector.verifiedLayoutHits;
                 m_diagnostics.topologyReuseHits+=detector.topologyReuseHits;
                 m_diagnostics.topologyReuseMisses+=detector.topologyReuseMisses;
                 m_diagnostics.topologyComparedCells+=detector.topologyComparedCells;
@@ -1106,6 +1199,8 @@ private:
     uint64_t m_shadowLastContinuity=0,m_shadowLastViewport=0,m_shadowLastFormat=0,m_shadowLastRenderer=0,m_shadowLastSequence=0;
     int m_shadowLastNear=0,m_shadowLastOptimization=0,m_shadowLastScript=0,m_shadowLastWidth=0,m_shadowLastHeight=0;
     unsigned m_shadowLastStride=0;
+    std::mutex m_earlyMutex;
+    std::array<std::shared_ptr<const SubtitleWorkerPresentation::Early>,SubtitleBoxLookahead::MaxFrames> m_early{};
     std::mutex m_mutex;
     std::condition_variable m_changed;
     std::thread m_thread;
@@ -1114,347 +1209,4 @@ private:
     ActivePictureFrameIdentity m_windowHead;
     SubtitleBoxObservation m_activeKey;
     bool m_active=false,m_stopping=false;
-};
-
-
-// A late asynchronous result is not negative subtitle evidence. Bridge only a
-// bounded delay, with fresh bar proof and unchanged native pixels in every
-// accepted glyph rectangle. No OCR, spatial search, wait or GPU readback here.
-class SubtitlePendingMeasurementGuard {
-public:
-    enum ContextMismatch : uint32_t {
-        ContextDiscontinuity=1u<<0, ContextSource=1u<<1,
-        ContextDimensions=1u<<2, ContextTransport=1u<<3,
-        ContextFormat=1u<<4, ContextDomain=1u<<5,
-        ContextViewport=1u<<6, ContextRenderer=1u<<7,
-        ContextNearBar=1u<<8, ContextScript=1u<<9,
-        ContextPolicy=1u<<10, ContextContinuity=1u<<11, ContextOptimization=1u<<12
-    };
-    struct Diagnostics {
-        uint32_t contextMismatch=0;
-        size_t glyphSamplesChecked=0;
-        int glyphMismatchX=-1, glyphMismatchY=-1;
-        bool sharedPictureMatches=false, sharedPictureCurrent=false;
-        bool barsAvailable=false, topRevalidated=false, bottomRevalidated=false;
-        bool backlogReassociated=false;
-        int expectedTop=0, expectedBottom=0, measuredTop=0, measuredBottom=0;
-    };
-    void Reset() { ClearReference();m_diagnostics={};
-        m_certifiedSeed={};m_certifiedPolicy=m_certifiedContinuity=0;m_consumedCertificate={}; }
-    const char* DecisionReason() const { return m_reason; }
-    const Diagnostics& DecisionDiagnostics() const { return m_diagnostics; }
-    // Only accepted extraction may seed the late-worker fallback. A held cue
-    // can be more complete than either current grouping or lookahead pruning;
-    // never turn those partial measurements into a smaller replacement cue.
-    bool RememberAccepted(const SubtitleBoxPreview& preview,const SubtitleBoxResult& accepted,
-        const AnalysisLumaSource& source,double frameMs,int holdMs,
-        const SubtitleAcceptedCueSeedCertificate* existingCueCertificate=nullptr) {
-        const auto contains=[](const SubtitleBoxRect& outer,const SubtitleBoxRect& inner) {
-            return outer.Valid() && inner.Valid() && outer.left<=inner.left &&
-                outer.top<=inner.top && outer.right>=inner.right && outer.bottom>=inner.bottom;
-        };
-        const auto covers=[&](const SubtitleBoxResult& measured) {
-            if(!measured.detected || measured.workLimit || measured.lineCount<accepted.lineCount ||
-                measured.lineCount>3)return false;
-            for(int line=0;line<accepted.lineCount;++line) {
-                const auto& glyph=accepted.lineBounds[line];bool found=false;
-                for(int other=0;other<measured.lineCount;++other)
-                    found|=contains(measured.lineBounds[other],glyph);
-                if(!found)return false;
-            }
-            const auto& oldCard=accepted.capturePanelMeasured?accepted.capturePanel:accepted.sourcePanel;
-            const auto& newCard=measured.capturePanelMeasured?measured.capturePanel:measured.sourcePanel;
-            return !oldCard.Valid() || contains(newCard,oldCard);
-        };
-        // A completed independent scan may restore an ALREADY acquired cue
-        // after backlog retirement even though Resolve has no future rows yet.
-        // Only the tracker's exact current-cue certificate can replace that
-        // future grouping vote; raw current extraction must still cover all rows.
-        const auto& current=preview.current;
-        const bool independentCurrentCue=current.independentBarAnalysis && !current.analysisRefresh &&
-            !current.barTrackingAuthority && !current.currentAnchorUsesTrackedEdge &&
-            current.barEvidence.available && !current.barEvidence.topRevalidatedAtReference &&
-            !current.barEvidence.topRevalidatedNearby && !current.barEvidence.bottomRevalidatedAtReference &&
-            !current.barEvidence.bottomRevalidatedNearby && !current.barEvidence.captionBackedTop &&
-            !current.barEvidence.captionBackedBottom &&
-            current.pictureTop==current.barEvidence.top && current.pictureBottom==current.barEvidence.bottom &&
-            current.ink && current.ink->rawEvidenceComplete &&
-            !current.text.held && !accepted.held && !accepted.revised;
-        const bool certifiedExistingCue=independentCurrentCue && existingCueCertificate &&
-            existingCueCertificate->Matches(preview,accepted);
-        const bool consumedCertificate=independentCurrentCue && m_consumedCertificate.Matches(preview,accepted);
-        const bool resolvedCovers=covers(preview.text);
-        const bool localBarSeed=SubtitleBoxLookahead::CanSeedSharedLocalBarGlyphs(current);
-        if(!preview.available || !preview.current.analyzed || preview.current.pendingRefresh ||
-            preview.current.discontinuity ||
-            (!localBarSeed && (preview.current.glyphLocalTop || preview.current.glyphLocalBottom || !preview.current.barAuthority)) ||
-            !source.IsValid() || source.width!=preview.current.width || source.height!=preview.current.height ||
-            !accepted.detected || accepted.confirmationPending || accepted.workLimit || accepted.lineCount<1 || accepted.lineCount>3 ||
-            !covers(preview.current.text) || (!resolvedCovers && !certifiedExistingCue && !consumedCertificate)) {
-            return Reject("accepted-seed-incomplete");
-        }
-        if(!resolvedCovers && consumedCertificate) {
-            // The tracker intentionally exports no new certificate on a repeated
-            // presentation. Preserve the exact prior seed without renewing time.
-            m_reason="accepted-certificate-already-consumed";return false;
-        }
-        const auto& old=m_certifiedSeed;const auto& now=current.identity;
-        if(!resolvedCovers && certifiedExistingCue && old.acceptedSequence &&
-            old.transportGeneration==now.transportGeneration && old.sourceFormatGeneration==now.sourceFormatGeneration &&
-            old.analysisDomainKey==now.analysisDomainKey && old.viewportGeneration==now.viewportGeneration &&
-            old.rendererGeneration==now.rendererGeneration && m_certifiedPolicy==preview.policyGeneration &&
-            m_certifiedContinuity==preview.continuityGeneration && now.acceptedSequence<=old.acceptedSequence) {
-            // Replaying the same exported certificate cannot renew the lease.
-            m_reason="accepted-certificate-already-consumed";return false;
-        }
-        m_diagnostics={};
-        Seed(preview,accepted,source,accepted);
-        if(!m_samples.empty() && !resolvedCovers && certifiedExistingCue) {
-            m_certifiedSeed=now;m_certifiedPolicy=preview.policyGeneration;
-            m_certifiedContinuity=preview.continuityGeneration;
-            m_consumedCertificate=*existingCueCertificate;
-            m_reason="accepted-existing-cue-certified";
-        }
-        return !m_samples.empty();
-    }
-    bool Resolve(SubtitleBoxPreview& preview,const AnalysisLumaSource& source,
-        double frameMs,int holdMs,
-        const ActivePictureFrameIdentity* backlogTemplateIdentity=nullptr,
-        bool backlogRetirementOnly=false) {
-        m_diagnostics={};
-        if(preview.available) {
-            Seed(preview,preview.current.text,source,preview.text);
-            return false;
-        }
-        auto key=preview.current;
-        if(!key.analyzed)SubtitleBoxLookahead::BindNativeGeometryHint(key);
-        const auto& old=m_reference.current;
-        const auto& a=m_last;const auto& b=key.identity;
-        frameMs=std::isfinite(frameMs)&&frameMs>0?frameMs:1000.0/60;
-        if(m_samples.empty())return Reject("no-accepted-seed");
-        // Presentation may skip captured frames under load. Current native
-        // pixels still prove the fixed accepted cue, but spend the full source
-        // time gap and never permit repeats, backwards frames or epoch changes.
-        if(b.acceptedSequence<=a.acceptedSequence)return Reject("non-forward-source");
-        const double elapsedMs=frameMs*double(b.acceptedSequence-a.acceptedSequence);
-        if(m_elapsed+elapsedMs>(std::max)(0,(std::min)(1000,holdMs)))return Reject("pending-budget-expired");
-        uint32_t context=0;
-        if(key.discontinuity)context|=ContextDiscontinuity;
-        if(!source.IsValid())context|=ContextSource;
-        if(source.width!=key.width || source.height!=key.height ||
-            key.width!=old.width || key.height!=old.height)context|=ContextDimensions;
-        if(a.transportGeneration!=b.transportGeneration)context|=ContextTransport;
-        if(a.sourceFormatGeneration!=b.sourceFormatGeneration)context|=ContextFormat;
-        if(a.analysisDomainKey!=b.analysisDomainKey)context|=ContextDomain;
-        if(a.viewportGeneration!=b.viewportGeneration)context|=ContextViewport;
-        if(a.rendererGeneration!=b.rendererGeneration)context|=ContextRenderer;
-        if(key.nearBarDistance!=old.nearBarDistance)context|=ContextNearBar;
-        if(key.scriptHint!=old.scriptHint)context|=ContextScript;
-        if(key.optimizationMode!=old.optimizationMode)context|=ContextOptimization;
-        if(key.policyGeneration!=old.policyGeneration ||
-            preview.policyGeneration!=key.policyGeneration)context|=ContextPolicy;
-        if(key.continuityGeneration!=old.continuityGeneration ||
-            preview.continuityGeneration!=key.continuityGeneration)context|=ContextContinuity;
-        m_diagnostics.contextMismatch=context;
-        // The timeline witness authorizes only this queue-only continuity
-        // change. It is tied to the last pixel-validated source, which advances
-        // on pending frames; the original seed and its lease age do not renew.
-        const uint64_t sourceGap=b.acceptedSequence-a.acceptedSequence;
-        const bool backlogReassociation=context==ContextContinuity &&
-            backlogRetirementOnly && backlogTemplateIdentity &&
-            SameAnalysisFrameIdentity(a,*backlogTemplateIdentity) &&
-            old.continuityGeneration && key.continuityGeneration &&
-            preview.continuityGeneration==key.continuityGeneration &&
-            key.continuityGeneration>old.continuityGeneration &&
-            b.captureTimestamp>a.captureTimestamp &&
-            (!(a.sourceFrameNumber || b.sourceFrameNumber) ||
-                (a.sourceFrameNumber && b.sourceFrameNumber>a.sourceFrameNumber &&
-                 b.sourceFrameNumber-a.sourceFrameNumber==sourceGap));
-        if(context && !backlogReassociation)return Reject("pending-context-changed");
-        const bool localReference=SubtitleBoxLookahead::CanSeedSharedLocalBarGlyphs(old);
-        int currentLocalBlackFloor=1023;
-        for(const auto& sample:m_samples) {
-            AnalysisLumaSample now;
-            ++m_diagnostics.glyphSamplesChecked;
-            if(!source.Sample(sample.x,sample.y,now) ||
-                std::abs(int(now.luma)-sample.value.luma)>8 ||
-                std::abs(int(now.chromaU)-sample.value.chromaU)>8 ||
-                std::abs(int(now.chromaV)-sample.value.chromaV)>8) {
-                m_diagnostics.glyphMismatchX=sample.x;
-                m_diagnostics.glyphMismatchY=sample.y;
-                return Reject("current-pixels-changed");
-            }
-            if(localReference && now.luma<=96 && std::abs(int(now.chromaU)-512)<=48 &&
-                std::abs(int(now.chromaV)-512)<=48)
-                currentLocalBlackFloor=(std::min)(currentLocalBlackFloor,int(now.luma));
-        }
-        if(localReference && currentLocalBlackFloor>96)return Reject("current-local-backing-unavailable");
-        SubtitleBarEvidence bars;
-        bool pendingSharedBar=false;
-        m_diagnostics.expectedTop=old.pictureTop;
-        m_diagnostics.expectedBottom=old.pictureBottom;
-        if(key.sharedPicture.required) {
-            m_diagnostics.sharedPictureMatches=key.sharedPicture.Matches(old.sharedPicture);
-            if ((key.sharedPicture.inspectionCandidate.discardedBottomOnly ||
-                    old.sharedPicture.inspectionCandidate.discardedBottomOnly) &&
-                !m_diagnostics.sharedPictureMatches)
-                return Reject("held-crop-caption-context-changed");
-            m_diagnostics.sharedPictureCurrent=SubtitleBoxLookahead::HasSharedNativeGeometry(key);
-            const int tolerance=(std::max)(1,source.height/180);
-            const auto& oldBounds=old.inspectionCandidateUsed?old.sharedPicture.inspectionCandidate.bounds:old.sharedPicture.bounds;
-            const auto& nextBounds=key.inspectionCandidateUsed?key.sharedPicture.inspectionCandidate.bounds:key.sharedPicture.bounds;
-            const bool stableHint=oldBounds.left==nextBounds.left && oldBounds.right==nextBounds.right &&
-                oldBounds.rasterWidth==nextBounds.rasterWidth && oldBounds.rasterHeight==nextBounds.rasterHeight &&
-                SubtitleBoxLookahead::HasSharedNativeGeometry(old) &&
-                m_diagnostics.sharedPictureCurrent &&
-                std::abs(old.pictureTop-key.pictureTop)<tolerance &&
-                std::abs(old.pictureBottom-key.pictureBottom)<tolerance;
-            if(!stableHint && (!m_diagnostics.sharedPictureMatches ||
-                !key.sharedPicture.AvailableFor(key.identity,source.width,source.height)))
-                return Reject("shared-picture-changed");
-            const auto physical=localReference?SubtitleBarEvidence{}:ExtractSubtitleBarEvidence(source);
-            if(stableHint) {
-                auto pending=old;
-                pending.identity=b;pending.sharedPicture=key.sharedPicture;
-                pending.sharedNativeGeometry=true;pending.inspectionCandidateUsed=key.inspectionCandidateUsed;
-                pending.pictureTop=key.pictureTop;pending.pictureBottom=key.pictureBottom;
-                pending.policyGeneration=key.policyGeneration;pending.continuityGeneration=key.continuityGeneration;
-                pending.pendingRefresh=true;pending.pendingBarGlyphsVerified=true;
-                pending.pendingBarGlyphsLocal=localReference;
-                if(localReference) {pending.independentBarAnalysis=false;pending.sharedNativePhysicalSupport=false;
-                    pending.glyphLocalBlackFloor=currentLocalBlackFloor;}
-                pending.discontinuity=false;pending.analysisRefresh=false;
-                pending.barEvidence=physical;pending.barAuthority=physical.available;
-                pending.barTrackingAuthority=false;pending.currentAnchorUsesTrackedEdge=false;
-                pending.glyphSupportIdentity=b;pending.glyphSupportPolicy=key.policyGeneration;
-                pending.glyphSupportContinuity=key.continuityGeneration;
-                pending.glyphSupportTop=key.pictureTop;pending.glyphSupportBottom=key.pictureBottom;
-                pendingSharedBar=SubtitleBoxLookahead::HasPendingSharedBarGlyphSupport(pending);
-            }
-            if(localReference && !pendingSharedBar)return Reject("pending-local-geometry-changed");
-            if(pendingSharedBar)bars=physical;
-            else {
-                if(!m_diagnostics.sharedPictureMatches ||
-                    !key.sharedPicture.AvailableFor(key.identity,source.width,source.height))
-                    return Reject("shared-picture-changed");
-                bars=ResolveCurrentSubtitleAnalysisBars(source,physical,
-                    key.sharedPicture.bounds.top,key.sharedPicture.bounds.bottom,nullptr,nullptr,false);
-                if(!bars.available || bars.topRevalidatedAtReference || bars.topRevalidatedNearby ||
-                    bars.bottomRevalidatedAtReference || bars.bottomRevalidatedNearby ||
-                    bars.top!=old.pictureTop || bars.bottom!=old.pictureBottom)
-                    return Reject("current-bars-changed");
-            }
-            m_diagnostics.barsAvailable=bars.available;
-            m_diagnostics.topRevalidated=bars.topRevalidatedAtReference;
-            m_diagnostics.bottomRevalidated=bars.bottomRevalidatedAtReference;
-            m_diagnostics.measuredTop=bars.top;m_diagnostics.measuredBottom=bars.bottom;
-        } else {
-            bars=ExtractSubtitleBarEvidence(source);
-            m_diagnostics.barsAvailable=bars.available;
-            m_diagnostics.topRevalidated=bars.topRevalidatedAtReference;
-            m_diagnostics.bottomRevalidated=bars.bottomRevalidatedAtReference;
-            m_diagnostics.measuredTop=bars.top;
-            m_diagnostics.measuredBottom=bars.bottom;
-            if(!bars.available || bars.top!=old.pictureTop || bars.bottom!=old.pictureBottom) return Reject("current-bars-changed");
-        }
-        m_elapsed+=elapsedMs;m_last=b;
-        // Rebase only a validated backlog continuity change after unchanged
-        // CURRENT glyphs and physical bars pass. Ordinary pending refreshes
-        // preserve the accepted wrapper metadata, samples and elapsed time.
-        if(backlogReassociation) {
-            m_reference.current.continuityGeneration=key.continuityGeneration;
-            m_reference.continuityGeneration=key.continuityGeneration;
-        }
-        preview=m_reference;preview.current.identity=b;preview.current.discontinuity=false;
-        preview.current.sharedPicture=key.sharedPicture;
-        preview.current.barEvidence=bars;preview.current.barTrackingAuthority=false;
-        preview.current.currentAnchorUsesTrackedEdge=false;preview.current.hasBarTrackingReference=false;
-        preview.current.analysisMs=0;preview.current.analysisRefresh=false;
-        preview.current.pendingRefresh=true;
-        preview.current.pendingBarGlyphsVerified=pendingSharedBar;
-        preview.current.pendingBarGlyphsLocal=pendingSharedBar && localReference;
-        if(pendingSharedBar) {
-            preview.current.sharedNativeGeometry=true;
-            preview.current.sharedNativePhysicalSupport=false;
-            preview.current.inspectionCandidateUsed=key.inspectionCandidateUsed;
-            preview.current.pictureTop=key.pictureTop;preview.current.pictureBottom=key.pictureBottom;
-            preview.current.barAuthority=bars.available;preview.current.independentBarAnalysis=false;
-            preview.current.glyphLocalTop=preview.current.glyphLocalBottom=false;
-            if(!localReference)preview.current.glyphLocalVerifiedBounds={};
-            else preview.current.glyphLocalBlackFloor=currentLocalBlackFloor;
-            preview.current.glyphSupportIdentity=b;
-            preview.current.glyphSupportPolicy=key.policyGeneration;
-            preview.current.glyphSupportContinuity=key.continuityGeneration;
-            preview.current.glyphSupportTop=key.pictureTop;preview.current.glyphSupportBottom=key.pictureBottom;
-            preview.current.text.topSearchComplete=preview.current.text.bottomSearchComplete=false;
-        }
-        preview.current.incomingBarTrackingReference={};
-        preview.current.subtitleArProof={};preview.current.subtitleArDarkness={};
-        preview.current.barStripClearance={};
-        preview.futureAvailable=false;preview.following=SubtitleBoxPreview::Empty().following;preview.followingCount=0;preview.matchingFrames=1;
-        preview.currentLinesConfirmed=false;preview.newScanMs=0;preview.newScanFrames=0;
-        m_diagnostics.backlogReassociated=backlogReassociation;
-        m_reason=backlogReassociation ? "backlog-verified-current-pixels" : "verified-current-pixels";
-        return true;
-    }
-private:
-    bool Seed(const SubtitleBoxPreview& preview,const SubtitleBoxResult& accepted,
-        const AnalysisLumaSource& source,const SubtitleBoxResult& resolved) {
-        if(preview.current.pendingRefresh)return false; // A repeated presentation cannot renew the budget.
-        m_reference=preview;
-        m_reference.current.text=accepted;
-        m_reference.text=resolved;
-        const auto& key=m_reference.current;
-        const bool localSeed=SubtitleBoxLookahead::CanSeedSharedLocalBarGlyphs(key);
-        if(key.analyzed && (localSeed || (!key.glyphLocalTop && !key.glyphLocalBottom && key.barAuthority)) &&
-            accepted.detected && !accepted.workLimit) {
-            m_samples.clear();m_elapsed=0;m_last=key.identity;
-            const int step=SubtitleBoxDetector::SamplingStep(source.width,source.height);
-            if(localSeed) {
-                const auto& roi=key.glyphLocalVerifiedBounds;
-                if(!key.ink || key.ink->step!=step || key.ink->sourceRows.size()!=size_t(key.ink->height))
-                    return Reject("seed-local-grid-unavailable");
-                int priorY=-1;
-                for(int y:key.ink->sourceRows) {
-                    if(y<=priorY || y<0 || y>=source.height)return Reject("seed-local-grid-unavailable");
-                    priorY=y;
-                    if(y<roi.top || y>=roi.bottom)continue;
-                    for(int x=((roi.left+step-1)/step)*step;x<roi.right;x+=step) {
-                        AnalysisLumaSample value;
-                        if(m_samples.size()>=32768 || !source.Sample(x,y,value))return Reject("seed-sample-unavailable");
-                        m_samples.push_back({x,y,value});
-                    }
-                }
-                if(m_samples.empty())return Reject("seed-local-grid-unavailable");
-            } else for(int line=0;line<accepted.lineCount && line<3;++line) {
-                const auto r=accepted.lineBounds[line];
-                for(int y=(std::max)(0,r.top-step);y<(std::min)(source.height,r.bottom+step);y+=step)
-                    for(int x=(std::max)(0,r.left-step);x<(std::min)(source.width,r.right+step);x+=step) {
-                        AnalysisLumaSample value;
-                        if(m_samples.size()>=32768 || !source.Sample(x,y,value)) return Reject("seed-sample-unavailable");
-                        m_samples.push_back({x,y,value});
-                    }
-            }
-            m_reason="accepted-seed";
-        } else Reject("seed-not-detected");
-        return !m_samples.empty();
-    }
-    void ClearReference() {
-        m_reference=SubtitleBoxPreview::Empty();
-        m_samples.clear();m_elapsed=0;m_last={};
-    }
-    bool Reject(const char* reason) {
-        ClearReference();
-        m_reason=reason;
-        return false;
-    }
-    const char* m_reason="reset";
-    Diagnostics m_diagnostics;
-    struct Sample { int x,y;AnalysisLumaSample value; };
-    SubtitleBoxPreview m_reference;
-    SubtitleAcceptedCueSeedCertificate m_consumedCertificate;
-    ActivePictureFrameIdentity m_last,m_certifiedSeed;
-    uint64_t m_certifiedPolicy=0,m_certifiedContinuity=0;
-    std::vector<Sample> m_samples;
-    double m_elapsed=0;
 };

@@ -6,6 +6,7 @@
 class SubtitleWorkerCueRecovery {
 public:
     void Apply(const AnalysisLumaSource& source,SubtitleBoxObservation& c,double fps) {
+        m_interveningOnly.reset();
         const bool eligible=c.analyzed && !c.discontinuity && !c.analysisRefresh && !c.pendingRefresh &&
             !c.cadenceSkipped && !c.text.workLimit && !c.text.held && !c.text.confirmationPending &&
             c.ink && c.ink->paletteValid && c.ink->rawEvidenceComplete &&
@@ -17,8 +18,13 @@ public:
             std::strcmp(c.glyphLocalProofReason,"unowned-local-pixel-not-dark")==0;
         const auto& id=c.identity;
         const auto seq=id.acceptedSequence;
-        if(m_valid && (strong || rejected) && seq==m_last.acceptedSequence+1 && seq>m_reference.identity.acceptedSequence &&
-            (!m_last.sourceFrameNumber || id.sourceFrameNumber>m_last.sourceFrameNumber) &&
+        // Separate the last independently checked source from the immutable
+        // acquisition. An intervening verification cannot add a vote or time.
+        if(m_valid && (strong || rejected) &&
+            SubtitleBoxLookahead::NextIndependentAnalysis(m_reference.analysisStride,m_last.acceptedSequence,c) &&
+            seq>m_reference.identity.acceptedSequence &&
+            (!m_last.sourceFrameNumber || (id.sourceFrameNumber>m_last.sourceFrameNumber &&
+                id.sourceFrameNumber-m_last.sourceFrameNumber==c.analysisStride)) &&
             (!m_last.captureTimestamp || id.captureTimestamp>m_last.captureTimestamp) &&
             seq-m_reference.identity.acceptedSequence<=5 && std::isfinite(fps) && fps>0 &&
             (seq-m_reference.identity.acceptedSequence)*1000.0<=250.0*fps+0.001 &&
@@ -27,31 +33,40 @@ public:
             c.optimizationMode==m_reference.optimizationMode && c.pictureTop==m_reference.pictureTop &&
             c.pictureBottom==m_reference.pictureBottom && c.sharedPicture.bounds.left==m_reference.sharedPicture.bounds.left &&
             c.sharedPicture.bounds.right==m_reference.sharedPicture.bounds.right &&
-            SubtitleBoxLookahead::SameContext(m_reference,c) && SameSlots(c) && Verify(source,c)) {
+            SubtitleBoxLookahead::SameContext(m_reference,c) && SameSlots(c) && Verify(source,c,m_reference)) {
             m_last=id;return;
         }
         m_valid=strong;
         if(strong){m_reference=c;m_last=id;}
     }
+    // A separate recovery can repair the final worker observation after Apply.
+    // Use that geometry for ONE intervening verification, never to reseed Apply.
+    void SetInterveningReference(const SubtitleBoxObservation& c) {
+        m_valid=false;m_interveningOnly.reset();
+        if(c.analysisStride==2 && SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(c))
+            m_interveningOnly=std::make_shared<const SubtitleBoxObservation>(c);
+    }
     // A skipped input may only confirm the immediately preceding full scan.
     // Never advance the reference, carry cleanup proof, or infer absence here.
     bool VerifyIntervening(const AnalysisLumaSource& source,SubtitleBoxObservation& c) const {
-        const auto& a=m_reference.identity;const auto& b=c.identity;
-        if(!m_valid || !c.cadenceSkipped || c.discontinuity || c.analysisStride!=2 ||
-            m_reference.analysisStride!=2 || b.acceptedSequence!=a.acceptedSequence+1 ||
+        const auto& ref=m_interveningOnly?*m_interveningOnly:m_reference;
+        const auto& a=m_interveningOnly?ref.identity:m_last;
+        const auto& b=c.identity;
+        if((!m_valid && !m_interveningOnly) || !c.cadenceSkipped || c.discontinuity || c.analysisStride!=2 ||
+            ref.analysisStride!=2 || b.acceptedSequence!=a.acceptedSequence+1 ||
             b.sourceFrameNumber!=a.sourceFrameNumber+1 || b.captureTimestamp<=a.captureTimestamp ||
-            c.policyGeneration!=m_reference.policyGeneration || c.continuityGeneration!=m_reference.continuityGeneration ||
-            c.optimizationMode!=m_reference.optimizationMode || !c.sharedPicture.Matches(m_reference.sharedPicture) ||
+            c.policyGeneration!=ref.policyGeneration || c.continuityGeneration!=ref.continuityGeneration ||
+            c.optimizationMode!=ref.optimizationMode || !c.sharedPicture.Matches(ref.sharedPicture) ||
             !c.sharedPicture.AvailableFor(b,c.width,c.height) || !SubtitleBoxLookahead::BindNativeGeometryHint(c) ||
-            !SubtitleBoxLookahead::SameContext(m_reference,c) || !m_reference.text.sourcePanel.Valid() ||
-            m_reference.text.lineCount<1 || m_reference.text.lineCount>3 || !source.IsValid())return false;
+            !SubtitleBoxLookahead::SameContext(ref,c) || !ref.text.sourcePanel.Valid() ||
+            ref.text.lineCount<1 || ref.text.lineCount>3 || !source.IsValid())return false;
         if(source.generation!=b.sourceFormatGeneration && source.generation!=b.transportGeneration)return false;
         auto candidate=c;
-        candidate.ink=m_reference.ink; // Palette and grid only. Verify rebuilds every sampled mask.
+        candidate.ink=ref.ink; // Palette and grid only. Verify rebuilds every sampled mask.
         candidate.cadenceSkipped=false;candidate.interveningGlyphs=true;
-        candidate.text.nearBarEligibilityMeasured=m_reference.text.nearBarEligibilityMeasured;
-        candidate.text.nearBarEligible=m_reference.text.nearBarEligible;
-        if(!Verify(source,candidate,true))return false;
+        candidate.text.nearBarEligibilityMeasured=ref.text.nearBarEligibilityMeasured;
+        candidate.text.nearBarEligible=ref.text.nearBarEligible;
+        if(!Verify(source,candidate,ref,true))return false;
         candidate.barEvidence=ExtractSubtitleBarEvidence(source);
         candidate.barAuthority=candidate.barEvidence.available;
         SubtitleBoxLookahead::CheckCurrentGlyphSupport(source,candidate,true,false);
@@ -81,9 +96,9 @@ private:
         }
         return true;
     }
-    bool Verify(const AnalysisLumaSource& source,SubtitleBoxObservation& c,bool intervening=false) const {
-        const auto& prior=m_reference.text;
-        const auto& old=*m_reference.ink;
+    bool Verify(const AnalysisLumaSource& source,SubtitleBoxObservation& c,const SubtitleBoxObservation& reference,bool intervening=false) const {
+        const auto& prior=reference.text;
+        const auto& old=*reference.ink;
         const auto& cur=*c.ink;
         if(old.step<1 || old.step>8 || cur.width<1 || cur.width>960 || cur.height<1 || cur.height>540 ||
             old.width!=cur.width || old.height!=cur.height || old.step!=cur.step ||
@@ -93,7 +108,7 @@ private:
         const size_t words=(size_t(cur.width)*cur.height+63)/64;
         if(old.rawInk.size()!=words || old.ownedInk.size()!=words || old.blackBacking.size()!=words ||
             cur.rawInk.size()!=words || cur.ownedInk.size()!=words || cur.blackBacking.size()!=words)return false;
-        auto roi=m_reference.glyphLocalVerifiedBounds;const auto& panel=prior.sourcePanel;
+        auto roi=reference.glyphLocalVerifiedBounds;const auto& panel=prior.sourcePanel;
         if(panel.Valid())roi={(std::min)(roi.left,panel.left),(std::min)(roi.top,panel.top),
             (std::max)(roi.right,panel.right),(std::max)(roi.bottom,panel.bottom)};
         if(intervening) {
@@ -162,9 +177,9 @@ private:
         if(panel.Valid())for(int i=0;i<4;++i)if(expected[i]<4 || darkNow[i]*100<expected[i]*90)return false;
         auto observed=c;observed.ink=ink;observed.continuityEvidence.reset();
         SubtitleBoxLookahead::InkMatchDiagnostics match;
-        if(blackFloor>96 || !SubtitleBoxLookahead::ConfidentSameInk(m_reference,observed,&match) ||
+        if(blackFloor>96 || !SubtitleBoxLookahead::ConfidentSameInk(reference,observed,&match) ||
             !match.backingConfirmed)return false;
-        auto verified=m_reference.glyphLocalVerifiedBounds;
+        auto verified=reference.glyphLocalVerifiedBounds;
         if(!intervening && !c.sharedNativePhysicalSupport &&
             !SubtitleCueContinuation::Contains(verified,SubtitleMeasuredGlyphBounds(prior,c.width,c.height))) {
             // A physical acquisition may end at the last stroke. Never pass its
@@ -193,6 +208,7 @@ private:
         c.glyphLocalBottom=!c.sharedNativePhysicalSupport && !fromTop;
         return true;
     }
+    std::shared_ptr<const SubtitleBoxObservation> m_interveningOnly;
     SubtitleBoxObservation m_reference{};
     ActivePictureFrameIdentity m_last{};
     bool m_valid=false;

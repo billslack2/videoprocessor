@@ -2,7 +2,7 @@
 #include "CppUnitTest.h"
 
 #include <AnalysisDiagnosticTrace.h>
-#include <vprenderer/FramingIncidentEvent.h>
+#include <vprenderer/SubtitleSubmissionTrace.h>
 
 #include <atomic>
 #include <chrono>
@@ -200,6 +200,48 @@ namespace Tests
 	TEST_CLASS(AnalysisDiagnosticTraceTests)
 	{
 	public:
+
+        TEST_METHOD(SubmittedSubtitleGapIdentifiesActualMissingSourceAndSeparatesCueChanges) {
+            using namespace SubtitleSubmission;
+            auto make=[](uint64_t seq,uint64_t cue) {
+                Entry e;
+                e.geometry.context.sourceGeneration=4;e.geometry.submitted=true;
+                e.geometry.currentSource=seq;e.geometry.selectedSource=seq;
+                e.identity.transportGeneration=4;e.identity.acceptedSequence=seq;
+                e.identity.sourceFrameNumber=100+seq;e.identity.captureTimestamp=1000*seq;
+                e.layerSource=cue?seq:0;e.decision.cue=cue;e.decision.accepted=cue!=0;
+                e.serial=seq;e.presentId=seq+10;
+                return e;
+            };
+            for(int variant=0;variant<10;++variant) {
+                History history;
+                auto first=make(350,8),blank=make(351,0),last=make(352,variant?9:8);
+                blank.decision.pendingVerified=true;
+                const auto r=Record(blank,nullptr);
+                Assert::IsTrue(!std::strcmp(r.reason,"pending-rejected") && !(r.flags&64));
+                if(variant==2)last.geometry.context.policyGeneration++;
+                if(variant==3)blank.geometry.discontinuity=true;
+                if(variant==4)blank.geometry.selectedSource=350;
+                if(variant==5)last.serial++;
+                if(variant==6)blank.layerSource=350;
+                if(variant==7)last.geometry.context.viewportEpoch++;
+                if(variant==8)blank.geometry.submitted=false;
+                if(variant==9)last.identity.sourceFrameNumber++;
+                FramingIncident::Result change;
+                ActivePictureFrameIdentity missing;
+                Assert::IsFalse(history.Observe(first,change,missing));
+                Assert::IsFalse(history.Observe(blank,change,missing));
+                Assert::IsTrue(history.Observe(last,change,missing)==(variant<2));
+                if(variant<2) {
+                    Assert::IsTrue(missing.acceptedSequence==351 && missing.sourceFrameNumber==451);
+                    Assert::IsTrue(change.reasons==(variant?32u:16u));
+                    FramingIncident::EventInput input;
+                    input.currentIdentity=input.selectedIdentity=missing;
+                    const auto event=FramingIncident::MakeEvent(change,input);
+                    Assert::IsTrue(event.counters[1]==351 && event.counters[2]==350 && event.counters[3]==451);
+                }
+            }
+        }
 
         TEST_METHOD(AutoFramingDisabledDoesNotStartCapture) {
             TraceFixture fixture(false,200);Assert::IsTrue(WaitForReady(*fixture.trace));

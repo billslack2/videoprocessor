@@ -119,8 +119,15 @@ struct SubtitleContinuityEvidence {
     std::shared_ptr<const SubtitleInkSnapshot> detector,comparison;
 };
 
+struct WorkerSubtitleBacking;
 struct SubtitleBoxObservation
 {
+    std::shared_ptr<const WorkerSubtitleBacking> workerBacking;
+    // Exact-source nomination only. Presentation must still match its accepted
+    // cue, preceding source, current movie bounds and the live hold setting.
+    std::shared_ptr<const SubtitleCueContinuation> workerContinuation;
+    bool workerHasReference=false;
+    const char* workerSeedReason="not-attempted";
     SubtitlePictureAuthority sharedPicture;
     int nearBarDistance=0;
     int optimizationMode=0;
@@ -1853,13 +1860,16 @@ namespace SubtitleBoxLookahead
 
     // Consecutive independent analyses may be two input frames apart. They
     // still count as two observations; a skipped frame never adds a vote.
+    inline bool NextIndependentAnalysis(unsigned stride,uint64_t previousSequence,
+        const SubtitleBoxObservation& next) {
+        return !next.interveningGlyphs && (stride==1 || stride==2) &&
+            stride==next.analysisStride && next.identity.acceptedSequence>previousSequence &&
+            next.identity.acceptedSequence-previousSequence==stride;
+    }
     inline bool NextIndependentAnalysis(const SubtitleBoxObservation& previous,
         const SubtitleBoxObservation& next) {
-        return !previous.interveningGlyphs && !next.interveningGlyphs &&
-            (previous.analysisStride==1 || previous.analysisStride==2) &&
-            previous.analysisStride==next.analysisStride &&
-            next.identity.acceptedSequence>previous.identity.acceptedSequence &&
-            next.identity.acceptedSequence-previous.identity.acceptedSequence==previous.analysisStride;
+        return !previous.interveningGlyphs &&
+            NextIndependentAnalysis(previous.analysisStride,previous.identity.acceptedSequence,next);
     }
 
     struct PictureGlyphAcquisitionConfirmation
@@ -2727,6 +2737,45 @@ public:
         m_handoffResult={};m_handoffSources=0;m_handoffActive=false;
         m_handoffMilliseconds=0;m_handoffReason="reset";m_handoffProof={};
     }
+    // A worker never assigns presentation cue IDs. Bind only after an exact
+    // match to this tracker's established layout and immediate prior source.
+    bool OwnsWorkerTemplate(const ActivePictureFrameIdentity& previous,const SubtitleBoxResult& text) const {
+        if(!HasAcceptedSourceTemplate() || !SameAnalysisFrameIdentity(previous,m_previous.current.identity) ||
+            !text.detected || text.confirmationPending || text.workLimit || text.lineCount<1 || text.lineCount>3 ||
+            text.signature!=m_result.signature || text.anchorSignature!=m_result.anchorSignature ||
+            !SubtitleCueContinuation::SameRect(text.anchor,m_result.anchor))return false;
+        SubtitleCueContinuation candidate;
+        candidate.valid=true;candidate.accepted=text;candidate.accepted.cue=m_result.cue;
+        if(!candidate.MatchesCue(m_result))return false;
+        for(int i=0;i<text.lineCount;++i)
+            if(text.lineSignatures[i]!=m_result.lineSignatures[i])return false;
+        return true;
+    }
+    bool AdoptWorkerContinuation(const SubtitleBoxPreview& preview,const ActivePictureBounds& movie,
+        int holdMs,SubtitleCueContinuation& out) const {
+        const auto& c=preview.current;
+        const auto& proof=c.workerContinuation;
+        if(!preview.available || !proof || !c.analyzed || c.pendingRefresh || c.discontinuity ||
+            c.policyGeneration!=preview.policyGeneration || c.continuityGeneration!=preview.continuityGeneration ||
+            !proof->Matches(c.identity,preview.policyGeneration,preview.continuityGeneration,movie) ||
+            proof->previousIdentity.acceptedSequence+1!=c.identity.acceptedSequence ||
+            !OwnsWorkerTemplate(proof->previousIdentity,proof->accepted) ||
+            (proof->leaseLimited && proof->elapsedMs>(std::max)(0,(std::min)(250,holdMs))))return false;
+        out=*proof;
+        out.accepted=m_result;
+        out.accepted.held=true;
+        return true;
+    }
+    bool BindPendingBar(const ActivePictureFrameIdentity& previous,SubtitleBoxObservation& c) const {
+        if(!SubtitleBoxLookahead::HasPendingSharedBarGlyphSupport(c) ||
+            !OwnsWorkerTemplate(previous,c.text) || m_result.held || m_result.revised ||
+            previous.acceptedSequence+1!=c.identity.acceptedSequence ||
+            m_previous.policyGeneration!=c.policyGeneration ||
+            m_previous.continuityGeneration!=c.continuityGeneration ||
+            !SubtitleBoxLookahead::SameContext(m_inkReference,c))return false;
+        c.text.cue=m_result.cue;
+        return true;
+    }
     bool HasAcceptedSourceTemplate() const {
         return m_hasPrevious && !m_handoffActive && m_result.detected && !m_result.confirmationPending && m_inkReference.ink &&
             m_previous.available && m_previous.current.analyzed &&
@@ -2775,7 +2824,7 @@ public:
     // Re-read established glyphs and their immediate backing from this frame
     // before continuity decides whether a partial grouping is a new caption.
     // No remembered image pixels or ownership bits are copied into the result.
-    bool RefreshReferencePixels(const SubtitleBoxPreview& preview,const AnalysisLumaSource& source) {
+    bool RefreshReferencePixels(const SubtitleBoxPreview& preview,const AnalysisLumaSource& source,bool workerOnly=false) {
         m_referenceSamples=0; m_referenceRefresh="not-eligible"; m_refreshedReference={};
         if(!preview.available || !m_hasPrevious || !m_result.detected ||
             preview.current.discontinuity || preview.current.pendingRefresh ||
@@ -2792,6 +2841,7 @@ public:
             m_referenceRefresh="worker-canonical-current-pixels";
             return true;
         }
+        if(workerOnly) {m_referenceRefresh="worker-comparison-unavailable";return false;}
         const auto& palette=*m_inkReference.ink;
         if(!preview.current.ink || preview.current.ink->width!=palette.width ||
             preview.current.ink->height!=palette.height || preview.current.ink->step!=palette.step ||

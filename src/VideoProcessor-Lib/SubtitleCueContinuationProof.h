@@ -8,6 +8,7 @@ struct SubtitleCueContinuation {
     bool valid=false;
     // Glyph continuity only: never certifies picture edges or cleanup pixels.
     bool localGlyphsOnly=false;
+    bool leaseLimited=false;
     ActivePictureFrameIdentity identity, templateIdentity, previousIdentity;
     uint64_t policyGeneration=0, continuityGeneration=0;
     ActivePictureBounds physicalBase;

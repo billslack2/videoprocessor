@@ -27,6 +27,12 @@ struct Result {
     uint32_t oscillationEdges=0; // 1=left, 2=top, 4=right, 8=bottom
     Sample previous, current, oscillationStart;
 };
+inline bool SameContext(const Context& a,const Context& b) noexcept {
+        return a.sourceGeneration==b.sourceGeneration && a.viewportEpoch==b.viewportEpoch &&
+            a.formatGeneration==b.formatGeneration && a.domain==b.domain &&
+            a.rendererGeneration==b.rendererGeneration && a.policyGeneration==b.policyGeneration &&
+            a.continuityGeneration==b.continuityGeneration && a.presentationContract==b.presentationContract;
+    }
 class Detector {
 public:
     void Reset() noexcept { valid_=false; reference_={}; runValid_=false; runHasB_=false; runAge_=0; }
@@ -48,12 +54,7 @@ public:
         return result;
     }
 private:
-    static bool SameContext(const Context& a,const Context& b) noexcept {
-        return a.sourceGeneration==b.sourceGeneration && a.viewportEpoch==b.viewportEpoch &&
-            a.formatGeneration==b.formatGeneration && a.domain==b.domain &&
-            a.rendererGeneration==b.rendererGeneration && a.policyGeneration==b.policyGeneration &&
-            a.continuityGeneration==b.continuityGeneration && a.presentationContract==b.presentationContract;
-    }
+
     static bool ValidRect(const Rect& r) noexcept {
         return std::isfinite(r[0]) && std::isfinite(r[1]) && std::isfinite(r[2]) &&
             std::isfinite(r[3]) && r[2]>r[0] && r[3]>r[1];

@@ -277,6 +277,30 @@ TEST_CLASS(SubtitleBackingLipTests) {
         return ApplySubtitleTextReduction(g,reduction,padding,true,floating);
     }
 public:
+    TEST_METHOD(WorkerBackingRequiresExactSourceAndAcceptedGlyphsBeforeCleanup) {
+        for(auto format:{Format::P010,Format::P210,Format::DecodedDv,Format::Rgb})
+            for(bool top:{false,true}) {
+                Frame frame(6,format,top);frame.Lip(30,true);
+                auto cue=AcquireOnHeap(frame);
+                auto worker=std::make_unique<SubtitleWorkerPresentation>();
+                auto& preview=cue->preview;
+                auto& c=preview.current;
+                c.sharedPicture.required=true;c.sharedPicture.identity=c.identity;
+                c.sharedPicture.bounds={0,c.pictureTop,c.width,c.pictureBottom,c.width,c.height};
+                const auto move=Geometry(*cue);
+                worker->After(frame.Source(),c,40);
+                const auto& proof=WorkerSubtitleBacking::Select(preview,cue->accepted,c.identity,7,8,nullptr);
+                Assert::IsTrue(proof.valid);
+                AssertCurrentCleanupRows(proof,frame);
+                const auto result=ApplyCurrentSubtitleBackingLip(move,proof,c.identity,7,8);
+                AssertGeometryExceptCleanup(move,result);
+                Assert::IsTrue(result.generatedCleanup.Valid());
+                auto altered=cue->accepted;altered.signature[0]^=1;
+                Assert::IsFalse(WorkerSubtitleBacking::Select(preview,altered,c.identity,7,8,nullptr).valid);
+                Assert::IsFalse(WorkerSubtitleBacking::Select(preview,cue->accepted,Identity(3),7,8,nullptr).valid);
+                Assert::IsFalse(WorkerSubtitleBacking::Select(preview,cue->accepted,c.identity,7,9,nullptr).valid);
+            }
+    }
     TEST_METHOD(KnownBackingSurvivesCaptionPlaneJitterWithoutBorrowingCropAuthority) {
         for(auto format:{Format::P010,Format::P210,Format::DecodedDv,Format::Rgb})
             for(bool top:{false,true})for(int delta:{1,2}) {

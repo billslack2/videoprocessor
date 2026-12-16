@@ -3,6 +3,7 @@
 #include "../PicturePlacementUpdatePolicy.h"
 #include "SubtitleBarRecovery.h"
 #include "FramingIncidentEvent.h"
+#include "SubtitleSubmissionTrace.h"
 #include "ExperimentalAspectShadow.h"
 #include "ExperimentalAspectActive.h"
 #include "OutputFrameStamp.h"
@@ -5484,14 +5485,12 @@ struct LibplaceboVideoRenderer::Impl
     ActiveOverrun activeOverrunPeak;
     ActiveOverrun activeOverrunAwaitingGpu;
     std::array<AlphaD3D11FrameGpuTimer::Sample, 64> activeOverrunGpuSamples{};
-    SubtitlePendingMeasurementGuard subtitlePendingGuard;
     struct SubtitlePerfWindow {
-        uint64_t frames=0,pending=0,recovered=0,compose[2]{},gpuSamples[2]{};
+        uint64_t frames=0,pending=0,verifiedPending=0,compose[2]{},gpuSamples[2]{};
         double consumeMs=0,consumePeak=0,composeCpu[2]{},gpuMs[2]{},gpuPeak[2]{};
     } subtitlePerf;
     ULONGLONG subtitlePerfTick=0;
     SubtitleBoxPresentation subtitleBoxPresentation;
-    SubtitleCueContinuationGuard subtitleCueContinuation;
     std::string subtitleContinuationLogReason;
     uint64_t subtitleContinuationLogTick=0;
     bool subtitleContinuationStateLogged=false;
@@ -5556,6 +5555,7 @@ struct LibplaceboVideoRenderer::Impl
         AlphaSourceCrop::CropPresentationAdmissionState cropAdmission{};
         uint64_t viewportEpoch=0;
         SubtitlePreviewMode subtitleMode=SubtitlePreviewMode::None;
+        SubtitleSubmission::Decision submittedCue;
         QualifiedSubtitlePresentationEvidence captionOwnershipProof;
         ActivePictureFrameIdentity captionOwnershipIdentity;
         uint64_t captionOwnershipPolicy=0,captionOwnershipContinuity=0,captureClockFrequency=0;
@@ -5625,6 +5625,7 @@ struct LibplaceboVideoRenderer::Impl
     uint64_t temporalLastLogSelected=0,temporalLastLogTick=0;
     SubmittedOutputGeometryTrace submittedOutputGeometryTrace;
     FramingIncident::Detector framingIncidentDetector;
+    SubtitleSubmission::History subtitleSubmissionHistory;
     const bool framingIncidentExplicit=[] {
         char value[2]{};
         return GetEnvironmentVariableA("VP_AUTO_FRAMING_CAPTURE",value,sizeof(value))==1 && value[0]=='1';
@@ -5638,7 +5639,6 @@ struct LibplaceboVideoRenderer::Impl
     SubtitlePaddingGuard subtitlePaddingGuard;
     SubtitleLayoutAnchor subtitleLayoutAnchor;
     SubtitleDonorGeometryTracker subtitleDonorGeometry;
-    SubtitleBackingLipContinuity subtitleBackingLipContinuity;
     ActivePictureBounds scopeSubtitleAnalysisBounds;
     SubtitlePictureAuthority subtitleSharedPicture;
     SubtitleCutPasteGeometry subtitleLoggedLayout;
@@ -6619,7 +6619,7 @@ struct LibplaceboVideoRenderer::Impl
 			pl_mpv_user_shader_destroy(&nlsHook);
             pl_mpv_user_shader_destroy(&subtitleCutPasteHook);
             subtitleCutPasteHookFailed = false;
-            subtitleCutPastePresentation.Reset(); subtitleLayoutAnchor.Reset(); subtitleBackingLipContinuity.Reset(); subtitleDonorGeometry.Reset();
+            subtitleCutPastePresentation.Reset(); subtitleLayoutAnchor.Reset(); subtitleDonorGeometry.Reset();
 			temporalRenderer.Clear();
             subtitlePreparationRenderer.Reset();
             pl_renderer_destroy(&renderer);
@@ -10555,12 +10555,8 @@ struct LibplaceboVideoRenderer::Impl
             key.text.diagnosticReason = "input-cadence-not-analyzed";
             return key;
         }
-        subtitleMeasurementWorker.Submit(key,[prepared,key,prior,fps,nativeEvidence](SubtitleMeasurementSampler& scanner,const SubtitleBarTrackingReference& previous) {
-            const auto& reference=previous.IsImmediatePredecessor(key.identity,key.width,key.height,
-                key.policyGeneration,key.continuityGeneration,key.scriptHint)?previous:prior;
-            return scanner.Measure(prepared.source,key,reference,fps,nativeEvidence,
-                ExperimentalAspect::ActiveTrialEnabled());
-        });
+        subtitleMeasurementWorker.SubmitPrepared(key,prepared,prior,fps,nativeEvidence,
+            ExperimentalAspect::ActiveTrialEnabled());
         return key;
     }
 
@@ -10805,11 +10801,10 @@ struct LibplaceboVideoRenderer::Impl
             if (subtitleOnly)
             {
                 ClearScopeSubtitleEvidence();
-                subtitleBoxPresentation.Reset(); subtitleCueContinuation.Reset();
-                subtitlePendingGuard.Reset();
+                subtitleBoxPresentation.Reset();
                 subtitlePaddingGuard.Reset();
                 subtitleCutPastePresentation.Reset();
-                subtitleLayoutAnchor.Reset(); subtitleBackingLipContinuity.Reset(); subtitleDonorGeometry.Reset();
+                subtitleLayoutAnchor.Reset(); subtitleDonorGeometry.Reset();
                 lastRenderedCaptionAnchor = {};
                 captionConfirmationHold = {};
                 DebugLog::Log("Alpha subtitle presentation update: AR authority, history and admission preserved; subtitle placement refreshed; viewport=%llu",
@@ -11512,12 +11507,11 @@ struct LibplaceboVideoRenderer::Impl
         activePictureAnalysisDomainKey = 0;
         activePictureAnalysisSourceGeneration = 0;
         sceneDetector.Reset(sceneDetectorGeneration);
-        subtitleBoxPresentation.Reset(); subtitleCueContinuation.Reset();
-        subtitlePendingGuard.Reset();
+        subtitleBoxPresentation.Reset();
         subtitleStabilityTelemetry.Reset();
         subtitlePaddingGuard.Reset();
         subtitleCutPastePresentation.Reset();
-        subtitleLayoutAnchor.Reset(); subtitleBackingLipContinuity.Reset(); subtitleDonorGeometry.Reset();
+        subtitleLayoutAnchor.Reset(); subtitleDonorGeometry.Reset();
         subtitleTemporalValid = false;
         subtitleTemporalCleanFrames = 0;
     }
@@ -14579,8 +14573,7 @@ struct LibplaceboVideoRenderer::Impl
             cropPresentationAdmission = {};
             submittedNativeScopeAnchor = {};
             sceneDetector.Reset(sceneDetectorGeneration);
-            subtitleBoxPresentation.Reset(); subtitleCueContinuation.Reset();
-            subtitlePendingGuard.Reset();
+            subtitleBoxPresentation.Reset();
             subtitleTemporalValid = false;
             subtitleTemporalCleanFrames = 0;
         }
@@ -15972,6 +15965,7 @@ struct LibplaceboVideoRenderer::Impl
         subtitleIdentity.rendererGeneration = frameGeneration;
         bool currentMeasuredCaptionAvailable = false;
         bool currentSubtitlePendingPixelsVerified = false;
+        SubtitleSubmission::Decision sourceCueDecision;
         auto& currentSubtitlePreview=subtitlePreviews->current;
         SubtitleCueContinuation currentCueContinuation;
         bool currentNoCaptionConfirmed = false;
@@ -16153,30 +16147,11 @@ struct LibplaceboVideoRenderer::Impl
             pendingCurrentPixelsVerified=false;
             if(!currentSubtitlePreview.available) {
                 ++subtitlePerf.pending;
-                pendingCurrentPixelsVerified=subtitlePendingGuard.Resolve(currentSubtitlePreview,
-                    analysisSource,subtitleFrameMs,activeSettings.subtitleHoldMs,
-                    subtitleBacklogRetirementOnly?&backlogTemplateIdentity:nullptr,
-                    subtitleBacklogRetirementOnly);
-                if(pendingCurrentPixelsVerified) {
-                    ++subtitlePerf.recovered;
-                    if(subtitlePendingGuard.DecisionDiagnostics().backlogReassociated)
-                        DebugLog::Log("SUBTITLE PENDING REASSOCIATED: frame=%llu template=%llu continuity=%llu glyph_samples=%zu",
-                            sourceSequence,backlogTemplateIdentity.acceptedSequence,
-                            currentSubtitlePreview.continuityGeneration,
-                            subtitlePendingGuard.DecisionDiagnostics().glyphSamplesChecked);
-                }
-                else if(subtitlePerf.pending-subtitlePerf.recovered<=4) {
-                    const auto& pendingDetail=subtitlePendingGuard.DecisionDiagnostics();
-                    DebugLog::Log("SUBTITLE PENDING: frame=%llu reason=%s context_mask=0x%03x glyph_samples=%zu glyph_mismatch=%d,%d shared=%d/%d bars=%d revalidated=%d/%d expected=%d-%d measured=%d-%d",
-                        sourceSequence,subtitlePendingGuard.DecisionReason(),
-                        pendingDetail.contextMismatch,pendingDetail.glyphSamplesChecked,
-                        pendingDetail.glyphMismatchX,pendingDetail.glyphMismatchY,
-                        pendingDetail.sharedPictureMatches?1:0,pendingDetail.sharedPictureCurrent?1:0,
-                        pendingDetail.barsAvailable?1:0,
-                        pendingDetail.topRevalidated?1:0,pendingDetail.bottomRevalidated?1:0,
-                        pendingDetail.expectedTop,pendingDetail.expectedBottom,
-                        pendingDetail.measuredTop,pendingDetail.measuredBottom);
-                }
+                pendingCurrentPixelsVerified=subtitleMeasurementWorker.TryPendingBar(
+                    currentSubtitlePreview,subtitleBoxPresentation,activeSettings.subtitleHoldMs);
+                if(pendingCurrentPixelsVerified)++subtitlePerf.verifiedPending;
+                else if(subtitlePerf.pending-subtitlePerf.verifiedPending<=4)
+                    DEBUGLOG_ENHANCED("SUBTITLE PENDING: frame=%llu reason=no-exact-worker-proof",sourceSequence);
             }
             // Recheck established glyphs even when a positive detector loses
             // the opposite picture edge. Local glyph continuation is separate
@@ -16187,10 +16162,16 @@ struct LibplaceboVideoRenderer::Impl
                 !(latestActivePicturePresentationRetentionSourceGeneration==frameGeneration &&
                   latestActivePicturePresentationRetentionSourceSequence==sourceSequence &&
                   CurrentPictureRejectsSubtitleContinuation(latestCropRetentionEvidence.activePicture,movieBounds));
-            if(!continuationBaseAvailable) subtitleCueContinuation.Reset();
-            else if(subtitleCueContinuation.NeedsCurrentProof(currentSubtitlePreview)) {
-                currentCueContinuation=subtitleCueContinuation.Prepare(currentSubtitlePreview,
-                    analysisSource,movieBounds,activeSettings.subtitleHoldMs,subtitleFrameMs);
+            if(continuationBaseAvailable && currentSubtitlePreview.current.workerContinuation) {
+                const auto start=traceActiveOverrun?SteadyClock::now():SteadyClock::time_point{};
+                if(!subtitleBoxPresentation.AdoptWorkerContinuation(currentSubtitlePreview,movieBounds,
+                    activeSettings.subtitleHoldMs,currentCueContinuation)) {
+                    const auto& proof=*currentSubtitlePreview.current.workerContinuation;
+                    currentCueContinuation.reason=proof.valid?"worker-template-mismatch":proof.reason;
+                    currentCueContinuation.templateIdentity=proof.templateIdentity;
+                }
+                if(traceActiveOverrun)subtitleContinuationSeedMs=
+                    std::chrono::duration<double,std::milli>(SteadyClock::now()-start).count();
                 const auto now=GetTickCount64();
                 if(std::strcmp(currentCueContinuation.reason,"not-eligible")!=0 &&
                     (subtitleContinuationLogReason!=currentCueContinuation.reason ||
@@ -16248,7 +16229,7 @@ struct LibplaceboVideoRenderer::Impl
             }
             const auto* cueContinuation=currentCueContinuation.valid?&currentCueContinuation:nullptr;
             const auto referenceScanStart=traceActiveOverrun?SteadyClock::now():SteadyClock::time_point{};
-            subtitleBoxPresentation.RefreshReferencePixels(currentSubtitlePreview,analysisSource);
+            subtitleBoxPresentation.RefreshReferencePixels(currentSubtitlePreview,analysisSource,true);
             if (traceActiveOverrun) {
                 subtitleReferenceScanMs=std::chrono::duration<double,std::milli>(SteadyClock::now()-referenceScanStart).count();
                 subtitleReferenceSamples=subtitleBoxPresentation.ReferenceSampleCount();
@@ -16263,21 +16244,9 @@ struct LibplaceboVideoRenderer::Impl
                 activeSettings.subtitleHoldMs,subtitleFrameMs,
                 subtitleBacklogRetirementOnly?&backlogTemplateIdentity:nullptr,
                 subtitleBacklogRetirementOnly,pendingCurrentPixelsVerified,cueContinuation);
-            if(subtitleBoxResult.confirmationPending)subtitleCueContinuation.Reset();
-            else if(continuationBaseAvailable && subtitleBoxResult.detected && !cueContinuation) {
-                const auto continuationSeedStart=traceActiveOverrun?SteadyClock::now():SteadyClock::time_point{};
-                if(!subtitleCueContinuation.Remember(currentSubtitlePreview,subtitleBoxResult,movieBounds,analysisSource))
-                    subtitleCueContinuation.AdvanceVerified(currentSubtitlePreview,subtitleBoxResult,
-                        analysisSource,movieBounds,activeSettings.subtitleHoldMs,subtitleFrameMs);
-                if (traceActiveOverrun)
-                    subtitleContinuationSeedMs=std::chrono::duration<double,std::milli>(SteadyClock::now()-continuationSeedStart).count();
-            }
-            else if(!subtitleBoxResult.detected)
-                subtitleCueContinuation.Reset();
-
-            // State-only telemetry: no extra source scan or continuation attempt.
-            const bool continuationHasReference=subtitleCueContinuation.HasReference();
-            const char* continuationSeedReason=subtitleCueContinuation.LastSeedReason();
+            const bool continuationHasReference=continuationBaseAvailable &&
+                currentSubtitlePreview.current.workerHasReference;
+            const char* continuationSeedReason=currentSubtitlePreview.current.workerSeedReason;
             const auto continuationStateNow=GetTickCount64();
             if(!subtitleContinuationStateLogged ||
                 subtitleContinuationStateLastBase!=continuationBaseAvailable ||
@@ -16415,13 +16384,6 @@ struct LibplaceboVideoRenderer::Impl
                     }
                 }
             }
-            // Only an accepted cue may seed the late-worker fallback. An
-            // unconfirmed detector candidate must never gain authority here.
-            if(!subtitleBoxResult.detected || subtitleBoxResult.confirmationPending) subtitlePendingGuard.Reset();
-            else if(currentSubtitlePreview.available && !currentSubtitlePreview.current.pendingRefresh)
-                subtitlePendingGuard.RememberAccepted(currentSubtitlePreview,subtitleBoxResult,
-                    analysisSource,subtitleFrameMs,activeSettings.subtitleHoldMs,
-                    &subtitleBoxPresentation.AcceptedCueSeedCertificate());
             subtitleMeasurementWorker.PublishBackedShadowSeed(currentSubtitlePreview,subtitleBoxResult);
             bool subtitleMoveValid=false,subtitleHookBound=false;
             const auto previousDisplayBounds=subtitlePaddingGuard.DisplayBounds();
@@ -16468,17 +16430,11 @@ struct LibplaceboVideoRenderer::Impl
                 // both decorations outside the stable glyph/layout caches.
                 move=PreserveExtendedSubtitleBackingWidth(move,safeSubtitlePadding,
                     !activeSettings.subtitleFloatBackground);
-                if(!move.valid || move.generatedCleanup.Valid() ||
-                    (subtitleCutPasteBackground!=3 && subtitleCutPasteBackground!=5))
-                    subtitleBackingLipContinuity.Reset();
                 if(move.valid && !move.generatedCleanup.Valid() &&
                     (subtitleCutPasteBackground==3 || subtitleCutPasteBackground==5)) {
                     const auto lipStarted=SteadyClock::now();
-                    auto lipSource=analysisSource;
-                    lipSource.generation=subtitleIdentity.transportGeneration;
-                    const auto lip=subtitleBackingLipContinuity.Consume(lipSource,*subtitlePreview,
-                        subtitleBoxResult,subtitleIdentity,localBoundaryPolicyGeneration,
-                        localBoundaryContinuityGeneration,65536,&move,cueContinuation);
+                    const auto& lip=WorkerSubtitleBacking::Select(*subtitlePreview,subtitleBoxResult,
+                        subtitleIdentity,localBoundaryPolicyGeneration,localBoundaryContinuityGeneration,cueContinuation);
                     currentSubtitleWorkIncomplete = !lip.valid &&
                         (std::strcmp(lip.reason,"lip-work-budget")==0 ||
                          std::strstr(lip.reason,"unavailable")!=nullptr);
@@ -16793,7 +16749,7 @@ struct LibplaceboVideoRenderer::Impl
                     }
                 }
             }
-            else { subtitleCutPastePresentation.Reset(); subtitleLayoutAnchor.Reset(); subtitleBackingLipContinuity.Reset(); subtitleDonorGeometry.Reset(); }
+            else { subtitleCutPastePresentation.Reset(); subtitleLayoutAnchor.Reset(); subtitleDonorGeometry.Reset(); }
             const bool subtitleVisible=subtitleBoxResult.detected &&
                 (!subtitleCutPasteTest || subtitleHookBound);
             const auto transition=subtitleStabilityTelemetry.Observe(subtitlePreview->current,
@@ -16960,7 +16916,7 @@ struct LibplaceboVideoRenderer::Impl
         else {
             TraceSubtitleVisit(analysisCache.get(),SubtitleTraceVisit::MeasurementDisabled,subtitleIdentity,
                 localBoundaryPolicyGeneration,localBoundaryContinuityGeneration,"live-presentation","consume","measurement-disabled");
-            subtitlePendingGuard.Reset(); subtitleBoxPresentation.Reset(); subtitleCueContinuation.Reset(); subtitleStabilityTelemetry.Reset(); subtitlePaddingGuard.Reset(); subtitleBoxResult = {}; subtitleCutPastePresentation.Reset(); subtitleLayoutAnchor.Reset(); subtitleBackingLipContinuity.Reset(); subtitleDonorGeometry.Reset();
+            subtitleBoxPresentation.Reset(); subtitleStabilityTelemetry.Reset(); subtitlePaddingGuard.Reset(); subtitleBoxResult = {}; subtitleCutPastePresentation.Reset(); subtitleLayoutAnchor.Reset(); subtitleDonorGeometry.Reset();
         }
 
         if(!reuseSubtitlePreparation) {
@@ -17112,6 +17068,16 @@ struct LibplaceboVideoRenderer::Impl
         }
         // Recovery can clear history during a repeated output. Recapture this
         // already prepared packet without consuming cue state again.
+        if(subtitleCutPasteTest) {
+            const auto& accepted=subtitleSourcePreparation.ownershipAccepted;
+            const auto& observed=subtitleSourcePreparation.ownershipObservation;
+            sourceCueDecision.accepted=accepted.detected && !accepted.confirmationPending;
+            sourceCueDecision.cue=sourceCueDecision.accepted?accepted.cue:0;
+            sourceCueDecision.measured=observed.analyzed && !observed.pendingRefresh;
+            sourceCueDecision.pendingVerified=subtitleSourcePreparation.pendingPixelsVerified;
+            sourceCueDecision.prepared=subtitleCompositionSucceeded;
+            sourceCueDecision.absent=currentNoCaptionConfirmed;
+        }
         if(reuseSubtitlePreparation && temporalSubtitleComposition && !temporalRenderer.HasCurrentFrame(sourceSequence)) {
             const bool captured=nativeSubtitleComposition?
                 temporalRenderer.CaptureNativeComposition(d3d11->gpu,image,sourceSequence,
@@ -17345,7 +17311,7 @@ struct LibplaceboVideoRenderer::Impl
             DEBUGLOG_ENHANCED("SUBTITLE PERFORMANCE CPU: schema=2 time_basis=completed_job_wall_elapsed_not_cpu window_s=%.3f optimization=%s renderer_observations=%llu renderer_partial_cue_avg_ms=%.3f renderer_partial_cue_peak_ms=%.3f pending_observations=%llu verified_pending=%llu completed_jobs=%llu results_marked_analyzed=%llu results_not_marked_analyzed=%llu jobs_without_detector_analyze_call=%llu detector_analyze_calls=%llu detector_rejected_inputs=%llu detector_same_frame_reuses=%llu detector_search_passes=%llu job_elapsed_sum_ms=%.3f job_elapsed_avg_ms=%.3f job_elapsed_peak_ms=%.3f unmarked_result_job_elapsed_ms=%.3f analyze_elapsed_sum_ms=%.3f analyze_elapsed_peak_ms=%.3f search_elapsed_sum_ms=%.3f search_elapsed_peak_ms=%.3f timing_nesting=search_in_analyze_in_job refresh_flagged_results=%llu queue_wait_avg_ms=%.3f queue_wait_peak_ms=%.3f waiting_jobs=%zu active=%d ready_results=%zu dropped_jobs=%llu lookup_misses=%llu",
                 seconds,SubtitleDetectionOptimizationName(activeSettings.subtitleDetectionOptimization),
                 subtitlePerf.frames,subtitlePerf.frames?subtitlePerf.consumeMs/subtitlePerf.frames:0,subtitlePerf.consumePeak,
-                subtitlePerf.pending,subtitlePerf.recovered,worker.completedJobs,worker.successfulJobs,worker.failed,
+                subtitlePerf.pending,subtitlePerf.verifiedPending,worker.completedJobs,worker.successfulJobs,worker.failed,
                 worker.jobsWithoutAnalyze,worker.analyzeCalls,worker.rejectedInputs,worker.sameFrameReuses,worker.detectPasses,
                 worker.jobElapsedMs,worker.completedJobs?worker.jobElapsedMs/worker.completedJobs:0,worker.jobPeakMs,
                 worker.failedJobElapsedMs,worker.analyzeElapsedMs,worker.analyzePeakMs,
@@ -17367,8 +17333,9 @@ struct LibplaceboVideoRenderer::Impl
             {char topology[2]{};
                 const DWORD topologyLength=GetEnvironmentVariableA("VP_SUBTITLE_TOPOLOGY_REUSE",topology,sizeof(topology));
                 if(topologyLength==0 || (topologyLength==1 && topology[0]=='1'))
-                    DebugLog::Log("VP subtitle topology reuse: schema=1 window_s=%.3f hits=%llu misses=%llu compared_cells=%llu budget_skips=%llu scope=current_mask_component_traversal",
-                        seconds,worker.topologyReuseHits,worker.topologyReuseMisses,worker.topologyComparedCells,worker.topologyBudgetSkips);
+                    DebugLog::Log("VP subtitle topology reuse: schema=2 window_s=%.3f hits=%llu misses=%llu compared_cells=%llu budget_skips=%llu verified_masks=%llu verified_rows=%llu scope=current_mask_component_traversal",
+                        seconds,worker.topologyReuseHits,worker.topologyReuseMisses,worker.topologyComparedCells,worker.topologyBudgetSkips,
+                        worker.verifiedMaskHits,worker.verifiedLayoutHits);
             }
             if(SubtitleMeasurementWorker::BackedShadowEnabled())
                 DebugLog::Log("VP backed subtitle shadow: schema=1 window_s=%.3f checks=%llu matches=%llu changed=%llu unknown=%llu samples=%llu seed_builds=%llu seed_failures=%llu published=%llu mailbox_drops=%llu max_seed_gap=%llu full_agree=%llu full_missing=%llu full_different=%llu full_panel_different=%llu aperture_unknown=%llu context_changes=%llu discontinuities=%llu first_source=%llu last_source=%llu check_sum_ms=%.3f check_peak_ms=%.3f seed_sum_ms=%.3f seed_peak_ms=%.3f full_grouping_skipped=0 authority=none",
@@ -20689,6 +20656,7 @@ releaseDriftBaseRetention =
                     sourceSnapshot.startupFormatKey=startupContext.sourceFormatKey;
                     sourceSnapshot.startupOutputContract=startupContext.outputContract;
                     sourceSnapshot.subtitleMode=subtitlePreviewMode;
+                    sourceSnapshot.submittedCue=sourceCueDecision;
                     sourceSnapshot.captionOwnershipProof=temporalPolicyCaptionProof;
                     sourceSnapshot.captionOwnershipIdentity=subtitleIdentity;
                     sourceSnapshot.captionOwnershipPolicy=localBoundaryPolicyGeneration;
@@ -21919,6 +21887,9 @@ releaseDriftBaseRetention =
             const auto submittedMode = selectedPresentationValid ? selectedPresentationForCommit.subtitleMode : subtitlePreviewMode;
             // Diagnostic only, after successful render and submission. A
             // material change may be legitimate; no presentation is changed.
+            const bool traceSubtitleSubmission=(DebugLog::IsEnhancedLoggingEnabled() || framingIncidentExplicit) &&
+                SubtitlePreviewOverridesClassicHandling(submittedMode);
+            FramingIncident::Sample submittedGeometry;
             if (DebugLog::IsEnhancedLoggingEnabled() || framingIncidentExplicit) {
                 FramingIncident::Sample sample;
                 sample.submitted=true;
@@ -21942,6 +21913,7 @@ releaseDriftBaseRetention =
                 sample.nativeBounds={scopeAnchorCommit.nativeCrop.left,scopeAnchorCommit.nativeCrop.top,
                     scopeAnchorCommit.nativeCrop.right,scopeAnchorCommit.nativeCrop.bottom};
                 const auto change=framingIncidentDetector.Observe(sample);
+                if(traceSubtitleSubmission)submittedGeometry=sample;
                 if (change.triggered) {
                     FramingIncident::EventInput input;
                     input.currentIdentity=subtitleIdentity;input.selectedIdentity=submittedCaptionIdentity;
@@ -22440,6 +22412,27 @@ releaseDriftBaseRetention =
                 ObserveFlipDelay(startupCheck ? ticket : 0, record, sample, captureRateHz, desiredQueueDepth, eligible);
             }
             LogFrameStamp(stamp,record);
+            if(traceSubtitleSubmission) {
+                SubtitleSubmission::Entry entry;
+                entry.geometry=submittedGeometry;
+                entry.geometry.selectedSource=record.selectedSourceSequence;
+                entry.identity=submittedCaptionIdentity;
+                entry.decision=selectedPresentationValid?selectedPresentationForCommit.submittedCue:sourceCueDecision;
+                entry.layerSource=record.temporalActive?record.subtitleSourceSequence:
+                    (subtitleCompositionSucceeded?sourceSequence:0);
+                entry.serial=renderLoadSubmissionSerial;entry.presentId=record.presentId;
+                AnalysisDiagnosticTrace::Emit(SubtitleSubmission::Record(entry,this));
+                FramingIncident::Result gap;
+                ActivePictureFrameIdentity missing;
+                if(subtitleSubmissionHistory.Observe(entry,gap,missing)) {
+                    FramingIncident::EventInput in;
+                    in.instance=this;in.currentIdentity=in.selectedIdentity=missing;
+                    in.mode=static_cast<uint64_t>(submittedMode);in.temporal=record.temporalActive;
+                    in.width=width;in.height=height;in.policyGeneration=localBoundaryPolicyGeneration;
+                    in.continuityGeneration=localBoundaryContinuityGeneration;
+                    AnalysisDiagnosticTrace::Emit(FramingIncident::MakeEvent(gap,in));
+                }
+            } else subtitleSubmissionHistory.Reset();
             if (AnalysisDiagnosticTrace::FramesActive())
             {
                 // Source identity describes this render input. A temporal mix

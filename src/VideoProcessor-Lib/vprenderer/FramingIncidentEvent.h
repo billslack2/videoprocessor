@@ -17,6 +17,8 @@ struct EventInput {
 };
 inline AnalysisDiagnosticRecordV1 MakeEvent(const Result& change,const EventInput& input) noexcept {
     auto incident=AnalysisTraceRecord(input.currentIdentity,input.instance,"possible-framing-incident",
+        (change.reasons&16u)?"one-frame-same-cue-gap":
+        (change.reasons&32u)?"one-frame-cue-transition-gap":
         (change.reasons&8u)?"small-source-geometry-oscillation":"material-submitted-geometry-change");
     incident.kind=AnalysisDiagnosticRecordKindV1::Event;
     incident.sourceWidth=input.width;incident.sourceHeight=input.height;
@@ -58,6 +60,8 @@ inline AnalysisDiagnosticRecordV1 MakeEvent(const Result& change,const EventInpu
         incident.metrics[20]=change.oscillationEdges;
     }
     AnalysisTraceText(incident.detail,"possible; previous=baseline-or-B; displayed=current; candidate/published=native if flagged; m0-7=target; reason8 m11=span m12-15=A source m16-19=A target m20=edge mask");
+    if(change.reasons&48u)
+        AnalysisTraceText(incident.detail,"possible gap at displayed source; see subtitle-submit before/after; pixels may be unavailable");
     return incident;
 }
 } // namespace FramingIncident

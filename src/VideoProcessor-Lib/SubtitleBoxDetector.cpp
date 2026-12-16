@@ -574,7 +574,6 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
     evidence.rawEvidenceComplete=true;
     // Components preserve short words and punctuation until line grouping.
     // A hard component count caps noisy-frame work and yields no diagnostic.
-    constexpr size_t MaxComponents=768;
     // Labels identify sampled pixels for the whole pass, not vector slots.
     // Reconnecting a detached dot erases its component but leaves surviving
     // labels intact. Later card/weak searches must never reuse those labels.
@@ -615,11 +614,15 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
         return a.left==b.left && a.top==b.top && a.right==b.right && a.bottom==b.bottom;
     };
     TopologyPass* priorTopology=nullptr;
+    TopologyPass* completed=nullptr;
+    std::shared_ptr<const RowLayout> priorLayout;
+    bool sameMask=false;
     TopologyPass nextTopology;
     bool topologyCollect=topologyTrial;
     size_t topologyCompareRemaining=65536; // Bound total verification work per Detect.
     if(topologyTrial) {
         for(auto& pass:m_topologyPasses)if(pass.valid && pass.w==w && pass.h==h &&
+            pass.generation==source.generation && pass.accepted==acceptedPictureBounds &&
             pass.step==step && pass.top==top && pass.bottom==bottom && pass.pictureTop==pictureTop &&
             pass.pictureBottom==pictureBottom && pass.topEnd==topEnd &&
             pass.bottomStart==bottomStart && pass.nearBar==nearBarDistance &&
@@ -640,16 +643,40 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
         nextTopology.colorspace=source.colorspace;nextTopology.range=source.range;
         nextTopology.alignment=source.rgbBitAlignment;nextTopology.discarded=discardedBottomOnly;
         if(discardedBottomOnly)nextTopology.discardedRect=*discardedCard;
-        nextTopology.raw=evidence.rawInk;
+        nextTopology.accepted=acceptedPictureBounds;
+        nextTopology.generation=source.generation;
+        // Only the traversal is reusable. Compare both freshly calibrated search
+        // bands, including empty cells where another row or new text could appear.
+        if(m_verifiedReuse && acceptedPictureBounds && !discardedBottomOnly &&
+            priorTopology && priorTopology->positive &&
+            m_topologyContext.sequence>priorTopology->sourceSequence &&
+            m_topologyContext.sequence-priorTopology->sourceSequence==m_topologyContext.stride) {
+            priorLayout=priorTopology->layout;
+            sameMask=priorTopology->raw==evidence.rawInk;
+        }
+        if(sameMask) ++m_diagnostics.verifiedMaskHits;
+        else nextTopology.raw=evidence.rawInk;
     }
-    for(int y=0;y<h;++y) for(int x=0;x<w;++x)
+    const size_t visits=sameMask?priorTopology->components.size():area;
+    for(size_t cursor=0;cursor<visits;++cursor)
     {
-        if(y>=topEnd && y<bottomStart) break;
-        const int origin=y*w+x;
+        if(!sameMask && cursor==size_t(topEnd)*w && topEnd<bottomStart) {
+            cursor=size_t(bottomStart)*w;
+            if(cursor>=visits)break;
+        }
+        const int origin=sameMask?priorTopology->components[cursor].origin:int(cursor);
         if(m_mask[origin]!=1) continue;
+        const int y=origin/w,x=origin-y*w;
         Line component{{x,y,x+1,y+1},0,1};
         bool reused=false;
-        if(priorTopology) {
+        if(sameMask) {
+            const auto& saved=priorTopology->components[cursor];
+            const auto first=priorTopology->pixels.begin()+saved.offset;
+            m_flood.assign(first,first+saved.count);
+            for(int pixel:m_flood)m_mask[pixel]=2;
+            reused=true;
+            ++m_diagnostics.topologyReuseHits;
+        } else if(priorTopology) {
             const auto it=std::lower_bound(priorTopology->components.begin(),priorTopology->components.end(),origin,
                 [](const TopologyComponent& c,int value){return c.origin<value;});
             if(it!=priorTopology->components.end() && it->origin==origin &&
@@ -700,7 +727,7 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
                 if(m_mask[n]==1) { m_mask[n]=2; m_flood.push_back(n); }
             }
         }
-        if(topologyCollect) {
+        if(topologyCollect && !sameMask) {
             if(m_flood.size()>TopologyPixelLimit-nextTopology.pixels.size() || nextTopology.components.size()>=768) {
                 topologyCollect=false;++m_diagnostics.topologyBudgetSkips;
             } else {
@@ -751,8 +778,12 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
             if(!destination) {destination=&m_topologyPasses[m_topologyNextSlot];m_topologyNextSlot=(m_topologyNextSlot+1)%m_topologyPasses.size();}
             // A second pass with the same key/source must not displace the
             // prior-source lease or count as new temporal evidence.
-            if(!destination->valid || destination->sourceSequence!=m_topologyContext.sequence)
-                *destination=std::move(nextTopology);
+            if(!destination->valid || destination->sourceSequence!=m_topologyContext.sequence) {
+                if(!sameMask)*destination=std::move(nextTopology);
+                destination->sourceSequence=m_topologyContext.sequence;
+                destination->positive=false;
+                completed=destination;
+            }
         } else if(priorTopology) *priorTopology=TopologyPass{};
     }
     // Reconnect a detached dot to the stroke immediately above it (for example
@@ -1307,62 +1338,92 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
         return a.box.left<b.box.left; });
     std::array<uint16_t,MaxComponents+1> componentOwners{};
     std::array<bool,MaxComponents+1> ambiguousThaiMarks{};
-    for(const Line& c:m_components)
-    {
-        if(!substantial(c)) continue;
-        size_t best=m_lines.size(); int bestGap=w;
-        for(size_t i=0;i<m_lines.size();++i)
+    // Current color, backing, weak strokes and detached marks have already
+    // been inspected. Reuse only the pure grouping of identical surviving
+    // components. Native punctuation, panel proof and ownership still run.
+    const auto sameComponent=[&](const Line& a,const Line& b) {
+        return sameRect(a.box,b.box) && a.label==b.label && a.ink==b.ink &&
+            a.components==b.components && a.topBarInk==b.topBarInk &&
+            a.bottomBarInk==b.bottomBarInk && a.hasTextCore==b.hasTextCore &&
+            a.actualBarInk==b.actualBarInk;
+    };
+    if(completed && priorLayout && priorLayout->glyphHeight==glyphHeight &&
+        priorLayout->sparse==sparseEdgeCardScale &&
+        std::equal(m_components.begin(),m_components.end(),priorLayout->inputs.begin(),
+            priorLayout->inputs.end(),sameComponent)) {
+        m_lines=priorLayout->lines;
+        componentOwners=priorLayout->owners;
+        completed->layout=priorLayout;
+        ++m_diagnostics.verifiedLayoutHits;
+    } else {
+        for(const Line& c:m_components)
         {
-            const Line& l=m_lines[i];
-            const int overlap=std::min(l.box.bottom,c.box.bottom)-std::max(l.box.top,c.box.top);
-            const int gap=std::max(0,c.box.left-l.box.right);
-            const int height=std::max(Height(l.box),Height(c.box));
-            // Joined Arabic bodies and disconnected CJK radicals can end at
-            // different heights within one row. Preserve overlap and union-height
-            // checks while allowing either script half a glyph of baseline drift.
+            if(!substantial(c)) continue;
+            size_t best=m_lines.size(); int bestGap=w;
+            for(size_t i=0;i<m_lines.size();++i)
+            {
+                const Line& l=m_lines[i];
+                const int overlap=std::min(l.box.bottom,c.box.bottom)-std::max(l.box.top,c.box.top);
+                const int gap=std::max(0,c.box.left-l.box.right);
+                const int height=std::max(Height(l.box),Height(c.box));
+                // Joined Arabic bodies and disconnected CJK radicals can end at
+                // different heights within one row. Preserve overlap and union-height
+                // checks while allowing either script half a glyph of baseline drift.
+                const int baselineTolerance=std::max(1,(m_scriptHint==SubtitleScriptHint::Arabic || m_scriptHint==SubtitleScriptHint::Cjk)?
+                    (height+1)/2:height/3);
+                if(overlap>=std::max(1,std::min(Height(l.box),Height(c.box))/3) &&
+                    (!glyphHeight || std::abs(l.box.bottom-c.box.bottom)<=baselineTolerance) &&
+                    Height(Union(l.box,c.box))<=height*3/2+2 &&
+                    gap<=(glyphHeight?glyphHeight*SameLineGapGlyphHeights:
+                        height*SameLineGapGlyphHeights) && gap<bestGap)
+                    { best=i; bestGap=gap; }
+            }
+            if(best==m_lines.size()) m_lines.push_back(c);
+            else {
+                auto& line = m_lines[best];
+                line.box=Union(line.box,c.box); line.ink+=c.ink; ++line.components;
+                line.topBarInk+=c.topBarInk; line.bottomBarInk+=c.bottomBarInk;
+            }
+            componentOwners[c.label]=static_cast<uint16_t>(best+1);
+        }
+        // Sampling can disconnect the first stroke of a letter from its baseline.
+        // That stroke may seed another group before later letters reveal that both
+        // groups occupy the same text row. Reconcile completed groups, preserving
+        // component ownership, before punctuation and temporal signatures.
+        for(size_t i=0;i<m_lines.size();++i) for(size_t j=i+1;j<m_lines.size();) {
+            const auto& a=m_lines[i];const auto& b=m_lines[j];
+            const int height=std::max(Height(a.box),Height(b.box));
+            const int overlap=std::min(a.box.bottom,b.box.bottom)-std::max(a.box.top,b.box.top);
+            const int gap=std::max({0,a.box.left-b.box.right,b.box.left-a.box.right});
             const int baselineTolerance=std::max(1,(m_scriptHint==SubtitleScriptHint::Arabic || m_scriptHint==SubtitleScriptHint::Cjk)?
                 (height+1)/2:height/3);
-            if(overlap>=std::max(1,std::min(Height(l.box),Height(c.box))/3) &&
-                (!glyphHeight || std::abs(l.box.bottom-c.box.bottom)<=baselineTolerance) &&
-                Height(Union(l.box,c.box))<=height*3/2+2 &&
+            if(overlap>=std::max(1,std::min(Height(a.box),Height(b.box))/2) &&
+                std::abs(a.box.bottom-b.box.bottom)<=baselineTolerance &&
+                Height(Union(a.box,b.box))<=height*3/2+2 &&
                 gap<=(glyphHeight?glyphHeight*SameLineGapGlyphHeights:
-                    height*SameLineGapGlyphHeights) && gap<bestGap)
-                { best=i; bestGap=gap; }
+                    height*SameLineGapGlyphHeights)) {
+                auto& merged=m_lines[i];merged.box=Union(merged.box,b.box);
+                merged.ink+=b.ink;merged.components+=b.components;
+                merged.topBarInk+=b.topBarInk;merged.bottomBarInk+=b.bottomBarInk;
+                for(auto& owner:componentOwners) {
+                    if(owner==j+1) owner=static_cast<uint16_t>(i+1);
+                    else if(owner>j+1) --owner;
+                }
+                m_lines.erase(m_lines.begin()+j);
+                j=i+1;
+            } else ++j;
         }
-        if(best==m_lines.size()) m_lines.push_back(c);
-        else {
-            auto& line = m_lines[best];
-            line.box=Union(line.box,c.box); line.ink+=c.ink; ++line.components;
-            line.topBarInk+=c.topBarInk; line.bottomBarInk+=c.bottomBarInk;
+        if(completed && m_verifiedReuse && acceptedPictureBounds && !discardedBottomOnly) {
+            auto layout=std::make_shared<RowLayout>();
+            layout->inputs=m_components;
+            layout->lines=m_lines;
+            layout->owners=componentOwners;
+            layout->glyphHeight=glyphHeight;
+            layout->sparse=sparseEdgeCardScale;
+            for(auto& c:layout->inputs)c.peakLuma=c.peakPixel=0;
+            for(auto& c:layout->lines)c.peakLuma=c.peakPixel=0;
+            completed->layout=std::move(layout);
         }
-        componentOwners[c.label]=static_cast<uint16_t>(best+1);
-    }
-    // Sampling can disconnect the first stroke of a letter from its baseline.
-    // That stroke may seed another group before later letters reveal that both
-    // groups occupy the same text row. Reconcile completed groups, preserving
-    // component ownership, before punctuation and temporal signatures.
-    for(size_t i=0;i<m_lines.size();++i) for(size_t j=i+1;j<m_lines.size();) {
-        const auto& a=m_lines[i];const auto& b=m_lines[j];
-        const int height=std::max(Height(a.box),Height(b.box));
-        const int overlap=std::min(a.box.bottom,b.box.bottom)-std::max(a.box.top,b.box.top);
-        const int gap=std::max({0,a.box.left-b.box.right,b.box.left-a.box.right});
-        const int baselineTolerance=std::max(1,(m_scriptHint==SubtitleScriptHint::Arabic || m_scriptHint==SubtitleScriptHint::Cjk)?
-            (height+1)/2:height/3);
-        if(overlap>=std::max(1,std::min(Height(a.box),Height(b.box))/2) &&
-            std::abs(a.box.bottom-b.box.bottom)<=baselineTolerance &&
-            Height(Union(a.box,b.box))<=height*3/2+2 &&
-            gap<=(glyphHeight?glyphHeight*SameLineGapGlyphHeights:
-                height*SameLineGapGlyphHeights)) {
-            auto& merged=m_lines[i];merged.box=Union(merged.box,b.box);
-            merged.ink+=b.ink;merged.components+=b.components;
-            merged.topBarInk+=b.topBarInk;merged.bottomBarInk+=b.bottomBarInk;
-            for(auto& owner:componentOwners) {
-                if(owner==j+1) owner=static_cast<uint16_t>(i+1);
-                else if(owner>j+1) --owner;
-            }
-            m_lines.erase(m_lines.begin()+j);
-            j=i+1;
-        } else ++j;
     }
     std::vector<SubtitleBoxRect> coreExtents;
     coreExtents.reserve(m_lines.size());
@@ -3108,6 +3169,7 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
                            (box.top>=pictureBottom && row.top>=pictureBottom)))
             box=Union(box,row);
     }
+    if(completed)completed->positive=true;
     return true;
 }
 
@@ -3206,7 +3268,9 @@ SubtitleBoxResult SubtitleBoxDetector::Analyze(const AnalysisLumaSource& source,
     }
     bool topSearchComplete=!m_workLimit && m_topSearchComplete;
     bool bottomSearchComplete=!m_workLimit && m_bottomSearchComplete;
-    if(!detected && m_nearBarDistance>0 && !discardedBottomOnly) {
+    // Exhaustion is UNKNOWN. A wider retry must not reset that budget
+    // or turn a partial observation into evidence of absence.
+    if(!detected && !m_workLimit && m_nearBarDistance>0 && !discardedBottomOnly) {
         const double widenedBefore=m_detailedDiagnostics?m_diagnostics.detectElapsedMs:0.0;
         detected=Detect(source,top,bottom,box,lines,signature,m_nearBarDistance,nullptr,acceptedPictureBounds);
         if(m_detailedDiagnostics) {
