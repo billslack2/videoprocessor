@@ -3319,6 +3319,74 @@ public:
         Assert::AreEqual<uint64_t>(1,diagnostics.fullScans);
     }
 
+    TEST_METHOD(WorkerTrackingMatchesInlineDecisionsOnBothParitiesAndCueChanges) {
+        using Fixture=CurrentExtractionFixture;
+        auto f=std::make_unique<Fixture>();
+        auto tracker=std::make_unique<SubtitleBoxPresentation>();
+        auto control=std::make_unique<SubtitleBoxPresentation>();
+        auto worker=std::make_unique<SubtitleMeasurementWorker>();
+        for(uint64_t n=101;n<=110;++n) {
+            auto k=f->frame.Key(n);
+            k.analysisStride=2;k.cadenceSkipped=n%2==0;
+            k.identity.captureTimestamp=n*166833;k.sharedPicture.identity=k.identity;
+            SubtitleBoxLookahead::BindNativeGeometryHint(k);
+            f->frame.Fill(64,900,160,980,uint16_t(200+n));
+            if(n==105)f->frame.Fill(900,1824,936,1920,568);
+            if(n==107)f->frame.Fill(900,1600,2940,2040,12);
+            const auto src=f->frame.Source();
+            worker->Submit(k,[k,src](SubtitleMeasurementSampler& sampler,const SubtitleBarTrackingReference&) {
+                return sampler.Measure(src,k,{},59.94);
+            });
+            SubtitleBoxObservation now;
+            Assert::IsTrue(WaitForRead(*worker,k,now));
+            auto preview=Fixture::Preview(now);
+            const auto result=tracker->Consume(preview,250,1000./59.94);
+            preview.current.preparedTracking.reset();
+            const auto baseline=control->Consume(preview,250,1000./59.94);
+            Assert::IsTrue(result.detected==baseline.detected && result.cue==baseline.cue &&
+                result.held==baseline.held && result.lineCount==baseline.lineCount &&
+                Fixture::SameRect(result.bounds,baseline.bounds) &&
+                tracker->TemplateDecisionFlags()==control->TemplateDecisionFlags());
+            Assert::IsFalse(control->UsedWorkerTracking());
+            if(n<=104)Assert::IsTrue(result.detected);
+            if(n>101 && n<=104)Assert::IsTrue(tracker->UsedWorkerTracking());
+            if(n>=107)Assert::IsFalse(result.detected);
+            worker->PublishTrackingReference(*tracker);
+        }
+    }
+
+    TEST_METHOD(WorkerTrackingRejectsReboundMasksGeometryAndStaleEpochs) {
+        auto f=std::make_unique<CurrentExtractionFixture>();
+        auto seed=std::make_shared<SubtitleBoxObservation>(f->Measure(101));
+        auto now=f->Measure(102);
+        if(SubtitleBoxLookahead::HasCanonicalContinuity(*seed))
+            seed->ink=seed->continuityEvidence->comparison;
+        PreparedSubtitleTracking::Prepare(seed,now);
+        const auto& proof=now.preparedTracking;
+        Assert::IsTrue(proof && proof->Matches(*seed,proof->current));
+        auto changed=proof->current;
+        ++changed.identity.captureTimestamp;
+        Assert::IsFalse(proof->Matches(*seed,changed));
+        changed=proof->current;++changed.policyGeneration;
+        Assert::IsFalse(proof->Matches(*seed,changed));
+        changed=proof->current;++changed.continuityGeneration;
+        Assert::IsFalse(proof->Matches(*seed,changed));
+        changed=proof->current;++changed.identity.sourceFormatGeneration;
+        Assert::IsFalse(proof->Matches(*seed,changed));
+        changed=proof->current;++changed.text.lineBounds[0].left;
+        Assert::IsFalse(proof->Matches(*seed,changed));
+        changed=proof->current;changed.ink=seed->ink;
+        Assert::IsFalse(proof->Matches(*seed,changed));
+        changed=*seed;++changed.pictureBottom;
+        Assert::IsFalse(proof->Matches(changed,proof->current));
+        changed=*seed;changed.ink=proof->current.ink;
+        Assert::IsFalse(proof->Matches(changed,proof->current));
+        auto later=f->Measure(103);
+        ++later.continuityGeneration;
+        PreparedSubtitleTracking::Prepare(seed,later);
+        Assert::IsFalse(bool(later.preparedTracking));
+    }
+
     TEST_METHOD(FullScanCanSpanAnInputTickWithoutLosingItsCurrentPixelCheck) {
         const auto cadence=SubtitleAnalysisCadence(60000./1001.,false);
         auto fixture=std::make_unique<CurrentExtractionFixture>();

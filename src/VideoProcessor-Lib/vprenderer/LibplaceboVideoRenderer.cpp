@@ -16311,7 +16311,7 @@ struct LibplaceboVideoRenderer::Impl
                     currentNoCaptionConfirmed ? SubtitleTraceVisit::ConsumeAbsent :
                     exact ? SubtitleTraceVisit::ConsumeOther : SubtitleTraceVisit::ConsumePending;
                 if (FirstSubtitleTrace(analysisCache.get(),visit))
-                    DebugLog::Log("VP subtitle renderer: stage=consume mono_us=%lld generation=%llu source=%llu source_frame=%llu capture_timestamp=%llu format_generation=%llu renderer_generation=%llu viewport=%llu domain=%llu policy=%llu continuity=%llu mode=%d exact=%d analyzed=%d cadence_skipped=%d raw_cue=%d raw_reason=%s accepted=%d held=%d confirmation_pending=%d absent_confirmed=%d pending_pixels_verified=%d continuation_verified=%d worker_refresh=%d pending_refresh=%d decision=%s cue=%llu raw_lines=%d raw_box=%d,%d-%d,%d accepted_box=%d,%d-%d,%d picture_y=%d-%d",
+                    DebugLog::Log("VP subtitle renderer: stage=consume mono_us=%lld generation=%llu source=%llu source_frame=%llu capture_timestamp=%llu format_generation=%llu renderer_generation=%llu viewport=%llu domain=%llu policy=%llu continuity=%llu mode=%d exact=%d analyzed=%d cadence_skipped=%d raw_cue=%d raw_reason=%s accepted=%d held=%d confirmation_pending=%d absent_confirmed=%d pending_pixels_verified=%d continuation_verified=%d worker_refresh=%d pending_refresh=%d decision=%s cue=%llu raw_lines=%d raw_box=%d,%d-%d,%d accepted_box=%d,%d-%d,%d picture_y=%d-%d tracking_worker=%d",
                         SubtitleMeasurementWorker::TraceMonotonicUs(),subtitleIdentity.transportGeneration,
                         subtitleIdentity.acceptedSequence,subtitleIdentity.sourceFrameNumber,subtitleIdentity.captureTimestamp,
                         subtitleIdentity.sourceFormatGeneration,subtitleIdentity.rendererGeneration,subtitleIdentity.viewportGeneration,
@@ -16324,7 +16324,7 @@ struct LibplaceboVideoRenderer::Impl
                         observed.text.lineCount,observed.text.bounds.left,observed.text.bounds.top,
                         observed.text.bounds.right,observed.text.bounds.bottom,subtitleBoxResult.bounds.left,
                         subtitleBoxResult.bounds.top,subtitleBoxResult.bounds.right,subtitleBoxResult.bounds.bottom,
-                        observed.pictureTop,observed.pictureBottom);
+                        observed.pictureTop,observed.pictureBottom,subtitleBoxPresentation.UsedWorkerTracking()?1:0);
                 if (exact && traceTwoLines && (!subtitleBoxResult.detected || subtitleBoxResult.cue != previousCue.cue) &&
                     FirstSubtitleTrace(analysisCache.get(),subtitleBoxResult.detected ?
                         SubtitleTraceVisit::ConfirmationAccepted : SubtitleTraceVisit::ConfirmationRejected)) {
@@ -16395,6 +16395,7 @@ struct LibplaceboVideoRenderer::Impl
                     }
                 }
             }
+            subtitleMeasurementWorker.PublishTrackingReference(subtitleBoxPresentation);
             subtitleMeasurementWorker.PublishBackedShadowSeed(currentSubtitlePreview,subtitleBoxResult);
             bool subtitleMoveValid=false,subtitleHookBound=false;
             const auto previousDisplayBounds=subtitlePaddingGuard.DisplayBounds();

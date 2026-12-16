@@ -623,6 +623,20 @@ public:
         static const bool enabled=[] {char value[2]{};return GetEnvironmentVariableA("VP_SUBTITLE_BACKED_SHADOW",value,sizeof(value))==1 && value[0]=='1';}();
         return enabled;
     }
+    // One immutable acquired mask. Contention only loses an optimization:
+    // neither thread waits, and the renderer checks both inputs on every use.
+    void PublishTrackingReference(const SubtitleBoxPresentation& tracker) noexcept {
+        try {
+            std::unique_lock<std::mutex> lock(m_trackingMutex,std::try_to_lock);
+            if(!lock.owns_lock())return;
+            const auto* seed=tracker.TrackingReference();
+            if(!seed) {m_trackingReference.reset();return;}
+            if(m_trackingReference && PreparedSubtitleTracking::SameInputs(*seed,*m_trackingReference))return;
+            auto copy=std::make_shared<SubtitleBoxObservation>();
+            PreparedSubtitleTracking::CopyMaskInputs(*copy,*seed);
+            m_trackingReference=std::move(copy);
+        } catch(...) {} // An allocation failure cannot veto video.
+    }
     // Called only for the currently consumed cue. Never wait on the worker;
     // the bounded mailbox is drained and its prior references destroyed there.
     void PublishBackedShadowSeed(const SubtitleBoxPreview& preview,const SubtitleBoxResult& accepted) {
@@ -1114,6 +1128,14 @@ private:
             const double waited=std::chrono::duration<double,std::milli>(workStart-job.queued).count();
             SubtitleBoxObservation result=job.key;
             try {result=job.work(scanner,previous);if(!job.key.cadenceSkipped)previous=SubtitleBoxLookahead::AdvanceBarTrackingReference(result);} catch(...) {result.analyzed=false;}
+            if(result.analyzed && result.ink)try {
+                std::shared_ptr<const SubtitleBoxObservation> seed;
+                {
+                    std::unique_lock<std::mutex> lock(m_trackingMutex,std::try_to_lock);
+                    if(lock.owns_lock())seed=m_trackingReference;
+                }
+                PreparedSubtitleTracking::Prepare(seed,result);
+            } catch(...) {result.preparedTracking.reset();}
             const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-workStart).count();
             const auto detector=scanner.TakeDetectorDiagnostics();
             const auto regroup=scanner.TakeRegroupDiagnostics();
@@ -1204,6 +1226,8 @@ private:
         }
     }
     Diagnostics m_diagnostics;
+    std::mutex m_trackingMutex;
+    std::shared_ptr<const SubtitleBoxObservation> m_trackingReference;
     std::mutex m_shadowMutex;
     SubtitleBackedCueShadow::Seed m_shadowMailbox{};
     bool m_shadowPending=false;uint64_t m_shadowMailboxEpoch=0;
