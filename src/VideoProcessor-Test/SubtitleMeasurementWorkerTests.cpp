@@ -932,6 +932,53 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
         }
     }
 
+    TEST_METHOD(TrialAcquiresNativeBarsFromPausedCaptionAndUsesOnlyPublishedRectangle) {
+        char* path=nullptr;size_t length=0;
+        _dupenv_s(&path,&length,"VP_NATIVE_PAUSED_REPLAY");
+        const std::string root=path?path:"";std::free(path);
+        if(root.empty()){Logger::WriteMessage("VP_NATIVE_PAUSED_REPLAY unavailable.");return;}
+        SubtitleMeasurementSampler sampler;SubtitleBoxPresentation tracker;
+        SubtitleCutPastePresentation cutter;SubtitleLayoutAnchor anchor;
+        ActivePictureTransitionModel model;ActivePictureBounds accepted{};
+        size_t total=0,confirmed=0;uint64_t last=0;
+        SubtitleBoxRect destination{};
+        for(int frame=1;frame<=64;++frame) {
+            std::vector<uint8_t> bytes;AnalysisLumaSource source;SubtitleBoxObservation key;
+            LoadCapturedSource(root,frame,bytes,source,key);
+            const auto& id=key.identity;
+            Assert::IsTrue(id.acceptedSequence>last);last=id.acceptedSequence;
+            source.generation=id.transportGeneration;
+            key.sharedPicture.bounds=accepted;
+            auto raw=ExtractActivePictureEvidence(source);
+            const auto m=sampler.Measure(source,key,{},23.976,raw,true);
+            const auto& proof=m.subtitleArProof;
+            Assert::IsTrue(proof.IsCurrentFor(source,id,key.policyGeneration,key.continuityGeneration,key.scriptHint));
+            Assert::IsFalse(m.subtitleArDarkness.EffectiveNearBlack());
+            const auto selected=SelectSubtitleAssistedPictureEvidence(source,raw,id,proof,
+                key.policyGeneration,key.continuityGeneration,key.scriptHint,true);
+            const auto d=model.Observe(MakeActivePictureObservation(selected,id.acceptedSequence,23.976));
+            ++total;
+            if(accepted.rasterWidth) {
+                Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(m));
+                Assert::AreEqual(accepted.top,m.pictureTop);Assert::AreEqual(accepted.bottom,m.pictureBottom);
+                const auto p=CurrentExtractionFixture::Preview(m);
+                const auto text=tracker.Consume(p,250,1000./23.976);
+                const auto move=CurrentExtractionFixture::Compose(cutter,anchor,text,p);
+                Assert::IsTrue(move.valid && text.lineCount==2);
+                Assert::IsTrue(move.content.left<=1017 && move.content.right>=2820);
+                if(!destination.Valid())destination=move.destination;
+                Assert::IsTrue(CurrentExtractionFixture::SameRect(move.destination,destination));
+                ++confirmed;
+            }
+            if(d.publish) {
+                Assert::AreEqual((int)ActivePictureTransitionModel::INITIAL_CONFIRMATIONS,(int)total);
+                Assert::IsTrue(d.stable);accepted=d.bounds;
+                Assert::AreEqual(254,accepted.top);Assert::AreEqual(1906,accepted.bottom);
+            }
+        }
+        Assert::AreEqual(60,int(confirmed));
+    }
+
     TEST_METHOD(NativePausedTwoLineCueUsesTheSubmittedMovieEvenWithRejectedFreshBars) {
         char* path=nullptr;size_t length=0;
         _dupenv_s(&path,&length,"VP_NATIVE_PAUSED_REPLAY");

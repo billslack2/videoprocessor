@@ -535,6 +535,27 @@ ActivePictureVerticalBarProfile InspectVerticalCropBarProfile(
 		Percentile(us, .9) - Percentile(us, .1) > tolerance ||
 		Percentile(vs, .9) - Percentile(vs, .1) > tolerance)
 		return result;
+    // A very dark encoded bar can carry small, sparse chroma excursions.
+    // Only recheck near digital black. Keep both the discard boundary and
+    // any visible or spatially sustained change subject to the strict test.
+    int chromaRechecks=0;
+    const auto isolatedBlackChroma=[&](int x,int y,int first,int last,int dy,int duv) {
+        constexpr int radius=8;
+        if(chromaRechecks>=4 || dy>2 || duv<=tolerance || duv>6 ||
+            y<first+2 || y>=last-2 || source.width<2*radius+1 ||
+            (yMedian>2 && std::abs(yMedian-64)>2))return false;
+        ++chromaRechecks;
+        // Check both pixels of each chroma pair as well as the flanks.
+        const int pair=x & ~1;
+        for(int xx=(std::max)(0,pair-radius);xx<(std::min)(source.width,pair+radius+2);++xx) {
+            AnalysisLumaSample p;
+            if(!sampleAt(xx,y,p) || std::abs(int(p.luma)-yMedian)>2)return false;
+            const int limit=std::abs((xx&~1)-pair)==radius ? tolerance : 6;
+            if(std::abs(int(p.chromaU)-uMedian)>limit ||
+                std::abs(int(p.chromaV)-vMedian)>limit)return false;
+        }
+        return true;
+    };
 	// Inspect both complete prospective bars, including all eight immediately
 	// excluded rows and raster-edge rows. The deeper cadence matches the dense
 	// detector. This is bounded sampling, not proof about every source pixel.
@@ -570,7 +591,7 @@ ActivePictureVerticalBarProfile InspectVerticalCropBarProfile(
 					std::abs(static_cast<int>(value.chromaV) - vMedian));
 				result.maxLumaDelta = std::max(result.maxLumaDelta, dy);
 				result.maxChromaDelta = std::max(result.maxChromaDelta, duv);
-				if (dy > tolerance || duv > tolerance)
+				if ((dy > tolerance || duv > tolerance) && !isolatedBlackChroma(x,y,first,last,dy,duv))
 				{
 					++result.mismatchSamples;
 					const int boundaryRows = std::max(2, source.height / 540);

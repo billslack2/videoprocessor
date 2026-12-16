@@ -2676,9 +2676,15 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
                  (component.top<pictureTop && component.bottom>pictureTop && completedCard.top<=pictureTop));
             const bool ordinaryTerminal=(extendsLeft!=extendsRight) && terminalExtension>0 &&
                 terminalExtension<=(std::max)(2*step,seedHeight/4);
+            // A sampled row is a grid estimate. A terminal glyph wholly on
+            // the same black bar can straddle it by a sample step. Keep all
+            // native palette, surrounding black and unique-line checks below.
+            const bool inSameBar=(seed.top>=pictureBottom && component.top>=pictureBottom) ||
+                (seed.bottom<=pictureTop && component.bottom<=pictureTop);
+            const int rowSlack=ordinaryTerminal && inSameBar ? step : 0;
             bool terminalAttachedGlyph=!compactSidecarPhase && !strongSearch && attached &&
                 (ordinaryTerminal || crossesCardEdge) &&
-                component.top>=seed.top && component.bottom<=seed.bottom &&
+                component.top>=seed.top-rowSlack && component.bottom<=seed.bottom+rowSlack &&
                 cw<=seedHeight && ch<=seedHeight && rowOverlap>=ch/2 &&
                 m_flood.size()>=size_t((std::max)(3,ch/2)) &&
                 m_flood.size()*100>=size_t(cw)*ch*2 &&

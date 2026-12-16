@@ -5432,6 +5432,43 @@ namespace VideoProcessorTest
                 Assert::IsTrue(retention.excludedBandsPixelSafe,L"The exact guarded crop must be safe on these same source pixels.");
             }
         }
+        TEST_METHOD(TrialTinyChromaOnlyOnFlatBlackNotPictureOrStripe) {
+            for(bool p210:{true,false})for(int floor:{0,64})for(bool upper:{true,false})for(int sign:{-1,1}) {
+                const int w=640,h=360;P010Frame frame(w,h,32,p210);
+                const auto box=ScopePresentation(w,h,44,316);
+                const int y=upper?38:320;
+                const auto sample=[&]() {
+                    const auto p=InspectNativeVerticalBars(p210?frame.P210Source():frame.P010Source(),box,nullptr);
+                    Assert::IsTrue(p.completed);
+                    return p.clean;
+                };
+                const auto reset=[&](){frame.Fill(300,512,512);frame.BlackOutside(0,44,w,316,floor);};
+                reset();Assert::IsTrue(sample());
+                frame.FillRectangle(w-2,y,w,y+1,floor+1,512,512+5*sign);
+                Assert::IsTrue(sample());
+                frame.FillRectangle(w-12,y,w,y+1,floor+1,512,512+5*sign);
+                Assert::IsFalse(sample());
+                reset();frame.FillRectangle(w-2,y,w,y+1,floor+1,512,512+7*sign);
+                Assert::IsFalse(sample());
+                reset();frame.FillRectangle(w-2,y,w,y+1,floor+5,512,512);
+                Assert::IsFalse(sample());
+                reset();frame.FillRectangle(w-2,y,w,y+1,floor+1,512,512+5*sign);
+                frame.FillRectangle(w-4,y,w-3,y+1,160,512,512);
+                Assert::IsFalse(sample());
+                reset();const int edge=upper?43:316;
+                frame.FillRectangle(w-2,edge,w,edge+1,floor+1,512,512+5*sign);
+                Assert::IsFalse(sample());
+                reset();
+                for(int i=0;i<5;++i) {
+                    const int x=(i+1)*10*(w-1)/95;
+                    frame.FillRectangle(x,y,x+1,y+1,floor,512,512+5*sign);
+                }
+                Assert::IsFalse(sample());
+                reset();frame.FillRectangle(0,y,w,y+3,floor,512,512+6*sign);
+                Assert::IsFalse(sample());
+            }
+        }
+
         TEST_METHOD(UhdTwoStepGuardRejectsDeeperContentAndSubtitleOcclusion)
         {
             for(int barFloor:{1,64})for(bool p210:{false,true})
