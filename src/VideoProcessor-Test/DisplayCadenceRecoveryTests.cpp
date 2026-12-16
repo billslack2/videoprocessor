@@ -894,6 +894,51 @@ namespace Tests
                 Assert::IsTrue(a.Step()==Result::Waiting);
             }
         }
+        TEST_METHOD(StartupExtraSourceWithNormalFlipLeadNeedsTwoClocksAndVerification) {
+            for (double hz : {24000.0/1001, 24.0, 30.0, 50.0, 59.94}) {
+                Feed a;
+                a.i.captureHz=a.i.displayHz=hz;
+                const double p=1000.0/hz;
+                a.i.callbackAgeMs=5.25*p;
+                Assert::IsTrue(a.Run(55,2.90*p,8.31*p)==Result::CheckSource);
+                Assert::IsTrue(a.policy.SourcePending() && !a.policy.Pending());
+                const auto ticket=a.counts.cutoff;
+                Assert::IsFalse(a.policy.AllowsLearning(ticket,a.f,hz,4));
+                auto ready=[&](size_t depth,double age) {
+                    return a.policy.CanAdvanceSource(ticket,a.i.output,a.i.source,depth,age*p,hz);
+                };
+                Assert::IsTrue(ready(5,4.25));
+                Assert::IsFalse(ready(4,4.25) || ready(6,4.25) || ready(5,3.9) || ready(5,5.1));
+                Assert::IsFalse(a.policy.CanAdvanceSource(ticket+1,a.i.output,a.i.source,5,4.25*p,hz));
+                Assert::IsFalse(a.policy.CanAdvanceSource(ticket,a.i.output,a.i.source+1,5,4.25*p,hz));
+                Assert::IsFalse(a.policy.CanAdvanceSource(ticket,a.i.output,a.i.source,5,4.25*p,hz*2));
+                a.policy.CheckedSource(true,a.i.now+1000);
+                Assert::IsFalse(ready(5,4.25));
+                ++a.i.source;
+                a.i.callbackAgeMs=4.25*p;
+                Assert::IsTrue(a.Run(55,2.90*p,7.31*p)==Result::Verified);
+                Assert::IsTrue(a.policy.AllowsLearning(ticket,a.f,hz,4));
+            }
+        }
+        TEST_METHOD(StartupAmbiguousAgeCannotRetireOrBecomeSceneTarget) {
+            Feed a;
+            a.i.captureHz=a.i.displayHz=23.976;
+            a.i.callbackAgeMs=177;
+            Assert::IsTrue(a.Run(180,121,347)==Result::Inconclusive);
+            Assert::IsFalse(a.policy.SourcePending());
+            Assert::IsFalse(a.policy.AllowsLearning(a.counts.cutoff,a.f,23.976,4));
+            for (bool advanced : {true,false}) {
+                Feed b;
+                b.i.captureHz=b.i.displayHz=23.976;
+                b.i.callbackAgeMs=219;
+                Assert::IsTrue(b.Run(55,121,347)==Result::CheckSource);
+                b.policy.CheckedSource(advanced,b.i.now+1000);
+                if (advanced) Assert::IsTrue(b.Run(55,121,347)==Result::StillHigh);
+                Assert::IsFalse(b.policy.SourcePending() || b.policy.Active(b.counts.cutoff));
+                Assert::IsFalse(b.policy.AllowsLearning(b.counts.cutoff,b.f,23.976,4));
+            }
+        }
+
         TEST_METHOD(EpsonSourceSurplusMustClearBeforeOnePresentationAttempt) {
             Feed a;
             a.i.depth=5;

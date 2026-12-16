@@ -375,7 +375,13 @@ At 23.976 fps, 4.00 ms uses 9.6% of the 41.71 ms budget. Usage can exceed
 
 For flip presentations VP measures from the DXGI slot opening through the
 later of Present return and packet completion. It subtracts identified queue
-eligibility and deliberate handoff waits. A windowed composed copy has no
+eligibility and deliberate handoff waits. On matched Independent Flip the
+observer also excludes a graphics queue wait only when it blocks a packet
+from the presenting thread within this draw and ends at an observed refresh
+on this output. Unmatched waits and the packet tail still count. CPU/wait
+continues to show elapsed time including blocked time.
+
+A windowed composed copy has no
 waitable slot. VP uses the active draw time from the CPU diagnostic, plus
 submission through the end of the matched copy packet. This excludes any
 subsequent VSync wait inside Present and the desktop composition queue.
@@ -448,12 +454,17 @@ output rate as queue admission.
 
 After live warm-up, matched progressive playback with a settled source reserve,
 three presentation slots and Independent Flip can qualify. VP needs at least
-four distinct measurements over three seconds. Both the post-Present delay
-and total source age must indicate an extra refresh. Ordinary phase variation
+four distinct measurements over three seconds. A high total with a normal
+post-Present delay can qualify for a single source advance if the independent
+capture callback clock also shows an extra frame. The live queue must have
+one spare and the following source must be ready. Verification requires a
+one-frame decrease in total delay with steady presentation delay. Scene
+correction waits for a valid baseline before learning its target. Ordinary phase variation
 and Composed Flip do not qualify. A new HDMI session can arm a new check.
 Resetting the OSD counters or changing a viewport cannot.
 
-VP rechecks the monitor, queue head and measurement before dequeue. It can
+For an extra post-Present refresh, VP rechecks the monitor, queue head and
+measurement before dequeue. It can
 retire one already signaled spare slot without waiting or replacing the live
 swapchain. Only a measured improvement in both presentation and total delay
 counts as verified. A missing spare or inconclusive result ends the check.

@@ -320,6 +320,9 @@ void PMTraceConsumer::HandleDxgkQueueSubmit(
     bool isPresentPacket,
     bool isWin7)
 {
+    if (OnQueuePacket && !isWin7)
+        OnQueuePacket(hdr.TimeStamp.QuadPart, hContext, submitSequence, hdr.ProcessId, hdr.ThreadId,
+            packetType == (uint32_t) Microsoft_Windows_DxgKrnl::QueuePacketType::DXGKETW_WAIT_COMMAND_BUFFER);
     // Track GPU execution
     if (mTrackGPU) {
         bool isWaitPacket = packetType == (uint32_t) Microsoft_Windows_DxgKrnl::QueuePacketType::DXGKETW_WAIT_COMMAND_BUFFER;
@@ -381,6 +384,7 @@ void PMTraceConsumer::HandleDxgkQueueSubmit(
 
 void PMTraceConsumer::HandleDxgkQueueComplete(uint64_t timestamp, uint64_t hContext, uint32_t submitSequence)
 {
+    if (OnQueueComplete) OnQueueComplete(timestamp, hContext, submitSequence);
     // Track GPU execution of the packet
     if (mTrackGPU) {
         mGpuTrace.CompleteQueuePacket(hContext, submitSequence, timestamp);
@@ -2088,6 +2092,7 @@ void PMTraceConsumer::RuntimePresentStart(Runtime runtime, EVENT_HEADER const& h
     present->ThreadId = hdr.ThreadId;
     present->Runtime = runtime;
     present->SwapChainAddress = swapchainAddr;
+    if (OnRuntimePresent && runtime == Runtime::DXGI) OnRuntimePresent(*present);
     present->PresentFlags = dxgiPresentFlags;
     present->SyncInterval = syncInterval;
 

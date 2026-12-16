@@ -24,6 +24,7 @@ public:
         uintptr_t monitor=0;
         uint64_t format=0;
         int64_t liveStart=0;
+        bool allowLearning=true;
     };
     void Reset() { *this = {}; }
     // Only the queue owner can account for a hole in input sequence. Preserve
@@ -206,6 +207,10 @@ public:
         // Learn the resting delay after the OSD warm-up. No absolute
         // millisecond threshold assumes a particular driver or display queue.
         if (!base) {
+            if (!ctx.allowLearning) {
+                learn = 0;
+                return d;
+            }
             // A late startup can settle with a genuine extra source.
             // Require both the age of the next queued picture and stable
             // excess for two seconds before discounting exactly one period.

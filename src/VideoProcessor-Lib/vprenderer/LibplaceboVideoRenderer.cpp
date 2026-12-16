@@ -9196,7 +9196,9 @@ struct LibplaceboVideoRenderer::Impl
         const auto status = startupFlip.Observe(ticket, {FlipOutput(reserve), record.sourceSequence,
             record.swapEndQpc, sample.qpcFrequency, captureHz, sample.expectedDisplayHz,
             record.queueDepthAfterDequeue, flipQueue.Depth(), eligible &&
-                (!counts.fresh || frequency == sample.qpcFrequency)}, frame, counts);
+                (!counts.fresh || frequency == sample.qpcFrequency),
+            record.callbackQpc > 0 && record.submitQpc > record.callbackQpc ?
+                DxgiFlipQueue::Ms(record.submitQpc-record.callbackQpc) : 0.0}, frame, counts);
         if (status == Result::Waiting) return;
         if (status == Result::CheckReserve) {
             settleSubmission = renderLoadSubmissionSerial;
@@ -9205,12 +9207,14 @@ struct LibplaceboVideoRenderer::Impl
         }
         const char* result = status == Result::Normal ? "normal" :
             status == Result::CheckSpare ? "extra_refresh" :
+            status == Result::CheckSource ? "extra_before_present" :
             status == Result::Verified ? "verified" :
             status == Result::StillHigh ? "still_high" : "inconclusive";
         DebugLog::Log("VP startup flip: result=%s generation=%llu epoch=%llu source=%llu reserve=%zu depth=%zu slots=%u display_hz=%.6f present_ms=%.3f total_ms=%.3f",
             result, record.generation, displayCadenceOutputEpoch, record.sourceSequence, reserve,
             record.queueDepthAfterDequeue, flipQueue.Depth(), sample.expectedDisplayHz,
-            startupFlip.Lead(), startupFlip.Total());
+            startupFlip.Lead() > 0 ? startupFlip.Lead() : startupFlip.SampleLead(),
+            startupFlip.Total() > 0 ? startupFlip.Total() : startupFlip.SampleTotal());
     }
 
     bool RebuildPresentation(const char* trigger)
@@ -15137,7 +15141,10 @@ struct LibplaceboVideoRenderer::Impl
                 {frameGeneration, startupReadinessRevision.load(std::memory_order_acquire),
                  viewportRequestSerial, submittedChain, dequeueQpc, credit && cutReady, credit && cutSpace,
                  dropPrepared, repeatPrepared, reinterpret_cast<uintptr_t>(negotiatedMonitor),
-                 activePictureIdentity.sourceFormatGeneration, liveStartCutoff.load(std::memory_order_acquire)});
+                 activePictureIdentity.sourceFormatGeneration, liveStartCutoff.load(std::memory_order_acquire),
+                 !activeSettings.optimizeStartupDelay || startupFlip.AllowsLearning(
+                     liveStartCutoff.load(std::memory_order_acquire), observation.frame,
+                     correctionInput.displayRateHz, desiredQueueDepth)});
             if (correctionDecision.due && correctionDecision.diagnostic.sceneEventFresh &&
                 correctionDecision.blockReason==AlphaCadenceBlockReason::WaitingForFreshScene)
                 DebugLog::Log("VP scene correction deferred: source=%llu scene=%llu action=%d reason=upload_not_ready",
@@ -21505,6 +21512,7 @@ releaseDriftBaseRetention =
         };
         const auto cpuBefore=traceGeometry?threadCpu():0;
 		const SteadyClock::time_point renderStart = SteadyClock::now();
+        const int64_t drawBeginQpc=PerformanceCounterNow();
         const auto invokeCpuStart=CpuStamp::Read();
         const auto directHdrSource=FrameHdrStatus::Source(renderImage,sourceSequence,frameDvLuminance);
 		const bool targetLutApplied =
@@ -21600,6 +21608,7 @@ releaseDriftBaseRetention =
                 return drawn;
             });
         renderCallTiming.Complete();
+        const int64_t drawEndQpc=PerformanceCounterNow();
         const auto renderInvocationEnd=SteadyClock::now();
         const auto invokeCpuMs=CpuStamp::Read().Since(invokeCpuStart);
         auto callbackTiming=criticalPath.Detail(FrameCriticalPathProbe::DetailStage::PostRenderCallbacks);
@@ -22459,7 +22468,8 @@ releaseDriftBaseRetention =
             const double renderBudgetHz=OsdTimingPolicy::RenderBudgetRate(
                 captureRateHz,nominalSourceRateHz,scheduledOutputHz);
             const AlphaDxgiPresentationSample sample = ObservePresent(record, sourceRepeat, stages,
-                captureRateHz, cadenceRepeat, settled ? desiredQueueDepth : 0, activeSubmissionMs, renderBudgetHz);
+                captureRateHz, cadenceRepeat, settled ? desiredQueueDepth : 0, activeSubmissionMs, renderBudgetHz,
+                drawBeginQpc,drawEndQpc);
             earlyReserve.Surface(FlipOutput(desiredQueueDepth),submittedWidth,submittedHeight,
                 record.swapEndQpc,sample.qpcFrequency);
             const auto ticket = liveStartCutoff.load(std::memory_order_acquire);
@@ -23331,7 +23341,8 @@ releaseDriftBaseRetention =
 
     AlphaDxgiPresentationSample ObservePresent(AlphaPresentationRecord& record, SourceRepeatKind outputKind,
         const AlphaRecoveryHistory::Stages& stages = {}, double sourceHz = 0, bool plannedRepeat = false,
-        size_t settledReserve = 0, double drawWorkMs = -1, double renderBudgetHz = 0)
+        size_t settledReserve = 0, double drawWorkMs = -1, double renderBudgetHz = 0,
+        int64_t drawBegin = 0, int64_t drawEnd = 0)
     {
         const int64_t submittedAtNs = SteadyClockNowNs();
         // Both presenters reach this point only after a successful submission.
@@ -23446,7 +23457,7 @@ releaseDriftBaseRetention =
             record.selectedCaptureTimestamp, previousCaptureClock, plannedRepeat,
             matchedCapture ? settledReserve : 0,
             record.temporalActive || matchedCapture ? slotWorkMs : -1.0,
-            drawWorkMs, renderBudgetHz});
+            drawWorkMs, renderBudgetHz, drawBegin, drawEnd});
         {
             // FinishPacing can move ReadyAt past the actual waitable wake.
             // Only an unmodified, successful wait can supply phase.
@@ -29889,7 +29900,8 @@ void LibplaceboVideoRenderer::RenderLoop()
                         const bool previewCheck = m_reserveSettlement.remaining && m_reserveSettlement.previewRestore &&
                             m_impl->activeSettings.optimizeStartupDelay && !m_impl->flipQueue.Active() &&
                             !m_impl->cadencePendingActionId && correctionDecision.action == AlphaCadenceAction::None;
-                        const bool checkReserve = previewCheck || ((earlyCheck || m_reserveSettlement.remaining || retire) &&
+                        const bool sourceCheck = m_impl->startupFlip.SourcePending();
+                        const bool checkReserve = previewCheck || ((earlyCheck || sourceCheck || m_reserveSettlement.remaining || retire) &&
                             !m_reserveSettlement.previewRestore && m_impl->settleReserve.load(std::memory_order_acquire));
                         if (checkReserve) reserveDisplayHz = m_impl->QueueDisplayRefreshHz();
                         if (checkReserve &&
@@ -29920,7 +29932,7 @@ void LibplaceboVideoRenderer::RenderLoop()
                                     m_reserveSettlement.Observe(m_reserveSettlement.target,0,0,false);
                                 else
                                     m_reserveSettlement.Begin(recoveryTarget,slots,m_frameQueueMaxSize);
-                            } else if ((earlyCheck || m_reserveSettlement.remaining) && !m_transferStock) {
+                            } else if ((sourceCheck || earlyCheck || m_reserveSettlement.remaining) && !m_transferStock) {
                                 // Require real backpressure and contiguous, converted
                                 // sources. Never trim while credits are freely draining.
                                 const double period = 1000.0 / AlphaQueuePolicy::ValidFrameRateOrDefault(backlogHz);
@@ -29931,7 +29943,16 @@ void LibplaceboVideoRenderer::RenderLoop()
                                     renderCycleMs < period && queueBefore < m_frameQueueMaxSize &&
                                     (queueDepthAfterDequeue <= recoveryTarget ||
                                         oldestBeforeMs >= recoveryTarget * period);
-                                const size_t extra = previewCheck ?
+                                // Spend one *source*, never a DXGI credit, only at this
+                                // submission. The existing counted recovery path owns removal.
+                                const bool advance = sourceCheck && !previewCheck && !keptHead &&
+                                    m_impl->activeSettings.optimizeStartupDelay && m_impl->StableFlipOutput() &&
+                                    !m_impl->cadencePendingActionId && correctionDecision.action == AlphaCadenceAction::None &&
+                                    !frame.IsSourceDiscontinuity() && queueDepthAfterDequeue == recoveryTarget &&
+                                    m_impl->startupFlip.CanAdvanceSource(m_impl->liveStartCutoff.load(),
+                                        m_impl->FlipOutput(recoveryTarget),sourceSequence,queueBefore,
+                                        oldestBeforeMs,reserveDisplayHz);
+                                const size_t extra = sourceCheck ? size_t(advance) : previewCheck ?
                                     m_reserveSettlement.ObservePreview(recoveryTarget,queueDepthAfterDequeue,
                                         queueBefore,frame.IsSourceDiscontinuity() ? 0 : renderCycleMs,period) :
                                     earlyCheck ?
@@ -29954,7 +29975,7 @@ void LibplaceboVideoRenderer::RenderLoop()
                                             !item.cadenceRepeat && !item.frame.IsSourceDiscontinuity() &&
                                             !item.conversionFailed && item.converted;
                                     }
-                                    reserveResult = ready ? (previewCheck ? "preview_restore" :
+                                    reserveResult = ready ? (advance ? "startup_pre_present" : previewCheck ? "preview_restore" :
                                         earlyCheck ? earlyReserve.Reason() : "settle_excess") : "unsafe_head";
                                     if (earlyCheck) earlyReserve.ClearEvidence();
                                     if (ready) {
@@ -29968,6 +29989,11 @@ void LibplaceboVideoRenderer::RenderLoop()
                         } else if (m_reserveSettlement.remaining && frameGeneration == m_queueGeneration && !m_transferStock) {
                             reserveResult = "policy_or_output_change";
                             m_reserveSettlement = {};
+                        }
+                        if (sourceCheck) {
+                            const bool advanced = settledExcess && retire == 1;
+                            m_impl->startupFlip.CheckedSource(advanced,nowQpc);
+                            if (!advanced) reserveResult = "startup_pre_present_cancelled";
                         }
                         const auto coverUntil=m_reserveCoverUntil.load(std::memory_order_relaxed);
                         if (coverUntil && frameGeneration == m_queueGeneration &&

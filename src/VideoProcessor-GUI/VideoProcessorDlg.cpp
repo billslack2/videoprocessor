@@ -803,6 +803,10 @@ HACCEL CreateConfiguredAccelerators(
 				"render",
 				rendererIndex))
 				continue;
+			// Blank renderer slots are unassigned. Keep their one-based indices,
+			// and still reject invalid nonempty bindings during a live apply.
+			if (ConfigFile::Trim(entry.second).empty())
+				continue;
 			if (nextCommand > ID_COMMAND_RENDERER_SELECT_LAST)
 			{
 				DEBUGLOG("Renderer shortcut '%s' ignored: command capacity exceeded",

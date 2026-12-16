@@ -67,6 +67,7 @@ struct OutputIntent
     size_t settledReserve = 0; // zero for ineligible submissions
     double slotWorkMs = -1; // qualified work through swap return, less intentional waits
     double drawWorkMs = -1, renderBudgetHz = 0; // active work before submission, for composed copies
+    int64_t drawBegin = 0, drawEnd = 0;
 };
 
 inline DisplayDelay MeasureDelay(const OutputIntent& i, int64_t screen, int64_t hz, uint32_t mode)
@@ -101,9 +102,30 @@ class HeadroomWindow
     size_t first = 0, count = 0;
     int64_t ticksPerSecond = 0;
     bool copyPath = false;
+    int64_t recent[5]{};
+    double lastWait = 0;
 
 public:
-    void Clear() { first = count = 0; }
+    void Clear() {
+        first = count = 0;
+        for (auto& t : recent) t=0;
+        lastWait=0;
+    }
+    double LastDisplayWaitMs() const { return lastWait; }
+    // A wait packet alone might be a transfer, not a display dependency.
+    // Require the current render call, the same uninterrupted direct output,
+    // and a release at one of that output's actual recent screen events.
+    static double ConfirmedWait(const OutputIntent& i, const PassiveDisplayProtocol::Message& e,
+                                int64_t screen, int64_t frequency) {
+        if (e.mode != 3 || i.repeat || !i.perRefresh || i.drawBegin <= 0 ||
+            i.drawEnd <= i.drawBegin || i.drawEnd > i.start || !screen || frequency <= 0 ||
+            !e.waitBegin || e.waitEnd <= e.waitBegin || e.waitEnd > uint64_t(i.drawEnd) ||
+            e.waitBegin < uint64_t(i.drawBegin) || !(i.hz >= 10 && i.hz <= 240)) return 0;
+        const double delta=std::abs(double(int64_t(e.waitEnd)-screen)) * 1000.0 / frequency;
+        const double ms=double(e.waitEnd-e.waitBegin) * 1000.0 / frequency;
+        return delta <= 0.20 && ms >= 0.50 && ms <= 1000.0/i.hz &&
+               ms < i.slotWorkMs && ms < i.drawWorkMs ? ms : 0;
+    }
 
     void Record(const OutputIntent& i, const PassiveDisplayProtocol::Message& e,
         int64_t priorScreen, int64_t frequency)
@@ -127,9 +149,16 @@ public:
         // Flip work already includes Present, so only add its uncovered tail.
         const auto covered = copy ? i.start : i.end;
         const double tail = packet > covered ? (packet - covered) * 1000.0 / frequency : 0;
-        const double used = work + tail;
+        if (frequency != ticksPerSecond || copy != copyPath) Clear();
+        for (size_t j=4; j; --j) recent[j]=recent[j-1];
+        recent[0]=priorScreen;
+        lastWait=0;
+        for (auto t : recent) {
+            lastWait=ConfirmedWait(i,e,t,frequency);
+            if (lastWait > 0) break;
+        }
+        const double used = work - lastWait + tail;
         if (frequency != ticksPerSecond || copy != copyPath) {
-            Clear();
             ticksPerSecond = frequency;
             copyPath = copy;
         }
@@ -350,6 +379,7 @@ public:
         return result;
     }
     PresentationHeadroomV2 Headroom() const { return headroom.Snapshot(); }
+    double LastDisplayWaitMs() const { return headroom.LastDisplayWaitMs(); }
     DisplayDelay LatestDelay() const { return delay; }
     void ReportGap()
     {

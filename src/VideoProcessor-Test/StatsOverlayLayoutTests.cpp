@@ -6,6 +6,7 @@
 #include <vprenderer/StatsOverlayFrames.h>
 #include <thread>
 #include <numeric>
+#include <vprenderer/DisplayQueueWait.h>
 #include <vprenderer/PassiveDisplayStatistics.h>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -347,6 +348,52 @@ public:
         e.threadId = 45; e.address = 123; e.start = start + 2; e.screen = screen;
         e.mode = 5; e.disposition = screen ? 1 : 2;
         return e;
+    }
+
+    TEST_METHOD(OnlyCompletedQueueWaitOnSameThreadAndContextIsAttributedOnce)
+    {
+        DisplayQueueWait q;
+        q.Submit(1000,21,3,77,true);
+        q.Submit(1005,22,4,45,false);
+        q.Complete(1100,21,3);
+        Assert::IsTrue(!q.Present(1192,45).end);
+        q.Submit(2000,21,7,77,true);
+        q.Submit(2010,21,8,45,false);
+        q.Complete(2070,21,8);
+        Assert::IsTrue(!q.Present(2080,45).end);
+        q.Complete(2100,21,7);
+        Assert::IsTrue(!q.Present(2192,77).end);
+        auto found=q.Present(2192,45);
+        Assert::IsTrue(found.begin==2010 && found.end==2100);
+        Assert::IsTrue(!q.Present(2193,45).end);
+    }
+
+    TEST_METHOD(FrameCostExcludesOnlyMeasuredInDrawRefreshWaitAndKeepsPacketTail)
+    {
+        PassiveDisplayStatistics::HeadroomWindow w;
+        auto i=Frame(1190);
+        i.hz=50; i.perRefresh=true; i.slotWorkMs=19; i.drawWorkMs=17;
+        i.drawBegin=1000; i.drawEnd=1180;
+        PassiveDisplayProtocol::Message e{};
+        Assert::IsTrue(PassiveDisplayProtocol::Parse("EVENT3 4 45 0x7b 1192 1700 1 3 0x00 1205 1010 1100",e));
+        w.Record(i,e,1100,10000);
+        Assert::IsTrue(w.LastDisplayWaitMs()==9 && w.Snapshot().peak.usedMs==11);
+        for (int n=0;n<6;++n) {
+            auto j=i; auto f=e;
+            if (n==0) j.drawBegin=1011;
+            if (n==1) j.perRefresh=false;
+            if (n==2) f.mode=4;
+            if (n==3) f.waitEnd=1105;
+            if (n==4) f.waitBegin=f.waitEnd=0;
+            if (n==5) j.repeat=true;
+            w.Clear(); w.Record(j,f,1100,10000);
+            Assert::IsTrue(w.LastDisplayWaitMs()==0 && w.Snapshot().peak.usedMs==20);
+        }
+        for (auto line : {"EVENT3 4 45 0x7b 1192 1700 1 3 0x00 1205 1010",
+            "EVENT3 4 45 0x7b 1192 1700 1 3 0x00 1205 1101 1100",
+            "EVENT3 4 45 0x7b 1192 1700 1 3 0x00 1205 0 1100",
+            "EVENT3 4 45 0x7b 1192 1700 1 3 0x00 1205 1000 1300"})
+            Assert::IsFalse(PassiveDisplayProtocol::Parse(line,e));
     }
 
     TEST_METHOD(HeadroomObserverReadsNewAndLegacyPacketsWithoutChangingCounts)

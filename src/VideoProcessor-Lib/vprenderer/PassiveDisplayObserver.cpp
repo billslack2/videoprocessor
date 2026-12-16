@@ -109,9 +109,9 @@ struct PassiveDisplayObserver::State {
         if (delay.screen && (delay.generation != loggedDelay.generation ||
             delay.epoch != loggedDelay.epoch || delay.mode != loggedDelay.mode ||
             delay.screen - loggedDelay.screen >= frequency)) {
-            DebugLog::Log("VP observed display delay: generation=%llu epoch=%llu source=%llu mode=%u swap_end_qpc=%lld screen_qpc=%lld present_ms=%.3f total_ms=%.3f headroom_samples=%u work_min_ms=%.3f flip_min_ms=%.3f",
+            DebugLog::Log("VP observed display delay: generation=%llu epoch=%llu source=%llu mode=%u swap_end_qpc=%lld screen_qpc=%lld present_ms=%.3f total_ms=%.3f headroom_samples=%u work_min_ms=%.3f flip_min_ms=%.3f display_wait_ms=%.3f",
                 delay.generation, delay.epoch, delay.source, delay.mode, delay.swapEnd, delay.screen,
-                delay.leadMs, delay.totalMs, headroom.samples, headroom.workMs, headroom.flipMs);
+                delay.leadMs, delay.totalMs, headroom.samples, headroom.workMs, headroom.flipMs, meter.LastDisplayWaitMs());
             loggedDelay = delay;
         }
         std::lock_guard<std::mutex> lock(publicationMutex);
@@ -127,7 +127,7 @@ struct PassiveDisplayObserver::State {
         using PassiveDisplayProtocol::Kind;
         if(message.kind==Kind::Hello) {
             LARGE_INTEGER nativeHz{}; QueryPerformanceFrequency(&nativeHz);
-            if(hello || (message.version!=1 && message.version!=2) || message.frequency!=static_cast<uint64_t>(nativeHz.QuadPart)) return false;
+            if(hello || (message.version!=1 && message.version!=2 && message.version!=3) || message.frequency!=static_cast<uint64_t>(nativeHz.QuadPart)) return false;
             frequency=nativeHz.QuadPart; hello=true; error=ERROR_NOT_READY;
             return true;
         }
@@ -240,7 +240,7 @@ struct PassiveDisplayObserver::State {
         if(!parent.value) { error=GetLastError(); IdleUnavailable(); return; }
         const auto session=L"VPDisplay_"+std::to_wstring(GetCurrentProcessId())+L"_"+std::to_wstring(ObserverQpc());
         std::wstring command=L"\""+executable+L"\" --pid "+std::to_wstring(GetCurrentProcessId())+
-            L" --seconds 0 --packet-time 1 --parent-handle "+std::to_wstring(reinterpret_cast<uintptr_t>(parent.value))+
+            L" --seconds 0 --packet-time 2 --parent-handle "+std::to_wstring(reinterpret_cast<uintptr_t>(parent.value))+
             L" --stop-handle "+std::to_wstring(reinterpret_cast<uintptr_t>(childStop.value))+L" --session-name "+session;
         HANDLE inherited[]={inputRead.value,outputWrite.value,childStop.value,parent.value};
         SIZE_T attributeBytes=0;

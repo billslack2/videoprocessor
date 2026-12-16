@@ -632,6 +632,16 @@ TEST_CLASS(SceneCutCorrectionTests)
         }
     };
 public:
+    TEST_METHOD(UnverifiedStartupDelayDoesNotSeedSceneCorrections) {
+        Feed f;
+        f.SetRate(24000.0/1001);
+        f.ctx.allowLearning=false;
+        f.Hold(32,346.4,true);
+        Assert::IsTrue(f.policy.Baseline()==0);
+        f.ctx.allowLearning=true;
+        f.Hold(20,305.45);
+        Assert::IsTrue(std::abs(f.policy.Baseline()-305.45)<0.001);
+    }
     TEST_METHOD(MatchedProgressiveRatesUseTheirOwnPeriodForBothCutDirections) {
         for (const double hz : {24000.0/1001, 24.0, 25.0, 30000.0/1001, 30.0,
                 48000.0/1001, 48.0, 50.0, 60000.0/1001, 60.0, 72.0, 100.0,

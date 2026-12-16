@@ -28,6 +28,7 @@ public:
         size_t depth;
         unsigned slots;
         bool eligible;
+        double callbackAgeMs = 0; // capture callback to submission, independent of the observer
     };
     // First submitted source after input acquisition, a real surface
     // replacement/resize or an observed flip-mode change. An OSD reset,
@@ -161,8 +162,48 @@ public:
         }
     };
 
-    enum class Result { Waiting, Normal, CheckReserve, CheckSpare, Verified, StillHigh, Inconclusive };
+    enum class Result { Waiting, Normal, CheckReserve, CheckSpare, CheckSource, Verified, StillHigh, Inconclusive };
     bool Pending() const { return pending; }
+    bool SourcePending() const { return sourcePending; }
+    bool CanAdvanceSource(int64_t ticket, const Output& output, uint64_t submittedSource,
+                          size_t queued, double oldestMs, double hz) const {
+        if (!sourcePending || ticket != start || !open || attempted || !output.Same(last.output) ||
+            submittedSource != last.source || !SameRate(hz,hz) || queued != output.reserve+1) return false;
+        const double age = oldestMs * hz / 1000.0;
+        return age >= output.reserve && age < output.reserve+1;
+    }
+    void CheckedSource(bool advanced, int64_t now) {
+        if (!sourcePending) return;
+        sourcePending = false;
+        if (!advanced) { Finish(Result::Inconclusive); return; }
+        attempted = sourceAttempt = true;
+        oldLead = lead;
+        oldTotal = total;
+        floor = now;
+        ClearWindow();
+    }
+    // Independent flip can have one extra source already in the draw, even
+    // with a normal DXGI lead and exactly the requested number still queued.
+    static int DelayBand(const Delay& f, double hz, size_t reserve) {
+        const double scale = hz / 1000.0;
+        const double windows = f.leadMs * scale;
+        const double submitted = (f.totalMs - f.leadMs) * scale - reserve;
+        const double age = f.totalMs * scale - reserve;
+        if (windows >= 2.25 && windows <= 3.25 && submitted >= 1.15 &&
+            submitted <= 2.05 && age >= 4.05 && age <= 5.0) return 3;
+        if (!(submitted >= 0.1 && submitted <= 1.05)) return 0;
+        if (windows >= 3.55 && windows <= 4.15 && age >= 4.0 && age <= 5.0) return 2;
+        if (windows >= 2.25 && windows <= 3.25 && age <= 3.95) return 1;
+        return 0;
+    }
+    bool AllowsLearning(int64_t ticket, const Delay& f, double hz, size_t reserve) const {
+        // Outside the startup path the scene controller still needs fresh,
+        // self-consistent observations. Never restore an unverified extra frame.
+        if (Active(ticket)) return false;
+        return f.mode != 3 || DelayBand(f,hz,reserve) == 1;
+    }
+    double SampleLead() const { return sampleLead; }
+    double SampleTotal() const { return sampleTotal; }
     bool Active(int64_t ticket) const { return ticket > 0 && (ticket > start || (ticket == start && open)); }
     bool Verifying() const { return open && attempted; }
     double Lead() const { return lead; }
@@ -175,7 +216,7 @@ public:
 
     Result Observe(int64_t ticket, const Submission& i, const Delay& f, const DisplayCountersV1& c)
     {
-        if (!Active(ticket) || pending) return Result::Waiting;
+        if (!Active(ticket) || pending || sourcePending) return Result::Waiting;
         const bool firstAfterWarmup = start != ticket;
         if (firstAfterWarmup) {
             *this = {};
@@ -219,7 +260,15 @@ public:
             return Result::Waiting;
         }
         if (screen && (f.screen == screen || f.source == source)) return Result::Waiting;
+        sampleLead = f.leadMs;
+        sampleTotal = f.totalMs;
         const int band = Band(f);
+        if (band == 3) {
+            // Confirm from a second clock. Ordinary queue jitter or an old
+            // clock pair alone cannot authorize throwing away a live source.
+            const double age = i.callbackAgeMs * i.displayHz / 1000.0 - o.reserve;
+            if (!(age >= 1.0 && age < 2.0)) { ClearWindow(); return Result::Waiting; }
+        }
         if (!band || (samples && band != classification)) {
             ClearWindow();
             return Result::Waiting;
@@ -235,15 +284,21 @@ public:
         // submissions, or a burst of delayed trace messages.
         if (samples < 4 || screen - first < 3 * i.frequency) return Result::Waiting;
         if (attempted) {
-            if (band == 2) return Finish(Result::StillHigh);
+            if (band != 1) return Finish(Result::StillHigh);
             const auto improved = [&](double delta) {
                 const double frames = delta * i.displayHz / 1000.0;
                 return frames >= 0.55 && frames <= 1.45;
             };
-            return Finish(improved(oldLead-lead) && improved(oldTotal-total)
+            const bool leadOk = sourceAttempt ?
+                std::abs(oldLead-lead) * i.displayHz <= 350.0 : improved(oldLead-lead);
+            return Finish(leadOk && improved(oldTotal-total)
                 ? Result::Verified : Result::Inconclusive);
         }
         if (band == 1) return Finish(Result::Normal);
+        if (band == 3) {
+            sourcePending = true;
+            return Result::CheckSource;
+        }
         pending = true;
         return Result::CheckSpare;
     }
@@ -297,17 +352,10 @@ private:
             f.screen > f.swapEnd && f.Recent(now, 3 * last.frequency / 4);
     }
     int Band(const Delay& f) const {
-        const double scale = last.displayHz / 1000.0;
-        const double windows = f.leadMs * scale;
-        const double submitted = (f.totalMs - f.leadMs) * scale - last.output.reserve;
-        const double age = f.totalMs * scale - last.output.reserve;
-        // The source age must independently corroborate about one extra
-        // refresh on the presentation side. Reject ordinary phase drift.
-        if (!(submitted >= 0.1 && submitted <= 1.05)) return 0;
-        if (windows >= 3.55 && windows <= 4.15 && age >= 4.0 && age <= 5.0) return 2;
-        if (windows >= 2.25 && windows <= 3.25 && age <= 3.95) return 1;
-        return 0;
+        return DelayBand(f,last.displayHz,last.output.reserve);
     }
+    double sampleLead = 0, sampleTotal = 0;
+    bool sourcePending = false, sourceAttempt = false;
     Submission last{};
     DisplayCountersV1 counts{};
     int64_t start=0, floor=0, stableSince=0, first=0, screen=0;

@@ -156,6 +156,7 @@ struct PresentEvent {
     uint32_t ThreadId;          // ID of the thread that presented
     uint64_t TimeInPresent;     // The QPC duration of the Present call (only applicable for D3D9/DXGI)
     uint64_t GPUStartTime;      // QPC value when the frame's first DMA packet started
+    uint64_t WaitBegin = 0, WaitEnd = 0; // VP optional graphics queue evidence
     uint64_t PresentPacketEnd = 0; // QPC of matched DxgKrnl present queue packet completion.
     uint64_t ReadyTime;         // QPC value when the frame's last DMA packet completed
     uint64_t GPUDuration;       // QPC duration during which a frame's DMA packet was running on
@@ -241,6 +242,10 @@ struct PMTraceConsumer
     bool mFilteredProcessIds = false;   // Whether to filter presents to specific processes
 
     // Whether the analysis should track...
+    // Optional observer callbacks. Never called by the player or UI thread.
+    void (*OnQueuePacket)(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, bool) = nullptr;
+    void (*OnQueueComplete)(uint64_t, uint64_t, uint32_t) = nullptr;
+    void (*OnRuntimePresent)(PresentEvent&) = nullptr;
     bool mTrackDisplay = true;    // ... presents to the display.
     bool mTrackGPU = false;       // ... GPU work.
     bool mTrackGPUVideo = false;  // ... GPU video work (separately from non-video GPU work).
