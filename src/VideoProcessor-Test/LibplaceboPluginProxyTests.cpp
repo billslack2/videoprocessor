@@ -58,11 +58,12 @@ namespace VideoProcessorTest
 	public:
         TEST_METHOD(PluginApiVersionCompatibilityFailsClosed)
         {
-            Assert::AreEqual(uint32_t(37), VP_LIBPLACEBO_PLUGIN_API_VERSION);
-            Assert::IsTrue(IsCompatibleLibplaceboPluginApiVersion(37));
+            Assert::AreEqual(uint32_t(38), VP_LIBPLACEBO_PLUGIN_API_VERSION);
+            Assert::IsTrue(IsCompatibleLibplaceboPluginApiVersion(38));
             Assert::IsFalse(IsCompatibleLibplaceboPluginApiVersion(35));
             Assert::IsFalse(IsCompatibleLibplaceboPluginApiVersion(36));
-            Assert::IsFalse(IsCompatibleLibplaceboPluginApiVersion(38));
+            Assert::IsFalse(IsCompatibleLibplaceboPluginApiVersion(37));
+            Assert::IsFalse(IsCompatibleLibplaceboPluginApiVersion(39));
             Assert::IsFalse(IsCompatibleLibplaceboPluginApiVersion(0));
         }
 

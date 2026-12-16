@@ -5473,6 +5473,33 @@ struct LibplaceboVideoRenderer::Impl
     uint64_t incidentAttemptSerial=0;
     AnalysisPerformanceWindow analysisPerformance;
     ProcessingPerformanceWindow processingPerformance;
+    using CpuStamp=ProcessingPerformanceWindow::ThreadCpu;
+    // Partition the successful new-frame draw independently of the optional
+    // detailed trace. Never force a GPU fence or perform extra readback.
+    struct DrawProfile {
+        ProcessingPerformanceWindow::Context context{};
+        uint64_t start=0,count=0,first=0;
+        double wall=0,cpu=0,pre=0,prepare=0,invoke=0,callbacks=0,hdr=0;
+        double invokeCpu=0,hdrCpu=0,invokePeak=0,hdrPeak=0;
+        void Add(ProcessingPerformanceWindow::Context current,uint64_t now,uint64_t source,
+            double activeMs,double cpuMs,double preMs,double prepareMs,
+            double invokeMs,double drawCpuMs,double callbackMs,double hdrMs,double hdrCpuMs) {
+            if(!count || !(context==current) || now<start) {
+                *this={};context=current;start=now;first=source;
+            }
+            ++count;wall+=activeMs;cpu=CpuStamp::Sum(cpu,cpuMs);
+            pre+=preMs;prepare+=prepareMs;invoke+=invokeMs;callbacks+=callbackMs;hdr+=hdrMs;
+            invokeCpu=CpuStamp::Sum(invokeCpu,drawCpuMs);hdrCpu=CpuStamp::Sum(hdrCpu,hdrCpuMs);
+            invokePeak=(std::max)(invokePeak,invokeMs);hdrPeak=(std::max)(hdrPeak,hdrMs);
+            if(now-start<5000)return;
+            const auto mean=[this](double total){return total<0?-1.0:total/count;};
+            DebugLog::Log("VP new frame timing: generation=%llu first=%llu last=%llu n=%llu window_ms=%llu thread=%lu wall_ms=%.3f cpu_ms=%.3f wait_ms=%.3f pre_ms=%.3f prepare_ms=%.3f invoke_ms=%.3f invoke_cpu_ms=%.3f invoke_peak_ms=%.3f callbacks_ms=%.3f hdr_ms=%.3f hdr_cpu_ms=%.3f hdr_peak_ms=%.3f basis=mean_thread_kernel_user invalid=-1",
+                current.generation,first,source,count,now-start,GetCurrentThreadId(),mean(wall),mean(cpu),
+                cpu<0 || cpu>wall?-1.0:mean(wall-cpu),mean(pre),mean(prepare),mean(invoke),mean(invokeCpu),
+                invokePeak,mean(callbacks),mean(hdr),mean(hdrCpu),hdrPeak);
+            *this={};
+        }
+    } drawProfile;
     QueuedFrame::LookaheadWorker::Metrics previousWorkerMetrics;
     uint64_t lastLookaheadAbortTick=0;
     std::string lastLookaheadAbortStage;
@@ -14225,6 +14252,7 @@ struct LibplaceboVideoRenderer::Impl
         presentationAttempt.Begin();
         lastRenderPresentationPaused=false;
         const auto renderWorkStarted=SteadyClock::now();
+        const auto workCpuStart=CpuStamp::Read();
         const uint64_t incidentAttempt=incidentTraceEnabled?++incidentAttemptSerial:0;
         const bool legacyActiveWorkTrace=lightweightActiveWorkTrace || criticalPathProbe.Enabled() || outputTraceEnabled || incidentTraceEnabled;
         const bool traceActiveOverrun=legacyActiveWorkTrace || smActiveTraceEnabled;
@@ -15899,7 +15927,9 @@ struct LibplaceboVideoRenderer::Impl
         const auto measureSubtitlePreparation=[&](auto&& prepare) {
             const auto before=subtitlePreparationRenderer.RenderCallCount();
             const auto started=SteadyClock::now();
+            const auto prepareCpu=CpuStamp::Read();
             const bool result=prepare();
+            const auto prepareCpuMs=CpuStamp::Read().Since(prepareCpu);
             // Each helper below issues at most one actual pl_render_image call.
             // Binding failures and cached output draws are not preparation calls.
             const bool renderedPreparation=subtitlePreparationRenderer.RenderCallCount()!=before;
@@ -15911,7 +15941,7 @@ struct LibplaceboVideoRenderer::Impl
                     static_cast<uint64_t>(sourceSubtitleMode) |
                     (temporalRenderer.Mixing()?uint64_t(1)<<32:0) |
                     (temporalRenderer.NativeCompositionRequired()?uint64_t(1)<<33:0)},
-                    GetTickCount64(),elapsedMs);
+                    GetTickCount64(),elapsedMs,prepareCpuMs);
             }
             return result;
         };
@@ -21470,6 +21500,7 @@ releaseDriftBaseRetention =
         };
         const auto cpuBefore=traceGeometry?threadCpu():0;
 		const SteadyClock::time_point renderStart = SteadyClock::now();
+        const auto invokeCpuStart=CpuStamp::Read();
         const auto directHdrSource=FrameHdrStatus::Source(renderImage,sourceSequence,frameDvLuminance);
 		const bool targetLutApplied =
 			target.lut == displayLut && target.lut_type == PL_LUT_NORMALIZED;
@@ -21564,7 +21595,8 @@ releaseDriftBaseRetention =
                 return drawn;
             });
         renderCallTiming.Complete();
-        const auto renderInvocationEnd=traceActiveOverrun?SteadyClock::now():SteadyClock::time_point{};
+        const auto renderInvocationEnd=SteadyClock::now();
+        const auto invokeCpuMs=CpuStamp::Read().Since(invokeCpuStart);
         auto callbackTiming=criticalPath.Detail(FrameCriticalPathProbe::DetailStage::PostRenderCallbacks);
         bool rendered = hookRender.rendered;
         if (hookRender.retried)
@@ -21623,7 +21655,8 @@ releaseDriftBaseRetention =
 				std::memory_order_relaxed);
 		preparing.Complete();
         callbackTiming.Complete();
-        const auto renderCallbacksEnd=traceActiveOverrun?SteadyClock::now():SteadyClock::time_point{};
+        const auto renderCallbacksEnd=SteadyClock::now();
+        const auto hdrCpuStart=CpuStamp::Read();
         auto hdrStatusTiming=criticalPath.Detail(FrameCriticalPathProbe::DetailStage::HdrStatus);
         RendererHdrStatus renderedHdrStatus;
         if(rendered && !temporalRenderer.HdrStatusSnapshot(renderedHdrStatus))
@@ -21632,7 +21665,8 @@ releaseDriftBaseRetention =
         LogHdrPeakAnalysisMetrics(hdrPeakAnalysisDecision,sourceSequence,rendered,renderedHdrStatus);
         hdrStatusTiming.Complete();
 		const auto renderEnd = SteadyClock::now();
-		const double renderMs = std::chrono::duration<double, std::milli>(
+        const auto workCpuEnd=CpuStamp::Read();
+        const double renderMs = std::chrono::duration<double, std::milli>(
 			renderEnd - renderStart).count();
         if(traceGeometry) {
             const auto cpuAfter=threadCpu();
@@ -22665,10 +22699,20 @@ releaseDriftBaseRetention =
             }
             // Total active CPU submission/wait work, including the preparation
             // row as a subset. Present/VSync waiting is reported separately.
-            processingPerformance.RecordDraw({frameGeneration,pictureProcessingEpoch,
+            const ProcessingPerformanceWindow::Context processingContext{frameGeneration,pictureProcessingEpoch,
                 static_cast<uint64_t>(sourceSubtitleMode) | (temporalRenderer.Mixing()?uint64_t(1)<<32:0) |
-                (temporalRenderer.NativeCompositionRequired()?uint64_t(1)<<33:0)},correlationNow,
-                repeatedTemporalOutput || cadenceRepeat,activeSubmissionMs);
+                (temporalRenderer.NativeCompositionRequired()?uint64_t(1)<<33:0)};
+            const double cpuMs=CpuStamp::Sum(workCpuEnd.Since(workCpuStart),
+                repeatedTemporalOutput?0.0:preRenderTimings.activeAndLockCpuMs);
+            const bool reusedOutput=repeatedTemporalOutput || cadenceRepeat;
+            processingPerformance.RecordDraw(processingContext,correlationNow,reusedOutput,activeSubmissionMs,cpuMs);
+            if(!reusedOutput) {
+                const auto millis=[](SteadyClock::duration d){return std::chrono::duration<double,std::milli>(d).count();};
+                drawProfile.Add(processingContext,correlationNow,sourceSequence,activeSubmissionMs,cpuMs,
+                    beforeRenderMs,livePreparationMs,millis(renderInvocationEnd-renderStart),invokeCpuMs,
+                    millis(renderCallbacksEnd-renderInvocationEnd),millis(renderEnd-renderCallbacksEnd),
+                    workCpuEnd.Since(hdrCpuStart));
+            }
             analysisWorkBudget.ObserveSubmission(frameGeneration*1315423911ULL+viewportRequestSerial,
                 record.submitQpc, swapEndQpc, qpcFrequency.QuadPart, captureRateHz,
                 renderLoadDisplayRefreshHz.load(std::memory_order_acquire),
@@ -28852,6 +28896,9 @@ void LibplaceboVideoRenderer::RenderLoop()
 		}
 
 		const auto preRenderActiveStart = SteadyClock::now();
+        using CpuStamp=ProcessingPerformanceWindow::ThreadCpu;
+        auto preCpuStart=CpuStamp::Read();
+        double preCpuMs=0;
         try {
             PrimeActivePictureMeasurements(pictureMeasurementFrames,
                 activePictureLookaheadPolicyGeneration,activePictureContinuityGeneration,
@@ -29019,6 +29066,9 @@ void LibplaceboVideoRenderer::RenderLoop()
 			preview.frame.SourceBufferRelease();
 
 		{
+            // Use the same disjoint spans as activeMs. The queue wait and
+            // display-slot pacing outside those spans belong to neither row.
+            preCpuMs=CpuStamp::Read().Since(preCpuStart);
 			const auto waitStarted = SteadyClock::now();
 			std::unique_lock<std::mutex> lock(m_queueMutex);
 			m_queueChanged.wait(lock, [this]()
@@ -29029,6 +29079,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 				break;
 			dequeueWaitMs = std::chrono::duration<double, std::milli>(
 				SteadyClock::now() - waitStarted).count();
+            preCpuStart=CpuStamp::Read();
 			if (m_startupPrefillPending)
 			{
 				prefillTarget = QueueAdmissionDepthLocked(&freshStart);
@@ -29283,6 +29334,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 		const double captureRateHz =
 			m_measuredFrameRate.load(std::memory_order_relaxed);
 		const SteadyClock::time_point renderCycleStart = SteadyClock::now();
+        preCpuMs=CpuStamp::Sum(preCpuMs,CpuStamp::Read().Since(preCpuStart));
         if (invalidDvAnalysisGap && m_impl)
         {
             // A completed failed decode is also a live-analysis boundary, even
@@ -29327,10 +29379,12 @@ void LibplaceboVideoRenderer::RenderLoop()
 		try
 		{
 			const auto lockStarted = SteadyClock::now();
+            const auto lockCpuStart=CpuStamp::Read();
 			std::unique_lock<std::mutex> renderGuard(m_impl->renderMutex);
 			renderLockWaitMs = std::chrono::duration<double, std::milli>(
 				SteadyClock::now() - lockStarted).count();
 			preRenderTimings.renderLockWaitMs = renderLockWaitMs;
+            preRenderTimings.activeAndLockCpuMs=CpuStamp::Sum(preCpuMs,CpuStamp::Read().Since(lockCpuStart));
 			// UI-originated control changes never wait behind shader compilation.
 			// Coalesced work is applied here, on the render thread, once the GPU is
 			// available again and before the next frame is described.

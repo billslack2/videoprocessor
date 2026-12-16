@@ -1350,9 +1350,17 @@ public:
                 s.renderLoadGpuAvgMs=12.34;
                 s.renderLoadGpuPeakMs=123.45;
                 s.processingPerformance.preparationCalls=count;
-                s.processingPerformance.preparationCpu.peak=123.45;
+                s.processingPerformance.preparation.wall.peak=123.45;
+                s.processingPerformance.preparation.splitAvailable=true;
+                s.processingPerformance.preparation.cpuAverageMs=12.34;
+                s.processingPerformance.preparation.waitAverageMs=34.56;
                 const auto layout=rows();
                 Assert::AreEqual(original,StatsOverlayLayout::Height(layout));
+                if(vp) {
+                    const auto& prep=Find(layout,L"Prep avg (ms):");
+                    Assert::IsFalse(prep.wrap);
+                    Assert::IsTrue(StatsOverlayLayout::FitText(graphics.dc,prep.value,available)==prep.value);
+                }
                 const auto& gpu=Find(layout,L"GPU frame:");
                 Assert::IsFalse(gpu.wrap);
                 Assert::IsTrue(StatsOverlayLayout::FitText(graphics.dc,gpu.value,available)==gpu.value);
@@ -1371,26 +1379,33 @@ public:
         auto stats=Example(true);stats.renderLoadKnown=true;stats.renderLoadGpuValid=true;
         stats.renderLoadGpuAvgMs=5;stats.renderLoadGpuPeakMs=9;stats.renderLoadGpuFrames=50;stats.renderLoadFrames=120;
         auto& timing=stats.processingPerformance;timing.available=true;timing.windowMilliseconds=2000;
-        timing.preparationCalls=48;timing.preparationCpu.average=2;timing.preparationCpu.peak=10;
-        timing.sourceDraws=48;timing.sourceDrawCpu.average=12;timing.sourceDrawCpu.peak=20;
-        timing.reusedDraws=72;timing.reusedDrawCpu.average=0.5;timing.reusedDrawCpu.peak=1;
+        timing.preparation.splitAvailable=timing.sourceDraw.splitAvailable=timing.reusedDraw.splitAvailable=true;
+        timing.sourceDraw.cpuAverageMs=4.25;timing.sourceDraw.waitAverageMs=7.75;
+        timing.preparation.cpuAverageMs=1.5;timing.preparation.waitAverageMs=0.5;
+        timing.reusedDraw.cpuAverageMs=0.25;timing.reusedDraw.waitAverageMs=0.25;
+        timing.preparationCalls=48;timing.preparation.wall.average=2;timing.preparation.wall.peak=10;
+        timing.sourceDraws=48;timing.sourceDraw.wall.average=12;timing.sourceDraw.wall.peak=20;
+        timing.reusedDraws=72;timing.reusedDraw.wall.average=0.5;timing.reusedDraw.wall.peak=1;
         const auto rows=StatsOverlayWindow::BuildStatsRows(stats);
         Assert::IsTrue(Find(rows,L"GPU frame:").value.find(L"50/120 async 10s")!=std::wstring::npos);
-        Assert::IsTrue(Find(rows,L"Prep CPU/wait:").value.find(L"n=48 (2.0 s)")!=std::wstring::npos);
-        Assert::IsTrue(Find(rows,L"New CPU/wait:").value.find(L"12.00 / 20.00")!=std::wstring::npos);
-        Assert::IsTrue(Find(rows,L"Reuse CPU/wait:").value.find(L"n=72 (2.0 s)")!=std::wstring::npos);
+        Assert::IsTrue(Find(rows,L"Prep avg (ms):").value.find(L"CPU 1.50 Wait 0.50 Peak 10.00 n=48/2s")!=std::wstring::npos);
+        Assert::IsTrue(Find(rows,L"New avg (ms):").value.find(L"CPU 4.25 Wait 7.75 Peak 20.00 n=48/2s")!=std::wstring::npos);
+        Assert::IsTrue(Find(rows,L"Reuse avg (ms):").value.find(L"CPU 0.25 Wait 0.25 Peak 1.00 n=72/2s")!=std::wstring::npos);
         VerifyNative(stats);
     }
     TEST_METHOD(ProcessingRowsDistinguishUnavailableNoCallsAndMeasuredZero)
     {
         auto stats=Example(true);stats.renderLoadKnown=true;
         auto rows=StatsOverlayWindow::BuildStatsRows(stats);
-        Assert::IsTrue(Find(rows,L"Prep CPU/wait:").value==L"measuring...");
+        Assert::IsTrue(Find(rows,L"Prep avg (ms):").value==L"measuring...");
         stats.processingPerformance.available=true;stats.processingPerformance.windowMilliseconds=2000;
         stats.processingPerformance.sourceDraws=1;
         rows=StatsOverlayWindow::BuildStatsRows(stats);
-        Assert::IsTrue(Find(rows,L"Prep CPU/wait:").value==L"no calls in window");
-        Assert::IsTrue(Find(rows,L"New CPU/wait:").value.find(L"0.00 / 0.00")!=std::wstring::npos);
+        Assert::IsTrue(Find(rows,L"Prep avg (ms):").value==L"no calls in window");
+        Assert::IsTrue(Find(rows,L"New avg (ms):").value.find(L"CPU -- Wait --")!=std::wstring::npos);
+        stats.processingPerformance.sourceDraw.splitAvailable=true;
+        rows=StatsOverlayWindow::BuildStatsRows(stats);
+        Assert::IsTrue(Find(rows,L"New avg (ms):").value.find(L"CPU 0.00 Wait 0.00")!=std::wstring::npos);
         VerifyNative(stats);
         for (const bool alpha : {false, true})
             for (const bool available : {false, true})

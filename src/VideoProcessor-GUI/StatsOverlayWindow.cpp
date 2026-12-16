@@ -729,15 +729,19 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
         if (stats.isAlphaRenderer)
         {
             const auto& timing=stats.processingPerformance;
-            const auto cpuTiming=[&](const RendererRenderLoadStat& cost,uint64_t count) {
+            // CPU and off-CPU are means. Peak is elapsed time for one draw.
+            const auto drawTiming=[&](const RendererProcessingPerformance::Cost& cost,uint64_t count) {
                 if(!timing.available)return CString(L"measuring...");
                 if(!count)return CString(L"no calls in window");
-                return format(L"avg/max %.2f / %.2f ms; n=%llu (%.1f s)",cost.average,cost.peak,
+                if(!cost.splitAvailable)
+                    return format(L"CPU -- Wait -- Wall %.2f Peak %.2f",cost.wall.average,cost.wall.peak);
+                return format(L"CPU %.2f Wait %.2f Peak %.2f n=%llu/%.0fs",
+                    cost.cpuAverageMs,cost.waitAverageMs,cost.wall.peak,
                     static_cast<unsigned long long>(count),timing.windowMilliseconds/1000.0);
             };
-            add(L"Prep CPU/wait:",cpuTiming(timing.preparationCpu,timing.preparationCalls),false);
-            add(L"New CPU/wait:",cpuTiming(timing.sourceDrawCpu,timing.sourceDraws),false);
-            add(L"Reuse CPU/wait:",cpuTiming(timing.reusedDrawCpu,timing.reusedDraws),false);
+            add(L"Prep avg (ms):",drawTiming(timing.preparation,timing.preparationCalls),false);
+            add(L"New avg (ms):",drawTiming(timing.sourceDraw,timing.sourceDraws),false);
+            add(L"Reuse avg (ms):",drawTiming(timing.reusedDraw,timing.reusedDraws),false);
         }
         const CString cpuLoad = stats.cpuUsageKnown ? format(L"%.0f/%.0f%%", stats.cpuUsageAvgPercent,
             stats.cpuUsagePeakPercent) : CString(L"measuring");

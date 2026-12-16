@@ -128,7 +128,12 @@ struct RendererProcessingPerformance
     bool available = false;
     uint64_t windowMilliseconds = 0;
     uint64_t preparationCalls = 0, sourceDraws = 0, reusedDraws = 0;
-    RendererRenderLoadStat preparationCpu, sourceDrawCpu, reusedDrawCpu;
+    struct Cost {
+        RendererRenderLoadStat wall;
+        bool splitAvailable = false;
+        double cpuAverageMs = 0, waitAverageMs = 0;
+    };
+    Cost preparation, sourceDraw, reusedDraw;
 };
 
 // How much of each submitted source-frame period the renderer is consuming.
