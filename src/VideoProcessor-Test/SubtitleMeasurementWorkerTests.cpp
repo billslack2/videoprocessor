@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "CppUnitTest.h"
 #include <SubtitleMeasurementWorker.h>
+#include <vprenderer/AlphaSourceCropPolicy.h>
 #include <SubtitleEstimatedCleanup.h>
 #include <SubtitleBackingPresentation.h>
 #include <SubtitleCueContinuation.h>
@@ -928,6 +929,62 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
                 // A separate bright mark below a broken stem is not connected.
                 fill(2738,1893,2810,1898,0);check(false);
             }
+        }
+    }
+
+    TEST_METHOD(NativePausedTwoLineCueUsesTheSubmittedMovieEvenWithRejectedFreshBars) {
+        char* path=nullptr;size_t length=0;
+        _dupenv_s(&path,&length,"VP_NATIVE_PAUSED_REPLAY");
+        const std::string root=path?path:"";std::free(path);
+        if(root.empty()){Logger::WriteMessage("Set VP_NATIVE_PAUSED_REPLAY to the paused capture directory.");return;}
+        // Deliberately supply a prior submission. The capture itself started
+        // without one. This exercises both accepted histories, not cold start.
+        for(int top:{254,262}) {
+            SubtitleMeasurementSampler sampler;SubtitleBoxPresentation tracker;
+            SubtitleCutPastePresentation cutter;SubtitleLayoutAnchor anchor;
+            SubtitleBoxRect destination{};uint64_t last=0;unsigned count=0;
+            for(int frame=1;frame<=64;++frame) {
+                std::vector<uint8_t> bytes;AnalysisLumaSource source;SubtitleBoxObservation key;
+                LoadCapturedSource(root,frame,bytes,source,key);
+                const auto& id=key.identity;
+                if(last==id.acceptedSequence)continue;
+                Assert::IsTrue(id.acceptedSequence>last);last=id.acceptedSequence;
+                source.generation=id.transportGeneration;
+                AlphaSourceCrop::PresentationRecoveryInput input;
+                auto& crop=input.crop;
+                crop.frameSourceGeneration=id.transportGeneration;
+                crop.frameSourceSequence=id.acceptedSequence;
+                crop.framePresentationEpoch=input.presentationEpoch=id.viewportGeneration;
+                crop.rasterWidth=source.width;crop.rasterHeight=source.height;
+                crop.automaticCropEnabled=true;
+                crop.latestObservationIsProvisional=true;
+                auto& shown=input.submittedScopeAnchor;
+                shown.available=true;shown.sourceGeneration=id.transportGeneration;
+                shown.presentationEpoch=id.viewportGeneration;
+                shown.lastSubmittedSourceSequence=id.acceptedSequence-1;
+                shown.crop={0,top,source.width,source.height-top,source.width,source.height,
+                    double(source.width)/(source.height-2*top),ActivePictureBounds::BarAxes::TOP_BOTTOM};
+                const auto movie=AlphaSourceCrop::SelectMovieGeometry(crop,shown,input.presentationEpoch);
+                Assert::IsTrue(movie.Available() && !movie.published);
+                key.sharedPicture.bounds=movie.bounds;
+                const auto current=sampler.Measure(source,key,{},23.976);
+                Assert::IsTrue(SameAnalysisFrameIdentity(current.identity,id));
+                Assert::IsTrue(current.text.detected && current.text.lineCount==2 &&
+                    SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(current));
+                const auto final=AlphaSourceCrop::ResolveMoviePresentation(input,{});
+                Assert::IsTrue(final.applyCrop && final.sourceBounds.SameRectangleAndAxes(shown.crop));
+                Assert::AreEqual(final.sourceBounds.top,current.pictureTop);
+                Assert::AreEqual(final.sourceBounds.bottom,current.pictureBottom);
+                const auto preview=CurrentExtractionFixture::Preview(current);
+                const auto text=tracker.Consume(preview,250,1000./23.976);
+                const auto move=CurrentExtractionFixture::Compose(cutter,anchor,text,preview);
+                Assert::IsTrue(move.valid && text.lineCount==2);
+                Assert::IsTrue(move.content.left<=1017 && move.content.right>=2820);
+                if(!destination.Valid())destination=move.destination;
+                Assert::IsTrue(CurrentExtractionFixture::SameRect(destination,move.destination));
+                ++count;
+            }
+            Assert::AreEqual(64u,count);
         }
     }
 

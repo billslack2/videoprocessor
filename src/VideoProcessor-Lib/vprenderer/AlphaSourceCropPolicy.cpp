@@ -5851,18 +5851,27 @@ namespace AlphaSourceCrop
             crop.geometry.rasterWidth == crop.rasterWidth && crop.geometry.rasterHeight == crop.rasterHeight;
     }
 
+    MovieGeometry SelectMovieGeometry(const Input& crop,
+        const SubmittedNativeScopeAnchor& anchor, uint64_t presentationEpoch)
+    {
+        if (HasCurrentPublishedMovieGeometry(crop, presentationEpoch))
+            return {crop.geometry, true};
+        if (crop.framePresentationEpoch == presentationEpoch &&
+            IsCurrentSubmittedNativeScopeAnchor(anchor, crop.frameSourceGeneration,
+                crop.frameSourceSequence, presentationEpoch, crop.rasterWidth, crop.rasterHeight))
+            return {anchor.crop, false};
+        return {};
+    }
+
     Decision ResolveMoviePresentation(const PresentationRecoveryInput& input,
         const Decision& proposed)
     {
         const auto& crop = input.crop;
         const auto raster = FullRaster(crop.rasterWidth, crop.rasterHeight);
-        const bool contextCurrent = crop.frameSourceGeneration && crop.frameSourceSequence &&
-            input.presentationEpoch == crop.framePresentationEpoch;
-        const bool published=HasCurrentPublishedMovieGeometry(crop,input.presentationEpoch);
-        const bool anchored = contextCurrent && IsCurrentSubmittedNativeScopeAnchor(input.submittedScopeAnchor,
-            crop.frameSourceGeneration,crop.frameSourceSequence,input.presentationEpoch,crop.rasterWidth,crop.rasterHeight);
-        const bool useNative = crop.automaticCropEnabled && (published || anchored);
-        const auto base = useNative ? (published ? crop.geometry : input.submittedScopeAnchor.crop) : raster;
+        const auto movie = SelectMovieGeometry(crop, input.submittedScopeAnchor, input.presentationEpoch);
+        const bool published = movie.published;
+        const bool useNative = crop.automaticCropEnabled && movie.Available();
+        const auto base = useNative ? movie.bounds : raster;
 
         if (useNative && published && HasAcceptedTranslationCandidate(input,proposed)) {
             auto result=proposed;

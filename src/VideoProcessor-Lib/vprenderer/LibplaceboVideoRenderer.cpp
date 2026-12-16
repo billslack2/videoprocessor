@@ -5521,6 +5521,7 @@ struct LibplaceboVideoRenderer::Impl
         pl_rect2d layerBounds{};
         TemporalRenderer::NativePrepare nativePrepare;
         SubtitleCutPasteGeometry geometry;
+        ActivePictureBounds movieBounds;
         ActivePictureBounds captionBounds;
         SubtitleBoxObservation ownershipObservation;
         SubtitleCueContinuation continuation;
@@ -15333,7 +15334,35 @@ struct LibplaceboVideoRenderer::Impl
                 heldBarAnalysisAuthority, &subtitleBarAnalysisScheduled,
                 &subtitleBarAnalysisCompleted, retiringTranslationFitInspection);
         subtitleSharedPicture.required=true;
-        subtitleSharedPicture.bounds=inwardCaptionProtected?ActivePictureBounds{}:scopeSubtitleAnalysisBounds;
+        // Classic's shift and its inspection lease are independent of the
+        // movie's accepted edges. Snapshot the same input used for presentation
+        // before any subtitle decisions. Do not require a fresh bar observation.
+        const bool sceneVerificationHoldActive = sceneHold.cropActive;
+        const bool useSceneVerificationGeometry = sceneVerificationHoldActive && !nlsGeometryAvailable;
+        AlphaSourceCrop::Input movieInput;
+        movieInput.sharedGeometryAvailable = nlsGeometryAvailable || useSceneVerificationGeometry;
+        movieInput.geometry = useSceneVerificationGeometry ? sceneVerificationGeometry : nlsGeometry;
+        movieInput.geometrySourceGeneration = useSceneVerificationGeometry ?
+            sceneVerificationGeometrySourceGeneration : nlsGeometrySourceGeneration;
+        movieInput.classification = useSceneVerificationGeometry ?
+            ActivePictureClassification::BAR_CROP_TRUSTED : nlsGeometryClassification;
+        movieInput.authorityOrigin = useSceneVerificationGeometry ?
+            ActivePictureAuthorityOrigin::NATIVE : nlsGeometryOrigin;
+        movieInput.frameSourceGeneration = frameGeneration;
+        movieInput.frameSourceSequence = sourceSequence;
+        movieInput.framePresentationEpoch = viewportRequestSerial;
+        movieInput.rasterWidth = width;
+        movieInput.rasterHeight = height;
+        const auto sourceMovie = AlphaSourceCrop::SelectMovieGeometry(
+            movieInput, submittedNativeScopeAnchor, viewportRequestSerial);
+        const bool compatibleMovie = sourceMovie.Available() &&
+            (!nlsGeometryAvailable || nlsGeometrySourceFormatKey == subtitlePixelIdentity.sourceFormatGeneration) &&
+            (sourceMovie.published || !videoFrame.IsSourceDiscontinuity());
+        const auto& movieBounds = sourceMovie.bounds;
+        const bool useMovieForSubtitle = subtitlePreviewEnabled && configuredScreenActive &&
+            !inwardCaptionProtected && !inspectionRecoveryBlocked && compatibleMovie;
+        subtitleSharedPicture.bounds = useMovieForSubtitle ? movieBounds :
+            (inwardCaptionProtected || subtitlePreviewEnabled ? ActivePictureBounds{} : scopeSubtitleAnalysisBounds);
         subtitleSharedPicture.identity=activePictureIdentity;
         subtitleSharedPicture.identity.analysisDomainKey=queuedAnalysisDomainKey;
         subtitleSharedPicture.identity.transportGeneration=frameGeneration;
@@ -15959,6 +15988,7 @@ struct LibplaceboVideoRenderer::Impl
             subtitleSourcePreparation.generation==frameGeneration &&
             subtitleSourcePreparation.sequence==sourceSequence &&
             subtitleSourcePreparation.viewportEpoch==viewportRequestSerial &&
+            SameSubtitlePresentationBounds(subtitleSourcePreparation.movieBounds,subtitleSharedPicture.bounds) &&
             subtitleSourcePreparation.mode==subtitlePreviewMode;
         const bool reuseConclusiveSubtitle=sourceRepeat==SourceRepeatKind::CadenceRepeat &&
             !reuseSourceSubtitle && ReuseConclusiveSubtitlePacketForSourceRetry(sourceReuse,
@@ -16151,17 +16181,16 @@ struct LibplaceboVideoRenderer::Impl
             // Recheck established glyphs even when a positive detector loses
             // the opposite picture edge. Local glyph continuation is separate
             // from backing cleanup and every active-picture admission path.
-            const bool continuationBaseAvailable=subtitleCutPasteTest && configuredScreenActive &&
-                nlsGeometryAvailable && nlsGeometrySourceGeneration==frameGeneration &&
-                nlsGeometryOrigin==ActivePictureAuthorityOrigin::NATIVE &&
-                nlsGeometryClassification==ActivePictureClassification::BAR_CROP_TRUSTED &&
+            const bool continuationBaseAvailable=subtitleCutPasteTest && useMovieForSubtitle &&
+                (!sourceMovie.published || movieInput.authorityOrigin==ActivePictureAuthorityOrigin::NATIVE) &&
+                (movieBounds.top>0 || movieBounds.bottom<height) &&
                 !(latestActivePicturePresentationRetentionSourceGeneration==frameGeneration &&
                   latestActivePicturePresentationRetentionSourceSequence==sourceSequence &&
-                  CurrentPictureRejectsSubtitleContinuation(latestCropRetentionEvidence.activePicture,nlsGeometry));
+                  CurrentPictureRejectsSubtitleContinuation(latestCropRetentionEvidence.activePicture,movieBounds));
             if(!continuationBaseAvailable) subtitleCueContinuation.Reset();
             else if(subtitleCueContinuation.NeedsCurrentProof(currentSubtitlePreview)) {
                 currentCueContinuation=subtitleCueContinuation.Prepare(currentSubtitlePreview,
-                    analysisSource,nlsGeometry,activeSettings.subtitleHoldMs,subtitleFrameMs);
+                    analysisSource,movieBounds,activeSettings.subtitleHoldMs,subtitleFrameMs);
                 const auto now=GetTickCount64();
                 if(std::strcmp(currentCueContinuation.reason,"not-eligible")!=0 &&
                     (subtitleContinuationLogReason!=currentCueContinuation.reason ||
@@ -16237,9 +16266,9 @@ struct LibplaceboVideoRenderer::Impl
             if(subtitleBoxResult.confirmationPending)subtitleCueContinuation.Reset();
             else if(continuationBaseAvailable && subtitleBoxResult.detected && !cueContinuation) {
                 const auto continuationSeedStart=traceActiveOverrun?SteadyClock::now():SteadyClock::time_point{};
-                if(!subtitleCueContinuation.Remember(currentSubtitlePreview,subtitleBoxResult,nlsGeometry,analysisSource))
+                if(!subtitleCueContinuation.Remember(currentSubtitlePreview,subtitleBoxResult,movieBounds,analysisSource))
                     subtitleCueContinuation.AdvanceVerified(currentSubtitlePreview,subtitleBoxResult,
-                        analysisSource,nlsGeometry,activeSettings.subtitleHoldMs,subtitleFrameMs);
+                        analysisSource,movieBounds,activeSettings.subtitleHoldMs,subtitleFrameMs);
                 if (traceActiveOverrun)
                     subtitleContinuationSeedMs=std::chrono::duration<double,std::milli>(SteadyClock::now()-continuationSeedStart).count();
             }
@@ -16425,11 +16454,8 @@ struct LibplaceboVideoRenderer::Impl
                 // independently sampled subtitle bar edge (which can differ by pixels).
                 // Background sampling has exactly one movie-geometry owner.
                 // Caption measurements cannot supply a substitute picture domain.
-                const SubtitleBoxRect acceptedMovie = nlsGeometryAvailable &&
-                    nlsGeometrySourceGeneration == frameGeneration &&
-                    nlsGeometrySourceFormatKey == subtitleIdentity.sourceFormatGeneration &&
-                    nlsGeometry.rasterWidth == width && nlsGeometry.rasterHeight == height
-                    ? SubtitleBoxRect{nlsGeometry.left,nlsGeometry.top,nlsGeometry.right,nlsGeometry.bottom}
+                const SubtitleBoxRect acceptedMovie = compatibleMovie
+                    ? SubtitleBoxRect{movieBounds.left,movieBounds.top,movieBounds.right,movieBounds.bottom}
                     : SubtitleBoxRect{};
                 const SubtitleBoxRect visiblePicture = acceptedMovie;
                 // Text scale is display-only. Apply after physical viewport
@@ -17063,6 +17089,7 @@ struct LibplaceboVideoRenderer::Impl
             subtitleSourcePreparation.sequence=sourceSequence;
             subtitleSourcePreparation.viewportEpoch=viewportRequestSerial;
             subtitleSourcePreparation.mode=subtitlePreviewMode;
+            subtitleSourcePreparation.movieBounds=subtitleSharedPicture.bounds;
             subtitleSourcePreparation.image=subtitleComposedImage;
             subtitleSourcePreparation.geometry=relocatedSubtitle;
             subtitleSourcePreparation.composed=subtitleCompositionSucceeded;
@@ -17655,7 +17682,8 @@ struct LibplaceboVideoRenderer::Impl
 			[this, &alignmentPicture, &image, &subtitleComposedImage, &relocatedSubtitle, subtitleCompositionSucceeded, &analysisSource, width, height, frameGeneration, sourceSequence,
              &heldCaptionCropAdmitted, viewportRequestSerial, captureRateHz, nominalSourceRateHz, sceneDetectionEnabled, retainFullRasterAtDarknessBoundary, activePictureIdentity,
 			 analysisValid = analysisSource.IsValid(),
-			 sceneHold, sceneResult, cadenceRepeat, subtitleShiftSourcePixels, queuedAnalysisDomainKey,
+             &movieInput, sceneVerificationHoldActive, useSceneVerificationGeometry,
+             sceneResult, cadenceRepeat, subtitleShiftSourcePixels, queuedAnalysisDomainKey,
 			 subtitlePreviewMode,
 			 subtitleBarAnalysisScheduled, subtitleBarAnalysisCompleted,
 			 forceSubtitleBarAnalysis, inwardCaptionProtected,
@@ -17751,11 +17779,7 @@ struct LibplaceboVideoRenderer::Impl
 				*trustedActivePicture = false;
 			if (hdrTrustedPicture)
 				*hdrTrustedPicture = {};
-			const bool sceneVerificationHoldActive = sceneHold.cropActive;
-			const bool useSceneVerificationGeometry =
-				sceneVerificationHoldActive && !nlsGeometryAvailable;
-			const bool effectiveGeometryAvailable =
-				nlsGeometryAvailable || useSceneVerificationGeometry;
+            const bool effectiveGeometryAvailable = movieInput.sharedGeometryAvailable;
 			const bool effectiveLatestSupportsCrop = nlsGeometryAvailable
 				? latestActivePictureObservationSupportsCrop
 				: sceneVerificationLatestSupportsCrop;
@@ -17766,17 +17790,9 @@ struct LibplaceboVideoRenderer::Impl
 			const bool latestObservationIsUnavailable =
 				latestActivePictureEvidenceClassification ==
 					ActivePictureClassification::UNAVAILABLE;
-			const ActivePictureClassification effectiveClassification =
-				useSceneVerificationGeometry
-					? ActivePictureClassification::BAR_CROP_TRUSTED
-					: nlsGeometryClassification;
-			const ActivePictureBounds& effectiveGeometry =
-				useSceneVerificationGeometry
-					? sceneVerificationGeometry : nlsGeometry;
-			const uint64_t effectiveGeometrySourceGeneration =
-				useSceneVerificationGeometry
-					? sceneVerificationGeometrySourceGeneration
-					: nlsGeometrySourceGeneration;
+            const auto effectiveClassification = movieInput.classification;
+            const auto& effectiveGeometry = movieInput.geometry;
+            const auto effectiveGeometrySourceGeneration = movieInput.geometrySourceGeneration;
             // Keep raw picture evidence untouched. Only the source packet whose
             // accepted glyphs were prepared may project its presentation view.
             QualifiedSubtitlePresentationInput ownershipInput;
@@ -18403,8 +18419,7 @@ releaseDriftBaseRetention =
 			episodeInput.trustedCrop = episodeInput.trustedCropAvailable
 				? effectiveGeometry : ActivePictureBounds{};
 			// No sparse provenance is inferred for the scene-verification fallback.
-			episodeInput.trustedCropOrigin = !useSceneVerificationGeometry
-				? nlsGeometryOrigin : ActivePictureAuthorityOrigin::NATIVE;
+            episodeInput.trustedCropOrigin = movieInput.authorityOrigin;
 			episodeInput.previouslyAdmittedCropAvailable =
 				AlphaSourceCrop::IsCurrentSubmittedNativeScopeAnchor(
 					submittedNativeScopeAnchor, frameGeneration, sourceSequence,
@@ -18788,7 +18803,7 @@ releaseDriftBaseRetention =
 				nearBlackPresentationEpisode.mode ==
 					AlphaSourceCrop::NearBlackPresentationMode::FULL_RASTER;
 
-			AlphaSourceCrop::Input cropInput;
+            auto cropInput = movieInput;
 			cropInput.automaticCropEnabled =
 				AlphaSourceCrop::ShouldTrackDynamicPresentationGeometry(
 					automaticSourceCrop, scopeSubtitleFit);
@@ -18800,7 +18815,6 @@ releaseDriftBaseRetention =
 				fullRasterPresentationAuthorityAvailable &&
 				fullRasterPresentationAuthoritySourceGeneration ==
 					frameGeneration;
-			cropInput.sharedGeometryAvailable = effectiveGeometryAvailable;
 			cropInput.latestObservationSupportsCrop =
 				effectiveLatestSupportsCrop;
 			cropInput.sceneVerificationHoldActive =
@@ -18910,11 +18924,8 @@ releaseDriftBaseRetention =
 			cropInput.outwardPresentationActive =
 				!nearBlackEpisodeRetainCrop && barContentFitActive;
 			cropInput.outwardExpansionAvailable = outwardExpansionAvailable;
-            cropInput.classification = effectiveClassification;
             cropInput.authorityOrigin = episodeInput.trustedCropOrigin;
-            cropInput.geometry = effectiveGeometry;
             cropInput.outwardExpansion = outwardExpansion;
-            cropInput.geometrySourceGeneration = effectiveGeometrySourceGeneration;
             if (nearBlackEpisodeRetainCrop && canAnchorAdmittedCrop &&
                 !effectiveGeometryAvailable &&
                 sameBounds(episodeInput.trustedCrop,
@@ -18929,8 +18940,6 @@ releaseDriftBaseRetention =
 				denseFitEvidenceActive
 					? scopeSubtitleEvidenceSourceGeneration
 					: detectorExpansionSourceGeneration;
-			cropInput.frameSourceGeneration = frameGeneration;
-			cropInput.frameSourceSequence = sourceSequence;
 			cropInput.currentVisibleBoundsAvailable = episodeInput.measurementCurrent &&
 				episodeInput.retentionEvaluated && presentationRetention.outwardVisibleBoundsAvailable;
 			cropInput.currentVisibleBase = episodeInput.retentionBounds;
@@ -18940,8 +18949,6 @@ releaseDriftBaseRetention =
             // Keep this exact-frame pixel witness pure. Detector presentation
             // bounds can contain full-raster placeholders on unresolved axes;
             // merging them would stamp UNKNOWN coordinates as measured pixels.
-			cropInput.rasterWidth = width;
-			cropInput.rasterHeight = height;
 			cropInput.pictureTransitionHandoff = pictureTransitionHandoff;
             cropInput.movingPictureTransition = AlphaSourceCrop::HasCurrentMovingPictureTransition(
                 movingPictureTransition, frameGeneration, sourceSequence) &&
@@ -18958,7 +18965,6 @@ releaseDriftBaseRetention =
                 (detailedVerticalFitEvidence || verticalFitConfirmationPending) &&
                 !leftBarContentActive && !rightBarContentActive &&
                 !detectorLeftExpansion && !detectorRightExpansion;
-			cropInput.framePresentationEpoch = viewportRequestSerial;
             if (relocatedCaptionQualified)
                 cropInput.preparedSubtitle=QualifyPreparedSubtitleCropPresentation(
                     displayCaptionProof,subtitleIdentity,cropInput.geometry);
@@ -19498,18 +19504,11 @@ releaseDriftBaseRetention =
 			const double panelTargetAspect = pl_rect2df_aspect(&target.crop);
 			const double finalTargetAspect = AnamorphicPresentation::PhysicalTarget(
 				configuredScreenActive, configuredScreenAspect, panelTargetAspect, anamorphicScale);
-            const bool publishedMovieGeometry = AlphaSourceCrop::HasCurrentPublishedMovieGeometry(
-                cropInput,viewportRequestSerial);
-            const bool retainedMovieGeometry = !publishedMovieGeometry &&
-                AlphaSourceCrop::IsCurrentSubmittedNativeScopeAnchor(submittedNativeScopeAnchor,
-                    frameGeneration,sourceSequence,viewportRequestSerial,width,height);
-            // Only validity of the accepted movie geometry may fail NLS open.
-            // Subtitle inspection, readiness and old recovery flags cannot.
-            const bool nlsActivePictureAvailable = nlsRequested &&
-                (publishedMovieGeometry || retainedMovieGeometry);
+            const auto finalMovie = AlphaSourceCrop::SelectMovieGeometry(
+                cropInput, submittedNativeScopeAnchor, viewportRequestSerial);
+            const bool nlsActivePictureAvailable = nlsRequested && finalMovie.Available();
             const bool nlsPresentationFailOpen = nlsRequested && !nlsActivePictureAvailable;
-            const auto& nlsPictureGeometry = publishedMovieGeometry ? cropInput.geometry :
-                retainedMovieGeometry ? submittedNativeScopeAnchor.crop : cropDecision.sourceBounds;
+            const auto& nlsPictureGeometry = finalMovie.Available() ? finalMovie.bounds : cropDecision.sourceBounds;
 			const NlsSourceGeometry nlsCandidateSourceGeometry =
 				ResolveNlsPresentationSourceGeometry(
 					nlsRequested && !nlsPresentationFailOpen,

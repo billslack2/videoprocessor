@@ -210,6 +210,45 @@ namespace Tests
             }
         }
 
+        TEST_METHOD(SubtitleAndMovieShareCarriedScopeUntilTheCoreReplacesIt)
+        {
+            auto input=UnknownIncident();
+            auto& crop=input.crop;
+            const auto& anchor=input.submittedScopeAnchor;
+            const auto check=[&](const ActivePictureBounds& expected,bool published) {
+                const auto movie=SelectMovieGeometry(crop,anchor,input.presentationEpoch);
+                Assert::IsTrue(movie.Available());
+                Assert::AreEqual(published,movie.published);
+                AssertBounds(expected,movie.bounds);
+                AssertBounds(expected,ResolveMoviePresentation(input,{}).sourceBounds);
+            };
+            crop.latestObservationIsUnavailable=true;
+            crop.latestObservationSupportsCrop=false;
+            crop.verticalTranslationConfirmationPending=true;
+            check(IncidentScope(),true);
+            crop.sharedGeometryAvailable=false;
+            input.submittedScopeAnchor.submittedEnvelopeAvailable=true;
+            input.submittedScopeAnchor.submittedEnvelope=VisibleBounds(0,2160);
+            check(IncidentScope(),false);
+            for(int fault=0;fault<5;++fault) {
+                auto invalid=crop;
+                if(fault==0)++invalid.framePresentationEpoch;
+                if(fault==1)++invalid.frameSourceGeneration;
+                if(fault==2)invalid.frameSourceSequence=anchor.lastSubmittedSourceSequence-1;
+                if(fault==3)invalid.rasterWidth/=2;
+                if(fault==4)invalid.rasterHeight/=2;
+                Assert::IsFalse(SelectMovieGeometry(invalid,anchor,input.presentationEpoch).Available());
+            }
+            crop.sharedGeometryAvailable=true;
+            crop.geometry={0,140,3840,2020,3840,2160,3840./1880.,ActivePictureBounds::BarAxes::TOP_BOTTOM};
+            check(crop.geometry,true);
+            crop.classification=ActivePictureClassification::FULL_RASTER_TRUSTED;
+            crop.geometry=VisibleBounds(0,2160);
+            check(crop.geometry,true);
+            input.submittedScopeAnchor={};crop.sharedGeometryAvailable=false;
+            Assert::IsFalse(SelectMovieGeometry(crop,input.submittedScopeAnchor,input.presentationEpoch).Available());
+        }
+
         TEST_METHOD(PublishedMovieEligibilityRejectsStaleOrUnpublishedContext)
         {
             for(unsigned fault=0;fault<8;++fault) {

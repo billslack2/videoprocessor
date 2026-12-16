@@ -2101,6 +2101,16 @@ namespace AlphaSourceCrop
     // Shared movie-base selection before NLS/fixed/user fill and at final fill.
     // Subtitle envelopes, readiness and legacy ownership capsules are ignored.
     bool HasCurrentPublishedMovieGeometry(const Input& crop, uint64_t presentationEpoch);
+    // The movie, NLS and subtitle worker all consume this native rectangle.
+    // A retained submission supplies coordinates only, never pixel evidence.
+    struct MovieGeometry
+    {
+        ActivePictureBounds bounds;
+        bool published = false;
+        bool Available() const { return bounds.rasterWidth > 0; }
+    };
+    MovieGeometry SelectMovieGeometry(const Input& crop,
+        const SubmittedNativeScopeAnchor& anchor, uint64_t presentationEpoch);
     Decision ResolveMoviePresentation(const PresentationRecoveryInput& input,
         const Decision& proposed);
 
