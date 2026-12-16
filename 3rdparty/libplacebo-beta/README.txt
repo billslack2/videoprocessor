@@ -1,19 +1,25 @@
 Fork: https://github.com/billslack2/libplacebo
 Branch: codex/vp-master-beta
-Commit: a89f8241bfd6c5f5affaa9c3ce39fa2b1767b8c7
+Base commit: a89f8241bfd6c5f5affaa9c3ce39fa2b1767b8c7
 Upstream: a83aaeb4e60fdd7ed01619885f4f42bb0ef34eaa (API 387)
 API: 388; fix version: 0; PE architecture: x86-64
-Source state: clean committed source, including the previously shipped translated-ROI-copy patch.
-Runtime pl_version(): v7.388.0 (v7.387.0-12-ga89f8241)
+Source state: base commit with source/early-peak.patch applied. The complete
+source ZIP already includes this change and the historical translated ROI copy.
+The patch is provided for review against normalized LF source files.
+Runtime pl_version(): v7.388.0
 DLL: libplacebo-388.dll
-DLL SHA256: 93a9292d31accf606dc9d5289225138e55942a9b03978401320137aaa9ecbb88
+DLL SHA256: 0173df87f96dd0eb19afd29bdbbd7fbbcc86a6ca829b5467f8018ecc44f2315d
 Source archive: libplacebo-7.388.0-vp-source.zip
-Source archive SHA256: 66a63ad2a2dbcc7fc17ce2483f5b03db4b07b55163f70291a48fa74340b3dbc9
+Source archive SHA256: d06fdd8d81ecbad165c741d90be23744a665615f7d381902b82187932152e173
 Build: MSYS2 mingw64 GCC 16.1.0; Meson 1.11.2; Ninja 1.13.2; x64 Release -O3.
 D3D11, shaderc, lcms2 and libdovi enabled; Vulkan/OpenGL and glslang disabled.
 Dependencies: shaderc 2026.2.1; SPIRV-Cross 0.68.0; lcms2 2.19; libdovi 3.4.0.
 All 15 native library suites passed, including D3D11 hardware/WARP, ROI copy,
-analysis crop, timers, and original/custom/original gamut restoration.
+analysis crop, timers, early histogram copy and gamut restoration.
+D3D11 now submits the single-use peak histogram copy at the first successful
+detector dispatch. Scaling and contrast recovery can overlap readback. Mapping
+still uses this frame's histogram and can wait for its completion. Delayed mode,
+compatibility buffers and the public API are unchanged.
 All eight transitive runtime DLLs remain byte-identical to stable.
 Pinned submodules:
 74d8a6cb930c68ef617b202c3ff3c59d919e086b 3rdparty/Vulkan-Headers (v1.4.345)

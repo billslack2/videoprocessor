@@ -1,0 +1,173 @@
+--- a/src/gpu.h
++++ b/src/gpu.h
+@@ -63,6 +63,8 @@
+     GPU_PFN(buf_create);
+     GPU_PFN(buf_write);
+     GPU_PFN(buf_read);
++    // Optional. Only used with a single-use, immutable peak histogram.
++    void (*stage_peak)(pl_gpu, pl_buf);
+     GPU_PFN(buf_copy);
+     GPU_PFN(buf_export); // optional if !gpu->export_caps.buf
+     GPU_PFN(buf_poll); // optional: if NULL, buffers are always free to use
+--- a/src/shaders.h
++++ b/src/shaders.h
+@@ -26,6 +26,9 @@
+ #include "gpu.h"
+
+ #include <libplacebo/shaders.h>
++
++// Called after the dispatch containing the detector, before independent passes.
++void pl_stage_detected_peak(pl_shader_obj state);
+
+ // This represents an identifier (e.g. name of function, uniform etc.) for
+ // a shader resource. Not human-readable.
+--- a/src/shaders/colorspace.c
++++ b/src/shaders/colorspace.c
+@@ -1222,6 +1222,20 @@
+     }
+
+     pl_unreachable();
++}
++
++void pl_stage_detected_peak(pl_shader_obj state)
++{
++    if (!state || state->type != PL_SHADER_OBJ_COLOR_MAP)
++        return;
++
++    const struct sh_color_map_obj *obj = state->priv;
++    const struct pl_gpu_fns *impl = PL_PRIV(state->gpu);
++    // The compatibility readback buffer can be reused. Stage only the
++    // native per-dispatch SSBO, which is retired with this measurement.
++    if (impl->stage_peak && obj->peak.buf && !obj->peak.readback &&
++        !obj->peak.params.allow_delayed)
++        impl->stage_peak(state->gpu, obj->peak.buf);
+ }
+
+ // if `force` is true, ensures the buffer is read, even if `allow_delayed`
+--- a/src/renderer.c
++++ b/src/renderer.c
+@@ -572,6 +572,12 @@
+         img->tex = err_tex;
+         return img->tex;
+     }
++
++    // Start the copy at the first actual dispatch of this image's
++    // detector. This can precede the upscaler or contrast-recovery
++    // passes. Leave crop, source selection and history in native order.
++    if (img == &pass->img && pass->need_peak_fbo)
++        pl_stage_detected_peak(rr->tone_map_state);
+
+     img->tex = tex;
+     return img->tex;
+--- a/src/d3d11/gpu.h
++++ b/src/d3d11/gpu.h
+@@ -111,12 +111,14 @@
+
+     char *data;
+     bool dirty;
++    bool peak_staged;
+ };
+
+ void pl_d3d11_buf_destroy(pl_gpu gpu, pl_buf buf);
+ pl_buf pl_d3d11_buf_create(pl_gpu gpu, const struct pl_buf_params *params);
+ void pl_d3d11_buf_write(pl_gpu gpu, pl_buf buf, size_t offset, const void *data,
+                         size_t size);
++void pl_d3d11_stage_peak(pl_gpu gpu, pl_buf buf);
+ bool pl_d3d11_buf_read(pl_gpu gpu, pl_buf buf, size_t offset, void *dest,
+                        size_t size);
+ void pl_d3d11_buf_copy(pl_gpu gpu, pl_buf dst, size_t dst_offset, pl_buf src,
+--- a/src/d3d11/gpu.c
++++ b/src/d3d11/gpu.c
+@@ -460,6 +460,7 @@
+     .buf_destroy            = pl_d3d11_buf_destroy,
+     .buf_write              = pl_d3d11_buf_write,
+     .buf_read               = pl_d3d11_buf_read,
++    .stage_peak             = pl_d3d11_stage_peak,
+     .buf_copy               = pl_d3d11_buf_copy,
+     .desc_namespace         = d3d11_desc_namespace,
+     .pass_create            = pl_d3d11_pass_create,
+--- a/src/d3d11/gpu_buf.c
++++ b/src/d3d11/gpu_buf.c
+@@ -239,6 +239,21 @@
+         0, NULL, buf_p->data, 0, 0);
+ }
+
++void pl_d3d11_stage_peak(pl_gpu gpu, pl_buf buf)
++{
++    struct pl_gpu_d3d11 *p = PL_PRIV(gpu);
++    struct pl_buf_d3d11 *b = PL_PRIV(buf);
++    if (b->peak_staged || b->data || !b->staging)
++        return;
++
++    ID3D11DeviceContext_CopyResource(p->imm, (ID3D11Resource *) b->staging,
++                                    (ID3D11Resource *) b->buf);
++    // Kick the native histogram and copy now, before further GPU work
++    // is queued. Flush submits commands and does not wait for completion.
++    ID3D11DeviceContext_Flush(p->imm);
++    b->peak_staged = true;
++}
++
+ bool pl_d3d11_buf_read(pl_gpu gpu, pl_buf buf, size_t offset, void *dest,
+                        size_t size)
+ {
+@@ -252,9 +267,14 @@
+         return true;
+     }
+
+-    ID3D11DeviceContext_CopyResource(p->imm, (ID3D11Resource *) buf_p->staging,
+-        (ID3D11Resource *) buf_p->buf);
+-
++    if (!buf_p->peak_staged) {
++        ID3D11DeviceContext_CopyResource(p->imm, (ID3D11Resource *) buf_p->staging,
++            (ID3D11Resource *) buf_p->buf);
++    }
++    buf_p->peak_staged = false;
++
++    // This is the last possible dependency point. Map the exact buffer
++    // even if the GPU is late. Never substitute another frame's peak.
+     D3D11_MAPPED_SUBRESOURCE lock;
+     D3D(ID3D11DeviceContext_Map(p->imm, (ID3D11Resource *) buf_p->staging, 0,
+                                 D3D11_MAP_READ, 0, &lock));
+--- a/src/tests/d3d11.c
++++ b/src/tests/d3d11.c
+@@ -4,6 +4,32 @@
+
+ #include <libplacebo/d3d11.h>
+ #include "subtitle_roi_copy.h"
++
++static void test_peak_staging(pl_gpu gpu)
++{
++    const struct pl_gpu_fns *impl = PL_PRIV(gpu);
++    REQUIRE(impl->stage_peak);
++    pl_buf bufs[2] = {0};
++    for (int i = 0; i < 2; i++) {
++        uint32_t data[4] = { 21 + i, 0, 0, 0 };
++        bufs[i] = pl_buf_create(gpu, pl_buf_params(
++            .size = sizeof(data), .memory_type = PL_BUF_MEM_DEVICE,
++            .storable = true, .host_readable = true, .initial_data = data,
++        ));
++        REQUIRE(bufs[i]);
++        impl->stage_peak(gpu, bufs[i]);
++        impl->stage_peak(gpu, bufs[i]);
++    }
++    for (int i = 1; i >= 0; i--) {
++        struct pl_buf_d3d11 *p = PL_PRIV(bufs[i]);
++        REQUIRE(p->peak_staged);
++        uint32_t result = 0;
++        REQUIRE(pl_buf_read(gpu, bufs[i], 0, &result, sizeof(result)));
++        REQUIRE(result == (uint32_t) (21 + i));
++        REQUIRE(!p->peak_staged);
++        pl_buf_destroy(gpu, &bufs[i]);
++    }
++}
+
+ int main()
+ {
+@@ -68,6 +94,7 @@
+         REQUIRE(!pl_timer_create(d3d11->gpu));
+         REQUIRE(pl_d3d11_set_timer_queries_enabled(d3d11, true));
+
++        test_peak_staging(d3d11->gpu);
+         subtitle_roi_copy_tests(d3d11->gpu);
+         if (!getenv("PL_TEST_SUBTITLE_ROI_COPY_ONLY"))
+             gpu_shader_tests(d3d11->gpu);
