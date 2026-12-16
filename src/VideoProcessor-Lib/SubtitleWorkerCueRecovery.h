@@ -39,7 +39,7 @@ public:
         }
         // Require two consecutive independent detections before taking the
         // cheaper path. Avoid starving acquisition of its confirmation scan.
-        const bool start=strong && m_valid && std::isfinite(fps) && fps>30 && c.analysisStride==1 &&
+        const bool start=strong && m_valid && c.text.sourcePanel.Valid() && std::isfinite(fps) && fps>30 && c.analysisStride==1 &&
             m_reference.analysisStride==1 && !c.inspectionCandidateUsed && !c.sharedPicture.inspectionCandidate.valid &&
             c.text.lineCount>=1 && c.text.lineCount<=3 && c.text.lineCount==m_reference.text.lineCount &&
             c.text.signature==m_reference.text.signature && c.text.anchorSignature==m_reference.text.anchorSignature &&
@@ -78,7 +78,9 @@ public:
             if(m_scratch[i]&~m_search[i])return false;
         if(!CheckTemplate(source,c,ref,"current-unchanged-glyphs"))return false;
         // Changed physical planes need the independent scan and AR proof.
-        if(!c.barEvidence.available || c.barEvidence.top!=ref.barEvidence.top ||
+        // On a dark scene both edges may remain unavailable. CheckTemplate
+        // then requires a fresh positive local glyph and backing proof.
+        if(c.barEvidence.available!=ref.barEvidence.available || c.barEvidence.top!=ref.barEvidence.top ||
             c.barEvidence.bottom!=ref.barEvidence.bottom)return false;
         m_checked=b;
         return true;
@@ -121,9 +123,12 @@ public:
             !SubtitleBoxLookahead::SameContext(ref,c) || source.width!=c.width || source.height!=c.height ||
             ref.text.lineCount<1 || ref.text.lineCount>3 || !source.IsValid())return false;
         if(source.generation!=b.sourceFormatGeneration && source.generation!=b.transportGeneration)return false;
+        // Cues wholly in a bar without a measured panel have a separate
+        // pending-bar proof and hold lifetime. Leave that slot untouched.
+        if(!ref.text.sourcePanel.Valid())return false;
         if(CheckTemplate(source,c,ref,"current-intervening-glyphs"))return true;
-        // A valid predecessor can have no measured card, a short asymmetric
-        // backing, or a quantized fringe. If the cheap proof is inconclusive,
+        // A measured card can have a short asymmetric backing or a
+        // quantized fringe. If the cheap proof is inconclusive,
         // regroup this source on the worker. A new or missing line cannot
         // borrow the previous text, and this slot still has no acquisition vote.
         if(!repairScanner)return false;
