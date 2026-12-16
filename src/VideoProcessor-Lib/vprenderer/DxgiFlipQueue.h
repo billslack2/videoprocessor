@@ -32,6 +32,13 @@ public:
         {
             return PresentationConfig::MatchedCaptureRate(sourceHz, displayHz);
         }
+        // Account for the actual submission, independently of capture queue
+        // settlement. Auto can be configured while there is no temporal pass.
+        static bool DirectSubmission(double sourceHz, double displayHz,
+                                     bool temporalActive, bool refreshClockActive)
+        {
+            return !temporalActive && !refreshClockActive && Eligible(sourceHz, displayHz);
+        }
         bool recovering = false;
         bool owed = false;
         void Submitted(bool reconcile, bool timeout, HRESULT result)

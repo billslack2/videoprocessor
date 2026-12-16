@@ -23524,15 +23524,18 @@ releaseDriftBaseRetention =
     {
         // A checked fallback Present can leave an unconsumed slot even
         // long after startup. Match the actual output, including film rates.
-        bool reconcile = false;
-        if (timeoutSourceHz > 0 && flipQueue.TimedOut() && settleReserve.load(std::memory_order_acquire) &&
-            !temporalRenderer.Active() && !displayVsyncClock.Active()) {
-            reconcile = DxgiFlipQueue::LateCredit::Eligible(timeoutSourceHz, QueueDisplayRefreshHz());
-        }
+        // A timeout fallback presents without spending a DXGI signal. Its
+        // eventual signal belongs to this frame even if capture reserve
+        // settlement is disabled (e.g. Auto currently bypassing mixing).
+        const bool timeout = flipQueue.Active() && flipQueue.TimedOut();
+        const double displayHz = timeout ? QueueDisplayRefreshHz() : 0.0;
+        const bool reconcile = timeout && DxgiFlipQueue::LateCredit::DirectSubmission(
+            timeoutSourceHz, displayHz, temporalRenderer.Active(), displayVsyncClock.Active());
         const HRESULT result = flipQueue.Present(chain,reconcile);
-        if (reconcile)
-            DebugLog::Log("VP flip slot: serial=%llu event=timeout_present result=0x%08X wait_ms=%.3f",
-                renderLoadSubmissionSerial,static_cast<unsigned>(result),flipQueue.CreditWaitMs());
+        if (timeout)
+            DebugLog::Log("VP flip slot: serial=%llu event=timeout_present result=0x%08X wait_ms=%.3f source_hz=%.6f display_hz=%.6f reconcile=%d",
+                renderLoadSubmissionSerial,static_cast<unsigned>(result),flipQueue.CreditWaitMs(),
+                timeoutSourceHz,displayHz,int(reconcile));
         presentationAttempt.Presented(result == DXGI_STATUS_OCCLUDED);
         if (result == S_OK) return true;
         displayRepeatValid = false;

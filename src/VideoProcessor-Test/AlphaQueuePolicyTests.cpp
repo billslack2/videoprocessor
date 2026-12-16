@@ -714,6 +714,30 @@ namespace Tests
             }
         }
 
+        TEST_METHOD(MatchedDirectAutoBypassAccountsForTimeoutWithoutCaptureSettlement)
+        {
+            using Credit = DxgiFlipQueue::LateCredit;
+            // Epson startup, source 9: 20.638 ms wait, 20.590 ms work.
+            // The late signal is already available when source 10 arrives.
+            for (double hz : {24000.0/1001, 24.0, 25.0, 30000.0/1001, 50.0, 60000.0/1001, 60.0}) {
+                Credit c;
+                const bool direct = Credit::DirectSubmission(hz, hz * 1.00002, false, false);
+                Assert::IsTrue(direct);
+                c.Submitted(direct, true, S_OK);
+                Assert::IsFalse(c.Consume(WAIT_TIMEOUT));
+                Assert::IsTrue(c.Consume(WAIT_OBJECT_0));
+                Assert::IsFalse(c.Consume(WAIT_OBJECT_0));
+                c.Submitted(direct, false, S_OK);
+                Assert::IsFalse(c.owed || c.recovering);
+                Assert::IsFalse(Credit::DirectSubmission(hz,hz,true,false));
+                Assert::IsFalse(Credit::DirectSubmission(hz,hz,false,true));
+                Assert::IsFalse(Credit::DirectSubmission(hz,0,false,false));
+                Assert::IsFalse(Credit::DirectSubmission(0,hz,false,false));
+            }
+            Assert::IsFalse(Credit::DirectSubmission(23.976,24.0,false,false));
+            Assert::IsFalse(Credit::DirectSubmission(59.94,60.0,false,false));
+        }
+
         TEST_METHOD(LateSlotSettlementRequiresMatchedOutputAndPersistentSurplus)
         {
             using Credit = DxgiFlipQueue::LateCredit;
