@@ -4,6 +4,38 @@
 #include <bitset>
 #include <cstdlib>
 
+// The accepted per-line measurements own extraction. The overall cue bounds
+// may be frozen by tracking, so they must not clip current verified glyphs or
+// their antialias fringe. Picture capture still requires measured card ownership;
+// this guard cannot grant subtitle/bar eligibility or change display padding.
+inline std::array<SubtitleBoxRect,3> SubtitleGlyphCaptureLines(
+    const SubtitleBoxResult& text,int width,int height)
+{
+    std::array<SubtitleBoxRect,3> lines{};
+    const int leading=SubtitleBoxDetector::SamplingStep(width,height)-1;
+    constexpr int fringe=2; // Native antialias pixels; never configured display padding.
+    for(int i=0;i<text.lineCount && i<3;++i) {
+        const auto& line=text.lineBounds[i];
+        if(!line.Valid())continue;
+        lines[i]={(std::max)(0,line.left-leading-fringe),
+            (std::max)(0,line.top-leading),
+            (std::min)(width,line.right+fringe),
+            (std::min)(height,line.bottom)};
+    }
+    return lines;
+}
+inline SubtitleBoxRect SubtitleMeasuredGlyphBounds(const SubtitleBoxResult& text,int width,int height)
+{
+    SubtitleBoxRect glyphs{};
+    for(const auto& line:SubtitleGlyphCaptureLines(text,width,height)) {
+        if(!line.Valid())continue;
+        if(!glyphs.Valid())glyphs=line;
+        else glyphs={(std::min)(glyphs.left,line.left),(std::min)(glyphs.top,line.top),
+            (std::max)(glyphs.right,line.right),(std::max)(glyphs.bottom,line.bottom)};
+    }
+    return glyphs;
+}
+
 // Current-pixel caption support for a subtitle placement plane only. This
 // certificate never proves a physical bar edge or an active-picture crop.
 struct SubtitleLocalGlyphProof
@@ -402,21 +434,8 @@ inline SubtitleLocalGlyphProof ProveCurrentSubtitleGlyphBacking(
             result.reason="invalid-current-line";return result;
         }
     }
-    // Keep the complete native glyph capture fringe and every nominated
-    // current backing margin. Panels nominate the verification footprint;
-    // only the fresh samples below grant local support, never their metadata.
-    // text.bounds includes detector/display padding. Verify the actual
-    // native capture fringe (the same one used by SubtitleGlyphCaptureLines),
-    // without padding that may legitimately contain live picture pixels.
-    SubtitleBoxRect verified;
-    for(int line=0;line<text.lineCount;++line) {
-        const auto& r=text.lineBounds[line];
-        const SubtitleBoxRect capture{(std::max)(0,r.left-(step-1)-2),
-            (std::max)(0,r.top-(step-1)),(std::min)(source.width,r.right+2),r.bottom};
-        if(!verified.Valid())verified=capture;
-        else verified={(std::min)(verified.left,capture.left),(std::min)(verified.top,capture.top),
-            (std::max)(verified.right,capture.right),(std::max)(verified.bottom,capture.bottom)};
-    }
+    // Use the compositor's per-line native fringe, never display padding.
+    const auto verified=SubtitleMeasuredGlyphBounds(text,source.width,source.height);
     // The detector's capture/card envelopes can include an inferred bridge
     // to the AR plane. This proof certifies current glyph capture only; a
     // broader current finite-card proof owns cleanup independently.
@@ -604,4 +623,48 @@ inline SubtitleLocalGlyphProof ProveCurrentSubtitleGlyphBacking(
     result.reason="current-glyph-union-backing";
     result.verifiedBounds=verified;
     return result;
+}
+
+// Recovery already sampled the card and matched this frame's glyphs. A
+// physical acquisition box can nevertheless omit the last native antialias
+// pixels. Check only the missing strips at native resolution. Never certify
+// missing line interiors, new bright strokes, or a wider cleanup envelope.
+inline bool VerifyRecoveredSubtitleFringe(const AnalysisLumaSource& source,
+    const SubtitleBoxResult& text,const SubtitleInkSnapshot& ink,
+    SubtitleBoxRect& verified,size_t remaining)
+{
+    const auto capture=SubtitleMeasuredGlyphBounds(text,source.width,source.height);
+    if(!verified.Valid() || !capture.Valid() || text.lineCount<1 || text.lineCount>3 ||
+        ink.step<1 || ink.step>8 || ink.step!=SubtitleBoxDetector::SamplingStep(source.width,source.height) ||
+        !text.nearBarEligibilityMeasured || !text.nearBarEligible)return false;
+    for(int i=0;i<text.lineCount;++i) {
+        const auto& r=text.lineBounds[i];
+        if(!r.Valid() || r.left<verified.left || r.right>verified.right ||
+            r.top<verified.top || r.bottom>verified.bottom)return false;
+    }
+    const int dark=(std::min)(96,(std::max)(32,ink.blackLimit+12));
+    auto fringe=text;
+    fringe.lineBounds=SubtitleGlyphCaptureLines(text,source.width,source.height);
+    const auto strip=[&](int x0,int y0,int x1,int y1) {
+        if(x1<=x0 || y1<=y0)return true;
+        const size_t n=size_t(x1-x0)*size_t(y1-y0);
+        if(n>remaining)return false;
+        remaining-=n;
+        for(int y=y0;y<y1;++y)for(int x=x0;x<x1;++x) {
+            AnalysisLumaSample p;
+            if(!source.Sample(x,y,p))return false;
+            if(p.luma<=dark && std::abs(int(p.chromaU)-512)<=48 &&
+                std::abs(int(p.chromaV)-512)<=48)continue;
+            size_t used=0;
+            if(!ConnectedCurrentGlyphFringe(source,fringe,ink,x,y,used,remaining))return false;
+            remaining-=used;
+        }
+        return true;
+    };
+    const int top=(std::max)(capture.top,verified.top);
+    if(!strip(capture.left,capture.top,capture.right,top) ||
+        !strip(capture.left,top,verified.left,capture.bottom) ||
+        !strip(verified.right,top,capture.right,capture.bottom))return false;
+    verified=capture;
+    return true;
 }

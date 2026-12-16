@@ -1840,6 +1840,51 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
         Assert::AreEqual(uint64_t(1),publish(105,false,false,100)); // Genuinely fresh replacement.
         Assert::AreEqual(uint64_t(0),publish(106,false,false,100)); // Spent token.
     }
+    TEST_METHOD(PhysicalToLocalRecoveryRechecksNativeCaptureFringeBeforePublishing) {
+        for(bool upper:{false,true}) {
+            auto f=std::make_unique<CurrentExtractionFixture>(upper,2);
+            auto first=f->Measure(100);
+            const auto capture=SubtitleGlyphCaptureBounds(first.text,first.width,first.height);
+            first.glyphLocalTop=first.glyphLocalBottom=false;
+            first.barAuthority=first.barEvidence.available=first.sharedNativePhysicalSupport=true;
+            first.barEvidence.top=first.pictureTop;first.barEvidence.bottom=first.pictureBottom;
+            // Physical support may stop at the last measured glyph column.
+            first.text.bounds.right=capture.right-2;
+            first.glyphLocalVerifiedBounds=first.text.bounds;
+            Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(first));
+            SubtitleWorkerCueRecovery recovery;
+            recovery.Apply(f->frame.Source(),first,24);
+            auto next=f->Measure(101);
+            next.sharedNativePhysicalSupport=false;
+            next.glyphLocalTop=upper;next.glyphLocalBottom=!upper;
+            next.text.bounds=first.text.bounds;
+            ++next.text.bounds.left;
+            const auto original=next;
+            auto negative=recovery;
+            recovery.Apply(f->frame.Source(),next,24);
+            Assert::IsTrue(!std::strcmp(next.text.diagnosticReason,"current-worker-recovered-cue"));
+            Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(next));
+            Assert::IsTrue(CurrentExtractionFixture::SameRect(capture,next.glyphLocalVerifiedBounds));
+            Assert::IsTrue(SameAnalysisFrameIdentity(next.glyphSupportIdentity,next.identity));
+            Assert::AreEqual(first.pictureBottom,next.pictureBottom);
+            Assert::AreEqual(first.pictureTop,next.pictureTop);
+            auto preview=CurrentExtractionFixture::Preview(next);
+            SubtitleCutPastePresentation cutter;
+            Assert::IsTrue(cutter.Consume(next.text,preview).valid);
+            auto shortBudget=first.glyphLocalVerifiedBounds;
+            Assert::IsFalse(VerifyRecoveredSubtitleFringe(f->frame.Source(),first.text,*next.ink,shortBudget,1));
+            f->frame.SetY(capture.right-1,capture.bottom-1,600);
+            Assert::IsFalse(VerifyRecoveredSubtitleFringe(f->frame.Source(),first.text,*next.ink,shortBudget,65536));
+            Assert::IsTrue(CurrentExtractionFixture::SameRect(shortBudget,first.glyphLocalVerifiedBounds));
+            // Erase the card. A failed check must leave the incoming result alone.
+            f->frame.Fill(capture.left,capture.top,capture.right,capture.bottom,12);
+            auto erased=original;
+            erased.sharedProbeDetected=true;erased.text.detected=false;
+            erased.glyphLocalProofReason="unowned-local-pixel-not-dark";
+            negative.Apply(f->frame.Source(),erased,24);
+            Assert::IsFalse(erased.text.detected);
+        }
+    }
     TEST_METHOD(VerifiedWidthContractionKeepsEstablishedCapture) {
         char* value=nullptr; size_t length=0;
         _dupenv_s(&value,&length,"VP_NATIVE_ORBIT_REPLAY");

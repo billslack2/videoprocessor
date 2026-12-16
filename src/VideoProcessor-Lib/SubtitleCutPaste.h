@@ -96,35 +96,9 @@ inline SubtitleBoxPadding LimitSubtitlePaddingAtGlyphInk(const SubtitleBoxRect& 
     return safe;
 }
 
-// The accepted per-line measurements own extraction. The overall cue bounds
-// may be frozen by tracking, so they must not clip current verified glyphs or
-// their antialias fringe. Picture capture still requires measured card ownership;
-// this guard cannot grant subtitle/bar eligibility or change display padding.
-inline std::array<SubtitleBoxRect,3> SubtitleGlyphCaptureLines(
-    const SubtitleBoxResult& text,int width,int height)
-{
-    std::array<SubtitleBoxRect,3> lines{};
-    const int leading=SubtitleBoxDetector::SamplingStep(width,height)-1;
-    constexpr int fringe=2; // Native antialias pixels; never configured display padding.
-    for(int i=0;i<text.lineCount && i<3;++i) {
-        const auto& line=text.lineBounds[i];
-        if(!line.Valid())continue;
-        lines[i]={(std::max)(0,line.left-leading-fringe),
-            (std::max)(0,line.top-leading),
-            (std::min)(width,line.right+fringe),
-            (std::min)(height,line.bottom)};
-    }
-    return lines;
-}
 inline SubtitleBoxRect SubtitleGlyphCaptureBounds(const SubtitleBoxResult& text,int width,int height)
 {
-    SubtitleBoxRect glyphs{};
-    for(const auto& line:SubtitleGlyphCaptureLines(text,width,height)) {
-        if(!line.Valid())continue;
-        if(!glyphs.Valid())glyphs=line;
-        else glyphs={(std::min)(glyphs.left,line.left),(std::min)(glyphs.top,line.top),
-            (std::max)(glyphs.right,line.right),(std::max)(glyphs.bottom,line.bottom)};
-    }
+    const auto glyphs=SubtitleMeasuredGlyphBounds(text,width,height);
     return glyphs.Valid()?glyphs:ExpandSubtitleBox(text.bounds,width,height,0);
 }
 
@@ -1018,7 +992,20 @@ public:
                 flags|=ContinuationPicture;
             if(!SubtitleCueContinuation::Contains(proof.sampledBounds,m_geometry.content))
                 flags|=ContinuationGlyphCoverage;
-            if(!SubtitleCueContinuation::Contains(proof.backingVerifiedBounds,m_sourcePanel))
+            // A recovered local footprint spans text in the encoded bar as
+            // well as the card in the picture. Only its picture intersection
+            // is backing. Require current sampling across the entire footprint
+            // and independent backing proof for every actual cleanup pixel.
+            auto backing=m_sourcePanel;
+            if((m_reference.glyphLocalTop || m_reference.glyphLocalBottom) &&
+                samePicture && !proof.localGlyphsOnly &&
+                proof.physicalBase.top==m_geometry.pictureTop &&
+                proof.physicalBase.bottom==m_geometry.pictureBottom &&
+                SubtitleCueContinuation::Contains(proof.sampledBounds,m_sourcePanel)) {
+                backing.top=(std::max)(backing.top,m_geometry.pictureTop);
+                backing.bottom=(std::min)(backing.bottom,m_geometry.pictureBottom);
+            }
+            if(!SubtitleCueContinuation::Contains(proof.backingVerifiedBounds,backing))
                 flags|=ContinuationPanelCoverage;
             if(!SubtitleCueContinuation::Contains(proof.backingVerifiedBounds,m_geometry.generatedCleanup))
                 flags|=ContinuationCleanupCoverage;

@@ -1293,6 +1293,48 @@ public:
         Assert::AreEqual(0,missing.current.pictureTop);Assert::IsFalse(missing.current.text.detected);
         Assert::IsTrue(missing.current.ink==nullptr);
     }
+    TEST_METHOD(LocalCrossingCueRequiresCurrentBarSamplesAndPictureBackingSeparately) {
+        ContinuationFixture f;SubtitleCueContinuationGuard guard;
+        SubtitleCutPastePresentation compositor;
+        SubtitleBoxPresentation presentation;
+        auto& first=f.acquired.current;
+        first.sharedNativeGeometry=first.glyphLocalBottom=true;
+        first.glyphLocalVerifiedBounds=first.text.bounds;
+        first.glyphSupportIdentity=first.identity;
+        first.glyphSupportPolicy=first.policyGeneration;first.glyphSupportContinuity=first.continuityGeneration;
+        first.glyphSupportTop=first.pictureTop;first.glyphSupportBottom=first.pictureBottom;
+        first.text.sourcePanel.bottom=first.pictureBottom;
+        f.acquired.text=first.text;
+        const auto acquired=presentation.Consume(f.acquired);
+        Assert::IsTrue(guard.Remember(f.acquired,acquired,f.base,f.Native()));
+        const auto original=compositor.Consume(acquired,f.acquired);
+        Assert::IsTrue(original.valid && original.generatedCleanup.Valid());
+        auto current=f.Missing(2);
+        auto& c=current.current;
+        c.pictureBottom=f.base.bottom;c.glyphLocalBottom=false;c.glyphLocalVerifiedBounds={};
+        auto ink=std::make_shared<SubtitleInkSnapshot>(*first.ink);
+        std::fill(ink->ownedInk.begin(),ink->ownedInk.end(),0);c.ink=ink;
+        const auto proof=guard.Prepare(current,f.Native(),f.base,90,40);
+        Assert::IsTrue(proof.valid && proof.ink==c.ink && proof.acquisitionInk!=nullptr);
+        const auto held=presentation.Consume(current,90,40,nullptr,false,false,&proof);
+        Assert::IsTrue(held.detected && held.held);
+        for(int i=0;i<3;++i) {
+            auto insufficient=proof;
+            if(i==0)--insufficient.backingVerifiedBounds.bottom;
+            if(i==1)--insufficient.sampledBounds.bottom;
+            if(i==2)++insufficient.identity.acceptedSequence;
+            auto check=compositor;
+            Assert::IsFalse(check.Consume(held,current,{},0,nullptr,&insufficient).valid);
+        }
+        for(int repeat=0;repeat<2;++repeat) {
+            auto placed=compositor.Consume(held,current,{},0,nullptr,&proof);
+            Assert::IsTrue(placed.valid);
+            Assert::IsTrue(SubtitleCueContinuation::SameRect(placed.generatedCleanup,original.generatedCleanup));
+            Assert::IsTrue(SubtitleCueContinuation::SameRect(placed.content,original.content));
+            Assert::IsTrue(SubtitleCueContinuation::SameRect(placed.destination,original.destination));
+            Assert::AreEqual(f.base.bottom,placed.generatedCleanup.bottom);
+        }
+    }
     TEST_METHOD(CertifiedCueCoverageMissOnlyRetriesWithNewCurrentProof) {
         ContinuationFixture f;
         SubtitleCueContinuationGuard guard;

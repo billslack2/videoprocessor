@@ -802,6 +802,8 @@ public:
         if(t.sourcePanel.Valid())for(int i=0;i<4;++i)if(panelBack[i]<4 || panelDark[i]*100<panelBack[i]*90)return reject("panel-backing-coverage",-1,-1,-1,panelDark[i],panelBack[i]);
         if(blackFloor>96)return reject("black-floor",-1,-1,-1,blackFloor,96);
         SubtitleBoxRect verified=seed.verified;
+        const bool verifyFringe=!strict && !c.sharedNativePhysicalSupport &&
+            !SubtitleCueContinuation::Contains(verified,SubtitleMeasuredGlyphBounds(t,c.width,c.height));
         if(strict) {
             // Owned bits from an outlying grouping cannot survive as caption
             // pixels. Retain only the acquired strokes verified on this source.
@@ -809,6 +811,9 @@ public:
             const auto proof=ProveCurrentSubtitleGlyphBacking(src,t,ink.get());
             if(!proof.accepted)return reject(proof.reason);
             verified=proof.verifiedBounds;
+        } else if(verifyFringe && !VerifyRecoveredSubtitleFringe(src,t,*ink,verified,
+            65536-size_t(end-first)*size_t(r-l))) {
+            return reject("current-fringe-unverified");
         }
         auto& out=c.text;
         out.detected=true;out.lineCount=t.lineCount;out.bounds=t.bounds;out.anchor=t.anchor;out.signature=t.signature;

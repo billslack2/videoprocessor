@@ -164,6 +164,15 @@ private:
         SubtitleBoxLookahead::InkMatchDiagnostics match;
         if(blackFloor>96 || !SubtitleBoxLookahead::ConfidentSameInk(m_reference,observed,&match) ||
             !match.backingConfirmed)return false;
+        auto verified=m_reference.glyphLocalVerifiedBounds;
+        if(!intervening && !c.sharedNativePhysicalSupport &&
+            !SubtitleCueContinuation::Contains(verified,SubtitleMeasuredGlyphBounds(prior,c.width,c.height))) {
+            // A physical acquisition may end at the last stroke. Never pass its
+            // padded box off as local proof. Verify the actual native fringe
+            // on this source, within the remaining worker sampling budget.
+            const auto used=size_t(right-left)*size_t(last-first);
+            if(!VerifyRecoveredSubtitleFringe(source,prior,*ink,verified,65536-used))return false;
+        }
         const bool partial=c.text.lineCount<prior.lineCount;
         auto& text=c.text;
         text.detected=true;text.lineCount=prior.lineCount;text.lineBounds=prior.lineBounds;
@@ -176,7 +185,7 @@ private:
         text.diagnosticReason=partial?"current-worker-recovered-rows":"current-worker-recovered-cue";
         c.glyphLocalProofReason=text.diagnosticReason;c.glyphLocalBlackFloor=blackFloor;
         c.ink=std::move(ink);c.continuityEvidence.reset();
-        c.glyphLocalVerifiedBounds=m_reference.glyphLocalVerifiedBounds;
+        c.glyphLocalVerifiedBounds=verified;
         c.glyphSupportIdentity=c.identity;c.glyphSupportPolicy=c.policyGeneration;
         c.glyphSupportContinuity=c.continuityGeneration;c.glyphSupportTop=c.pictureTop;c.glyphSupportBottom=c.pictureBottom;
         const bool fromTop=text.anchor.top+text.anchor.bottom<c.pictureTop+c.pictureBottom;
