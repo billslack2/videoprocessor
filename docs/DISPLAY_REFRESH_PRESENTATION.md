@@ -22,19 +22,20 @@ The render thread still owns the immediate context, libplacebo rendering and
 presentation. Only the optional matched every-refresh mode can hold an
 already rendered picture for a timestamp deadline.
 
-## Display controls
+## Queue and Display controls
 
-Config's Display page has two independent global VP Renderer controls:
+These two VP Renderer settings apply to all profiles. Applying a change to
+either setting restarts VP Renderer.
 
-- **Presentation queue depth**: `[general] presentation_queue_depth`, integer
-  1 through 8, default 2. Bounds pending device presentations, including repeated
-  pictures. Higher values can absorb short stalls but add latency. This does not
-  change the source FIFO's Queue profile, target, capacity or lookahead.
-- **Present on every display refresh**: `[general] present_every_vsync`, Boolean,
-  default false. Allows repeats of final processed output when progressive input
-  and display rates match and temporal processing is inactive.
+- **Queue → Presentation queue depth** sets the maximum number of pending
+  device presentations, including repeated pictures. Higher values can absorb
+  short stalls but add latency. The setting is independent of the capture
+  queue's capacity, target and lookahead. The `[general] presentation_queue_depth`
+  key accepts integers from 1 through 8 and defaults to 2.
+- **Display → Present on every display refresh** allows repeats of final
+  processed output when progressive input and display rates match and temporal
+  processing is inactive. The `[general] present_every_vsync` key defaults to false.
 
-Apply restarts VP Renderer. Both settings are shared across Display profiles.
 DirectShow/madVR retain their own presentation policy. Absent keys preserve the
 old device-latency request of two and ordinary source-paced presentation.
 

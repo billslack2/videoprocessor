@@ -5736,26 +5736,6 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             "processed image when needed. With different rates, video follows the source. "
             "Smooth Motion controls blending separately. Apply restarts VP Renderer."));
         form->addRow(QStringLiteral("Presentation"), everyRefresh);
-        auto* presentationDepth = new QSpinBox;
-        presentationDepth->setObjectName(QStringLiteral("config.general.presentation_queue_depth"));
-        presentationDepth->setAccessibleName(QStringLiteral("Presentation queue depth"));
-        presentationDepth->setRange(1, 8);
-        bool depthOk = false;
-        const int savedDepth = value(QStringLiteral("general"),
-            QStringLiteral("presentation_queue_depth")).toInt(&depthOk);
-        presentationDepth->setValue(depthOk ? savedDepth : 2);
-        presentationDepth->setToolTip(QStringLiteral(
-            "VP Renderer only. Maximum pending presentations, including repeated pictures. "
-            "Higher values can absorb short stalls but add latency. Independent of the capture Queue. "
-            "Default 2. Apply restarts VP Renderer."));
-        connect(presentationDepth, qOverload<int>(&QSpinBox::valueChanged), this,
-            [this, presentationDepth](int depth) {
-                if (!document_) return;
-                document_->SetKnown("general", "presentation_queue_depth", std::to_string(depth));
-                editOrder_[presentationDepth->objectName()] = ++editSerial_;
-                markDirty();
-            });
-        form->addRow(QStringLiteral("Presentation queue depth"), presentationDepth);
         form->addRow(QString(), helpLabel(QStringLiteral(
             "Select the resolution and refresh rate VP requests during playback.")));
 
@@ -9214,12 +9194,32 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         splitter->addWidget(createCard(QStringLiteral("Tone charts"),
             QStringLiteral("Compare this profile with PQ and other profiles."), toneCharts));
     auto* page=createPage(title, description, splitter);
-    // This is shared across profiles. Keep it outside the selected profile's editor.
+    // Shared Queue settings must remain editable even without a selected profile.
     if (sectionPrefix == QStringLiteral("queue"))
     {
         auto* subtitle = page->findChild<QLabel*>(QStringLiteral("pageDescription"));
         auto* header = subtitle ? qobject_cast<QVBoxLayout*>(subtitle->parentWidget()->layout()) : nullptr;
         if (!header) return page;
+        auto* presentationDepth = new QSpinBox;
+        presentationDepth->setObjectName(QStringLiteral("config.general.presentation_queue_depth"));
+        presentationDepth->setAccessibleName(QStringLiteral("Presentation queue depth"));
+        presentationDepth->setRange(1, 8);
+        bool depthOk = false;
+        const int savedDepth = value(QStringLiteral("general"),
+            QStringLiteral("presentation_queue_depth")).toInt(&depthOk);
+        presentationDepth->setValue(depthOk ? savedDepth : 2);
+        presentationDepth->setToolTip(QStringLiteral(
+            "VP Renderer only. Maximum pending presentations, including repeated pictures. "
+            "Higher values can absorb short stalls but add latency. Applies to all Queue profiles. "
+            "Default 2. Apply restarts VP Renderer."));
+        connect(presentationDepth, qOverload<int>(&QSpinBox::valueChanged), this,
+            [this, presentationDepth](int depth) {
+                if (!document_) return;
+                document_->SetKnown("general", "presentation_queue_depth", std::to_string(depth));
+                editOrder_[presentationDepth->objectName()] = ++editSerial_;
+                markDirty();
+            });
+
         auto* optimizeStartupDelay = bindCheckField(QStringLiteral("Optimize startup delay (all profiles)"),
             QStringLiteral("general"), QStringLiteral("optimize_startup_delay"), true);
         optimizeStartupDelay->setToolTip(QStringLiteral(
@@ -9227,7 +9227,11 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             "VP can check once for an extra available presentation slot without restarting video. "
             "Requires matched progressive rates, Independent Flip and presentation depth 3. "
             "Audio settings stay unchanged."));
-        header->insertWidget(header->indexOf(subtitle) + 1, optimizeStartupDelay, 0, Qt::AlignLeft);
+        auto* sharedSettings = createForm(nullptr);
+        sharedSettings->setFieldGrowthPolicy(QFormLayout::FieldsStayAtSizeHint);
+        sharedSettings->addRow(QStringLiteral("Presentation queue depth (all profiles)"), presentationDepth);
+        sharedSettings->addRow(optimizeStartupDelay);
+        header->insertLayout(header->indexOf(subtitle) + 1, sharedSettings);
     }
     if (noInheritanceNote)
         if (auto* subtitle = page->findChild<QLabel*>(QStringLiteral("pageDescription")))

@@ -8637,7 +8637,17 @@ void testDisplayRefreshPresentationDefaultAndRoundTrip()
     require(!refresh->isChecked(), "Every-refresh presentation must be off for existing configurations");
     require(refresh->text() == "Present on every display refresh", "Display control has an unexpected label");
     require(refresh->toolTip().contains("VP Renderer only"), "Display presentation scope is not explained");
-    auto* depth=requireControl<QSpinBox>(window,"config.general.presentation_queue_depth");
+    window.selectPage(1);
+    window.show();
+    QCoreApplication::processEvents();
+    auto* depth = requireControl<QSpinBox>(window, "config.general.presentation_queue_depth");
+    require(depth->isVisible() && depth->isEnabled() && !refresh->isVisible(),
+        "Presentation depth must be editable on Queue without a queue profile");
+    window.selectPage(22);
+    QCoreApplication::processEvents();
+    require(refresh->isVisible() && !depth->isVisible() &&
+        window.findChildren<QSpinBox*>("config.general.presentation_queue_depth").size() == 1,
+        "Display must keep every-refresh presentation without a duplicate depth control");
     require(depth->value()==2 && depth->minimum()==1 && depth->maximum()==8,"Presentation depth defaults/bounds changed");
     depth->setValue(4);
     require(!refresh->isChecked(),"Depth edit enabled every-refresh presentation");
