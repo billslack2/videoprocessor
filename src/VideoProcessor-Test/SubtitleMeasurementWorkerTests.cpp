@@ -931,6 +931,44 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
         }
     }
 
+    TEST_METHOD(NativeTwoLineCueKeepsPlacementAcrossBothAcceptedPictureHistories) {
+        char* path=nullptr;size_t length=0;
+        _dupenv_s(&path,&length,"VP_NATIVE_TWO_LINE_REPLAY");
+        const std::string root=path?path:"";std::free(path);
+        if(root.empty()){Logger::WriteMessage("Set VP_NATIVE_TWO_LINE_REPLAY to the private two-line capture directory.");return;}
+        for(const auto& folder:{"analysis-20261215-214929-41360-6","analysis-20261215-215046-41360-7"})
+        for(int top:{254,262}) {
+            SubtitleMeasurementSampler sampler;SubtitleBoxPresentation tracker;
+            SubtitleCutPastePresentation cutter;SubtitleLayoutAnchor anchor;
+            SubtitleBoxRect destination{};uint64_t last=0;int count=0,local=0;
+            for(int frame=1;frame<=64;++frame) {
+                std::vector<uint8_t> bytes;AnalysisLumaSource source;SubtitleBoxObservation key;
+                LoadCapturedSource(root+"/"+folder,frame,bytes,source,key);
+                if(last==key.identity.acceptedSequence)continue;
+                last=key.identity.acceptedSequence;++count;
+                source.generation=key.identity.transportGeneration;
+                key.sharedPicture.bounds={0,top,source.width,source.height-top,source.width,source.height};
+                const auto current=sampler.Measure(source,key,{},23.976);
+                const auto label=std::wstring(L"top=")+std::to_wstring(top)+L" packet="+std::to_wstring(frame);
+                Assert::IsTrue(SameAnalysisFrameIdentity(current.identity,key.identity));
+                Assert::IsTrue(current.text.detected && current.text.lineCount==2 &&
+                    SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(current),label.c_str());
+                local+=current.glyphLocalBottom;
+                Assert::AreEqual(top,current.pictureTop);
+                Assert::AreEqual(source.height-top,current.pictureBottom);
+                const auto p=CurrentExtractionFixture::Preview(current);
+                auto text=tracker.Consume(p,250,1000./23.976);
+                const auto move=CurrentExtractionFixture::Compose(cutter,anchor,text,p);
+                Assert::IsTrue(move.valid && text.lineCount==2,label.c_str());
+                Assert::IsTrue(move.content.left<=1017 && move.content.right>=2820,label.c_str());
+                if(!destination.Valid())destination=move.destination;
+                Assert::IsTrue(CurrentExtractionFixture::SameRect(destination,move.destination),label.c_str());
+            }
+            Assert::AreEqual(std::string(folder).find("214929")!=std::string::npos?33:64,count);
+            Assert::IsTrue(local>0);
+        }
+    }
+
     TEST_METHOD(NativeCrossingEndStrokesSurviveCurrentProofAndComposition) {
         char* path=nullptr;size_t length=0;
         _dupenv_s(&path,&length,"VP_NATIVE_CROSSING_EDGES");

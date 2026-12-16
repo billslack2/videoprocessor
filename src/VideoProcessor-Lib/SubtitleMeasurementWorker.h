@@ -461,7 +461,8 @@ public:
             if(repairs.dashInk || softCandidate) {
                 auto current=result.text;current.detected=true;
                 const auto proof=ProveCurrentSubtitleGlyphBacking(source,current,
-                    repairs.dashInk?repairs.dashInk.get():result.ink.get(),64000-samples,false,false,&repairs);
+                    repairs.dashInk?repairs.dashInk.get():result.ink.get(),64000-samples,false,
+                    {0,result.pictureTop,source.width,result.pictureBottom},&repairs);
                 if(proof.accepted) {
                     const bool dash=bool(repairs.dashInk);
                     if(dash)result.ink=std::move(repairs.dashInk);

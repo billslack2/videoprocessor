@@ -683,12 +683,11 @@ namespace SubtitleBoxLookahead
             result.barEvidence.bottom<source.height &&
             std::abs(result.barEvidence.top-result.pictureTop)<=nativeTolerance &&
             std::abs(result.barEvidence.bottom-result.pictureBottom)<=nativeTolerance;
-        const auto& box=result.text.bounds;
-        const bool insideAcceptedBar=sharedPictureAvailable &&
-            (box.bottom<=result.pictureTop || box.top>=result.pictureBottom);
+        const auto picture=sharedPictureAvailable ?
+            SubtitleBoxRect{0,result.pictureTop,source.width,result.pictureBottom} : SubtitleBoxRect{};
         const auto proof=currentPhysicalBars ? SubtitleLocalGlyphProof{} :
             ProveCurrentSubtitleGlyphBacking(source,result.text,result.ink.get(),64000,
-                discardedBottomOnly,insideAcceptedBar);
+                discardedBottomOnly,picture);
         result.glyphLocalProofReason=currentPhysicalBars ? "current-physical-source-support" : proof.reason;
         result.glyphLocalMismatchX=proof.mismatchX;result.glyphLocalMismatchY=proof.mismatchY;
         result.glyphLocalMismatchLuma=proof.mismatchLuma;

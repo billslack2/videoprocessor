@@ -397,7 +397,7 @@ struct SubtitleLocalGlyphRepairs {
 inline SubtitleLocalGlyphProof ProveCurrentSubtitleGlyphBacking(
     const AnalysisLumaSource& source, const SubtitleBoxResult& text,
     const SubtitleInkSnapshot* ink, size_t maxSamples=64000, bool allowNativeFringe=false,
-    bool insideAcceptedBar=false,SubtitleLocalGlyphRepairs* repairs=nullptr)
+    const SubtitleBoxRect& acceptedPicture={},SubtitleLocalGlyphRepairs* repairs=nullptr)
 {
     SubtitleLocalGlyphProof result;
     if(!source.IsValid() || !text.detected || text.held || text.confirmationPending ||
@@ -478,8 +478,15 @@ inline SubtitleLocalGlyphProof ProveCurrentSubtitleGlyphBacking(
         int binWidth=1;
     };
     std::array<LineInkSupport,3> support{};
-    if(insideAcceptedBar)for(int i=0;i<text.lineCount;++i)
-        support[i].binWidth=(std::max)(1,(text.lineBounds[i].bottom-text.lineBounds[i].top)/(2*step));
+    // Evaluate each measured row separately. The other row of a backed
+    // caption can be in the movie even when this one is wholly in the bar.
+    std::array<bool,3> barLine{};
+    if(acceptedPicture.Valid() && acceptedPicture.top>=0 && acceptedPicture.bottom<=source.height)
+        for(int i=0;i<text.lineCount;++i) {
+            const auto& line=text.lineBounds[i];
+            barLine[i]=line.bottom<=acceptedPicture.top || line.top>=acceptedPicture.bottom;
+            support[i].binWidth=(std::max)(1,(line.bottom-line.top)/(2*step));
+        }
     unsigned lineOwned[3]{},lineBacking[3]{},lineRows[3]{};
     unsigned tiles[3]{},tested=0,backing=0,nonblack=0;
     size_t samples=0;
@@ -529,7 +536,7 @@ inline SubtitleLocalGlyphProof ProveCurrentSubtitleGlyphBacking(
                 ++nonblack;
                 for(int line=0;line<text.lineCount;++line)if(inLine(ix*step,y,line)) {
                     ++lineOwned[line];lineHasOwned[line]=true;
-                    if(insideAcceptedBar)support[line].letters.set(ix/support[line].binWidth);
+                    if(barLine[line])support[line].letters.set(ix/support[line].binWidth);
                 }
                 continue;
             }
@@ -583,8 +590,8 @@ inline SubtitleLocalGlyphProof ProveCurrentSubtitleGlyphBacking(
                     }
                 }
             }
-            if(insideAcceptedBar && palette && !adjacent) {
-                for(int line=0;line<text.lineCount;++line)if(inLine(ix*step,y,line)) {
+            if(palette && !adjacent) {
+                for(int line=0;line<text.lineCount;++line)if(barLine[line] && inLine(ix*step,y,line)) {
                     auto& row=support[line];
                     row.marks.set(ix/row.binWidth);
                     ++row.markSamples;
@@ -604,7 +611,7 @@ inline SubtitleLocalGlyphProof ProveCurrentSubtitleGlyphBacking(
         if(lineOwned[line]<6 || lineRows[line]<2 || lineBacking[line]<24) {
             result.reason="current-line-support-incomplete";return result;
         }
-    if(insideAcceptedBar)for(int line=0;line<text.lineCount;++line) {
+    for(int line=0;line<text.lineCount;++line)if(barLine[line]) {
         const auto& row=support[line];
         if(!row.markSamples)continue;
         const auto neighbors=row.letters | (row.letters<<1) | (row.letters>>1);

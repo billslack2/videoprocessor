@@ -2848,7 +2848,7 @@ public:
             Assert::IsTrue(row.bottom>=339 && row.right>=period+(dots-1)*6+2);
             Assert::IsTrue(row.right<430);
             auto ink=*detector.InkSnapshot();
-            Assert::IsTrue(ProveCurrentSubtitleGlyphBacking(source,text,&ink,64000,false,true).accepted);
+            Assert::IsTrue(ProveCurrentSubtitleGlyphBacking(source,text,&ink,64000,false,{0,45,W,315}).accepted);
 
             // Row extraction takes the current bright pixels even if the mask
             // has no label for the interior comma. Its own shape cannot seed a cue.
@@ -2857,10 +2857,57 @@ public:
                 ink.ownedInk[bit/64]&=~(uint64_t{1}<<(bit%64));
             }
             Assert::IsFalse(ProveCurrentSubtitleGlyphBacking(source,text,&ink).accepted);
-            Assert::IsTrue(ProveCurrentSubtitleGlyphBacking(source,text,&ink,64000,false,true).accepted);
+            Assert::IsTrue(ProveCurrentSubtitleGlyphBacking(source,text,&ink,64000,false,{0,45,W,315}).accepted);
             Fill(pixels,comma-1,323,comma+10,337,510);
-            Assert::IsFalse(ProveCurrentSubtitleGlyphBacking(source,text,&ink,64000,false,true).accepted,
+            Assert::IsFalse(ProveCurrentSubtitleGlyphBacking(source,text,&ink,64000,false,{0,45,W,315}).accepted,
                 L"A broad unrelated bright patch cannot borrow the line's backing proof.");
+        }
+    }
+    TEST_METHOD(DetachedInkRequiresItsOwnMeasuredLineWhollyInsideTheBar) {
+        for(bool upper:{false,true}) {
+            auto pixels=Frame();
+            const int y=upper?16:326;
+            Text(pixels,228,y,4);Text(pixels,293,y,5);
+            auto source=Source(pixels);
+            SubtitleBoxDetector detector;
+            const auto detected=detector.Analyze(source,45,315,1,1,false,true);
+            Assert::IsTrue(detected.detected && detected.lineCount==1);
+            // Add an independently owned second line on the picture side.
+            const int other=upper?47:299;
+            Fill(pixels,220,other-1,370,other+15,64);
+            Text(pixels,228,other,4);Text(pixels,293,other,5);
+            auto ink=*detector.InkSnapshot();
+            auto text=detected;
+            text.lineCount=2;
+            text.lineBounds[1]={228,other,353,other+14};
+            text.bounds={220,(std::min)(text.bounds.top,other-1),370,(std::max)(text.bounds.bottom,other+15)};
+            for(int row=other;row<other+14;++row)for(int x=228;x<353;++x) {
+                const size_t bit=size_t(row)*W+x;
+                if(pixels[bit]>>6>=500) {
+                    ink.rawInk[bit/64]|=uint64_t{1}<<(bit%64);
+                    ink.ownedInk[bit/64]|=uint64_t{1}<<(bit%64);
+                }
+            }
+            const SubtitleBoxRect movie{0,45,W,315};
+            const auto check=[&](SubtitleBoxRect picture) {
+                return ProveCurrentSubtitleGlyphBacking(source,text,&ink,64000,false,picture).accepted;
+            };
+            Fill(pixels,279,y+7,282,y+11,510);
+            Assert::IsFalse(check(movie),L"Movie pixels in the interline gap cannot serve as backing.");
+            Fill(pixels,220,upper?45:other+14,370,upper?other:315,64);
+            Assert::IsTrue(check(movie));
+            Assert::IsFalse(check({}));
+            auto crossed=movie;
+            if(upper)crossed.top=text.lineBounds[0].bottom-1;
+            else crossed.bottom=text.lineBounds[0].top+1;
+            Assert::IsFalse(check(crossed));
+            std::swap(text.lineBounds[0],text.lineBounds[1]);
+            Assert::IsTrue(check(movie));
+            Fill(pixels,279,other+7,282,other+11,510);
+            Assert::IsFalse(check(movie),L"The movie-side line cannot borrow the bar line's support.");
+            Fill(pixels,279,other+7,282,other+11,64);
+            Fill(pixels,278,y,289,y+14,510);
+            Assert::IsFalse(check(movie),L"A broad bright patch is not a detached glyph.");
         }
     }
     TEST_METHOD(DistantDotBesideShorterBarLineCannotMergeTwoCaptionRows) {
@@ -2874,7 +2921,7 @@ public:
         Assert::AreEqual(2,text.lineCount);
         Assert::IsTrue(text.bounds.right<448);
         Assert::IsTrue(ProveCurrentSubtitleGlyphBacking(source,text,detector.InkSnapshot().get(),
-            64000,false,true).accepted);
+            64000,false,{0,45,W,315}).accepted);
     }
     TEST_METHOD(TinyTrailingPeriodJoinsConfirmedLettersButCannotSeedText) {
         auto f=Frame();PanelToBar(f,190,298,365);Text(f,200,308,12);
