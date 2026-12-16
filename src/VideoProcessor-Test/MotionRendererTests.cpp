@@ -703,6 +703,43 @@ TEST_CLASS(MotionRendererTests){public:
         cache.Clear();
         Assert::IsFalse(cache.CopyTo(g.target));
     }
+    TEST_METHOD(AutoReserveFollowsMatchedBypassFromPrimeThroughLiveChanges) {
+        MotionConfig::Settings motion;
+        motion.smoothMotion="auto";
+        for (const double hz : {24000.0/1001,24.0,25.0,30000.0/1001,50.0,60000.0/1001,60.0}) {
+            TemporalRenderer temporal;
+            const double display=hz*1.000016;
+            const auto eligible=[&](double output) {
+                return TemporalRenderer::AllowsSourceReserve(motion,0,hz,output,temporal.Active());
+            };
+            // The nominal mode is already known before the capture meter publishes.
+            Assert::IsTrue(eligible(display));
+            temporal.Begin(motion,0,display,false,0,1,1,0,false);
+            Assert::IsTrue(eligible(display));
+            temporal.Begin(motion,hz,display,false,0,1,2,1/hz,false);
+            Assert::IsTrue(eligible(display));
+            temporal.Begin(motion,hz,hz*1.5,false,0,1,3,2/hz,false);
+            Assert::IsTrue(temporal.Mixing());
+            // A matching monitor reading alone cannot override an active mix.
+            Assert::IsFalse(eligible(display));
+            temporal.Begin(motion,hz,display,false,0,1,4,3/hz,false);
+            Assert::IsTrue(eligible(display));
+        }
+    }
+    TEST_METHOD(AutoReserveExcludesUnmatchedBypassAndForcedProcessing) {
+        MotionConfig::Settings motion;
+        motion.smoothMotion="auto";
+        for (const double display : {0.0,24000.0/1001,48.0,60.0,120.0})
+            Assert::IsFalse(TemporalRenderer::AllowsSourceReserve(motion,0,24,display,false));
+        Assert::IsFalse(TemporalRenderer::AllowsSourceReserve(motion,0,60000.0/1001,60,false));
+        motion.smoothMotion="always";
+        Assert::IsFalse(TemporalRenderer::AllowsSourceReserve(motion,0,24,24,false));
+        motion.smoothMotion="off";
+        Assert::IsTrue(TemporalRenderer::AllowsSourceReserve(motion,0,24,24,false));
+        motion.smoothMotion="auto";
+        motion.deinterlace="force";
+        Assert::IsFalse(TemporalRenderer::AllowsSourceReserve(motion,1,24,24,false));
+    }
     TEST_METHOD(EveryRefreshDefersToActualMixingIncludingAutoTransitions) {
         MotionConfig::Settings settings;settings.smoothMotion="auto";
         TemporalRenderer temporal;

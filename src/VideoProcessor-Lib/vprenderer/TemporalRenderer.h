@@ -1,5 +1,6 @@
 #pragma once
 #include <MotionConfig.h>
+#include <PresentationRates.h>
 #include <vprenderer/FrameHdrStatus.h>
 #include <vprenderer/OutputDeadlineTrace.h>
 #include <libplacebo/renderer.h>
@@ -331,6 +332,17 @@ public:
         const double nominalHz=sourceHz*(WillDeinterlace(requested,inputInterlaced,inputOrder)&&
             requested.cadence=="field"?2.0:1.0);
         return MotionConfig::Mix(requested,nominalHz,displayHz);
+    }
+    // The queue primes before Begin has a measured capture cadence. Use the
+    // HDMI mode for that decision, then let the actual temporal path veto it.
+    // Auto can also bypass at multiples of the input rate, which are not 1:1.
+    static bool AllowsSourceReserve(const MotionConfig::Settings& requested,
+        int inputOrder, double inputHz, double displayHz, bool temporalActive) {
+        if (temporalActive || WillDeinterlace(requested,false,inputOrder)) return false;
+        if (requested.smoothMotion=="off") return true;
+        return requested.smoothMotion=="auto" &&
+            PresentationConfig::MatchedSourceRate(inputHz,displayHz) &&
+            !WillMix(requested,inputHz,displayHz,false,inputOrder);
     }
     double NlsPreparationMixDuration() const {
         const double unit = sourceDuration / (interlaced && settings.cadence == "field" ? 2.0 : 1.0);

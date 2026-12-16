@@ -675,6 +675,22 @@ public:
         f.Hold(4, 310, true);
         f.Hold(125, 274.2, true);
     }
+    TEST_METHOD(CorrectionRelearnsAfterAnInactiveIntervalAtTheSameRate) {
+        Feed f; f.Learn();
+        f.Hold(5,129);
+        Assert::IsTrue(f.policy.PreparingDrop());
+        f.i.enabled=false;
+        const auto blocked=f.Step(129,true);
+        Assert::IsTrue(blocked.action==AlphaCadenceAction::None &&
+            !f.policy.Baseline() && !f.policy.PreparingDrop());
+        f.i.enabled=true;
+        const auto resumed=f.Step(129,true);
+        Assert::IsTrue(resumed.timingStatus==AlphaCadenceTimingStatus::Measuring &&
+            resumed.action==AlphaCadenceAction::None);
+        f.Hold(20,129,true);
+        Assert::IsTrue(f.policy.Baseline()==129 &&
+            f.Step(129).timingStatus==AlphaCadenceTimingStatus::Matched);
+    }
     TEST_METHOD(RateChangesDiscardDelayAndPendingActionsEvenOnTheSameChain) {
         for (int sign : {-1, 1}) {
             Feed f;

@@ -5268,13 +5268,15 @@ struct LibplaceboVideoRenderer::Impl
         return GetEnvironmentVariableA(name, value, sizeof(value)) == 1 ? value[0] : '\0';
     });
     int transferFieldOrder=0;
+    double transferInputHz=0.0;
 
-    void PublishTransferPolicy()
+    void PublishTransferPolicy(double displayHz, bool temporalActive)
     {
-        const bool eligible=transfer.Active() && !activeSettings.presentEveryVsync &&
-            activeSettings.motion.smoothMotion=="off" &&
-            !TemporalRenderer::WillDeinterlace(activeSettings.motion,false,transferFieldOrder);
-        settleReserve.store(eligible && preparation.settleQueue,std::memory_order_release);
+        const bool eligible=preparation.settleQueue && transfer.Active() &&
+            !activeSettings.presentEveryVsync && TemporalRenderer::AllowsSourceReserve(
+                activeSettings.motion,transferFieldOrder,transferInputHz,displayHz,temporalActive);
+        if (eligible!=settleReserve.load(std::memory_order_relaxed))
+            settleReserve.store(eligible,std::memory_order_release);
     }
     // The render thread owns the views of the worker's one destination pair.
     struct {
@@ -5340,7 +5342,8 @@ struct LibplaceboVideoRenderer::Impl
             transfer.Stop();
         }
         transferFieldOrder=static_cast<int>(state.displayMode->FirstFieldOrder());
-        PublishTransferPolicy();
+        transferInputHz=state.displayMode->RefreshRateHz();
+        PublishTransferPolicy(QueueDisplayRefreshHz(),false);
         DebugLog::Log("VP transfer worker: enabled=%d width=%d height=%d chroma=%d lead=1 settle_reserve=%d",
             int(ok),width,height,chroma,int(settleReserve.load()));
     }
@@ -10768,7 +10771,7 @@ struct LibplaceboVideoRenderer::Impl
             EffectiveSettingsFingerprint(settings, false);
 		activeSettings = settings;
         // A compatible live reapply must not silently change the next prime.
-        PublishTransferPolicy();
+        PublishTransferPolicy(QueueDisplayRefreshHz(),temporalRenderer.Active());
         displayRepeatValid = false;
         displayVsyncClock.Reset();
         displayCadenceTransition.OutputChanged();
@@ -15072,9 +15075,10 @@ struct LibplaceboVideoRenderer::Impl
 #if defined(VP_SCENE_CORRECTION)
             // Matched-rate correction must never fall through to
             // the legacy timer or its desired-1 surplus rule.
+            const bool reserveEnabled = settleReserve.load(std::memory_order_acquire);
             correctionInput.enabled = sceneDetectionEnabled && analysisSource.IsValid() &&
                 !(startupFlip.Verifying() && startupFlip.Ticket() == liveStartCutoff.load()) &&
-                settleReserve.load(std::memory_order_acquire) && flipQueue.Depth() == 3 &&
+                reserveEnabled && flipQueue.Depth() == 3 &&
                 !temporalRenderer.Active() && !displayCadenceRecovery.Pending() &&
                 !displayCadenceRecovery.Fallback() && statePtr->displayMode && !statePtr->displayMode->IsInterlaced() &&
                 !displayVsyncClock.Active() &&
@@ -15152,13 +15156,14 @@ struct LibplaceboVideoRenderer::Impl
                 dropTraceSource=sourceSequence;
             }
             if (sceneDetectionEnabled && sourceSequence % 300 == 0)
-                DebugLog::Log("VP cut evidence: source=%llu enabled=%d live=%d depth=%zu reserve=%zu oldest_ms=%.3f capture_hz=%.6f target_hz=%.6f observed=%llu fresh=%d ready=%d space=%d credit=%d learn=%u base_ms=%.3f age_ms=%.3f evidence_age_ms=%.3f confirmations=%u",
+                DebugLog::Log("VP cut evidence: source=%llu enabled=%d live=%d depth=%zu reserve=%zu oldest_ms=%.3f capture_hz=%.6f target_hz=%.6f observed=%llu fresh=%d ready=%d space=%d credit=%d learn=%u base_ms=%.3f age_ms=%.3f evidence_age_ms=%.3f confirmations=%u settle_reserve=%d",
                     sourceSequence, int(correctionInput.enabled), int(correctionInput.presentationEvidence == AlphaPresentationEvidence::Stable),
                     queueDepthAfterDequeue, desiredQueueDepth, oldestQueuedAgeMs, captureRateHz,
                     correctionInput.displayRateHz, observation.frame.source, int(observation.counts.fresh), int(cutReady),
                     int(cutSpace), int(credit), sceneCut.Learning(), sceneCut.Baseline(), observation.frame.totalMs,
                     observation.frequency > 0 && observation.frame.screen ?
-                        double(dequeueQpc-observation.frame.screen)*1000.0 / observation.frequency : -1.0, sceneCut.Confirmed());
+                        double(dequeueQpc-observation.frame.screen)*1000.0 / observation.frequency : -1.0,
+                    sceneCut.Confirmed(), int(reserveEnabled));
             if (sceneCut.Baseline() != priorBase || correctionDecision.action != AlphaCadenceAction::None ||
                 correctionDecision.verificationCompleted)
                 DebugLog::Log("VP scene correction: source=%llu observed=%llu base_ms=%.3f age_ms=%.3f phase=%.5f action=%d scene=%llu frames_back=%u checked=%d verified=%d",
@@ -29556,10 +29561,10 @@ void LibplaceboVideoRenderer::RenderLoop()
                 const bool useRepeatCadence = m_impl->UseMatchedRefresh(state);
                 const double sourcePts=m_impl->displaySourceClock.Select(useRepeatCadence,
                     rawSourcePts,sourceSequence,captureRateHz,frameGeneration,frame.IsSourceDiscontinuity());
+                const double motionDisplayHz=m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire);
                 const auto sourceSubtitleMode=m_impl->SelectPreparedSubtitleMode(
                     m_impl->CurrentSubtitlePreviewMode(), frameGeneration,
-                    activePictureIdentity.sourceFormatGeneration,captureRateHz,
-                    m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire),
+                    activePictureIdentity.sourceFormatGeneration,captureRateHz,motionDisplayHz,
                     state&&state->displayMode&&state->displayMode->IsInterlaced(),
                     state&&state->displayMode?static_cast<int>(state->displayMode->FirstFieldOrder()):0);
                 const bool sourceSubtitleComposition=sourceSubtitleMode==SubtitlePreviewMode::BlackBackground ||
@@ -29567,21 +29572,25 @@ void LibplaceboVideoRenderer::RenderLoop()
                 const uint64_t temporalCaptureEpoch=frameGeneration*1315423911ULL+
                     static_cast<uint64_t>(sourceSubtitleMode)+1ULL;
                 m_impl->temporalRenderer.SetCueBoundaryTrial(m_impl->cueBoundaryTrialEnabled);
-                m_impl->temporalRenderer.Begin(m_impl->activeSettings.motion,captureRateHz,
-                    m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire),
+                m_impl->temporalRenderer.Begin(m_impl->activeSettings.motion,captureRateHz,motionDisplayHz,
                     state&&state->displayMode&&state->displayMode->IsInterlaced(),
                     state&&state->displayMode?static_cast<int>(state->displayMode->FirstFieldOrder()):0,
                     temporalCaptureEpoch,sourceSequence,sourcePts,frame.IsSourceDiscontinuity(),
                     sourceSubtitleComposition,cadenceRepeat);
+                // Auto can enter or leave mixing without a profile change. Publish
+                // the current decision before scene evaluation and the next dequeue.
+                m_impl->PublishTransferPolicy(motionDisplayHz>0 ? motionDisplayHz : m_impl->QueueDisplayRefreshHz(),
+                    m_impl->temporalRenderer.Active());
                 const bool effectiveRepeatCadence=!m_impl->displayCadenceRecovery.Fallback() &&
                     useRepeatCadence && !m_impl->temporalRenderer.Active();
                 m_impl->displayCadenceSourceHz = effectiveRepeatCadence ? state->displayMode->RefreshRateHz() : 0.0;
                 const int cadenceOwner=m_impl->temporalRenderer.Mixing()?2:effectiveRepeatCadence?1:0;
                 if (cadenceOwner!=m_impl->displayCadenceOwner) {
                     m_impl->displayCadenceOwner=cadenceOwner;
-                    DebugLog::Log("VP display cadence owner: requested_every_vsync=%d clock=target_output dxgi_timing=diagnostic_only effective_every_vsync=%d smooth_motion_mixing=%d owner=%s",
+                    DebugLog::Log("VP display cadence owner: requested_every_vsync=%d clock=target_output dxgi_timing=diagnostic_only effective_every_vsync=%d smooth_motion_mixing=%d owner=%s settle_reserve=%d",
                         m_impl->activeSettings.presentEveryVsync?1:0,effectiveRepeatCadence?1:0,
-                        m_impl->temporalRenderer.Mixing()?1:0,cadenceOwner==2?"smooth-motion":cadenceOwner==1?"display-repeat":"source");
+                        m_impl->temporalRenderer.Mixing()?1:0,cadenceOwner==2?"smooth-motion":cadenceOwner==1?"display-repeat":"source",
+                        int(m_impl->settleReserve.load(std::memory_order_acquire)));
                 }
                 // One progressive slot policy across capture admission, queue
                 // selection and submission. Temporal outputs keep their PTS.

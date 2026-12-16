@@ -327,8 +327,13 @@ recovery, consecutive observations of excess reserve under DXGI backpressure
 permit a single bounded correction. The controller disarms once settled.
 Check `VP transfer worker` for `settle_reserve=1` and compare `fifo_after` in
 settled windows with the source target. A target of four can appear as four
-or five in the OSD as captures arrive. Startup correction is disabled during
-Smooth Motion, deinterlacing or every-refresh presentation.
+or five in the OSD as captures arrive.
+
+On matched progressive input, Smooth Motion Auto uses the same reserve as Off
+while mixing is bypassed. VP can prime from the HDMI mode and display rate
+before the measured capture rate is available. Active mixing, deinterlacing
+and every-refresh presentation exclude this path. An integer multiple such
+as 24 fps on 120 Hz can bypass mixing but does not qualify as a 1:1 match.
 
 For example, with a reserve of four and three slots, the normal startup
 target is seven sources if capacity allows it. Matched 59.94/60 Hz worker
@@ -469,6 +474,13 @@ are counted as recovery drops.
 `[general] scene_detect` defaults to false. When enabled, VP loads the
 scene-enabled renderer and observer at construction. The ordinary renderer
 excludes the scene correction code. Both use the same presentation path.
+
+Scene correction uses the same reserve eligibility and requires matched
+measured capture and display rates. When Auto starts mixing, correction
+discards its reference. Returning to matched bypass requires fresh evidence.
+The `VP display cadence owner` log records the reserve policy as mixing
+starts or stops. Check `settle_reserve` alongside `enabled` and `base_ms` in
+`VP cut evidence` to distinguish queue eligibility from a learned delay.
 
 Correction learns a reference from distinct displayed sources. It requires a
 confirmed change in delay, a fresh cut and prepared pixels. A drop needs its
