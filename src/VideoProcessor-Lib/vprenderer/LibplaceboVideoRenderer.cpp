@@ -1150,6 +1150,7 @@ namespace
         bool subtitleProfileSelected = false;
         int subtitleHoldMs = 250;
         int subtitleNearBarDistance = 20;
+        bool subtitleAnalyzeEveryFrame=false;
         int subtitleDetectionOptimization=0;
         SubtitleScriptHint subtitleScriptHint=SubtitleScriptHint::Latin;
         int subtitleCutPasteBackground = 0; // rectangle, transparent, blend, black, dark_gray, generated_gray
@@ -1302,7 +1303,7 @@ namespace
             << settings.subtitleBackgroundGuard.enabled << '|'
             << settings.subtitleRoundedCorners << '|' << settings.subtitleFloatBackground << '|'
             << settings.subtitleTemporalFill << '|' << settings.subtitleSpatialFill << '|'
-            << settings.subtitleDetectionOptimization << '|' << static_cast<int>(settings.subtitleScriptHint) << '|'
+            << settings.subtitleAnalyzeEveryFrame << '|' << settings.subtitleDetectionOptimization << '|' << static_cast<int>(settings.subtitleScriptHint) << '|'
             << settings.subtitleNearBarDistance << '|' << settings.subtitleHoldMs << '|';
         }
         stream
@@ -2995,6 +2996,7 @@ namespace
             settings.hdrPeakAnalysisPosition=subtitleHdr.hdrPeakAnalysisPosition;
                     const auto get=[&](const char* key)->std::string { auto v=values.find(key);return v==values.end()?std::string():v->second; };
                     const auto type=ConfigFile::NormalizeName(get("type"));
+                    settings.subtitleAnalyzeEveryFrame=ConfigFile::NormalizeName(get("subtitle_analysis_cadence"))=="every_frame";
                     const auto scriptHint=ConfigFile::NormalizeName(get("subtitle_script_hint"));
                     settings.subtitleScriptHint=scriptHint=="arabic"?SubtitleScriptHint::Arabic:
                         scriptHint=="cjk"?SubtitleScriptHint::Cjk:
@@ -5731,6 +5733,8 @@ struct LibplaceboVideoRenderer::Impl
     uint64_t pictureProcessingEpoch = 0;
     TemporalRenderer::ProcessingStatistics lastPictureProcessingStatistics;
     int subtitleAnalysisStride = 0;
+    double subtitleAnalysisRate = 0;
+    bool subtitleEveryFrameRequested = false;
     std::string lastMotionStatus;
 	CComPtr<ID3D11DeviceContext> renderTimingContext;
 	// The headline result sums tightly bounded command stages from one frame.
@@ -10294,6 +10298,7 @@ struct LibplaceboVideoRenderer::Impl
         changed(current.subtitleHoldMs != next.subtitleHoldMs, "subtitle_hold_ms");
         changed(current.subtitleNearBarDistance != next.subtitleNearBarDistance,"subtitle_near_bar_px");
         changed(current.subtitleDetectionOptimization!=next.subtitleDetectionOptimization,"subtitle_detection_optimization");
+        changed(current.subtitleAnalyzeEveryFrame!=next.subtitleAnalyzeEveryFrame,"subtitle_analysis_cadence");
         changed(current.subtitleScriptHint!=next.subtitleScriptHint,"subtitle_script_hint");
 		changed(current.diagnosticDisableShaderCache !=
 			next.diagnosticDisableShaderCache, "shader_cache_policy");
@@ -10466,15 +10471,16 @@ struct LibplaceboVideoRenderer::Impl
         QueuedFrame::AnalysisPayload* cache, const char* site,
         const ActivePictureFrameIdentity& identity,bool discontinuity,
         const SubtitleBarTrackingReference& prior,uint64_t policy,uint64_t continuity,int nearBar,int optimizationMode,
-        SubtitleScriptHint scriptHint,const SubtitlePictureAuthority& sharedPicture,
+        SubtitleScriptHint scriptHint,bool everyFrame,const SubtitlePictureAuthority& sharedPicture,
         const PreparedAnalysisFrame& prepared, const ActivePictureEvidence& nativeEvidence = {},
         bool backlogRetirementOnly = false, bool allowSubmit = true,
         const AnalysisLumaSource* publishedSource = nullptr, uint64_t reconstructionRevision = 0)
     {
         const double fps=state.displayMode->FrameDuration()>0?double(state.displayMode->TimeScale())/state.displayMode->FrameDuration():60.0;
         SubtitleBoxObservation key;key.sharedPicture=sharedPicture;key.identity=identity;key.policyGeneration=policy;
-        key.analysisStride=fps>30.0?2u:1u;
-        key.cadenceSkipped=!InputFrameAnalysisDue(fps,identity.acceptedSequence);
+        const auto cadence=SubtitleAnalysisCadence(fps,everyFrame);
+        key.analysisStride=cadence.stride;
+        key.cadenceSkipped=!cadence.FullScan(identity.acceptedSequence);
         key.identity.analysisDomainKey=prepared.domainKey;
         key.continuityGeneration=continuity;key.nearBarDistance=nearBar;key.optimizationMode=optimizationMode;
         key.scriptHint=scriptHint;key.discontinuity=discontinuity;
@@ -10544,10 +10550,14 @@ struct LibplaceboVideoRenderer::Impl
         } else {
             trace(SubtitleTraceVisit::NoExactResult, "read", "no-exact-result");
         }
-        const int stride = fps > 30.0 ? 2 : 1;
-        if (subtitleAnalysisStride != stride) {
-            subtitleAnalysisStride = stride;
-            DebugLog::Log("VP subtitle analysis cadence: input_hz=%.6f input_stride=%d output_repeats=read_only intervening=verify-current-backed-cue", fps, stride);
+        const int stride=static_cast<int>(cadence.stride);
+        if (subtitleAnalysisStride!=stride || subtitleAnalysisRate!=fps || subtitleEveryFrameRequested!=everyFrame) {
+            subtitleAnalysisStride=stride;
+            subtitleAnalysisRate=fps;
+            subtitleEveryFrameRequested=everyFrame;
+            DebugLog::Log("VP subtitle analysis cadence: input_hz=%.6f input_stride=%d output_repeats=read_only intervening=%s requested=%s scan_interval_ms=%.3f",
+                fps,stride,stride==2?"verify-current-backed-cue":"none",
+                everyFrame?"every_frame":"paired",cadence.intervalMs);
         }
         if (!allowSubmit || (key.cadenceSkipped && (key.discontinuity || !key.sharedPicture.AvailableFor(key.identity,key.width,key.height)))) {
             if (key.cadenceSkipped) trace(SubtitleTraceVisit::CadenceSkip, "schedule", "cadence-skip");
@@ -14758,7 +14768,7 @@ struct LibplaceboVideoRenderer::Impl
                     videoFrame.IsSourceDiscontinuity(),{},localBoundaryPolicyGeneration,
                     localBoundaryContinuityGeneration,activeSettings.subtitleNearBarDistance,
                     activeSettings.subtitleDetectionOptimization,activeSettings.subtitleScriptHint,
-                    shared,preparedQueued,{},false,!repeatedTemporalOutput);
+                    activeSettings.subtitleAnalyzeEveryFrame,shared,preparedQueued,{},false,!repeatedTemporalOutput);
                 SubtitleBoxLookahead::ResolveInto(earlySubtitlePreview,&observed,1,
                     localBoundaryPolicyGeneration,localBoundaryContinuityGeneration,
                     DebugLog::IsEnhancedLoggingEnabled() ? "early-current" : nullptr);
@@ -16113,7 +16123,8 @@ struct LibplaceboVideoRenderer::Impl
                         analysisCache.get(),"live-presentation",subtitleIdentity,
                         videoFrame.IsSourceDiscontinuity(),priorBar,localBoundaryPolicyGeneration,
                         localBoundaryContinuityGeneration,activeSettings.subtitleNearBarDistance,
-                        activeSettings.subtitleDetectionOptimization,activeSettings.subtitleScriptHint,subtitleSharedPicture,
+                        activeSettings.subtitleDetectionOptimization,activeSettings.subtitleScriptHint,
+                        activeSettings.subtitleAnalyzeEveryFrame,subtitleSharedPicture,
                         preparedQueued,{},subtitleBacklogRetirementOnly,!repeatedTemporalOutput,
                         publishedCaptionEligible ? &analysisSource : nullptr,nativeReconstruction?nlsGeometryGeneration:0);
                     SubtitleBoxLookahead::ResolveInto(livePreview,&observed, 1,
@@ -26552,6 +26563,7 @@ void LibplaceboVideoRenderer::PrimeSubtitleMeasurements(
     if (frames.empty()) return;
     SubtitlePictureAuthority shared;
     int nearBar=20, optimization=0;
+    bool everyFrame=false;
     SubtitleScriptHint script=SubtitleScriptHint::Latin;
     {
         std::unique_lock<std::mutex> guard(m_impl->renderMutex,std::try_to_lock);
@@ -26566,6 +26578,7 @@ void LibplaceboVideoRenderer::PrimeSubtitleMeasurements(
         shared=m_impl->subtitleSharedPicture;shared.required=true;
         nearBar=m_impl->activeSettings.subtitleNearBarDistance;
         optimization=m_impl->activeSettings.subtitleDetectionOptimization;
+        everyFrame=m_impl->activeSettings.subtitleAnalyzeEveryFrame;
         script=m_impl->activeSettings.subtitleScriptHint;
     }
     const auto started=SteadyClock::now();
@@ -26604,7 +26617,7 @@ void LibplaceboVideoRenderer::PrimeSubtitleMeasurements(
         observations[i]=m_impl->QueueSubtitleMeasurement(queued.frame,*queued.state,
             queued.analysis.get(),"prime",identity,
             queued.frame.IsSourceDiscontinuity(),tracking,policy,continuity,nearBar,optimization,
-            script,picture,prepared);
+            script,everyFrame,picture,prepared);
         tracking=SubtitleBoxLookahead::AdvanceBarTrackingReference(observations[i]);
         ++requests;
         if(observations[i].analyzed)++m_impl->subtitlePrimeReadySeen;
@@ -26733,6 +26746,7 @@ bool LibplaceboVideoRenderer::AnalyzeActivePictureLookahead(
     bool subtitlePreviewEnabled = false;
     bool subtitleAssistedArEnabled = false;
     int subtitleNearBarDistance=20;
+    bool subtitleAnalyzeEveryFrame=false;
     int subtitleDetectionOptimization=0;
     SubtitleScriptHint subtitleScriptHint=SubtitleScriptHint::Latin;
     bool relativeContrastEligible = false;
@@ -26786,6 +26800,7 @@ bool LibplaceboVideoRenderer::AnalyzeActivePictureLookahead(
         subtitleSharedPictureSnapshot.required=true;
         subtitleNearBarDistance=m_impl->activeSettings.subtitleNearBarDistance;
         subtitleDetectionOptimization=m_impl->activeSettings.subtitleDetectionOptimization;
+        subtitleAnalyzeEveryFrame=m_impl->activeSettings.subtitleAnalyzeEveryFrame;
         subtitleScriptHint=m_impl->activeSettings.subtitleScriptHint;
         subtitlePreviewEnabled = m_impl->SubtitlePreviewEnabled(
 			m_impl->activeSettings) || AlphaSourceCrop::ScopeCaptionArAnalysisEligible(
@@ -27057,7 +27072,7 @@ bool LibplaceboVideoRenderer::AnalyzeActivePictureLookahead(
                     queued.analysis.get(),"lookahead",analysisIdentity,
                     queued.frame.IsSourceDiscontinuity(),subtitleBarTrackingReference,
                     lookaheadPolicyGeneration,subtitleContinuityGeneration,subtitleNearBarDistance,
-                    subtitleDetectionOptimization,subtitleScriptHint,sharedPicture,prepared);
+                    subtitleDetectionOptimization,subtitleScriptHint,subtitleAnalyzeEveryFrame,sharedPicture,prepared);
             readyPrefix.Admit(rememberedIndex,false);
             subtitleBarTrackingReference={};
             continue;
@@ -27073,7 +27088,10 @@ bool LibplaceboVideoRenderer::AnalyzeActivePictureLookahead(
             auto cachedSubtitleObservation=queued.subtitleBoxObservation;
             SubtitleBoxLookahead::RebindIndependentPicture(cachedSubtitleObservation,sharedPicture);
             SubtitleBoxLookahead::RebindIndependentMeasurement(cachedSubtitleObservation,subtitleContinuityGeneration);
-            if (cachedSubtitleObservation.optimizationMode==subtitleDetectionOptimization && cachedSubtitleObservation.nearBarDistance==subtitleNearBarDistance &&
+            const double inputHz=state.displayMode->FrameDuration()>0?
+                double(state.displayMode->TimeScale())/state.displayMode->FrameDuration():60.0;
+            if (cachedSubtitleObservation.analysisStride==SubtitleAnalysisCadence(inputHz,subtitleAnalyzeEveryFrame).stride &&
+                cachedSubtitleObservation.optimizationMode==subtitleDetectionOptimization && cachedSubtitleObservation.nearBarDistance==subtitleNearBarDistance &&
                 cachedSubtitleObservation.sharedPicture.Matches(sharedPicture) &&
                 SubtitleBoxLookahead::CanReuseMeasurement(cachedSubtitleObservation,
                 analysisIdentity,source.width,source.height,lookaheadPolicyGeneration,
@@ -27091,7 +27109,7 @@ bool LibplaceboVideoRenderer::AnalyzeActivePictureLookahead(
                     queued.frame,state,queued.analysis.get(),"lookahead",analysisIdentity,queued.frame.IsSourceDiscontinuity(),
                     subtitleBarTrackingReference,lookaheadPolicyGeneration,subtitleContinuityGeneration,
                     subtitleNearBarDistance,subtitleDetectionOptimization,subtitleScriptHint,
-                    sharedPicture,prepared,evidence);
+                    subtitleAnalyzeEveryFrame,sharedPicture,prepared,evidence);
             }
             subtitleBarTrackingReference=SubtitleBoxLookahead::AdvanceBarTrackingReference(
                 subtitleObservations[rememberedIndex]);

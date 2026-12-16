@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "CppUnitTest.h"
 #include <SubtitleMeasurementWorker.h>
+#include <vprenderer/InputAnalysisCadence.h>
 #include <vprenderer/AlphaSourceCropPolicy.h>
 #include <SubtitleEstimatedCleanup.h>
 #include <SubtitleBackingPresentation.h>
@@ -3241,6 +3242,52 @@ public:
             L"Changing only between unavailable authorities must not enqueue a duplicate active scan.");
         const auto diagnostics=worker.TakeDiagnostics();
         Assert::AreEqual<uint64_t>(1,diagnostics.fullScans);
+    }
+
+    TEST_METHOD(FullScanCanSpanAnInputTickWithoutLosingItsCurrentPixelCheck) {
+        const auto cadence=SubtitleAnalysisCadence(60000./1001.,false);
+        auto fixture=std::make_unique<CurrentExtractionFixture>();
+        const auto key=[&](uint64_t n) {
+            auto k=fixture->frame.Key(n);
+            k.analysisStride=cadence.stride;
+            k.cadenceSkipped=!cadence.FullScan(n);
+            k.identity.captureTimestamp=n*166833;
+            k.sharedPicture.identity=k.identity;
+            SubtitleBoxLookahead::BindNativeGeometryHint(k);
+            return k;
+        };
+        const auto first=key(101),second=key(102);
+        const auto pixels=fixture->frame.Source();
+        std::atomic<bool> started{false},release{false};
+        SubtitleMeasurementWorker worker;
+        worker.BeginSourceWindow(key(99).identity);
+        worker.Submit(first,[&](SubtitleMeasurementSampler& sampler,const SubtitleBarTrackingReference&) {
+            started=true;
+            const auto timeout=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+            while(!release && std::chrono::steady_clock::now()<timeout)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            return sampler.Measure(pixels,first,{},60000./1001.);
+        });
+        const auto timeout=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+        while(!started && std::chrono::steady_clock::now()<timeout)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        // One HDMI tick passes while the full scan is busy. Advance the
+        // existing source window without waiting or admitting a stale result.
+        std::this_thread::sleep_for(std::chrono::milliseconds(18));
+        worker.BeginSourceWindow(key(100).identity);
+        worker.Submit(second,[&](SubtitleMeasurementSampler& sampler,const SubtitleBarTrackingReference&) {
+            return sampler.Measure(pixels,second,{},60000./1001.);
+        });
+        SubtitleBoxObservation a,b;
+        const bool pending=!worker.TryRead(first,a) && !worker.TryRead(second,b);
+        release=true;
+        Assert::IsTrue(started && pending);
+        Assert::IsTrue(WaitForRead(worker,first,a) && WaitForRead(worker,second,b));
+        Assert::IsTrue(a.text.detected && b.text.detected && b.interveningGlyphs && a.ink!=b.ink);
+        Assert::IsTrue(SameAnalysisFrameIdentity(first.identity,a.identity));
+        Assert::IsTrue(SameAnalysisFrameIdentity(second.identity,b.identity));
+        auto changed=first;changed.analysisStride=1;
+        Assert::IsFalse(worker.TryRead(changed,a));
     }
 
     TEST_METHOD(SourceWindowExpiresOnlyPendingOldFramesWithoutWaitingForActiveWork) {

@@ -45,6 +45,7 @@ namespace Tests
         int cropWiderContentAspectLimit = 0;
         int fixedCropAspectConfigured = 0;
         int fixedCropAspect = 0;
+        int subtitleAnalyzeEveryFrame = 0;
         int subtitleDetectionOptimization = 0;
         int subtitleScriptHint = 0;
         int subtitleNearBarDistance = 0;
@@ -90,7 +91,7 @@ namespace Tests
             out << s.cropWiderContentAspectLimit << '|';
             out << s.fixedCropAspectConfigured << '|';
             out << s.fixedCropAspect << '|';
-            out << s.subtitleDetectionOptimization << '|';
+            out << s.subtitleAnalyzeEveryFrame << '|' << s.subtitleDetectionOptimization << '|';
             out << s.subtitleScriptHint << '|';
             out << s.subtitleNearBarDistance << '|';
             out << s.subtitleHoldMs << '|';
@@ -211,7 +212,7 @@ namespace Tests
         {
             using S = SubtitleUpdateSettingsFixture;
             const S before;
-            int S::* fields[] = {&S::configuredScreenAspect,&S::configuredScreenTarget,&S::verticalAlignment,&S::screenEdgePadding,&S::anamorphicScale,&S::automaticSourceCropRequested,&S::automaticSourceCrop,&S::cropNarrowerContentToFillScreen,&S::cropNarrowerContentAspectLimitConfigured,&S::cropNarrowerContentAspectLimit,&S::cropWiderContentToFillScreen,&S::cropWiderContentAspectLimitConfigured,&S::cropWiderContentAspectLimit,&S::fixedCropAspectConfigured,&S::fixedCropAspect,&S::subtitleDetectionOptimization,&S::subtitleScriptHint,&S::subtitleNearBarDistance,&S::subtitleHoldMs};
+            int S::* fields[] = {&S::configuredScreenAspect,&S::configuredScreenTarget,&S::verticalAlignment,&S::screenEdgePadding,&S::anamorphicScale,&S::automaticSourceCropRequested,&S::automaticSourceCrop,&S::cropNarrowerContentToFillScreen,&S::cropNarrowerContentAspectLimitConfigured,&S::cropNarrowerContentAspectLimit,&S::cropWiderContentToFillScreen,&S::cropWiderContentAspectLimitConfigured,&S::cropWiderContentAspectLimit,&S::fixedCropAspectConfigured,&S::fixedCropAspect,&S::subtitleAnalyzeEveryFrame,&S::subtitleDetectionOptimization,&S::subtitleScriptHint,&S::subtitleNearBarDistance,&S::subtitleHoldMs};
             for (const auto field : fields)
             {
                 auto after = before;

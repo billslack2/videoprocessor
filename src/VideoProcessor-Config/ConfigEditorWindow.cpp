@@ -7550,6 +7550,14 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         type->setItemText(1, QStringLiteral("Classic"));
         type->setItemText(2, QStringLiteral("Move / Reconstruction (Beta)"));
         type->setItemText(3, QStringLiteral("Move / Solid Background (Beta)"));
+        auto* cadence = addChoice(QStringLiteral("Analysis above 30 Hz"), QStringLiteral("subtitle_analysis_cadence"),
+            {QStringLiteral("paired"), QStringLiteral("every_frame")});
+        cadence->setItemText(cadence->findData(QStringLiteral("paired")), QStringLiteral("Every other frame + verify"));
+        cadence->setItemText(cadence->findData(QStringLiteral("every_frame")), QStringLiteral("Every frame"));
+        cadence->setToolTip(QStringLiteral(
+            "At 59.94 Hz, a full scan and a check of the next frame share 33.37 ms. "
+            "Every frame allows 16.68 ms per scan. At 30 Hz or lower both modes scan every input frame. "
+            "Video never waits for a scan."));
         auto* scriptHint = addChoice(QStringLiteral("Subtitle script hint"),
             QStringLiteral("subtitle_script_hint"),
             { QStringLiteral("latin"), QStringLiteral("cjk"),
@@ -7728,11 +7736,12 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             layout->setSizeConstraint(QLayout::SetMinimumSize);
         profileFieldsLayout->setSizeConstraint(QLayout::SetMinimumSize);
         detailLayout->setSizeConstraint(QLayout::SetMinimumSize);
-        auto update=[type,classicSection,appearanceSection,reconstructionSection,commonForm,offset,offZoomHold,scriptHint] {
+        auto update=[type,classicSection,appearanceSection,reconstructionSection,commonForm,offset,offZoomHold,scriptHint,cadence] {
             const auto mode=type->currentData().toString();
             classicSection->setVisible(mode==QStringLiteral("classic"));
             appearanceSection->setVisible(mode==QStringLiteral("generated_gray") || mode==QStringLiteral("black"));
             reconstructionSection->setVisible(mode==QStringLiteral("generated_gray"));
+            commonForm->setRowVisible(cadence->parentWidget(), mode != QStringLiteral("off"));
             commonForm->setRowVisible(scriptHint->parentWidget(), mode != QStringLiteral("off"));
             commonForm->setRowVisible(offset->parentWidget(),mode!=QStringLiteral("off"));
             commonForm->setRowVisible(offZoomHold->parentWidget(),mode==QStringLiteral("off"));
@@ -8153,6 +8162,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                     return legacySubtitleHdrValue(key);
                 }
                 if(key == QStringLiteral("type")) return QStringLiteral("classic");
+                if(key == QStringLiteral("subtitle_analysis_cadence")) return QStringLiteral("paired");
                 if(key == QStringLiteral("subtitle_script_hint")) return QStringLiteral("latin");
                 if(key == QStringLiteral("offset_pixels")) return value(section,QStringLiteral("type"))==QStringLiteral("classic") || value(section,QStringLiteral("type")).isEmpty() ? QString::number(RendererProfileConfig::DEFAULT_CLASSIC_SUBTITLE_PADDING_PIXELS) : QStringLiteral("0");
                 if(key == QStringLiteral("subtitle_hold_seconds")) return QStringLiteral("2");

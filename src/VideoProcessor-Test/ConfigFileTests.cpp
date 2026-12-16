@@ -3355,6 +3355,14 @@ namespace VideoProcessorTest
             }
         }
 
+        TEST_METHOD(SubtitleAnalysisCadenceIsAnExplicitProfileChoice)
+        {
+            std::string expected;
+            for(const auto value:{"paired","every_frame"})
+                Assert::IsTrue(RendererProfileConfig::ValidateProfileSetting("subtitles","subtitle_analysis_cadence",value,expected));
+            for(const auto value:{"","skip","2","off"})
+                Assert::IsFalse(RendererProfileConfig::ValidateProfileSetting("subtitles","subtitle_analysis_cadence",value,expected));
+        }
         TEST_METHOD(SubtitleSpatialCleanupModesValidateWithoutChangingLegacyChoices)
         {
             std::string expected;

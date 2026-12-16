@@ -797,6 +797,22 @@ TEST_CLASS(MotionRendererTests){public:
             Assert::AreEqual(size_t(2), fields.outputs.size());
         }
     }
+    TEST_METHOD(SubtitleAnalysisBudgetIsSharedAcrossTheInputPair) {
+        const double hz=60000./1001.;
+        for(bool every:{false,true}) {
+            const auto c=SubtitleAnalysisCadence(hz,every);
+            Assert::AreEqual(every?1u:2u,c.stride);
+            Assert::AreEqual(every?1001./60.:1001./30.,c.intervalMs,1e-8);
+            Assert::IsTrue(c.FullScan(101) && c.FullScan(103));
+            Assert::AreEqual(every,c.FullScan(102));
+            for(double low:{23.976,24.,30.}) {
+                const auto film=SubtitleAnalysisCadence(low,every);
+                Assert::IsTrue(film.stride==1 && film.FullScan(101) && film.FullScan(102));
+                Assert::AreEqual(1000./low,film.intervalMs,1e-8);
+            }
+        }
+    }
+
     TEST_METHOD(AnalysisUsesInputSequenceAndAlternatesOnlyAboveThirty) {
         for(double hz:{23.976,24.0,25.0,29.97,30.0,50.0,59.94,60.0,120.0}) {
             unsigned analyses=0;

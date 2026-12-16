@@ -26,6 +26,7 @@ bool SameSubtitlePictureContext(const Settings& current, const Settings& next)
         current.cropWiderContentAspectLimit == next.cropWiderContentAspectLimit &&
         current.fixedCropAspectConfigured == next.fixedCropAspectConfigured &&
         current.fixedCropAspect == next.fixedCropAspect &&
+        current.subtitleAnalyzeEveryFrame == next.subtitleAnalyzeEveryFrame &&
         current.subtitleDetectionOptimization == next.subtitleDetectionOptimization &&
         current.subtitleScriptHint == next.subtitleScriptHint &&
         current.subtitleNearBarDistance == next.subtitleNearBarDistance &&
