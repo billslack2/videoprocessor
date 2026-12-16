@@ -13077,7 +13077,10 @@ void CVideoProcessorDlg::ApplyUnifiedProfileSnapshot(
 
 	DebugLog::Log("Applied unified profile state: %s",
 		CStringA(activeState).GetString());
-	if (allowRestart && rendererRestartRequired && !queueProfileResetPending)
+	// A source queue reset cannot resize VP's swap chain. Let fresh
+	// construction satisfy the pending profile reset for this generation.
+	if (allowRestart && rendererRestartRequired &&
+		(!queueProfileResetPending || !m_activeRendererIsDirectShow))
 	{
 		if (m_rendererFullscreenCheck.GetCheck() && m_fullScreenVideoWindow &&
 			IsWindow(m_fullScreenVideoWindow->GetHWND()))
@@ -13088,7 +13091,7 @@ void CVideoProcessorDlg::ApplyUnifiedProfileSnapshot(
 				m_fullScreenVideoWindow->GetHWND());
 		}
 		DebugLog::Log(
-			"Unified viewport output aspect changed; restarting renderer");
+			"Unified profile changed a renderer construction setting; restarting renderer");
 		m_postRendererStartRequiresGraph = false;
 		m_wantToRestartRenderer = true;
 		UpdateState();

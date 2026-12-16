@@ -25,6 +25,7 @@ decklink.rgb_12bit_packing	decklink-rgb-12bit-packing	DeckLink capture	yes
 renderer_alias.<name>	renderer-alias-name	VP renderer selection	no
 queue.when	queue-when	VP queue	no
 queue.shortcut	queue-shortcut	VP queue	no
+queue.presentation_queue_depth	queue-presentation-depth	VP queue	no
 queue.queue_size	queue-size	VP queue	no
 queue.lead_frames	queue-lead-frames	DirectShow timing	no
 queue.target_frames	queue-target-frames	VP queue	no

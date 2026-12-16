@@ -291,6 +291,11 @@ namespace RendererProfileConfig
 		std::string profile;
 		bool hasQueueSize = false;
 		size_t queueSize = 0;
+		bool hasPresentationQueueDepth = false;
+		int presentationQueueDepth = PresentationConfig::DefaultDepth;
+		int PresentationDepth(const ConfigFile& config) const {
+			return hasPresentationQueueDepth ? presentationQueueDepth : PresentationConfig::Depth(config);
+		}
 		bool hasLeadFrames = false;
 		size_t leadFrames = 0;
 		bool hasTargetFrames = false;
@@ -873,6 +878,8 @@ namespace RendererProfileConfig
 		{
 			int parsed = 0;
 			if (key == "queue_size") return ParseInteger(value, 1, INT_MAX, parsed);
+			if (key == "presentation_queue_depth")
+				return ParseInteger(value, 1, PresentationConfig::MaximumDepth, parsed);
 			if (key == "lead_frames" || key == "target_frames" ||
 				key == "startup_preroll_frames" || key == "steady_reserve_frames")
 				return ParseInteger(value, 0, 16, parsed);
@@ -3302,6 +3309,8 @@ namespace RendererProfileConfig
 		};
 		if (!resolveSize("queue_size", 1, INT_MAX,
 			queue.hasQueueSize, queue.queueSize) ||
+			!resolveInteger("presentation_queue_depth", 1, PresentationConfig::MaximumDepth,
+				queue.hasPresentationQueueDepth, queue.presentationQueueDepth) ||
 			!resolveSize("lead_frames", 0, 16,
 				queue.hasLeadFrames, queue.leadFrames) ||
 			!resolveSize("target_frames", 0, 16,

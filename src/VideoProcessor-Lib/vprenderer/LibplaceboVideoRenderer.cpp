@@ -1534,6 +1534,16 @@ namespace
 				}
 				const auto profile = model.profiles.find(group.name + "." + profileName);
 				if (profile == model.profiles.end()) continue;
+				if (group.name == "queue")
+				{
+					// Use the same resolved profile for automatic rules, restored
+					// selections, shortcuts and edits to the current profile.
+					RendererProfileConfig::ResolvedQueue queue;
+					if (RendererProfileConfig::ResolveQueue(model, profileName, queue, modelError))
+						settings.presentationQueueDepth = queue.PresentationDepth(config);
+					else
+						DebugLog::Log("VP queue profile resolution failed: %s", modelError.c_str());
+				}
                 if(group.name=="subtitles") { settings.subtitleProfileSettings=profile->second.settings; settings.subtitleProfileSelected=true; continue; }
 				if (group.name == "output_display")
 				{
@@ -10218,6 +10228,7 @@ struct LibplaceboVideoRenderer::Impl
 			if (differs)
 				fields.push_back(name);
 		};
+		changed(current.presentationQueueDepth != next.presentationQueueDepth, "presentation_queue_depth");
 		changed(current.hdrToneMapTargetGamma != next.hdrToneMapTargetGamma, "hdr_tone_map_target_gamma");
         changed(current.sdrLutInputGamma != next.sdrLutInputGamma, "sdr_lut_input_gamma");
 		changed(current.sdrTargetNits != next.sdrTargetNits, "sdr_target_nits");

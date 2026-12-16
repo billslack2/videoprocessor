@@ -400,5 +400,13 @@ general.presentation_queue_depth	5
 general.presentation_queue_depth	6
 general.presentation_queue_depth	7
 general.presentation_queue_depth	8
+queue.presentation_queue_depth	1
+queue.presentation_queue_depth	2
+queue.presentation_queue_depth	3
+queue.presentation_queue_depth	4
+queue.presentation_queue_depth	5
+queue.presentation_queue_depth	6
+queue.presentation_queue_depth	7
+queue.presentation_queue_depth	8
 vprenderer.viewport.<variant>.picture_alignment_mode	manual
 vprenderer.viewport.<variant>.picture_alignment_mode	auto

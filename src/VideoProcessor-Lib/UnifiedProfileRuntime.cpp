@@ -144,6 +144,8 @@ namespace
 		if (left.queue.profile != right.queue.profile ||
 			left.queue.hasQueueSize != right.queue.hasQueueSize ||
 			left.queue.queueSize != right.queue.queueSize ||
+			left.queue.hasPresentationQueueDepth != right.queue.hasPresentationQueueDepth ||
+			left.queue.presentationQueueDepth != right.queue.presentationQueueDepth ||
 			left.queue.hasLeadFrames != right.queue.hasLeadFrames ||
 			left.queue.leadFrames != right.queue.leadFrames ||
 			left.queue.hasTargetFrames != right.queue.hasTargetFrames ||

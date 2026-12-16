@@ -5173,20 +5173,6 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         double displayScale = 1.0;
     };
     struct State { QString section; bool loading = false; };
-    struct QueuePolicy
-    {
-        const char* id;
-        const char* label;
-        const char* summary;
-        int capacity;
-        int lead;
-        int target;
-    };
-    static constexpr QueuePolicy queuePolicies[] = {
-        { "low_latency", "Low latency", "Keeps at most two VP queue frames; targets one frame.", 2, 0, 1 },
-        { "balanced", "Balanced", "Uses a moderate queue for ordinary playback.", 16, 3, 2 },
-        { "reliable", "Reliable", "Uses a larger queue for the most resilient playback.", 32, 4, 3 },
-    };
     auto state = std::make_shared<State>();
     auto fields = std::make_shared<std::vector<Field>>();
     std::function<void()> updateOutputCompatibility = [] {};
@@ -5675,10 +5661,10 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         spin->setButtonSymbols(QAbstractSpinBox::NoButtons);
         spin->setAlignment(Qt::AlignRight);
         spin->setFixedWidth(fixedUnitFieldWidth);
-        if (key == QStringLiteral("reset_queue_too_large_percent"))
+        if (key == QStringLiteral("presentation_queue_depth"))
             spin->setToolTip(QStringLiteral(
-                "Allowed range: 1-200%. Observed depth can exceed 100% because "
-                "the complete queue path includes work outside nominal capacity."));
+                "VP Renderer only. Limits pending presentations for this profile, including repeated pictures. "
+                "Higher values can absorb short stalls but add latency. Changing the depth restarts VP Renderer."));
         QWidget* control = spin;
         if (!unit.isEmpty())
         {
@@ -6243,39 +6229,16 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         updateModeButtons();
     }
 
-    QComboBox* queuePolicy = nullptr;
-    QLabel* queuePolicySummary = nullptr;
     if (sectionPrefix == QStringLiteral("queue"))
     {
-        queuePolicy = new QComboBox;
-        queuePolicy->setObjectName(QStringLiteral("config.queue.policy_preset"));
-        queuePolicy->setAccessibleName(QStringLiteral("Queue buffering policy"));
-        queuePolicy->addItem(QStringLiteral("Custom"), QString());
-        for (const QueuePolicy& policy : queuePolicies)
-            queuePolicy->addItem(QString::fromLatin1(policy.label),
-                QString::fromLatin1(policy.id));
-        form->addRow(QStringLiteral("Buffering policy"), queuePolicy);
-        queuePolicySummary = helpLabel(QStringLiteral(
-            "Choose a policy for a complete queue baseline."));
-        queuePolicySummary->setObjectName(QStringLiteral("config.queue.policy_summary"));
-        form->addRow(QString(), queuePolicySummary);
-        form = addCollapsibleSection(QStringLiteral("queueAdvanced"),
-            QStringLiteral("Advanced"), QStringLiteral(
-                "Fine-tune individual queue values. Editing one switches this profile to Custom."), false);
-        addInteger(QStringLiteral("Queue depth"), QStringLiteral("queue_size"),
+        addInteger(QStringLiteral("Queue capacity"), QStringLiteral("queue_size"),
             1, INT_MAX, QStringLiteral("frames"));
-        addInteger(QStringLiteral("Lead frames"), QStringLiteral("lead_frames"),
-            0, 16, QStringLiteral("frames"));
-        addInteger(QStringLiteral("Startup pre-roll"), QStringLiteral("startup_preroll_frames"),
-            0, 16, QStringLiteral("frames"));
-        addInteger(QStringLiteral("Target frames"), QStringLiteral("target_frames"),
+        addInteger(QStringLiteral("Target queue depth"), QStringLiteral("target_frames"),
             0, 16, QStringLiteral("frames"));
         addInteger(QStringLiteral("Active-picture lookahead"), QStringLiteral("active_picture_lookahead_frames"),
             0, 8, QStringLiteral("frames"));
-        addInteger(QStringLiteral("Queue reset delay"), QStringLiteral("reset_after_render_restart_seconds"),
-            1, INT_MAX, QStringLiteral("seconds"));
-        addInteger(QStringLiteral("Queue recovery threshold"), QStringLiteral("reset_queue_too_large_percent"),
-            1, 200, QStringLiteral("%"));
+        addInteger(QStringLiteral("Presentation queue depth"), QStringLiteral("presentation_queue_depth"),
+            1, PresentationConfig::MaximumDepth, QStringLiteral("frames"));
     }
     else if (sectionPrefix == QStringLiteral("vprenderer.color"))
     {
@@ -7943,66 +7906,24 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
     }
     else if(sectionPrefix==QStringLiteral("vprenderer.motion"))detailLayout->insertWidget(2,profileFields);
     else detailLayout->addWidget(profileFields);
+    if (sectionPrefix == QStringLiteral("queue"))
+    {
+        auto* optimizeStartupDelay = bindCheckField(QStringLiteral("Optimize startup delay (all profiles)"),
+            QStringLiteral("general"), QStringLiteral("optimize_startup_delay"), true);
+        optimizeStartupDelay->setToolTip(QStringLiteral(
+            "VP Renderer only. Applies to all queue profiles. After startup or signal recovery, "
+            "VP can check once for an extra available presentation slot without restarting video. "
+            "Requires matched progressive rates, Independent Flip and presentation depth 3. "
+            "Audio settings stay unchanged."));
+        detailLayout->addWidget(optimizeStartupDelay);
+    }
     detailLayout->addStretch();
-
-    const auto updateQueuePolicyPresentation = [queuePolicy, queuePolicySummary,
-        profileFields]()
-    {
-        if (!queuePolicy) return;
-        const QString selectedId = queuePolicy->currentData().toString();
-        if (selectedId.isEmpty())
-        {
-            queuePolicySummary->setText(QStringLiteral(
-                "Custom queue values are shown in Advanced."));
-            if (auto* advanced = profileFields->findChild<QToolButton*>(
-                QStringLiteral("rendererSection.queueAdvanced")); advanced &&
-                !advanced->isChecked())
-                advanced->setChecked(true);
-        }
-        else
-        {
-            for (const QueuePolicy& policy : queuePolicies)
-                if (selectedId == QString::fromLatin1(policy.id))
-                {
-                    queuePolicySummary->setText(QString::fromLatin1(policy.summary));
-                    break;
-                }
-        }
-    };
-    const auto updateQueuePolicyFromValues = [fields, queuePolicy,
-        updateQueuePolicyPresentation]()
-    {
-        if (!queuePolicy) return;
-        const auto queueValue = [fields](const QString& key) -> int
-        {
-            for (const Field& field : *fields)
-                if (field.key == key && field.kind == Field::Integer)
-                    return qobject_cast<QSpinBox*>(field.widget)->value();
-            return -1;
-        };
-        QString policyId;
-        for (const QueuePolicy& policy : queuePolicies)
-            if (queueValue(QStringLiteral("queue_size")) == policy.capacity &&
-                queueValue(QStringLiteral("lead_frames")) == policy.lead &&
-                queueValue(QStringLiteral("target_frames")) == policy.target &&
-                queueValue(QStringLiteral("startup_preroll_frames")) == 0 &&
-                queueValue(QStringLiteral("active_picture_lookahead_frames")) == 0 &&
-                queueValue(QStringLiteral("reset_after_render_restart_seconds")) == 5 &&
-                queueValue(QStringLiteral("reset_queue_too_large_percent")) == 75)
-            {
-                policyId = QString::fromLatin1(policy.id);
-                break;
-            }
-        const QSignalBlocker blocker(queuePolicy);
-        queuePolicy->setCurrentIndex(std::max(0, queuePolicy->findData(policyId)));
-        updateQueuePolicyPresentation();
-    };
 
     auto loadDetails = [this, state, fields, legacyPresetCompatibility, selectedTitle, name, shortcut, cycleShortcut, rule, ruleField, useRule, remove, up, down, list, sdrGammaEnabled, sdrGammaStatus, desiredSdrGamma, sdrGammaInherit,
 		profileFields, sectionPrefix, anamorphicEnabled, anamorphicValue,
 		hdrAnalysisMode, pictureOnlyHdrAnalysis,
 		motionCompensatedHdrAnalysis, hdrAnalysisHeight, hdrAnalysisPosition,
-        deprecatedViewportAlias, queuePolicy, updateQueuePolicyFromValues, updateOutputCompatibility, updateToneControls, dvModeControls, dvLldvMode, updateDvModeControls,
+        deprecatedViewportAlias, updateOutputCompatibility, updateToneControls, dvModeControls, dvLldvMode, updateDvModeControls,
         outputDisplayAuto, outputDisplayNative, outputDisplayAdvanced, outputDisplayAdvancedFields,
         outputDisplayModesList, outputDisplayRestore, refreshOutputDisplayPresentation, requestOutputDisplayAvailability](QListWidgetItem* current)
     {
@@ -8141,14 +8062,12 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             }
             if (sectionPrefix == QStringLiteral("queue"))
             {
+                if (key == QStringLiteral("presentation_queue_depth"))
+                    return value(QStringLiteral("general"), key, QString::number(PresentationConfig::DefaultDepth));
                 if (key == QStringLiteral("queue_size")) return QStringLiteral("32");
-                if (key == QStringLiteral("lead_frames")) return QStringLiteral("1");
                 if (key == QStringLiteral("target_frames")) return QStringLiteral("4");
                 if (key == QStringLiteral("active_picture_lookahead_frames")) return QStringLiteral("0");
-                if (key == QStringLiteral("startup_preroll_frames")) return QStringLiteral("0");
                 if (key == QStringLiteral("steady_reserve_frames")) return QStringLiteral("4");
-                if (key == QStringLiteral("reset_after_render_restart_seconds")) return QStringLiteral("5");
-                if (key == QStringLiteral("reset_queue_too_large_percent")) return QStringLiteral("75");
             }
             if (sectionPrefix == QStringLiteral("vprenderer.viewport"))
             {
@@ -8597,8 +8516,6 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
 			hdrAnalysisHeight->setEnabled(mode == QStringLiteral("fixed"));
 			hdrAnalysisPosition->setEnabled(mode == QStringLiteral("fixed"));
 		}
-        if (queuePolicy)
-            updateQueuePolicyFromValues();
         updateOutputCompatibility();
         if (sectionPrefix == QStringLiteral("vprenderer.color"))
             if (auto* preset = profileFields->findChild<QComboBox*>("config.vprenderer.color.output_path_profile"))
@@ -8689,67 +8606,6 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             markDirty();
             loadDetails(list->currentItem());
         });
-
-    if (queuePolicy)
-    {
-        auto* advanced = profileFields->findChild<QToolButton*>(
-            QStringLiteral("rendererSection.queueAdvanced"));
-        connect(advanced, &QToolButton::toggled, this, [queuePolicy, advanced](bool open)
-        {
-            if (!open && queuePolicy->currentData().toString().isEmpty())
-                advanced->setChecked(true);
-        });
-        connect(queuePolicy, qOverload<int>(&QComboBox::currentIndexChanged), this,
-            [this, queuePolicy, state, fields, updateQueuePolicyPresentation](int index)
-        {
-            if (state->loading || state->section.isEmpty() || !document_ || index < 0) return;
-            const QString selectedId = queuePolicy->itemData(index).toString();
-            if (selectedId.isEmpty())
-            {
-                updateQueuePolicyPresentation();
-                return;
-            }
-            const QueuePolicy* selected = nullptr;
-            for (const QueuePolicy& policy : queuePolicies)
-                if (selectedId == QString::fromLatin1(policy.id)) { selected = &policy; break; }
-            if (!selected) return;
-            const std::string section = state->section.toStdString();
-            const auto setValue = [this, &section](const char* key, int value)
-            {
-                document_->SetKnown(section, key, std::to_string(value));
-            };
-            setValue("queue_size", selected->capacity);
-            setValue("lead_frames", selected->lead);
-            setValue("startup_preroll_frames", 0);
-            setValue("target_frames", selected->target);
-            setValue("active_picture_lookahead_frames", 0);
-            setValue("reset_after_render_restart_seconds", 5);
-            setValue("reset_queue_too_large_percent", 75);
-            for (const Field& field : *fields)
-                if (field.kind == Field::Integer)
-                {
-                    int value = 0;
-                    if (field.key == QStringLiteral("queue_size")) value = selected->capacity;
-                    else if (field.key == QStringLiteral("lead_frames")) value = selected->lead;
-                    else if (field.key == QStringLiteral("target_frames")) value = selected->target;
-                    else if (field.key == QStringLiteral("reset_after_render_restart_seconds")) value = 5;
-                    else if (field.key == QStringLiteral("reset_queue_too_large_percent")) value = 75;
-                    QSignalBlocker blocker(field.widget);
-                    qobject_cast<QSpinBox*>(field.widget)->setValue(value);
-                }
-            markDirty();
-            updateQueuePolicyPresentation();
-        });
-        for (const Field& field : *fields)
-            if (field.kind == Field::Integer)
-                connect(qobject_cast<QSpinBox*>(field.widget),
-                    qOverload<int>(&QSpinBox::valueChanged), this,
-                    [state, updateQueuePolicyFromValues](int)
-                {
-                    if (state->loading) return;
-                    updateQueuePolicyFromValues();
-                });
-    }
 
     if(document_ && sectionPrefix==QStringLiteral("vprenderer.motion") && profileSections(sectionPrefix).isEmpty()) {
         // Seed the final named form so Cancel/reopen does not introduce a second migration.
@@ -9204,45 +9060,6 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         splitter->addWidget(createCard(QStringLiteral("Tone charts"),
             QStringLiteral("Compare this profile with PQ and other profiles."), toneCharts));
     auto* page=createPage(title, description, splitter);
-    // Shared Queue settings must remain editable even without a selected profile.
-    if (sectionPrefix == QStringLiteral("queue"))
-    {
-        auto* subtitle = page->findChild<QLabel*>(QStringLiteral("pageDescription"));
-        auto* header = subtitle ? qobject_cast<QVBoxLayout*>(subtitle->parentWidget()->layout()) : nullptr;
-        if (!header) return page;
-        auto* presentationDepth = new QSpinBox;
-        presentationDepth->setObjectName(QStringLiteral("config.general.presentation_queue_depth"));
-        presentationDepth->setAccessibleName(QStringLiteral("Presentation queue depth"));
-        presentationDepth->setRange(1, 8);
-        bool depthOk = false;
-        const int savedDepth = value(QStringLiteral("general"),
-            QStringLiteral("presentation_queue_depth")).toInt(&depthOk);
-        presentationDepth->setValue(depthOk ? savedDepth : 2);
-        presentationDepth->setToolTip(QStringLiteral(
-            "VP Renderer only. Maximum pending presentations, including repeated pictures. "
-            "Higher values can absorb short stalls but add latency. Applies to all Queue profiles. "
-            "Default 2. Apply restarts VP Renderer."));
-        connect(presentationDepth, qOverload<int>(&QSpinBox::valueChanged), this,
-            [this, presentationDepth](int depth) {
-                if (!document_) return;
-                document_->SetKnown("general", "presentation_queue_depth", std::to_string(depth));
-                editOrder_[presentationDepth->objectName()] = ++editSerial_;
-                markDirty();
-            });
-
-        auto* optimizeStartupDelay = bindCheckField(QStringLiteral("Optimize startup delay (all profiles)"),
-            QStringLiteral("general"), QStringLiteral("optimize_startup_delay"), true);
-        optimizeStartupDelay->setToolTip(QStringLiteral(
-            "VP Renderer only. Applies to all queue profiles. After startup or signal recovery, "
-            "VP can check once for an extra available presentation slot without restarting video. "
-            "Requires matched progressive rates, Independent Flip and presentation depth 3. "
-            "Audio settings stay unchanged."));
-        auto* sharedSettings = createForm(nullptr);
-        sharedSettings->setFieldGrowthPolicy(QFormLayout::FieldsStayAtSizeHint);
-        sharedSettings->addRow(QStringLiteral("Presentation queue depth (all profiles)"), presentationDepth);
-        sharedSettings->addRow(optimizeStartupDelay);
-        header->insertLayout(header->indexOf(subtitle) + 1, sharedSettings);
-    }
     if (noInheritanceNote)
         if (auto* subtitle = page->findChild<QLabel*>(QStringLiteral("pageDescription")))
             if (auto* header = qobject_cast<QVBoxLayout*>(subtitle->parentWidget()->layout()))
@@ -9253,7 +9070,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
 QWidget* ConfigEditorWindow::createQueuePage()
 {
     return createProfilePage(QStringLiteral("Queue"),
-        QStringLiteral("Configure ordered queue profiles. Choose a buffering policy for a complete baseline, or tune its advanced values."),
+        QStringLiteral("Choose a profile to configure the input queue, picture lookahead and presentation depth."),
         QStringLiteral("queue"));
 }
 

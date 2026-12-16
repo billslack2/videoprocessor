@@ -161,6 +161,7 @@ namespace MainConfigSchema
 			ConfigSchema::Any("shortcut"),
 			ConfigSchema::Any("cycle_shortcut"),
 			ConfigSchema::Integer("queue_size", 1, INT_MAX),
+			ConfigSchema::Integer("presentation_queue_depth", 1, 8),
 			ConfigSchema::Integer("lead_frames", 0, 16),
 			ConfigSchema::Integer("target_frames", 0, 16),
 			ConfigSchema::Integer("active_picture_lookahead_frames", 0, 8),

@@ -30,8 +30,10 @@ either setting restarts VP Renderer.
 - **Queue → Presentation queue depth** sets the maximum number of pending
   device presentations, including repeated pictures. Higher values can absorb
   short stalls but add latency. The setting is independent of the capture
-  queue's capacity, target and lookahead. The `[general] presentation_queue_depth`
-  key accepts integers from 1 through 8 and defaults to 2.
+  queue's capacity, target and lookahead. Set `presentation_queue_depth` from
+  1 through 8 in each Queue profile. Profiles inherit missing settings from
+  the first profile. If no depth is defined, VP uses the legacy `[general]`
+  value or 2. A depth change rebuilds the VP Renderer swap chain.
 - **Display → Present on every display refresh** allows repeats of final
   processed output when progressive input and display rates match and temporal
   processing is inactive. The `[general] present_every_vsync` key defaults to false.

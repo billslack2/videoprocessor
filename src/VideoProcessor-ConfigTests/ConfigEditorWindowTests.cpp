@@ -1378,9 +1378,7 @@ void testEveryPageRoundTrips()
 		"Zero profile change display duration is not labelled Off");
 
     requireControl<QSpinBox>(window, QStringLiteral("config.queue.queue_size"))->setValue(48);
-    requireControl<QSpinBox>(window, QStringLiteral("config.queue.lead_frames"))->setValue(3);
-    requireControl<QSpinBox>(window,
-        QStringLiteral("config.queue.reset_queue_too_large_percent"))->setValue(200);
+    requireControl<QSpinBox>(window, QStringLiteral("config.queue.presentation_queue_depth"))->setValue(6);
     requireControl<QLineEdit>(window, QStringLiteral("config.queue.shortcut"))
         ->setText(QStringLiteral("Ctrl+q"));
 
@@ -1746,7 +1744,7 @@ void testEveryPageRoundTrips()
 		"profile_change_display_seconds: 0",
         "scene_detect: false",
         "monitor: Test Display", "container_colorspace: BT2020",
-        "queue_size: 48", "lead_frames: 3", "reset_queue_too_large_percent: 200",
+        "queue_size: 48", "presentation_queue_depth: 6",
         "shortcut: Ctrl+Q", "sdr_target_nits: 220", "tone_mapping: spline",
         "screen_aspect: 21:10", "vertical_alignment: bottom", "anamorphic_scale: 4:3",
         "automatic_crop: true",
@@ -4236,26 +4234,27 @@ void testQueueUnitsAndLutControlsUseConsistentRows()
     auto* optimize = requireControl<QCheckBox>(window, "config.general.optimize_startup_delay");
     require(optimize->isVisible() && optimize->isEnabled(),
         "Startup delay checkbox must be available on Queue outside Advanced");
-    auto* advanced = requireControl<QToolButton>(window, "rendererSection.queueAdvanced");
-    if (!advanced->isChecked()) advanced->click();
-    QCoreApplication::processEvents();
+    require(!window.findChild<QToolButton*>("rendererSection.queueAdvanced") &&
+        !window.findChild<QComboBox*>("config.queue.policy_preset"),
+        "Queue settings must be directly editable without a preset or expander");
+    for (const auto* key : {"lead_frames","startup_preroll_frames",
+        "reset_after_render_restart_seconds","reset_queue_too_large_percent"})
+        require(!window.findChild<QSpinBox*>(QStringLiteral("config.queue.") + QString::fromLatin1(key)),
+            "Legacy queue tuning leaked into the main form");
 
     QSpinBox* queueDepth = requireControl<QSpinBox>(window,
         QStringLiteral("config.queue.queue_size"));
     QLabel* queueUnit = requireControl<QLabel>(window,
         QStringLiteral("config.queue.queue_size.unit"));
-    QLabel* recoveryUnit = requireControl<QLabel>(window,
-        QStringLiteral("config.queue.reset_queue_too_large_percent.unit"));
+    QLabel* presentationUnit = requireControl<QLabel>(window,
+        QStringLiteral("config.queue.presentation_queue_depth.unit"));
     const int fixedUnitFieldWidth = requireControl<QLineEdit>(window,
         QStringLiteral("config.vprenderer.subtitles.offset_pixels"))->minimumWidth();
     const QStringList queueValueKeys = {
         QStringLiteral("queue_size"),
-        QStringLiteral("lead_frames"),
-        QStringLiteral("startup_preroll_frames"),
         QStringLiteral("target_frames"),
         QStringLiteral("active_picture_lookahead_frames"),
-        QStringLiteral("reset_after_render_restart_seconds"),
-        QStringLiteral("reset_queue_too_large_percent")
+        QStringLiteral("presentation_queue_depth")
     };
     for (const QString& key : queueValueKeys)
     {
@@ -4268,7 +4267,7 @@ void testQueueUnitsAndLutControlsUseConsistentRows()
     }
     require(queueDepth->suffix().isEmpty() &&
         queueUnit->text() == QStringLiteral("frames") &&
-        recoveryUnit->text() == QStringLiteral("%"),
+        presentationUnit->text() == QStringLiteral("frames"),
         "Queue units are still embedded in their value controls");
     // Qt can defer laying out children that have not yet entered the scroll viewport.
     for (auto* p = queueDepth->parentWidget(); p; p = p->parentWidget())
@@ -4278,7 +4277,7 @@ void testQueueUnitsAndLutControlsUseConsistentRows()
         }
     QCoreApplication::processEvents();
     require(queueDepth->isVisible() && queueUnit->isVisible(),
-        "Expand Queue Advanced before measuring the value and unit row");
+        "Queue capacity must be visible in the profile form");
     require(queueUnit->mapTo(&window, QPoint()).x() >=
         queueDepth->mapTo(&window, QPoint(queueDepth->width(), 0)).x(),
         "Queue unit label is not aligned beside its bounded value input");
@@ -8626,6 +8625,32 @@ void testNativeDisplayPolicyRoundTrip()
         saved.contains("allowed_modes: 2560x1440p75"), "Native mode changed other display settings");
 }
 
+void testQueueDepthLegacyFallback()
+{
+    QTemporaryDir dir;
+    const QString path = dir.filePath("VideoProcessor.cfg");
+    QFile file(path);
+    require(file.open(QIODevice::WriteOnly), "Cannot write old queue fixture");
+    file.write("[general]\nrenderer: VP Renderer\npresentation_queue_depth: 3\n"
+        "[queue.Normal]\nqueue_size: 8\n[queue.Fast]\nqueue_size: 12\n");
+    file.close();
+    ConfigEditorWindow window(path, 0, true);
+    auto* depth = requireControl<QSpinBox>(window, "config.queue.presentation_queue_depth");
+    auto* list = requireControl<QListWidget>(window, "config.queue.profiles");
+    require(depth->value()==3, "Missing legacy presentation depth");
+    list->setCurrentRow(1);
+    require(depth->value()==3, "Unset Queue profile lost legacy fallback");
+    depth->setValue(7);
+    save(window);
+    ConfigEditorWindow reopened(path, 0, true);
+    list = requireControl<QListWidget>(reopened, "config.queue.profiles");
+    depth = requireControl<QSpinBox>(reopened, "config.queue.presentation_queue_depth");
+    list->setCurrentRow(0);
+    require(depth->value()==3, "Profile edit changed the old fallback");
+    list->setCurrentRow(1);
+    require(depth->value()==7, "Per-profile override did not win over [general]");
+}
+
 void testDisplayRefreshPresentationDefaultAndRoundTrip()
 {
     QTemporaryDir dir;
@@ -8634,6 +8659,9 @@ void testDisplayRefreshPresentationDefaultAndRoundTrip()
     require(file.open(QIODevice::WriteOnly), "Cannot write display refresh fixture");
     file.write("[general]\nrenderer: VP Renderer\nswitch_refresh_rate: fullscreen_only\n"
         "# Preserve this display preference comment\n"
+        "[queue.Film]\nqueue_size: 8\nlead_frames: 3\nstartup_preroll_frames: 4\n"
+        "reset_after_render_restart_seconds: 7\nreset_queue_too_large_percent: 85\n"
+        "[queue.Fast]\nqueue_size: 16\npresentation_queue_depth: 5\n"
         "[output_display.Default]\nmonitor: auto\nmode_policy: auto\nrestore_previous_mode: true\n");
     file.close();
     ConfigEditorWindow window(path, 0, true);
@@ -8647,16 +8675,22 @@ void testDisplayRefreshPresentationDefaultAndRoundTrip()
     window.selectPage(1);
     window.show();
     QCoreApplication::processEvents();
-    auto* depth = requireControl<QSpinBox>(window, "config.general.presentation_queue_depth");
+    auto* depth = requireControl<QSpinBox>(window, "config.queue.presentation_queue_depth");
     require(depth->isVisible() && depth->isEnabled() && !refresh->isVisible(),
-        "Presentation depth must be editable on Queue without a queue profile");
+        "Presentation depth must be editable on Queue");
     window.selectPage(22);
     QCoreApplication::processEvents();
     require(refresh->isVisible() && !depth->isVisible() &&
-        window.findChildren<QSpinBox*>("config.general.presentation_queue_depth").size() == 1,
+        window.findChildren<QSpinBox*>("config.queue.presentation_queue_depth").size() == 1,
         "Display must keep every-refresh presentation without a duplicate depth control");
     require(depth->value()==2 && depth->minimum()==1 && depth->maximum()==8,"Presentation depth defaults/bounds changed");
+    auto* profiles = requireControl<QListWidget>(window, "config.queue.profiles");
     depth->setValue(4);
+    profiles->setCurrentRow(1);
+    require(depth->value()==5, "Changing the default overwrote the selected profile");
+    depth->setValue(1);
+    profiles->setCurrentRow(0);
+    require(depth->value()==4, "Queue depth edit leaked between profiles");
     require(!refresh->isChecked(),"Depth edit enabled every-refresh presentation");
     refresh->setChecked(true);
     save(window);
@@ -8665,10 +8699,17 @@ void testDisplayRefreshPresentationDefaultAndRoundTrip()
         "Startup optimization opt-out did not persist");
     require(requireControl<QCheckBox>(reopened, "config.general.present_every_vsync")->isChecked(),
         "Every-refresh presentation did not persist");
-    require(requireControl<QSpinBox>(reopened,"config.general.presentation_queue_depth")->value()==4,
+    require(requireControl<QSpinBox>(reopened,"config.queue.presentation_queue_depth")->value()==4,
         "Presentation depth did not persist");
+    requireControl<QListWidget>(reopened,"config.queue.profiles")->setCurrentRow(1);
+    require(requireControl<QSpinBox>(reopened,"config.queue.presentation_queue_depth")->value()==1,
+        "Second queue profile lost its presentation depth");
     require(file.open(QIODevice::ReadOnly), "Cannot read display refresh result");
-    require(file.readAll().contains("# Preserve this display preference comment"), "Display edit lost an existing comment");
+    const auto saved=file.readAll();
+    require(saved.contains("# Preserve this display preference comment"), "Display edit lost an existing comment");
+    require(saved.count("presentation_queue_depth:")==2 && saved.contains("lead_frames: 3") &&
+        saved.contains("startup_preroll_frames: 4") && saved.contains("reset_after_render_restart_seconds: 7") &&
+        saved.contains("reset_queue_too_large_percent: 85"), "Hidden settings were rewritten by Queue edits");
 }
 
 void testSubtitleBackgroundShapeRoundTripAndVisibility()
@@ -9194,6 +9235,7 @@ int main(int argc, char** argv)
     failures += run("AR oscillation protection round trip", testArOscillationProtectionRoundTrips);
     failures += run("Auto picture alignment round trips", testAutoPictureAlignmentRoundTrips);
     failures += run("Screen Config sections and inline units", testScreenConfigSectionsAndInlineUnits);
+    failures += run("queue depth legacy fallback", testQueueDepthLegacyFallback);
     failures += run("queue units and LUT controls use consistent rows",
         testQueueUnitsAndLutControlsUseConsistentRows);
     failures += run("all profile lists share active status", testAllProfileListsShareActiveStatus);

@@ -146,6 +146,14 @@ namespace VideoProcessorTest
                 Assert::IsFalse(ConfigEditorCore::ValidateCandidate(document,error));
             }
             document.SetKnown("general","presentation_queue_depth","4");
+            for(const auto* invalid:{"0","9","-1","1.5","broken"}) {
+                document.SetKnown("queue.Normal","presentation_queue_depth",invalid);
+                Assert::IsFalse(ConfigEditorCore::ValidateCandidate(document,error));
+            }
+            for(int depth=1;depth<=8;++depth) {
+                document.SetKnown("queue.Normal","presentation_queue_depth",std::to_string(depth));
+                Assert::IsTrue(ConfigEditorCore::ValidateCandidate(document,error),error.c_str());
+            }
             document.SetKnown("general","optimize_startup_delay","invalid");
             Assert::IsFalse(ConfigEditorCore::ValidateCandidate(document,error));
             document.SetKnown("general","optimize_startup_delay","false");
@@ -155,6 +163,7 @@ namespace VideoProcessorTest
             ConfigEditorCore::ConfigDocument reopened;
             Assert::IsTrue(reopened.Load(path,error),error.c_str());
             Assert::AreEqual(std::string("4"),reopened.Get("general","presentation_queue_depth"));
+            Assert::AreEqual(std::string("8"),reopened.Get("queue.Normal","presentation_queue_depth"));
             Assert::AreEqual(std::string("3"),reopened.Get("queue.Normal","target_frames"));
             Assert::IsTrue(ReadBytes(path).find("# presentation comment")!=std::string::npos);
             using ConfigurationApplyPolicy::Action;
@@ -163,6 +172,10 @@ namespace VideoProcessorTest
             Assert::AreEqual(int(Action::SaveOnly),int(ConfigurationApplyPolicy::ClassifyChange({"general","optimize_startup_delay"},true)));
             Assert::AreEqual(int(Action::RestartRenderer),int(ConfigurationApplyPolicy::ClassifyChange({"general","presentation_queue_depth"},false)));
             Assert::AreEqual(int(Action::SaveOnly),int(ConfigurationApplyPolicy::ClassifyChange({"general","presentation_queue_depth"},true)));
+            for(const char* section : {"queue","queue.Fast","profiles.queue.Normal"}) {
+                Assert::AreEqual(int(Action::RestartRenderer),int(ConfigurationApplyPolicy::ClassifyChange({section,"presentation_queue_depth"},false)));
+                Assert::AreEqual(int(Action::SaveOnly),int(ConfigurationApplyPolicy::ClassifyChange({section,"presentation_queue_depth"},true)));
+            }
             DeleteFileW(path.c_str());
         }
         TEST_METHOD(OutputDisplayProfilesRoundTripAndRejectInvalidAdvancedModes)

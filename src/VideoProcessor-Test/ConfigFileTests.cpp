@@ -3006,6 +3006,56 @@ namespace VideoProcessorTest
 			DeleteFileA((statePath + ".tmp").c_str());
 		}
 
+		TEST_METHOD(QueueDepthTracksRateAndManualSelectionWithoutChangingCapacity)
+		{
+			char temp[MAX_PATH] = {};
+			Assert::IsTrue(GetTempPathA(ARRAYSIZE(temp),temp)>0);
+			const auto path = std::string(temp)+"vp-queue-depth-selection.cfg";
+			const auto statePath=path.substr(0,path.size()-4)+".state";
+			DeleteFileA(statePath.c_str());
+			{
+				std::ofstream file(path);
+				file << "[general]\nrenderer: VP Renderer\npresentation_queue_depth: 3\n"
+					"[vprenderer.primary]\nquality: high\n"
+					"[queue.Normal]\nqueue_size: 8\ntarget_frames: 4\n"
+					"[queue.Film]\nwhen: $source_rate <= 30\npresentation_queue_depth: 2\n"
+					"[queue.Fast]\nwhen: $source_rate > 50\npresentation_queue_depth: 5\n"
+					"[queue.Manual]\nshortcut: Shift+L\npresentation_queue_depth: 1\n";
+			}
+			ConfigFile config;
+			std::string error,rate="24";
+			Assert::IsTrue(config.Load(path));
+			Assert::IsTrue(MainConfigSchema::Validate(config,error),std::wstring(error.begin(),error.end()).c_str());
+			const auto lookup=[&rate](const std::string& name,std::string& value){
+				if(name!="source_rate")return false;
+				value=rate;return true;
+			};
+			UnifiedProfileRuntime::Runtime runtime;
+			Assert::IsTrue(runtime.Initialize(config,lookup,error),std::wstring(error.begin(),error.end()).c_str());
+			auto verify=[&](int expected) {
+				const auto snapshot=runtime.GetSnapshot();
+				Assert::IsTrue(snapshot!=nullptr);
+				Assert::AreEqual(expected,snapshot->queue.PresentationDepth(config));
+				Assert::AreEqual(size_t(8),snapshot->queue.queueSize);
+				Assert::AreEqual(size_t(4),snapshot->queue.targetFrames);
+				Assert::AreEqual(unsigned(expected+1),PresentationConfig::BufferCount(expected,false));
+			};
+			verify(2);
+			UnifiedProfileRuntime::RefreshResult result;
+			rate="59.94";
+			Assert::IsTrue(runtime.Refresh(lookup,result,error));
+			verify(5);
+			rate="48";
+			Assert::IsTrue(runtime.Refresh(lookup,result,error));
+			verify(3);
+			UnifiedProfileRuntime::SelectionResult selected;
+			Assert::IsTrue(runtime.SelectKey("Shift+L",lookup,selected,error));
+			Assert::IsTrue(selected.changed && selected.rendererChanged);
+			verify(1);
+			DeleteFileA(statePath.c_str());
+			DeleteFileA(path.c_str());
+		}
+
 		TEST_METHOD(UnifiedQueueProfileRestartPolicyUsesCommittedLatestQueueSelection)
 		{
 			char temporaryDirectory[MAX_PATH] = {};
