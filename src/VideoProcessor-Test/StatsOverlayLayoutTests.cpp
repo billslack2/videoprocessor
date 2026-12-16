@@ -710,6 +710,44 @@ public:
         }
     }
 
+    TEST_METHOD(CallbackProofBelongsToTheDisplayedSourceEvenWithBatchedEvents)
+    {
+        for (int kind=0;kind<7;++kind) {
+            Meter meter;
+            for (int n=0;n<4;++n) {
+                const int64_t t=1000000+n*41708;
+                auto i=Frame(t);
+                i.hz=24000.0/1001; i.source=n+1; i.settledReserve=4;
+                i.clock={1,t-20,1000000,t-20,t-20};
+                i.capture=t-214984;
+                i.callback=t-209501; i.dequeue=t-41001;
+                if (n==2) {
+                    switch (kind) {
+                    case 1: i.callback=0; break;
+                    case 2: i.dequeue=t+10; break;
+                    case 3: i.dequeue=i.callback-10; break;
+                    case 4: i.settledReserve=0; break;
+                    case 5: i.repeat=true; break;
+                    case 6: i.perRefresh=false; break;
+                    }
+                }
+                if (n==3) i.callback-=41708; // already submitted, not yet displayed
+                Assert::IsTrue(meter.SubmitIntent(i));
+                if (n<3) {
+                    auto e=Present(t,t+120294);
+                    e.mode=3;
+                    meter.ObserveEvent(e);
+                }
+            }
+            meter.Drain(1000000);
+            const auto d=meter.LatestDelay();
+            Assert::IsTrue(d.source==3);
+            Assert::AreEqual(335.278,d.totalMs,0.001);
+            Assert::AreEqual(kind ? 0.0 : 329.795,d.callbackToScreenMs,0.001);
+            Assert::AreEqual(kind ? 0.0 : 168.5,d.callbackToDequeueMs,0.001);
+        }
+    }
+
     TEST_METHOD(MovieRefreshSeparatesOrdinaryPhaseFromExtraOrMissingFlip)
     {
         for (int lead : {2070, 2770, 3140, 3300, 3500, 3910}) {

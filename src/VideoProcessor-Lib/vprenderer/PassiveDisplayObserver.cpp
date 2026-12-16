@@ -109,9 +109,10 @@ struct PassiveDisplayObserver::State {
         if (delay.screen && (delay.generation != loggedDelay.generation ||
             delay.epoch != loggedDelay.epoch || delay.mode != loggedDelay.mode ||
             delay.screen - loggedDelay.screen >= frequency)) {
-            DebugLog::Log("VP observed display delay: generation=%llu epoch=%llu source=%llu mode=%u swap_end_qpc=%lld screen_qpc=%lld present_ms=%.3f total_ms=%.3f headroom_samples=%u work_min_ms=%.3f flip_min_ms=%.3f display_wait_ms=%.3f",
+            DebugLog::Log("VP observed display delay: generation=%llu epoch=%llu source=%llu mode=%u swap_end_qpc=%lld screen_qpc=%lld present_ms=%.3f total_ms=%.3f headroom_samples=%u work_min_ms=%.3f flip_min_ms=%.3f display_wait_ms=%.3f callback_screen_ms=%.3f callback_dequeue_ms=%.3f",
                 delay.generation, delay.epoch, delay.source, delay.mode, delay.swapEnd, delay.screen,
-                delay.leadMs, delay.totalMs, headroom.samples, headroom.workMs, headroom.flipMs, meter.LastDisplayWaitMs());
+                delay.leadMs, delay.totalMs, headroom.samples, headroom.workMs, headroom.flipMs, meter.LastDisplayWaitMs(),
+                delay.callbackToScreenMs, delay.callbackToDequeueMs);
             loggedDelay = delay;
         }
         std::lock_guard<std::mutex> lock(publicationMutex);

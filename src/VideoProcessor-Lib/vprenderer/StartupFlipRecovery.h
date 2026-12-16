@@ -189,11 +189,28 @@ public:
         const double windows = f.leadMs * scale;
         const double submitted = (f.totalMs - f.leadMs) * scale - reserve;
         const double age = f.totalMs * scale - reserve;
-        if (windows >= 2.25 && windows <= 3.25 && submitted >= 1.15 &&
+        const bool normalLead = windows >= 2.25 && windows <= 3.25;
+        // The capture clock starts before VP receives the frame. A settled
+        // queue can therefore straddle the upper edge of the normal band.
+        // Only admit that edge when the SAME displayed source left the FIFO
+        // at the expected depth and reached scanout within the reserve, one
+        // in-flight draw and three presentation slots. Never subtract this
+        // delivery interval from the actual delay learned by scene correction.
+        if (normalLead && f.mode == 3 && f.reserve == reserve && !f.needsReprime &&
+            f.stableSince > 0 && f.stableSince < f.screen && submitted > 0 &&
+            age <= 4.25 && f.callbackToScreenMs > 0) {
+            const double delivery = (f.totalMs - f.callbackToScreenMs) * scale;
+            const double queued = f.callbackToDequeueMs * scale - reserve;
+            const double displayed = f.callbackToScreenMs * scale - reserve;
+            const double inFlight = displayed - windows - queued;
+            if (delivery >= 0 && delivery <= 0.25 && std::abs(queued) < 0.125 &&
+                displayed < 4.0 && inFlight >= 0 && inFlight <= 1.0) return 1;
+        }
+        if (normalLead && submitted >= 1.15 &&
             submitted <= 2.05 && age >= 4.05 && age <= 5.0) return 3;
         if (!(submitted >= 0.1 && submitted <= 1.05)) return 0;
         if (windows >= 3.55 && windows <= 4.15 && age >= 4.0 && age <= 5.0) return 2;
-        if (windows >= 2.25 && windows <= 3.25 && age <= 3.95) return 1;
+        if (normalLead && age <= 3.95) return 1;
         return 0;
     }
     bool AllowsLearning(int64_t ticket, const Delay& f, double hz, size_t reserve) const {

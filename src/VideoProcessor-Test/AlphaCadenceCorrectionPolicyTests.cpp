@@ -579,6 +579,7 @@ namespace Tests
 	};
 }
 
+#include <vprenderer/StartupFlipRecovery.h>
 #include <vprenderer/SceneCutCorrection.h>
 #include <algorithm>
 #include <limits>
@@ -641,6 +642,31 @@ public:
         f.ctx.allowLearning=true;
         f.Hold(20,305.45);
         Assert::IsTrue(std::abs(f.policy.Baseline()-305.45)<0.001);
+    }
+    TEST_METHOD(VerifiedLatePhaseLearnsRealDelayAndCorrectsBothDirectionsAtFreshCuts) {
+        for (int sign : {-1,1}) {
+            Feed f;
+            StartupFlipRecovery startup;
+            f.SetRate(24000.0/1001);
+            const double base=335.278, period=1001.0/24;
+            auto& seen=f.s.frame;
+            seen.reserve=4; seen.stableSince=1; seen.leadMs=120.289;
+            seen.callbackToDequeueMs=168.5; seen.callbackToScreenMs=329.8;
+            seen.totalMs=base;
+            seen.screen=f.ctx.now-60000;
+            f.ctx.allowLearning=startup.AllowsLearning(0,seen,f.i.displayRateHz,4);
+            f.Hold(20,base);
+            Assert::AreEqual(base,f.policy.Baseline(),0.001);
+            f.ctx.allowLearning=false; // established target survives real drift
+            const double drifted=base+sign*0.80*period;
+            f.Hold(10,drifted);
+            const auto change=f.Step(drifted,true);
+            Assert::IsTrue(static_cast<int>(change.action)==-sign &&
+                change.diagnostic.sceneAuthorized && f.Recheck());
+            f.Hold(6,drifted);
+            const auto verified=f.Step(drifted-sign*period);
+            Assert::IsTrue(verified.verificationCompleted && verified.lastVerificationSucceeded);
+        }
     }
     TEST_METHOD(MatchedProgressiveRatesUseTheirOwnPeriodForBothCutDirections) {
         for (const double hz : {24000.0/1001, 24.0, 25.0, 30000.0/1001, 30.0,

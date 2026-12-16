@@ -23457,7 +23457,8 @@ releaseDriftBaseRetention =
             record.selectedCaptureTimestamp, previousCaptureClock, plannedRepeat,
             matchedCapture ? settledReserve : 0,
             record.temporalActive || matchedCapture ? slotWorkMs : -1.0,
-            drawWorkMs, renderBudgetHz, drawBegin, drawEnd});
+            drawWorkMs, renderBudgetHz, drawBegin, drawEnd,
+            settledReserve ? record.callbackQpc : 0, settledReserve ? record.dequeueQpc : 0});
         {
             // FinishPacing can move ReadyAt past the actual waitable wake.
             // Only an unmodified, successful wait can supply phase.

@@ -34,6 +34,8 @@ struct DisplayDelay
     double stableTotalMs = 0;
     bool needsReprime = false;
     size_t reserve = 0;
+    // Same displayed source, in QPC time. Zero means no qualified evidence.
+    double callbackToScreenMs = 0, callbackToDequeueMs = 0;
 
     // A sample belongs to exactly one output lifetime. Callers additionally
     // decide which modes, source range and age are appropriate for their use.
@@ -68,6 +70,7 @@ struct OutputIntent
     double slotWorkMs = -1; // qualified work through swap return, less intentional waits
     double drawWorkMs = -1, renderBudgetHz = 0; // active work before submission, for composed copies
     int64_t drawBegin = 0, drawEnd = 0;
+    int64_t callback = 0, dequeue = 0;
 };
 
 inline DisplayDelay MeasureDelay(const OutputIntent& i, int64_t screen, int64_t hz, uint32_t mode)
@@ -265,6 +268,13 @@ class Meter
         if (!normal && !excess && !shortQueue) return;
         next.needsReprime = !normal;
         next.reserve = i.settledReserve;
+        // Never combine an earlier displayed source with the callback for
+        // a later submission. Only settled, direct submissions carry these.
+        if (normal && i.callback > 0 && i.callback < i.dequeue &&
+            i.dequeue <= i.start && i.start <= next.screen) {
+            next.callbackToScreenMs = (next.screen - i.callback) * 1000.0 / frequency;
+            next.callbackToDequeueMs = (i.dequeue - i.callback) * 1000.0 / frequency;
+        }
         const bool same = prior.stableSince && prior.reserve == next.reserve &&
             prior.needsReprime == next.needsReprime &&
             prior.source + 1 == next.source && next.screen > prior.screen &&

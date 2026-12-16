@@ -459,8 +459,19 @@ post-Present delay can qualify for a single source advance if the independent
 capture callback clock also shows an extra frame. The live queue must have
 one spare and the following source must be ready. Verification requires a
 one-frame decrease in total delay with steady presentation delay. Scene
-correction waits for a valid baseline before learning its target. Ordinary phase variation
-and Composed Flip do not qualify. A new HDMI session can arm a new check.
+correction waits for a valid baseline before learning its target.
+
+Hardware capture precedes delivery to VP. At the normal delay boundary,
+the observer checks the callback, dequeue and screen timestamps for the
+same settled source. A frame dequeued at the target reserve can qualify
+if the draw through Present takes at most one period and callback to screen
+fits within the reserve plus one draw and three presentation slots. The
+learned target still includes capture delivery time. Missing or contradictory
+timestamps cannot authorize this exception. The observed delay log includes
+`callback_screen_ms` and `callback_dequeue_ms` when available.
+
+Ordinary phase variation and Composed Flip cannot trigger a startup
+correction. A new HDMI session can arm a new check.
 Resetting the OSD counters or changing a viewport cannot.
 
 For an extra post-Present refresh, VP rechecks the monitor, queue head and

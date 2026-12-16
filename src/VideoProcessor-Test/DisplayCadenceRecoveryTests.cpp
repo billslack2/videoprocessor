@@ -894,6 +894,67 @@ namespace Tests
                 Assert::IsTrue(a.Step()==Result::Waiting);
             }
         }
+        TEST_METHOD(EpsonLateCapturePhaseDoesNotBecomeAQueueCorrection) {
+            for (double hz : {24000.0/1001, 24.0, 25.0, 29.97, 30.0, 50.0, 59.94, 60.0}) {
+                Feed a;
+                a.i.captureHz=a.i.displayHz=hz;
+                const auto scale=(24000.0/1001)/hz;
+                const double p=1000.0/hz;
+                const size_t reserve=hz==50.0 ? 9 : 4;
+                const double shift=(reserve-4)*p;
+                a.i.depth=a.i.output.reserve=a.f.reserve=reserve;
+                a.f.stableSince=a.counts.cutoff;
+                a.f.callbackToDequeueMs=168.5*scale+shift;
+                a.f.callbackToScreenMs=329.8*scale+shift;
+                a.i.callbackAgeMs=209.5*scale+shift;
+                Assert::IsTrue(a.Run(55,120.289*scale,335.278*scale+shift)==Result::Normal);
+                Assert::IsFalse(a.policy.SourcePending() || a.policy.Pending());
+                Assert::IsTrue(a.policy.AllowsLearning(a.counts.cutoff,a.f,hz,reserve));
+                // A later extra frame must not inherit the original decision.
+                a.f.totalMs+=p;
+                a.f.callbackToScreenMs+=p;
+                Assert::IsFalse(a.policy.AllowsLearning(a.counts.cutoff,a.f,hz,reserve));
+            }
+        }
+        TEST_METHOD(LatePhaseRequiresAlignedDirectCallbackAndDequeueEvidence) {
+            for (int kind=0;kind<10;++kind) {
+                Feed a;
+                a.i.captureHz=a.i.displayHz=24000.0/1001;
+                a.f.reserve=4; a.f.stableSince=a.counts.cutoff;
+                a.f.callbackToDequeueMs=168.5;
+                a.f.callbackToScreenMs=329.8;
+                a.i.callbackAgeMs=209.5;
+                switch (kind) {
+                case 0: a.f.callbackToScreenMs=0; break;
+                case 1: a.f.callbackToScreenMs=334.0; break; // callback itself over budget
+                case 2: a.f.callbackToDequeueMs=179.0; break; // late before draw
+                case 3: a.f.callbackToScreenMs=310; break; // implausible delivery gap
+                case 4: a.f.callbackToScreenMs=336; break;
+                case 5: a.f.reserve=5; break;
+                case 6: a.f.needsReprime=true; break;
+                case 7: a.f.stableSince=0; break;
+                case 8: a.f.callbackToDequeueMs=165.0; break; // draw longer than one period
+                case 9: a.f.callbackToDequeueMs=NAN; break;
+                }
+                Assert::IsTrue(a.Run(180,120.289,335.278)==Result::Inconclusive);
+                Assert::IsFalse(a.policy.Pending() || a.policy.SourcePending() ||
+                    a.policy.AllowsLearning(a.counts.cutoff,a.f,a.i.displayHz,4));
+            }
+        }
+        TEST_METHOD(RealSurplusCannotUseTheLatePhaseException) {
+            for (bool windows : {true,false}) {
+                Feed a;
+                a.i.captureHz=a.i.displayHz=24000.0/1001;
+                a.f.reserve=4; a.f.stableSince=a.counts.cutoff;
+                a.f.callbackToDequeueMs=windows ? 167.0 : 179.0;
+                a.f.callbackToScreenMs=340.9;
+                a.i.callbackAgeMs=windows ? 178.5 : 220.1;
+                auto result=a.Run(55,windows ? 162.5 : 121.0,346.43);
+                Assert::IsTrue(result==(windows ? Result::CheckSpare : Result::CheckSource));
+                Assert::IsFalse(a.policy.AllowsLearning(a.counts.cutoff,a.f,a.i.displayHz,4));
+            }
+        }
+
         TEST_METHOD(StartupExtraSourceWithNormalFlipLeadNeedsTwoClocksAndVerification) {
             for (double hz : {24000.0/1001, 24.0, 30.0, 50.0, 59.94}) {
                 Feed a;
