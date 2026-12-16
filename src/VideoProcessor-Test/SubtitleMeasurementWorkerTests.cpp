@@ -3325,6 +3325,7 @@ public:
         auto tracker=std::make_unique<SubtitleBoxPresentation>();
         auto control=std::make_unique<SubtitleBoxPresentation>();
         auto worker=std::make_unique<SubtitleMeasurementWorker>();
+        bool previousEligible=false;
         for(uint64_t n=101;n<=110;++n) {
             auto k=f->frame.Key(n);
             k.analysisStride=2;k.cadenceSkipped=n%2==0;
@@ -3338,7 +3339,14 @@ public:
                 return sampler.Measure(src,k,{},59.94);
             });
             SubtitleBoxObservation now;
-            Assert::IsTrue(WaitForRead(*worker,k,now));
+            // Once the prior full scan has no supported glyphs, the bounded
+            // queue deliberately admits no intervening verification job.
+            if(k.cadenceSkipped && !previousEligible) {
+                Assert::IsTrue(n>104 && !worker->TryRead(k,now));
+                continue;
+            }
+            Assert::IsTrue(WaitForRead(*worker,k,now),std::to_wstring(n).c_str());
+            previousEligible=SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(now);
             auto preview=Fixture::Preview(now);
             const auto result=tracker->Consume(preview,250,1000./59.94);
             preview.current.preparedTracking.reset();
