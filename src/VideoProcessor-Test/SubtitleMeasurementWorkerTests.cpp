@@ -1243,6 +1243,81 @@ TEST_METHOD(NativeMovingLeadingGlyphKeepsCurrentOwnershipAndStableCuePlan) {
         Assert::IsFalse(recovery.VerifyIntervening(f->frame.Source(),erased));
     }
 
+    TEST_METHOD(InterveningVerificationIncludesTheLastNativeCaptureRowAtUhd) {
+        // 59.94 HDMI 24645-24683. The padded box stopped at 1974 and the
+        // previous guard stopped at 1982 exclusive. Capture includes row 1982.
+        SubtitleBoxResult cue;
+        cue.lineCount=1;cue.lineBounds[0]={1189,1837,2652,1983};
+        cue.sourcePanel={1126,1826,2718,1896};
+        const auto capture=SubtitleMeasuredGlyphBounds(cue,3840,2160);
+        Assert::AreEqual(1983,capture.bottom);
+        const auto roi=SubtitleWorkerCueRecovery::InterveningBounds({1126,1826,2718,1974},cue,3840,2160,4);
+        Assert::IsTrue(CurrentExtractionFixture::Contains(roi,capture));
+        Assert::AreEqual(1991,roi.bottom);
+        cue.lineCapturePanels[0]={1132,1832,2712,1998};
+        const auto full=SubtitleWorkerCueRecovery::InterveningBounds({1126,1826,2718,1974},cue,3840,2160,4);
+        Assert::AreEqual(2006,full.bottom);
+        cue.capturePanel={0,0,3841,100};
+        Assert::IsFalse(SubtitleWorkerCueRecovery::InterveningBounds(roi,cue,3840,2160,4).Valid());
+    }
+
+    TEST_METHOD(InterveningRecheckRequiresCurrentInkEvenWithIncompletePanelEvidence) {
+        auto f=std::make_unique<CurrentExtractionFixture>();
+        auto a=f->Measure(101);a.analysisStride=2;
+        // Force the bounded comparison to refuse an oversized search.
+        a.glyphLocalVerifiedBounds={0,0,3840,2160};
+        SubtitleWorkerCueRecovery recovery;
+        recovery.Apply(f->frame.Source(),a,59.94);
+        auto next=f->frame.Key(102);next.analysisStride=2;next.cadenceSkipped=true;
+        auto fresh=next;
+        Assert::IsFalse(recovery.VerifyIntervening(f->frame.Source(),fresh));
+        auto scanner=std::make_unique<SubtitleBoxDetector>();
+        Assert::IsTrue(recovery.VerifyIntervening(f->frame.Source(),fresh,scanner.get()));
+        Assert::IsTrue(fresh.interveningGlyphs && fresh.ink!=a.ink && !fresh.subtitleArProof.accepted &&
+            !SubtitleBoxLookahead::NextIndependentAnalysis(a,fresh));
+        Assert::IsTrue(SameAnalysisFrameIdentity(next.identity,fresh.glyphSupportIdentity));
+        f->frame.Fill(900,1600,2940,2040,12);
+        Assert::IsFalse(recovery.VerifyIntervening(f->frame.Source(),next,scanner.get()));
+    }
+
+    TEST_METHOD(HighRateVerifiedCueRechecksCompanionsContextAndErasure) {
+        auto f=std::make_unique<CurrentExtractionFixture>();
+        auto& frame=f->frame;
+        SubtitleWorkerCueRecovery recovery;
+        const auto key=[&](uint64_t n) {
+            auto k=frame.Key(n);k.identity.captureTimestamp=n*166833;k.sharedPicture.identity=k.identity;
+            return k;
+        };
+        for(uint64_t i:{101ull,102ull}) {
+            auto c=f->sampler.Measure(frame.Source(),key(i),{},59.94);
+            Assert::IsTrue(c.text.detected);
+            recovery.Apply(frame.Source(),c,59.94);
+        }
+        auto current=key(103);
+        frame.Fill(40,800,192,980,256);
+        auto copy=recovery;
+        const auto check=[&](SubtitleBoxObservation c) {auto trial=recovery;return trial.VerifyUnchanged(frame.Source(),c,59.94);};
+        auto changed=current;changed.policyGeneration++;
+        Assert::IsFalse(check(changed));
+        changed=current;changed.discontinuity=true;Assert::IsFalse(check(changed));
+        changed=current;changed.identity.sourceFrameNumber++;Assert::IsFalse(check(changed));
+        changed=current;changed.sharedPicture.bounds.bottom++;Assert::IsFalse(check(changed));
+        Assert::IsTrue(copy.VerifyUnchanged(frame.Source(),current,59.94));
+        Assert::IsTrue(current.interveningGlyphs && current.text.detected &&
+            !current.subtitleArProof.accepted && !current.text.provenSourcePanel.Valid());
+        for(uint64_t n=104;n<=109;++n) {
+            auto k=key(n);
+            Assert::IsTrue(copy.VerifyUnchanged(frame.Source(),k,59.94)==(n<=108));
+        }
+        frame.Fill(800,60,850,140,568);
+        Assert::IsFalse(check(key(103)));
+        frame.Fill(800,60,850,140,12);
+        frame.Fill(910,1490,960,1560,568);
+        Assert::IsFalse(check(key(103)));
+        frame.Fill(900,1400,2940,2040,12);
+        Assert::IsFalse(check(key(103)));
+    }
+
     TEST_METHOD(InterveningCaptionRequiresFreshInkAndUnbrokenSourceContext) {
         auto fixture=std::make_unique<CurrentExtractionFixture>();
         auto& frame=fixture->frame;

@@ -427,6 +427,34 @@ bool AnalysisLumaSource::SampleRow(int y, int x, int step, AnalysisLumaSample* s
 		count - 1 > static_cast<size_t>((width - 1 - x) / step) || !IsValid())
 		return false;
 
+    // The UHD subtitle grid samples every fourth pixel. Three samples
+    // repeat at the same phase across two six-pixel v210 groups. Decode
+    // just their five words, with the same 10-bit masks as ReadNativeYuv422.
+    if (step == 4 && format == AnalysisLumaFormat::NativeYuv422 &&
+        encoding == VideoFrameEncoding::V210 && x % 6 == 0)
+    {
+        const auto* group = data + static_cast<size_t>(y) * rowBytes +
+            static_cast<size_t>(x / 6) * 16;
+        auto code = [](uint32_t word, int shift) {
+            return static_cast<uint16_t>((word >> shift) & 0x3ff);
+        };
+        size_t i = 0;
+        for (; i + 3 <= count; i += 3, group += 32)
+        {
+            const uint32_t a = ReadLittleEndian32(group);
+            const uint32_t b = ReadLittleEndian32(group + 8);
+            const uint32_t c = ReadLittleEndian32(group + 12);
+            const uint32_t d = ReadLittleEndian32(group + 20);
+            const uint32_t e = ReadLittleEndian32(group + 24);
+            samples[i]     = { code(a, 10), code(a, 0),  code(a, 20) }; // 0
+            samples[i + 1] = { code(c, 0),  code(b, 20), code(c, 10) }; // 4
+            samples[i + 2] = { code(d, 20), code(d, 10), code(e, 0) };  // 8
+        }
+        for (; i < count; ++i)
+            if (!SampleValidated(x + static_cast<int>(i) * step, y, samples[i])) return false;
+        return true;
+    }
+
     // The validated row bounds imply count fits int at step two. Keep
     // dispatch in the baseline object and finish partial groups here.
     if (step == 2 && count >= 8 && CpuFeatures::SupportsAvx2Kernels())

@@ -6,6 +6,7 @@
 #include <chrono>
 #include <limits>
 #include <cstdlib>
+#include <emmintrin.h>
 
 namespace
 {
@@ -20,6 +21,16 @@ namespace
             total+=ms;peak=(std::max)(peak,ms);
         }
     };
+    // SSE2 is part of the x64 baseline. Pack one 16-cell segment of the
+    // fresh 10-bit grid in raster order. No samples are approximated.
+    uint16_t AboveLimit(const uint16_t* luma, int limit)
+    {
+        const auto threshold=_mm_set1_epi16(static_cast<short>(limit));
+        const auto lo=_mm_loadu_si128(reinterpret_cast<const __m128i*>(luma));
+        const auto hi=_mm_loadu_si128(reinterpret_cast<const __m128i*>(luma+8));
+        const auto packed=_mm_packs_epi16(_mm_cmpgt_epi16(lo,threshold),_mm_cmpgt_epi16(hi,threshold));
+        return static_cast<uint16_t>(_mm_movemask_epi8(packed));
+    }
     int Width(const SubtitleBoxRect& r) { return r.right - r.left; }
     int Height(const SubtitleBoxRect& r) { return r.bottom - r.top; }
     SubtitleBoxRect Union(const SubtitleBoxRect& a, const SubtitleBoxRect& b)
@@ -289,15 +300,20 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
     const bool planar = source.format == AnalysisLumaFormat::P010 ||
         source.format == AnalysisLumaFormat::P210 ||
         source.format == AnalysisLumaFormat::DecodedDolbyVision422;
+    // SamplingStep bounds the grid to 960 columns. Validate a packed row
+    // once, including the two off-grid rows at the physical picture edges.
+    std::array<AnalysisLumaSample,960> packedRow;
     for(int y=0;y<h;++y)
     {
         if(y>=topEnd && y<bottomStart) continue;
+        const int sy = pictureTop > 0 && y == top-1 ? pictureTop-1 :
+            (pictureBottom < source.height && y == bottom ? pictureBottom :
+                std::min(source.height-1,y*step));
+        if(!planar && !discardedBottomOnly && !(share && m_sampledRows[y]) &&
+            !source.SampleRow(sy,0,step,packedRow.data(),w))return false;
         for(int x=0;x<w;++x)
         {
             const int sx=std::min(source.width-1,x*step);
-            const int sy = pictureTop > 0 && y == top-1 ? pictureTop-1 :
-                (pictureBottom < source.height && y == bottom ? pictureBottom :
-                    std::min(source.height-1,y*step));
             uint16_t luma=0, u=512, v=512;
             // Ignore scene texture outside the nominated backing in the
             // segmentation grid. These cells never authorize current glyphs.
@@ -323,10 +339,15 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
                     source.rowBytes*source.height+static_cast<size_t>(cy)*source.chromaRowBytes);
                 u=uv[(sx/2)*2]>>6;v=uv[(sx/2)*2+1]>>6;
             }
-            else
+            else if(discardedBottomOnly)
             {
                 AnalysisLumaSample sample;
                 if(!source.Sample(sx,sy,sample)) return false;
+                luma=sample.luma;u=sample.chromaU;v=sample.chromaV;
+            }
+            else
+            {
+                const auto& sample=packedRow[x];
                 luma=sample.luma;u=sample.chromaU;v=sample.chromaV;
             }
             m_luma[static_cast<size_t>(y)*w+x]=luma;
@@ -479,10 +500,15 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
             }
             row={};
         };
-        if(y<topEnd || y>=bottomStart)for(int x=2;x<w-2;++x)if(locallyDarkInk(x,y)) {
-            if(row.ink && x-row.box.right>calibrationWordGap)addRow();
-            const SubtitleBoxRect pixel{x,y,x+1,y+1};
-            row.box=row.ink?Union(row.box,pixel):pixel;++row.ink;
+        if(y<topEnd || y>=bottomStart)for(int first=2;first<w-2;first+=16) {
+            // Empty runs cannot advance a calibration band. Check every
+            // candidate in order, including any partial block at the edge.
+            if(first+16<=w-2 && !AboveLimit(m_luma.data()+y*w+first,bar+79))continue;
+            for(int x=first;x<(std::min)(w-2,first+16);++x)if(locallyDarkInk(x,y)) {
+                if(row.ink && x-row.box.right>calibrationWordGap)addRow();
+                const SubtitleBoxRect pixel{x,y,x+1,y+1};
+                row.box=row.ink?Union(row.box,pixel):pixel;++row.ink;
+            }
         }
         addRow();
         if(pendingBands.size()>128) {m_workLimit=true;m_diagnosticReason="calibration-budget";return false;}
@@ -563,13 +589,22 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
     evidence.inkU=inkU; evidence.inkV=inkV; evidence.blackLimit=trackingBlackLimit;
     for(int y=0;y<h;++y) {
         if(y>=topEnd && y<bottomStart)continue; // Unread raster is not black evidence.
-        for(int x=0;x<w;++x) {
-            const size_t pixel=size_t(y)*w+x;
+        size_t pixel=size_t(y)*w;
+        const size_t end=pixel+w;
+        // Keep each packed block in a single 64-bit evidence word.
+        if(pixel%16==0)for(;pixel+16<=end;pixel+=16) {
+            const uint16_t black=static_cast<uint16_t>(~AboveLimit(m_luma.data()+pixel,trackingBlackLimit));
+            const auto mask=_mm_loadu_si128(reinterpret_cast<const __m128i*>(m_mask.data()+pixel));
+            const uint16_t raw=static_cast<uint16_t>(~_mm_movemask_epi8(_mm_cmpeq_epi8(mask,_mm_setzero_si128())));
+            evidence.blackBacking[pixel/64]|=uint64_t(black)<<(pixel%64);
+            evidence.rawInk[pixel/64]|=uint64_t(raw)<<(pixel%64);
+        }
+        for(;pixel<end;++pixel) {
             if(m_luma[pixel]<=trackingBlackLimit)
                 evidence.blackBacking[pixel/64]|=uint64_t{1}<<(pixel%64);
+            if(m_mask[pixel])evidence.rawInk[pixel/64]|=uint64_t{1}<<(pixel%64);
         }
     }
-    for(size_t i=0;i<area;++i) if(m_mask[i]) evidence.rawInk[i/64]|=uint64_t{1}<<(i%64);
     evidence.rawTopEnd=topEnd;evidence.rawBottomStart=bottomStart;
     evidence.rawEvidenceComplete=true;
     // Components preserve short words and punctuation until line grouping.
@@ -1063,18 +1098,27 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
         std::vector<uint8_t> panelDarkPixels(w);
         int traceMinRow=h,traceMaxRow=-1,weakPanelRows=0;
         int activePanelLeft=-1,activePanelRight=-1;
+        // Reuse this scan's samples only where the panel grid coincides
+        // with the complete native row. Never reuse masked, unvisited or
+        // boundary-adjusted pixels when examining a panel extension.
+        auto sampledPanelRow=[&](int row,int sy) {
+            return !discardedBottomOnly && (row<normalTopEnd || row>=normalBottomStart) &&
+                sy==evidence.sourceRows[row];
+        };
         auto panelExtent=[&](int row,int& left,int& right) {
             const int sy=(std::min)(source.height-1,row*step);
-            for(int x=0;x<w;++x) {
-                AnalysisLumaSample sample;
-                const int sx=(std::min)(source.width-1,x*step);
-                if(!source.Sample(sx,sy,sample)) {
-                    panelPixels[x]=0;panelInkPixels[x]=0;panelDarkPixels[x]=0;continue;
-                }
-                const bool dark=sample.luma<=panelDarkLimit;
-                const bool subtitleInk=sample.luma>=coreThreshold &&
-                    std::abs(static_cast<int>(sample.chromaU)-inkU)<=80 &&
-                    std::abs(static_cast<int>(sample.chromaV)-inkV)<=80;
+            const bool sampled=sampledPanelRow(row,sy);
+            // After acquisition only the fixed panel corridor is consulted.
+            const int first=panelRows?activePanelLeft:0,last=panelRows?activePanelRight+1:w;
+            if(!sampled && !source.SampleRow(sy,first*step,step,packedRow.data(),last-first))return false;
+            for(int x=first;x<last;++x) {
+                const int i=row*w+x;
+                const int luma=sampled?m_luma[i]:packedRow[x-first].luma;
+                const int u=sampled?int(m_chroma[i]&1023):packedRow[x-first].chromaU;
+                const int v=sampled?int(m_chroma[i]>>16):packedRow[x-first].chromaV;
+                const bool dark=luma<=panelDarkLimit;
+                const bool subtitleInk=luma>=coreThreshold &&
+                    std::abs(u-inkU)<=80 && std::abs(v-inkV)<=80;
                 panelPixels[x]=dark || subtitleInk;
                 panelInkPixels[x]=subtitleInk;
                 panelDarkPixels[x]=dark;
@@ -1167,28 +1211,31 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
             for(int y=0;y<h;++y) {
                 if(panelLeft[y]<0) continue;
                 const int sy=(std::min)(source.height-1,y*step);
+                const bool sampled=sampledPanelRow(y,sy);
                 for(int x=panelLeft[y];x<=panelRight[y];++x) {
                     const int i=y*w+x;
                     if(m_mask[i]) continue;
-                    const int sx=(std::min)(source.width-1,x*step);
-                    AnalysisLumaSample sample;
-                    if(!source.Sample(sx,sy,sample)) continue;
-                    m_luma[i]=sample.luma;
-                    if(sy==evidence.sourceRows[y] && sample.luma<=trackingBlackLimit)
-                        evidence.blackBacking[size_t(i)/64]|=uint64_t{1}<<(size_t(i)%64);
-                    m_chroma[i]=static_cast<uint32_t>(sample.chromaU)|
-                        (static_cast<uint32_t>(sample.chromaV)<<16);
-                    if(sample.luma<threshold ||
-                        std::abs(static_cast<int>(sample.chromaU)-inkU)>80 ||
-                        std::abs(static_cast<int>(sample.chromaV)-inkV)>80) continue;
+                    if(!sampled) {
+                        const int sx=(std::min)(source.width-1,x*step);
+                        AnalysisLumaSample sample;
+                        if(!source.Sample(sx,sy,sample)) continue;
+                        m_luma[i]=sample.luma;
+                        if(sy==evidence.sourceRows[y] && sample.luma<=trackingBlackLimit)
+                            evidence.blackBacking[size_t(i)/64]|=uint64_t{1}<<(size_t(i)%64);
+                        m_chroma[i]=static_cast<uint32_t>(sample.chromaU)|
+                            (static_cast<uint32_t>(sample.chromaV)<<16);
+                    }
+                    if(m_luma[i]<threshold ||
+                        std::abs(int(m_chroma[i]&1023)-inkU)>80 ||
+                        std::abs(int(m_chroma[i]>>16)-inkV)>80) continue;
                     m_mask[i]=1;
                 }
             }
             // Flood only the newly admitted panel rows. Their color and scale
             // already match the bar anchor, so unrelated scene texture cannot
             // consume the earlier global component budget.
-            for(int y=0;y<h;++y) for(int x=0;x<w;++x) {
-                if(y>=topEnd && y<bottomStart) break;
+            for(int y=traceMinRow;y<=traceMaxRow;++y) for(int x=panelLeft[y];x<=panelRight[y];++x) {
+                if(x<0)break;
                 const int origin=y*w+x;
                 if(m_mask[origin]!=1) continue;
                 Line component{{x,y,x+1,y+1},0,1};
@@ -1247,6 +1294,7 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
             return sourceY>=pictureTop && sourceY<pictureTop+corridor;
         };
         const int weakContrast=std::max(24,(ink-bar)/12);
+        int firstWeakRow=h,lastWeakRow=-1;
         for(int y=0;y<h;++y)
         {
             const int sy=evidence.sourceRows[y];
@@ -1265,10 +1313,16 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
                     dark=std::min(dark,static_cast<int>(m_luma[y*w+xx]));
                 for(int yy=std::max(bandTop,y-radius);yy<=std::min(bandBottom,y+radius);++yy)
                     dark=std::min(dark,static_cast<int>(m_luma[yy*w+x]));
-                if(v-dark>=weakContrast) m_mask[i]=1;
+                if(v-dark>=weakContrast) {
+                    m_mask[i]=1;
+                    firstWeakRow=(std::min)(firstWeakRow,y);
+                    lastWeakRow=y;
+                }
             }
         }
-        for(int y=0;y<h;++y) for(int x=0;x<w;++x)
+        // Earlier passes consumed all unvisited ink. Only the rows just
+        // nominated above can start a new component.
+        for(int y=firstWeakRow;y<=lastWeakRow;++y) for(int x=0;x<w;++x)
         {
             const int origin=y*w+x;
             if(m_mask[origin]!=1) continue;

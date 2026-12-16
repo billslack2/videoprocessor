@@ -67,10 +67,8 @@ inline uint64_t EncodeSubtitleTopologyViewport(uint64_t viewport) noexcept {
     return viewport==UINT64_MAX ? 0 : viewport+1;
 }
 
-// Every source frame gets independent geometry and raw ink. Rechecking only
-// old glyph rectangles cannot discover a new word/companion outside them, and
-// copied ink must never count as fresh lookahead confirmation. Safe same-frame
-// sampled-pixel/buffer reuse remains controlled by the detector's existing mode.
+// All subtitle evidence is source-bound. Verified placements can bypass
+// grouping, but they cannot count as an independent lookahead confirmation.
 class SubtitleMeasurementSampler {
 public:
     struct RegroupDiagnostics {
@@ -80,9 +78,12 @@ public:
     void SetDetailedDiagnostics(bool enabled) {
         m_detailedDiagnostics=enabled;
         m_scanner.SetDetailedDiagnostics(enabled);
+        m_interveningScanner.SetDetailedDiagnostics(enabled);
     }
     void SetVerifiedReuseForTesting(bool enabled) { m_scanner.SetVerifiedReuseForTesting(enabled); }
-    SubtitleBoxDetector::Diagnostics TakeDetectorDiagnostics() {return m_scanner.TakeDiagnostics();}
+    SubtitleBoxDetector::Diagnostics TakeDetectorDiagnostics() {
+        return (m_lastIntervening?m_interveningScanner:m_scanner).TakeDiagnostics();
+    }
     struct ShadowDiagnostics {
         uint64_t checks=0,matches=0,changed=0,unknown=0,samples=0,seedBuilds=0,seedFailures=0,maxSeedGap=0;
         uint64_t fullAgree=0,fullMissing=0,fullDifferent=0,fullPanelDifferent=0,apertureUnknown=0,contextChanges=0,discontinuities=0,firstSource=0,lastSource=0;
@@ -137,13 +138,23 @@ public:
         const SubtitleBarTrackingReference& prior,double fps,
         const ActivePictureEvidence& nativeEvidence = {}, bool preparePublishedCaption = false) {
         const auto started=std::chrono::steady_clock::now();
+        m_lastIntervening=key.cadenceSkipped;
         if(key.cadenceSkipped) {
             auto result=key;
-            if(m_cueRecovery.VerifyIntervening(source,result))
+            if(m_cueRecovery.VerifyIntervening(source,result,&m_interveningScanner))
                 AttachCanonicalSubtitleContinuityInk(result,source);
             result.analysisMs=std::chrono::duration<double,std::milli>(
                 std::chrono::steady_clock::now()-started).count();
             return result;
+        }
+        if(fps>30 && key.analysisStride==1) {
+            auto current=key;
+            if(m_cueRecovery.VerifyUnchanged(source,current,fps)) {
+                AttachCanonicalSubtitleContinuityInk(current,source);
+                current.analysisMs=std::chrono::duration<double,std::milli>(
+                    std::chrono::steady_clock::now()-started).count();
+                return current;
+            }
         }
         SubtitleBackedCueShadow::Result sample;
         if(m_shadowEnabled) {
@@ -544,6 +555,9 @@ private:
     bool m_shadowEnabled=false;
     std::unique_ptr<SubtitleWorkerPresentation> m_presentation;
     SubtitleWorkerCueRecovery m_cueRecovery;
+    // Keep fallback grouping independent from the full scan's topology and tracking state.
+    bool m_lastIntervening=false;
+    SubtitleBoxDetector m_interveningScanner;
     SubtitleBoxDetector m_scanner;
     RegroupDiagnostics m_regroupDiagnostics;
     bool m_detailedDiagnostics=false;
@@ -937,7 +951,8 @@ private:
                 result && result->text.workLimit,result && result->publishedPictureCaption,
                 result?result->pictureTop:0,result?result->pictureBottom:0,result?result->text.lineCount:0,waitMs,workMs,{}
             };
-            if(result)AnalysisTraceText(event.analysisReason,result->analyzed?result->text.diagnosticReason:"analysis-failed");
+            if(result)AnalysisTraceText(event.analysisReason,result->analyzed?result->text.diagnosticReason:
+                (key.cadenceSkipped?"intervening-unverified":"analysis-failed"));
         }
         ~LifecycleEvents() {
             for(size_t i=0;i<m_count;++i) {
@@ -1169,7 +1184,7 @@ private:
                 m_diagnostics.jobPeakMs=(std::max)(m_diagnostics.jobPeakMs,ms);
                 m_diagnostics.queueWaitMs+=waited;m_diagnostics.queueWaitPeakMs=(std::max)(m_diagnostics.queueWaitPeakMs,waited);
                 if(!result.analyzed && !job.key.cadenceSkipped)++m_diagnostics.failed;
-                else if(result.analysisRefresh || job.key.cadenceSkipped){++m_diagnostics.refreshes;m_diagnostics.refreshMs+=ms;m_diagnostics.refreshPeakMs=(std::max)(m_diagnostics.refreshPeakMs,ms);}
+                else if(result.analysisRefresh || ((result.interveningGlyphs || job.key.cadenceSkipped) && !detector.analyzeCalls)){++m_diagnostics.refreshes;m_diagnostics.refreshMs+=ms;m_diagnostics.refreshPeakMs=(std::max)(m_diagnostics.refreshPeakMs,ms);}
                 else {++m_diagnostics.fullScans;m_diagnostics.fullMs+=ms;m_diagnostics.fullPeakMs=(std::max)(m_diagnostics.fullPeakMs,ms);}
                 m_active=false;
                 if(!m_stopping) {
