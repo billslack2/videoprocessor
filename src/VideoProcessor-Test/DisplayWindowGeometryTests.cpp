@@ -2,12 +2,53 @@
 #include "CppUnitTest.h"
 #include <DisplayWindowGeometry.h>
 #include <FullscreenFlipRecovery.h>
+#include <FullscreenShellRegistration.h>
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 namespace Tests
 {
     TEST_CLASS(DisplayWindowGeometryTests)
     {
     public:
+        TEST_METHOD(ShellFullscreenMarksOnlyVpFullscreenAndClearsTheSameHostOnce)
+        {
+            FullscreenShellRegistration registration;
+            const auto host = reinterpret_cast<HWND>(UINT_PTR(1));
+            int calls = 0;
+            const auto mark = [&](HWND hwnd, bool enable) {
+                Assert::IsTrue(hwnd == host);
+                Assert::IsTrue(enable == (calls == 0));
+                ++calls;
+                return S_OK;
+            };
+            registration.Attach(nullptr, false, false, mark);
+            registration.Attach(host, true, false, mark);
+            registration.Attach(host, false, true, mark);
+            registration.Attach(host, true, true, mark);
+            registration.Detach(mark);
+            Assert::AreEqual(0, calls);
+            registration.Attach(host, false, false, mark);
+            registration.Attach(host, false, false, mark);
+            Assert::AreEqual(1, calls);
+            registration.Detach(mark);
+            registration.Detach(mark);
+            Assert::AreEqual(2, calls);
+        }
+
+        TEST_METHOD(ShellFailureDoesNotLeaveAStaleRegistration)
+        {
+            FullscreenShellRegistration registration;
+            const auto host = reinterpret_cast<HWND>(UINT_PTR(1));
+            int calls = 0;
+            const auto fail = [&](HWND, bool) { ++calls; return E_FAIL; };
+            registration.Attach(host, false, false, fail);
+            registration.Detach(fail);
+            Assert::AreEqual(1, calls);
+            registration.Attach(host, false, false, [](HWND, bool) { return S_OK; });
+            registration.Detach(fail);
+            registration.Detach(fail);
+            Assert::AreEqual(2, calls);
+        }
+
         TEST_METHOD(RetractedShellEdgeRequiresOnlyAThinStripAndNoPointer)
         {
             const RECT output{2560,0,6400,2160};

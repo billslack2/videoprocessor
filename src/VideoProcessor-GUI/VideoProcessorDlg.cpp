@@ -11405,6 +11405,7 @@ void CVideoProcessorDlg::FullScreenVideoWindowConstruct()
 		monitorInfo.rcMonitor.left, monitorInfo.rcMonitor.top,
 		monitorInfo.rcMonitor.right, monitorInfo.rcMonitor.bottom,
 		rectAfter.left, rectAfter.top, rectAfter.right, rectAfter.bottom);
+	m_fullScreenVideoWindow->RegisterWithShell(m_activeRendererIsDirectShow, m_windowedFullScreenMode);
     // Arm immediate-on-reveal focus, then one-second retries for ten attempts.
     // Display-change placement uses a separate timer and cannot restart retries.
 	m_fullscreenActivation.Arm(GetTickCount64());

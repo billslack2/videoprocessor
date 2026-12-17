@@ -169,6 +169,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClInclude Include="FullscreenActivation.h" />
+    <ClInclude Include="FullscreenShellRegistration.h" />
     <ClInclude Include="StartupPresentationReadiness.h" />
     <ClInclude Include="PresentationConfig.h" />
     <ClInclude Include="PresentationRates.h" />
