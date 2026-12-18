@@ -11,6 +11,18 @@
 
 namespace LibplaceboRenderParameters
 {
+    // API 388 clears uncovered pixels at pass_output_target, after the
+    // synchronous HDR peak readback. Full-coverage draws replace every pixel.
+    // Do not depend on that clear for blending or nonstandard borders.
+    inline bool OutputPassClearsMatte(const pl_frame& target, const pl_render_params& params)
+    {
+        return target.num_planes == 1 && target.repr.sys == PL_COLOR_SYSTEM_RGB &&
+            !params.blend_params && !params.skip_target_clearing &&
+            params.border == PL_CLEAR_COLOR && params.background_transparency == 0.0f &&
+            params.background_color[0] == 0.0f && params.background_color[1] == 0.0f &&
+            params.background_color[2] == 0.0f;
+    }
+
     // A saved zero is explicit black, not libplacebo's unspecified sentinel.
     inline float ResolveTargetBlack(float blackNits)
     {

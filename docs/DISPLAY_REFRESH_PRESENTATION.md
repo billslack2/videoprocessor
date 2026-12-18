@@ -386,6 +386,14 @@ from the presenting thread within this draw and ends at an observed refresh
 on this output. Unmatched waits and the packet tail still count. CPU/wait
 continues to show elapsed time including blocked time.
 
+On ordinary direct flip draws, VP leaves the first backbuffer write to
+libplacebo's output pass. This keeps display ownership waits out of the
+command stream preceding the same-frame HDR histogram readback. The output
+pass clears an opaque black border on partial destinations. Diagnostics,
+temporal draws, custom borders, blending and failed draws retain explicit
+clears. Check the VP output matte entry, new frame timing, Present time,
+display delay and source progression together when comparing runs.
+
 A windowed composed copy has no
 waitable slot. VP uses the active draw time from the CPU diagnostic, plus
 submission through the end of the matched copy packet. This excludes any
@@ -535,8 +543,14 @@ second skip. Each step needs
 fresh evidence after the preceding correction. On a brief return from
 composition, a wait during the draw can also qualify if PresentMon ties
 the wait to the display and the prior direct output confirms the extra
-delay. See VP flip transition
-and VP source reserve in the log.
+delay. See VP flip transition and VP source reserve in the log.
+
+After one verified backlog retirement, Reconstruction can still use a
+completed scan for the exact next source when the picture bounds and
+analysis settings agree and that scan verified local glyph pixels. A
+new source, a profile or format change, or incomplete evidence disqualifies
+the result. This does not carry over a prior cue, cleanup or movie framing.
+Video submission never waits for a replacement scan.
 
 ### Optional scene correction
 

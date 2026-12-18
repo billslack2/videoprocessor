@@ -812,8 +812,10 @@ public:
     // Rebinding modifies only this copy; the cached observation is immutable.
     bool TryRead(const SubtitleBoxObservation& key,SubtitleBoxObservation& out,
         bool backlogRetirementOnly=false, const AnalysisLumaSource* publishedSource=nullptr,
-        const char** alternateOutcome=nullptr,uint64_t reconstructionRevision=0) {
-        return ReadReady(key,out,false,backlogRetirementOnly,publishedSource,alternateOutcome,reconstructionRevision);
+        const char** alternateOutcome=nullptr,uint64_t reconstructionRevision=0,
+        uint64_t backlogTemplateContinuity=0) {
+        return ReadReady(key,out,false,backlogRetirementOnly,publishedSource,alternateOutcome,
+            reconstructionRevision,backlogTemplateContinuity);
     }
     bool TryTake(const SubtitleBoxObservation& key,SubtitleBoxObservation& out) {
         return ReadReady(key,out,true,false,nullptr,nullptr);
@@ -1049,9 +1051,56 @@ private:
         }
     };
 
+    // A single queue retirement can invalidate a completed scan of the next
+    // source. Only the already verified local glyphs of that exact source can
+    // cross the break. Never carry a cue, AR evidence or a cleanup decision.
+    static bool RecoverCurrentLocalGlyphs(SubtitleBoxObservation& scan,
+        const SubtitleBoxObservation& key,uint64_t before) {
+        if(!before || !key.continuityGeneration || key.continuityGeneration-1!=before ||
+            scan.continuityGeneration!=before || scan.inspectionCandidateUsed ||
+            scan.sharedPicture.inspectionCandidate.valid || scan.pictureAuthorityUnavailableForMeasurement ||
+            scan.independentBarAnalysis || scan.sharedNativePhysicalSupport ||
+            scan.interveningGlyphs || scan.pendingBarGlyphsVerified || scan.displayedSeedReplacementFor ||
+            !scan.sharedProbeAttempted || !scan.sharedPicture.Matches(key.sharedPicture) ||
+            !key.sharedPicture.AvailableFor(key.identity,key.width,key.height) ||
+            scan.sharedPicture.bounds.trustedBarAxes!=key.sharedPicture.bounds.trustedBarAxes ||
+            !scan.sharedPicture.identity.acceptedSequence ||
+            scan.sharedPicture.identity.acceptedSequence>key.sharedPicture.identity.acceptedSequence ||
+            key.sharedPicture.identity.acceptedSequence>key.identity.acceptedSequence)
+            return false;
+        // Verify the original proof before constructing a current-only result.
+        auto original=key;
+        original.continuityGeneration=before;
+        if(!SubtitleBoxLookahead::HasMatchingPositiveCaptionForInspection(scan,original))return false;
+        SubtitleBoxObservation current;
+        current.identity=key.identity;current.width=key.width;current.height=key.height;
+        current.policyGeneration=key.policyGeneration;current.continuityGeneration=key.continuityGeneration;
+        current.analysisStride=key.analysisStride;current.scriptHint=key.scriptHint;
+        current.nearBarDistance=key.nearBarDistance;current.optimizationMode=key.optimizationMode;
+        current.sharedPicture=key.sharedPicture;
+        current.sharedNativeGeometry=true;current.analyzed=true;
+        current.pictureTop=scan.pictureTop;current.pictureBottom=scan.pictureBottom;
+        current.text=scan.text;current.ink=scan.ink;current.analysisMs=scan.analysisMs;
+        current.text.cue=0;current.text.observations=0;current.text.revised=false;
+        current.text.cleanupEstimate={};current.text.cleanupEstimateSamples=0;
+        current.text.cleanupEstimateReason="none";current.text.cleanupEstimateContext={};
+        current.text.cleanupEstimateSource=current.text.cleanupEstimateGeneration=0;
+        current.glyphSupportIdentity=scan.glyphSupportIdentity;
+        current.glyphSupportPolicy=scan.glyphSupportPolicy;
+        current.glyphSupportContinuity=key.continuityGeneration;
+        current.glyphSupportTop=scan.glyphSupportTop;current.glyphSupportBottom=scan.glyphSupportBottom;
+        current.glyphLocalTop=scan.glyphLocalTop;current.glyphLocalBottom=scan.glyphLocalBottom;
+        current.glyphLocalVerifiedBounds=scan.glyphLocalVerifiedBounds;
+        current.glyphLocalBlackFloor=scan.glyphLocalBlackFloor;
+        current.glyphLocalProofReason=scan.glyphLocalProofReason;
+        if(!SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(current))return false;
+        scan=std::move(current);
+        return true;
+    }
+
     bool ReadReady(const SubtitleBoxObservation& key,SubtitleBoxObservation& out,bool consume,
         bool backlogRetirementOnly,const AnalysisLumaSource* publishedSource,const char** alternateOutcome,
-        uint64_t reconstructionRevision=0) {
+        uint64_t reconstructionRevision=0,uint64_t backlogTemplateContinuity=0) {
         std::lock_guard<std::mutex> lock(m_mutex);
         if(alternateOutcome)*alternateOutcome=nullptr;
         uint64_t mismatches=0;
@@ -1098,6 +1147,8 @@ private:
                 reboundFromBacklog=sameSource &&
                     SubtitleBoxLookahead::RebindCompletedIndependentScanAfterBacklog(
                         candidate,key.continuityGeneration,true);
+                if(!reboundFromBacklog && sameSource && !consume && reconstructionRevision)
+                    reboundFromBacklog=RecoverCurrentLocalGlyphs(candidate,key,backlogTemplateContinuity);
             }
             if (!SameKey(candidate,key)) {
                 mismatches|=(!SameActivePictureFrameIdentity(candidate.identity,key.identity)?1ull:0ull)|

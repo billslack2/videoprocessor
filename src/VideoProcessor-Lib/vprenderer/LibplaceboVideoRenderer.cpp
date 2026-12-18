@@ -5783,6 +5783,7 @@ struct LibplaceboVideoRenderer::Impl
 	std::string lastSourcePrimariesOutcome; // render thread; log on change only
 	std::string ingressStatus = "P010 (initializing)";
 	struct pl_render_params renderParams{};
+    int lastOutputPassMatte = -1;
     TemporalRenderer temporalRenderer;
     uint64_t pictureProcessingEpoch = 0;
     TemporalRenderer::ProcessingStatistics lastPictureProcessingStatistics;
@@ -10618,7 +10619,8 @@ struct LibplaceboVideoRenderer::Impl
         SubtitleBoxObservation ready;
         const char* alternateOutcome=nullptr;
         const bool haveReady=subtitleMeasurementWorker.TryRead(key,ready,backlogRetirementOnly,publishedSource,
-            publishedSource && DebugLog::IsEnhancedLoggingEnabled()?&alternateOutcome:nullptr,reconstructionRevision);
+            publishedSource && DebugLog::IsEnhancedLoggingEnabled()?&alternateOutcome:nullptr,reconstructionRevision,
+            backlogRetirementOnly && reconstructionRevision ? subtitleBoxPresentation.AcceptedTemplateContinuity() : 0);
         if(alternateOutcome)trace(SubtitleTraceVisit::AlternateWorker,"alternate-worker",alternateOutcome);
         if(haveReady) {
             if(reconstructionRevision && ready.inspectionCandidateUsed && !key.sharedPicture.inspectionCandidate.valid) {
@@ -17615,13 +17617,15 @@ struct LibplaceboVideoRenderer::Impl
 		}
 
 		pl_frame_from_swapchain(&baseTarget, &swapchainFrame);
-		// The selected source crop is handed to pl_render_image below, so colour
-		// mapping and peak detection operate on picture pixels only. Clear the
-		// output surface separately before that pass: any area outside target.crop
-		// is the intentional, display-referred black matte for the fitted picture.
-		// This must apply to both VP-owned and libplacebo-owned presentation paths;
-		// a smaller fixed-aspect destination must never inherit prior-frame pixels.
-		pl_frame_clear(d3d11->gpu, &baseTarget, black);
+        // An early write to the backbuffer queues the display ownership
+        // wait ahead of libplacebo's synchronous HDR histogram readback.
+        // Let its final output pass clear the matte on ordinary direct draws.
+        // Explicit clears for retry, failed frames and special targets remain.
+        const bool outputPassMatte = !vpOwnedSwapchain && flipQueue.Active() &&
+            !temporalRenderer.Active() &&
+            LibplaceboRenderParameters::OutputPassClearsMatte(baseTarget,renderParams);
+        if (!outputPassMatte)
+            pl_frame_clear(d3d11->gpu, &baseTarget, black);
 		if (vpOwnedSwapchain)
 		{
 			if (vpOwnedClearLoggedGeneration != vpOwnedSwapchainGeneration)
@@ -17632,6 +17636,11 @@ struct LibplaceboVideoRenderer::Impl
 					static_cast<unsigned long long>(vpOwnedSwapchainGeneration));
 			}
 		}
+        if (lastOutputPassMatte != int(outputPassMatte)) {
+            lastOutputPassMatte = int(outputPassMatte);
+            DebugLog::Log("VP output matte: source=%llu clear=%s",sourceSequence,
+                outputPassMatte ? "output_pass" : "explicit");
+        }
 		const struct pl_color_repr returnedRepr = baseTarget.repr;
 		const struct pl_color_space returnedColor = baseTarget.color;
 		LibplaceboRenderParameters::ApplyDisplayBitDepth(

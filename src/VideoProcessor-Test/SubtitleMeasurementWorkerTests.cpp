@@ -3735,6 +3735,94 @@ public:
         } else release.store(true,std::memory_order_release);
         Assert::IsTrue(started);
     }
+    TEST_METHOD(BacklogRetirementPreservesExactSharedLocalGlyphsForReconstructionOnly) {
+        using F=CurrentExtractionFixture;
+        for(bool upper:{true,false}) {
+            auto f=std::make_unique<F>(upper,2);
+            auto previous=f->Measure(442);
+            auto scan=f->Measure(444);
+            Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(scan));
+            Assert::IsTrue(upper?scan.glyphLocalTop:scan.glyphLocalBottom);
+            const auto before=scan.continuityGeneration;
+            // The already accepted native planes were published at 440. The
+            // worker measured 444 before 443 was retired from the queue.
+            scan.sharedPicture.identity=f->frame.Key(440).identity;
+            scan.subtitleArProof.accepted=true;
+            scan.text.cleanupEstimate=scan.text.bounds;
+            auto key=f->frame.Key(444);
+            key.sharedPicture=scan.sharedPicture;
+            std::atomic_uint scans{0};
+            auto worker=std::make_unique<SubtitleMeasurementWorker>();
+            worker->Submit(key,[scan,&scans](SubtitleMeasurementSampler&,const SubtitleBarTrackingReference&){
+                ++scans;
+                return scan;
+            });
+            SubtitleBoxObservation ready;
+            Assert::IsTrue(WaitForRead(*worker,key,ready));
+            auto tracker=std::make_unique<SubtitleBoxPresentation>();
+            Assert::IsTrue(tracker->Consume(F::Preview(previous),250,1000./24).detected);
+            const auto prior=tracker->AcceptedTemplateIdentity();
+            Assert::IsTrue(prior.acceptedSequence==442 && tracker->AcceptedTemplateContinuity()==before);
+            auto current=key;
+            current.sharedPicture.identity=prior;
+            ++current.continuityGeneration;
+            auto read=[&](const SubtitleBoxObservation& request) {
+                return worker->TryRead(request,ready,true,nullptr,nullptr,1,before);
+            };
+            Assert::IsFalse(worker->TryRead(current,ready,true));
+            Assert::IsFalse(worker->TryRead(current,ready,false,nullptr,nullptr,1,before));
+            Assert::IsFalse(worker->TryRead(current,ready,true,nullptr,nullptr,0,before));
+            Assert::IsFalse(worker->TryRead(current,ready,true,nullptr,nullptr,1,before-1));
+            auto wrong=current; ++wrong.continuityGeneration; Assert::IsFalse(read(wrong));
+            wrong=current; ++wrong.identity.sourceFrameNumber; Assert::IsFalse(read(wrong));
+            wrong=current; ++wrong.identity.captureTimestamp; Assert::IsFalse(read(wrong));
+            wrong=current; ++wrong.identity.analysisDomainKey; Assert::IsFalse(read(wrong));
+            wrong=current; ++wrong.analysisStride; Assert::IsFalse(read(wrong));
+            wrong=current; ++wrong.policyGeneration; Assert::IsFalse(read(wrong));
+            wrong=current; ++wrong.sharedPicture.bounds.top; Assert::IsFalse(read(wrong));
+            wrong=current; wrong.discontinuity=true; Assert::IsFalse(read(wrong));
+            Assert::IsTrue(read(current));
+            Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(ready));
+            Assert::IsTrue(ready.ink==scan.ink && ready.identity.acceptedSequence==444);
+            Assert::IsFalse(ready.subtitleArProof.accepted || ready.barAuthority ||
+                ready.workerContinuation || ready.workerBacking || ready.preparedTracking ||
+                ready.continuityEvidence || ready.text.held || ready.text.cleanupEstimate.Valid());
+            auto preview=F::Preview(ready);
+            const auto text=tracker->Consume(preview,250,1000./24,&prior,true);
+            Assert::IsTrue(text.detected && !text.held);
+            SubtitleCutPastePresentation cutter;
+            SubtitleLayoutAnchor anchor;
+            Assert::IsTrue(F::Compose(cutter,anchor,text,preview).valid);
+            Assert::IsTrue(worker->TryRead(key,ready));
+            Assert::IsTrue(ready.continuityGeneration==before && ready.subtitleArProof.accepted);
+            Assert::IsTrue(scans.load()==1);
+        }
+    }
+    TEST_METHOD(BacklogRetirementRejectsUnavailableOrUnverifiedSharedGlyphs) {
+        auto f=std::make_unique<CurrentExtractionFixture>(true,2);
+        const auto original=f->Measure(444);
+        const auto key=f->frame.Key(444);
+        auto current=key;
+        ++current.continuityGeneration;
+        auto reject=[&](const SubtitleBoxObservation& scan) {
+            auto worker=std::make_unique<SubtitleMeasurementWorker>();
+            worker->Submit(key,[scan](SubtitleMeasurementSampler&,const SubtitleBarTrackingReference&){
+                return scan;
+            });
+            SubtitleBoxObservation ready;
+            Assert::IsTrue(WaitForRead(*worker,key,ready));
+            Assert::IsFalse(worker->TryRead(current,ready,true,nullptr,nullptr,1,key.continuityGeneration));
+        };
+        auto scan=original;scan.text.detected=false;reject(scan);
+        scan=original;scan.text.held=true;reject(scan);
+        scan=original;scan.text.workLimit=true;reject(scan);
+        scan=original;scan.pendingRefresh=true;reject(scan);
+        scan=original;scan.analysisRefresh=true;reject(scan);
+        scan=original;scan.barTrackingAuthority=true;reject(scan);
+        scan=original;++scan.glyphSupportIdentity.acceptedSequence;reject(scan);
+        scan=original;++scan.glyphSupportContinuity;reject(scan);
+        scan=original;scan.ink.reset();reject(scan);
+    }
     TEST_METHOD(BacklogTokenReusesOnlyCompletedExactCurrentGlyphAndNativeBars) {
         SubtitleMeasurementWorker worker;
         auto oldKey=WorkerKey(51,0xA11CE);
