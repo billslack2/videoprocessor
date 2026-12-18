@@ -68,24 +68,13 @@ namespace Tests
         TEST_METHOD(EarlyWatchFollowsSelectedOutputAcrossPrimaryAndSecondaryLayouts)
         {
             using Watch = FullscreenEdgeWatch;
-            ObservedVideoDelayV1 s{};
-            s.chain = s.monitor = 1;
-            s.screen = 1;
-            s.counts.fresh = true;
-            s.mode = 3;
-            const auto eligible = [&]() { return Watch::Eligible(true, true, L"EPSON PJ", L"Epson PJ", &s); };
-            Assert::IsTrue(eligible());
-            Assert::IsFalse(Watch::Eligible(true, true, L"EPSON PJ", L"LG", &s));
-            Assert::IsFalse(Watch::Eligible(true, true, L"", L"", &s));
-            Assert::IsFalse(Watch::Eligible(false, true, L"EPSON PJ", L"EPSON PJ", &s));
-            Assert::IsFalse(Watch::Eligible(true, false, L"EPSON PJ", L"EPSON PJ", &s));
-            Assert::IsFalse(Watch::Eligible(true, true, L"EPSON PJ", L"EPSON PJ", nullptr));
-            s.mode = 4; Assert::IsFalse(eligible());
-            s.mode = 3; s.counts.error = true; Assert::IsFalse(eligible());
-            s.counts.error = false; s.counts.fresh = false; Assert::IsFalse(eligible());
-            s.counts.fresh = true; s.screen = 0; Assert::IsFalse(eligible());
-            s.screen = 1; s.monitor = 0; Assert::IsFalse(eligible());
-            s.monitor = 2; Assert::IsTrue(eligible());
+            Assert::IsTrue(Watch::Eligible(true, true, L"EPSON PJ", L"Epson PJ", true));
+            Assert::IsFalse(Watch::Eligible(true, true, L"EPSON PJ", L"LG", true));
+            Assert::IsFalse(Watch::Eligible(true, true, L"", L"", true));
+            Assert::IsFalse(Watch::Eligible(true, true, L"EPSON PJ", nullptr, true));
+            Assert::IsFalse(Watch::Eligible(false, true, L"EPSON PJ", L"EPSON PJ", true));
+            Assert::IsFalse(Watch::Eligible(true, false, L"EPSON PJ", L"EPSON PJ", true));
+            Assert::IsFalse(Watch::Eligible(true, true, L"EPSON PJ", L"EPSON PJ", false));
             Assert::IsTrue(Watch::TaskbarClass(L"Shell_TrayWnd"));
             Assert::IsTrue(Watch::TaskbarClass(L"Shell_SecondaryTrayWnd"));
             Assert::IsFalse(Watch::TaskbarClass(L"Shell_TrayWnd_Overlay"));
@@ -98,6 +87,20 @@ namespace Tests
                 Assert::IsFalse(FullscreenFlipRecovery::RetractedEdge(monitor,
                     {left, 2120, left+3840, 2160}, away));
             }
+        }
+
+        TEST_METHOD(EarlyWatchRequiresAdvancingCaptureEvenWithNoDisplayObserver)
+        {
+            FullscreenEdgeWatch::Progress progress;
+            Assert::IsFalse(progress.Advanced(111));
+            Assert::IsTrue(progress.Advanced(112));
+            Assert::IsFalse(progress.Advanced(112));
+            Assert::IsFalse(progress.Advanced(112));
+            Assert::IsFalse(progress.Advanced(1));
+            Assert::IsTrue(progress.Advanced(2));
+            Assert::IsFalse(progress.Advanced(0));
+            Assert::IsFalse(progress.Advanced(140));
+            Assert::IsTrue(progress.Advanced(141));
         }
 
         TEST_METHOD(EarlyWatchInspectsOnlyARaisedTrayAndExpiresOnStalePlayback)

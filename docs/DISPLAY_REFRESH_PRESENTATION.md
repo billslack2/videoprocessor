@@ -605,8 +605,9 @@ detection and window ordering to Windows. VP skips explicit shell registration
 and taskbar recovery. Queue delay settings still apply independently.
 
 With Prefer Independent Flip, VP registers its fullscreen window with the
-Windows shell. During confirmed Independent Flip on the named fullscreen
-display, a UI timer checks whether the retracted taskbar has moved above VP.
+Windows shell. After VP presents live video on the named fullscreen display,
+a UI timer checks whether the retracted taskbar has moved above VP.
+Advancing capture renews the check even if the display observer times out.
 This works with the primary or a secondary taskbar. VP checks the window stack
 and can raise its own topmost host without taking focus, moving it, resizing
 it or restarting playback. The watch stops on display changes, loss of playback

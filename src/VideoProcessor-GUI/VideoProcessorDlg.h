@@ -937,6 +937,7 @@ protected:
 	OsdDisplayRate m_osdDisplayRate;
 	FullscreenFlipRecovery m_fullscreenFlipRecovery;
 	FullscreenEdgeWatch m_fullscreenEdgeWatch;
+	FullscreenEdgeWatch::Progress m_fullscreenEdgeProgress;
 	void StopFullscreenEdgeWatch();
 	void CheckFullscreenEdge(ULONGLONG now);
 	ULONGLONG m_lastCadenceIntervalLogTick = 0;

@@ -90,21 +90,34 @@ private:
     bool composed=false, pending=false;
 };
 
-// This UI-only watch is armed by a fresh observation of direct presentation
-// on the explicitly selected output. It does not poll the renderer.
+// Renew from live HDMI progress, independently of the optional display
+// observer. Never poll the renderer from the fast UI timer.
 class FullscreenEdgeWatch
 {
 public:
     static constexpr UINT IntervalMs = 15;
 
     static bool Eligible(bool playing, bool preferred, const wchar_t* selected,
-        const wchar_t* actual, const ObservedVideoDelayV1* sample)
+        const wchar_t* actual, bool presented)
     {
-        return playing && preferred && selected && *selected && actual &&
-            _wcsicmp(selected, actual) == 0 && sample && sample->chain &&
-            sample->monitor && sample->counts.fresh && !sample->counts.error &&
-            sample->screen > 0 && sample->mode == 3;
+        return playing && preferred && presented && selected && *selected && actual &&
+            _wcsicmp(selected, actual) == 0;
     }
+
+    // Keep the sample across a timer expiry so a stalled counter cannot
+    // repeatedly re-arm the watch. A restarted counter must advance again.
+    class Progress
+    {
+    public:
+        bool Advanced(uint64_t frames)
+        {
+            const bool advanced = previous != 0 && frames > previous;
+            previous = frames;
+            return advanced;
+        }
+    private:
+        uint64_t previous = 0;
+    };
 
     static bool TaskbarClass(const wchar_t* name)
     {

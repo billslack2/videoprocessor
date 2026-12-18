@@ -17225,11 +17225,15 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 	const bool watchOutput = FullscreenEdgeWatch::Eligible(fullscreenPlayback,
 		m_fullscreenFlipRecovery.Preferred(), m_fullscreenMonitorName.GetString(),
 		activeTargetRefreshRate > 0.0 ? m_osdTargetName.monitorFriendlyDeviceName : nullptr,
-		observedDisplay ? &driftSample : nullptr);
-	if (watchOutput) {
-		const auto monitor = reinterpret_cast<HMONITOR>(driftSample.monitor);
-		const HWND bar = FindPlaybackTaskbar(monitor);
-		if (!bar || ::MonitorFromWindow(displayWindow, MONITOR_DEFAULTTONULL) != monitor) {
+		fullscreenPlayback && !resetCounters && m_captureDevice && driftRenderer->HasPresentedLiveFrame());
+	const uint64_t frames = watchOutput ? m_captureDevice->VideoFrameCapturedCount() : 0;
+	const bool advanced = m_fullscreenEdgeProgress.Advanced(frames);
+	if (!watchOutput) {
+		StopFullscreenEdgeWatch();
+	} else if (advanced) {
+		const auto monitor = ::MonitorFromWindow(displayWindow, MONITOR_DEFAULTTONULL);
+		const HWND bar = monitor ? FindPlaybackTaskbar(monitor) : nullptr;
+		if (!bar) {
 			StopFullscreenEdgeWatch();
 		} else {
 			const bool start = !m_fullscreenEdgeWatch.Host();
@@ -17243,8 +17247,6 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 					StopFullscreenEdgeWatch();
 			}
 		}
-	} else {
-		StopFullscreenEdgeWatch();
 	}
 	const auto flipAction = m_fullscreenFlipRecovery.Observe(
 		fullscreenPlayback && observedDisplay ? &driftSample : nullptr, flipTick);
