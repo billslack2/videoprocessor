@@ -232,7 +232,15 @@ public:
         // millisecond threshold assumes a particular driver or display queue.
         if (!base) {
             if (!ctx.allowLearning) {
-                learn = 0;
+                // Submission jitter can move the Present-to-screen lead just
+                // below the startup band even at constant capture-to-screen
+                // age. Skip that reading without erasing recent good samples.
+                // No ineligible reading votes, seeds or completes the target.
+                const bool sameDelay = learn && !learningExtra && f.mode==3 &&
+                    i.queueDepth==reserve && f.screen-learningStart<s.frequency &&
+                    f.leadMs>=2*period && f.leadMs<2.25*period &&
+                    std::abs(f.totalMs-mean)<=0.05*period;
+                if (!sameDelay) learn=0;
                 return d;
             }
             // A late startup can settle with a genuine extra source.

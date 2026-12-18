@@ -633,6 +633,36 @@ TEST_CLASS(SceneCutCorrectionTests)
         }
     };
 public:
+    TEST_METHOD(EpsonStableDelayLearnsAcrossShortLeadJitterButNeverCountsExcludedFrames) {
+        Feed f;
+        StartupFlipRecovery startup;
+        f.SetRate(24000.0/1001);
+        f.i.queueDepth=f.i.desiredQueueDepth=3;
+        const auto observe=[&](double lead,double age) {
+            f.s.frame.leadMs=lead;
+            f.s.frame.totalMs=age;
+            f.ctx.allowLearning=startup.AllowsLearning(0,f.s.frame,f.i.displayRateHz,3);
+            Assert::IsTrue(f.Step(age,true).action==AlphaCadenceAction::None);
+        };
+        observe(94.275,232.157);
+        Assert::IsTrue(f.policy.Learning()==1);
+        observe(93.213,274.160); // actual change in delay
+        Assert::IsTrue(f.policy.Learning()==0);
+        observe(94.275,232.157);
+        for(int n=0;n<30;++n) observe(92.642,232.164);
+        Assert::IsTrue(!f.policy.Baseline() && !f.policy.Learning());
+        // Epson report sequence at 23.976 Hz, straddling 93.844 ms.
+        unsigned accepted=0;
+        for(double lead:{92.642,94.275,94.471,94.312,93.213,94.546,93.984,94.439,
+                         93.118,94.620,93.442,94.645,94.172,92.624,93.263,95.105}) {
+            observe(lead,232.19);
+            if (lead>93.844) ++accepted;
+            Assert::IsTrue(f.policy.Learning()==accepted);
+            Assert::IsTrue((f.policy.Baseline()>0)==(accepted==10));
+        }
+        Assert::IsTrue(std::abs(f.policy.Baseline()-232.19)<0.001);
+        f.Hold(120,232.19,true);
+    }
     TEST_METHOD(EpsonMissedCutAndViewportRefreshDoNotLoseTwoFrameRecovery) {
         for (bool ready:{false,true}) {
             Feed f;
