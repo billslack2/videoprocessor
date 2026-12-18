@@ -100,8 +100,10 @@ inline DisplayDelay MeasureDelay(const OutputIntent& i, int64_t screen, int64_t 
 struct FlipHistory {
     DisplayDelay last{};
     double reference=0, hz=0;
-    int64_t referenceAt=0, returned=0;
-    void Record(DisplayDelay& f, double rate, int64_t ticks) {
+    int64_t referenceAt=0, returned=0, directSince=0;
+    size_t directReserve=0;
+    double directMs=0;
+    void Record(DisplayDelay& f, double rate, int64_t ticks, size_t reserve) {
         if (!f.screen || !f.source || ticks<=0) return;
         if (!last.screen || f.screen<=last.screen || f.screen-last.screen>ticks ||
             f.source<=last.source || !PresentationConfig::MatchedSourceRate(hz,rate) ||
@@ -114,12 +116,30 @@ struct FlipHistory {
                 f.independentReturn=returned;
                 if (referenceAt && returned>=referenceAt && returned-referenceAt<=10*ticks)
                     f.priorIndependentMs=reference;
-            } else if (f.reserve && !f.needsReprime && f.stableSince>0 &&
-                       f.screen-f.stableSince>=ticks/2 && f.callbackToScreenMs>0) {
-                referenceAt=f.screen;
-                reference=f.totalMs;
+            }
+            // A short but steady presentation lead (e.g. 90 ms at 24 Hz)
+            // is a valid before/after reference even when the absolute
+            // startup delay classification is inconclusive. Keep the two
+            // policies independent and require consecutive at-target sources.
+            const double lead=f.leadMs*rate/1000.0;
+            const double age=f.totalMs*rate/1000.0-reserve;
+            if (!reserve || lead<1.5 || lead>3.4 || age<1.75 || age>4.25) {
+                directSince=0;
+            } else {
+                if (!directSince || reserve!=directReserve || f.source!=last.source+1 ||
+                    std::abs(directMs-f.totalMs)*rate>250 ||
+                    std::abs((f.screen-last.screen)*rate/ticks-1.0)>0.30) {
+                    directSince=f.screen;
+                    directReserve=reserve;
+                    directMs=f.totalMs;
+                }
+                if (f.screen-directSince>=ticks/2 && (!returned || f.screen-returned>ticks)) {
+                    referenceAt=f.screen;
+                    reference=f.totalMs;
+                }
             }
         } else {
+            directSince=0;
             returned=0;
             if (f.mode!=4) referenceAt=0;
         }
@@ -387,7 +407,7 @@ class Meter
         if (i.settledReserve && continuous && !switched)
             TrackReserve(next, delay, i, frequency);
         if (next.screen) next.displayWaitMs=headroom.LastDisplayWaitMs();
-        if (i.perRefresh && !i.repeat) flipHistory.Record(next,i.hz,frequency);
+        if (i.perRefresh && !i.repeat) flipHistory.Record(next,i.hz,frequency,i.settledReserve);
         else flipHistory={};
         delay = next;
         if (delay.screen) delay.flipChange = flipChange;

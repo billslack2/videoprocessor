@@ -496,8 +496,10 @@ public:
         const double delta=(f.totalMs-referenceMs)*scale;
         const bool stepped=referenceMs>0 && delta>=0.65 && delta<=2.35;
         const bool normal=StartupFlipRecovery::DelayBand(f,hz,o.reserve)==1 && !stepped;
-        drawPressure=stepped && f.displayWaitMs*scale>=0.25 && f.displayWaitMs*scale<=1.0 &&
-            f.reserve==o.reserve && f.callbackToDequeueMs>0 && f.callbackToScreenMs>0;
+        // TrackReserve's callback fields only exist inside the normal
+        // startup band. Use this source's confirmed wait plus the current
+        // submission's callback age even when the excess exceeds that band.
+        drawPressure=stepped && f.displayWaitMs*scale>=0.25 && f.displayWaitMs*scale<=1.0;
         // At 24 Hz the Epson can have only 2.32 periods of presentation
         // lead. An extra queued source then fits below the in-flight delay
         // threshold. Require both a real surplus and a full callback period.

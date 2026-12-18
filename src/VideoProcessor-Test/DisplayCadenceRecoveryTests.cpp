@@ -741,17 +741,17 @@ namespace Tests
                 TransitionFeed a;
                 a.i.captureHz=a.i.displayHz=24;
                 PassiveDisplayStatistics::FlipHistory history;
-                a.Observe(3,4,174,117.326,296.409);
-                a.f.reserve=4; a.f.stableSince=a.f.screen-800000;
-                a.f.callbackToScreenMs=290.757; a.f.callbackToDequeueMs=167.040;
-                history.Record(a.f,24,1000000);
+                for (int n=0;n<16;++n) {
+                    a.Observe(3,4,174,117.326,296.409);
+                    history.Record(a.f,24,1000000,4);
+                }
                 a.Observe(4,4,207.9,206.353,421.390);
-                history.Record(a.f,24,1000000);
+                history.Record(a.f,24,1000000,0);
                 a.i.now+=730000;
                 a.i.source+=17;
                 a.Observe(3,4,208.7,124.346,338.075);
                 if (kind==2) ++a.f.revision;
-                history.Record(a.f,24,1000000);
+                history.Record(a.f,24,1000000,4);
                 if (kind==2) {
                     Assert::IsTrue(!a.f.independentReturn && !a.f.priorIndependentMs);
                     continue;
@@ -780,6 +780,37 @@ namespace Tests
                     }
                     Assert::IsTrue(a.transition.Retired()==1 && !a.transition.Active());
                 }
+            }
+        }
+
+        TEST_METHOD(FilmReturnRetainsShortLeadWithoutStartupCallbackFields) {
+            // 23:26:04, 23:26:05 and 23:26:08, VP_24. Both direct
+            // measurements were outside the absolute startup band.
+            for (int kind=0;kind<4;++kind) {
+                TransitionFeed a;
+                a.i.captureHz=a.i.displayHz=24;
+                PassiveDisplayStatistics::FlipHistory history;
+                for (int n=0;n<16;++n) {
+                    a.Observe(3,4,180,90.499,269.968);
+                    history.Record(a.f,24,1000000,kind==1 ? 0 : 4);
+                }
+                a.Observe(4,4,181.7,207.561,394.972);
+                history.Record(a.f,24,1000000,0);
+                a.i.now+=730000;
+                a.i.source+=17;
+                a.Observe(3,4,226.47,124.235,353.355);
+                history.Record(a.f,24,1000000,4);
+                Assert::AreEqual(kind==1 ? 0.0 : 269.968,a.f.priorIndependentMs,0.001);
+                bool ready=false;
+                for (int n=0;n<60;++n) {
+                    a.f.displayWaitMs=kind==2 ? 0.0 : 34.833;
+                    a.Observe(3,4,kind==3 ? 173.0 : 226.47,121.144,353.368);
+                    if (a.CanTrim(5,184.5,a.transition.ConfirmedDrawWait(a.i.source))) {
+                        ready=true;
+                        break;
+                    }
+                }
+                Assert::IsTrue(ready==(kind==0));
             }
         }
 
