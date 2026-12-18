@@ -9,6 +9,7 @@
 #include <SubtitleCueContinuation.h>
 #include <vprenderer/SubtitleAspectRetention.h>
 #include <vprenderer/SubtitleBarRecovery.h>
+#include <vprenderer/AlphaQueuePolicy.h>
 #include <future>
 #include <memory>
 #include <atomic>
@@ -7148,6 +7149,71 @@ TEST_METHOD(ConfirmedExtensionOutsideCurrentCaptureIsNotPublishedAsNarrowCue) {
         const auto rejected=EvaluateSymmetricVerticalBarHypothesis(expandedSource,expandedRaw,true);
         Assert::IsTrue(rejected.classification!=ActivePictureClassification::BAR_CROP_TRUSTED ||
             rejected.trustedBounds.bottom>=330,L"connected picture must not become an inferred subtitle bar");
+    }
+    TEST_METHOD(ReconstructionWindowMatchesEnabledPreviewThroughOnsetLossAndReset) {
+        struct Entry { bool cadenceRepeat; size_t index; };
+        for (bool top : {false,true}) {
+            std::array<SubtitleBoxResult,13> reference{};
+            // Measure the normal AR preview first, then require exactly the
+            // same outputs from the independent zero-lookahead window.
+            for (size_t depth : {size_t{3},size_t{0}}) {
+                SubtitleBoxPresentation tracker;
+                for (size_t head=1;head<=12;++head) {
+                    const std::array<Entry,5> queue{{{false,head},{true,head},
+                        {false,head+1},{false,head+2},{false,head+3}}};
+                    const auto picture=AlphaQueuePolicy::SelectActivePicturePreview(queue,depth,8);
+                    auto frames=std::make_unique<std::array<SubtitleBoxObservation,4>>();
+                    std::array<ActivePictureFrameIdentity,4> owned;
+                    size_t count=0;
+                    const auto add=[&](const Entry& entry) {
+                        Assert::IsTrue(count<owned.size() && entry.index==head+count);
+                        auto& f=(*frames)[count];
+                        f=NearCardThreeRows(entry.index,top);
+                        f.policyGeneration=entry.index<7 ? 11 : 12;
+                        f.continuityGeneration=21;
+                        if (entry.index==1 || entry.index==6 || entry.index==12) {
+                            f.text={};
+                            auto empty=std::make_shared<SubtitleInkSnapshot>(*f.ink);
+                            std::fill(empty->rawInk.begin(),empty->rawInk.end(),0);
+                            std::fill(empty->ownedInk.begin(),empty->ownedInk.end(),0);
+                            f.ink=empty;
+                        }
+                        if (entry.index==4) f.analyzed=false;
+                        owned[count++]=f.identity;
+                    };
+                    for(auto index:picture.indices) add(queue[index]);
+                    AlphaQueuePolicy::VisitReconstructionWindow(queue,depth,add);
+                    Assert::IsTrue(count==4 && picture.effectiveFutureFrames==depth);
+                    const auto preview=SubtitleBoxLookahead::ResolveOwnedWindow(
+                        frames->data(),owned.data(),count,head<7?11:12,21);
+                    if (head==4) {
+                        Assert::IsFalse(preview.available,L"Missing current work cannot borrow the next source");
+                        continue;
+                    }
+                    Assert::IsTrue(preview.available && preview.current.identity.acceptedSequence==head);
+                    if (head==6) Assert::IsFalse(preview.futureAvailable,L"New profile cannot vote for old profile");
+                    const auto accepted=tracker.Consume(preview);
+                    if (head==1 || head==6 || head==12)
+                        Assert::IsFalse(accepted.detected);
+                    if (head==2) {
+                        // Source 4 is unfinished. Only the anchor and nearest
+                        // row have proof on this unbounded synthetic card.
+                        Assert::AreEqual(1u,preview.followingCount);
+                        Assert::AreEqual(2,accepted.lineCount);
+                    }
+                    if (head==7 || head==8)
+                        Assert::IsTrue(accepted.detected && accepted.lineCount==3);
+                    if (depth) reference[head]=accepted;
+                    else {
+                        const auto& expected=reference[head];
+                        Assert::IsTrue(expected.detected==accepted.detected && expected.cue==accepted.cue &&
+                            expected.held==accepted.held && expected.lineCount==accepted.lineCount &&
+                            expected.bounds.left==accepted.bounds.left && expected.bounds.right==accepted.bounds.right &&
+                            expected.bounds.top==accepted.bounds.top && expected.bounds.bottom==accepted.bounds.bottom);
+                    }
+                }
+            }
+        }
     }
     TEST_METHOD(OwnedSubtitleWindowAcquiresAllThreeRowsFromItsOwnReadyEvidence) {
         for(bool top:{false,true}) {

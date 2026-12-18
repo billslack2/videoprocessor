@@ -64,6 +64,32 @@ namespace Tests
             Assert::IsFalse(Recovery::RetractedEdge(output,{2560,2158,3200,2198},away));
             Assert::IsFalse(Recovery::RetractedEdge(output,{0,1438,2560,1478},away));
         }
+        TEST_METHOD(WindowsManagedDisablesFlipRecoveryAndForgetsPendingAttempts)
+        {
+            FullscreenFlipRecovery r;
+            using A=FullscreenFlipRecovery::Action;
+            ObservedVideoDelayV1 s{};
+            s.chain=s.monitor=1;
+            s.counts.fresh=true;
+            s.mode=4;
+            s.screen=1;
+            Assert::IsTrue(r.Preferred());
+            Assert::IsTrue(r.Observe(&s,1000)==A::None);
+            ++s.screen;
+            Assert::IsTrue(r.Observe(&s,2001)==A::Inspect);
+            r.Attempted(2001);
+            r.SetPreferred(false);
+            for (int n=3; n<20; ++n) {
+                ++s.screen;
+                Assert::IsTrue(r.Observe(&s,n*1000)==A::None);
+            }
+            r.SetPreferred(true);
+            ++s.screen;
+            Assert::IsTrue(r.Observe(&s,20000)==A::None);
+            ++s.screen;
+            Assert::IsTrue(r.Observe(&s,21001)==A::Inspect);
+        }
+
         TEST_METHOD(ComposedFlipNeedsFreshDistinctSamplesAndObservedRecovery)
         {
             FullscreenFlipRecovery r;

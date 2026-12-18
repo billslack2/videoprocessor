@@ -53,17 +53,17 @@ public:
         unsigned baselineCount = 0;
 
     public:
-        void Surface(const Output& o, int w, int h, int64_t now, int64_t ticks)
+        void Surface(const Output& o, int w, int h, int64_t now, int64_t ticks, bool enabled = true)
         {
-            if (!o.chain || !o.monitor || w <= 0 || h <= 0) return;
+            if (!enabled || !o.chain || !o.monitor || w <= 0 || h <= 0) return;
             if (chain && (chain != o.chain || monitor != o.monitor || width != w || height != h))
                 Begin("surface_change",now,ticks);
             chain=o.chain; monitor=o.monitor; width=w; height=h;
         }
 
-        void Flip(int64_t at, int64_t ticks)
+        void Flip(int64_t at, int64_t ticks, bool enabled = true)
         {
-            if (at > first && at > closed) Begin("flip_change",at,ticks);
+            if (enabled && at > first && at > closed) Begin("flip_change",at,ticks);
         }
 
         void Begin(const char* why, int64_t now, int64_t ticks)
@@ -74,18 +74,24 @@ public:
             ClearEvidence();
         }
 
-        bool Active(uint64_t input, int64_t now, int64_t ticks, bool enabled)
+        bool Active(uint64_t input, int64_t now, int64_t ticks, bool startupEnabled)
         {
             if (input > signal) {
                 signal = input;
                 baselineSource = 0;
                 baselineCount = 0;
+                // A new signal invalidates checks from the previous input.
+                // A later flip or surface change can still open its own check.
+                if (!startupEnabled) {
+                    Complete(now);
+                    return false;
+                }
                 Begin("signal_start",now,ticks);
                 startupRepairs = 0;
                 signalUntil = now + 5 * ticks;
             }
             if (input != signal || !first) return false;
-            if (!enabled || ticks <= 0 || frequency != ticks || now < first ||
+            if (ticks <= 0 || frequency != ticks || now < first ||
                 (now >= signalUntil && now - first >= ticks))
                 Complete(now);
             return first != 0;

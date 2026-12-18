@@ -274,6 +274,11 @@ progressive, source-driven D3D11 output. Native planes, packed RGB, temporal
 output, unsupported dimensions and invalid DV tunnel pictures retain their
 current paths. Valid DV still requires its own source metadata.
 
+For asynchronous planar uploads the conversion worker can prepare the
+current draw and the next two sources if they are already queued. Larger
+conversion windows retain their configured depth. This adds no queue
+entries, startup delay or wait for a future source.
+
 The renderer snapshots the first two available converted source references
 without waiting for the queue mutex. It can issue a ready copy for the head
 before waiting for DXGI capacity, then offer the successor to one worker.
@@ -436,12 +441,35 @@ or missing mode can prevent a switch. Check the Surface and Resolution rows
 in the OSD. A GPU scaling line means the desktop and signal sizes differ.
 The Auto and Advanced policies retain their existing behavior.
 
-### Optimize startup delay
+### Delay settings per queue profile
 
-Queue's **Optimize startup delay** setting (`[general] optimize_startup_delay`)
-defaults to true across profiles. It controls the one-time check for an
-additional refresh in Windows. It leaves the configured source reserve,
-presentation depth and audio settings alone.
+The VP Renderer has two independent checkboxes on **Queue**. Both default
+to checked. Changing the first queue leaves other profiles alone. An older
+file with an explicit `[general] optimize_startup_delay` supplies the fallback
+for both settings until the selected queue supplies its own value. Applying a
+change restarts VP Renderer. The audio settings, configured source reserve,
+presentation depth and scene correction settings stay unchanged.
+
+- **Optimize startup and resync delay** (`optimize_startup_delay`) checks
+  for excess delay during initial playback and after HDMI reacquisition.
+- **Correct delay after presentation changes** (`correct_presentation_delay`)
+  checks for excess delay after a surface or flip transition, preview restore
+  or a recovered late presentation slot. If desktop interruptions keep
+  triggering recovery skips, clear this box to keep startup optimization
+  while accepting that an extra frame of delay may remain during playback.
+
+For example, this profile keeps only the startup and HDMI checks enabled.
+
+```ini
+[queue.Film]
+optimize_startup_delay: true
+correct_presentation_delay: false
+```
+
+Neither option disables ordinary overflow or stall recovery. The log records
+both effective values under `VP delay policy`.
+
+#### Startup and HDMI resync
 
 On the first eligible submission at the live warm-up boundary, a source
 reserve still above target can reopen the normal bounded settlement check
@@ -481,17 +509,19 @@ swapchain. Only a measured improvement in both presentation and total delay
 counts as verified. A missing spare or inconclusive result ends the check.
 Look for `VP startup flip` in the log.
 
-Independent of this setting, a successful timeout fallback in matched
-progressive worker playback accounts for one late DXGI signal inside the
-existing wait budget. If that wait also times out, VP does not chain another
-repayment. This applies at film and higher rates. The next valid slot on that chain or a
-measured return from Composed Flip to Independent Flip on the same output
-can reopen the bounded reserve check.
+#### Presentation changes
+
+A successful timeout fallback in matched progressive worker playback
+accounts for one late DXGI signal inside the existing wait budget, even
+when correction is disabled. If that wait also times out, VP ends the check.
+With presentation correction enabled, the next valid slot on that chain
+or a measured return to Independent Flip can reopen the bounded reserve
+check at film and higher rates.
 The transition alone cannot retire a source. Existing backpressure,
 continuity, age and conversion checks still apply, and any skipped sources
 are counted as recovery drops.
 
-### Optional scene correction and delay actions
+### Optional scene correction
 
 `[general] scene_detect` defaults to false. When enabled, VP loads the
 scene-enabled renderer and observer at construction. The ordinary renderer
@@ -533,13 +563,26 @@ A drop, repeat, queue step, mode change or break in observation continuity
 starts a new window. This estimate neither schedules corrections nor predicts
 the time of the next cut. It cannot measure the projector's internal latency.
 
-Windows selects the flip mode. If fullscreen VP remains in Composed Flip,
+### Fullscreen presentation
+
+Windows selects the actual flip mode. Under **Display**, each output display
+profile has a `fullscreen_presentation` setting. Choose **Prefer Independent
+Flip** (default, `prefer_independent`) or **Windows managed** (`windows_managed`).
+This preference
+does not change VSync or swap effect. Windows managed leaves fullscreen
+detection and window ordering to Windows. VP skips explicit shell registration
+and taskbar recovery. Queue delay settings still apply independently.
+
+With Prefer Independent Flip, VP registers its active fullscreen window
+with the Windows shell. If fullscreen VP remains in Composed Flip,
 the UI checks whether the only overlap above its topmost window is a thin
 edge of a retracted Windows taskbar. It can raise the fullscreen window
 without activation, resizing or restarting playback. It leaves the taskbar
 alone while the pointer is on the edge or another window covers the video.
 After two attempts it stops until the presentation changes. The observer
 confirms a return to Independent Flip, even with the OSD hidden.
+
+### Delay actions
 
 An action subscribed to `renderer.delay_ready` can read `${video_delay_ms}`.
 VP requires at least three distinct stable observations across 1.5 seconds

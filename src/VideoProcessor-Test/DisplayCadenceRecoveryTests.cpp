@@ -729,6 +729,24 @@ namespace Tests
                 }
             }
         }
+        TEST_METHOD(QueueDelayChecksAreIndependentAcrossSignalsAndPresentationChanges)
+        {
+            for (bool startup : {false,true}) for (bool presentation : {false,true}) {
+                Feed a;
+                Policy::EarlyReserve s;
+                const auto o = a.i.output;
+                s.Surface(o,2560,1440,1000,1000,presentation);
+                Assert::IsTrue(s.Active(1,1000,1000,startup) == startup);
+                Assert::IsFalse(s.Active(1,6200,1000,startup));
+                s.Surface(o,3840,2160,7000,1000,presentation);
+                Assert::IsTrue(s.Active(1,7100,1000,startup) == presentation);
+                Assert::IsFalse(s.Active(1,8100,1000,startup));
+                s.Flip(9000,1000,presentation);
+                Assert::IsTrue(s.Active(1,9100,1000,startup) == presentation);
+                Assert::IsTrue(s.Active(2,9200,1000,startup) == startup);
+                Assert::IsTrue(s.Active(2,9300,1000,startup) == startup);
+            }
+        }
         TEST_METHOD(SurfaceAndFlipTransitionsOpenOneShortCheckWithoutSceneOrQueueReset)
         {
             Feed a;

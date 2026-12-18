@@ -30,7 +30,7 @@ public:
     void Create(HMONITOR hmon, HWND parentWindow, bool physicalCoordinates = false);
     void CreateWindowedFullscreen(HMONITOR hmon, HWND parentWindow, bool physicalCoordinates = false);
 
-    void RegisterWithShell(bool directShow, bool windowedFullscreen);
+    void SetShellFullscreen(bool preferred, bool directShow, bool windowedFullscreen);
 
     // Get the window handler
     HWND GetHWND() const { return m_hwnd; }

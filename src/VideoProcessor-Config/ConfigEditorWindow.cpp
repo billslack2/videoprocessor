@@ -5721,6 +5721,15 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             "VP Renderer only. With matching progressive input and display rates, repeat the last "
             "processed image when needed. With different rates, video follows the source. "
             "Smooth Motion controls blending separately. Apply restarts VP Renderer."));
+        auto* fullscreen = addChoice(QStringLiteral("Fullscreen presentation"),
+            QStringLiteral("fullscreen_presentation"),
+            { QStringLiteral("prefer_independent"), QStringLiteral("windows_managed") }, false);
+        fullscreen->setItemText(0, QStringLiteral("Prefer Independent Flip"));
+        fullscreen->setItemText(1, QStringLiteral("Windows managed"));
+        fullscreen->setToolTip(QStringLiteral(
+            "VP Renderer only. Prefer Independent Flip registers fullscreen with Windows and can raise VP "
+            "above a retracted taskbar. Windows managed skips both actions. Windows chooses the actual "
+            "presentation mode. Queue profiles control delay correction separately."));
         form->addRow(QStringLiteral("Presentation"), everyRefresh);
         form->addRow(QString(), helpLabel(QStringLiteral(
             "Select the resolution and refresh rate VP requests during playback.")));
@@ -6239,6 +6248,17 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             0, 8, QStringLiteral("frames"));
         addInteger(QStringLiteral("Presentation queue depth"), QStringLiteral("presentation_queue_depth"),
             1, PresentationConfig::MaximumDepth, QStringLiteral("frames"));
+        auto* startup = addBoolean(QStringLiteral("Optimize startup and resync delay"),
+            QStringLiteral("optimize_startup_delay"));
+        startup->setToolTip(QStringLiteral(
+            "VP Renderer only. Check for extra delay after startup or HDMI resync. "
+            "VP may skip a queued frame when it confirms excess delay. Audio settings stay unchanged."));
+        auto* presentation = addBoolean(QStringLiteral("Correct delay after presentation changes"),
+            QStringLiteral("correct_presentation_delay"));
+        presentation->setToolTip(QStringLiteral(
+            "VP Renderer only. Check for excess delay after a display or flip change, preview restore "
+            "or a late presentation slot. VP may skip queued frames to restore the target delay. "
+            "Scene correction and normal backlog recovery remain separate."));
     }
     else if (sectionPrefix == QStringLiteral("vprenderer.color"))
     {
@@ -7906,17 +7926,6 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
     }
     else if(sectionPrefix==QStringLiteral("vprenderer.motion"))detailLayout->insertWidget(2,profileFields);
     else detailLayout->addWidget(profileFields);
-    if (sectionPrefix == QStringLiteral("queue"))
-    {
-        auto* optimizeStartupDelay = bindCheckField(QStringLiteral("Optimize startup delay (all profiles)"),
-            QStringLiteral("general"), QStringLiteral("optimize_startup_delay"), true);
-        optimizeStartupDelay->setToolTip(QStringLiteral(
-            "VP Renderer only. Applies to all queue profiles. After startup or signal recovery, "
-            "VP can check once for an extra available presentation slot without restarting video. "
-            "Requires matched progressive rates, Independent Flip and presentation depth 3. "
-            "Audio settings stay unchanged."));
-        detailLayout->addWidget(optimizeStartupDelay);
-    }
     detailLayout->addStretch();
 
     auto loadDetails = [this, state, fields, legacyPresetCompatibility, selectedTitle, name, shortcut, cycleShortcut, rule, ruleField, useRule, remove, up, down, list, sdrGammaEnabled, sdrGammaStatus, desiredSdrGamma, sdrGammaInherit,
@@ -8043,6 +8052,8 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         const bool preservePresetDefaults = legacyPresetCompatibility();
         auto fallback = [this, sectionPrefix, section, preservePresetDefaults](const QString& key) -> QString
         {
+            if (sectionPrefix == QStringLiteral("output_display") && key == QStringLiteral("fullscreen_presentation"))
+                return QStringLiteral("prefer_independent");
             if (sectionPrefix == QStringLiteral("vprenderer.zoom") && key == QStringLiteral("ar_oscillation_protection_seconds"))
                 return QString::number(RendererProfileConfig::DEFAULT_AR_OSCILLATION_PROTECTION_MS / 1000.0);
             if (sectionPrefix == QStringLiteral("vprenderer.color"))
@@ -8062,6 +8073,8 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             }
             if (sectionPrefix == QStringLiteral("queue"))
             {
+                if (key == QStringLiteral("optimize_startup_delay") || key == QStringLiteral("correct_presentation_delay"))
+                    return value(QStringLiteral("general"), QStringLiteral("optimize_startup_delay"), QStringLiteral("true"));
                 if (key == QStringLiteral("presentation_queue_depth"))
                     return value(QStringLiteral("general"), key, QString::number(PresentationConfig::DefaultDepth));
                 if (key == QStringLiteral("queue_size")) return QStringLiteral("32");
@@ -8237,9 +8250,13 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                 (field.key == QStringLiteral("output_diagnostics") ||
                  field.key == QStringLiteral("diagnostic_disable_shader_cache"));
             const bool defaultOnlyField = defaultOnlyRendererField;
+            const bool ownDefault = (sectionPrefix == QStringLiteral("queue") &&
+                (field.key == QStringLiteral("optimize_startup_delay") || field.key == QStringLiteral("correct_presentation_delay"))) ||
+                (sectionPrefix == QStringLiteral("output_display") && field.key == QStringLiteral("fullscreen_presentation"));
+            const bool useDefault = defaultProfile || ownDefault;
             QString configured = raw;
 			if (!requiresExplicitValue && configured.isEmpty() && list->count() > 0)
-                configured = defaultProfile ? fallback(field.key) :
+                configured = useDefault ? fallback(field.key) :
                     profileValue(list->item(0)->data(Qt::UserRole).toString(), field.key);
 			if (!requiresExplicitValue && configured.isEmpty())
 				configured = fallback(field.key);
@@ -8262,7 +8279,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                 return choice;
             };
             if (field.kind == Field::Choice) configured = concreteChoice(configured);
-            QString resetChoice = defaultProfile ? fallback(field.key) :
+            QString resetChoice = useDefault ? fallback(field.key) :
                 profileValue(list->item(0)->data(Qt::UserRole).toString(), field.key);
             if (resetChoice.isEmpty()) resetChoice = fallback(field.key);
             field.widget->setProperty("resetValue", concreteChoice(resetChoice));
@@ -8288,7 +8305,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
 			}
 			field.widget->setProperty("effectiveValue", configured);
 			field.widget->setProperty("inherited",
-				!requiresExplicitValue && raw.isEmpty() && !defaultProfile);
+				!requiresExplicitValue && raw.isEmpty() && !useDefault);
 			if (requiresExplicitValue && raw.isEmpty())
 				field.widget->setToolTip(QStringLiteral(
 					"An explicit value is required for this setting."));
@@ -8299,7 +8316,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                 QStringList tooltipParts;
                 const QString settingHelp=field.widget->property("settingHelp").toString().trimmed();
                 if(!settingHelp.isEmpty())tooltipParts.push_back(settingHelp);
-                if(raw.isEmpty())tooltipParts.push_back(defaultProfile ?
+                if(raw.isEmpty() && !ownDefault)tooltipParts.push_back(defaultProfile ?
                     QStringLiteral("Using the built-in default. Editing creates an explicit setting.") :
                     QStringLiteral("Inherited from the default profile. Editing creates an override."));
                 field.widget->setToolTip(tooltipParts.join(u'\n'));

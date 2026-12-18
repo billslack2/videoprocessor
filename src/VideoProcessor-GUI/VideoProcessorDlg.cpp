@@ -11405,7 +11405,8 @@ void CVideoProcessorDlg::FullScreenVideoWindowConstruct()
 		monitorInfo.rcMonitor.left, monitorInfo.rcMonitor.top,
 		monitorInfo.rcMonitor.right, monitorInfo.rcMonitor.bottom,
 		rectAfter.left, rectAfter.top, rectAfter.right, rectAfter.bottom);
-	m_fullScreenVideoWindow->RegisterWithShell(m_activeRendererIsDirectShow, m_windowedFullScreenMode);
+	m_fullScreenVideoWindow->SetShellFullscreen(m_fullscreenFlipRecovery.Preferred(),
+		m_activeRendererIsDirectShow, m_windowedFullScreenMode);
     // Arm immediate-on-reveal focus, then one-second retries for ten attempts.
     // Display-change placement uses a separate timer and cannot restart retries.
 	m_fullscreenActivation.Arm(GetTickCount64());
@@ -12786,6 +12787,15 @@ void CVideoProcessorDlg::ApplyUnifiedProfileSnapshot(
 		return;
 	PublishActiveProfileStatus();
 	PublishProfileChangeOverlay(snapshot);
+
+    if (m_fullscreenFlipRecovery.Preferred() != snapshot->preferIndependentFlip)
+    {
+        m_fullscreenFlipRecovery.SetPreferred(snapshot->preferIndependentFlip);
+        if (m_fullScreenVideoWindow)
+            m_fullScreenVideoWindow->SetShellFullscreen(snapshot->preferIndependentFlip,
+                m_activeRendererIsDirectShow, m_windowedFullScreenMode);
+        DebugLog::Log("VP fullscreen preference: prefer_independent=%d", int(snapshot->preferIndependentFlip));
+    }
 
     if (!snapshot->outputDisplayMonitor.empty())
     {

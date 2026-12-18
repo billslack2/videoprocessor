@@ -157,6 +157,18 @@ namespace VideoProcessorTest
             document.SetKnown("general","optimize_startup_delay","invalid");
             Assert::IsFalse(ConfigEditorCore::ValidateCandidate(document,error));
             document.SetKnown("general","optimize_startup_delay","false");
+            for (const char* key : {"optimize_startup_delay","correct_presentation_delay"}) {
+                document.SetKnown("queue.Normal",key,"unknown");
+                Assert::IsFalse(ConfigEditorCore::ValidateCandidate(document,error));
+                document.SetKnown("queue.Normal",key,"true");
+                using ConfigurationApplyPolicy::Action;
+                Assert::AreEqual(int(Action::RestartRenderer),int(ConfigurationApplyPolicy::ClassifyChange({"queue.Normal",key},false)));
+                Assert::AreEqual(int(Action::SaveOnly),int(ConfigurationApplyPolicy::ClassifyChange({"queue.Normal",key},true)));
+            }
+            document.SetKnown("output_display.Default","monitor","auto");
+            document.SetKnown("output_display.Default","fullscreen_presentation","invalid");
+            Assert::IsFalse(ConfigEditorCore::ValidateCandidate(document,error));
+            document.SetKnown("output_display.Default","fullscreen_presentation","windows_managed");
             Assert::IsTrue(ConfigEditorCore::ValidateCandidate(document,error),error.c_str());
             ConfigEditorCore::SaveResult saved;
             Assert::IsTrue(ConfigEditorCore::SaveSafely(document,saved,error),error.c_str());
@@ -168,6 +180,9 @@ namespace VideoProcessorTest
             Assert::IsTrue(ReadBytes(path).find("# presentation comment")!=std::string::npos);
             using ConfigurationApplyPolicy::Action;
             Assert::AreEqual(std::string("false"),reopened.Get("general","optimize_startup_delay"));
+            Assert::AreEqual(std::string("true"),reopened.Get("queue.Normal","optimize_startup_delay"));
+            Assert::AreEqual(std::string("true"),reopened.Get("queue.Normal","correct_presentation_delay"));
+            Assert::AreEqual(std::string("windows_managed"),reopened.Get("output_display.Default","fullscreen_presentation"));
             Assert::AreEqual(int(Action::RestartRenderer),int(ConfigurationApplyPolicy::ClassifyChange({"general","optimize_startup_delay"},false)));
             Assert::AreEqual(int(Action::SaveOnly),int(ConfigurationApplyPolicy::ClassifyChange({"general","optimize_startup_delay"},true)));
             Assert::AreEqual(int(Action::RestartRenderer),int(ConfigurationApplyPolicy::ClassifyChange({"general","presentation_queue_depth"},false)));

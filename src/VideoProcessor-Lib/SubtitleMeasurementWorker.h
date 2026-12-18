@@ -567,10 +567,66 @@ private:
     bool m_capturedDiagnostic=false;
 };
 
+// A caption can obscure native bar probes on alternate high-rate inputs.
+// A strict proof only schedules fresh work. The normal detector still needs
+// adjacent trusted observations, each from its own pixels.
+struct SubtitleAcquisitionWindow {
+    ActivePictureFrameIdentity first;
+    uint64_t policy=0, continuity=0;
+    static constexpr uint64_t Length=ActivePictureTransitionModel::INITIAL_CONFIRMATIONS+
+        SubtitleBoxLookahead::MaxFrames;
+
+    bool SameContext(const ActivePictureFrameIdentity& id,uint64_t p,uint64_t c) const {
+        return first.acceptedSequence && first.analysisDomainKey &&
+            first.transportGeneration==id.transportGeneration && first.sourceFormatGeneration==id.sourceFormatGeneration &&
+            first.analysisDomainKey==id.analysisDomainKey && first.viewportGeneration==id.viewportGeneration &&
+            first.rendererGeneration==id.rendererGeneration && policy==p && continuity==c;
+    }
+
+    void Observe(const ActivePictureFrameIdentity& id,uint64_t p,uint64_t c) {
+        if (!id.acceptedSequence || !id.analysisDomainKey) return;
+        // Allow at most six extra jobs in 12 inputs, then at least 12 inputs
+        // at normal cadence. A fresh proof is required to start another window.
+        if (SameContext(id,p,c) && (id.acceptedSequence<=first.acceptedSequence ||
+            id.acceptedSequence-first.acceptedSequence<=2*Length)) return;
+        first=id;policy=p;continuity=c;
+    }
+
+    bool NeedsScan(const SubtitleBoxObservation& key) const {
+        const auto& id=key.identity;
+        return key.cadenceSkipped && key.analysisStride==2 && !key.discontinuity &&
+            SameContext(id,key.policyGeneration,key.continuityGeneration) &&
+            id.acceptedSequence>first.acceptedSequence && id.acceptedSequence-first.acceptedSequence<=Length &&
+            id.captureTimestamp>first.captureTimestamp && id.sourceFrameNumber>first.sourceFrameNumber &&
+            key.sharedPicture.required && !key.sharedPicture.inspectionCandidate.valid &&
+            !key.sharedPicture.AvailableFor(id,key.width,key.height);
+    }
+};
+
+// Metadata only. One request for the first pending future DV conversion
+// in the existing Reconstruction window. Never retain transport pixels.
+struct SubtitleConversionRequest {
+    ActivePictureFrameIdentity identity;
+    SubtitlePictureAuthority picture;
+    SubtitleBarTrackingReference prior;
+    uint64_t policy=0, continuity=0;
+    int nearBar=0, optimization=0;
+    SubtitleScriptHint script=SubtitleScriptHint::Latin;
+    bool everyFrame=false;
+    SubtitleAcquisitionWindow acquisition;
+
+    bool Matches(const ActivePictureFrameIdentity& source, uint64_t viewport,
+        uint64_t currentPolicy, uint64_t currentContinuity) const {
+        return identity.acceptedSequence && SameActivePictureFrameIdentity(identity,source) &&
+            identity.viewportGeneration==viewport && policy==currentPolicy && continuity==currentContinuity;
+    }
+};
+
 // Bounded CPU-only work. Jobs own their source storage; rendering never waits
 // for a scan or consumes a result for another source frame or policy epoch.
 class SubtitleMeasurementWorker {
 public:
+    enum class Admission { Normal, SpareCapacity };
     struct Diagnostics {
         // Completed-job cohort totals, not CPU time or exact wall-window utilization.
         // Detect duration is nested in Analyze, which is nested in job elapsed.
@@ -791,7 +847,7 @@ public:
     }
     void SubmitPrepared(const SubtitleBoxObservation& key,const PreparedAnalysisFrame& prepared,
         const SubtitleBarTrackingReference& prior,double fps,const ActivePictureEvidence& nativeEvidence,
-        bool preparePublishedCaption) {
+        bool preparePublishedCaption, Admission admission=Admission::Normal) {
         if(!prepared.IsValid() || prepared.domainKey!=key.identity.analysisDomainKey)return;
         Submit(key,[this,prepared,key,prior,fps,nativeEvidence,preparePublishedCaption](
             SubtitleMeasurementSampler& scanner,const SubtitleBarTrackingReference& previous) {
@@ -805,9 +861,9 @@ public:
                         m_early[slot].swap(proof);
                     }
                 });
-        });
+        }, admission);
     }
-    void Submit(const SubtitleBoxObservation& key,Work work) {
+    void Submit(const SubtitleBoxObservation& key,Work work,Admission admission=Admission::Normal) {
         LifecycleEvents<2> events;
         auto requestKey=key;
         // QueueSubtitleMeasurement submits only valid prepared sources. Mark
@@ -817,7 +873,11 @@ public:
             requestKey.sharedPicture.required &&
             !requestKey.sharedPicture.AvailableFor(
                 requestKey.identity,requestKey.width,requestKey.height);
-        std::lock_guard<std::mutex> lock(m_mutex);
+        std::unique_lock<std::mutex> lock(m_mutex,std::defer_lock);
+        if(admission==Admission::SpareCapacity) {
+            // Conversion must never wait, start a thread or evict a queued scan.
+            if(!lock.try_lock() || m_stopping || !m_thread.joinable() || m_pending.size()>=PendingCapacity)return;
+        } else lock.lock();
         if(m_stopping) {
             events.Add(requestKey,"reject","stopping");
             return;

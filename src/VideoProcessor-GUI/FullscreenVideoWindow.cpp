@@ -215,9 +215,12 @@ void FullscreenVideoWindow::Create(HMONITOR hmon, HWND parentWindow, bool physic
 }
 
 
-void FullscreenVideoWindow::RegisterWithShell(bool directShow, bool windowedFullscreen)
+void FullscreenVideoWindow::SetShellFullscreen(bool preferred, bool directShow, bool windowedFullscreen)
 {
-    m_shellRegistration.Attach(m_hwnd, directShow, windowedFullscreen, MarkShellFullscreen);
+    if (preferred)
+        m_shellRegistration.Attach(m_hwnd, directShow, windowedFullscreen, MarkShellFullscreen);
+    else
+        m_shellRegistration.Detach(MarkShellFullscreen);
 }
 
 void FullscreenVideoWindow::OnClose()

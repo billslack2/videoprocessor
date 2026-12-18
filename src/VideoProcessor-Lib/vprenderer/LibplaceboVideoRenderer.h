@@ -246,11 +246,13 @@ private:
     bool WaitForDisplaySlot(std::unique_lock<std::mutex>& renderGuard, uint64_t sourceGeneration,
         CaptureHandoff* handoff = nullptr, TransferSnapshot* retry = nullptr);
 	void ConversionLoop();
+	size_t ConversionWindowLocked() const;
 	bool HasConversionWorkLocked() const;
 	std::shared_ptr<QueuedFrame::ConvertedPayload> AcquireConversionPayload();
 	void StopInternal(const std::function<void()>& drainAfterGraphStop);
-    void PrimeSubtitleMeasurements(const std::vector<QueuedFrame>& frames,
-        uint64_t policyGeneration, uint64_t continuityGeneration);
+    template<class Frames>
+    void PrimeSubtitleMeasurements(const Frames& frames,
+        uint64_t policyGeneration, uint64_t continuityGeneration, bool reconstructionOnly=false);
     void PrimePictureProofMeasurements(const std::vector<QueuedFrame>& frames,
         uint64_t policyGeneration, uint64_t continuityGeneration);
     void PrimeActivePictureMeasurements(const std::vector<QueuedFrame>& frames,

@@ -412,6 +412,48 @@ namespace Tests
 			}
 		}
 
+        TEST_METHOD(ReconstructionUsesOnlyBufferedRealSourcesWithoutArLookahead)
+        {
+            struct Frame { bool cadenceRepeat; size_t source; };
+            std::deque<Frame> queue;
+            std::vector<size_t> seen;
+            const auto visit = [&](const Frame& f) { seen.push_back(f.source); };
+            AlphaQueuePolicy::VisitReconstructionWindow(queue,0,visit);
+            Assert::IsTrue(seen.empty());
+            queue.push_back({false,100});
+            AlphaQueuePolicy::VisitReconstructionWindow(queue,0,visit);
+            Assert::IsTrue(seen == std::vector<size_t>{100});
+            seen.clear();
+            queue.insert(queue.end(),{{true,100},{false,101},{true,101},{false,102},{false,103},{false,104}});
+            AlphaQueuePolicy::VisitReconstructionWindow(queue,0,visit);
+            Assert::IsTrue((seen == std::vector<size_t>{100,101,102,103}));
+            Assert::IsTrue(AlphaQueuePolicy::SelectActivePicturePreview(queue,0,8).indices.empty());
+            Assert::IsTrue(queue.size()==7 && queue.front().source==100 && queue.back().source==104);
+            seen.clear();
+            queue.front().cadenceRepeat=true;
+            AlphaQueuePolicy::VisitReconstructionWindow(queue,0,visit);
+            Assert::IsTrue(seen.empty());
+        }
+
+        TEST_METHOD(EnabledArPreviewAlwaysRemainsTheOnlySubtitleWindow)
+        {
+            struct Frame { bool cadenceRepeat; size_t source; };
+            std::deque<Frame> queue;
+            for (size_t i=0;i<15;++i) {
+                queue.push_back({i%3==1,100+i});
+                for (size_t depth=1;depth<=8;++depth) {
+                    const auto ar=AlphaQueuePolicy::SelectActivePicturePreview(queue,depth,8);
+                    size_t separate=0;
+                    AlphaQueuePolicy::VisitReconstructionWindow(queue,depth,[&](const Frame&){++separate;});
+                    Assert::IsTrue(separate==0);
+                    std::vector<size_t> expected;
+                    for (size_t j=0;j<queue.size() && expected.size()<=depth;++j)
+                        if (!queue[j].cadenceRepeat) expected.push_back(j);
+                    Assert::IsTrue(ar.indices==expected);
+                }
+            }
+        }
+
 		TEST_METHOD(PreviewClampsWorkWithoutHidingLargerPhysicalQueue)
 		{
 			struct Frame { bool cadenceRepeat = false; };
@@ -1043,6 +1085,23 @@ namespace Tests
 					Assert::AreEqual(9u-(tick%20==4?1u:0u),static_cast<unsigned>(input.size()+output.size()));
 				}
 				Assert::IsFalse(CanDequeuePrepared(input.size(),9,true,true,true,false,true));
+			}
+		}
+
+		TEST_METHOD(PlanarConversionPreparesTheNextHandoffOnlyFromAvailableFrames)
+		{
+			using namespace AlphaQueuePolicy;
+			for (size_t depth : {0u, 1u, 2u, 3u, 4u, 9u}) {
+				const auto target = NormalizeDesiredDepth(depth);
+				for (size_t queued = 0; queued <= 12; ++queued) {
+					const auto ordinary = (std::min)(queued, target);
+					Assert::AreEqual(ordinary, ConversionPreparationDepth(queued, depth, false));
+					const auto prepared = ConversionPreparationDepth(queued, depth, true);
+					Assert::IsTrue(prepared <= queued && prepared >= ordinary);
+					if (queued >= 3) Assert::IsTrue(prepared - 1 >= 2);
+					if (target >= 3) Assert::AreEqual(ordinary, prepared);
+					else Assert::IsTrue(prepared <= 3);
+				}
 			}
 		}
 

@@ -3160,6 +3160,164 @@ public:
         Assert::AreEqual(1u,calls.load());
     }
 
+    TEST_METHOD(ColdCaptionScansAreBoundedAndNeverCrossPictureContext) {
+        const auto key=[](uint64_t n) {
+            auto k=WorkerKey(n,0xA11CE);
+            k.sharedPicture.required=true;
+            k.sharedPicture.identity=k.identity;
+            k.analysisStride=2;k.cadenceSkipped=n%2==0;
+            return k;
+        };
+        const auto start=key(101);
+        SubtitleAcquisitionWindow w;
+        Assert::IsFalse(w.NeedsScan(key(102)));
+        w.Observe(start.identity,11,21);
+        const auto next=key(102);
+        Assert::IsTrue(w.NeedsScan(next));
+        Assert::IsFalse(w.NeedsScan(start));
+        auto k=next;k.discontinuity=true;Assert::IsFalse(w.NeedsScan(k));
+        k=next;k.analysisStride=1;Assert::IsFalse(w.NeedsScan(k));
+        k=next;k.identity.sourceFrameNumber=start.identity.sourceFrameNumber;Assert::IsFalse(w.NeedsScan(k));
+        k=next;k.identity.captureTimestamp=start.identity.captureTimestamp;Assert::IsFalse(w.NeedsScan(k));
+        k=next;++k.identity.transportGeneration;Assert::IsFalse(w.NeedsScan(k));
+        k=next;++k.identity.sourceFormatGeneration;Assert::IsFalse(w.NeedsScan(k));
+        k=next;++k.identity.viewportGeneration;Assert::IsFalse(w.NeedsScan(k));
+        k=next;++k.identity.rendererGeneration;Assert::IsFalse(w.NeedsScan(k));
+        k=next;++k.identity.analysisDomainKey;Assert::IsFalse(w.NeedsScan(k));
+        k=next;++k.policyGeneration;Assert::IsFalse(w.NeedsScan(k));
+        k=next;++k.continuityGeneration;Assert::IsFalse(w.NeedsScan(k));
+        k=next;k.sharedPicture.inspectionCandidate.valid=true;Assert::IsFalse(w.NeedsScan(k));
+        k=next;k.sharedPicture.bounds={0,48,640,312,640,360};Assert::IsFalse(w.NeedsScan(k));
+        unsigned extra=0;
+        for(uint64_t n=102;n<=125;++n) {
+            if(n%2)w.Observe(key(n).identity,11,21);
+            if(w.NeedsScan(key(n)))++extra;
+        }
+        Assert::AreEqual(6u,extra);
+        Assert::IsFalse(w.NeedsScan(key(126)));
+        w.Observe(key(127).identity,11,21);
+        Assert::IsTrue(w.NeedsScan(key(128)));
+        w={};Assert::IsFalse(w.NeedsScan(key(128)));
+    }
+
+    TEST_METHOD(PairedColdStartNeedsFourFreshNativeProofsBeforeUsingCaptionGeometry) {
+        char* path=nullptr;size_t length=0;
+        _dupenv_s(&path,&length,"VP_NATIVE_TWO_LINE_REPLAY");
+        const std::string root=path?path:"";std::free(path);
+        if(root.empty()){Logger::WriteMessage("Set VP_NATIVE_TWO_LINE_REPLAY to the two-line capture directory.");return;}
+        const double hz=60000./1001.;
+        const auto cadence=SubtitleAnalysisCadence(hz,false);
+        for(bool enable:{false,true}) {
+            SubtitleMeasurementSampler sampler;
+            ActivePictureTransitionModel model;
+            SubtitleAcquisitionWindow window;
+            ActivePictureBounds accepted{};
+            int published=0,extra=0;
+            // 489..496 are contiguous. The earlier capture is missing source 487.
+            for(int frame=4;frame<=11;++frame) {
+                std::vector<uint8_t> bytes;AnalysisLumaSource source;SubtitleBoxObservation k;
+                LoadCapturedSource(root+"/analysis-20261215-215046-41360-7",frame,bytes,source,k);
+                const auto& id=k.identity;
+                Assert::AreEqual(uint64_t(485+frame),id.acceptedSequence);
+                source.generation=id.transportGeneration;
+                k.sharedPicture.bounds=accepted;
+                k.analysisStride=cadence.stride;k.cadenceSkipped=!cadence.FullScan(id.acceptedSequence);
+                SubtitleBoxLookahead::BindNativeGeometryHint(k);
+                if(window.NeedsScan(k)){k.cadenceSkipped=false;++extra;}
+                auto evidence=ExtractActivePictureEvidence(source);
+                bool current=false;
+                if(!k.cadenceSkipped || accepted.rasterWidth) {
+                    const auto m=sampler.Measure(source,k,{},hz,evidence,true);
+                    if(accepted.rasterWidth) {
+                        Assert::IsTrue(SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(m));
+                        Assert::AreEqual(accepted.top,m.pictureTop);Assert::AreEqual(accepted.bottom,m.pictureBottom);
+                        continue;
+                    }
+                    current=m.subtitleArProof.IsCurrentFor(source,id,k.policyGeneration,k.continuityGeneration,k.scriptHint);
+                    Assert::IsTrue(current);
+                    evidence=SelectSubtitleAssistedPictureEvidence(source,evidence,id,m.subtitleArProof,
+                        k.policyGeneration,k.continuityGeneration,k.scriptHint,true);
+                }
+                const auto d=model.Observe(MakeActivePictureObservation(evidence,id.acceptedSequence,hz));
+                if(d.publish) {
+                    Assert::IsTrue(enable && d.stable && current);
+                    Assert::AreEqual(int(ActivePictureTransitionModel::INITIAL_CONFIRMATIONS),frame-3);
+                    accepted=d.bounds;window={};++published;
+                    Assert::AreEqual(254,accepted.top);Assert::AreEqual(1906,accepted.bottom);
+                } else if(enable && current)window.Observe(id,k.policyGeneration,k.continuityGeneration);
+            }
+            Assert::AreEqual(enable?1:0,published);
+            Assert::AreEqual(enable?2:0,extra);
+        }
+    }
+
+    TEST_METHOD(DeferredConversionRequiresTheRequestedSourceAndUnchangedContext) {
+        SubtitleConversionRequest request;
+        const auto id=Identity(19);
+        const auto matches=[&](const ActivePictureFrameIdentity& source) {
+            return request.Matches(source,id.viewportGeneration,11,21);
+        };
+        Assert::IsFalse(matches(id));
+        request.identity=id;request.policy=11;request.continuity=21;
+        Assert::IsTrue(matches(id));
+        Assert::IsFalse(matches(Identity(20)));
+        auto changed=id;++changed.sourceFormatGeneration;
+        Assert::IsFalse(matches(changed));
+        changed=id;++changed.transportGeneration;
+        Assert::IsFalse(matches(changed));
+        changed=id;++changed.rendererGeneration;
+        Assert::IsFalse(matches(changed));
+        changed=id;++changed.captureTimestamp;
+        Assert::IsFalse(matches(changed));
+        Assert::IsFalse(request.Matches(id,id.viewportGeneration+1,11,21));
+        Assert::IsFalse(request.Matches(id,id.viewportGeneration,12,21));
+        Assert::IsFalse(request.Matches(id,id.viewportGeneration,11,22));
+    }
+
+    TEST_METHOD(ConversionCannotStartAWorkerOrDisplacePendingMeasurements) {
+        using Admission=SubtitleMeasurementWorker::Admission;
+        std::atomic<bool> started{false},release{false};
+        SubtitleMeasurementWorker worker;
+        const auto submit=[&](uint64_t n, Admission admission) {
+            const auto key=WorkerKey(n,0xA11CE);
+            worker.Submit(key,[&,key](SubtitleMeasurementSampler&,const SubtitleBarTrackingReference&) {
+                if (key.identity.acceptedSequence==10) {
+                    started=true;
+                    const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+                    while (!release && std::chrono::steady_clock::now()<end)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                auto result=key;result.analyzed=true;return result;
+            },admission);
+        };
+        submit(11,Admission::SpareCapacity);
+        Assert::IsTrue(worker.TakeDiagnostics().submitted==0);
+        submit(10,Admission::Normal);
+        const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+        while (!started && std::chrono::steady_clock::now()<end)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        Assert::IsTrue(started.load());
+        // Let conversion submit to an existing worker, then offer the same
+        // source through the normal path. Only one scan should be queued.
+        submit(12,Admission::SpareCapacity);
+        Assert::IsTrue(worker.TakeDiagnostics().pending==1);
+        submit(12,Admission::Normal);
+        auto full=worker.TakeDiagnostics();
+        Assert::IsTrue(full.deduplicated==1);
+        for (size_t i=1;i<64;++i) {
+            submit(12+i,Admission::Normal);
+            const auto current=worker.TakeDiagnostics();
+            if (current.pending==full.pending) break;
+            full=current;
+        }
+        // A normal submission of 11 would evict the farthest future here.
+        submit(11,Admission::SpareCapacity);
+        const auto after=worker.TakeDiagnostics();
+        release=true;
+        Assert::IsTrue(full.pending>1 && full.pending<64);
+        Assert::IsTrue(after.pending==full.pending && after.submitted==0);
+    }
+
     TEST_METHOD(RepeatedExactReadsKeepOneImmutableReadyResultAndDeduplicateSubmission) {
         SubtitleMeasurementWorker worker;
         const auto key=WorkerKey(19,0xA11CE);

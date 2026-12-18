@@ -249,8 +249,10 @@ namespace ConfigurationApplyPolicy
 			NormalizeSection(change.section) == "command_line") &&
 			NormalizeSection(change.key) == "profile_change_display_seconds")
 			return Action::ApplyInterface;
-        // Frame latency and the swap-chain buffer count are construction settings.
-        if (NormalizeSection(change.key) == "presentation_queue_depth" &&
+        // Start with a fresh delay history when a queue policy changes.
+        if ((NormalizeSection(change.key) == "presentation_queue_depth" ||
+             NormalizeSection(change.key) == "optimize_startup_delay" ||
+             NormalizeSection(change.key) == "correct_presentation_delay") &&
             (HasPrefix(NormalizeSection(change.section), "queue") ||
              HasPrefix(NormalizeSection(change.section), "profiles.queue")))
             return directShowRendererActive ? Action::SaveOnly : Action::RestartRenderer;

@@ -9,8 +9,17 @@ class FullscreenFlipRecovery
 public:
     enum class Action { None, Inspect, Restored, Unconfirmed };
 
+    void SetPreferred(bool value)
+    {
+        if (preferred == value) return;
+        *this = {};
+        preferred = value;
+    }
+    bool Preferred() const { return preferred; }
+
     Action Observe(const ObservedVideoDelayV1* sample, uint64_t now)
     {
+        if (!preferred) return Action::None;
         if (!sample || !sample->counts.fresh || sample->counts.error ||
             !sample->chain || !sample->monitor || sample->screen<=0 ||
             (sample->mode!=3 && sample->mode!=4)) {
@@ -77,5 +86,6 @@ private:
     uint64_t generation=0, epoch=0, nextCheck=0, nextAttempt=0;
     int64_t screen=0;
     unsigned attempts=0;
+    bool preferred = true;
     bool composed=false, pending=false;
 };
