@@ -103,6 +103,28 @@ namespace Tests
             Assert::IsTrue(progress.Advanced(141));
         }
 
+        TEST_METHOD(EarlyWatchCoalescesOnlyCurrentDesktopReorders)
+        {
+            FullscreenEdgeWatch::ReorderNotice pending;
+            auto hook = reinterpret_cast<HWINEVENTHOOK>(UINT_PTR(5));
+            auto stale = reinterpret_cast<HWINEVENTHOOK>(UINT_PTR(6));
+            auto desk = reinterpret_cast<HWND>(UINT_PTR(7));
+            auto other = reinterpret_cast<HWND>(UINT_PTR(8));
+            Assert::IsFalse(pending.Queue(nullptr, hook, desk, desk, OBJID_CLIENT, 0));
+            Assert::IsFalse(pending.Queue(hook, stale, desk, desk, OBJID_CLIENT, 0));
+            Assert::IsFalse(pending.Queue(hook, hook, desk, other, OBJID_CLIENT, 0));
+            Assert::IsFalse(pending.Queue(hook, hook, desk, desk, OBJID_WINDOW, 0));
+            Assert::IsFalse(pending.Queue(hook, hook, desk, desk, OBJID_CLIENT, 1));
+            Assert::IsTrue(pending.Queue(hook, hook, desk, desk, OBJID_CLIENT, 0));
+            Assert::IsFalse(pending.Consume(stale));
+            Assert::IsFalse(pending.Queue(hook, hook, desk, desk, OBJID_CLIENT, 0));
+            Assert::IsTrue(pending.Consume(hook));
+            Assert::IsFalse(pending.Consume(hook));
+            Assert::IsTrue(pending.Queue(hook, hook, desk, desk, OBJID_CLIENT, 0));
+            pending = {};
+            Assert::IsFalse(pending.Consume(hook));
+        }
+
         TEST_METHOD(EarlyWatchInspectsOnlyARaisedTrayAndExpiresOnStalePlayback)
         {
             FullscreenEdgeWatch watch;

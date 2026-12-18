@@ -2104,6 +2104,7 @@ BEGIN_MESSAGE_MAP(CVideoProcessorDlg, CDialog)
 	ON_MESSAGE(WM_MESSAGE_RENDERER_RESTART_REQUIRED, &CVideoProcessorDlg::OnMessageRendererRestartRequired)
 	ON_MESSAGE(WM_MESSAGE_RENDERER_QUEUE_CONTRACT_CHANGED, &CVideoProcessorDlg::OnMessageRendererQueueContractChanged)
 	ON_MESSAGE(WM_MESSAGE_CONFIGURATION_RPC_REQUEST, &CVideoProcessorDlg::OnConfigurationRpcRequest)
+	ON_MESSAGE(WM_MESSAGE_FULLSCREEN_SHELL_REORDER, &CVideoProcessorDlg::OnFullscreenShellReorder)
 	ON_MESSAGE(WM_MODERN_OPERATOR_ACTION, &CVideoProcessorDlg::OnMessageModernOperatorAction)
 
 	// Command handlers (from accelerator)
@@ -16293,7 +16294,7 @@ namespace
 	}
 
 	void RecoverFullscreenStack(HWND host, HMONITOR monitor, FullscreenFlipRecovery& recovery,
-		ULONGLONG now, FullscreenEdgeWatch* watch = nullptr)
+		ULONGLONG now, FullscreenEdgeWatch* watch = nullptr, bool fromShell = false)
 	{
 		DisplayWindowGeometry::PhysicalCoordinates physical;
 		MONITORINFO info{sizeof(info)};
@@ -16321,21 +16322,67 @@ namespace
 		const BOOL raised = SetWindowPos(host, HWND_TOPMOST, 0, 0, 0, 0,
 			SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
 		DebugLog::Log(watch ?
-			"VP fullscreen edge intervention: retracted taskbar=%p host=%p raised=%d error=%lu" :
+			"VP fullscreen edge intervention: retracted taskbar=%p host=%p raised=%d error=%lu shell_event=%d" :
 			"VP fullscreen flip recovery: retracted taskbar=%p host=%p raised=%d error=%lu",
 			reinterpret_cast<void*>(stack.edge), reinterpret_cast<void*>(host),
-			raised ? 1 : 0, raised ? 0UL : GetLastError());
+			raised ? 1 : 0, raised ? 0UL : GetLastError(), fromShell ? 1 : 0);
 	}
+}
+
+namespace
+{
+	// Out-of-context callbacks run on the installing UI thread. Post to
+	// the dialog so no window move or renderer access occurs in a callback.
+	struct ShellReorderWatch
+	{
+		HWINEVENTHOOK hook = nullptr;
+		HWND dialog = nullptr, desktop = nullptr;
+		FullscreenEdgeWatch::ReorderNotice notice;
+	};
+	thread_local ShellReorderWatch shellOrder;
+
+	void CALLBACK OnShellOrder(HWINEVENTHOOK hook, DWORD, HWND window, LONG object,
+		LONG child, DWORD, DWORD)
+	{
+		if (shellOrder.notice.Queue(shellOrder.hook, hook, shellOrder.desktop, window, object, child) &&
+			!::PostMessageW(shellOrder.dialog, WM_MESSAGE_FULLSCREEN_SHELL_REORDER,
+				reinterpret_cast<WPARAM>(hook), 0))
+			shellOrder.notice.Consume(hook);
+	}
+
+	bool WatchShellOrder(HWND dialog, HWND bar)
+	{
+		DWORD pid = 0, barPid = 0;
+		const HWND shell = GetShellWindow();
+		if (!shell || !GetWindowThreadProcessId(shell, &pid) || !pid ||
+			!GetWindowThreadProcessId(bar, &barPid) || barPid != pid) return false;
+		shellOrder.dialog = dialog;
+		shellOrder.desktop = GetDesktopWindow();
+		shellOrder.hook = SetWinEventHook(EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER,
+			nullptr, OnShellOrder, pid, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+		return shellOrder.hook != nullptr;
+	}
+}
+
+LRESULT CVideoProcessorDlg::OnFullscreenShellReorder(WPARAM hook, LPARAM)
+{
+	if (shellOrder.dialog == GetSafeHwnd() &&
+		shellOrder.notice.Consume(reinterpret_cast<HWINEVENTHOOK>(hook)))
+		CheckFullscreenEdge(GetTickCount64(), true);
+	return 0;
 }
 
 void CVideoProcessorDlg::StopFullscreenEdgeWatch()
 {
 	if (!m_fullscreenEdgeWatch.Host()) return;
+	const auto hook = shellOrder.hook;
+	shellOrder = {};
+	if (hook) UnhookWinEvent(hook);
 	KillTimer(FULLSCREEN_EDGE_TIMER_ID);
 	m_fullscreenEdgeWatch = {};
 }
 
-void CVideoProcessorDlg::CheckFullscreenEdge(ULONGLONG now)
+void CVideoProcessorDlg::CheckFullscreenEdge(ULONGLONG now, bool fromShell)
 {
 	const HWND host = m_fullscreenEdgeWatch.Host();
 	if (!m_fullscreenEdgeWatch.Active(now) || !m_fullscreenFlipRecovery.Preferred() ||
@@ -16352,7 +16399,7 @@ void CVideoProcessorDlg::CheckFullscreenEdge(ULONGLONG now)
 	if (m_fullscreenEdgeWatch.Inspect(host, now,
 			[](HWND window) { return ::GetWindow(window, GW_HWNDPREV); })) {
 		RecoverFullscreenStack(host, m_fullscreenEdgeWatch.Monitor(), m_fullscreenFlipRecovery,
-			now, &m_fullscreenEdgeWatch);
+			now, &m_fullscreenEdgeWatch, fromShell);
 	}
 }
 
@@ -17236,14 +17283,18 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 		if (!bar) {
 			StopFullscreenEdgeWatch();
 		} else {
+			if (m_fullscreenEdgeWatch.Host() != displayWindow || m_fullscreenEdgeWatch.Taskbar() != bar ||
+				m_fullscreenEdgeWatch.Monitor() != monitor)
+				StopFullscreenEdgeWatch();
 			const bool start = !m_fullscreenEdgeWatch.Host();
 			m_fullscreenEdgeWatch.Arm(displayWindow, monitor, bar, flipTick);
 			if (start) {
-				if (SetTimer(FULLSCREEN_EDGE_TIMER_ID, FullscreenEdgeWatch::IntervalMs, nullptr))
-					DebugLog::Log("VP fullscreen edge watch: host=%p bar=%p output=%S",
+				if (SetTimer(FULLSCREEN_EDGE_TIMER_ID, FullscreenEdgeWatch::IntervalMs, nullptr)) {
+					const bool watching = WatchShellOrder(GetSafeHwnd(), bar);
+					DebugLog::Log("VP fullscreen edge watch: host=%p bar=%p output=%S shell_events=%d",
 						reinterpret_cast<void*>(displayWindow), reinterpret_cast<void*>(bar),
-						m_osdTargetName.monitorFriendlyDeviceName);
-				else
+						m_osdTargetName.monitorFriendlyDeviceName, watching ? 1 : 0);
+				} else
 					StopFullscreenEdgeWatch();
 			}
 		}

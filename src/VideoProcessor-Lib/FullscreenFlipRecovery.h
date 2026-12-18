@@ -97,6 +97,29 @@ class FullscreenEdgeWatch
 public:
     static constexpr UINT IntervalMs = 15;
 
+    // Explorer emits several events per Z-order change. Queue at most
+    // one UI inspection and reject stale messages after disarming.
+    class ReorderNotice
+    {
+    public:
+        bool Queue(HWINEVENTHOOK current, HWINEVENTHOOK eventHook, HWND desktop,
+                   HWND window, LONG object, LONG child)
+        {
+            if (!current || current != eventHook || !desktop || window != desktop ||
+                object != OBJID_CLIENT || child != 0 || queued) return false;
+            queued = current;
+            return true;
+        }
+        bool Consume(HWINEVENTHOOK hook)
+        {
+            if (!hook || queued != hook) return false;
+            queued = nullptr;
+            return true;
+        }
+    private:
+        HWINEVENTHOOK queued = nullptr;
+    };
+
     static bool Eligible(bool playing, bool preferred, const wchar_t* selected,
         const wchar_t* actual, bool presented)
     {
