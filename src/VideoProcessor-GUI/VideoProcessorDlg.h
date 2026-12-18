@@ -123,6 +123,7 @@ static_assert(WM_MESSAGE_RENDERER_ACTION_EVENT !=
 #define ANALYSIS_DIAGNOSTIC_STATUS_TIMER_ID 17
 #define PROFILE_ACTIVATION_TIMER_ID 18
 #define FULLSCREEN_ACTIVATION_TIMER_ID 20
+#define FULLSCREEN_EDGE_TIMER_ID 21
 #define CONFIGURATION_EDITOR_HOTKEY_ID 0x5650
 #define SHADER_RULE_REFRESH_INTERVAL_MS 25
 #define CONFIGURATION_LIVE_APPLY_INTERVAL_MS 250
@@ -935,6 +936,9 @@ protected:
 	CadenceIntervalEstimate m_cadenceIntervalEstimate;
 	OsdDisplayRate m_osdDisplayRate;
 	FullscreenFlipRecovery m_fullscreenFlipRecovery;
+	FullscreenEdgeWatch m_fullscreenEdgeWatch;
+	void StopFullscreenEdgeWatch();
+	void CheckFullscreenEdge(ULONGLONG now);
 	ULONGLONG m_lastCadenceIntervalLogTick = 0;
 	StatsData* m_lastStatsData = nullptr;
 	// Renderer telemetry getters are deliberately nonblocking. Retain their

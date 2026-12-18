@@ -11487,6 +11487,7 @@ void CVideoProcessorDlg::FullScreenVideoWindowDestroy()
 		KillTimer(FULLSCREEN_ACTIVATION_TIMER_ID);
 		m_fullscreenActivation.Cancel();
 	}
+	StopFullscreenEdgeWatch();
 	delete m_fullScreenVideoWindow;
 	m_fullScreenVideoWindow = nullptr;
 }
@@ -15180,6 +15181,7 @@ void CVideoProcessorDlg::OnSetFocus(CWnd* pOldWnd)
 
 void CVideoProcessorDlg::OnDisplayChange(UINT bitsPerPixel, int width, int height)
 {
+	StopFullscreenEdgeWatch();
 	m_osdTargetName = {};
 	if (m_wantToTerminate)
 	{
@@ -15315,6 +15317,7 @@ void CVideoProcessorDlg::OnClose()
 	m_desiredCaptureDevice = nullptr;
 	m_wantToTerminate = true;
 	m_configurationRpcServer.Stop();
+	StopFullscreenEdgeWatch();
 	KillTimer(FULLSCREEN_FOCUS_TIMER_ID);
 	KillTimer(FULLSCREEN_ACTIVATION_TIMER_ID);
 	m_fullscreenActivation.Cancel();
@@ -15407,6 +15410,10 @@ void CVideoProcessorDlg::OnSysCommand(UINT command, LPARAM lParam)
 
 void CVideoProcessorDlg::OnTimer(UINT_PTR nIDEvent)
 {
+	if (nIDEvent == FULLSCREEN_EDGE_TIMER_ID) {
+		CheckFullscreenEdge(GetTickCount64());
+		return;
+	}
     if (nIDEvent == UpdateLauncher::StartupTimer)
     { SetTimer(nIDEvent, 6 * 60 * 60 * 1000, nullptr); UpdateLauncher::Launch(true); return; }
 	const ULONGLONG uiNow = GetTickCount64();
@@ -16257,7 +16264,7 @@ namespace
 			GetWindowThreadProcessId(window, &pid);
 			wchar_t name[64]{};
 			if (pid != stack.shellPid || !GetClassNameW(window, name, _countof(name)) ||
-				(wcscmp(name, L"Shell_TrayWnd") && wcscmp(name, L"Shell_SecondaryTrayWnd")) ||
+				!FullscreenEdgeWatch::TaskbarClass(name) ||
 				!FullscreenFlipRecovery::RetractedEdge(stack.output, bounds, stack.cursor))
 				return FALSE;
 			stack.edge = window;
@@ -16265,11 +16272,30 @@ namespace
 		}
 	};
 
-	void RecoverFullscreenStack(HWND host, const ObservedVideoDelayV1& sample,
-		FullscreenFlipRecovery& recovery, ULONGLONG now)
+	// Cache the shell handle off the hot path. A retracted tray can extend
+	// almost entirely offscreen, so match the actual lip, not its centre.
+	HWND FindPlaybackTaskbar(HMONITOR monitor)
 	{
 		DisplayWindowGeometry::PhysicalCoordinates physical;
-		const auto monitor = reinterpret_cast<HMONITOR>(sample.monitor);
+		MONITORINFO info{sizeof(info)};
+		POINT cursor{};
+		if (!GetMonitorInfo(monitor, &info) || !GetCursorPos(&cursor)) return nullptr;
+		const wchar_t* name = (info.dwFlags & MONITORINFOF_PRIMARY) ?
+			L"Shell_TrayWnd" : L"Shell_SecondaryTrayWnd";
+		HWND bar = nullptr;
+		while ((bar = ::FindWindowExW(nullptr, bar, name, nullptr)) != nullptr) {
+			RECT rect{};
+			if (IsWindowVisible(bar) && GetWindowRect(bar, &rect) &&
+				FullscreenFlipRecovery::RetractedEdge(info.rcMonitor, rect, cursor))
+				return bar;
+		}
+		return nullptr;
+	}
+
+	void RecoverFullscreenStack(HWND host, HMONITOR monitor, FullscreenFlipRecovery& recovery,
+		ULONGLONG now, FullscreenEdgeWatch* watch = nullptr)
+	{
+		DisplayWindowGeometry::PhysicalCoordinates physical;
 		MONITORINFO info{sizeof(info)};
 		RECT bounds{};
 		POINT cursor{};
@@ -16284,17 +16310,49 @@ namespace
 			return;
 		FullscreenStack stack{host, bounds, cursor, shellPid};
 		EnumWindows(FullscreenStack::Visit, reinterpret_cast<LPARAM>(&stack));
-		if (!stack.reachedHost || !stack.edge || GetForegroundWindow() == stack.edge ||
+		if (!stack.reachedHost || !stack.edge || (watch && watch->Taskbar() != stack.edge) ||
+			GetForegroundWindow() == stack.edge ||
 			!GetWindowRect(stack.edge, &bounds) || !GetCursorPos(&cursor) ||
 			!FullscreenFlipRecovery::RetractedEdge(info.rcMonitor, bounds, cursor))
 			return;
 
-		recovery.Attempted(now);
+		if (watch) watch->Attempted(now);
+		else recovery.Attempted(now);
 		const BOOL raised = SetWindowPos(host, HWND_TOPMOST, 0, 0, 0, 0,
 			SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-		DebugLog::Log("VP fullscreen flip recovery: retracted taskbar=%p host=%p raised=%d error=%lu",
+		DebugLog::Log(watch ?
+			"VP fullscreen edge intervention: retracted taskbar=%p host=%p raised=%d error=%lu" :
+			"VP fullscreen flip recovery: retracted taskbar=%p host=%p raised=%d error=%lu",
 			reinterpret_cast<void*>(stack.edge), reinterpret_cast<void*>(host),
 			raised ? 1 : 0, raised ? 0UL : GetLastError());
+	}
+}
+
+void CVideoProcessorDlg::StopFullscreenEdgeWatch()
+{
+	if (!m_fullscreenEdgeWatch.Host()) return;
+	KillTimer(FULLSCREEN_EDGE_TIMER_ID);
+	m_fullscreenEdgeWatch = {};
+}
+
+void CVideoProcessorDlg::CheckFullscreenEdge(ULONGLONG now)
+{
+	const HWND host = m_fullscreenEdgeWatch.Host();
+	if (!m_fullscreenEdgeWatch.Active(now) || !m_fullscreenFlipRecovery.Preferred() ||
+		m_wantToTerminate || m_wantToRestartRenderer || m_wantToRestartCapture ||
+		m_activeRendererIsDirectShow || m_windowedFullScreenMode || m_fullscreenRetargetPending ||
+		!m_fullScreenVideoWindow || host != m_fullScreenVideoWindow->GetHWND() ||
+		m_rendererTargetHwnd != host || m_rendererState != RendererState::RENDERSTATE_RENDERING ||
+		m_captureDeviceState != CaptureDeviceState::CAPTUREDEVICESTATE_CAPTURING ||
+		m_cadenceInputLocked == InputLocked::NO || !m_captureDeviceVideoState ||
+		!m_captureDeviceVideoState->valid) {
+		StopFullscreenEdgeWatch();
+		return;
+	}
+	if (m_fullscreenEdgeWatch.Inspect(host, now,
+			[](HWND window) { return ::GetWindow(window, GW_HWNDPREV); })) {
+		RecoverFullscreenStack(host, m_fullscreenEdgeWatch.Monitor(), m_fullscreenFlipRecovery,
+			now, &m_fullscreenEdgeWatch);
 	}
 }
 
@@ -17164,10 +17222,35 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 			sampledDisplayTiming.refreshRateHz) : cadenceDisplayRate;
 	const double osdDisplayHz = presentMonHz > 0.0 ? presentMonHz : fallbackHz;
 	const auto flipTick = GetTickCount64();
+	const bool watchOutput = FullscreenEdgeWatch::Eligible(fullscreenPlayback,
+		m_fullscreenFlipRecovery.Preferred(), m_fullscreenMonitorName.GetString(),
+		activeTargetRefreshRate > 0.0 ? m_osdTargetName.monitorFriendlyDeviceName : nullptr,
+		observedDisplay ? &driftSample : nullptr);
+	if (watchOutput) {
+		const auto monitor = reinterpret_cast<HMONITOR>(driftSample.monitor);
+		const HWND bar = FindPlaybackTaskbar(monitor);
+		if (!bar || ::MonitorFromWindow(displayWindow, MONITOR_DEFAULTTONULL) != monitor) {
+			StopFullscreenEdgeWatch();
+		} else {
+			const bool start = !m_fullscreenEdgeWatch.Host();
+			m_fullscreenEdgeWatch.Arm(displayWindow, monitor, bar, flipTick);
+			if (start) {
+				if (SetTimer(FULLSCREEN_EDGE_TIMER_ID, FullscreenEdgeWatch::IntervalMs, nullptr))
+					DebugLog::Log("VP fullscreen edge watch: host=%p bar=%p output=%S",
+						reinterpret_cast<void*>(displayWindow), reinterpret_cast<void*>(bar),
+						m_osdTargetName.monitorFriendlyDeviceName);
+				else
+					StopFullscreenEdgeWatch();
+			}
+		}
+	} else {
+		StopFullscreenEdgeWatch();
+	}
 	const auto flipAction = m_fullscreenFlipRecovery.Observe(
 		fullscreenPlayback && observedDisplay ? &driftSample : nullptr, flipTick);
 	if (flipAction == FullscreenFlipRecovery::Action::Inspect)
-		RecoverFullscreenStack(displayWindow, driftSample, m_fullscreenFlipRecovery, flipTick);
+		RecoverFullscreenStack(displayWindow, reinterpret_cast<HMONITOR>(driftSample.monitor),
+			m_fullscreenFlipRecovery, flipTick);
 	else if (flipAction == FullscreenFlipRecovery::Action::Restored)
 		DebugLog::Log("VP fullscreen flip recovery: Independent Flip confirmed");
 	else if (flipAction == FullscreenFlipRecovery::Action::Unconfirmed)

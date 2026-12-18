@@ -89,3 +89,69 @@ private:
     bool preferred = true;
     bool composed=false, pending=false;
 };
+
+// This UI-only watch is armed by a fresh observation of direct presentation
+// on the explicitly selected output. It does not poll the renderer.
+class FullscreenEdgeWatch
+{
+public:
+    static constexpr UINT IntervalMs = 15;
+
+    static bool Eligible(bool playing, bool preferred, const wchar_t* selected,
+        const wchar_t* actual, const ObservedVideoDelayV1* sample)
+    {
+        return playing && preferred && selected && *selected && actual &&
+            _wcsicmp(selected, actual) == 0 && sample && sample->chain &&
+            sample->monitor && sample->counts.fresh && !sample->counts.error &&
+            sample->screen > 0 && sample->mode == 3;
+    }
+
+    static bool TaskbarClass(const wchar_t* name)
+    {
+        return name && (!wcscmp(name, L"Shell_TrayWnd") ||
+                        !wcscmp(name, L"Shell_SecondaryTrayWnd"));
+    }
+
+    void Arm(HWND window, HMONITOR output, HWND bar, uint64_t now)
+    {
+        if (host != window || monitor != output || taskbar != bar) *this = {};
+        host = window;
+        monitor = output;
+        taskbar = bar;
+        expires = now + 1600; // Normal UI observations are one second apart.
+    }
+
+    bool Active(uint64_t now) const
+    {
+        return host && taskbar && monitor && now < expires;
+    }
+
+    // A cheap, bounded walk on the GUI thread. The full stack check must
+    // still validate shell ownership, geometry, pointer and other windows.
+    template<class Previous>
+    bool Inspect(HWND target, uint64_t now, Previous previous)
+    {
+        if (!Active(now) || target != host || now < nextCheck) return false;
+        HWND current = host;
+        for (unsigned i = 0; i < 32; ++i) {
+            current = previous(current);
+            if (!current) return false;
+            if (current == taskbar) {
+                nextCheck = now + 250; // Don't spin while a tray or another app is open.
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void Attempted(uint64_t now) { nextCheck = now + 5000; }
+    HWND Host() const { return host; }
+    HWND Taskbar() const { return taskbar; }
+    HMONITOR Monitor() const { return monitor; }
+
+private:
+    HWND host = nullptr;
+    HWND taskbar = nullptr;
+    HMONITOR monitor = nullptr;
+    uint64_t nextCheck = 0, expires = 0;
+};

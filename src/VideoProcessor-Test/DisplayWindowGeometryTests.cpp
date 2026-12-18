@@ -64,6 +64,82 @@ namespace Tests
             Assert::IsFalse(Recovery::RetractedEdge(output,{2560,2158,3200,2198},away));
             Assert::IsFalse(Recovery::RetractedEdge(output,{0,1438,2560,1478},away));
         }
+
+        TEST_METHOD(EarlyWatchFollowsSelectedOutputAcrossPrimaryAndSecondaryLayouts)
+        {
+            using Watch = FullscreenEdgeWatch;
+            ObservedVideoDelayV1 s{};
+            s.chain = s.monitor = 1;
+            s.screen = 1;
+            s.counts.fresh = true;
+            s.mode = 3;
+            const auto eligible = [&]() { return Watch::Eligible(true, true, L"EPSON PJ", L"Epson PJ", &s); };
+            Assert::IsTrue(eligible());
+            Assert::IsFalse(Watch::Eligible(true, true, L"EPSON PJ", L"LG", &s));
+            Assert::IsFalse(Watch::Eligible(true, true, L"", L"", &s));
+            Assert::IsFalse(Watch::Eligible(false, true, L"EPSON PJ", L"EPSON PJ", &s));
+            Assert::IsFalse(Watch::Eligible(true, false, L"EPSON PJ", L"EPSON PJ", &s));
+            Assert::IsFalse(Watch::Eligible(true, true, L"EPSON PJ", L"EPSON PJ", nullptr));
+            s.mode = 4; Assert::IsFalse(eligible());
+            s.mode = 3; s.counts.error = true; Assert::IsFalse(eligible());
+            s.counts.error = false; s.counts.fresh = false; Assert::IsFalse(eligible());
+            s.counts.fresh = true; s.screen = 0; Assert::IsFalse(eligible());
+            s.screen = 1; s.monitor = 0; Assert::IsFalse(eligible());
+            s.monitor = 2; Assert::IsTrue(eligible());
+            Assert::IsTrue(Watch::TaskbarClass(L"Shell_TrayWnd"));
+            Assert::IsTrue(Watch::TaskbarClass(L"Shell_SecondaryTrayWnd"));
+            Assert::IsFalse(Watch::TaskbarClass(L"Shell_TrayWnd_Overlay"));
+            for (long left : {0L, 2560L, -3840L}) {
+                const RECT monitor{left, 0, left+3840, 2160};
+                const RECT retracted{left, 2158, left+3840, 2198};
+                const POINT away{left+500, 500};
+                Assert::IsTrue(FullscreenFlipRecovery::RetractedEdge(monitor, retracted, away));
+                Assert::IsFalse(FullscreenFlipRecovery::RetractedEdge(monitor, retracted, {left+500,2159}));
+                Assert::IsFalse(FullscreenFlipRecovery::RetractedEdge(monitor,
+                    {left, 2120, left+3840, 2160}, away));
+            }
+        }
+
+        TEST_METHOD(EarlyWatchInspectsOnlyARaisedTrayAndExpiresOnStalePlayback)
+        {
+            FullscreenEdgeWatch watch;
+            const auto host = reinterpret_cast<HWND>(UINT_PTR(1));
+            const auto bar = reinterpret_cast<HWND>(UINT_PTR(2));
+            const auto other = reinterpret_cast<HWND>(UINT_PTR(3));
+            const auto output = reinterpret_cast<HMONITOR>(UINT_PTR(4));
+            int calls = 0;
+            bool above = false;
+            auto previous = [&](HWND w) -> HWND {
+                ++calls;
+                if (w == host) return other;
+                return above ? bar : nullptr;
+            };
+            Assert::IsFalse(watch.Inspect(host, 0, previous));
+            watch.Arm(host, output, bar, 10);
+            Assert::IsFalse(watch.Inspect(other, 11, previous));
+            Assert::AreEqual(0, calls);
+            Assert::IsFalse(watch.Inspect(host, 12, previous));
+            above = true;
+            Assert::IsTrue(watch.Inspect(host, 27, previous));
+            Assert::IsFalse(watch.Inspect(host, 42, previous));
+            Assert::IsTrue(watch.Inspect(host, 300, previous));
+            watch.Attempted(300);
+            for (uint64_t tick = 1000; tick <= 5000; tick += 1000) {
+                watch.Arm(host, output, bar, tick);
+                Assert::IsFalse(watch.Inspect(host, tick, previous));
+            }
+            Assert::IsTrue(watch.Inspect(host, 5300, previous));
+            Assert::IsFalse(watch.Inspect(host, 6600, previous));
+            watch.Arm(host, output, other, 6700);
+            Assert::IsTrue(watch.Inspect(host, 6701, previous));
+            watch = {};
+            Assert::IsFalse(watch.Inspect(host, 6702, previous));
+            calls = 0;
+            watch.Arm(host, output, bar, 7000);
+            Assert::IsFalse(watch.Inspect(host, 7001, [&](HWND) { ++calls; return other; }));
+            Assert::AreEqual(32, calls);
+        }
+
         TEST_METHOD(WindowsManagedDisablesFlipRecoveryAndForgetsPendingAttempts)
         {
             FullscreenFlipRecovery r;

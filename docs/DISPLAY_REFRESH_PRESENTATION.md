@@ -604,14 +604,20 @@ does not change VSync or swap effect. Windows managed leaves fullscreen
 detection and window ordering to Windows. VP skips explicit shell registration
 and taskbar recovery. Queue delay settings still apply independently.
 
-With Prefer Independent Flip, VP registers its active fullscreen window
-with the Windows shell. If fullscreen VP remains in Composed Flip,
-the UI checks whether the only overlap above its topmost window is a thin
-edge of a retracted Windows taskbar. It can raise the fullscreen window
-without activation, resizing or restarting playback. It leaves the taskbar
-alone while the pointer is on the edge or another window covers the video.
-After two attempts it stops until the presentation changes. The observer
-confirms a return to Independent Flip, even with the OSD hidden.
+With Prefer Independent Flip, VP registers its fullscreen window with the
+Windows shell. During confirmed Independent Flip on the named fullscreen
+display, a UI timer checks whether the retracted taskbar has moved above VP.
+This works with the primary or a secondary taskbar. VP checks the window stack
+and can raise its own topmost host without taking focus, moving it, resizing
+it or restarting playback. The watch stops on display changes, loss of playback
+evidence or fullscreen exit. Windows keeps control of taskbar visibility.
+
+A pointer over the edge, an open or active taskbar, or another window covering
+the picture prevents this intervention. After a raise the early check backs
+off for five seconds. If Composed Flip persists, the existing recovery can
+still try twice and uses the display observer to confirm Independent Flip.
+The log distinguishes an early "VP fullscreen edge intervention" from a
+later "VP fullscreen flip recovery". Neither guarantees uninterrupted scanout.
 
 ### Delay actions
 
