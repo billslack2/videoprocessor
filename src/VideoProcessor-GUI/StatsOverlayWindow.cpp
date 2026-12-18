@@ -725,7 +725,8 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
             stats.renderLoadGpuFrames, stats.renderLoadFrames);
         // Live timings and sample counts can gain a digit at any refresh.
         // Keep one line per metric and let the native text fitter trim extremes.
-        add(L"GPU frame:", gpuTime, false);
+        // D3D timestamps span any idle gaps between commands.
+        add(L"GPU span:", gpuTime, false);
         if (stats.isAlphaRenderer)
         {
             const auto& timing=stats.processingPerformance;
@@ -734,8 +735,8 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
                 if(!timing.available)return CString(L"measuring...");
                 if(!count)return CString(L"no calls in window");
                 if(!cost.splitAvailable)
-                    return format(L"CPU -- Wait -- Wall %.2f Peak %.2f",cost.wall.average,cost.wall.peak);
-                return format(L"CPU %.2f Wait %.2f Peak %.2f n=%llu/%.0fs",
+                    return format(L"CPU -- Off-CPU -- Wall %.2f Peak %.2f",cost.wall.average,cost.wall.peak);
+                return format(L"CPU %.2f Off-CPU %.2f Peak %.2f %llu/%.0fs",
                     cost.cpuAverageMs,cost.waitAverageMs,cost.wall.peak,
                     static_cast<unsigned long long>(count),timing.windowMilliseconds/1000.0);
             };
@@ -747,7 +748,7 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
             stats.cpuUsagePeakPercent) : CString(L"measuring");
         const CString gpuLoad = stats.renderLoadGpuPercentValid ? format(L"%.0f/%.0f%%",
             stats.renderLoadGpuAvgPercent, stats.renderLoadGpuPercent) : CString(L"measuring");
-        add(L"10s avg/max:", format(L"CPU %s, GPU output load %s", cpuLoad.GetString(), gpuLoad.GetString()), false);
+        add(L"10s avg/max:", format(L"CPU %s, GPU span/budget %s", cpuLoad.GetString(), gpuLoad.GetString()), false);
         const double sourceRate = OsdTimingPolicy::FrameBudgetRate(stats.measuredRefreshRate, stats.theoreticalRefreshRate);
         add(L"Source interval:", sourceRate > 0.0 ? format(L"%.2f ms @ %.3f fps", 1000.0 / sourceRate,
             sourceRate) : CString(L"unavailable"));
@@ -759,14 +760,25 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
         add(L"Render budget:", outputInterval);
         if (stats.isAlphaRenderer)
         {
-            CString frameCost(L"---");
-            if (stats.playbackPhase != OsdPlaybackSession::Phase::Counting)
-                frameCost = L"warming...";
-            else if (stats.displayCounters.fresh && stats.headroom.frameSamples)
+            const auto& h = stats.headroom;
+            CString frameCost(L"---"), latency(L"---");
+            const bool measuring = stats.playbackPhase == OsdPlaybackSession::Phase::Counting;
+            const bool matched = measuring && stats.displayCounters.fresh && h.frameSamples;
+            if (!measuring)
+                frameCost = latency = L"warming...";
+            else if (matched) {
+                const auto& avg = h.OsdAverage();
+                const auto& peak = h.OsdPeak();
                 frameCost = format(L"avg %.2f ms (%.1f%%)  max %.2f ms (%.1f%%)",
-                    stats.headroom.average.usedMs, stats.headroom.average.usedPercent,
-                    stats.headroom.peak.usedMs, stats.headroom.peak.usedPercent);
-            add(L"Frame (5s):", frameCost, false);
+                    avg.usedMs, avg.usedPercent, peak.usedMs, peak.usedPercent);
+                // Never subtract an observer average from the CPU rows.
+                // Those are separate two-second cohorts of renderer calls.
+                if (h.hasSubmission)
+                    latency = format(L"Sync wait %.2f ms, packet lag %.2f ms",
+                        h.displayWaitAverageMs, h.packetLagAverageMs);
+            }
+            add(matched && !h.hasSubmission ? L"Legacy (5s):" : L"Submit (5s):", frameCost, false);
+            add(L"Timing (5s avg):", latency, false);
         }
     }
     gap = StatsOverlayLayout::SectionGap;

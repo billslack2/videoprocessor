@@ -44,6 +44,7 @@ namespace
 		GetObservedDelayFn getObservedDelay = nullptr;
 		GetObservedDelayFn getObservedPresentation = nullptr;
 		GetDisplayCountersV5Fn getDisplayCountersV5 = nullptr;
+		GetDisplayCountersV6Fn getDisplayCountersV6 = nullptr;
 		VideoProcessorLibplaceboGetHdrStatusFn getHdrStatus = nullptr; // optional
 	};
 
@@ -175,6 +176,8 @@ namespace
 			GetProcAddress(result.module, VP_OBSERVED_DELAY_EXPORT));
 		result.getDisplayCountersV5 = reinterpret_cast<GetDisplayCountersV5Fn>(
 			GetProcAddress(result.module, VP_DISPLAY_COUNTERS_V5_EXPORT));
+		result.getDisplayCountersV6 = reinterpret_cast<GetDisplayCountersV6Fn>(
+			GetProcAddress(result.module, VP_DISPLAY_COUNTERS_V6_EXPORT));
 		result.getHdrStatus = reinterpret_cast<VideoProcessorLibplaceboGetHdrStatusFn>(
 			GetProcAddress(result.module, VP_LIBPLACEBO_HDR_STATUS_EXPORT));
 
@@ -284,6 +287,7 @@ LibplaceboPluginVideoRenderer::LibplaceboPluginVideoRenderer(
 	m_getObservedDelay = plugin.getObservedDelay;
 	m_getObservedPresentation = plugin.getObservedPresentation;
 	m_getDisplayCountersV5 = plugin.getDisplayCountersV5;
+	m_getDisplayCountersV6 = plugin.getDisplayCountersV6;
 	m_getHdrStatus = plugin.getHdrStatus;
     activeDiagnosticProducers.fetch_add(1, std::memory_order_relaxed);
     AnalysisDiagnosticTrace::Instance().SetProducerAvailable(true,true);
@@ -703,10 +707,12 @@ bool LibplaceboPluginVideoRenderer::GetObservedVideoDelay(ObservedVideoDelayV1& 
 	return m_getObservedDelay && m_getObservedDelay(m_renderer, &delay);
 }
 
-bool LibplaceboPluginVideoRenderer::GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart, PresentationHeadroomV2* headroom) const
+bool LibplaceboPluginVideoRenderer::GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart, PresentationHeadroomV3* headroom) const
 {
     counts = {};
     if (headroom) *headroom = {};
+    if (m_getDisplayCountersV6)
+        return m_getDisplayCountersV6(m_renderer, &counts, reset, liveStart, headroom);
     return m_getDisplayCountersV5 && m_getDisplayCountersV5(m_renderer, &counts, reset, liveStart, headroom);
 }
 

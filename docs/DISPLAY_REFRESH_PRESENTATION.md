@@ -372,19 +372,30 @@ signaling was requested. Driver acceptance cannot verify the HDMI wire.
 
 ## Per-frame budget in the OSD
 
-**Frame (5s)** shows average and maximum work in milliseconds and percent
-of one frame budget. The maximum and its percentage belong to the same
-frame. Both readings cover the last five seconds of matched display events.
-At 23.976 fps, 4.00 ms uses 9.6% of the 41.71 ms budget. Usage can exceed
-100%. Buffering may absorb an overrun, so check actual drops and repeats.
+**Submit (5s)** shows the average and maximum time the renderer spent
+submitting frames over five seconds of matched Windows display events.
+The maximum and its budget percentage belong to the same frame. At 23.976
+fps, 4.00 ms uses 9.6% of the 41.71 ms budget. A slow submission can exceed
+100%. Check actual output counts and gaps to assess playback continuity.
 
-For flip presentations VP measures from the DXGI slot opening through the
-later of Present return and packet completion. It subtracts identified queue
-eligibility and deliberate handoff waits. On matched Independent Flip the
-observer also excludes a graphics queue wait only when it blocks a packet
-from the presenting thread within this draw and ends at an observed refresh
-on this output. Unmatched waits and the packet tail still count. CPU/wait
-continues to show elapsed time including blocked time.
+For flip presentations VP measures from the DXGI slot opening to Present
+return, excluding measured queue eligibility and deliberate handoff waits.
+**Timing (5s avg)** separates two durations from that budget.
+**Sync wait** is the time excluded when a graphics queue wait blocks a
+packet from the presenting thread inside this draw and ends at a measured
+refresh of the same Independent Flip output. Zero means VP confirmed no
+such wait. Other waits remain in the submission measurement.
+**Packet lag** measures time from Present return until the matched packet
+completes. That interval can overlap the next draw. Adding it to each
+submission would overstate the time needed between successive frames.
+
+The two-second CPU rows report the renderer thread's average CPU time,
+average elapsed time off CPU (including waits and preemption), peak wall
+time and call count. Prep is a subset of drawing. The five-second sync
+wait estimate uses a different set of frames, so subtracting it from the
+two-second off-CPU average would be unreliable. GPU timestamps measure
+elapsed time between commands and can include stalls. The GPU span as a
+percentage of the budget is separate from hardware utilization.
 
 On ordinary direct flip draws, VP leaves the first backbuffer write to
 libplacebo's output pass. This keeps display ownership waits out of the
@@ -394,12 +405,15 @@ temporal draws, custom borders, blending and failed draws retain explicit
 clears. Check the VP output matte entry, new frame timing, Present time,
 display delay and source progression together when comparing runs.
 
-A windowed composed copy has no
-waitable slot. VP uses the active draw time from the CPU diagnostic, plus
-submission through the end of the matched copy packet. This excludes any
-subsequent VSync wait inside Present and the desktop composition queue.
-The copy path uses the render budget, including for 24p on a 60 Hz desktop.
-The CPU and GPU diagnostic rows overlap this measurement.
+A windowed composed copy has no waitable slot. VP reports draw cost
+against the render budget, including for 24p on a 60 Hz desktop. Packet
+lag starts at submission and ends at copy packet completion. This excludes
+subsequent VSync waits inside Present and the desktop composition queue.
+
+With an older V5 renderer, **Legacy (5s)** retains the packet-inclusive
+cost. Separate timing values are unavailable. The OSD log identifies the
+measurement in cost_basis and records sync_wait_avg_ms and packet_lag_avg_ms.
+A value of -1 marks an unavailable breakdown.
 
 The observer log retains separate ten-second minima. Its flip margin
 includes queued frames and can exceed one period. It measures time from

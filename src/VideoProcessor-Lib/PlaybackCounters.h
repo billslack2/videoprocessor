@@ -56,6 +56,19 @@ struct PresentationHeadroomV2 : PresentationHeadroomV1
     uint32_t frameSamples = 0; // newest five seconds of display events
 };
 
+// Optional V6 export. Keep the complete V5 prefix and its packet-inclusive
+// values for older hosts. The two latencies belong to the same matched
+// submissions but can overlap work and must not be summed as throughput.
+struct PresentationHeadroomV3 : PresentationHeadroomV2
+{
+    Frame submitAverage{}, submitPeak{};
+    double displayWaitAverageMs = 0, packetLagAverageMs = 0;
+    bool hasSubmission = false;
+
+    const Frame& OsdAverage() const { return hasSubmission ? submitAverage : average; }
+    const Frame& OsdPeak() const { return hasSubmission ? submitPeak : peak; }
+};
+
 // Optional observer export. No queue-derived or predicted delay values.
 struct ObservedVideoDelayV1
 {

@@ -22,6 +22,69 @@ namespace Tests
 	TEST_CLASS(AlphaQueuePolicyTests)
 	{
 	public:
+        TEST_METHOD(EpsonDrawStallCanUseFreeSlotWithoutLosingSource40100)
+        {
+            // 2026-12-18 11:05:48. Queue at target before draw, two
+            // arrivals in 82.793 ms. Previous code threw away 40100.
+            const double period=1000.0/23.9764;
+            const double stale=AlphaQueuePolicy::StaleBacklogAgeThresholdMs(23.9764,3);
+            const double gaps[]={41.457,41.845,42.119,41.403,42.187,40.943,83.447};
+            const double work[]={41.336,41.620,41.980,41.032,42.084,40.766,83.330};
+            const double oldest[]={104.840,104.994,104.913,105.807,104.985,105.565,104.682};
+            const auto eligible=[&](int fault) {
+                AlphaRecoveryHistory h;
+                for (unsigned i=0;i<7;++i) {
+                    AlphaRecoveryHistory::Row r;
+                    r.generation=2;r.epoch=3;r.serial=40088+i;r.source=r.selectedSource=40093+i;
+                    r.gap=gaps[i];r.work=work[i];r.oldest=oldest[i];r.depth=3;
+                    r.swap=0.08;r.credit=0.001;r.stages.render=i==6?76.643:38.0;
+                    if (i==4) {
+                        if(fault==1)r.repeat=true;
+                        if(fault==2)r.bypass=true;
+                        if(fault==3)r.gap=83.4;
+                        if(fault==4)r.depth=4;
+                        if(fault==5)r.slotTimeout=true;
+                        if(fault==6)++r.source;
+                        if(fault==7)r.selectedSource--;
+                        if(fault==8)r.epoch++;
+                        if(fault==9)r.work=60;
+                        if(fault==10)r.credit=25;
+                    }
+                    if (i==6 && fault==11)r.stages.render=6;
+                    if (i==6 && fault==12)r.oldest+=period;
+                    h.Push(r,[](const AlphaRecoveryHistory::Row&){});
+                }
+                return h.CanDrainAfterDraw(fault==13?3:2,3,40094,fault==14?40101:40100,
+                    fault==15?6:5,3,fault==16?6:8,fault==17?230:187.480,
+                    stale,period,fault==18?84:82.793);
+            };
+            Assert::IsTrue(eligible(0));
+            for(int i=1;i<=18;++i)Assert::IsFalse(eligible(i));
+            DxgiFlipQueue disconnected;
+            Assert::IsFalse(disconnected.ReserveReadySlot());
+            struct Item { uint64_t seq; double at; bool cadenceRepeat=false; };
+            std::deque<Item> q;
+            for (unsigned i=0;i<5;++i) q.push_back({40100+i,-187.480+i*period});
+            double now=0;
+            auto age=[&](const Item& item){return now-item.at;};
+            Assert::AreEqual<size_t>(1,AlphaQueuePolicy::RecoveryDropCount(q,3,82.793,23.9764,age));
+            // Replay the logged two adjacent fast slots, then steady cadence.
+            // No invented output image, backbuffer credit or duplicate source.
+            uint64_t next=40105;
+            for(unsigned i=0;i<240;++i) {
+                while(q.size()<=3){now=(next-40100)*period-187.480;q.push_back({next++,now});}
+                Assert::AreEqual<uint64_t>(40100+i,q.front().seq);
+                q.pop_front();
+                Assert::IsTrue(q.size()>=3 && q.size()<8);
+                const double dt=i==0?19.516:i==1?9.135:period;
+                now+=dt;
+                while((next-40100)*period-187.480<=now) {
+                    q.push_back({next,(next-40100)*period-187.480}); ++next;
+                }
+                Assert::AreEqual<size_t>(0,AlphaQueuePolicy::RecoveryDropCount(q,3,dt,23.9764,age));
+            }
+        }
+
         TEST_METHOD(SceneRepeatAllowsReadyPreviewOnlyForItsOwnContinuousSurplus)
         {
             const AlphaQueuePolicy::RepeatPreview trial{1,92916,10,11,4};

@@ -102,11 +102,24 @@ public:
     class ReorderNotice
     {
     public:
-        bool Queue(HWINEVENTHOOK current, HWINEVENTHOOK eventHook, HWND desktop,
-                   HWND window, LONG object, LONG child)
+        // The primary tray can show just before Explorer raises a
+        // secondary tray. A notification only requests a stack check.
+        static bool Relevant(DWORD event, HWND window, LONG object, LONG child,
+                             HWND desktop, HWND primary, HWND tray)
         {
-            if (!current || current != eventHook || !desktop || window != desktop ||
-                object != OBJID_CLIENT || child != 0 || queued) return false;
+            if (!window || child) return false;
+            if (event == EVENT_OBJECT_REORDER)
+                return window == desktop && object == OBJID_CLIENT;
+            return (event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_HIDE ||
+                    event == EVENT_OBJECT_LOCATIONCHANGE) && object == OBJID_WINDOW &&
+                   (window == primary || window == tray);
+        }
+        bool Queue(HWINEVENTHOOK current, HWINEVENTHOOK eventHook, HWND desktop,
+                   HWND window, LONG object, LONG child, DWORD event=EVENT_OBJECT_REORDER,
+                   HWND primary=nullptr, HWND tray=nullptr)
+        {
+            if (!current || current != eventHook || queued ||
+                !Relevant(event, window, object, child, desktop, primary, tray)) return false;
             queued = current;
             return true;
         }
@@ -167,7 +180,7 @@ public:
     template<class Previous>
     bool Inspect(HWND target, uint64_t now, Previous previous)
     {
-        if (!Active(now) || target != host || now < nextCheck) return false;
+        if (!Active(now) || target != host) return false;
         // The tray normally sits just below VP, even with many hidden
         // windows above the host. Stop at VP in the common case. Reaching
         // the top is only a hint: the subsequent EnumWindows pass is the
@@ -175,8 +188,14 @@ public:
         HWND current = taskbar;
         for (unsigned i = 0; i < 128; ++i) {
             current = previous(current);
-            if (current == host) return false;
+            if (current == host) {
+                // The tray went back underneath VP. A subsequent rise is
+                // a new incident, even within the previous 5s cooldown.
+                nextCheck = retryFloor;
+                return false;
+            }
             if (!current) {
+                if (now < nextCheck) return false;
                 nextCheck = now + 250;
                 return true;
             }
@@ -184,7 +203,11 @@ public:
         return false;
     }
 
-    void Attempted(uint64_t now) { nextCheck = now + 5000; }
+    void Attempted(uint64_t now)
+    {
+        retryFloor = now + 250; // bound repeat actions during a reorder storm
+        nextCheck = now + 5000; // unchanged obstruction: keep the old backoff
+    }
     HWND Host() const { return host; }
     HWND Taskbar() const { return taskbar; }
     HMONITOR Monitor() const { return monitor; }
@@ -193,5 +216,5 @@ private:
     HWND host = nullptr;
     HWND taskbar = nullptr;
     HMONITOR monitor = nullptr;
-    uint64_t nextCheck = 0, expires = 0;
+    uint64_t nextCheck = 0, expires = 0, retryFloor = 0;
 };

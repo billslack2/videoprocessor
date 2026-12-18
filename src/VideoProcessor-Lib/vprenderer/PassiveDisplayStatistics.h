@@ -157,7 +157,7 @@ inline bool ComposedCopy(uint32_t mode)
 // use the previous display event as the expected refresh anchor.
 class HeadroomWindow
 {
-    struct Point { int64_t at; double used, period, flip; };
+    struct Point { int64_t at; double submit, period, flip, sync, packetLag; };
     std::array<Point, 5120> points{}; // 10 s at the maximum supported 500 Hz
     size_t first = 0, count = 0;
     int64_t ticksPerSecond = 0;
@@ -217,7 +217,9 @@ public:
             lastWait=ConfirmedWait(i,e,t,frequency);
             if (lastWait > 0) break;
         }
-        const double used = work - lastWait + tail;
+        // Packet completion may overlap the following draw. Preserve that
+        // latency for diagnostics without charging it to submission cost.
+        const double submit = work - lastWait;
         if (frequency != ticksPerSecond || copy != copyPath) {
             ticksPerSecond = frequency;
             copyPath = copy;
@@ -228,20 +230,29 @@ public:
             first = (first + 1) % points.size();
             --count;
         }
-        points[(first + count) % points.size()] = {at, used, period, flip};
+        points[(first + count) % points.size()] = {at, submit, period, flip, lastWait, tail};
         ++count;
     }
 
     // Snapshot only on observer publication, never on the render thread.
-    PresentationHeadroomV2 Snapshot() const
+    PresentationHeadroomV3 Snapshot() const
     {
-        PresentationHeadroomV2 result{};
+        PresentationHeadroomV3 result{};
         if (!count) return result;
         const auto newest = points[(first + count - 1) % points.size()].at;
-        auto& average = result.average;
+        const auto add = [&](PresentationHeadroomV2::Frame& average,
+                             PresentationHeadroomV2::Frame& peak, double used, double period) {
+            const double percent = 100.0 * used / period;
+            if (!result.frameSamples || used > peak.usedMs)
+                peak = {used, percent, period - used};
+            average.usedMs += used;
+            average.usedPercent += percent;
+            average.remainingMs += period - used;
+        };
         for (size_t n = 0; n < count; ++n) {
             const auto& p = points[(first+n) % points.size()];
-            const double remaining = p.period - p.used;
+            const double throughPacket = p.submit + p.packetLag;
+            const double remaining = p.period - throughPacket;
             // The legacy minima require real flip evidence.
             if (!copyPath) {
                 if (!n || remaining < result.workMs) result.workMs = remaining;
@@ -252,17 +263,20 @@ public:
 
             // Keep cost, utilization and signed margin paired. Never combine
             // maxima from different submissions or add time queued for display.
-            const double percent = 100.0 * p.used / p.period;
-            if (!result.frameSamples || p.used > result.peak.usedMs)
-                result.peak = {p.used, percent, remaining};
-            average.usedMs += p.used;
-            average.usedPercent += percent;
-            average.remainingMs += remaining;
+            add(result.average, result.peak, throughPacket, p.period);
+            add(result.submitAverage, result.submitPeak, p.submit, p.period);
+            result.displayWaitAverageMs += p.sync;
+            result.packetLagAverageMs += p.packetLag;
             ++result.frameSamples;
         }
-        average.usedMs /= result.frameSamples;
-        average.usedPercent /= result.frameSamples;
-        average.remainingMs /= result.frameSamples;
+        for (auto* average : {&result.average, &result.submitAverage}) {
+            average->usedMs /= result.frameSamples;
+            average->usedPercent /= result.frameSamples;
+            average->remainingMs /= result.frameSamples;
+        }
+        result.displayWaitAverageMs /= result.frameSamples;
+        result.packetLagAverageMs /= result.frameSamples;
+        result.hasSubmission = true;
         return result;
     }
 };
@@ -450,7 +464,7 @@ public:
         result.hasPlannedRepeats = true;
         return result;
     }
-    PresentationHeadroomV2 Headroom() const { return headroom.Snapshot(); }
+    PresentationHeadroomV3 Headroom() const { return headroom.Snapshot(); }
     double LastDisplayWaitMs() const { return headroom.LastDisplayWaitMs(); }
     DisplayDelay LatestDelay() const { return delay; }
     void ReportGap()

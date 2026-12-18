@@ -378,6 +378,9 @@ public:
         Assert::IsTrue(PassiveDisplayProtocol::Parse("EVENT3 4 45 0x7b 1192 1700 1 3 0x00 1205 1010 1100",e));
         w.Record(i,e,1100,10000);
         Assert::IsTrue(w.LastDisplayWaitMs()==9 && w.Snapshot().peak.usedMs==11);
+        const auto h=w.Snapshot();
+        Assert::IsTrue(h.hasSubmission && h.submitPeak.usedMs==10);
+        Assert::IsTrue(h.displayWaitAverageMs==9 && h.packetLagAverageMs==1);
         for (int n=0;n<6;++n) {
             auto j=i; auto f=e;
             if (n==0) j.drawBegin=1011;
@@ -388,12 +391,52 @@ public:
             if (n==5) j.repeat=true;
             w.Clear(); w.Record(j,f,1100,10000);
             Assert::IsTrue(w.LastDisplayWaitMs()==0 && w.Snapshot().peak.usedMs==20);
+            Assert::IsTrue(w.Snapshot().submitPeak.usedMs==19 && !w.Snapshot().displayWaitAverageMs);
         }
         for (auto line : {"EVENT3 4 45 0x7b 1192 1700 1 3 0x00 1205 1010",
             "EVENT3 4 45 0x7b 1192 1700 1 3 0x00 1205 1101 1100",
             "EVENT3 4 45 0x7b 1192 1700 1 3 0x00 1205 0 1100",
             "EVENT3 4 45 0x7b 1192 1700 1 3 0x00 1205 1000 1300"})
             Assert::IsFalse(PassiveDisplayProtocol::Parse(line,e));
+    }
+
+    TEST_METHOD(EpsonWaitAndPacketLagAreSeparateFromSubmissionBudget)
+    {
+        // Dec 18, 11:04:42, source 38519. The trace records slot cost,
+        // display wait, Present and screen times. Reconstruct the draw bounds
+        // and wait placement, and vary the unlogged packet completion time.
+        const int64_t start=1651506266606LL, end=1651506267380LL;
+        const int64_t screen=1651507883685LL, period=417083, ticks=10000000;
+        for (int64_t packetDelay : {0LL,380000LL}) {
+            Meter m;
+            for (int n=-4; n<=120; ++n) {
+                const auto offset=n*period;
+                auto i=Frame(start+offset);
+                i.source=38519+n; i.hz=24000.0/1001; i.end=end+offset;
+                i.slotWorkMs=40.821; i.drawWorkMs=40.3;
+                i.drawBegin=i.start-352680; i.drawEnd=i.start-50;
+                auto e=Present(i.start,screen+offset);
+                e.mode=3; e.packetEnd=i.end+packetDelay;
+                e.waitEnd=e.screen-4*period;
+                e.waitBegin=e.waitEnd-299730;
+                m.ObserveEvent(e);
+                Assert::IsTrue(m.SubmitIntent(i));
+                m.Drain(ticks);
+            }
+            const auto h=m.Headroom();
+            Assert::IsTrue(h.hasSubmission && h.frameSamples==120);
+            Assert::AreEqual(29.973,h.displayWaitAverageMs,0.0001);
+            Assert::AreEqual(packetDelay/10000.0,h.packetLagAverageMs,0.0001);
+            Assert::AreEqual(10.848,h.OsdAverage().usedMs,0.0001);
+            Assert::AreEqual(10.848,h.OsdPeak().usedMs,0.0001);
+            Assert::AreEqual(10.848*2400.0/1001,h.OsdAverage().usedPercent,0.0001);
+            // The older export still describes the full packet interval.
+            const PresentationHeadroomV2 old=h;
+            Assert::AreEqual(10.848+packetDelay/10000.0,old.average.usedMs,0.0001);
+            Assert::IsTrue(m.Snapshot().intervals==124 && !m.Snapshot().held);
+            m.ReportGap();
+            Assert::IsFalse(m.Headroom().hasSubmission);
+        }
     }
 
     TEST_METHOD(HeadroomObserverReadsNewAndLegacyPacketsWithoutChangingCounts)
@@ -447,6 +490,11 @@ public:
         Assert::AreEqual(22.0, pair.peak.usedMs, 0.0001);
         Assert::AreEqual(110.0, pair.peak.usedPercent, 0.0001);
         Assert::AreEqual(-2.0, pair.peak.remainingMs, 0.0001);
+        Assert::AreEqual(14.0, pair.submitAverage.usedMs, 0.0001);
+        Assert::AreEqual(70.0, pair.submitAverage.usedPercent, 0.0001);
+        Assert::AreEqual(1.5, pair.packetLagAverageMs, 0.0001);
+        Assert::AreEqual(110.0, pair.submitPeak.usedPercent, 0.0001);
+        Assert::AreEqual(-2.0, pair.submitPeak.remainingMs, 0.0001);
         Assert::IsTrue(m.Snapshot().held == 0);
     }
 
@@ -545,6 +593,9 @@ public:
             Assert::AreEqual(8.0,h.average.usedMs,0.0001); // (2+5 and 3+6)
             Assert::AreEqual(40.0,h.average.usedPercent,0.0001);
             Assert::AreEqual(9.0,h.peak.usedMs,0.0001);
+            Assert::AreEqual(2.5,h.submitAverage.usedMs,0.0001);
+            Assert::AreEqual(5.5,h.packetLagAverageMs,0.0001);
+            Assert::IsTrue(!h.displayWaitAverageMs);
             Assert::IsTrue(m.Snapshot().intervals==2 && !m.Snapshot().held && !m.LatestDelay().flipChange);
             ObserveMargin(m,1600,2000,1650,4,3);
             Assert::IsTrue(!m.Headroom().frameSamples);
@@ -567,6 +618,8 @@ public:
         Assert::IsTrue(h.frameSamples==120 && !h.samples);
         Assert::AreEqual(4.0,h.peak.usedMs,0.0001);
         Assert::AreEqual(9.6,h.peak.usedPercent,0.0001);
+        Assert::AreEqual(1.0,h.submitPeak.usedMs,0.0001);
+        Assert::AreEqual(2.4,h.submitPeak.usedPercent,0.0001);
         const auto counts=m.Snapshot();
         Assert::IsTrue(counts.displayed==122 && counts.gaps==121 && !counts.intervals && !counts.held);
         m.ReportGap();
@@ -586,7 +639,7 @@ public:
         }
     }
 
-    TEST_METHOD(FrameSummaryFitsOneStableRowInBothViews)
+    TEST_METHOD(SubmissionAndPacketRowsKeepStableHeightInBothViews)
     {
         auto s=Example(true); s.renderLoadKnown=true;
         Graphics g;
@@ -594,15 +647,26 @@ public:
         const auto height=StatsOverlayLayout::Height(rows());
         s.headroom.flipMs=119; s.headroom.samples=240;
         s.displayCounters.fresh=true;
-        Assert::IsTrue(Find(rows(),L"Frame (5s):").value==L"---"); // V4 only
+        Assert::IsTrue(Find(rows(),L"Submit (5s):").value==L"---"); // V4 only
         s.headroom.frameSamples=120;
         s.headroom.average={4,9.59,37.708};
         s.headroom.peak={43.71,104.8,-2};
+        Assert::IsTrue(Find(rows(),L"Legacy (5s):").value==L"avg 4.00 ms (9.6%)  max 43.71 ms (104.8%)");
+        Assert::IsTrue(Find(rows(),L"Timing (5s avg):").value==L"---");
+        s.headroom.hasSubmission=true;
+        s.headroom.submitAverage=s.headroom.average;
+        s.headroom.submitPeak=s.headroom.peak;
+        s.headroom.average={42.0,100.7,-0.29};
+        s.headroom.peak={61.0,146.3,-19.29};
+        s.headroom.displayWaitAverageMs=29.97;
+        s.headroom.packetLagAverageMs=38.0;
         s.displayCounters.fresh=false;
-        Assert::IsTrue(Find(rows(),L"Frame (5s):").value==L"---");
+        Assert::IsTrue(Find(rows(),L"Submit (5s):").value==L"---");
+        Assert::IsTrue(Find(rows(),L"Timing (5s avg):").value==L"---");
         s.displayCounters.fresh=true;
         s.playbackPhase=OsdPlaybackSession::Phase::WarmingUp;
-        Assert::IsTrue(Find(rows(),L"Frame (5s):").value==L"warming...");
+        Assert::IsTrue(Find(rows(),L"Submit (5s):").value==L"warming...");
+        Assert::IsTrue(Find(rows(),L"Timing (5s avg):").value==L"warming...");
         s.playbackPhase=OsdPlaybackSession::Phase::Counting;
         const int available=StatsOverlayLayout::Width-StatsOverlayLayout::Padding-StatsOverlayLayout::ValueX(g.dc);
         for (bool windowed : {false,true}) {
@@ -611,19 +675,22 @@ public:
                 s.headroom.samples=0;
             }
             const auto layout=rows();
-            const auto& row=Find(layout,L"Frame (5s):");
+            const auto& row=Find(layout,L"Submit (5s):");
+            const auto& lag=Find(layout,L"Timing (5s avg):");
+            Assert::IsTrue(lag.value==L"Sync wait 29.97 ms, packet lag 38.00 ms" && !lag.wrap);
+            Assert::IsTrue(StatsOverlayLayout::FitText(g.dc,lag.value,available)==lag.value);
             Assert::IsTrue(row.value==L"avg 4.00 ms (9.6%)  max 43.71 ms (104.8%)" && !row.wrap);
             Assert::IsTrue(StatsOverlayLayout::FitText(g.dc,row.value,available)==row.value);
             Assert::AreEqual(height,StatsOverlayLayout::Height(layout));
             VerifyNative(s);
         }
-        s.headroom.average={41.78,100.2,-0.07};
-        const auto wide=Find(rows(),L"Frame (5s):").value;
+        s.headroom.submitAverage={41.78,100.2,-0.07};
+        const auto wide=Find(rows(),L"Submit (5s):").value;
         Assert::IsTrue(StatsOverlayLayout::FitText(g.dc,wide,available)==wide);
-        s.headroom.peak={12345.67,123456.7,-12345.67};
+        s.headroom.submitPeak={12345.67,123456.7,-12345.67};
         Assert::AreEqual(height,StatsOverlayLayout::Height(rows()));
         s.isAlphaRenderer=false;
-        for (const auto& r : rows()) Assert::IsFalse(r.label==L"Frame (5s):");
+        for (const auto& r : rows()) Assert::IsFalse(r.label==L"Submit (5s):");
     }
 
     TEST_METHOD(DisplayDelayRejectsEveryStaleOutputAndKeepsConsumerAgeLimits)
@@ -1446,7 +1513,7 @@ public:
                     Assert::IsFalse(prep.wrap);
                     Assert::IsTrue(StatsOverlayLayout::FitText(graphics.dc,prep.value,available)==prep.value);
                 }
-                const auto& gpu=Find(layout,L"GPU frame:");
+                const auto& gpu=Find(layout,L"GPU span:");
                 Assert::IsFalse(gpu.wrap);
                 Assert::IsTrue(StatsOverlayLayout::FitText(graphics.dc,gpu.value,available)==gpu.value);
             }
@@ -1454,7 +1521,7 @@ public:
             s.renderLoadFrames=1234567890;
             const auto layout=rows();
             Assert::AreEqual(original,StatsOverlayLayout::Height(layout));
-            const auto& gpu=Find(layout,L"GPU frame:");
+            const auto& gpu=Find(layout,L"GPU span:");
             Assert::IsTrue(StatsOverlayLayout::FitText(graphics.dc,gpu.value,available).find(L"...")!=std::wstring::npos);
             VerifyNative(s);
         }
@@ -1472,10 +1539,10 @@ public:
         timing.sourceDraws=48;timing.sourceDraw.wall.average=12;timing.sourceDraw.wall.peak=20;
         timing.reusedDraws=72;timing.reusedDraw.wall.average=0.5;timing.reusedDraw.wall.peak=1;
         const auto rows=StatsOverlayWindow::BuildStatsRows(stats);
-        Assert::IsTrue(Find(rows,L"GPU frame:").value.find(L"50/120 async 10s")!=std::wstring::npos);
-        Assert::IsTrue(Find(rows,L"Prep avg (ms):").value.find(L"CPU 1.50 Wait 0.50 Peak 10.00 n=48/2s")!=std::wstring::npos);
-        Assert::IsTrue(Find(rows,L"New avg (ms):").value.find(L"CPU 4.25 Wait 7.75 Peak 20.00 n=48/2s")!=std::wstring::npos);
-        Assert::IsTrue(Find(rows,L"Reuse avg (ms):").value.find(L"CPU 0.25 Wait 0.25 Peak 1.00 n=72/2s")!=std::wstring::npos);
+        Assert::IsTrue(Find(rows,L"GPU span:").value.find(L"50/120 async 10s")!=std::wstring::npos);
+        Assert::IsTrue(Find(rows,L"Prep avg (ms):").value.find(L"CPU 1.50 Off-CPU 0.50 Peak 10.00 48/2s")!=std::wstring::npos);
+        Assert::IsTrue(Find(rows,L"New avg (ms):").value.find(L"CPU 4.25 Off-CPU 7.75 Peak 20.00 48/2s")!=std::wstring::npos);
+        Assert::IsTrue(Find(rows,L"Reuse avg (ms):").value.find(L"CPU 0.25 Off-CPU 0.25 Peak 1.00 72/2s")!=std::wstring::npos);
         VerifyNative(stats);
     }
     TEST_METHOD(ProcessingRowsDistinguishUnavailableNoCallsAndMeasuredZero)
@@ -1487,10 +1554,10 @@ public:
         stats.processingPerformance.sourceDraws=1;
         rows=StatsOverlayWindow::BuildStatsRows(stats);
         Assert::IsTrue(Find(rows,L"Prep avg (ms):").value==L"no calls in window");
-        Assert::IsTrue(Find(rows,L"New avg (ms):").value.find(L"CPU -- Wait --")!=std::wstring::npos);
+        Assert::IsTrue(Find(rows,L"New avg (ms):").value.find(L"CPU -- Off-CPU --")!=std::wstring::npos);
         stats.processingPerformance.sourceDraw.splitAvailable=true;
         rows=StatsOverlayWindow::BuildStatsRows(stats);
-        Assert::IsTrue(Find(rows,L"New avg (ms):").value.find(L"CPU 0.00 Wait 0.00")!=std::wstring::npos);
+        Assert::IsTrue(Find(rows,L"New avg (ms):").value.find(L"CPU 0.00 Off-CPU 0.00")!=std::wstring::npos);
         VerifyNative(stats);
         for (const bool alpha : {false, true})
             for (const bool available : {false, true})
@@ -1510,14 +1577,14 @@ public:
                 stats.processingPerformance.windowMilliseconds = 2000;
                 stats.processingPerformance.sourceDraws = 48;
                 const auto rows = StatsOverlayWindow::BuildStatsRows(stats);
-                Find(rows, L"GPU frame:"); Find(rows, L"10s avg/max:");
+                Find(rows, L"GPU span:"); Find(rows, L"10s avg/max:");
                 Find(rows, L"Source interval:"); Find(rows, L"Render budget:");
                 Find(rows, alpha ? L"Queue:" : L"Queue R/C/T:");
                 Find(rows, L"Input frames:"); Find(rows, L"Output frames:"); Find(rows, L"D/R estimate:");
                 if (available)
                 {
-                    Assert::IsTrue(Find(rows,L"GPU frame:").value.find(L"50/120 async 10s") != std::wstring::npos);
-                    Assert::IsTrue(Find(rows,L"10s avg/max:").value == L"CPU 12/34%, GPU output load 16/20%");
+                    Assert::IsTrue(Find(rows,L"GPU span:").value.find(L"50/120 async 10s") != std::wstring::npos);
+                    Assert::IsTrue(Find(rows,L"10s avg/max:").value == L"CPU 12/34%, GPU span/budget 16/20%");
                     Assert::IsTrue(Find(rows,L"Source interval:").value.find(L"59.940 fps") != std::wstring::npos);
                     Assert::IsTrue(Find(rows,L"Render budget:").value.find(L"16.68 ms") != std::wstring::npos);
                 }
@@ -1533,8 +1600,8 @@ public:
         const auto rows = StatsOverlayWindow::BuildStatsRows(stats);
         Assert::IsTrue(Find(rows, L"- Display Rate:").value.find(L"quarantined") != std::wstring::npos);
         Assert::IsTrue(Find(rows, L"Delay:").value == L"---");
-        Assert::IsTrue(Find(rows, L"GPU frame:").value == L"settling..." ||
-            Find(rows, L"GPU frame:").value == L"measuring...");
+        Assert::IsTrue(Find(rows, L"GPU span:").value == L"settling..." ||
+            Find(rows, L"GPU span:").value == L"measuring...");
         VerifyNative(stats);
     }
 };

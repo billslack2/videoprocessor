@@ -102,7 +102,7 @@ struct StatsData : OsdCounters
 {
     bool hasPlaybackCounters = false;
     DisplayCountersV2 displayCounters;
-    PresentationHeadroomV2 headroom;
+    PresentationHeadroomV3 headroom;
     uint32_t observedPresentMode = 0;
     const wchar_t* ObservedPresentName() const;
     void SetObservedPresentMode(const ObservedVideoDelayV1& sample)

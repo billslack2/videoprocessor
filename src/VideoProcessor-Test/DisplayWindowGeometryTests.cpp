@@ -125,6 +125,44 @@ namespace Tests
             Assert::IsFalse(pending.Consume(hook));
         }
 
+        TEST_METHOD(EarlyWatchRearmsOnSeparateRiseWithinFiveSeconds)
+        {
+            const auto host=reinterpret_cast<HWND>(UINT_PTR(1));
+            const auto tray=reinterpret_cast<HWND>(UINT_PTR(2));
+            const auto output=reinterpret_cast<HMONITOR>(UINT_PTR(3));
+            FullscreenEdgeWatch watch;
+            auto above=[](HWND)->HWND{return nullptr;};
+            auto below=[&](HWND){return host;};
+            watch.Arm(host,output,tray,0);
+            Assert::IsTrue(watch.Inspect(host,1,above));
+            watch.Attempted(1);
+            Assert::IsFalse(watch.Inspect(host,20,below));
+            Assert::IsFalse(watch.Inspect(host,30,above)); // storm bound
+            for(unsigned t=1000;t<=4000;t+=1000) {
+                watch.Arm(host,output,tray,t);
+                Assert::IsFalse(watch.Inspect(host,t,below));
+            }
+            Assert::IsTrue(watch.Inspect(host,4010,above)); // 11:05:44 then 11:05:48
+            watch.Attempted(4010);
+            Assert::IsFalse(watch.Inspect(host,5020,above)); // same obstruction
+        }
+
+        TEST_METHOD(EarlyWatchListensOnlyToDesktopAndRelevantShellTrays)
+        {
+            using Notice=FullscreenEdgeWatch::ReorderNotice;
+            const auto desk=reinterpret_cast<HWND>(UINT_PTR(1));
+            const auto primary=reinterpret_cast<HWND>(UINT_PTR(2));
+            const auto tray=reinterpret_cast<HWND>(UINT_PTR(3));
+            const auto other=reinterpret_cast<HWND>(UINT_PTR(4));
+            for(auto event:{EVENT_OBJECT_SHOW,EVENT_OBJECT_HIDE,EVENT_OBJECT_LOCATIONCHANGE}) {
+                Assert::IsTrue(Notice::Relevant(event,primary,OBJID_WINDOW,0,desk,primary,tray));
+                Assert::IsTrue(Notice::Relevant(event,tray,OBJID_WINDOW,0,desk,primary,tray));
+                Assert::IsFalse(Notice::Relevant(event,other,OBJID_WINDOW,0,desk,primary,tray));
+                Assert::IsFalse(Notice::Relevant(event,tray,OBJID_WINDOW,1,desk,primary,tray));
+            }
+            Assert::IsFalse(Notice::Relevant(EVENT_OBJECT_FOCUS,primary,OBJID_WINDOW,0,desk,primary,tray));
+        }
+
         TEST_METHOD(EarlyWatchInspectsOnlyARaisedTrayAndExpiresOnStalePlayback)
         {
             FullscreenEdgeWatch watch;

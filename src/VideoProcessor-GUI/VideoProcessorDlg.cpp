@@ -16279,15 +16279,17 @@ namespace
 	{
 		DisplayWindowGeometry::PhysicalCoordinates physical;
 		MONITORINFO info{sizeof(info)};
-		POINT cursor{};
-		if (!GetMonitorInfo(monitor, &info) || !GetCursorPos(&cursor)) return nullptr;
+		if (!GetMonitorInfo(monitor, &info)) return nullptr;
 		const wchar_t* name = (info.dwFlags & MONITORINFOF_PRIMARY) ?
 			L"Shell_TrayWnd" : L"Shell_SecondaryTrayWnd";
 		HWND bar = nullptr;
 		while ((bar = ::FindWindowExW(nullptr, bar, name, nullptr)) != nullptr) {
-			RECT rect{};
-			if (IsWindowVisible(bar) && GetWindowRect(bar, &rect) &&
-				FullscreenFlipRecovery::RetractedEdge(info.rcMonitor, rect, cursor))
+			// Stay subscribed while the tray is expanded or under the mouse.
+			// Revalidate the actual lip and cursor before any intervention.
+			RECT rect{}, overlap{};
+			if (GetWindowRect(bar, &rect) && IntersectRect(&overlap, &info.rcMonitor, &rect) &&
+				((overlap.left == info.rcMonitor.left && overlap.right == info.rcMonitor.right) ||
+				 (overlap.top == info.rcMonitor.top && overlap.bottom == info.rcMonitor.bottom)))
 				return bar;
 		}
 		return nullptr;
@@ -16308,6 +16310,11 @@ namespace
 			MonitorFromWindow(host, MONITOR_DEFAULTTONULL) != monitor ||
 			!GetMonitorInfo(monitor, &info) || !GetWindowRect(host, &bounds) ||
 			!EqualRect(&bounds, &info.rcMonitor) || !GetCursorPos(&cursor))
+			return;
+		RECT tray{};
+		if (watch && (!IsWindowVisible(watch->Taskbar()) ||
+			!GetWindowRect(watch->Taskbar(), &tray) ||
+			!FullscreenFlipRecovery::RetractedEdge(info.rcMonitor, tray, cursor)))
 			return;
 		FullscreenStack stack{host, bounds, cursor, shellPid};
 		EnumWindows(FullscreenStack::Visit, reinterpret_cast<LPARAM>(&stack));
@@ -16335,19 +16342,23 @@ namespace
 	// the dialog so no window move or renderer access occurs in a callback.
 	struct ShellReorderWatch
 	{
-		HWINEVENTHOOK hook = nullptr;
-		HWND dialog = nullptr, desktop = nullptr;
+		HWINEVENTHOOK hook = nullptr, location = nullptr;
+		HWND dialog = nullptr, desktop = nullptr, primary = nullptr, tray = nullptr;
 		FullscreenEdgeWatch::ReorderNotice notice;
 	};
 	thread_local ShellReorderWatch shellOrder;
 
-	void CALLBACK OnShellOrder(HWINEVENTHOOK hook, DWORD, HWND window, LONG object,
+	void CALLBACK OnShellOrder(HWINEVENTHOOK hook, DWORD event, HWND window, LONG object,
 		LONG child, DWORD, DWORD)
 	{
-		if (shellOrder.notice.Queue(shellOrder.hook, hook, shellOrder.desktop, window, object, child) &&
+		if (!hook || (hook != shellOrder.hook && hook != shellOrder.location)) return;
+		// Both subscriptions share a single pending check per watch.
+		const auto token = shellOrder.hook;
+		if (shellOrder.notice.Queue(token, hook == shellOrder.location ? token : hook, shellOrder.desktop,
+			window, object, child, event, shellOrder.primary, shellOrder.tray) &&
 			!::PostMessageW(shellOrder.dialog, WM_MESSAGE_FULLSCREEN_SHELL_REORDER,
-				reinterpret_cast<WPARAM>(hook), 0))
-			shellOrder.notice.Consume(hook);
+				reinterpret_cast<WPARAM>(token), 0))
+			shellOrder.notice.Consume(token);
 	}
 
 	bool WatchShellOrder(HWND dialog, HWND bar)
@@ -16358,8 +16369,14 @@ namespace
 			!GetWindowThreadProcessId(bar, &barPid) || barPid != pid) return false;
 		shellOrder.dialog = dialog;
 		shellOrder.desktop = GetDesktopWindow();
-		shellOrder.hook = SetWinEventHook(EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER,
+		shellOrder.primary = ::FindWindowW(L"Shell_TrayWnd", nullptr);
+		shellOrder.tray = bar;
+		shellOrder.hook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_REORDER,
 			nullptr, OnShellOrder, pid, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+		DWORD thread = GetWindowThreadProcessId(bar, nullptr);
+		if (shellOrder.hook && thread)
+			shellOrder.location = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE,
+				nullptr, OnShellOrder, pid, thread, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 		return shellOrder.hook != nullptr;
 	}
 }
@@ -16376,7 +16393,9 @@ void CVideoProcessorDlg::StopFullscreenEdgeWatch()
 {
 	if (!m_fullscreenEdgeWatch.Host()) return;
 	const auto hook = shellOrder.hook;
+	const auto location = shellOrder.location;
 	shellOrder = {};
+	if (location) UnhookWinEvent(location);
 	if (hook) UnhookWinEvent(hook);
 	KillTimer(FULLSCREEN_EDGE_TIMER_ID);
 	m_fullscreenEdgeWatch = {};
@@ -17844,13 +17863,16 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 			m_videoRenderer->SetNativeStatsOverlay(
 				pixels.data(), pixels.size(), width, height, stride);
 			if (cadenceLogTick == m_lastCadenceIntervalLogTick)
-				DebugLog::Log("OSD submitted: surface='%S' monitor=%S cadence='%S' frame_samples=%u avg_ms=%.3f avg_pct=%.2f avg_left_ms=%.3f max_ms=%.3f max_pct=%.2f max_left_ms=%.3f observed_mode=%u present='%S'",
+				DebugLog::Log("OSD submitted: surface='%S' monitor=%S cadence='%S' frame_samples=%u avg_ms=%.3f avg_pct=%.2f avg_left_ms=%.3f max_ms=%.3f max_pct=%.2f max_left_ms=%.3f observed_mode=%u present='%S' cost_basis=%s sync_wait_avg_ms=%.3f packet_lag_avg_ms=%.3f",
 					displayed.surfaceMode.GetString(), monitorDeviceName.c_str(),
 					displayed.cadenceIntervalEstimate.GetString(), displayed.headroom.frameSamples,
-					displayed.headroom.average.usedMs, displayed.headroom.average.usedPercent,
-					displayed.headroom.average.remainingMs, displayed.headroom.peak.usedMs,
-					displayed.headroom.peak.usedPercent, displayed.headroom.peak.remainingMs,
-					displayed.observedPresentMode, displayed.ObservedPresentName());
+					displayed.headroom.OsdAverage().usedMs, displayed.headroom.OsdAverage().usedPercent,
+					displayed.headroom.OsdAverage().remainingMs, displayed.headroom.OsdPeak().usedMs,
+					displayed.headroom.OsdPeak().usedPercent, displayed.headroom.OsdPeak().remainingMs,
+					displayed.observedPresentMode, displayed.ObservedPresentName(),
+					displayed.headroom.hasSubmission ? "submit" : displayed.headroom.frameSamples ? "legacy" : "unknown",
+					displayed.headroom.hasSubmission ? displayed.headroom.displayWaitAverageMs : -1.0,
+					displayed.headroom.hasSubmission ? displayed.headroom.packetLagAverageMs : -1.0);
 		}
 	}
 	if (nativeSweepBanner)

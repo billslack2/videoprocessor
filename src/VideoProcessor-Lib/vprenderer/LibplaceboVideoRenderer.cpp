@@ -26070,7 +26070,7 @@ bool LibplaceboVideoRenderer::GetPlaybackCounters(PlaybackCountersV1& counts) co
     return true;
 }
 
-bool LibplaceboVideoRenderer::GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart, PresentationHeadroomV2* headroom) const
+bool LibplaceboVideoRenderer::GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart, PresentationHeadroomV3* headroom) const
 {
     if (!m_impl) return false;
     counts = m_impl->displayObserver.Snapshot(reset, headroom);
@@ -30003,7 +30003,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 					uint64_t firstRemoved = 0, lastRemoved = 0, retainedSource = 0;
 					double lastRemovedMs = 0.0;
 					uint64_t keptHead = 0;
-					bool coveredGap = false, recoveredRepeat = false;
+					bool coveredGap = false, recoveredRepeat = false, readyAfterDraw = false;
 					struct Removed { uint64_t source; double age; bool repeat; };
 					std::array<Removed, 8> removed;
 					{
@@ -30062,7 +30062,19 @@ void LibplaceboVideoRenderer::RenderLoop()
 								history.CanKeepAfterCoveredGap(frameGeneration,epoch,serial,
 									head.sourceSequence,queueBefore,recoveryTarget,m_frameQueueMaxSize,oldestBeforeMs,
 									threshold,period,renderCycleMs);
-							if (steady || recoveredRepeat || coveredGap) {
+							// Preserve a ready head when a single long draw is followed
+							// by an immediately usable slot. Never block under queueMutex.
+							readyAfterDraw=matchedRecovery && !recoveredRepeat && !coveredGap &&
+								!m_transferStock && !m_reserveSettlement.remaining &&
+								!m_impl->cadencePendingActionId && correctionDecision.action==AlphaCadenceAction::None &&
+								!m_impl->temporalRenderer.Active() && head.converted &&
+								!head.frame.IsSourceDiscontinuity() &&
+								head.frame.InputSignalGeneration()==frame.InputSignalGeneration() &&
+								m_impl->flipQueue.Depth()==3 && m_impl->StableFlipOutput() &&
+								history.CanDrainAfterDraw(frameGeneration,epoch,serial,head.sourceSequence,
+									queueBefore,recoveryTarget,m_frameQueueMaxSize,oldestBeforeMs,threshold,
+									period,renderCycleMs) && m_impl->flipQueue.ReserveReadySlot();
+							if (steady || recoveredRepeat || coveredGap || readyAfterDraw) {
 								keptHead=head.sourceSequence;
 								retire=0;
 							}
@@ -30266,16 +30278,17 @@ void LibplaceboVideoRenderer::RenderLoop()
                             frameGeneration,sourceSequence,reserveResult,recoveryTarget,queueDepthAfterDequeue,
                             queueBefore,m_impl->flipQueue.CreditWaitMs(),reserveDisplayHz,m_impl->renderLoadDisplayRefreshHz.load());
 
-					if (keptHead && (coveredGap || recoveredRepeat || GetTickCount64() >= m_impl->nextKeptHeadLogMs))
+					if (keptHead && (coveredGap || recoveredRepeat || readyAfterDraw || GetTickCount64() >= m_impl->nextKeptHeadLogMs))
 					{
 					    m_impl->nextKeptHeadLogMs = GetTickCount64() + 5000;
 					    DebugLog::Log("VP recovery keep: source=%llu next=%llu depth=%zu target=%zu age_ms=%.3f period_ms=%.3f cycle_ms=%.3f reason=%s software_wait_ms=%.3f",
 					        sourceSequence, keptHead, queueBefore, recoveryTarget,
 					        oldestBeforeMs, 1000.0 / backlogHz, renderCycleMs,
-                            coveredGap?"covered_slot_timeout":recoveredRepeat?"single_repeat":"steady_progress",m_impl->flipQueue.SoftwareWaitMs());
-                        if (coveredGap || recoveredRepeat)
+                            readyAfterDraw?"immediate_slot_after_draw":coveredGap?"covered_slot_timeout":recoveredRepeat?"single_repeat":"steady_progress",m_impl->flipQueue.SoftwareWaitMs());
+                        if (coveredGap || recoveredRepeat || readyAfterDraw)
                             m_impl->recoveryHistory.Mark(frameGeneration,m_impl->renderLoadSubmissionSerial,
-                                GetTickCount64(),coveredGap?"covered_slot_timeout":"single_repeat",true);
+                                GetTickCount64(),readyAfterDraw?"immediate_slot_after_draw":
+                                    coveredGap?"covered_slot_timeout":"single_repeat",true);
 					}
 					if (recoveredBacklog)
 					{

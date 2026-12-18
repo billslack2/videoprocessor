@@ -29,8 +29,11 @@ all source/context checks; a missing scheduled result still ends readiness.
 Current-pixel continuation checks and cheap/native AR checks remain per input.
 Clean AR cuts and gradual hold-then-snap policy are not changed.
 
-The existing GPU utilization metric still measures total GPU output workload.
-The OSD labels it GPU output load. The source/output intervals remain separate.
+The OSD reports the elapsed GPU timestamp span per output and its
+percentage of the frame budget. This span may include stalls. See the
+[OSD timing definitions](DISPLAY_REFRESH_PRESENTATION.md#per-frame-budget-in-the-osd)
+for submission cost, display waits and packet completion. The source and
+output intervals remain separate.
 Runtime VP source/output processing logs report source render/reuse and output
 counts, plus input analysis stride, every two seconds.
 

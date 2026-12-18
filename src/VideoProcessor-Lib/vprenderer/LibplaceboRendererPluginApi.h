@@ -19,6 +19,8 @@ using GetPlaybackCountersFn = bool (__cdecl *)(const IVideoRenderer*, PlaybackCo
 // V5 is the first shipped display-counter interface. Versions 1-4 were local trials.
 static constexpr const char* VP_DISPLAY_COUNTERS_V5_EXPORT = "VideoProcessorGetDisplayCountersV5";
 using GetDisplayCountersV5Fn = bool (__cdecl *)(const IVideoRenderer*, DisplayCountersV2*, bool, bool, PresentationHeadroomV2*);
+static constexpr const char* VP_DISPLAY_COUNTERS_V6_EXPORT = "VideoProcessorGetDisplayCountersV6";
+using GetDisplayCountersV6Fn = bool (__cdecl *)(const IVideoRenderer*, DisplayCountersV2*, bool, bool, PresentationHeadroomV3*);
 #include <StartupPresentationReadiness.h>
 #include <AnalysisDiagnosticTrace.h>
 #include <ITimingClock.h>

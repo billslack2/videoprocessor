@@ -164,6 +164,18 @@ public:
         return Same(lease) && !reserved && lateCredit.Consume(result);
     }
 
+    // Reserve an already free slot for the next FIFO head. Unlike a
+    // retired spare this credit is carried through the normal Present.
+    // A failed poll must leave the watchdog and any late signal intact.
+    bool ReserveReadySlot()
+    {
+        auto pending = Pending();
+        if (!pending || waitStart || lateCredit.owed || lateCredit.recovering ||
+            bypass || Wait(pending, 0) != WAIT_OBJECT_0) return false;
+        BeginWait();
+        return Complete(pending, WAIT_OBJECT_0);
+    }
+
     // Only after independently confirming an extra refresh. Never wait for
     // another signal here or spend one assigned to a submitted fallback.
     bool TryRetireSpare()
