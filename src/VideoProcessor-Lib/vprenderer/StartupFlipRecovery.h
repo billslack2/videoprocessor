@@ -406,7 +406,8 @@ class FlipTransitionRecovery
     int64_t deadline=0, floor=0, first=0;
     unsigned samples=0, retired=0;
     bool highWindow=false;
-    double initialMs=0, initialLead=0, previousMs=0, previousLead=0;
+    double initialMs=0, initialLead=0, previousMs=0, previousLead=0, referenceMs=0;
+    bool drawPressure=false;
     DisplayCountersV1 counts{};
 
     void ClearVotes() { samples=0; first=0; approved=0; }
@@ -416,6 +417,10 @@ public:
     bool Active() const { return deadline != 0; }
     int64_t Edge() const { return edge; }
     unsigned Retired() const { return retired; }
+    bool WaitingForReturn() const { return mode==4 && lastScreen; }
+    bool ConfirmedDrawWait(uint64_t source) const {
+        return Active() && approved && approved==source && drawPressure;
+    }
 
     // Sample both sides of the change. A batched publication may no longer
     // carry the one-shot flipChange timestamp. Never bridge a reset, a
@@ -457,14 +462,16 @@ public:
         const bool continuous=same && f.screen>lastScreen && f.source>lastSource &&
             f.screen-lastScreen<=i.frequency*3/4;
         const bool changed=continuous && mode==4 && f.mode==3;
-        const bool marked=f.flipChange>edge && f.flipChange>=c.cutoff && f.flipChange<=f.screen &&
-            i.now-f.flipChange<=i.frequency;
+        const int64_t transition=(std::max)(f.flipChange,f.independentReturn);
+        const bool marked=transition>edge && transition>=c.cutoff && transition<=f.screen &&
+            i.now-transition<=i.frequency;
         const bool interrupted=Active() && ((!continuous && !duplicate) || f.mode!=3 ||
             !DisplayEventsUnchanged(counts,c) || c.displayed<counts.displayed || c.intervals<counts.intervals);
         output=o; frequency=i.frequency; hz=i.displayHz; cutoff=c.cutoff;
         lastScreen=f.screen; lastSource=f.source; mode=f.mode; counts=c;
         if (marked || (changed && f.screen>edge)) {
-            edge=marked ? f.flipChange : f.screen;
+            edge=marked ? transition : f.screen;
+            referenceMs=f.independentReturn==edge ? f.priorIndependentMs : 0;
             Close();
             retired=0;
             if (mode==3 && !startup) {
@@ -483,13 +490,21 @@ public:
         const double lead=f.leadMs*scale;
         const double age=f.totalMs*scale-o.reserve;
         const double callback=i.callbackAgeMs*scale-o.reserve;
-        const bool normal=StartupFlipRecovery::DelayBand(f,hz,o.reserve)==1;
+        // On film the driver can block inside the draw instead of at
+        // the waitable slot. Compare the same output before and after
+        // composition. A short GPU transfer alone cannot prove this wait.
+        const double delta=(f.totalMs-referenceMs)*scale;
+        const bool stepped=referenceMs>0 && delta>=0.65 && delta<=2.35;
+        const bool normal=StartupFlipRecovery::DelayBand(f,hz,o.reserve)==1 && !stepped;
+        drawPressure=stepped && f.displayWaitMs*scale>=0.25 && f.displayWaitMs*scale<=1.0 &&
+            f.reserve==o.reserve && f.callbackToDequeueMs>0 && f.callbackToScreenMs>0;
         // At 24 Hz the Epson can have only 2.32 periods of presentation
         // lead. An extra queued source then fits below the in-flight delay
         // threshold. Require both a real surplus and a full callback period.
         const bool queuedExtra=i.depth>o.reserve && callback>=1.0;
-        const bool high=lead>=2.25 && lead<=3.25 && (age>=4.05 || queuedExtra) && age<=6.0 &&
-            age-lead>=1.15 && age-lead<=3.05 && callback>=0.75 && callback<3 &&
+        const bool high=lead>=2.25 && lead<=3.25 && (age>=4.05 || queuedExtra || stepped) && age<=6.0 &&
+            age-lead>=(stepped ? 0.95 : 1.15) && age-lead<=3.05 && callback>=0.75 && callback<3 &&
+            (!referenceMs || stepped) &&
             i.depth>=o.reserve && i.depth<=o.reserve+2 && !normal;
         if (!high && !normal) { ClearVotes(); return nullptr; }
         if (samples && (highWindow!=high || std::abs(initialMs-f.totalMs)*scale>0.25 ||

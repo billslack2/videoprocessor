@@ -9210,9 +9210,9 @@ struct LibplaceboVideoRenderer::Impl
             else earlyReserve.Flip(flipTransition.Edge(),frequency);
         }
         if (reason)
-            DebugLog::Log("VP flip transition: result=%s source=%llu mode=%u depth=%zu reserve=%zu retired=%u present_ms=%.3f total_ms=%.3f",
+            DebugLog::Log("VP flip transition: result=%s source=%llu mode=%u depth=%zu reserve=%zu retired=%u present_ms=%.3f total_ms=%.3f prior_ms=%.3f display_wait_ms=%.3f",
                 reason, record.sourceSequence, frame.mode, record.queueDepthAfterDequeue, reserve,
-                flipTransition.Retired(), frame.leadMs, frame.totalMs);
+                flipTransition.Retired(), frame.leadMs, frame.totalMs, frame.priorIndependentMs, frame.displayWaitMs);
         using Result = StartupFlipRecovery::Result;
         const auto status = startupFlip.Observe(ticket,submitted,frame,counts);
         if (status == Result::Waiting) return;
@@ -22572,7 +22572,8 @@ releaseDriftBaseRetention =
             // batched observer can lose the edge before depth increases.
             const bool startupCheck = activeSettings.delay.startup && startupFlip.Active(ticket);
             if (startupCheck || flipTransition.Active() || (activeSettings.delay.presentation &&
-                (record.queueDepthAfterDequeue > desiredQueueDepth || record.sourceSequence % 6 == 0) &&
+                (flipTransition.WaitingForReturn() || record.queueDepthAfterDequeue > desiredQueueDepth ||
+                    record.sourceSequence % 6 == 0) &&
                 StableFlipOutput())) {
                 const bool eligible = sourceRepeat == SourceRepeatKind::NewSource &&
                     state.displayMode && !state.displayMode->IsInterlaced() &&
@@ -30141,10 +30142,17 @@ void LibplaceboVideoRenderer::RenderLoop()
                                     m_impl->startupFlip.CanAdvanceSource(m_impl->liveStartCutoff.load(),
                                         m_impl->FlipOutput(recoveryTarget),sourceSequence,queueBefore,
                                         oldestBeforeMs,reserveDisplayHz);
+                                // A wait ending at a proven display event can consume
+                                // most of a film frame inside the draw. Require the
+                                // measured pre-composition reference for this path.
+                                const bool drawWait = transitionCheck && !keptHead && slots==3 &&
+                                    !m_impl->flipQueue.Bypassed() && queueBefore<m_frameQueueMaxSize &&
+                                    m_impl->flipTransition.ConfirmedDrawWait(sourceSequence) &&
+                                    renderCycleMs<period*1.25;
                                 const bool transitionReady = transitionCheck &&
                                     m_impl->flipTransition.CanRetire(m_impl->FlipOutput(recoveryTarget),sourceSequence,
                                         queueDepthAfterDequeue,queueBefore,oldestBeforeMs,reserveDisplayHz,
-                                        reliable && AlphaQueuePolicy::CanMaintainReserve(recoveryTarget,slots,m_frameQueueMaxSize));
+                                        (reliable || drawWait) && AlphaQueuePolicy::CanMaintainReserve(recoveryTarget,slots,m_frameQueueMaxSize));
                                 const size_t extra = sourceCheck ? size_t(advance) : previewCheck ?
                                     m_reserveSettlement.ObservePreview(recoveryTarget,queueDepthAfterDequeue,
                                         queueBefore,frame.IsSourceDiscontinuity() ? 0 : renderCycleMs,period) :
@@ -30169,7 +30177,7 @@ void LibplaceboVideoRenderer::RenderLoop()
                                             !item.conversionFailed && item.converted;
                                     }
                                     reserveResult = ready ? (advance ? "startup_pre_present" : previewCheck ? "preview_restore" :
-                                        transitionReady ? "flip_delay" :
+                                        transitionReady ? (drawWait ? "flip_draw_wait" : "flip_delay") :
                                         earlyCheck ? earlyReserve.Reason() : "settle_excess") : "unsafe_head";
                                     if (earlyCheck) earlyReserve.ClearEvidence();
                                     if (ready) {

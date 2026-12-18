@@ -734,6 +734,55 @@ namespace Tests
             Assert::IsFalse(a.CanTrim());
         }
 
+        TEST_METHOD(FilmReturnUsesDisplayWaitAndPreCompositionTimingAtFourQueued) {
+            // 23:18:03 to 23:18:09. Two stall recoveries left the FIFO on
+            // target, but an extra refresh was spent inside the draw.
+            for (int kind=0;kind<5;++kind) {
+                TransitionFeed a;
+                a.i.captureHz=a.i.displayHz=24;
+                PassiveDisplayStatistics::FlipHistory history;
+                a.Observe(3,4,174,117.326,296.409);
+                a.f.reserve=4; a.f.stableSince=a.f.screen-800000;
+                a.f.callbackToScreenMs=290.757; a.f.callbackToDequeueMs=167.040;
+                history.Record(a.f,24,1000000);
+                a.Observe(4,4,207.9,206.353,421.390);
+                history.Record(a.f,24,1000000);
+                a.i.now+=730000;
+                a.i.source+=17;
+                a.Observe(3,4,208.7,124.346,338.075);
+                if (kind==2) ++a.f.revision;
+                history.Record(a.f,24,1000000);
+                if (kind==2) {
+                    Assert::IsTrue(!a.f.independentReturn && !a.f.priorIndependentMs);
+                    continue;
+                }
+                Assert::AreEqual(296.409,a.f.priorIndependentMs,0.001);
+                Assert::IsFalse(a.transition.Active()); // sparse mode pair missed
+                a.f.displayWaitMs=kind==1 ? 0 : 33;
+                if (kind==3) a.f.priorIndependentMs=338.0;
+                if (kind==4) a.f.priorIndependentMs=0;
+                bool ready=false;
+                for (int k=0;k<65;++k) {
+                    a.f.callbackToDequeueMs=k%2 ? 170.141 : 167.046;
+                    a.f.callbackToScreenMs=332.414;
+                    a.Observe(3,4,k%2 ? 211.142 : 208.007,k%2 ? 124.346 : 121.254,338.075);
+                    if (a.CanTrim(5,169.10,a.transition.ConfirmedDrawWait(a.i.source))) {
+                        ready=true;
+                        break;
+                    }
+                }
+                Assert::IsTrue(ready==(kind==0));
+                if (ready) {
+                    a.Trim();
+                    for (int k=0;k<45;++k) {
+                        a.Observe(3,4,174,117.326,296.409);
+                        Assert::IsFalse(a.CanTrim(5,170.0));
+                    }
+                    Assert::IsTrue(a.transition.Retired()==1 && !a.transition.Active());
+                }
+            }
+        }
+
         TEST_METHOD(LateFlipNeedsActualChangeFreshDisplayAndIndependentCallbackEvidence) {
             TransitionFeed steady;
             Assert::IsFalse(steady.High());

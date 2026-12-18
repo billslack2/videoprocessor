@@ -36,6 +36,9 @@ struct DisplayDelay
     size_t reserve = 0;
     // Same displayed source, in QPC time. Zero means no qualified evidence.
     double callbackToScreenMs = 0, callbackToDequeueMs = 0;
+    // Internal observer evidence. A confirmed wait belongs to this draw.
+    int64_t independentReturn = 0;
+    double priorIndependentMs = 0, displayWaitMs = 0;
 
     // A sample belongs to exactly one output lifetime. Callers additionally
     // decide which modes, source range and age are appropriate for their use.
@@ -90,6 +93,40 @@ inline DisplayDelay MeasureDelay(const OutputIntent& i, int64_t screen, int64_t 
         i.end, screen, screen > i.end ? (screen - i.end) * 1000.0 / hz : 0.0,
         toSubmit + (screen - i.start) * 1000.0 / hz, mode};
 }
+
+// The render thread can miss the exact change during a stall. Keep the
+// worker's most recent same-output return independent of one missing clock
+// pair. It can open a measurement window, never authorize a retirement.
+struct FlipHistory {
+    DisplayDelay last{};
+    double reference=0, hz=0;
+    int64_t referenceAt=0, returned=0;
+    void Record(DisplayDelay& f, double rate, int64_t ticks) {
+        if (!f.screen || !f.source || ticks<=0) return;
+        if (!last.screen || f.screen<=last.screen || f.screen-last.screen>ticks ||
+            f.source<=last.source || !PresentationConfig::MatchedSourceRate(hz,rate) ||
+            !last.MatchesOutput(f.generation,f.epoch,f.revision,f.viewport,f.chain)) {
+            *this={};
+        }
+        if (f.mode==3) {
+            if (last.mode==4) returned=f.screen;
+            if (returned && f.screen-returned<=ticks) {
+                f.independentReturn=returned;
+                if (referenceAt && returned>=referenceAt && returned-referenceAt<=10*ticks)
+                    f.priorIndependentMs=reference;
+            } else if (f.reserve && !f.needsReprime && f.stableSince>0 &&
+                       f.screen-f.stableSince>=ticks/2 && f.callbackToScreenMs>0) {
+                referenceAt=f.screen;
+                reference=f.totalMs;
+            }
+        } else {
+            returned=0;
+            if (f.mode!=4) referenceAt=0;
+        }
+        last=f;
+        hz=rate;
+    }
+};
 
 inline bool ComposedCopy(uint32_t mode)
 {
@@ -236,6 +273,7 @@ class Meter
     int64_t screen = 0, latestMatched = 0, flipChange = 0;
     DisplayCountersV2 totals{};
     DisplayDelay delay{};
+    FlipHistory flipHistory;
     HeadroomWindow headroom;
 
     static bool Matches(const OutputIntent& i, const Event& e)
@@ -348,6 +386,9 @@ class Meter
         auto next = MeasureDelay(i, at, frequency, e.mode);
         if (i.settledReserve && continuous && !switched)
             TrackReserve(next, delay, i, frequency);
+        if (next.screen) next.displayWaitMs=headroom.LastDisplayWaitMs();
+        if (i.perRefresh && !i.repeat) flipHistory.Record(next,i.hz,frequency);
+        else flipHistory={};
         delay = next;
         if (delay.screen) delay.flipChange = flipChange;
         previous = i;
@@ -364,6 +405,7 @@ class Meter
         latestMatched = 0;
         totals = {};
         totals.cutoff = floor;
+        flipHistory={};
         Boundary();
     }
 

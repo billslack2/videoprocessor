@@ -529,7 +529,10 @@ distinct displayed sources. A correction requires a normal presentation
 lead, sustained excess source delay, and a ready successor that preserves
 the configured reserve. VP can retire at most two sources, one at a time,
 and verifies a one-frame improvement before a second skip. Each step needs
-fresh evidence after the preceding correction. See VP flip transition
+fresh evidence after the preceding correction. On a brief return from
+composition, a wait during the draw can also qualify if PresentMon ties
+the wait to the display and the prior direct output confirms the extra
+delay. See VP flip transition
 and VP source reserve in the log.
 
 ### Optional scene correction
