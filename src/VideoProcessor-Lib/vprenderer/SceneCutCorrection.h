@@ -77,6 +77,16 @@ public:
         quietUntil = now + 3 * actedFrequency;
         return false;
     }
+    // The first draw of a new viewport publishes its startup context
+    // *after* Evaluate. Follow just that publication, never a later resize,
+    // output invalidation, or an intervening UI request.
+    bool PublishViewport(uint64_t priorRevision, uint64_t serial, uint64_t source) {
+        if (!source || source!=viewportSource || source!=lastInput ||
+            priorRevision!=revision || serial!=viewport) return false;
+        ++revision;
+        viewportSource=0;
+        return true;
+    }
     double Baseline() const { return base; }
     unsigned Learning() const { return learn; }
     unsigned Confirmed() const { return streak; }
@@ -118,6 +128,7 @@ public:
         if (sameStream && base && mode==3 && monitor && format && !recoveryFloor &&
             ctx.viewport>viewport && ctx.revision>revision && ctx.liveStart==liveStart) {
             revision=ctx.revision;
+            viewportSource=i.sourceSequence;
             viewport=ctx.viewport;
             candidate=AlphaCadenceAction::None;
             streak=0;
@@ -352,6 +363,7 @@ private:
 
     double referenceHz = 0;
     uint64_t generation = 0, revision = 0, viewport = 0, lastInput = 0, lastCut = 0;
+    uint64_t viewportSource = 0;
     uint64_t queueGeneration = 0, epoch = 0, format = 0, recoveryFloor = 0;
     uintptr_t monitor = 0;
     uint64_t actedGeneration = 0, actedEpoch = 0;

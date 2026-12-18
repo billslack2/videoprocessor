@@ -652,9 +652,17 @@ public:
             f.ctx.dropPrepared=true;
             f.Hold(2,354.260);
             ++f.ctx.viewport; ++f.ctx.revision;
-            f.Hold(9,354.260,true); // Old view's reports cannot vote or verify.
+            f.Hold(1,354.260,true); // Request is applied before scene evaluation.
+            // The render thread publishes another revision later in this draw.
+            Assert::IsFalse(f.policy.PublishViewport(f.ctx.revision+1,f.ctx.viewport,f.i.sourceSequence));
+            Assert::IsFalse(f.policy.PublishViewport(f.ctx.revision,f.ctx.viewport+1,f.i.sourceSequence));
+            Assert::IsFalse(f.policy.PublishViewport(f.ctx.revision,f.ctx.viewport,f.i.sourceSequence+1));
+            Assert::IsTrue(f.policy.PublishViewport(f.ctx.revision,f.ctx.viewport,f.i.sourceSequence));
+            ++f.ctx.revision;
+            Assert::IsFalse(f.policy.PublishViewport(f.ctx.revision,f.ctx.viewport,f.i.sourceSequence));
+            f.Hold(8,354.260,true); // Old view's reports cannot vote or verify.
             Assert::IsTrue(f.policy.Confirmed()==0 && std::abs(f.policy.Baseline()-268.114)<0.01);
-            ++f.s.frame.viewport; ++f.s.frame.revision;
+            ++f.s.frame.viewport; f.s.frame.revision=f.ctx.revision;
             double age=354.260;
             if (ready) {
                 age-=1001.0/24;
@@ -670,6 +678,19 @@ public:
             }
             f.Hold(400,270.85,true);
         }
+    }
+    TEST_METHOD(EpsonViewportPublicationCannotExcuseAnotherRevision) {
+        Feed f; f.ctx.monitor=11; f.ctx.format=2;
+        f.Learn(); f.ctx.allowLearning=false;
+        ++f.ctx.viewport; ++f.ctx.revision;
+        f.Hold(1,149);
+        Assert::IsTrue(f.policy.PublishViewport(f.ctx.revision,f.ctx.viewport,f.i.sourceSequence));
+        ++f.ctx.revision;
+        f.Hold(1,149);
+        Assert::IsTrue(f.policy.Baseline()>0);
+        ++f.ctx.revision;
+        f.Hold(1,149);
+        Assert::IsTrue(!f.policy.Baseline());
     }
     TEST_METHOD(EpsonViewChangeCannotCarryDelayAcrossSourceOrOutputReset) {
         for (int fault=0;fault<9;++fault) {

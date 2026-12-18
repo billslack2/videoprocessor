@@ -6277,11 +6277,23 @@ struct LibplaceboVideoRenderer::Impl
     uint64_t startupPublishedRevision=0;
     StartupPresentation::Context startupDesiredContext{};
 
-    void UpdateStartupContext(const StartupPresentation::Context& context, bool required)
+    void UpdateStartupContext(const StartupPresentation::Context& context, bool required, uint64_t source)
     {
         if (StartupPresentation::SameContext(StartupPresentation::Reset(startupDesiredContext),context)) return;
+        const auto priorRevision=startupReadinessRevision.fetch_add(1,std::memory_order_acq_rel);
+#if defined(VP_SCENE_CORRECTION)
+        const auto& old=startupDesiredContext;
+        if (context.viewportEpoch>old.viewportEpoch && context.rendererGeneration==old.rendererGeneration &&
+            context.rasterWidth==old.rasterWidth && context.rasterHeight==old.rasterHeight &&
+            context.sourceGeneration==old.sourceGeneration && context.sourceFormatKey==old.sourceFormatKey &&
+            sceneCut.PublishViewport(priorRevision,context.viewportEpoch,source))
+            DebugLog::Log("VP scene viewport published: source=%llu viewport=%llu revision=%llu base_ms=%.3f",
+                source,context.viewportEpoch,priorRevision+1,sceneCut.Baseline());
+#else
+        (void)priorRevision;
+        (void)source;
+#endif
         startupDesiredContext=context;
-        startupReadinessRevision.fetch_add(1,std::memory_order_acq_rel);
         std::unique_lock<std::mutex> lock(startupReadinessMutex,std::try_to_lock);
         if (lock.owns_lock()) {
             startupReadiness=StartupPresentation::Reset(context,required,startupReadiness);
@@ -17364,7 +17376,7 @@ struct LibplaceboVideoRenderer::Impl
             (static_cast<uint64_t>(actualOutput.encoding)<<32);
         const bool startupRequired=automaticSourceCropRequested && configuredScreenActive &&
             !fixedCropAspectConfigured;
-        UpdateStartupContext(startupContext,startupRequired);
+        UpdateStartupContext(startupContext,startupRequired,sourceSequence);
         const uint64_t startupFrameRevision=startupReadinessRevision.load(std::memory_order_acquire);
         // Refit immutable source geometry for a new output contract, including
         // a paused source or the delayed packet selected from retained history.
