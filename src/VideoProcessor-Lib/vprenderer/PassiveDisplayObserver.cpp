@@ -87,7 +87,7 @@ struct PassiveDisplayObserver::State {
     std::atomic<uint32_t> targetThread{0};
     mutable std::mutex publicationMutex;
     DisplayCountersV2 publication;
-    PresentationHeadroomV3 publishedHeadroom{};
+    PresentationHeadroomV4 publishedHeadroom{};
     int64_t publishedFrequency = 0;
     PassiveDisplayStatistics::DisplayDelay publishedDelay{}, loggedDelay{};
     int64_t frequency = 0;
@@ -109,10 +109,12 @@ struct PassiveDisplayObserver::State {
         if (delay.screen && (delay.generation != loggedDelay.generation ||
             delay.epoch != loggedDelay.epoch || delay.mode != loggedDelay.mode ||
             delay.screen - loggedDelay.screen >= frequency)) {
-            DebugLog::Log("VP observed display delay: generation=%llu epoch=%llu source=%llu mode=%u swap_end_qpc=%lld screen_qpc=%lld present_ms=%.3f total_ms=%.3f headroom_samples=%u work_min_ms=%.3f flip_min_ms=%.3f display_wait_ms=%.3f callback_screen_ms=%.3f callback_dequeue_ms=%.3f",
+            DebugLog::Log("VP observed display delay: generation=%llu epoch=%llu source=%llu mode=%u swap_end_qpc=%lld screen_qpc=%lld present_ms=%.3f total_ms=%.3f headroom_samples=%u work_min_ms=%.3f flip_min_ms=%.3f display_wait_ms=%.3f callback_screen_ms=%.3f callback_dequeue_ms=%.3f render_samples_5s=%u render_avg_ms=%.3f render_max_ms=%.3f headroom_avg_ms=%.3f headroom_worst_ms=%.3f submit_avg_ms=%.3f packet_lag_avg_ms=%.3f",
                 delay.generation, delay.epoch, delay.source, delay.mode, delay.swapEnd, delay.screen,
                 delay.leadMs, delay.totalMs, headroom.samples, headroom.workMs, headroom.flipMs, meter.LastDisplayWaitMs(),
-                delay.callbackToScreenMs, delay.callbackToDequeueMs);
+                delay.callbackToScreenMs, delay.callbackToDequeueMs, headroom.frameSamples,
+                headroom.average.usedMs, headroom.peak.usedMs, headroom.average.remainingMs,
+                headroom.worstRemainingMs, headroom.submitAverage.usedMs, headroom.packetLagAverageMs);
             loggedDelay = delay;
         }
         std::lock_guard<std::mutex> lock(publicationMutex);
@@ -368,7 +370,7 @@ void PassiveDisplayObserver::SetPreviewSuspended(bool suspended) noexcept {
 }
 // UI only. This mutex protects a short snapshot copy and never touches
 // the render producer. The cutoff makes delayed pre-reset events harmless.
-DisplayCountersV2 PassiveDisplayObserver::Snapshot(bool reset, PresentationHeadroomV3* headroom) const {
+DisplayCountersV2 PassiveDisplayObserver::Snapshot(bool reset, PresentationHeadroomV4* headroom) const {
     if (headroom) *headroom = {};
     if (!state) return {};
     if (reset) state->meter.RequestReset(ObserverQpc());

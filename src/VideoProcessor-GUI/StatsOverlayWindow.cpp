@@ -761,23 +761,31 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
         if (stats.isAlphaRenderer)
         {
             const auto& h = stats.headroom;
-            CString frameCost(L"---"), latency(L"---");
+            CString total(L"---"), margin(L"---"), submit(L"---"), latency(L"---");
             const bool measuring = stats.playbackPhase == OsdPlaybackSession::Phase::Counting;
             const bool matched = measuring && stats.displayCounters.fresh && h.frameSamples;
             if (!measuring)
-                frameCost = latency = L"warming...";
+                total = margin = submit = latency = L"warming...";
             else if (matched) {
-                const auto& avg = h.OsdAverage();
-                const auto& peak = h.OsdPeak();
-                frameCost = format(L"avg %.2f ms (%.1f%%)  max %.2f ms (%.1f%%)",
-                    avg.usedMs, avg.usedPercent, peak.usedMs, peak.usedPercent);
+                const auto cost = [&](const auto& avg, const auto& peak) {
+                    return format(L"avg %.2f ms (%.1f%%)  max %.2f ms (%.1f%%)",
+                        avg.usedMs, avg.usedPercent, peak.usedMs, peak.usedPercent);
+                };
+                total = cost(h.average, h.peak);
+                margin = h.hasWorstRemaining ?
+                    format(L"avg %.2f ms  worst %.2f ms", h.average.remainingMs, h.worstRemainingMs) :
+                    format(L"avg %.2f ms  worst ---", h.average.remainingMs);
                 // Never subtract an observer average from the CPU rows.
                 // Those are separate two-second cohorts of renderer calls.
-                if (h.hasSubmission)
+                if (h.hasSubmission) {
+                    submit = cost(h.submitAverage, h.submitPeak);
                     latency = format(L"Sync wait %.2f ms, packet lag %.2f ms",
                         h.displayWaitAverageMs, h.packetLagAverageMs);
+                }
             }
-            add(matched && !h.hasSubmission ? L"Legacy (5s):" : L"Submit (5s):", frameCost, false);
+            add(L"Total incl. GPU:", total, false);
+            add(L"Headroom (5s):", margin, false);
+            add(L"Submit (5s):", submit, false);
             add(L"Timing (5s avg):", latency, false);
         }
     }

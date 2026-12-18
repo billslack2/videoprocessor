@@ -235,9 +235,9 @@ public:
     }
 
     // Snapshot only on observer publication, never on the render thread.
-    PresentationHeadroomV3 Snapshot() const
+    PresentationHeadroomV4 Snapshot() const
     {
-        PresentationHeadroomV3 result{};
+        PresentationHeadroomV4 result{};
         if (!count) return result;
         const auto newest = points[(first + count - 1) % points.size()].at;
         const auto add = [&](PresentationHeadroomV2::Frame& average,
@@ -264,6 +264,8 @@ public:
             // Keep cost, utilization and signed margin paired. Never combine
             // maxima from different submissions or add time queued for display.
             add(result.average, result.peak, throughPacket, p.period);
+            if (!result.frameSamples || remaining < result.worstRemainingMs)
+                result.worstRemainingMs = remaining;
             add(result.submitAverage, result.submitPeak, p.submit, p.period);
             result.displayWaitAverageMs += p.sync;
             result.packetLagAverageMs += p.packetLag;
@@ -277,6 +279,7 @@ public:
         result.displayWaitAverageMs /= result.frameSamples;
         result.packetLagAverageMs /= result.frameSamples;
         result.hasSubmission = true;
+        result.hasWorstRemaining = true;
         return result;
     }
 };
@@ -474,7 +477,7 @@ public:
         result.hasPlannedRepeats = true;
         return result;
     }
-    PresentationHeadroomV3 Headroom() const { return headroom.Snapshot(); }
+    PresentationHeadroomV4 Headroom() const { return headroom.Snapshot(); }
     double LastDisplayWaitMs() const { return headroom.LastDisplayWaitMs(); }
     DisplayDelay LatestDelay() const { return delay; }
     void ReportGap()

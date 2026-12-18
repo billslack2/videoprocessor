@@ -17863,7 +17863,7 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 			m_videoRenderer->SetNativeStatsOverlay(
 				pixels.data(), pixels.size(), width, height, stride);
 			if (cadenceLogTick == m_lastCadenceIntervalLogTick)
-				DebugLog::Log("OSD submitted: surface='%S' monitor=%S cadence='%S' frame_samples=%u avg_ms=%.3f avg_pct=%.2f avg_left_ms=%.3f max_ms=%.3f max_pct=%.2f max_left_ms=%.3f observed_mode=%u present='%S' cost_basis=%s sync_wait_avg_ms=%.3f packet_lag_avg_ms=%.3f",
+				DebugLog::Log("OSD submitted: surface='%S' monitor=%S cadence='%S' frame_samples=%u avg_ms=%.3f avg_pct=%.2f avg_left_ms=%.3f max_ms=%.3f max_pct=%.2f max_left_ms=%.3f observed_mode=%u present='%S' cost_basis=%s sync_wait_avg_ms=%.3f packet_lag_avg_ms=%.3f render_avg_ms=%.3f render_max_ms=%.3f headroom_avg_ms=%.3f headroom_worst_ms=%.3f worst_available=%d",
 					displayed.surfaceMode.GetString(), monitorDeviceName.c_str(),
 					displayed.cadenceIntervalEstimate.GetString(), displayed.headroom.frameSamples,
 					displayed.headroom.OsdAverage().usedMs, displayed.headroom.OsdAverage().usedPercent,
@@ -17872,7 +17872,10 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 					displayed.observedPresentMode, displayed.ObservedPresentName(),
 					displayed.headroom.hasSubmission ? "submit" : displayed.headroom.frameSamples ? "legacy" : "unknown",
 					displayed.headroom.hasSubmission ? displayed.headroom.displayWaitAverageMs : -1.0,
-					displayed.headroom.hasSubmission ? displayed.headroom.packetLagAverageMs : -1.0);
+					displayed.headroom.hasSubmission ? displayed.headroom.packetLagAverageMs : -1.0,
+					displayed.headroom.average.usedMs, displayed.headroom.peak.usedMs,
+					displayed.headroom.average.remainingMs, displayed.headroom.worstRemainingMs,
+					int(displayed.headroom.hasWorstRemaining));
 		}
 	}
 	if (nativeSweepBanner)

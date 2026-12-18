@@ -26095,7 +26095,7 @@ bool LibplaceboVideoRenderer::GetPlaybackCounters(PlaybackCountersV1& counts) co
     return true;
 }
 
-bool LibplaceboVideoRenderer::GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart, PresentationHeadroomV3* headroom) const
+bool LibplaceboVideoRenderer::GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart, PresentationHeadroomV4* headroom) const
 {
     if (!m_impl) return false;
     counts = m_impl->displayObserver.Snapshot(reset, headroom);

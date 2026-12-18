@@ -433,9 +433,14 @@ public:
             // The older export still describes the full packet interval.
             const PresentationHeadroomV2 old=h;
             Assert::AreEqual(10.848+packetDelay/10000.0,old.average.usedMs,0.0001);
+            const PresentationHeadroomV3 v6=h;
+            Assert::AreEqual(10.848, v6.submitAverage.usedMs, 0.0001);
+            Assert::IsTrue(h.hasWorstRemaining);
+            Assert::AreEqual(1001.0/24-old.average.usedMs,h.worstRemainingMs,0.0001);
             Assert::IsTrue(m.Snapshot().intervals==124 && !m.Snapshot().held);
             m.ReportGap();
             Assert::IsFalse(m.Headroom().hasSubmission);
+            Assert::IsFalse(m.Headroom().hasWorstRemaining);
         }
     }
 
@@ -579,6 +584,8 @@ public:
         Assert::AreEqual(4.0, h.peak.usedMs, 0.000001);
         Assert::AreEqual(20.0, h.peak.usedPercent, 0.000001);
         Assert::AreEqual(16.0, h.peak.remainingMs, 0.000001);
+        Assert::AreEqual(1000.0/50.005-3.9999, h.worstRemainingMs, 0.000001);
+        Assert::IsTrue(h.worstRemainingMs<h.peak.remainingMs);
     }
 
     TEST_METHOD(WindowedCopyCountsWorkThroughPacketCompletionWithoutVsyncOrFlipCredit)
@@ -618,6 +625,7 @@ public:
         Assert::IsTrue(h.frameSamples==120 && !h.samples);
         Assert::AreEqual(4.0,h.peak.usedMs,0.0001);
         Assert::AreEqual(9.6,h.peak.usedPercent,0.0001);
+        Assert::AreEqual(1000.0/24-4,h.worstRemainingMs,0.0001);
         Assert::AreEqual(1.0,h.submitPeak.usedMs,0.0001);
         Assert::AreEqual(2.4,h.submitPeak.usedPercent,0.0001);
         const auto counts=m.Snapshot();
@@ -639,6 +647,34 @@ public:
         }
     }
 
+    TEST_METHOD(GpuCompletionHeadroomPairsEachFrameAndExpiresAtFiveSeconds)
+    {
+        Meter m;
+        ObserveMargin(m,1000,1600,1005,2);
+        // 50 Hz. One 10 ms submission completes 13 ms later, the next
+        // 15 ms submission overlaps completion. The two peaks cannot add.
+        ObserveMargin(m,1200,1800,1335,10);
+        ObserveMargin(m,1400,2000,1403,15);
+        auto h=m.Headroom();
+        Assert::IsTrue(h.hasWorstRemaining && h.frameSamples==2);
+        Assert::AreEqual(19.0,h.average.usedMs,0.0001);
+        Assert::AreEqual(23.0,h.peak.usedMs,0.0001);
+        Assert::AreEqual(1.0,h.average.remainingMs,0.0001);
+        Assert::AreEqual(-3.0,h.worstRemainingMs,0.0001);
+        Assert::AreEqual(15.0,h.submitPeak.usedMs,0.0001);
+        for (int n=2;n<=250;++n) {
+            const int start=1200+n*200;
+            ObserveMargin(m,start,start+600,start+5,4);
+        }
+        h=m.Headroom();
+        Assert::IsTrue(h.frameSamples==250);
+        Assert::AreEqual(5.0,h.worstRemainingMs,0.0001);
+        Assert::AreEqual(-3.0,h.workMs,0.0001); // distinct ten-second history
+        ObserveMargin(m,51400,52000,0,4);
+        Assert::IsFalse(m.Headroom().hasWorstRemaining);
+        Assert::IsTrue(m.Headroom().frameSamples==0);
+    }
+
     TEST_METHOD(SubmissionAndPacketRowsKeepStableHeightInBothViews)
     {
         auto s=Example(true); s.renderLoadKnown=true;
@@ -651,7 +687,9 @@ public:
         s.headroom.frameSamples=120;
         s.headroom.average={4,9.59,37.708};
         s.headroom.peak={43.71,104.8,-2};
-        Assert::IsTrue(Find(rows(),L"Legacy (5s):").value==L"avg 4.00 ms (9.6%)  max 43.71 ms (104.8%)");
+        Assert::IsTrue(Find(rows(),L"Total incl. GPU:").value==L"avg 4.00 ms (9.6%)  max 43.71 ms (104.8%)");
+        Assert::IsTrue(Find(rows(),L"Headroom (5s):").value==L"avg 37.71 ms  worst ---");
+        Assert::IsTrue(Find(rows(),L"Submit (5s):").value==L"---");
         Assert::IsTrue(Find(rows(),L"Timing (5s avg):").value==L"---");
         s.headroom.hasSubmission=true;
         s.headroom.submitAverage=s.headroom.average;
@@ -660,13 +698,20 @@ public:
         s.headroom.peak={61.0,146.3,-19.29};
         s.headroom.displayWaitAverageMs=29.97;
         s.headroom.packetLagAverageMs=38.0;
+        Assert::IsTrue(Find(rows(),L"Headroom (5s):").value==L"avg -0.29 ms  worst ---");
+        s.headroom.hasWorstRemaining=true;
+        s.headroom.worstRemainingMs=-19.30;
         s.displayCounters.fresh=false;
         Assert::IsTrue(Find(rows(),L"Submit (5s):").value==L"---");
         Assert::IsTrue(Find(rows(),L"Timing (5s avg):").value==L"---");
+        Assert::IsTrue(Find(rows(),L"Total incl. GPU:").value==L"---");
+        Assert::IsTrue(Find(rows(),L"Headroom (5s):").value==L"---");
         s.displayCounters.fresh=true;
         s.playbackPhase=OsdPlaybackSession::Phase::WarmingUp;
         Assert::IsTrue(Find(rows(),L"Submit (5s):").value==L"warming...");
         Assert::IsTrue(Find(rows(),L"Timing (5s avg):").value==L"warming...");
+        Assert::IsTrue(Find(rows(),L"Total incl. GPU:").value==L"warming...");
+        Assert::IsTrue(Find(rows(),L"Headroom (5s):").value==L"warming...");
         s.playbackPhase=OsdPlaybackSession::Phase::Counting;
         const int available=StatsOverlayLayout::Width-StatsOverlayLayout::Padding-StatsOverlayLayout::ValueX(g.dc);
         for (bool windowed : {false,true}) {
@@ -677,6 +722,12 @@ public:
             const auto layout=rows();
             const auto& row=Find(layout,L"Submit (5s):");
             const auto& lag=Find(layout,L"Timing (5s avg):");
+            const auto& total=Find(layout,L"Total incl. GPU:");
+            const auto& margin=Find(layout,L"Headroom (5s):");
+            Assert::IsTrue(total.value==L"avg 42.00 ms (100.7%)  max 61.00 ms (146.3%)" && !total.wrap);
+            Assert::IsTrue(margin.value==L"avg -0.29 ms  worst -19.30 ms" && !margin.wrap);
+            Assert::IsTrue(StatsOverlayLayout::FitText(g.dc,total.value,available)==total.value);
+            Assert::IsTrue(StatsOverlayLayout::FitText(g.dc,margin.value,available)==margin.value);
             Assert::IsTrue(lag.value==L"Sync wait 29.97 ms, packet lag 38.00 ms" && !lag.wrap);
             Assert::IsTrue(StatsOverlayLayout::FitText(g.dc,lag.value,available)==lag.value);
             Assert::IsTrue(row.value==L"avg 4.00 ms (9.6%)  max 43.71 ms (104.8%)" && !row.wrap);
@@ -690,7 +741,8 @@ public:
         s.headroom.submitPeak={12345.67,123456.7,-12345.67};
         Assert::AreEqual(height,StatsOverlayLayout::Height(rows()));
         s.isAlphaRenderer=false;
-        for (const auto& r : rows()) Assert::IsFalse(r.label==L"Submit (5s):");
+        for (const auto& r : rows())
+            Assert::IsFalse(r.label==L"Submit (5s):" || r.label==L"Total incl. GPU:" || r.label==L"Headroom (5s):");
     }
 
     TEST_METHOD(DisplayDelayRejectsEveryStaleOutputAndKeepsConsumerAgeLimits)

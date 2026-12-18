@@ -372,6 +372,19 @@ signaling was requested. Driver acceptance cannot verify the HDMI wire.
 
 ## Per-frame budget in the OSD
 
+**Total incl. GPU** shows the average and longest render time over five
+seconds of matched presentations. Each total includes the submission work
+below and any time still needed for that frame's GPU presentation packet
+to complete. Work completed during submission is counted once. The time
+waiting in the display queue after completion is excluded.
+
+**Headroom (5s)** shows the average and smallest remaining time over those
+same frames. Each sample uses its own render budget minus its total.
+For example, a 43.71 ms total at 23.976 Hz leaves about -2.00 ms. A negative
+margin can occur while the next frame is already in progress. Use the
+display counters to check for an actual missed refresh. Unavailable or
+stale completion timestamps show dashes.
+
 **Submit (5s)** shows the average and maximum time the renderer spent
 submitting frames over five seconds of matched Windows display events.
 The maximum and its budget percentage belong to the same frame. At 23.976
@@ -410,10 +423,12 @@ against the render budget, including for 24p on a 60 Hz desktop. Packet
 lag starts at submission and ends at copy packet completion. This excludes
 subsequent VSync waits inside Present and the desktop composition queue.
 
-With an older V5 renderer, **Legacy (5s)** retains the packet-inclusive
-cost. Separate timing values are unavailable. The OSD log identifies the
-measurement in cost_basis and records sync_wait_avg_ms and packet_lag_avg_ms.
-A value of -1 marks an unavailable breakdown.
+The V7 observer supplies the five-second minimum headroom independently
+of the peak render duration. V5 and V6 still provide total render time and
+average headroom. V5 lacks the separate submission and wait measurements.
+The OSD log retains its previous submission fields and adds render_avg_ms,
+render_max_ms, headroom_avg_ms, headroom_worst_ms and worst_available.
+Use frame_samples to check coverage. A negative margin is valid.
 
 The observer log retains separate ten-second minima. Its flip margin
 includes queued frames and can exceed one period. It measures time from

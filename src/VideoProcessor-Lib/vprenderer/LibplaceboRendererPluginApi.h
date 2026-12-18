@@ -21,6 +21,8 @@ static constexpr const char* VP_DISPLAY_COUNTERS_V5_EXPORT = "VideoProcessorGetD
 using GetDisplayCountersV5Fn = bool (__cdecl *)(const IVideoRenderer*, DisplayCountersV2*, bool, bool, PresentationHeadroomV2*);
 static constexpr const char* VP_DISPLAY_COUNTERS_V6_EXPORT = "VideoProcessorGetDisplayCountersV6";
 using GetDisplayCountersV6Fn = bool (__cdecl *)(const IVideoRenderer*, DisplayCountersV2*, bool, bool, PresentationHeadroomV3*);
+static constexpr const char* VP_DISPLAY_COUNTERS_V7_EXPORT = "VideoProcessorGetDisplayCountersV7";
+using GetDisplayCountersV7Fn = bool (__cdecl *)(const IVideoRenderer*, DisplayCountersV2*, bool, bool, PresentationHeadroomV4*);
 #include <StartupPresentationReadiness.h>
 #include <AnalysisDiagnosticTrace.h>
 #include <ITimingClock.h>

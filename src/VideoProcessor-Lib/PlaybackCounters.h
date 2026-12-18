@@ -69,6 +69,15 @@ struct PresentationHeadroomV3 : PresentationHeadroomV2
     const Frame& OsdPeak() const { return hasSubmission ? submitPeak : peak; }
 };
 
+// V7 adds the least time left on any one completed frame in the same
+// five seconds. The longest frame need not have the smallest margin when
+// the measured budget moves. V5/V6 callers retain their original layout.
+struct PresentationHeadroomV4 : PresentationHeadroomV3
+{
+    double worstRemainingMs = 0;
+    bool hasWorstRemaining = false;
+};
+
 // Optional observer export. No queue-derived or predicted delay values.
 struct ObservedVideoDelayV1
 {
