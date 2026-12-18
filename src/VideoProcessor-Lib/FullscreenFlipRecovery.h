@@ -145,12 +145,16 @@ public:
     bool Inspect(HWND target, uint64_t now, Previous previous)
     {
         if (!Active(now) || target != host || now < nextCheck) return false;
-        HWND current = host;
-        for (unsigned i = 0; i < 32; ++i) {
+        // The tray normally sits just below VP, even with many hidden
+        // windows above the host. Stop at VP in the common case. Reaching
+        // the top is only a hint: the subsequent EnumWindows pass is the
+        // authority and also rejects a stale handle or a racing reorder.
+        HWND current = taskbar;
+        for (unsigned i = 0; i < 128; ++i) {
             current = previous(current);
-            if (!current) return false;
-            if (current == taskbar) {
-                nextCheck = now + 250; // Don't spin while a tray or another app is open.
+            if (current == host) return false;
+            if (!current) {
+                nextCheck = now + 250;
                 return true;
             }
         }

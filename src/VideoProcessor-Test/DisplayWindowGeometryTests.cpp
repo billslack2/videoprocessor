@@ -114,8 +114,8 @@ namespace Tests
             bool above = false;
             auto previous = [&](HWND w) -> HWND {
                 ++calls;
-                if (w == host) return other;
-                return above ? bar : nullptr;
+                if (w == bar) return other;
+                return above ? nullptr : host;
             };
             Assert::IsFalse(watch.Inspect(host, 0, previous));
             watch.Arm(host, output, bar, 10);
@@ -140,7 +140,23 @@ namespace Tests
             calls = 0;
             watch.Arm(host, output, bar, 7000);
             Assert::IsFalse(watch.Inspect(host, 7001, [&](HWND) { ++calls; return other; }));
-            Assert::AreEqual(32, calls);
+            Assert::AreEqual(128, calls);
+            // Actual desktop geometry: 45 windows above VP, tray below
+            // by two places. An unrelated window moving above VP is benign.
+            calls = 0;
+            const auto below = reinterpret_cast<HWND>(UINT_PTR(48));
+            const auto vp = reinterpret_cast<HWND>(UINT_PTR(46));
+            auto down = [&](HWND w) {
+                ++calls;
+                return reinterpret_cast<HWND>(reinterpret_cast<UINT_PTR>(w) - 1);
+            };
+            watch.Arm(vp, output, below, 8000);
+            Assert::IsFalse(watch.Inspect(vp, 8001, down));
+            Assert::AreEqual(2, calls);
+            // Tray rose to the top with 45 intervening handles.
+            watch.Arm(reinterpret_cast<HWND>(UINT_PTR(47)), output, host, 8100);
+            Assert::IsTrue(watch.Inspect(reinterpret_cast<HWND>(UINT_PTR(47)), 8101, down));
+            Assert::AreEqual(3, calls);
         }
 
         TEST_METHOD(WindowsManagedDisablesFlipRecoveryAndForgetsPendingAttempts)
