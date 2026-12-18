@@ -521,6 +521,17 @@ The transition alone cannot retire a source. Existing backpressure,
 continuity, age and conversion checks still apply, and any skipped sources
 are counted as recovery drops.
 
+When Composed Flip changes to Independent Flip, VP checks for delay that
+moved into the source queue. It can recognize the change from successive
+fresh PresentMon modes on the same output even if a batch omitted the
+transition timestamp. For five seconds it compares capture age with
+distinct displayed sources. A correction requires a normal presentation
+lead, sustained excess source delay, and a ready successor that preserves
+the configured reserve. VP can retire at most two sources, one at a time,
+and verifies a one-frame improvement before a second skip. Each step needs
+fresh evidence after the preceding correction. See VP flip transition
+and VP source reserve in the log.
+
 ### Optional scene correction
 
 `[general] scene_detect` defaults to false. When enabled, VP loads the

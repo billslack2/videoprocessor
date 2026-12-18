@@ -594,6 +594,134 @@ namespace Tests
             }
         };
     public:
+        struct TransitionFeed : Feed {
+            FlipTransitionRecovery transition;
+            TransitionFeed() { i.now+=32000000; } // already past live startup
+            const char* Observe(unsigned mode, size_t depth, double callback, double lead, double total,
+                                bool marked=false, bool enabled=true, bool startup=false) {
+                i.now+=16683;
+                ++i.source; ++counts.displayed; ++counts.intervals;
+                f.generation=i.output.generation; f.viewport=i.output.viewport;
+                f.epoch=i.output.epoch; f.revision=i.output.revision; f.chain=i.output.chain;
+                f.source=i.source-6; f.screen=i.now-80000; f.swapEnd=f.screen-int64_t(lead*1000);
+                f.leadMs=lead; f.totalMs=total; f.mode=mode;
+                if (marked) f.flipChange=f.screen;
+                i.depth=depth; i.callbackAgeMs=callback;
+                return transition.Observe(i,f,counts,enabled,startup);
+            }
+            void Switch(bool marked=false) {
+                Observe(4,4,67.995,80.783,152.757);
+                Assert::IsTrue(Observe(3,5,99.968,80.260,152.768,marked)!=nullptr);
+                Assert::IsTrue(transition.Active());
+            }
+            bool CanTrim(size_t queued=5, double oldest=67.45, bool reliable=true) {
+                return transition.CanRetire(i.output,i.source,i.depth,queued,oldest,i.displayHz,reliable);
+            }
+            bool High(size_t depth=5, double callback=99.38, double total=152.78, int frames=60) {
+                for (int n=0; n<frames; ++n) {
+                    Observe(3,depth,callback,47.87,total);
+                    if (CanTrim()) return true;
+                }
+                return false;
+            }
+            void Trim() {
+                transition.Repaired(i.source,i.now);
+                ++i.source;
+            }
+        };
+
+        TEST_METHOD(LateEpsonFlipRestoresReserveThenVerifiesTheRemainingSourceDelay) {
+            // Dec 17, 21:14:38: Composed -> Independent, five left, 152.78 ms.
+            // Model each retirement as one 59.94 Hz source period. Vary the
+            // post-trim phase around five periods of callback age.
+            for (bool marked : {false,true}) {
+                TransitionFeed a;
+                a.Switch(marked);
+                Assert::IsFalse(a.High(5,99.38,152.78,25));
+                Assert::IsTrue(a.High());
+                Assert::IsFalse(a.CanTrim(4) || a.CanTrim(5,62) || a.CanTrim(5,82,false));
+                a.Trim();
+                Assert::IsFalse(a.CanTrim());
+                Assert::IsFalse(a.High(4,82.704,136.10,25));
+                Assert::IsTrue(a.High(4,84.169,136.10));
+                Assert::IsFalse(a.CanTrim(4));
+                a.Trim();
+                Assert::IsFalse(a.High(4,69.91,121.736));
+                Assert::IsFalse(a.transition.Active());
+                Assert::IsTrue(a.transition.Retired()==2);
+            }
+        }
+
+        TEST_METHOD(LateFlipVerifiesEachRecoveryAndCannotLoop) {
+            for (size_t depth : {size_t(4),size_t(5)}) {
+                TransitionFeed a;
+                a.Switch(true);
+                Assert::IsTrue(a.High());
+                a.Trim();
+                Assert::IsTrue(a.High(depth,82.70,136.1));
+                a.Trim();
+                Assert::IsFalse(a.High(5,100,153.25));
+                Assert::IsFalse(a.transition.Active());
+            }
+            TransitionFeed healthy;
+            healthy.Switch();
+            Assert::IsTrue(healthy.High());
+            healthy.Trim();
+            Assert::IsFalse(healthy.High(4,69.91,121.736));
+            Assert::IsFalse(healthy.transition.Active());
+            TransitionFeed unchanged;
+            unchanged.Switch();
+            Assert::IsTrue(unchanged.High());
+            unchanged.Trim();
+            Assert::IsFalse(unchanged.High());
+            Assert::IsFalse(unchanged.transition.Active());
+            TransitionFeed mixed;
+            mixed.Switch();
+            // A single high vote cannot borrow a normal window.
+            for (int n=0;n<37;++n) mixed.Observe(3,4,69.91,47.87,132.0);
+            Assert::IsFalse(mixed.High(4,84.17,135.0,1));
+        }
+
+        TEST_METHOD(LateFlipNeedsActualChangeFreshDisplayAndIndependentCallbackEvidence) {
+            TransitionFeed steady;
+            Assert::IsFalse(steady.High());
+            TransitionFeed reset;
+            reset.Observe(4,4,68,80,153);
+            ++reset.counts.cutoff;
+            Assert::IsFalse(reset.High());
+            TransitionFeed disabled;
+            disabled.Observe(4,4,68,80,153);
+            disabled.Observe(3,5,100,47,153,false,false);
+            Assert::IsFalse(disabled.High());
+            TransitionFeed startup;
+            startup.Observe(3,5,100,47,153,true,true,true);
+            Assert::IsFalse(startup.High());
+            for (int k=0;k<9;++k) {
+                TransitionFeed a;
+                a.Switch();
+                if (k==0) ++a.i.output.epoch;
+                if (k==1) ++a.counts.gaps;
+                if (k==2) ++a.i.source;
+                if (k==3) a.counts.fresh=false;
+                if (k==4) a.i.captureHz=a.i.displayHz=60;
+                if (k==5) a.i.now+=6000000;
+                if (k==6) ++a.counts.held;
+                if (k==7) ++a.i.output.monitor;
+                if (k==8) ++a.counts.cutoff;
+                Assert::IsFalse(a.High());
+            }
+            TransitionFeed low;
+            low.Switch();
+            Assert::IsFalse(low.High(5,69,153));
+            Assert::IsFalse(low.High(4,85,121.736));
+            TransitionFeed composed;
+            composed.Switch();
+            for (int n=0;n<60;++n) {
+                composed.Observe(4,5,100,80,153);
+                Assert::IsFalse(composed.CanTrim());
+            }
+        }
+
         TEST_METHOD(ExtraRefreshAndVerificationScaleWithTheMatchedPeriod) {
             for (double hz : {10.0, 23.976, 24.0, 25.0, 29.97, 30.0, 47.952, 48.0, 50.0,
                               59.94, 60.0, 72.0, 100.0, 119.88, 120.0, 144.0, 240.0}) {

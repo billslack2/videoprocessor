@@ -4860,7 +4860,7 @@ struct LibplaceboVideoRenderer::Impl
     std::atomic<int64_t> liveStartCutoff{0}; // UI publishes once per completed live warm-up
     StartupFlipRecovery startupFlip; // render thread only
     StartupFlipRecovery::EarlyReserve earlyReserve; // render thread only
-    int64_t lastFlipChange = 0;
+    FlipTransitionRecovery flipTransition;
     uint64_t settleSubmission = 0; // one submission serial, never a timer
     const char* settleReason = nullptr;
     uintptr_t submittedChain = 0;
@@ -9193,27 +9193,28 @@ struct LibplaceboVideoRenderer::Impl
         DisplayCountersV1 counts{};
         int64_t frequency = 0;
         const bool observed = displayObserver.TrySample(frame, counts, frequency);
-        if (observed && record.queueDepthAfterDequeue > reserve &&
-            frame.flipChange > lastFlipChange) {
-            const auto output = FlipOutput(reserve);
-            if (eligible && counts.fresh && !counts.error &&
-                frequency > 0 && frequency == sample.qpcFrequency &&
-                frame.flipChange >= counts.cutoff && frame.flipChange <= frame.screen &&
-                record.swapEndQpc >= frame.screen && record.swapEndQpc - frame.flipChange <= frequency &&
-                frame.source && frame.source <= record.sourceSequence &&
-                frame.MatchesOutput(output.generation, output.epoch, output.revision, output.viewport, output.chain) &&
-                PresentationConfig::MatchedCaptureRate(captureHz, sample.expectedDisplayHz)) {
-                lastFlipChange = frame.flipChange;
-                earlyReserve.Flip(frame.flipChange,frequency,activeSettings.delay.presentation);
-            }
-        }
-        using Result = StartupFlipRecovery::Result;
-        const auto status = startupFlip.Observe(ticket, {FlipOutput(reserve), record.sourceSequence,
+        const StartupFlipRecovery::Submission submitted{FlipOutput(reserve), record.sourceSequence,
             record.swapEndQpc, sample.qpcFrequency, captureHz, sample.expectedDisplayHz,
             record.queueDepthAfterDequeue, flipQueue.Depth(), eligible &&
                 (!counts.fresh || frequency == sample.qpcFrequency),
             record.callbackQpc > 0 && record.submitQpc > record.callbackQpc ?
-                DxgiFlipQueue::Ms(record.submitQpc-record.callbackQpc) : 0.0}, frame, counts);
+                DxgiFlipQueue::Ms(record.submitQpc-record.callbackQpc) : 0.0};
+        if (!observed) counts.fresh=false;
+        const auto priorEdge=flipTransition.Edge();
+        const auto reason=flipTransition.Observe(submitted, frame, counts,
+            activeSettings.delay.presentation, ticket!=0);
+        if (flipTransition.Edge()>priorEdge) {
+            // A late return to Independent Flip owns its own measured
+            // check. Do not also spend the earlier depth-only allowance.
+            if (flipTransition.Active()) earlyReserve.Complete(record.swapEndQpc);
+            else earlyReserve.Flip(flipTransition.Edge(),frequency);
+        }
+        if (reason)
+            DebugLog::Log("VP flip transition: result=%s source=%llu mode=%u depth=%zu reserve=%zu retired=%u present_ms=%.3f total_ms=%.3f",
+                reason, record.sourceSequence, frame.mode, record.queueDepthAfterDequeue, reserve,
+                flipTransition.Retired(), frame.leadMs, frame.totalMs);
+        using Result = StartupFlipRecovery::Result;
+        const auto status = startupFlip.Observe(ticket,submitted,frame,counts);
         if (status == Result::Waiting) return;
         if (status == Result::CheckReserve) {
             settleSubmission = renderLoadSubmissionSerial;
@@ -22567,11 +22568,12 @@ releaseDriftBaseRetention =
             earlyReserve.Surface(FlipOutput(desiredQueueDepth),submittedWidth,submittedHeight,
                 record.swapEndQpc,sample.qpcFrequency,activeSettings.delay.presentation);
             const auto ticket = liveStartCutoff.load(std::memory_order_acquire);
-            // Query the nonblocking observer outside startup only when a
-            // source surplus could actually need checking.
+            // Retain sparse mode evidence even with a healthy reserve. A
+            // batched observer can lose the edge before depth increases.
             const bool startupCheck = activeSettings.delay.startup && startupFlip.Active(ticket);
-            if (startupCheck || (activeSettings.delay.presentation &&
-                record.queueDepthAfterDequeue > desiredQueueDepth && StableFlipOutput())) {
+            if (startupCheck || flipTransition.Active() || (activeSettings.delay.presentation &&
+                (record.queueDepthAfterDequeue > desiredQueueDepth || record.sourceSequence % 6 == 0) &&
+                StableFlipOutput())) {
                 const bool eligible = sourceRepeat == SourceRepeatKind::NewSource &&
                     state.displayMode && !state.displayMode->IsInterlaced() &&
                     !videoFrame.IsSourceDiscontinuity() && !record.temporalActive &&
@@ -28616,6 +28618,7 @@ void LibplaceboVideoRenderer::RenderLoop()
     AlphaQueuePolicy::RepeatPreview repeatPreview;
 #endif
     m_impl->earlyReserve = {};
+    m_impl->flipTransition = {};
     auto& earlyReserve = m_impl->earlyReserve;
     PresentationConfig::DelayOptions delayPolicy;
     bool presentationPauseLogged=false;
@@ -30083,7 +30086,11 @@ void LibplaceboVideoRenderer::RenderLoop()
                             delayPolicy.presentation && !m_impl->flipQueue.Active() &&
                             !m_impl->cadencePendingActionId && correctionDecision.action == AlphaCadenceAction::None;
                         const bool sourceCheck = m_impl->startupFlip.SourcePending();
-                        const bool checkReserve = previewCheck || ((earlyCheck || sourceCheck || m_reserveSettlement.remaining || retire) &&
+                        const bool transitionCheck = m_impl->flipTransition.Active() && delayPolicy.presentation &&
+                            !sourceCheck && !retire && !m_transferStock && !m_reserveSettlement.remaining &&
+                            !m_impl->cadencePendingActionId && correctionDecision.action == AlphaCadenceAction::None &&
+                            !frame.IsSourceDiscontinuity() && m_impl->StableFlipOutput();
+                        const bool checkReserve = previewCheck || ((earlyCheck || transitionCheck || sourceCheck || m_reserveSettlement.remaining || retire) &&
                             !m_reserveSettlement.previewRestore && m_impl->settleReserve.load(std::memory_order_acquire));
                         if (checkReserve) reserveDisplayHz = m_impl->QueueDisplayRefreshHz();
                         if (checkReserve &&
@@ -30114,7 +30121,7 @@ void LibplaceboVideoRenderer::RenderLoop()
                                     m_reserveSettlement.Observe(m_reserveSettlement.target,0,0,false);
                                 else
                                     m_reserveSettlement.Begin(recoveryTarget,slots,m_frameQueueMaxSize);
-                            } else if ((sourceCheck || earlyCheck || m_reserveSettlement.remaining) && !m_transferStock) {
+                            } else if ((sourceCheck || earlyCheck || transitionCheck || m_reserveSettlement.remaining) && !m_transferStock) {
                                 // Require real backpressure and contiguous, converted
                                 // sources. Never trim while credits are freely draining.
                                 const double period = 1000.0 / AlphaQueuePolicy::ValidFrameRateOrDefault(backlogHz);
@@ -30134,16 +30141,20 @@ void LibplaceboVideoRenderer::RenderLoop()
                                     m_impl->startupFlip.CanAdvanceSource(m_impl->liveStartCutoff.load(),
                                         m_impl->FlipOutput(recoveryTarget),sourceSequence,queueBefore,
                                         oldestBeforeMs,reserveDisplayHz);
+                                const bool transitionReady = transitionCheck &&
+                                    m_impl->flipTransition.CanRetire(m_impl->FlipOutput(recoveryTarget),sourceSequence,
+                                        queueDepthAfterDequeue,queueBefore,oldestBeforeMs,reserveDisplayHz,
+                                        reliable && AlphaQueuePolicy::CanMaintainReserve(recoveryTarget,slots,m_frameQueueMaxSize));
                                 const size_t extra = sourceCheck ? size_t(advance) : previewCheck ?
                                     m_reserveSettlement.ObservePreview(recoveryTarget,queueDepthAfterDequeue,
                                         queueBefore,frame.IsSourceDiscontinuity() ? 0 : renderCycleMs,period) :
-                                    earlyCheck ?
+                                    transitionCheck ? size_t(transitionReady) : earlyCheck ?
                                     size_t(earlyReserve.Observe(m_impl->FlipOutput(recoveryTarget),sourceSequence,
                                         state->displayMode->RefreshRateHz(),queueDepthAfterDequeue,oldestQueuedAgeMs,
                                         reliable && queueBefore >= queueDepthAfterDequeue &&
                                         AlphaQueuePolicy::CanMaintainReserve(recoveryTarget,slots,m_frameQueueMaxSize))) :
                                     m_reserveSettlement.Observe(recoveryTarget,queueDepthAfterDequeue,queueBefore,reliable);
-                                if (!earlyCheck && !m_reserveSettlement.remaining)
+                                if (!earlyCheck && !transitionCheck && !m_reserveSettlement.remaining)
                                     reserveResult = m_reserveSettlement.stable >= 4 ? "no_excess" : "expired";
                                 if (extra) {
                                     bool ready = queueBefore > extra;
@@ -30158,6 +30169,7 @@ void LibplaceboVideoRenderer::RenderLoop()
                                             !item.conversionFailed && item.converted;
                                     }
                                     reserveResult = ready ? (advance ? "startup_pre_present" : previewCheck ? "preview_restore" :
+                                        transitionReady ? "flip_delay" :
                                         earlyCheck ? earlyReserve.Reason() : "settle_excess") : "unsafe_head";
                                     if (earlyCheck) earlyReserve.ClearEvidence();
                                     if (ready) {
@@ -30184,6 +30196,8 @@ void LibplaceboVideoRenderer::RenderLoop()
                             m_reserveCoverUntil.store(0,std::memory_order_release);
                         if (previewCheck && !m_reserveSettlement.remaining) m_reserveSettlement.previewRestore = false;
                         if (retire) {
+                            if (transitionCheck && settledExcess)
+                                m_impl->flipTransition.Repaired(sourceSequence,nowQpc);
                             if (earlyCheck && settledExcess) earlyReserve.Repaired(nowQpc);
                             else earlyReserve.Recovered(nowQpc);
                         }

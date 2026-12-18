@@ -388,3 +388,147 @@ private:
     int classification=0;
     bool open=false, pending=false, attempted=false;
 };
+
+// A later change to Independent Flip can move two refreshes from Windows
+// into the source queue. Preserve the startup policy's single live ticket.
+// Follow only the observed transition, never a high queue in isolation.
+class FlipTransitionRecovery
+{
+    using Submission = StartupFlipRecovery::Submission;
+    using Delay = StartupFlipRecovery::Delay;
+    using Output = StartupFlipRecovery::Output;
+    Output output{};
+    int64_t frequency=0, cutoff=0, lastScreen=0, edge=0;
+    uint64_t lastSource=0, expected=0, minimumSource=0, approved=0;
+    uint32_t mode=0;
+    double hz=0;
+    int64_t deadline=0, floor=0, first=0;
+    unsigned samples=0, retired=0;
+    bool highWindow=false;
+    double initialMs=0, initialLead=0, previousMs=0, previousLead=0;
+    DisplayCountersV1 counts{};
+
+    void ClearVotes() { samples=0; first=0; approved=0; }
+    void Close() { deadline=0; ClearVotes(); }
+
+public:
+    bool Active() const { return deadline != 0; }
+    int64_t Edge() const { return edge; }
+    unsigned Retired() const { return retired; }
+
+    // Sample both sides of the change. A batched publication may no longer
+    // carry the one-shot flipChange timestamp. Never bridge a reset, a
+    // different monitor/output lifetime or an extended observation gap.
+    const char* Observe(const Submission& i, const Delay& f, const DisplayCountersV1& c,
+                        bool enabled, bool startup)
+    {
+        approved=0;
+        const auto& o=i.output;
+        const bool wasActive=Active();
+        if (!enabled || !i.eligible || !o.generation || !o.epoch || !o.chain || !o.monitor ||
+            !i.source || i.slots!=3 || o.reserve<2 || i.frequency<=0 ||
+            !PresentationConfig::MatchedCaptureRate(i.captureHz,i.displayHz)) {
+            Close();
+            lastScreen=0;
+            return wasActive ? "ineligible" : nullptr;
+        }
+        if (Active() && (startup || i.source!=expected || i.now<=floor || i.now>deadline ||
+            !output.Same(o) || frequency!=i.frequency ||
+            !PresentationConfig::MatchedSourceRate(hz,i.displayHz))) {
+            const bool expired=i.now>deadline;
+            Close();
+            lastScreen=0;
+            return expired ? "expired" : "interrupted";
+        }
+        expected=i.source+1;
+        // A failed try-lock provides no evidence and cannot approve a trim.
+        if (!c.fresh) return nullptr;
+        if (c.error || c.cutoff<=0 || f.swapEnd<c.cutoff || f.screen<=f.swapEnd ||
+            !f.source || f.source>i.source || !f.Recent(i.now,i.frequency*3/4) ||
+            !f.MatchesOutput(o.generation,o.epoch,o.revision,o.viewport,o.chain)) {
+            Close();
+            lastScreen=0;
+            return wasActive ? "unmatched" : nullptr;
+        }
+        const bool same=lastScreen && output.Same(o) && cutoff==c.cutoff && frequency==i.frequency &&
+            PresentationConfig::MatchedSourceRate(hz,i.displayHz);
+        if (same && f.screen==lastScreen && f.source==lastSource) {
+            if (Active() && !DisplayEventsUnchanged(counts,c)) { Close(); return "discontinuity"; }
+            return nullptr;
+        }
+        const bool continuous=same && f.screen>lastScreen && f.source>lastSource &&
+            f.screen-lastScreen<=i.frequency*3/4;
+        const bool changed=continuous && mode==4 && f.mode==3;
+        const bool marked=f.flipChange>edge && f.flipChange>=c.cutoff && f.flipChange<=f.screen &&
+            i.now-f.flipChange<=i.frequency;
+        const bool interrupted=Active() && (!continuous || f.mode!=3 || !DisplayEventsUnchanged(counts,c));
+        output=o; frequency=i.frequency; hz=i.displayHz; cutoff=c.cutoff;
+        lastScreen=f.screen; lastSource=f.source; mode=f.mode; counts=c;
+        if (marked || (changed && f.screen>edge)) {
+            edge=marked ? f.flipChange : f.screen;
+            Close();
+            retired=0;
+            if (mode==3 && !startup) {
+                deadline=i.now+5*frequency;
+                floor=i.now;
+                minimumSource=i.source+1;
+            }
+            return marked ? "observed" : "mode_pair";
+        }
+        if (interrupted) { Close(); return "discontinuity"; }
+        if (!Active() || f.source<minimumSource || f.swapEnd<floor) return nullptr;
+
+        // Confirm the source-side delay independently of queue depth. The
+        // callback age can straddle reserve+1 at the capture boundary.
+        const double scale=hz/1000.0;
+        const double lead=f.leadMs*scale;
+        const double age=f.totalMs*scale-o.reserve;
+        const double callback=i.callbackAgeMs*scale-o.reserve;
+        const bool normal=StartupFlipRecovery::DelayBand(f,hz,o.reserve)==1;
+        const bool high=lead>=2.25 && lead<=3.25 && age>=4.05 && age<=6.0 &&
+            age-lead>=1.15 && age-lead<=3.05 && callback>=0.75 && callback<3 &&
+            i.depth>=o.reserve && i.depth<=o.reserve+2 && !normal;
+        if (!high && !normal) { ClearVotes(); return nullptr; }
+        if (samples && (highWindow!=high || std::abs(initialMs-f.totalMs)*scale>0.25 ||
+            std::abs(initialLead-f.leadMs)*scale>0.35)) ClearVotes();
+        if (!samples) {
+            first=f.screen; initialMs=f.totalMs; initialLead=f.leadMs; highWindow=high;
+        }
+        if (++samples<4 || f.screen-first<frequency/2) return nullptr;
+        if (retired) {
+            // Only a one-period source-side improvement can justify a
+            // second step. A change in compositor latency cannot.
+            const double improvement=(previousMs-initialMs)*scale;
+            if (improvement<0.55 || improvement>1.45 || std::abs(previousLead-initialLead)*scale>0.35) {
+                Close();
+                return "unverified";
+            }
+        }
+        if (normal) { Close(); return retired ? "normal_after_repair" : "normal"; }
+        if (retired==2) { Close(); return "still_high"; }
+        approved=i.source;
+        return nullptr;
+    }
+
+    bool CanRetire(const Output& o, uint64_t source, size_t depth, size_t queued,
+                   double oldestMs, double displayHz, bool reliable) const
+    {
+        // Only spend a source which has actually arrived. A raw depth of
+        // reserve+1 on its own is normal between capture and dequeue.
+        return reliable && Active() && approved && source==approved && output.Same(o) &&
+            PresentationConfig::MatchedSourceRate(hz,displayHz) &&
+            depth>=o.reserve && queued>=depth && queued>o.reserve &&
+            oldestMs*displayHz>=o.reserve*1000.0 && oldestMs*displayHz<(o.reserve+2.0)*1000.0;
+    }
+
+    void Repaired(uint64_t submitted, int64_t now)
+    {
+        if (!Active() || !approved || approved!=submitted) return;
+        previousMs=initialMs;
+        previousLead=initialLead;
+        ++retired;
+        minimumSource=expected=submitted+2; // skip exactly the retired head
+        floor=now;
+        ClearVotes();
+    }
+};
