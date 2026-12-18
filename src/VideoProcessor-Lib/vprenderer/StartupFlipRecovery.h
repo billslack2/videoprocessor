@@ -98,6 +98,7 @@ public:
         }
 
         const char* Reason() const { return reason; }
+        bool InSignalWindow(int64_t now) const { return signalUntil && now<signalUntil; }
         void ClearEvidence() { streak = 0; }
         // A prime or stall repair can precede fullscreen reveal. Discard
         // its evidence and late mode notifications without losing the rest
@@ -452,16 +453,14 @@ public:
         }
         const bool same=lastScreen && output.Same(o) && cutoff==c.cutoff && frequency==i.frequency &&
             PresentationConfig::MatchedSourceRate(hz,i.displayHz);
-        if (same && f.screen==lastScreen && f.source==lastSource) {
-            if (Active() && !DisplayEventsUnchanged(counts,c)) { Close(); return "discontinuity"; }
-            return nullptr;
-        }
+        const bool duplicate=same && f.screen==lastScreen && f.source==lastSource;
         const bool continuous=same && f.screen>lastScreen && f.source>lastSource &&
             f.screen-lastScreen<=i.frequency*3/4;
         const bool changed=continuous && mode==4 && f.mode==3;
         const bool marked=f.flipChange>edge && f.flipChange>=c.cutoff && f.flipChange<=f.screen &&
             i.now-f.flipChange<=i.frequency;
-        const bool interrupted=Active() && (!continuous || f.mode!=3 || !DisplayEventsUnchanged(counts,c));
+        const bool interrupted=Active() && ((!continuous && !duplicate) || f.mode!=3 ||
+            !DisplayEventsUnchanged(counts,c) || c.displayed<counts.displayed || c.intervals<counts.intervals);
         output=o; frequency=i.frequency; hz=i.displayHz; cutoff=c.cutoff;
         lastScreen=f.screen; lastSource=f.source; mode=f.mode; counts=c;
         if (marked || (changed && f.screen>edge)) {
@@ -485,16 +484,24 @@ public:
         const double age=f.totalMs*scale-o.reserve;
         const double callback=i.callbackAgeMs*scale-o.reserve;
         const bool normal=StartupFlipRecovery::DelayBand(f,hz,o.reserve)==1;
-        const bool high=lead>=2.25 && lead<=3.25 && age>=4.05 && age<=6.0 &&
+        // At 24 Hz the Epson can have only 2.32 periods of presentation
+        // lead. An extra queued source then fits below the in-flight delay
+        // threshold. Require both a real surplus and a full callback period.
+        const bool queuedExtra=i.depth>o.reserve && callback>=1.0;
+        const bool high=lead>=2.25 && lead<=3.25 && (age>=4.05 || queuedExtra) && age<=6.0 &&
             age-lead>=1.15 && age-lead<=3.05 && callback>=0.75 && callback<3 &&
             i.depth>=o.reserve && i.depth<=o.reserve+2 && !normal;
         if (!high && !normal) { ClearVotes(); return nullptr; }
         if (samples && (highWindow!=high || std::abs(initialMs-f.totalMs)*scale>0.25 ||
             std::abs(initialLead-f.leadMs)*scale>0.35)) ClearVotes();
         if (!samples) {
+            if (duplicate) return nullptr;
             first=f.screen; initialMs=f.totalMs; initialLead=f.leadMs; highWindow=high;
         }
-        if (++samples<4 || f.screen-first<frequency/2) return nullptr;
+        // The next capture can arrive between observer publications. It
+        // can supply a safe queue head, never an extra display vote.
+        if (!duplicate) ++samples;
+        if (samples<4 || f.screen-first<frequency/2) return nullptr;
         if (retired) {
             // Only a one-period source-side improvement can justify a
             // second step. A change in compositor latency cannot.

@@ -9202,7 +9202,7 @@ struct LibplaceboVideoRenderer::Impl
         if (!observed) counts.fresh=false;
         const auto priorEdge=flipTransition.Edge();
         const auto reason=flipTransition.Observe(submitted, frame, counts,
-            activeSettings.delay.presentation, ticket!=0);
+            activeSettings.delay.presentation, ticket!=0 || earlyReserve.InSignalWindow(record.swapEndQpc));
         if (flipTransition.Edge()>priorEdge) {
             // A late return to Independent Flip owns its own measured
             // check. Do not also spend the earlier depth-only allowance.

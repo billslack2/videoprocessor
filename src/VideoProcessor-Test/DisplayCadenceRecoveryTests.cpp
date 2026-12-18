@@ -599,7 +599,7 @@ namespace Tests
             TransitionFeed() { i.now+=32000000; } // already past live startup
             const char* Observe(unsigned mode, size_t depth, double callback, double lead, double total,
                                 bool marked=false, bool enabled=true, bool startup=false) {
-                i.now+=16683;
+                i.now+=int64_t(1000000.0/i.displayHz);
                 ++i.source; ++counts.displayed; ++counts.intervals;
                 f.generation=i.output.generation; f.viewport=i.output.viewport;
                 f.epoch=i.output.epoch; f.revision=i.output.revision; f.chain=i.output.chain;
@@ -680,6 +680,58 @@ namespace Tests
             // A single high vote cannot borrow a normal window.
             for (int n=0;n<37;++n) mixed.Observe(3,4,69.91,47.87,132.0);
             Assert::IsFalse(mixed.High(4,84.17,135.0,1));
+        }
+
+        TEST_METHOD(ShortPresentationLeadNeedsProvenQueuedExcessBeforeRetirement) {
+            for (double rate : {23.976,24.0,25.0,30.0,50.0,59.94,60.0}) {
+                const double p=1000.0/rate;
+                for (int backlog : {0,1,2}) {
+                    TransitionFeed a;
+                    a.i.captureHz=a.i.displayHz=rate;
+                    a.Switch();
+                    int spent=0;
+                    for (int n=0;n<int(6*rate);++n) {
+                        const int extra=backlog-spent;
+                        a.Observe(3,4+extra,(4.18+extra)*p,2.32*p,(6.66+extra)*p);
+                        if (a.CanTrim(4+extra,(3.18+extra)*p)) {
+                            a.Trim();
+                            ++spent;
+                        }
+                    }
+                    Assert::AreEqual(backlog,spent);
+                }
+                for (bool queued : {true,false}) {
+                    TransitionFeed a;
+                    a.i.captureHz=a.i.displayHz=rate;
+                    a.Switch();
+                    for (int n=0;n<int(6*rate);++n) {
+                        a.Observe(3,queued?5:4,(queued?4.95:5.18)*p,2.32*p,7.66*p);
+                        Assert::IsFalse(a.CanTrim(5,4.18*p));
+                    }
+                }
+            }
+        }
+
+        TEST_METHOD(LateFlipRequiresDistinctVotesButCanUseTheNextReadyHead) {
+            TransitionFeed a;
+            a.Switch();
+            Assert::IsFalse(a.High(5,99.38,152.78,12));
+            auto next=[&] {
+                ++a.i.source;
+                a.i.now+=16683;
+                a.transition.Observe(a.i,a.f,a.counts,true,false);
+            };
+            for (int n=0;n<31;++n) {
+                next();
+                Assert::IsFalse(a.CanTrim());
+            }
+            Assert::IsTrue(a.High());
+            Assert::IsFalse(a.CanTrim(4));
+            next();
+            Assert::IsTrue(a.CanTrim());
+            ++a.counts.gaps;
+            next();
+            Assert::IsFalse(a.CanTrim());
         }
 
         TEST_METHOD(LateFlipNeedsActualChangeFreshDisplayAndIndependentCallbackEvidence) {
