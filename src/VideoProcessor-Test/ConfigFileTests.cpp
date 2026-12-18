@@ -29,6 +29,7 @@
 #include <RendererProfileConfig.h>
 #include <ShaderConfigValidation.h>
 #include <UnifiedProfileRuntime.h>
+#include <SourceAspectPublication.h>
 #include <VideoConversionOverride.h>
 #include <vprenderer/LibplaceboRendererPluginApi.h>
 #include "CppUnitTest.h"
@@ -63,6 +64,101 @@ namespace VideoProcessorTest
 	TEST_CLASS(ConfigurationReadCacheTests)
 	{
 	public:
+        TEST_METHOD(SourceAspectProfileActivationKeepsMovieAndScreenIndependent)
+        {
+            CachedConfigTestFile fixture;
+            std::ofstream(fixture.path) <<
+                "[general]\npersist_profile_selection: false\n"
+                "[vprenderer.viewport]\nscreen_aspect: 16:9\n"
+                "[vprenderer.viewport.scope]\nscreen_aspect: 2.35:1\n"
+                "[actions.wide]\non: source.aspect.changed\n"
+                "when: ${source_aspect} >= 2.30\nactivate_profiles: viewport=scope\n"
+                "[actions.read]\non: profile.viewport.changed\n"
+                "run: C:\\Windows\\System32\\cmd.exe ${source_aspect} ${screen_aspect}\n";
+            ConfigFile config; Assert::IsTrue(config.Load(fixture.path));
+            std::string error; UnifiedProfileRuntime::Runtime runtime;
+            Assert::IsTrue(runtime.Initialize(config, {}, error), std::wstring(error.begin(), error.end()).c_str());
+            std::vector<UnifiedProfileRuntime::ActionInvocation> actions;
+            Assert::AreEqual(16.0/9, runtime.GetSnapshot()->viewport.screenAspect.value, 1e-12);
+            Assert::IsTrue(runtime.ObserveSourceAspect({1,1,1.78,true}, actions, error));
+            Assert::IsTrue(actions.empty());
+            Assert::IsTrue(runtime.ObserveSourceAspect({1,2,2.4,true}, actions, error));
+            Assert::AreEqual(size_t(1), actions.size());
+            UnifiedProfileRuntime::SelectionResult selected;
+            Assert::IsTrue(runtime.ActivateProfiles(actions.front(), {}, selected, error));
+            Assert::IsTrue(selected.changed, L"Aspect action did not switch the viewport");
+            Assert::AreEqual("scope", selected.snapshot->viewport.profile.c_str());
+            Assert::AreEqual(size_t(1), selected.actions.size());
+            const auto& args = selected.actions.front().action.arguments;
+            Assert::AreEqual(2.4, std::stod(args), 1e-12);
+            Assert::AreEqual(2.35, std::stod(args.substr(args.find(' '))), 1e-12);
+        }
+
+        TEST_METHOD(SourceAspectActionsUseOnlyChangedNativePublications)
+        {
+            CachedConfigTestFile fixture;
+            std::ofstream(fixture.path) <<
+                "[general]\npersist_profile_selection: false\n"
+                "[actions.wide]\non: source.aspect.changed\n"
+                "when: ${source_aspect} >= 2.30 && ${previous.source_aspect} < 2.30\n"
+                "run: C:\\Windows\\System32\\cmd.exe ${source_aspect} ${previous.source_aspect}\n"
+                "[actions.flat]\non: source.aspect.changed\n"
+                "when: ${source_aspect} < 2.30\nrun: C:\\Windows\\System32\\cmd.exe ${event}\n"
+                "[actions.read]\non: renderer.ready\nrun: C:\\Windows\\System32\\cmd.exe ${source_aspect}\n";
+            ConfigFile config; Assert::IsTrue(config.Load(fixture.path));
+            std::string error; UnifiedProfileRuntime::Runtime runtime;
+            Assert::IsTrue(runtime.Initialize(config, {}, error), std::wstring(error.begin(), error.end()).c_str());
+            const auto snapshot = runtime.GetSnapshot();
+            Assert::IsTrue(runtime.HasActionForEvent("source.aspect.changed"));
+            std::vector<UnifiedProfileRuntime::ActionInvocation> actions;
+            UnifiedProfileRuntime::ActionInvocation manual;
+            Assert::IsFalse(runtime.PrepareManualAction("read", manual, error));
+            const auto observe = [&](const DetectedPictureAspect& reading, size_t count) {
+                Assert::IsTrue(runtime.ObserveSourceAspect(reading, actions, error));
+                Assert::AreEqual(count, actions.size());
+            };
+            SourceAspectPublication source;
+            using Class = ActivePictureClassification;
+            using Origin = ActivePictureAuthorityOrigin;
+            ActivePictureBounds full{0,0,1920,1080}, scope{0,138,1920,942};
+            source.BeginSource(7);
+            observe(source.last, 0);
+            Assert::IsTrue(source.Publish(7,1,full,Class::FULL_RASTER_TRUSTED,Origin::NATIVE));
+            observe(source.last, 0);
+            Assert::IsTrue(runtime.PrepareManualAction("read", manual, error));
+            Assert::AreEqual(16.0/9, std::stod(manual.action.arguments), 1e-12);
+            Assert::IsFalse(runtime.PrepareManualAction("wide", manual, error));
+            Assert::IsFalse(source.Publish(7,2,scope,Class::PROVISIONAL,Origin::NATIVE));
+            Assert::IsFalse(source.Publish(7,3,scope,Class::BAR_CROP_TRUSTED,Origin::REMEMBERED_EDGE_RETURN));
+            Assert::IsFalse(source.Publish(8,4,scope,Class::BAR_CROP_TRUSTED,Origin::NATIVE));
+            Assert::IsTrue(source.Publish(7,5,scope,Class::BAR_CROP_TRUSTED,Origin::NATIVE));
+            observe(source.last, 1);
+            const auto pending = actions.front();
+            Assert::AreEqual("wide", pending.action.name.c_str());
+            const auto args = pending.action.arguments;
+            Assert::AreEqual(1920.0/804, std::stod(args), 1e-12);
+            Assert::AreEqual(16.0/9, std::stod(args.substr(args.find(' '))), 1e-12);
+            observe(source.last, 0);
+            observe({7,4,1.33,true}, 0);
+            observe({7,6,0,false}, 0);
+            ++scope.top; ++scope.bottom;
+            Assert::IsFalse(source.Publish(7,6,scope,Class::BAR_CROP_TRUSTED,Origin::NATIVE));
+            Assert::IsTrue(runtime.IsCurrentActionInvocation(pending));
+            Assert::IsTrue(source.Publish(7,7,full,Class::FULL_RASTER_TRUSTED,Origin::NATIVE));
+            observe(source.last, 1);
+            Assert::AreEqual("source.aspect.changed", actions.front().action.arguments.c_str());
+            Assert::IsFalse(runtime.IsCurrentActionInvocation(pending));
+            observe({7,8,1920.0/804,true}, 1);
+            Assert::IsFalse(runtime.IsCurrentActionInvocation(pending));
+            observe({8,0,0,false}, 0);
+            observe({7,9,2.39,true}, 0); // Retired queue finished late.
+            Assert::IsFalse(runtime.PrepareManualAction("read", manual, error));
+            observe({8,1,1.85,true}, 0);
+            runtime.ResetSourceAspect();
+            observe({8,1,2.35,true}, 0);
+            Assert::IsTrue(snapshot == runtime.GetSnapshot());
+        }
+
         TEST_METHOD(MeasuredVideoDelayIsNumericAndExclusiveToTheSettledEvent)
         {
             CachedConfigTestFile fixture;
@@ -4331,9 +4427,9 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(LibplaceboPluginApiVersionCoversSnapshotsDiagnosticsAndExplicitLutReload)
 		{
-			// API 36 adds the embedded preview visibility notification.
+			// API 37 adds the native picture aspect callback.
 			// Host and renderer must reject older payload and vtable layouts.
-			Assert::AreEqual(static_cast<uint32_t>(36),
+			Assert::AreEqual(static_cast<uint32_t>(37),
 				VP_LIBPLACEBO_PLUGIN_API_VERSION);
             using LutApplyMethod=void (IVideoRenderer::*)();
             const LutApplyMethod apply=&IVideoRenderer::RequestCalibrationLutReload;

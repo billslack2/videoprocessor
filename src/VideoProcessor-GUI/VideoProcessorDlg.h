@@ -321,6 +321,7 @@ public:
 		const CString& details, uint32_t rendererGeneration) override;
 	void OnRendererGraphEvent(
 		long eventCode, uint32_t rendererGeneration) override;
+	void OnSourceAspect(const DetectedPictureAspect& reading, uint32_t rendererGeneration) override;
 	void OnRendererActionEvent(const char* event,
 		double actualRefreshRate, double requestedRefreshRate,
 		double previousRefreshRate, uint32_t rendererGeneration) override;

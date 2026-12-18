@@ -10418,6 +10418,7 @@ QWidget* ConfigEditorWindow::createActionsPage()
         { "source.colorspace.changed", "Source color space changed", "Runs when the reported source color space changes." },
         { "source.primaries.changed", "Source primaries changed", "Runs when the reported source color primaries change." },
         { "source.format.changed", "Source pixel format changed", "Runs when the stable source pixel format changes." },
+        { "source.aspect.changed", "Source picture aspect changed", "VP Renderer runs this when the accepted movie aspect changes after the first measurement. Use ${source_aspect} and ${previous.source_aspect} for the new and previous width / height ratios." },
         { "source.resolution.changed", "Source resolution changed", "Runs when the stable source resolution changes." },
         { "source.width.changed", "Source width changed", "Runs when the stable source width changes." },
         { "source.height.changed", "Source height changed", "Runs when the stable source height changes." },
@@ -10453,9 +10454,17 @@ QWidget* ConfigEditorWindow::createActionsPage()
     rule->setMaximumBlockCount(3);
     rule->setPlaceholderText(QStringLiteral("${eotf} == \"PQ\""));
     detailLayout->addWidget(fieldWithHelp(QStringLiteral("Only run when (optional)"), rule,
-        QStringLiteral("Leave blank to run for every selected event, or add a condition such as ${eotf} == \"PQ\". For Screen Config actions, use its visible name: ${screen_config} == \"Scope\".")));
+        QStringLiteral("Leave blank to run for every selected event, or add a condition such as ${eotf} == \"PQ\". For a wide movie, try ${source_aspect} >= 2.30. For Screen Config actions, use its visible name: ${screen_config} == \"Scope\".")));
 
-    detailLayout->addWidget(createStateConditionButton(rule), 0, Qt::AlignLeft);
+    auto* insertRow = new QHBoxLayout;
+    insertRow->addWidget(createStateConditionButton(rule));
+    auto* insertAspect = new QPushButton(tr("Insert picture aspect"));
+    insertAspect->setObjectName("config.actions.insertAspect");
+    auto* aspectMenu = new QMenu(insertAspect);
+    insertAspect->setMenu(aspectMenu);
+    insertRow->addWidget(insertAspect);
+    insertRow->addStretch();
+    detailLayout->addLayout(insertRow);
 
     auto* actionType = new QComboBox;
     actionType->setObjectName("config.actions.type");
@@ -10465,6 +10474,24 @@ QWidget* ConfigEditorWindow::createActionsPage()
     auto* targets = new ActionProfileTargets([this]{ return profileChoiceGroups(); });
     auto* command = new QLineEdit;
     command->setObjectName(QStringLiteral("config.actions.run"));
+    for (const auto& token : { QStringLiteral("${source_aspect}"), QStringLiteral("${previous.source_aspect}") })
+    {
+        aspectMenu->addAction(tr("Condition: %1").arg(token), rule, [rule, token]
+        {
+            rule->insertPlainText(token);
+            rule->setFocus();
+        });
+        auto* argument = aspectMenu->addAction(tr("Command argument: %1").arg(token), command, [command, token]
+        {
+            command->insert(token);
+            command->setFocus();
+        });
+        connect(aspectMenu, &QMenu::aboutToShow, argument, [argument, actionType]
+        {
+            argument->setVisible(actionType->currentIndex() == 0);
+        });
+        aspectMenu->addSeparator();
+    }
     command->setPlaceholderText(QStringLiteral("C:\\Tools\\action.cmd argument"));
     auto* commandField = fieldWithHelp(tr("Command line"), command,
         tr("Begin with an .exe, .bat, or .cmd path. Arguments may use supported variables."));

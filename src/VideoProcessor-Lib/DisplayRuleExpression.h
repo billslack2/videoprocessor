@@ -81,7 +81,7 @@ namespace DisplayRuleExpression
 		if (name == "source_rate" || name == "cadence" ||
 			name == "width" || name == "height" || name == "video_delay_ms" ||
 			name == "actual_refresh" || name == "requested_refresh" ||
-			name == "previous_refresh" || name == "screen_aspect" ||
+			name == "previous_refresh" || name == "screen_aspect" || name == "source_aspect" ||
 			name == "anamorphic_scale" ||
 			name == "hdr_peak_analysis_height_percent" ||
 			name == "subtitle_hold_seconds" ||
