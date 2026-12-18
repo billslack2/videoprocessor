@@ -270,6 +270,7 @@
     <ClInclude Include="vprenderer\\AlphaConversionTimingWindow.h" />
     <ClInclude Include="ActivePictureDecisionTimeline.h" />
     <ClInclude Include="ActivePictureTransitionModel.h" />
+    <ClInclude Include="SourceAspectPublication.h" />
 	<ClInclude Include="AnalysisLumaSource.h" />
 	<ClInclude Include="AnalysisRow.h" />
     <ClInclude Include="AnalysisFrame.h" />

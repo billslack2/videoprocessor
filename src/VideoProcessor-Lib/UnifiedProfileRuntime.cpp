@@ -259,12 +259,22 @@ namespace
 	}
 
 
+	bool IsSourceAspectVariable(const std::string& name)
+	{
+		return name == "source_aspect" || name == "previous.source_aspect";
+	}
+
 	bool LookupActionValue(const std::string& name, const std::string& event,
 		const std::string& reason,
 		const std::shared_ptr<const UnifiedProfileRuntime::Snapshot>& previous,
 		const std::shared_ptr<const UnifiedProfileRuntime::Snapshot>& current,
-		std::string& value)
+		std::string& value, double aspect, double previousAspect)
 	{
+		if (IsSourceAspectVariable(name))
+		{
+			const double ratio = name == "source_aspect" ? aspect : previousAspect;
+			return ratio > 0 && StateVariables::Value::Number(ratio).ToExpressionText(value);
+		}
 		if (name == "event") { value = event; return true; }
 		if (name == "event_reason") { value = reason; return true; }
 		const std::string previousProfile = "previous_profile.";
@@ -636,14 +646,19 @@ namespace UnifiedProfileRuntime
 		}
 		const auto snapshot = std::atomic_load(&m_snapshot);
 		RendererProfileConfig::Model::EventAction expanded;
-		const auto values = [&snapshot](const std::string& variable,
+		bool usesAspect = false;
+		const auto values = [this, &snapshot, &usesAspect](const std::string& variable,
 			std::string& value)
-		{ return LookupActionValue(variable, "manual", "config-ui",
-			snapshot, snapshot, value); };
+		{
+			usesAspect |= IsSourceAspectVariable(variable);
+			return LookupActionValue(variable, "manual", "config-ui",
+				snapshot, snapshot, value, m_sourceAspect.ratio, m_previousSourceAspect);
+		};
 		if (!EventActionLauncher::ExpandArgumentVariables(*action, values,
 			expanded, error)) return false;
 		expanded.delaySeconds = 0;
 		invocation = { std::move(expanded), "manual", "config-ui", snapshot, snapshot };
+		if (usesAspect) invocation.aspectRevision = m_aspectRevision;
 		return true;
 	}
 
@@ -708,7 +723,8 @@ namespace UnifiedProfileRuntime
 	{
 		const auto current = std::atomic_load(&m_snapshot);
 		if (!current || !invocation.current ||
-			current->configuration != invocation.current->configuration)
+			current->configuration != invocation.current->configuration ||
+			(invocation.aspectRevision && invocation.aspectRevision != m_aspectRevision))
 			return false;
 		const auto unchangedGroup = [&](const std::string& group)
 		{
@@ -754,7 +770,7 @@ namespace UnifiedProfileRuntime
 				return true;
 			}
 			return LookupActionValue(variable, invocation.event, invocation.reason,
-				invocation.previous, current, value);
+				invocation.previous, current, value, m_sourceAspect.ratio, m_previousSourceAspect);
 		};
 		int specificity = 0;
 		std::string error;
@@ -964,6 +980,46 @@ namespace UnifiedProfileRuntime
 	}
 
 
+	void Runtime::ResetSourceAspect()
+	{
+		std::lock_guard<std::mutex> guard(m_mutex);
+		m_sourceAspect = {};
+		m_previousSourceAspect = 0;
+		++m_aspectRevision;
+	}
+
+	bool Runtime::ObserveSourceAspect(const DetectedPictureAspect& reading,
+		std::vector<ActionInvocation>& actions, std::string& error)
+	{
+		std::lock_guard<std::mutex> guard(m_mutex);
+		actions.clear();
+		error.clear();
+		if (!m_initialized || !reading.sourceGeneration ||
+			reading.sourceGeneration < m_sourceAspect.sourceGeneration)
+			return true;
+		if (reading.sourceGeneration != m_sourceAspect.sourceGeneration)
+		{
+			m_sourceAspect = {};
+			m_sourceAspect.sourceGeneration = reading.sourceGeneration;
+			m_previousSourceAspect = 0;
+			++m_aspectRevision;
+		}
+		if (!reading.available || !std::isfinite(reading.ratio) || reading.ratio <= 0 ||
+			reading.publicationGeneration <= m_sourceAspect.publicationGeneration)
+			return true;
+		const double before = m_sourceAspect.ratio;
+		m_sourceAspect = reading;
+		if (before == reading.ratio)
+			return true;
+		m_previousSourceAspect = before;
+		++m_aspectRevision;
+		if (before == 0) // First trusted measurement establishes a baseline.
+			return true;
+		const auto snapshot = std::atomic_load(&m_snapshot);
+		return CollectActionInvocationsUnlocked("source.aspect.changed", "source",
+			snapshot, snapshot, actions, error);
+	}
+
 	bool Runtime::HasActionForEvent(const std::string& event) const
 	{
 		std::lock_guard<std::mutex> guard(m_mutex);
@@ -1030,17 +1086,19 @@ namespace UnifiedProfileRuntime
 				if (DisplayRuleExpression::IsStateVariable(variable))
 					stateInputs.insert(variable.rfind("previous.", 0) == 0 ?
 						variable.substr(9) : variable);
+			bool usesAspect = event == "source.aspect.changed";
 			const EventActionLauncher::ActionValueLookup values =
-				[&event, &reason, &previous, &current, &eventValues, &stateInputs](
+				[this, &event, &reason, &previous, &current, &eventValues, &stateInputs, &usesAspect](
 					const std::string& variable, std::string& value)
 				{
 					if (DisplayRuleExpression::IsStateVariable(variable))
 						stateInputs.insert(variable.rfind("previous.", 0) == 0 ?
 							variable.substr(9) : variable);
+					usesAspect |= IsSourceAspectVariable(variable);
 					if (eventValues && eventValues(variable, value))
 						return true;
 					return LookupActionValue(variable, event, reason, previous,
-						current, value);
+						current, value, m_sourceAspect.ratio, m_previousSourceAspect);
 				};
 			int specificity = 0;
 			std::string matchError;
@@ -1067,13 +1125,14 @@ namespace UnifiedProfileRuntime
 				continue;
 			}
 			ActionInvocation invocation{ std::move(expanded), event, reason, previous, current };
+			if (usesAspect) invocation.aspectRevision = m_aspectRevision;
 			if (current && (event == "profile.changed" || event == "state.committed"))
 				for (const auto& revision : current->selectionRevisions)
 					if (revision.second == current->generation &&
 						RendererProfileConfig::IsStateSection(revision.first))
 						stateInputs.insert(revision.first);
 			invocation.stateInputs = std::move(stateInputs);
-			if (!action.profileActivations.empty() || !invocation.stateInputs.empty() ||
+			if (usesAspect || !action.profileActivations.empty() || !invocation.stateInputs.empty() ||
 				RendererProfileConfig::IsStateSection(event))
 			{
 				invocation.activationChain = activationChain;

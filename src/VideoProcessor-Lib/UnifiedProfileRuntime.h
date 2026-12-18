@@ -3,6 +3,7 @@
 #include "RendererProfileConfig.h"
 #include "EventActionLauncher.h"
 #include "StateVariables.h"
+#include "AspectRatioOsd.h"
 
 #include <cstdint>
 #include <map>
@@ -52,6 +53,7 @@ namespace UnifiedProfileRuntime
 		std::map<std::string, std::string> eventValues;
 		std::set<std::string> stateInputs;
 		std::set<std::string> activationChain;
+		uint64_t aspectRevision = 0;
 	};
 
 	struct SelectionResult
@@ -99,6 +101,9 @@ namespace UnifiedProfileRuntime
 		bool SelectProfile(const std::string& group, const std::string& profile,
 			bool enabled, const DisplayRuleExpression::ValueLookup& sourceValues,
 			SelectionResult& result, std::string& error);
+		void ResetSourceAspect();
+		bool ObserveSourceAspect(const DetectedPictureAspect& reading,
+			std::vector<ActionInvocation>& actions, std::string& error);
 		bool PrepareManualAction(const std::string& name,
 			ActionInvocation& invocation, std::string& error) const;
 		bool CollectStartupActionInvocations(std::vector<ActionInvocation>& actions,
@@ -191,6 +196,10 @@ namespace UnifiedProfileRuntime
 			const EventActionLauncher::ActionValueLookup& eventValues = {},
 			const std::set<std::string>& activationChain = {}) const;
 
+		// Action-only data. An aspect change must not rebuild rendering profiles.
+		DetectedPictureAspect m_sourceAspect;
+		double m_previousSourceAspect = 0;
+		uint64_t m_aspectRevision = 0;
 		mutable std::mutex m_mutex;
 		RendererProfileConfig::Model m_model;
 		std::shared_ptr<const ConfigFile> m_configuration;

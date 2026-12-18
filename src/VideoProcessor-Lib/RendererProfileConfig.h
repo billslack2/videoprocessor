@@ -1132,7 +1132,7 @@ namespace RendererProfileConfig
 
 	inline bool IsActionSourceField(const std::string& field)
 	{
-		return field == "eotf" || field == "transfer" ||
+		return field == "aspect" || field == "eotf" || field == "transfer" ||
 			field == "colorspace" || field == "primaries" ||
 			field == "format" || field == "resolution" ||
 			field == "scan" ||

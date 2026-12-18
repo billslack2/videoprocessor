@@ -125,6 +125,9 @@ struct IRendererCallback
 	// command discovers that the graph must be replaced.
 	virtual void OnRendererRestartRequired(uint32_t rendererGeneration) {}
 	virtual void OnRendererQueueContractChanged(uint32_t rendererGeneration) {}
+
+	// Accepted native picture only. An unavailable reading starts a new source.
+	virtual void OnSourceAspect(const DetectedPictureAspect& reading, uint32_t rendererGeneration) {}
 };
 
 

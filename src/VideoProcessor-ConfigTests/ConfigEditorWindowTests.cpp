@@ -5248,6 +5248,64 @@ void testRenderingProfileRulesShownOnEachProfile()
     }
 }
 
+void testSourceAspectActionRoundTrip()
+{
+    QTemporaryDir directory;
+    const QString path = directory.filePath("VideoProcessor.cfg");
+    QFile file(path);
+    require(file.open(QIODevice::WriteOnly), "Unable to create aspect action fixture");
+    file.write("[general]\npersist_profile_selection: false\n"
+        "[actions.movie]\non: renderer.ready\nrun: C:\\Windows\\System32\\cmd.exe\n");
+    file.close();
+    const auto aspectEvent = [](ConfigEditorWindow& window) -> QListWidgetItem*
+    {
+        auto* events = requireControl<QListWidget>(window, "config.actions.on");
+        for (int i = 0; i < events->count(); ++i)
+            if (events->item(i)->data(Qt::UserRole).toString() == "source.aspect.changed")
+                return events->item(i);
+        throw std::runtime_error("Missing source picture aspect event");
+    };
+    const QString condition = "${source_aspect} >= 2.30 && ${previous.source_aspect} < 2.30";
+    const QString command = "C:\\Windows\\System32\\cmd.exe ${source_aspect} ${previous.source_aspect}";
+    {
+        ConfigEditorWindow window(path, 0, true);
+        window.selectPage(7);
+        QCoreApplication::processEvents();
+        auto* events = requireControl<QListWidget>(window, "config.actions.on");
+        for (int i = 0; i < events->count(); ++i)
+            events->item(i)->setCheckState(Qt::Unchecked);
+        aspectEvent(window)->setCheckState(Qt::Checked);
+        auto* menu = requireControl<QPushButton>(window, "config.actions.insertAspect")->menu();
+        const auto insert = [menu](const QString& text)
+        {
+            for (auto* action : menu->actions())
+                if (action->text() == text) { action->trigger(); return; }
+            throw std::runtime_error("Missing picture aspect variable");
+        };
+        auto* rule = requireControl<QPlainTextEdit>(window, "config.actions.when");
+        insert("Condition: ${source_aspect}");
+        rule->insertPlainText(" >= 2.30 && ");
+        insert("Condition: ${previous.source_aspect}");
+        rule->insertPlainText(" < 2.30");
+        auto* run = requireControl<QLineEdit>(window, "config.actions.run");
+        run->end(false);
+        run->insert(" ");
+        insert("Command argument: ${source_aspect}");
+        run->insert(" ");
+        insert("Command argument: ${previous.source_aspect}");
+        save(window);
+    }
+    ConfigEditorWindow reopened(path, 0, true);
+    reopened.selectPage(7);
+    QCoreApplication::processEvents();
+    require(aspectEvent(reopened)->checkState() == Qt::Checked &&
+        requireControl<QCheckBox>(reopened, "config.actions.enabled")->isChecked(),
+        "Aspect action was disabled or lost its event on save");
+    require(requireControl<QPlainTextEdit>(reopened, "config.actions.when")->toPlainText() == condition &&
+        requireControl<QLineEdit>(reopened, "config.actions.run")->text() == command,
+        "Aspect condition or command did not round trip");
+}
+
 void testActionsStateEditingRoundTrip()
 {
     QTemporaryDir directory;
@@ -9202,6 +9260,7 @@ int main(int argc, char** argv)
     failures += run("native display policy round trip", testNativeDisplayPolicyRoundTrip);
     failures += run("display refresh presentation defaults and round trip", testDisplayRefreshPresentationDefaultAndRoundTrip);
     failures += run("Rendering profiles show individual State rules", testRenderingProfileRulesShownOnEachProfile);
+    failures += run("Source aspect action round trip", testSourceAspectActionRoundTrip);
     failures += run("Actions State editing round trip", testActionsStateEditingRoundTrip);
     failures += run("new action starts unconfigured", testNewActionStartsUnconfigured);
     failures += run("empty actions show an empty state", testEmptyActionsShowEmptyState);
