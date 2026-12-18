@@ -1114,6 +1114,39 @@ public:
         Assert::IsTrue(d.displayed == 180 && d.intervals == 179 && d.held == 1 && !d.gaps);
     }
 
+    TEST_METHOD(EpsonDirectViewportChangeCountsOnlyProvenDisplayIntervals)
+    {
+        for (int fault=0;fault<=8;++fault) {
+            Meter meter;
+            for (int n=0;n<2;++n) {
+                const int64_t t=100000+n*1001;
+                auto i=Frame(t);
+                i.hz=24000.0/1001; i.source=556+n;
+                i.viewport=n; i.revision=4+2*n;
+                auto e=Present(t,t+2500);
+                e.mode=3;
+                if (n) switch(fault) {
+                case 1: ++i.outputEpoch; break;
+                case 2: ++i.generation; break;
+                case 3: i.revision=4; break;
+                case 4: ++i.source; break;
+                case 5: e.mode=4; break;
+                case 6: i.hz=24; break;
+                case 7: e.screen+=500; break;
+                case 8: e.screen+=1001; break;
+                }
+                meter.SubmitIntent(i);
+                meter.ObserveEvent(e);
+                meter.Drain(24000);
+            }
+            const auto d=meter.Snapshot();
+            const bool known=fault==0 || fault==8;
+            Assert::IsTrue(d.displayed==2 && d.intervals==uint64_t(known) &&
+                d.gaps==uint64_t(!known) && d.held==uint64_t(fault==8));
+            Assert::IsTrue(meter.Headroom().frameSamples==0);
+        }
+    }
+
     TEST_METHOD(ObserverOverloadModeAndRateChangesNeverGenerateRepeats)
     {
         Meter m;

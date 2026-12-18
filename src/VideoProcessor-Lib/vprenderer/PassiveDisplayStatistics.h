@@ -378,9 +378,10 @@ class Meter
             if (i.plannedRepeat) ++totals.plannedRepeats;
         }
         const auto at = static_cast<int64_t>(e.screen);
-        const bool sameOutput = i.swapchain == previous.swapchain &&
+        const bool sameDisplay = i.swapchain == previous.swapchain &&
             i.threadId == previous.threadId && i.generation == previous.generation &&
-            i.outputEpoch == previous.outputEpoch && i.viewport == previous.viewport;
+            i.outputEpoch == previous.outputEpoch;
+        const bool sameOutput = sameDisplay && i.viewport == previous.viewport;
         const bool sameStream = screen && sameOutput && i.revision == previous.revision && at > screen &&
             // The measured rate can move slightly between publications.
             PresentationConfig::MatchedSourceRate(previous.hz, i.hz) &&
@@ -393,7 +394,16 @@ class Meter
         // PresentMon flip paths: legacy, independent, composed and hardware-composed independent.
         const auto flip = [](uint32_t m) { return m==1 || m==3 || m==4 || m==8; };
         const bool switched = continuous && mode != e.mode && flip(mode) && flip(e.mode);
-        if (screen && (!sameOutput || mode != e.mode)) Gap();
+        // A viewport publication invalidates measurements for the old
+        // framing, but two directly observed, consecutive presents can still
+        // prove their display interval. Keep the normal interval/hold test
+        // below. Never carry headroom or reserve samples across the change.
+        const bool viewChange = !sameOutput && sameDisplay && mode==3 && e.mode==3 &&
+            i.viewport>previous.viewport && i.revision>previous.revision &&
+            previous.source && i.source==previous.source+1 && !previous.repeat && !i.repeat &&
+            previous.perRefresh && i.perRefresh && frequency>0 &&
+            PresentationConfig::MatchedSourceRate(previous.hz,i.hz);
+        if (screen && ((!sameOutput && !viewChange) || mode != e.mode)) Gap();
         if (screen && previous.perRefresh && i.perRefresh && frequency > 0) {
             const double periods = (at - screen) * i.hz / frequency;
             const double nearest = std::round(periods);
