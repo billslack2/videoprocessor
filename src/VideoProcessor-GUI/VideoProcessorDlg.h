@@ -57,6 +57,7 @@
 #include <StatsOverlayWindow.h>
 #include <AspectRatioOsd.h>
 #include <CadenceIntervalEstimate.h>
+#include <OsdDisplayRate.h>
 #include <FullscreenFlipRecovery.h>
 #include <ApplicationInterface.h>
 #include <ConfigurationApplyPolicy.h>
@@ -932,6 +933,7 @@ protected:
 	AspectRatioOsd m_aspectRatioOsd;
 	InputLocked m_cadenceInputLocked = InputLocked::UNKNOWN;
 	CadenceIntervalEstimate m_cadenceIntervalEstimate;
+	OsdDisplayRate m_osdDisplayRate;
 	FullscreenFlipRecovery m_fullscreenFlipRecovery;
 	ULONGLONG m_lastCadenceIntervalLogTick = 0;
 	StatsData* m_lastStatsData = nullptr;

@@ -17146,9 +17146,23 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 		cadenceCaptureActive && m_captureDeviceVideoState->displayMode &&
 		!m_captureDeviceVideoState->displayMode->IsInterlaced();
 	const bool showPresentMode = m_statsOverlayRequestedVisible && cadenceCaptureActive;
-	const bool observedDisplay = driftRenderer && (fullscreenPlayback || trendEligible || showPresentMode) &&
+	const bool measureDisplayRate = driftRenderer && cadenceCaptureActive && cadenceContract.rateSource == 3;
+	const bool observedDisplay = driftRenderer && (fullscreenPlayback || measureDisplayRate || showPresentMode) &&
 		!resetCounters && m_osdPlaybackSession.CurrentPhase() == OsdPlaybackSession::Phase::Counting &&
 		driftRenderer->GetObservedPresentation(driftSample);
+	// Use only for the Display Rate row. Keep renderer timing, D/R and
+	// planned corrections independent of this measurement. A missed
+	// nonblocking read falls back immediately, preserving history only
+	// if the next publication can prove continuity.
+	if (!measureDisplayRate || resetCounters ||
+		m_osdPlaybackSession.CurrentPhase() != OsdPlaybackSession::Phase::Counting)
+		m_osdDisplayRate.Reset();
+	const double presentMonHz = measureDisplayRate && observedDisplay ?
+		m_osdDisplayRate.Observe(driftSample) : 0.0;
+	const double fallbackHz = OsdTimingPolicy::WarmingEnabled ?
+		(displayRefreshRate > 0.0 ? displayRefreshRate :
+			sampledDisplayTiming.refreshRateHz) : cadenceDisplayRate;
+	const double osdDisplayHz = presentMonHz > 0.0 ? presentMonHz : fallbackHz;
 	const auto flipTick = GetTickCount64();
 	const auto flipAction = m_fullscreenFlipRecovery.Observe(
 		fullscreenPlayback && observedDisplay ? &driftSample : nullptr, flipTick);
@@ -17169,6 +17183,9 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 		cadenceLogTick - m_lastCadenceIntervalLogTick >= 10000)
 	{
 		m_lastCadenceIntervalLogTick = cadenceLogTick;
+		if (measureDisplayRate)
+			DebugLog::Log("OSD display rate: source=%s hz=%.9f dxgi_hz=%.9f",
+				presentMonHz > 0.0 ? "presentmon" : "dxgi", osdDisplayHz, fallbackHz);
 		DebugLog::Log(
 			"OSD cadence interval: capture_hz=%.9f display_hz=%.9f "
 			"source=%d evidence_s=%.1f mean_difference_hz=%.9f holding=%d "
@@ -17271,14 +17288,9 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 
 		// Refresh rate
 		stats.refreshRate = m_captureDeviceVideoState->displayMode->RefreshRateHz();
-		// Keep the accepted/renderer-selected value authoritative for timing.
-		// During DXGI warm-up, the provisional candidate is still useful OSD
-		// telemetry when labelled as such; it is never fed to timing consumers.
-		stats.displayRefreshRate = OsdTimingPolicy::WarmingEnabled ?
-			(displayRefreshRate > 0.0 ? displayRefreshRate :
-				sampledDisplayTiming.refreshRateHz) : cadenceDisplayRate;
+		stats.displayRefreshRate = osdDisplayHz;
 		stats.displayRefreshRateOverridden = displayRefreshRateOverridden;
-		if (!displayRefreshRateOverridden &&
+		if (presentMonHz <= 0.0 && !displayRefreshRateOverridden &&
 			displayRateResult.decision !=
 				DisplayRefreshRateDecision::Accepted)
 		{
