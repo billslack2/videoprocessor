@@ -783,7 +783,7 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
                         h.displayWaitAverageMs, h.packetLagAverageMs);
                 }
             }
-            add(L"Total incl. GPU:", total, false);
+            add(L"Frame (5s):", total, false);
             add(L"Headroom (5s):", margin, false);
             add(L"Submit (5s):", submit, false);
             add(L"Timing (5s avg):", latency, false);

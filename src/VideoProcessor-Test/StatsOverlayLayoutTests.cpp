@@ -675,7 +675,7 @@ public:
         Assert::IsTrue(m.Headroom().frameSamples==0);
     }
 
-    TEST_METHOD(SubmissionAndPacketRowsKeepStableHeightInBothViews)
+    TEST_METHOD(FrameAndHeadroomRetainFiveSecondMaxAndSeparateSubmitInBothViews)
     {
         auto s=Example(true); s.renderLoadKnown=true;
         Graphics g;
@@ -687,7 +687,7 @@ public:
         s.headroom.frameSamples=120;
         s.headroom.average={4,9.59,37.708};
         s.headroom.peak={43.71,104.8,-2};
-        Assert::IsTrue(Find(rows(),L"Total incl. GPU:").value==L"avg 4.00 ms (9.6%)  max 43.71 ms (104.8%)");
+        Assert::IsTrue(Find(rows(),L"Frame (5s):").value==L"avg 4.00 ms (9.6%)  max 43.71 ms (104.8%)");
         Assert::IsTrue(Find(rows(),L"Headroom (5s):").value==L"avg 37.71 ms  worst ---");
         Assert::IsTrue(Find(rows(),L"Submit (5s):").value==L"---");
         Assert::IsTrue(Find(rows(),L"Timing (5s avg):").value==L"---");
@@ -704,13 +704,13 @@ public:
         s.displayCounters.fresh=false;
         Assert::IsTrue(Find(rows(),L"Submit (5s):").value==L"---");
         Assert::IsTrue(Find(rows(),L"Timing (5s avg):").value==L"---");
-        Assert::IsTrue(Find(rows(),L"Total incl. GPU:").value==L"---");
+        Assert::IsTrue(Find(rows(),L"Frame (5s):").value==L"---");
         Assert::IsTrue(Find(rows(),L"Headroom (5s):").value==L"---");
         s.displayCounters.fresh=true;
         s.playbackPhase=OsdPlaybackSession::Phase::WarmingUp;
         Assert::IsTrue(Find(rows(),L"Submit (5s):").value==L"warming...");
         Assert::IsTrue(Find(rows(),L"Timing (5s avg):").value==L"warming...");
-        Assert::IsTrue(Find(rows(),L"Total incl. GPU:").value==L"warming...");
+        Assert::IsTrue(Find(rows(),L"Frame (5s):").value==L"warming...");
         Assert::IsTrue(Find(rows(),L"Headroom (5s):").value==L"warming...");
         s.playbackPhase=OsdPlaybackSession::Phase::Counting;
         const int available=StatsOverlayLayout::Width-StatsOverlayLayout::Padding-StatsOverlayLayout::ValueX(g.dc);
@@ -722,7 +722,7 @@ public:
             const auto layout=rows();
             const auto& row=Find(layout,L"Submit (5s):");
             const auto& lag=Find(layout,L"Timing (5s avg):");
-            const auto& total=Find(layout,L"Total incl. GPU:");
+            const auto& total=Find(layout,L"Frame (5s):");
             const auto& margin=Find(layout,L"Headroom (5s):");
             Assert::IsTrue(total.value==L"avg 42.00 ms (100.7%)  max 61.00 ms (146.3%)" && !total.wrap);
             Assert::IsTrue(margin.value==L"avg -0.29 ms  worst -19.30 ms" && !margin.wrap);
@@ -742,7 +742,7 @@ public:
         Assert::AreEqual(height,StatsOverlayLayout::Height(rows()));
         s.isAlphaRenderer=false;
         for (const auto& r : rows())
-            Assert::IsFalse(r.label==L"Submit (5s):" || r.label==L"Total incl. GPU:" || r.label==L"Headroom (5s):");
+            Assert::IsFalse(r.label==L"Submit (5s):" || r.label==L"Frame (5s):" || r.label==L"Headroom (5s):");
     }
 
     TEST_METHOD(DisplayDelayRejectsEveryStaleOutputAndKeepsConsumerAgeLimits)

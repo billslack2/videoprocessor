@@ -372,7 +372,7 @@ signaling was requested. Driver acceptance cannot verify the HDMI wire.
 
 ## Per-frame budget in the OSD
 
-**Total incl. GPU** shows the average and longest render time over five
+**Frame (5s)** shows the average and longest render time over five
 seconds of matched presentations. Each total includes the submission work
 below and any time still needed for that frame's GPU presentation packet
 to complete. Work completed during submission is counted once. The time
