@@ -633,6 +633,86 @@ TEST_CLASS(SceneCutCorrectionTests)
         }
     };
 public:
+    TEST_METHOD(EpsonMissedCutAndViewportRefreshDoNotLoseTwoFrameRecovery) {
+        for (bool ready:{false,true}) {
+            Feed f;
+            f.SetRate(24000.0/1001);
+            f.ctx.monitor=11; f.ctx.format=2; f.ctx.liveStart=f.s.counts.cutoff;
+            f.i.queueDepth=f.i.desiredQueueDepth=3;
+            f.i.sourceSequence=36200;
+            f.Hold(20,268.114);
+            f.ctx.allowLearning=false;
+            f.s.frame.mode=4; f.Hold(2,354.321);
+            f.s.frame.mode=3; f.s.frame.leadMs=161.092;
+            f.Hold(113,354.277);
+            f.ctx.dropPrepared=ready;
+            Assert::IsTrue(f.Step(354.260,true).action==(ready ? AlphaCadenceAction::Drop : AlphaCadenceAction::None));
+            Assert::IsTrue(f.i.sourceSequence==36336);
+            if (ready) Assert::IsTrue(f.Recheck());
+            f.ctx.dropPrepared=true;
+            f.Hold(2,354.260);
+            ++f.ctx.viewport; ++f.ctx.revision;
+            f.Hold(9,354.260,true); // Old view's reports cannot vote or verify.
+            Assert::IsTrue(f.policy.Confirmed()==0 && std::abs(f.policy.Baseline()-268.114)<0.01);
+            ++f.s.frame.viewport; ++f.s.frame.revision;
+            double age=354.260;
+            if (ready) {
+                age-=1001.0/24;
+                Assert::IsTrue(f.Step(age).lastVerificationSucceeded);
+            }
+            for (int n=ready ? 1 : 0; n<2; ++n) {
+                const uint64_t cut=n && !ready ? 37069 : 36694;
+                f.Hold(int(cut-f.i.sourceSequence-1),age);
+                Assert::IsTrue(f.Step(age,true).action==AlphaCadenceAction::Drop && f.Recheck());
+                f.Hold(6,age,true);
+                age-=1001.0/24;
+                Assert::IsTrue(f.Step(age).lastVerificationSucceeded);
+            }
+            f.Hold(400,270.85,true);
+        }
+    }
+    TEST_METHOD(EpsonViewChangeCannotCarryDelayAcrossSourceOrOutputReset) {
+        for (int fault=0;fault<9;++fault) {
+            Feed f; f.ctx.monitor=11; f.ctx.format=2; f.ctx.liveStart=f.s.counts.cutoff;
+            f.Learn(); f.Hold(4,149);
+            f.ctx.allowLearning=false;
+            ++f.ctx.viewport; ++f.ctx.revision;
+            switch(fault) {
+            case 0: ++f.ctx.monitor; break;
+            case 1: ++f.ctx.format; break;
+            case 2: ++f.i.presentationGeneration; break;
+            case 3: ++f.ctx.generation; break;
+            case 4: ++f.ctx.chain; break;
+            case 5: ++f.ctx.liveStart; break;
+            case 6: ++f.i.sourceSequence; break;
+            case 7: ++f.i.generation; break;
+            case 8: f.SetRate(24); break;
+            }
+            f.Hold(1,149,true);
+            Assert::IsTrue(!f.policy.Baseline() && !f.policy.PreparingDrop());
+        }
+    }
+    TEST_METHOD(LargeMeasuredDriftNeedsDistinctVerifiedCutsInEitherDirection) {
+        for(int sign:{-1,1}) {
+            Feed f; f.SetRate(60000.0/1001); f.ctx.monitor=11; f.ctx.format=2;
+            const double period=1001.0/60;
+            f.Hold(20,160);
+            double age=160+sign*4*period;
+            f.Hold(8,age,true); // No direct timing.
+            const auto step=[&](bool cut) {
+                f.s.frame.swapEnd=f.ctx.now+f.frameTicks-60000-std::llround(f.s.frame.leadMs*1000.0);
+                return f.Step(age,cut);
+            };
+            for(int n=0;n<4;++n) {
+                for(int j=0;j<340;++j) Assert::IsTrue(step(false).action==AlphaCadenceAction::None);
+                Assert::IsTrue(static_cast<int>(step(true).action)==-sign && f.Recheck());
+                f.Hold(6,age,true);
+                age-=sign*period;
+                Assert::IsTrue(step(false).lastVerificationSucceeded);
+            }
+            f.Hold(500,160,true);
+        }
+    }
     TEST_METHOD(UnverifiedStartupDelayDoesNotSeedSceneCorrections) {
         Feed f;
         f.SetRate(24000.0/1001);

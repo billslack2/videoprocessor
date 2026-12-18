@@ -559,6 +559,11 @@ composition, a wait during the draw can also qualify if PresentMon ties
 the wait to the display and the prior direct output confirms the extra
 delay. See VP flip transition and VP source reserve in the log.
 
+With scene detection enabled and a learned matched-rate reference, the
+scene controller owns discretionary correction instead of this short
+transition check. Queue overflow and stalled video retain their separate
+safety handling.
+
 After one verified backlog retirement, Reconstruction can still use a
 completed scan for the exact next source when the picture bounds and
 analysis settings agree and that scan verified local glyph pixels. A
@@ -586,6 +591,20 @@ A new Windows hold, discard, repeat or loss of observation can invalidate the
 decision. The renderer verifies the effect before authorizing another step.
 The OSD separates planned corrections from unplanned outcomes. A submit gap
 alone is insufficient evidence of either.
+
+During matched playback there is no time limit after a taskbar or flip
+event. Each confirmed boundary can correct one frame in the measured
+direction. VP checks the next displayed sources for a one-frame change
+and waits at least five seconds before considering another boundary.
+Larger offsets above 3.5 frames require consistent direct display timing
+near a whole number of refreshes. A viewport-only change on the same
+input and output keeps the target and any outstanding verification.
+Reports for the previous viewport cannot authorize a new action.
+
+When the delay indicates a likely drop, the upload worker can prepare
+the following source while the current frame draws. The completed next
+source stays in the existing staging pool until needed. No capture slot
+is added. A missed upload spends that cut and playback continues.
 
 If VP retires a contiguous range of queued sources during a brief disruption,
 scene correction keeps the original delay target on the same input and output.

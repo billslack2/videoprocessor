@@ -14325,6 +14325,7 @@ struct LibplaceboVideoRenderer::Impl
 		size_t desiredQueueDepth,
 #if defined(VP_SCENE_CORRECTION)
         bool cutReady, bool cutSpace, const D3D11PlanarStage::Source& cutNext,
+        const D3D11PlanarStage::Source& cutFollowing,
 #endif
 		double oldestQueuedAgeMs,
 		const AlphaPreRenderTimings& preRenderTimings,
@@ -21614,6 +21615,14 @@ releaseDriftBaseRetention =
             return (uint64_t(kernel.dwHighDateTime)<<32)+kernel.dwLowDateTime+
                    (uint64_t(user.dwHighDateTime)<<32)+user.dwLowDateTime;
         };
+#if defined(VP_SCENE_CORRECTION)
+        const auto prepareCut=[&]() {
+            if (transferHit && cutFollowing.owner && sceneCut.PreparingDrop() &&
+                !resizePending.load() && !outputRenegotiationPending.load())
+                transfer.PrepareCut(cutNext,cutFollowing);
+        };
+        prepareCut();
+#endif
         const auto cpuBefore=traceGeometry?threadCpu():0;
 		const SteadyClock::time_point renderStart = SteadyClock::now();
         const int64_t drawBeginQpc=PerformanceCounterNow();
@@ -21724,6 +21733,10 @@ releaseDriftBaseRetention =
 
 		frameGpuTiming.EndStage();
 		frameGpuTiming.EndRender();
+#if defined(VP_SCENE_CORRECTION)
+        // The worker may have finished during a paced draw. Never wait for it.
+        if (rendered) prepareCut();
+#endif
         // Final submitted geometry, bounded to 4 changes/second and a 10s
         // heartbeat for lens users. Sequence is correlation, never the key.
         std::ostringstream layoutKey;
@@ -28924,7 +28937,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 		size_t desiredQueueDepth = 1;
 #if defined(VP_SCENE_CORRECTION)
         bool cutReady = false, cutSpace = false;
-        D3D11PlanarStage::Source cutNext{};
+        D3D11PlanarStage::Source cutNext{}, cutFollowing{};
 #endif
 		double oldestQueuedAgeMs = 0.0;
 		std::vector<QueuedFrame> activePicturePreviewFrames;
@@ -29439,6 +29452,16 @@ void LibplaceboVideoRenderer::RenderLoop()
                 if (cutReady && m_sceneDetectionEnabled.load(std::memory_order_acquire)) {
                     const auto& pixels=next.converted;
                     cutNext={next.generation,next.sourceSequence,pixels,pixels->pixels.data(),pixels->pixels.size()};
+                    if (remainingDepth>=2) {
+                        const auto& after=m_frameQueue[1];
+                        const auto& payload=after.converted;
+                        if (after.generation==frameGeneration && after.sourceSequence==sourceSequence+2 &&
+                            after.activePictureIdentity.sourceFormatGeneration==activePictureIdentity.sourceFormatGeneration &&
+                            !after.cadenceRepeat && !after.frame.IsSourceDiscontinuity() && !after.conversionFailed &&
+                            payload && payload->contract.IsValid() && after.state &&
+                            (!after.state->dolbyVisionTunnel || (payload->dolby.valid && !payload->dolby.requiresBlackFrame)))
+                            cutFollowing={after.generation,after.sourceSequence,payload,payload->pixels.data(),payload->pixels.size()};
+                    }
                 }
                 cutSpace = remainingDepth + 1 < m_frameQueueMaxSize;
             }
@@ -29911,7 +29934,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 					queueDepthAfterDequeue,
 					desiredQueueDepth,
 #if defined(VP_SCENE_CORRECTION)
-                    cutReady, cutSpace, cutNext,
+                    cutReady, cutSpace, cutNext, cutFollowing,
 #endif
 					oldestQueuedAgeMs,
 					preRenderTimings,
@@ -30109,6 +30132,12 @@ void LibplaceboVideoRenderer::RenderLoop()
                             !m_impl->cadencePendingActionId && correctionDecision.action == AlphaCadenceAction::None;
                         const bool sourceCheck = m_impl->startupFlip.SourcePending();
                         const bool transitionCheck = m_impl->flipTransition.Active() && delayPolicy.presentation &&
+#if defined(VP_SCENE_CORRECTION)
+                            // Once the matched stream has a measured reference,
+                            // leave discretionary recovery to confirmed cuts.
+                            // Overflow and genuine backlog handling stay separate.
+                            !(m_sceneDetectionEnabled.load() && m_impl->sceneCut.Baseline()>0) &&
+#endif
                             !sourceCheck && !retire && !m_transferStock && !m_reserveSettlement.remaining &&
                             !m_impl->cadencePendingActionId && correctionDecision.action == AlphaCadenceAction::None &&
                             !frame.IsSourceDiscontinuity() && m_impl->StableFlipOutput();

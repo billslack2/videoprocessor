@@ -279,6 +279,71 @@ namespace Tests
             }
         }
 
+        TEST_METHOD(EpsonCutPreparesSuccessorDuringDrawWithoutReplacingCurrentPixels)
+        {
+            using Stage=D3D11PlanarStage;
+            Microsoft::WRL::ComPtr<ID3D11Device> device;
+            Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+            Assert::IsTrue(SUCCEEDED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,
+                nullptr,0,D3D11_SDK_VERSION,device.GetAddressOf(),nullptr,context.GetAddressOf())));
+            for (int chroma:{4,8}) {
+                Stage stage;
+                Assert::IsTrue(stage.Start(device.Get(),16,8,chroma));
+                const auto make=[](uint64_t seq) {
+                    auto data=std::make_shared<std::array<uint8_t,512>>();
+                    data->fill(static_cast<uint8_t>(seq));
+                    return Stage::Source{2,seq,data,data->data(),data->size()};
+                };
+                const auto wait=[&](const Stage::Source& src) {
+                    const auto deadline=GetTickCount64()+2000;
+                    while (!stage.Ready(src)) {
+                        Assert::IsTrue(GetTickCount64()<deadline);
+                        Sleep(1);
+                    }
+                };
+                const auto check=[&](const Stage::Source& src) {
+                    Assert::IsTrue(stage.Resident(src));
+                    for (int plane=0;plane<2;++plane) {
+                        D3D11_TEXTURE2D_DESC desc{};
+                        stage.Plane(plane)->GetDesc(&desc);
+                        desc.Usage=D3D11_USAGE_STAGING;
+                        desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+                        desc.BindFlags=0;
+                        Microsoft::WRL::ComPtr<ID3D11Texture2D> read;
+                        Assert::IsTrue(SUCCEEDED(device->CreateTexture2D(&desc,nullptr,read.GetAddressOf())));
+                        context->CopyResource(read.Get(),stage.Plane(plane));
+                        D3D11_MAPPED_SUBRESOURCE data{};
+                        Assert::IsTrue(SUCCEEDED(context->Map(read.Get(),0,D3D11_MAP_READ,0,&data)));
+                        for (unsigned row=0;row<desc.Height;++row)
+                            Assert::IsTrue(!std::memcmp(static_cast<uint8_t*>(data.pData)+row*data.RowPitch,src.pixels,32));
+                        context->Unmap(read.Get(),0);
+                    }
+                };
+                const auto current=make(36335), head=make(36336), next=make(36337);
+                stage.Advance(make(36334),current,false); wait(current);
+                stage.Advance(current,head,false); wait(head);
+                auto reset=next; ++reset.generation;
+                Assert::IsFalse(stage.PrepareCut(head,reset));
+                Assert::IsFalse(stage.PrepareCut(make(36336),next));
+                Assert::IsFalse(stage.PrepareCut(head,make(36338)));
+                Assert::IsTrue(stage.PrepareCut(head,next));
+                Assert::IsFalse(stage.PrepareCut(head,next));
+                wait(next);
+                check(current);
+                Assert::IsFalse(stage.Ready(make(36336)) || stage.Ready(reset));
+                Assert::IsFalse(stage.Advance(head,next,false));
+                check(head);
+                Assert::IsTrue(stage.Ready(next) && stage.Issue(next));
+                check(next);
+                Assert::IsTrue(stage.stats.copied==3 && stage.stats.offered==3 && stage.stats.stale==0);
+                const auto a=make(36338), b=make(36339);
+                stage.Advance(next,a,false); wait(a);
+                Assert::IsTrue(stage.PrepareCut(a,b));
+                stage.Stop();
+                Assert::IsFalse(stage.Ready(a) || stage.Ready(b));
+            }
+        }
+
         TEST_METHOD(PlanarDirectFallbackHandsOffOnlyItsOwnCompletedJob)
         {
             using Stage=D3D11PlanarStage;
