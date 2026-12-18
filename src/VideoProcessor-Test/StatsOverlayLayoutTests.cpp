@@ -1460,7 +1460,11 @@ public:
             stats.outputMode = L"Target SDR Rec.709 | Req A/A/A/A -> Flip/F/sRGB/709"
                 L" | GAMMA:  | DISPLAY:  | STATUS:  | SIGNAL:  | SWAPCHAIN:  | PRESENTER:  | CONTRACT: ";
             const auto rows = StatsOverlayWindow::BuildStatsRows(stats);
-            Assert::AreEqual(baseline.size() + size_t(2), rows.size()); VerifyNative(stats);
+            // VP already has its Presentation row even before the swapchain
+            // is known. DirectShow still adds Present alongside Output.
+            Assert::AreEqual(baseline.size() + size_t(alpha ? 1 : 2), rows.size());
+            if (alpha) Assert::IsTrue(Find(rows,L"Presentation:").value==L"Flip (swapchain)    Queue 0/0");
+            VerifyNative(stats);
         }
     }
     TEST_METHOD(RasterAndShaderContinuationRowsUseExplicitSharedValueColumn)
