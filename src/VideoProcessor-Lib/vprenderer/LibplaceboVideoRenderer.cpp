@@ -9,6 +9,7 @@
 #include "OutputFrameStamp.h"
 
 #include "LibplaceboVideoRenderer.h"
+#include <SourceAspectPublication.h>
 #include "PassiveDisplayObserver.h"
 #include "StartupFlipRecovery.h"
 #if defined(VP_SCENE_CORRECTION)
@@ -4803,6 +4804,8 @@ struct LibplaceboVideoRenderer::RefreshOwner : ScopedDisplayRefreshRate {};
 
 struct LibplaceboVideoRenderer::Impl
 {
+	SourceAspectPublication sourceAspect;
+	std::function<void(const DetectedPictureAspect&)> sourceAspectSink;
 	SceneDetector sceneDetector;
 #if defined(VP_SCENE_CORRECTION)
     SceneCutCorrection sceneCut;
@@ -12262,6 +12265,7 @@ struct LibplaceboVideoRenderer::Impl
 			latestActivePictureObservationSupportsCrop = false;
 			nlsGeometrySourceGeneration = 0;
 			activePictureAnalysisSourceGeneration = analysisSource.generation;
+			sourceAspect.BeginSource(analysisSource.generation);
 			activePictureAmbiguityHold.Reset();
 			if (nearBlackPresentationEpisode.sourceGeneration != 0 &&
 				nearBlackPresentationEpisode.sourceGeneration !=
@@ -13902,6 +13906,9 @@ struct LibplaceboVideoRenderer::Impl
                 if (releaseInward)
                     nearBlackPresentationEpisode = {};
                 ++nlsGeometryGeneration;
+                if (sourceAspect.Publish(analysisSource.generation, nlsGeometryGeneration,
+                    nlsGeometry, nlsGeometryClassification, nlsGeometryOrigin) && sourceAspectSink)
+                    sourceAspectSink(sourceAspect.last);
                 DebugLog::Log("VP physical AR publication: generation=%llu source=%llu publication_generation=%llu rect=%d,%d-%d,%d retained_inward_released=%d",
                     analysisSource.generation, frameNumber, nlsGeometryGeneration,
                     nlsGeometry.left, nlsGeometry.top, nlsGeometry.right, nlsGeometry.bottom,
@@ -24437,6 +24444,10 @@ void LibplaceboVideoRenderer::Build()
         m_impl->cropHandoffEnabled=m_impl->cropHandoffWorker.StartBeforePlayback();
     DebugLog::Log("VP crop preparation: enabled=%d",int(m_impl->cropHandoffEnabled));
     m_impl->startupRendererGeneration=m_callbackGeneration;
+	m_impl->sourceAspectSink = [this](const DetectedPictureAspect& reading)
+	{
+		m_callback.OnSourceAspect(reading, m_callbackGeneration);
+	};
 	m_impl->displayRefreshRate.SetEventSink(
 		[this](const std::string& event, double actualRefreshRate,
 			double requestedRefreshRate, double previousRefreshRate)
@@ -30804,6 +30815,8 @@ void LibplaceboVideoRenderer::BeginQueueGeneration(
 			m_impl->originalPrRenderLoadMeter.ResetForGeneration(generation);
 		}
 	}
+	// Retire delayed aspect actions even if the next source has no usable frame yet.
+	m_callback.OnSourceAspect(DetectedPictureAspect{ generation }, m_callbackGeneration);
 	DebugLog::Log(
 		"Alpha queue generation armed: generation=%llu reason=%s prefill_target=%zu hard_capacity=%zu",
 		static_cast<unsigned long long>(generation),

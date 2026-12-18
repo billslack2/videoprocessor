@@ -6561,7 +6561,10 @@ LRESULT CVideoProcessorDlg::OnMessageRendererStateChange(WPARAM wParam, LPARAM l
 	m_rendererState = newRendererState;
 	if (newRendererState == RendererState::RENDERSTATE_STOPPED ||
 		newRendererState == RendererState::RENDERSTATE_FAILED)
+	{
 		m_osdAcceptedInputColor.Reset();
+		m_profileRuntime.ResetSourceAspect();
+	}
 
 	switch (newRendererState)
 	{
@@ -7239,6 +7242,7 @@ namespace
 {
 	struct RendererActionEventMessage
 	{
+		DetectedPictureAspect sourceAspect;
 		std::string event;
 		double actualRefreshRate = 0.0;
 		double requestedRefreshRate = 0.0;
@@ -7272,6 +7276,20 @@ LRESULT CVideoProcessorDlg::OnMessageRendererActionEvent(
 			"current_generation=%u renderer=%d",
 			message->event.c_str(), message->rendererGeneration,
 			currentGeneration, m_videoRenderer ? 1 : 0);
+		return 0;
+	}
+	if (message->event == "source.aspect.changed")
+	{
+		if (m_wantToTerminate || (m_rendererState != RendererState::RENDERSTATE_RENDERING &&
+			m_rendererState != RendererState::RENDERSTATE_READY &&
+			m_rendererState != RendererState::RENDERSTATE_STARTING))
+			return 0;
+		std::vector<UnifiedProfileRuntime::ActionInvocation> actions;
+		std::string error;
+		if (!m_profileRuntime.ObserveSourceAspect(message->sourceAspect, actions, error))
+			DebugLog::Log("source.aspect.changed action failed: %s", error.c_str());
+		else if (!actions.empty())
+			ScheduleUnifiedProfileActions(actions);
 		return 0;
 	}
 	const std::shared_ptr<const UnifiedProfileRuntime::Snapshot> eventSnapshot =
@@ -8622,6 +8640,18 @@ void CVideoProcessorDlg::OnRendererGraphEvent(
 }
 
 
+void CVideoProcessorDlg::OnSourceAspect(const DetectedPictureAspect& reading,
+	uint32_t rendererGeneration)
+{
+	auto message = std::make_unique<RendererActionEventMessage>();
+	message->event = "source.aspect.changed";
+	message->sourceAspect = reading;
+	message->rendererGeneration = rendererGeneration;
+	if (PostMessage(WM_MESSAGE_RENDERER_ACTION_EVENT,
+		reinterpret_cast<WPARAM>(message.get()), 0))
+		message.release();
+}
+
 void CVideoProcessorDlg::OnRendererActionEvent(const char* event,
 	double actualRefreshRate, double requestedRefreshRate,
 	double previousRefreshRate, uint32_t rendererGeneration)
@@ -9550,6 +9580,7 @@ void CVideoProcessorDlg::RenderStart()
 	}
 	const uint32_t rendererGeneration =
 		m_rendererGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
+	m_profileRuntime.ResetSourceAspect();
 	const bool acceptedRendererDiffers = !m_acceptedRendererName.IsEmpty() &&
 		m_acceptedRendererName.CompareNoCase(m_activeRendererName) != 0;
 	m_rendererSwitchProfileReapplyGeneration =
@@ -10156,6 +10187,7 @@ void CVideoProcessorDlg::RenderStop()
 
 	// Update internal state before call to StartCapture as that might be synchronous
 	m_rendererState = RendererState::RENDERSTATE_STOPPING;
+	m_profileRuntime.ResetSourceAspect();
 	m_osdAcceptedInputColor.Reset();
 
 	const std::shared_ptr<RendererIngressState> ingress =
@@ -13592,7 +13624,7 @@ void CVideoProcessorDlg::ScheduleUnifiedProfileActionsForRenderer(
 				{ invocation, generation, GetTickCount64() + delayMs };
 			continue;
 		}
-		const bool stateDependent = !invocation.stateInputs.empty() ||
+		const bool stateDependent = invocation.aspectRevision || !invocation.stateInputs.empty() ||
 			RendererProfileConfig::IsStateSection(invocation.event);
 		m_unifiedActionWorkers.emplace_back([this, invocation, configPath, stateDependent,
 			delayMs, identity, generation, profileTransition,
