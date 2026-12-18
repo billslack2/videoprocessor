@@ -88,6 +88,17 @@ public:
         return true;
     }
     double Baseline() const { return base; }
+    // Called by the render owner when publishing its nonblocking OSD snapshot.
+    // A retained reference during a mode detour must not leak to another output.
+    double ReferenceForDisplay(uint64_t gen, uint64_t outputEpoch, uint64_t rev,
+        uint64_t view, uintptr_t swapchain, uintptr_t display, double hz, int64_t& cutoff) const
+    {
+        cutoff = counts.cutoff;
+        return base && !locked && !detour && !recoveryFloor && mode == 3 &&
+            gen == queueGeneration && outputEpoch == epoch && rev == revision && view == viewport &&
+            swapchain == chain && display == monitor && PresentationConfig::MatchedSourceRate(referenceHz, hz)
+            ? base : 0.0;
+    }
     unsigned Learning() const { return learn; }
     unsigned Confirmed() const { return streak; }
 
@@ -360,7 +371,7 @@ private:
     // Never plan a batch. Each next step is measured again after verification.
     bool WithinCorrectionRange(double frames, const PassiveDisplayStatistics::DisplayDelay& f,
         int64_t frequency) const {
-        if (!(frames>=0.65)) return false;
+        if (!(frames>=PresentationConfig::SceneCorrectionFrames)) return false;
         if (frames<=3.5) return true;
         if (!monitor || !format || f.mode!=3 || frequency<=0 || f.swapEnd<=0 ||
             f.screen<=f.swapEnd || f.totalMs<=f.leadMs || std::abs(frames-std::round(frames))>0.25)

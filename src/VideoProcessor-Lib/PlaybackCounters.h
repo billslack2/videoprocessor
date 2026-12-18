@@ -89,6 +89,14 @@ struct ObservedVideoDelayV1
     double hz=0, totalMs=0;
 };
 
+// Optional V2 presentation export. Both delay components belong to the
+// observed frame. Zero reference means the correction policy has no
+// applicable learned baseline. V1 readers and the action API are unchanged.
+struct ObservedPresentationV2 : ObservedVideoDelayV1
+{
+    double presentMs = 0, referenceMs = 0;
+};
+
 struct OutputBreakdown
 {
     uint64_t plannedDrops, plannedRepeats, unplannedDrops, unplannedRepeats;

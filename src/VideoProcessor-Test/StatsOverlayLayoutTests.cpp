@@ -94,7 +94,7 @@ public:
         Assert::IsTrue(StatsData::DtmDisplayName(L"standard_scope", L"HDR_2.35") == L"HDR_2.35");
     }
 
-    TEST_METHOD(EpsonSurfaceShowsLongIntervalAndTheActualDesktopToSignalPath)
+    TEST_METHOD(EpsonSurfaceShowsClockAcquisitionAndActualDesktopToSignalPath)
     {
         auto stats = Example(true);
         stats.surfaceMode = L"Fullscreen / EPSON PJ";
@@ -107,7 +107,7 @@ public:
             const auto rows = StatsOverlayWindow::BuildStatsRows(stats);
             Assert::AreEqual(L"Fullscreen / EPSON PJ", Find(rows,L"Surface:").value.c_str());
             Assert::AreEqual(L"3840 x 2160 -> 3840x2160", Find(rows,L"Resolution:").value.c_str());
-            Assert::AreEqual(L"Repeat interval >48h", Find(rows,L"D/R estimate:").value.c_str());
+            Assert::AreEqual(L"Measuring trend", Find(rows,L"Clock drift:").value.c_str());
             Assert::IsTrue(scaled == std::any_of(rows.begin(), rows.end(), [](const auto& r) {
                 return r.value == L"[GPU-scaled from 2560x1440]";
             }));
@@ -263,10 +263,10 @@ public:
             {
                 stats.sceneDetectMode = mode;
                 auto rows = StatsOverlayWindow::BuildStatsRows(stats);
-                auto it = std::find_if(rows.begin(), rows.end(), [](const auto& r) { return r.label == L"- Detected:"; });
+                auto it = std::find_if(rows.begin(), rows.end(), [alpha](const auto& r) { return r.label == (alpha ? L"Scene detection:" : L"- Detected:"); });
                 const bool show = stats.sceneDetectMode == L"On" || stats.sceneDetectMode == L"Correction";
                 Assert::AreEqual(show, it != rows.end());
-                if (show) Assert::AreEqual(L"19", it->value.c_str());
+                if (show) Assert::IsTrue(alpha ? it->value.find(L"19 detected") == 0 : it->value == L"19");
                 VerifyNative(stats);
             }
         }
@@ -307,7 +307,12 @@ public:
                     Assert::AreEqual(counting[i].gapBefore, rows[i].gapBefore);
                     const bool counter = label == L"Stats elapsed:" || label == L"Input frames:" ||
                         label == L"Output frames:" || label == L"Drop detail:" || label == L"Submit gaps:" ||
-                        label == L"Planned:" || label == L"Unplanned:" || label == L"- Detected:";
+                        label == L"Planned:" || label == L"Unplanned:" || label == L"- Detected:" ||
+                        label == L"Scene detection:";
+                    if (label == L"Frame (5s):") {
+                        Assert::IsTrue(rows[i].value == L"warming...");
+                        continue;
+                    }
                     Assert::AreEqual(counter ? status : counting[i].value.c_str(), rows[i].value.c_str());
                     if (counter) ++masked;
                 }
@@ -675,70 +680,40 @@ public:
         Assert::IsTrue(m.Headroom().frameSamples==0);
     }
 
-    TEST_METHOD(FrameAndHeadroomRetainFiveSecondMaxAndSeparateSubmitInBothViews)
+    TEST_METHOD(FrameKeepsFiveSecondCompletionAndMaxWithoutSubmitOrHeadroomRows)
     {
-        auto s=Example(true); s.renderLoadKnown=true;
+        auto s=Example(true);
         Graphics g;
         const auto rows=[&] { return StatsOverlayLayout::Arrange(g.dc,StatsOverlayWindow::BuildStatsRows(s)); };
         const auto height=StatsOverlayLayout::Height(rows());
-        s.headroom.flipMs=119; s.headroom.samples=240;
         s.displayCounters.fresh=true;
-        Assert::IsTrue(Find(rows(),L"Submit (5s):").value==L"---"); // V4 only
+        Assert::IsTrue(Find(rows(),L"Frame (5s):").value==L"---");
         s.headroom.frameSamples=120;
         s.headroom.average={4,9.59,37.708};
         s.headroom.peak={43.71,104.8,-2};
-        Assert::IsTrue(Find(rows(),L"Frame (5s):").value==L"avg 4.00 ms (9.6%)  max 43.71 ms (104.8%)");
-        Assert::IsTrue(Find(rows(),L"Headroom (5s):").value==L"avg 37.71 ms  worst ---");
-        Assert::IsTrue(Find(rows(),L"Submit (5s):").value==L"---");
-        Assert::IsTrue(Find(rows(),L"Timing (5s avg):").value==L"---");
+        Assert::IsTrue(Find(rows(),L"Frame (5s):").value==L"avg 4.00 ms (10%)   max 43.71 ms (105%)");
         s.headroom.hasSubmission=true;
         s.headroom.submitAverage=s.headroom.average;
         s.headroom.submitPeak=s.headroom.peak;
         s.headroom.average={42.0,100.7,-0.29};
         s.headroom.peak={61.0,146.3,-19.29};
-        s.headroom.displayWaitAverageMs=29.97;
-        s.headroom.packetLagAverageMs=38.0;
-        Assert::IsTrue(Find(rows(),L"Headroom (5s):").value==L"avg -0.29 ms  worst ---");
         s.headroom.hasWorstRemaining=true;
         s.headroom.worstRemainingMs=-19.30;
         s.displayCounters.fresh=false;
-        Assert::IsTrue(Find(rows(),L"Submit (5s):").value==L"---");
-        Assert::IsTrue(Find(rows(),L"Timing (5s avg):").value==L"---");
         Assert::IsTrue(Find(rows(),L"Frame (5s):").value==L"---");
-        Assert::IsTrue(Find(rows(),L"Headroom (5s):").value==L"---");
         s.displayCounters.fresh=true;
         s.playbackPhase=OsdPlaybackSession::Phase::WarmingUp;
-        Assert::IsTrue(Find(rows(),L"Submit (5s):").value==L"warming...");
-        Assert::IsTrue(Find(rows(),L"Timing (5s avg):").value==L"warming...");
         Assert::IsTrue(Find(rows(),L"Frame (5s):").value==L"warming...");
-        Assert::IsTrue(Find(rows(),L"Headroom (5s):").value==L"warming...");
         s.playbackPhase=OsdPlaybackSession::Phase::Counting;
-        const int available=StatsOverlayLayout::Width-StatsOverlayLayout::Padding-StatsOverlayLayout::ValueX(g.dc);
         for (bool windowed : {false,true}) {
-            if (windowed) {
-                s.surfaceMode=L"Windowed / LG HDR QHD";
-                s.headroom.samples=0;
-            }
+            if (windowed) s.surfaceMode=L"Windowed / LG HDR QHD";
             const auto layout=rows();
-            const auto& row=Find(layout,L"Submit (5s):");
-            const auto& lag=Find(layout,L"Timing (5s avg):");
             const auto& total=Find(layout,L"Frame (5s):");
-            const auto& margin=Find(layout,L"Headroom (5s):");
-            Assert::IsTrue(total.value==L"avg 42.00 ms (100.7%)  max 61.00 ms (146.3%)" && !total.wrap);
-            Assert::IsTrue(margin.value==L"avg -0.29 ms  worst -19.30 ms" && !margin.wrap);
-            Assert::IsTrue(StatsOverlayLayout::FitText(g.dc,total.value,available)==total.value);
-            Assert::IsTrue(StatsOverlayLayout::FitText(g.dc,margin.value,available)==margin.value);
-            Assert::IsTrue(lag.value==L"Sync wait 29.97 ms, packet lag 38.00 ms" && !lag.wrap);
-            Assert::IsTrue(StatsOverlayLayout::FitText(g.dc,lag.value,available)==lag.value);
-            Assert::IsTrue(row.value==L"avg 4.00 ms (9.6%)  max 43.71 ms (104.8%)" && !row.wrap);
-            Assert::IsTrue(StatsOverlayLayout::FitText(g.dc,row.value,available)==row.value);
+            Assert::IsTrue(total.value==L"avg 42.00 ms (101%)   max 61.00 ms (146%)" && !total.wrap);
             Assert::AreEqual(height,StatsOverlayLayout::Height(layout));
             VerifyNative(s);
         }
-        s.headroom.submitAverage={41.78,100.2,-0.07};
-        const auto wide=Find(rows(),L"Submit (5s):").value;
-        Assert::IsTrue(StatsOverlayLayout::FitText(g.dc,wide,available)==wide);
-        s.headroom.submitPeak={12345.67,123456.7,-12345.67};
+        s.headroom.peak={12345.67,123456.7,-12345.67};
         Assert::AreEqual(height,StatsOverlayLayout::Height(rows()));
         s.isAlphaRenderer=false;
         for (const auto& r : rows())
@@ -1331,6 +1306,11 @@ public:
     {
         const auto verify = [](const StatsData& stats) {
             const auto rows = StatsOverlayWindow::BuildStatsRows(stats);
+            if (stats.isAlphaRenderer) {
+                Assert::AreEqual(L"75 ms   Renderer 69 ms   Present 6 ms", Find(rows,L"Delay:").value.c_str());
+                VerifyNative(stats);
+                return;
+            }
             Assert::AreEqual(L"75 ms", Find(rows, L"Delay:").value.c_str());
             Assert::AreEqual(L"69 ms", Find(rows, L"- Renderer:").value.c_str());
             Assert::AreEqual(L"6 ms", Find(rows, L"- Present:").value.c_str());
@@ -1408,13 +1388,13 @@ public:
         const auto rows=[&]{ return StatsOverlayLayout::Arrange(g.dc,StatsOverlayWindow::BuildStatsRows(s)); };
         const int height=StatsOverlayLayout::Height(rows());
         const int available=StatsOverlayLayout::Width-StatsOverlayLayout::Padding-StatsOverlayLayout::ValueX(g.dc);
-        Assert::IsTrue(Find(rows(),L"Present:").value==L"Flip (swapchain)");
+        Assert::IsTrue(Find(rows(),L"Presentation:").value==L"Flip (swapchain)    Queue 0/0");
         s.displayCounters.fresh=true; s.displayCounters.cutoff=11;
         ObservedVideoDelayV1 sample{};
         sample.counts=s.displayCounters;
         struct Case { unsigned mode; const wchar_t* name; };
         const Case modes[]={{3,L"Independent Flip"},{4,L"Composed Flip"},{3,L"Independent Flip"},
-            {8,L"Hardware Composed Independent Flip"},{1,L"Legacy Flip"},{2,L"Legacy Copy"},
+            {8,L"HW Composed Independent Flip"},{1,L"Legacy Flip"},{2,L"Legacy Copy"},
             {5,L"Composed Copy (GPU)"},{6,L"Composed Copy (CPU)"},{0,L"Blt (swapchain)"},{77,L"Blt (swapchain)"}};
         for (const auto& item:modes) {
             if (item.mode==5) {
@@ -1424,8 +1404,8 @@ public:
             sample.mode=item.mode;
             s.SetObservedPresentMode(sample);
             const auto layout=rows();
-            const auto& row=Find(layout,L"Present:");
-            Assert::IsTrue(row.value==item.name && !row.wrap);
+            const auto& row=Find(layout,L"Presentation:");
+            Assert::IsTrue(row.value==std::wstring(item.name)+L"    Queue 0/0" && !row.wrap);
             Assert::IsTrue(StatsOverlayLayout::FitText(g.dc,row.value,available)==row.value);
             Assert::AreEqual(height,StatsOverlayLayout::Height(layout));
             VerifyNative(s);
@@ -1452,7 +1432,7 @@ public:
             if(k==5) ++sample.counts.error;
             if(k==6) sample.counts.cutoff=s.displayCounters.cutoff=0;
             s.SetObservedPresentMode(sample);
-            Assert::IsTrue(Find(StatsOverlayWindow::BuildStatsRows(s),L"Present:").value==L"Flip (swapchain)");
+            Assert::IsTrue(Find(StatsOverlayWindow::BuildStatsRows(s),L"Presentation:").value==L"Flip (swapchain)    Queue 0/0");
         }
     }
 
@@ -1525,7 +1505,7 @@ public:
         for (const bool dolby : {false,true})
             for (const double value : {10000.0, 0.001, 0.00001})
             {
-                auto stats = Example(true);
+                auto stats = Example(false);
                 RendererHdrStatus hdr; hdr.hdr = true; hdr.dolbyVision = dolby;
                 hdr.maxCll = value; hdr.maxFall = value; hdr.masteringMin = 0.00001;
                 hdr.masteringMax = 0.00002; hdr.peakDetectionEnabled = true; hdr.detectedValid = true;
@@ -1561,11 +1541,11 @@ public:
         {
             StatsData stats; stats.isAlphaRenderer = alpha;
             const auto rows = StatsOverlayWindow::BuildStatsRows(stats);
-            Assert::AreEqual(StatsOverlayLayout::SectionGap, Find(rows, L"Delay:").gapBefore);
-            Assert::AreEqual(StatsOverlayLayout::SectionGap, Find(rows, alpha ? L"Queue:" : L"Queue R/C/T:").gapBefore);
+            Assert::AreEqual(alpha ? 0 : StatsOverlayLayout::SectionGap, Find(rows, L"Delay:").gapBefore);
+            Assert::AreEqual(StatsOverlayLayout::SectionGap, Find(rows, alpha ? L"Presentation:" : L"Queue R/C/T:").gapBefore);
             const int gaps = std::accumulate(rows.begin(), rows.end(), 0, [](int sum, const auto& row) { return sum + row.gapBefore; });
             Assert::AreEqual(StatsOverlayLayout::SectionGap, Find(rows, L"Stats elapsed:").gapBefore);
-            Assert::AreEqual((alpha ? 3 : 4) * StatsOverlayLayout::SectionGap, gaps);
+            Assert::AreEqual((alpha ? 2 : 4) * StatsOverlayLayout::SectionGap, gaps);
         }
     }
     TEST_METHOD(LiveTimingDigitsNeverChangeTheNativePanelHeight)
@@ -1573,8 +1553,8 @@ public:
         Graphics graphics;
         const int available=StatsOverlayLayout::Width-StatsOverlayLayout::Padding-
             StatsOverlayLayout::ValueX(graphics.dc);
-        for (bool vp : {false,true}) {
-            auto s=Example(vp);
+        {
+            auto s=Example(false);
             s.renderLoadKnown=true;
             auto rows=[&] { return StatsOverlayLayout::Arrange(graphics.dc,StatsOverlayWindow::BuildStatsRows(s)); };
             const int original=StatsOverlayLayout::Height(rows());
@@ -1593,11 +1573,6 @@ public:
                 s.processingPerformance.preparation.waitAverageMs=34.56;
                 const auto layout=rows();
                 Assert::AreEqual(original,StatsOverlayLayout::Height(layout));
-                if(vp) {
-                    const auto& prep=Find(layout,L"Prep avg (ms):");
-                    Assert::IsFalse(prep.wrap);
-                    Assert::IsTrue(StatsOverlayLayout::FitText(graphics.dc,prep.value,available)==prep.value);
-                }
                 const auto& gpu=Find(layout,L"GPU span:");
                 Assert::IsFalse(gpu.wrap);
                 Assert::IsTrue(StatsOverlayLayout::FitText(graphics.dc,gpu.value,available)==gpu.value);
@@ -1611,39 +1586,83 @@ public:
             VerifyNative(s);
         }
     }
-    TEST_METHOD(ProcessingRowsKeepTwoSecondCpuCountsSeparateFromAsyncGpuCoverage)
+    TEST_METHOD(EpsonTimingFitsFiveNativeLinesAndUsesTheObservedDelayPair)
     {
-        auto stats=Example(true);stats.renderLoadKnown=true;stats.renderLoadGpuValid=true;
-        stats.renderLoadGpuAvgMs=5;stats.renderLoadGpuPeakMs=9;stats.renderLoadGpuFrames=50;stats.renderLoadFrames=120;
-        auto& timing=stats.processingPerformance;timing.available=true;timing.windowMilliseconds=2000;
-        timing.preparation.splitAvailable=timing.sourceDraw.splitAvailable=timing.reusedDraw.splitAvailable=true;
-        timing.sourceDraw.cpuAverageMs=4.25;timing.sourceDraw.waitAverageMs=7.75;
-        timing.preparation.cpuAverageMs=1.5;timing.preparation.waitAverageMs=0.5;
-        timing.reusedDraw.cpuAverageMs=0.25;timing.reusedDraw.waitAverageMs=0.25;
-        timing.preparationCalls=48;timing.preparation.wall.average=2;timing.preparation.wall.peak=10;
-        timing.sourceDraws=48;timing.sourceDraw.wall.average=12;timing.sourceDraw.wall.peak=20;
-        timing.reusedDraws=72;timing.reusedDraw.wall.average=0.5;timing.reusedDraw.wall.peak=1;
-        const auto rows=StatsOverlayWindow::BuildStatsRows(stats);
-        Assert::IsTrue(Find(rows,L"GPU span:").value.find(L"50/120 async 10s")!=std::wstring::npos);
-        Assert::IsTrue(Find(rows,L"Prep avg (ms):").value.find(L"CPU 1.50 Off-CPU 0.50 Peak 10.00 48/2s")!=std::wstring::npos);
-        Assert::IsTrue(Find(rows,L"New avg (ms):").value.find(L"CPU 4.25 Off-CPU 7.75 Peak 20.00 48/2s")!=std::wstring::npos);
-        Assert::IsTrue(Find(rows,L"Reuse avg (ms):").value.find(L"CPU 0.25 Off-CPU 0.25 Peak 1.00 72/2s")!=std::wstring::npos);
-        VerifyNative(stats);
+        auto s = Example(true);
+        s.sceneDetectMode=L"Correction";
+        s.sceneTimingRatesCompatible=true;
+        s.rawQueueSize=3; s.maxQueueSize=8;
+        s.displayCounters.fresh=true; s.displayCounters.cutoff=11;
+        ObservedPresentationV2 sample{};
+        sample.mode=3; sample.counts=s.displayCounters; sample.hz=24;
+        sample.totalMs=264; sample.presentMs=126; sample.referenceMs=263.19;
+        s.SetObservedPresentation(sample,1.0/57600);
+        s.headroom.frameSamples=120;
+        s.headroom.average={8.78,21.05,32.92};
+        s.headroom.peak={9.28,22.25,32.42};
+        Graphics g;
+        const auto layout=StatsOverlayLayout::Arrange(g.dc,StatsOverlayWindow::BuildStatsRows(s));
+        const int available=StatsOverlayLayout::Width-StatsOverlayLayout::Padding-StatsOverlayLayout::ValueX(g.dc);
+        const auto* first=&Find(layout,L"Presentation:");
+        const auto* end=&Find(layout,L"Stats elapsed:");
+        Assert::IsTrue(end-first==5);
+        for (auto* row=first;row!=end;++row) {
+            Assert::IsFalse(row->wrap);
+            Assert::IsTrue(StatsOverlayLayout::FitText(g.dc,row->value,available)==row->value);
+        }
+        Assert::IsTrue(first[0].value==L"Independent Flip    Queue 3/8");
+        Assert::IsTrue(first[1].value==L"264 ms   Renderer 138 ms   Present 126 ms");
+        Assert::IsTrue(first[2].value==L"avg 8.78 ms (21%)   max 9.28 ms (22%)");
+        Assert::IsTrue(first[3].value==L"+0.81 ms   +2.6 ms/h   ~16h per frame");
+        Assert::IsTrue(first[4].value==L"Drop eligible in ~10h   26.3 ms left");
+        VerifyNative(s);
     }
-    TEST_METHOD(ProcessingRowsDistinguishUnavailableNoCallsAndMeasuredZero)
+
+    TEST_METHOD(CorrectionUsesSignedDistanceAndRequiresActualDueEvidenceForCutStatus)
     {
-        auto stats=Example(true);stats.renderLoadKnown=true;
-        auto rows=StatsOverlayWindow::BuildStatsRows(stats);
-        Assert::IsTrue(Find(rows,L"Prep avg (ms):").value==L"measuring...");
-        stats.processingPerformance.available=true;stats.processingPerformance.windowMilliseconds=2000;
-        stats.processingPerformance.sourceDraws=1;
-        rows=StatsOverlayWindow::BuildStatsRows(stats);
-        Assert::IsTrue(Find(rows,L"Prep avg (ms):").value==L"no calls in window");
-        Assert::IsTrue(Find(rows,L"New avg (ms):").value.find(L"CPU -- Off-CPU --")!=std::wstring::npos);
-        stats.processingPerformance.sourceDraw.splitAvailable=true;
-        rows=StatsOverlayWindow::BuildStatsRows(stats);
-        Assert::IsTrue(Find(rows,L"New avg (ms):").value.find(L"CPU 0.00 Off-CPU 0.00")!=std::wstring::npos);
-        VerifyNative(stats);
+        auto s=Example(true);
+        s.sceneDetectMode=L"Correction";
+        s.sceneTimingRatesCompatible=true;
+        s.displayCounters.fresh=true; s.displayCounters.cutoff=11;
+        ObservedPresentationV2 sample{};
+        sample.mode=3; sample.counts=s.displayCounters; sample.hz=25; sample.referenceMs=250;
+        CString drift, correction;
+        const auto show=[&](double ms, double rate) {
+            sample.totalMs=250+ms;
+            s.SetObservedPresentation(sample,rate);
+            s.FormatClockRows(drift, correction);
+        };
+        show(2.0,0);
+        Assert::IsTrue(drift==L"+2.00 ms   Measuring trend" && correction==L"24.0 ms to nearest threshold");
+        show(2.0,-1.0/36000);
+        Assert::IsTrue(correction==L"Repeat eligible in ~7h   28.0 ms left");
+        show(-2.0,-1.0/36000);
+        Assert::IsTrue(correction==L"Repeat eligible in ~6h   24.0 ms left");
+        show(80,0);
+        Assert::IsTrue(correction==L"2 frames late   Confirming");
+        s.sceneCorrectionDue=true; s.sceneCorrectionAction=-1; s.sceneCorrectionBlockReason=L"scene";
+        show(80,0);
+        Assert::IsTrue(correction==L"2 frames late   Waiting for scene cut");
+        s.sceneCorrectionAction=1;
+        show(-40,0);
+        Assert::IsTrue(correction==L"1 frame early   Waiting for scene cut");
+        s.sceneCorrectionBlockReason=L"buffer";
+        show(-40,0);
+        Assert::IsTrue(correction==L"1 frame early   Waiting for buffer");
+        ++s.displayCounters.cutoff;
+        show(-40,1.0/36000);
+        Assert::IsTrue(correction==L"Measuring" && drift==L"Measuring trend");
+        sample.counts=s.displayCounters;
+        sample.referenceMs=0;
+        show(10,0);
+        Assert::IsTrue(correction==L"Measuring" && drift==L"Measuring trend");
+        s.sceneDetectMode=L"Off";
+        show(10,0);
+        Assert::IsTrue(correction==L"Off");
+    }
+
+    TEST_METHOD(DetailedTimingStaysOutOfVpAndDirectShowRetainsItsOwnMetrics)
+    {
         for (const bool alpha : {false, true})
             for (const bool available : {false, true})
             {
@@ -1662,9 +1681,20 @@ public:
                 stats.processingPerformance.windowMilliseconds = 2000;
                 stats.processingPerformance.sourceDraws = 48;
                 const auto rows = StatsOverlayWindow::BuildStatsRows(stats);
+                if (alpha) {
+                    for (const auto& row : rows)
+                        for (const auto* name : {L"GPU span:", L"Prep avg (ms):", L"New avg (ms):",
+                            L"Reuse avg (ms):", L"10s avg/max:", L"Source interval:", L"Render budget:",
+                            L"Queue:", L"Present:", L"- Present:", L"- Renderer:", L"Headroom (5s):",
+                            L"Submit (5s):", L"Timing (5s avg):", L"D/R estimate:", L"Scene Mode:"})
+                            Assert::IsTrue(row.label != name);
+                    Find(rows, L"Input frames:"); Find(rows, L"Output frames:");
+                    VerifyNative(stats);
+                    continue;
+                }
                 Find(rows, L"GPU span:"); Find(rows, L"10s avg/max:");
                 Find(rows, L"Source interval:"); Find(rows, L"Render budget:");
-                Find(rows, alpha ? L"Queue:" : L"Queue R/C/T:");
+                Find(rows, L"Queue R/C/T:");
                 Find(rows, L"Input frames:"); Find(rows, L"Output frames:"); Find(rows, L"D/R estimate:");
                 if (available)
                 {
@@ -1684,9 +1714,9 @@ public:
         stats.sceneTimingStatus = L"warming"; stats.renderLoadSettling = true;
         const auto rows = StatsOverlayWindow::BuildStatsRows(stats);
         Assert::IsTrue(Find(rows, L"- Display Rate:").value.find(L"quarantined") != std::wstring::npos);
-        Assert::IsTrue(Find(rows, L"Delay:").value == L"---");
-        Assert::IsTrue(Find(rows, L"GPU span:").value == L"settling..." ||
-            Find(rows, L"GPU span:").value == L"measuring...");
+        Assert::IsTrue(Find(rows, L"Delay:").value == L"Measuring");
+        Assert::IsTrue(Find(rows, L"Frame (5s):").value == L"---");
+        Assert::IsTrue(Find(rows, L"Clock drift:").value == L"Measuring trend");
         VerifyNative(stats);
     }
 };

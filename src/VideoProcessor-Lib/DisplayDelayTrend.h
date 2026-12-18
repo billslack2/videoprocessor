@@ -13,7 +13,7 @@ class DisplayDelayTrend
 public:
     // Grow the UI history after qualification so small clock differences
     // are less sensitive to short-term variation in screen timestamps.
-    static constexpr int64_t WindowSeconds = 10 * 60;
+    static constexpr int64_t WindowSeconds = 30 * 60;
 private:
     struct Point { int64_t screen; double ms; };
     std::deque<Point> points;

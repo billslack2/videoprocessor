@@ -17258,7 +17258,7 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 		(!hasMeasuredCaptureRate || cadenceDisplayRate <= 0.0);
 	// One read of the observer's nonblocking snapshot. This UI-only trend
 	// does not select images, alter the scene target or schedule delay actions.
-	ObservedVideoDelayV1 driftSample{};
+	ObservedPresentationV2 driftSample{};
 	const auto* driftRenderer = dynamic_cast<const LibplaceboPluginVideoRenderer*>(m_videoRenderer.get());
 	// Check window stacking independently of OSD visibility, measured
 	// clock availability and drift overrides. Never run this on a preview.
@@ -17633,7 +17633,7 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
             libplaceboRenderer->GetDisplayCounters(stats.displayCounters, snapshotBaseline,
                 snapshotBaseline && finishingWarmup, &stats.headroom);
         if (observedDisplay && !snapshotBaseline && presentedLiveFrame)
-            stats.SetObservedPresentMode(driftSample);
+            stats.SetObservedPresentation(driftSample, m_cadenceIntervalEstimate.ProjectionHz());
         if (snapshotBaseline)
             m_videoDelay.Arm(finishingWarmup && stats.hasPlaybackCounters &&
                 m_profileRuntime.HasActionForEvent("renderer.delay_ready") ? stats.displayCounters.cutoff : 0);
@@ -17863,6 +17863,36 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 			m_videoRenderer->SetNativeStatsOverlay(
 				pixels.data(), pixels.size(), width, height, stride);
 			if (cadenceLogTick == m_lastCadenceIntervalLogTick)
+			{
+				if (displayed.isAlphaRenderer)
+				{
+					CString drift, correction;
+					displayed.FormatClockRows(drift, correction);
+					DebugLog::Log("OSD timing: queue=%zu/%zu delay_ms=%.3f present_ms=%.3f clock='%S' correction='%S'",
+						displayed.rawQueueSize, displayed.maxQueueSize,
+						displayed.presentationTargetTimingKnown ? displayed.captureToPresentationTargetMs : -1.0,
+						displayed.presentationTargetTimingKnown ? displayed.presentationTargetLeadMs : -1.0,
+						drift.GetString(), correction.GetString());
+					if (displayed.enhancedLogging)
+					{
+						const auto& timing = displayed.processingPerformance;
+						const auto logCost = [&](const char* kind, const RendererProcessingPerformance::Cost& cost, uint64_t count) {
+							const bool valid = timing.available && count;
+							DebugLog::Log("OSD processing: stage=%s window_ms=%llu calls=%llu available=%d cpu_avg_ms=%.3f off_cpu_avg_ms=%.3f wall_avg_ms=%.3f wall_max_ms=%.3f",
+								kind, timing.windowMilliseconds, count, int(timing.available),
+								valid && cost.splitAvailable ? cost.cpuAverageMs : -1.0,
+								valid && cost.splitAvailable ? cost.waitAverageMs : -1.0,
+								valid ? cost.wall.average : -1.0, valid ? cost.wall.peak : -1.0);
+						};
+						logCost("prep", timing.preparation, timing.preparationCalls);
+						logCost("source", timing.sourceDraw, timing.sourceDraws);
+						logCost("reuse", timing.reusedDraw, timing.reusedDraws);
+						DebugLog::Log("OSD GPU span: avg_ms=%.3f max_ms=%.3f samples=%zu frames=%zu budget_ms=%.3f",
+							displayed.renderLoadGpuValid ? displayed.renderLoadGpuAvgMs : -1.0,
+							displayed.renderLoadGpuValid ? displayed.renderLoadGpuPeakMs : -1.0,
+							displayed.renderLoadGpuFrames, displayed.renderLoadFrames, displayed.renderLoadFramePeriodMs);
+					}
+				}
 				DebugLog::Log("OSD submitted: surface='%S' monitor=%S cadence='%S' frame_samples=%u avg_ms=%.3f avg_pct=%.2f avg_left_ms=%.3f max_ms=%.3f max_pct=%.2f max_left_ms=%.3f observed_mode=%u present='%S' cost_basis=%s sync_wait_avg_ms=%.3f packet_lag_avg_ms=%.3f render_avg_ms=%.3f render_max_ms=%.3f headroom_avg_ms=%.3f headroom_worst_ms=%.3f worst_available=%d",
 					displayed.surfaceMode.GetString(), monitorDeviceName.c_str(),
 					displayed.cadenceIntervalEstimate.GetString(), displayed.headroom.frameSamples,
@@ -17876,6 +17906,7 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 					displayed.headroom.average.usedMs, displayed.headroom.peak.usedMs,
 					displayed.headroom.average.remainingMs, displayed.headroom.worstRemainingMs,
 					int(displayed.headroom.hasWorstRemaining));
+			}
 		}
 	}
 	if (nativeSweepBanner)

@@ -633,6 +633,25 @@ TEST_CLASS(SceneCutCorrectionTests)
         }
     };
 public:
+    TEST_METHOD(OsdReferenceIsTheCurrentSceneBaselineAndRejectsOutputChanges)
+    {
+        Feed f;
+        f.ctx.monitor = 44;
+        f.Learn();
+        int64_t cutoff = 0;
+        const auto read = [&](int change) {
+            return f.policy.ReferenceForDisplay(7+(change==1), 1+(change==2), 1+(change==3),
+                4+(change==4), 123+(change==5), 44+(change==6), change==7 ? 24 : f.i.displayRateHz, cutoff);
+        };
+        Assert::AreEqual(116.0, read(0), 1e-6);
+        Assert::AreEqual(f.s.counts.cutoff, cutoff);
+        for (int change=1;change<=7;++change) Assert::AreEqual(0.0, read(change));
+        f.s.frame.mode=4;
+        f.Step(116);
+        Assert::AreEqual(0.0,read(0));
+        f.policy.Reset();
+        Assert::AreEqual(0.0,read(0));
+    }
     TEST_METHOD(EpsonStableDelayLearnsAcrossShortLeadJitterButNeverCountsExcludedFrames) {
         Feed f;
         StartupFlipRecovery startup;

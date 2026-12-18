@@ -43,6 +43,7 @@ namespace
 		QueryFullscreenQueueFn queryFullscreenQueue = nullptr;
 		GetObservedDelayFn getObservedDelay = nullptr;
 		GetObservedDelayFn getObservedPresentation = nullptr;
+		GetObservedPresentationV2Fn getObservedPresentationV2 = nullptr;
 		GetDisplayCountersV5Fn getDisplayCountersV5 = nullptr;
 		GetDisplayCountersV6Fn getDisplayCountersV6 = nullptr;
 		GetDisplayCountersV7Fn getDisplayCountersV7 = nullptr;
@@ -171,6 +172,8 @@ namespace
 			GetProcAddress(result.module, VP_REFRESH_HANDOFF_EXPORT));
 		result.queryFullscreenQueue = reinterpret_cast<QueryFullscreenQueueFn>(
 			GetProcAddress(result.module, VP_QUERY_FULLSCREEN_QUEUE_EXPORT));
+		result.getObservedPresentationV2 = reinterpret_cast<GetObservedPresentationV2Fn>(
+			GetProcAddress(result.module, VP_OBSERVED_PRESENTATION_V2_EXPORT));
 		result.getObservedPresentation = reinterpret_cast<GetObservedDelayFn>(
 			GetProcAddress(result.module, VP_OBSERVED_PRESENTATION_EXPORT));
 		result.getObservedDelay = reinterpret_cast<GetObservedDelayFn>(
@@ -289,6 +292,7 @@ LibplaceboPluginVideoRenderer::LibplaceboPluginVideoRenderer(
 	m_queryFullscreenQueue = plugin.queryFullscreenQueue;
 	m_getObservedDelay = plugin.getObservedDelay;
 	m_getObservedPresentation = plugin.getObservedPresentation;
+	m_getObservedPresentationV2 = plugin.getObservedPresentationV2;
 	m_getDisplayCountersV5 = plugin.getDisplayCountersV5;
 	m_getDisplayCountersV6 = plugin.getDisplayCountersV6;
 	m_getDisplayCountersV7 = plugin.getDisplayCountersV7;
@@ -700,8 +704,10 @@ bool LibplaceboPluginVideoRenderer::QueryFullscreenQueue(double& totalMs, bool& 
 	return m_queryFullscreenQueue && m_queryFullscreenQueue(m_renderer, &totalMs, &reprime);
 }
 
-bool LibplaceboPluginVideoRenderer::GetObservedPresentation(ObservedVideoDelayV1& sample) const
+bool LibplaceboPluginVideoRenderer::GetObservedPresentation(ObservedPresentationV2& sample) const
 {
+	sample = {};
+	if (m_getObservedPresentationV2) return m_getObservedPresentationV2(m_renderer, &sample);
 	return m_getObservedPresentation ? m_getObservedPresentation(m_renderer, &sample)
 		: GetObservedVideoDelay(sample);
 }

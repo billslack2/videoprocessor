@@ -4818,6 +4818,8 @@ struct LibplaceboVideoRenderer::Impl
 	AlphaOsdDelayEstimate liveDelayEstimate, osdDelayEstimate;
     size_t latestSettledReserve = 0; // protected by osdDelayMutex
     bool startupDelayPending = false; // protected by osdDelayMutex
+    double osdReferenceMs = 0; // published with osdDelayEstimate
+    int64_t osdReferenceCutoff = 0;
 	uint64_t lastFramePacingGeneration = 0;
 	int64_t lastFramePacingSubmitQpc = 0;
 	int64_t lastFramePacingCallbackQpc = 0;
@@ -23624,6 +23626,12 @@ releaseDriftBaseRetention =
                 osdDelayEstimate = liveDelayEstimate;
                 osdDelayEstimate.chain = reinterpret_cast<uintptr_t>(chain);
                 osdDelayEstimate.viewport = record.presentationEpoch;
+#if defined(VP_SCENE_CORRECTION)
+                osdReferenceMs = sceneCut.ReferenceForDisplay(osdDelayEstimate.generation,
+                    osdDelayEstimate.outputEpoch, osdDelayEstimate.outputRevision,
+                    osdDelayEstimate.viewport, osdDelayEstimate.chain, osdDelayEstimate.monitor,
+                    osdDelayEstimate.refreshHz, osdReferenceCutoff);
+#endif
                 startupDelayPending = activeSettings.delay.startup &&
                     startupFlip.Active(liveStartCutoff.load(std::memory_order_acquire));
             }
@@ -26166,16 +26174,21 @@ bool LibplaceboVideoRenderer::QueryFullscreenQueue(double& totalMs, bool& reprim
 
 // Optional action data. Read the passive observer only after any startup attempt
 // has closed. Never substitute an OSD estimate for a measured screen timestamp.
-bool LibplaceboVideoRenderer::GetObservedVideoDelay(ObservedVideoDelayV1& delay, bool allowPendingMode) const
+bool LibplaceboVideoRenderer::GetObservedVideoDelay(ObservedVideoDelayV1& delay, bool allowPendingMode,
+    ObservedPresentationV2* presentation) const
 {
     if (!m_impl) return false;
     AlphaOsdDelayEstimate output;
     bool pending = false;
+    double reference = 0;
+    int64_t referenceCutoff = 0;
     {
         std::unique_lock<std::mutex> guard(m_impl->osdDelayMutex, std::try_to_lock);
         if (!guard) return false;
         pending = m_impl->startupDelayPending;
         if (pending && !allowPendingMode) return false;
+        reference = m_impl->osdReferenceMs;
+        referenceCutoff = m_impl->osdReferenceCutoff;
         output = m_impl->osdDelayEstimate;
     }
     PassiveDisplayStatistics::DisplayDelay f{};
@@ -26203,6 +26216,10 @@ bool LibplaceboVideoRenderer::GetObservedVideoDelay(ObservedVideoDelayV1& delay,
     }
     delay = {counts, f.generation, f.epoch, f.revision, f.viewport, f.source,
         f.chain, output.monitor, frequency, f.screen, f.mode, output.refreshHz, pending ? 0.0 : f.totalMs};
+    if (presentation) {
+        presentation->presentMs = pending ? 0.0 : f.leadMs;
+        presentation->referenceMs = !pending && f.mode == 3 && counts.cutoff == referenceCutoff ? reference : 0.0;
+    }
     return true;
 }
 
