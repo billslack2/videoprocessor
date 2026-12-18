@@ -2,6 +2,7 @@
 #include "CppUnitTest.h"
 
 #include <cmath>
+#include <string>
 #include <vprenderer/DisplayCadenceHealth.h>
 #include <vprenderer/DisplayCadenceRecovery.h>
 #include <vprenderer/DisplayVsyncClock.h>
@@ -712,6 +713,37 @@ namespace Tests
             }
         }
 
+        TEST_METHOD(LateFlipOnlyRetiresTheQueuedPartOfASplitDelay) {
+            // Dec 17 at 23:30:35. A period in the FIFO and another after
+            // Present. Retire one source and preserve all four successors.
+            for (int kind=0;kind<5;++kind) {
+                TransitionFeed a;
+                a.Observe(4,4,77.0,81.071,162.993);
+                a.f.independentReturn=a.i.now+16683-80000;
+                a.f.priorIndependentMs=129.576;
+                a.Observe(3,5,95.0,78.284,163.024);
+                bool verified=false;
+                int spent=0;
+                for (int n=0;n<360;++n) {
+                    const bool queued=kind!=1 && !spent;
+                    const double callback=queued && kind!=2 ? 95.0 : 79.0;
+                    const double lead=kind==3 ? 72.0 : 63.6;
+                    const double total=kind==4 ? 147.0 : (spent ? 146.32 : 163.0);
+                    auto result=a.Observe(3,queued?5:4,callback,lead,total);
+                    if (result && std::string(result)=="reserve_restored_extra_delay") verified=true;
+                    if (a.CanTrim(5,75.91)) {
+                        Assert::IsTrue(kind==0 && !spent);
+                        Assert::IsFalse(a.CanTrim(4,75.91) || a.CanTrim(5,59.09));
+                        a.Trim();
+                        ++spent;
+                    }
+                }
+                Assert::AreEqual(kind==0?1:0,spent);
+                Assert::IsTrue(verified==(kind==0));
+                Assert::IsFalse(a.transition.Active());
+            }
+        }
+
         TEST_METHOD(LateFlipRequiresDistinctVotesButCanUseTheNextReadyHead) {
             TransitionFeed a;
             a.Switch();
@@ -781,6 +813,28 @@ namespace Tests
                     Assert::IsTrue(a.transition.Retired()==1 && !a.transition.Active());
                 }
             }
+        }
+
+        TEST_METHOD(FilmReturnDoesNotSpendAnotherSourceOnResidualDrawTime) {
+            TransitionFeed a;
+            a.i.captureHz=a.i.displayHz=24;
+            a.Observe(4,4,208,206.395,417.703);
+            a.f.independentReturn=a.i.now+41666-80000;
+            a.f.priorIndependentMs=292.629;
+            a.Observe(3,4,249,120.875,376.039);
+            a.f.displayWaitMs=32.8;
+            bool verified=false;
+            for (int n=0;n<144;++n) {
+                const bool repaired=a.transition.Retired()!=0;
+                a.f.callbackToDequeueMs=repaired?167.1:208.8;
+                auto result=a.Observe(3,4,repaired?207.0:248.7,120.9,repaired?334.4:376.04);
+                if (result && std::string(result)=="reserve_restored_extra_delay") verified=true;
+                if (a.CanTrim(5,167.9,a.transition.ConfirmedDrawWait(a.i.source))) {
+                    Assert::IsFalse(repaired);
+                    a.Trim();
+                }
+            }
+            Assert::IsTrue(verified && !a.transition.Active() && a.transition.Retired()==1);
         }
 
         TEST_METHOD(FilmReturnRetainsShortLeadWithoutStartupCallbackFields) {

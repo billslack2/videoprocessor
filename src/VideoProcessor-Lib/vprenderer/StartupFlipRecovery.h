@@ -504,11 +504,23 @@ public:
         // lead. An extra queued source then fits below the in-flight delay
         // threshold. Require both a real surplus and a full callback period.
         const bool queuedExtra=i.depth>o.reserve && callback>=1.0;
-        const bool high=lead>=2.25 && lead<=3.25 && (age>=4.05 || queuedExtra || stepped) && age<=6.0 &&
+        // A return can add a period on each side of Present. With an
+        // elevated presentation lead, only retire an independently proven
+        // FIFO surplus. Never pay for the Windows delay with another skip.
+        const bool splitDelay=lead>3.25 && lead<=4.25 && queuedExtra && age-lead>=1.15;
+        const bool excess=lead>=2.25 && (lead<=3.25 || splitDelay) &&
+            (age>=4.05 || queuedExtra || stepped) && age<=6.0 &&
             age-lead>=(stepped ? 0.95 : 1.15) && age-lead<=3.05 && callback>=0.75 && callback<3 &&
             (!referenceMs || stepped) &&
             i.depth>=o.reserve && i.depth<=o.reserve+2 && !normal;
-        if (!high && !normal) { ClearVotes(); return nullptr; }
+        // Film may still spend a refresh in the draw. A matched callback
+        // to dequeue measurement isolates the queue from that cost.
+        const bool onTime=f.callbackToDequeueMs>0 && std::abs(f.callbackToDequeueMs*scale-o.reserve)<0.125;
+        const bool restored=retired && i.depth==o.reserve && callback>=-0.25 &&
+            (callback<0.75 || (onTime && callback<1.125)) &&
+            lead>=2.25 && lead<=4.25 && age-lead>=0 && age-lead<=1.25;
+        const bool high=excess && !restored;
+        if (!high && !normal && !restored) { ClearVotes(); return nullptr; }
         if (samples && (highWindow!=high || std::abs(initialMs-f.totalMs)*scale>0.25 ||
             std::abs(initialLead-f.leadMs)*scale>0.35)) ClearVotes();
         if (!samples) {
@@ -529,6 +541,7 @@ public:
             }
         }
         if (normal) { Close(); return retired ? "normal_after_repair" : "normal"; }
+        if (restored) { Close(); return "reserve_restored_extra_delay"; }
         if (retired==2) { Close(); return "still_high"; }
         approved=i.source;
         return nullptr;

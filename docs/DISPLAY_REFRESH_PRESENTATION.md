@@ -525,10 +525,13 @@ When Composed Flip changes to Independent Flip, VP checks for delay that
 moved into the source queue. It can recognize the change from successive
 fresh PresentMon modes on the same output even if a batch omitted the
 transition timestamp. For five seconds it compares capture age with
-distinct displayed sources. A correction requires a normal presentation
-lead, sustained excess source delay, and a ready successor that preserves
-the configured reserve. VP can retire at most two sources, one at a time,
-and verifies a one-frame improvement before a second skip. Each step needs
+distinct displayed sources. A correction requires sustained excess source
+delay and a ready successor that preserves the configured reserve. If the
+delay after Present is also elevated, VP requires an extra queued source
+after dequeue and at least one extra period of callback age. A longer
+wait after Present alone cannot cause a skip. VP can retire at most two
+sources, one at a time, and verifies a one-frame improvement before a
+second skip. Each step needs
 fresh evidence after the preceding correction. On a brief return from
 composition, a wait during the draw can also qualify if PresentMon ties
 the wait to the display and the prior direct output confirms the extra
