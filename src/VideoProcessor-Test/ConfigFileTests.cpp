@@ -68,7 +68,17 @@ namespace VideoProcessorTest
         {
             char path[MAX_PATH]{};
             const auto length = GetEnvironmentVariableA("VP_TEST_STARTUP_CONFIG", path, MAX_PATH);
-            if (!length) Assert::Inconclusive(L"Set VP_TEST_STARTUP_CONFIG to a copied configuration and adjacent state.");
+            CachedConfigTestFile fixture;
+            if (!length)
+            {
+                std::ofstream(fixture.path) <<
+                    "[general]\npersist_profile_selection: false\n"
+                    "[vprenderer.subtitles.Classic]\ntype: classic\nsubtitle_analysis_cadence: every_frame\n"
+                    "[vprenderer.subtitles.Reconstruction]\ntype: generated_gray\nsubtitle_analysis_cadence: paired\n"
+                    "[actions.wide]\non: source.aspect.changed\nwhen: ${source_aspect} >= 2.30\n"
+                    "run: C:\\Windows\\System32\\cmd.exe ${source_aspect}\n";
+                strcpy_s(path, fixture.path.c_str());
+            }
             Assert::IsTrue(length < MAX_PATH);
             ConfigFile config;
             Assert::IsTrue(config.Load(path));
