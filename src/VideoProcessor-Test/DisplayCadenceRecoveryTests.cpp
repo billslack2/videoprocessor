@@ -554,6 +554,33 @@ namespace Tests
     {
         using Policy = StartupFlipRecovery;
         using Result = Policy::Result;
+    public:
+        TEST_METHOD(FilmRefillAdvancesOnlyWithVerifiedExcessAndFullReserve)
+        {
+            Policy::Delay delay{};
+            delay.mode=3; delay.reserve=3; delay.leadMs=130; delay.needsReprime=true;
+            for (double hz : {24000.0/1001,24.0}) {
+                Assert::IsTrue(Policy::LateFilm(delay,hz));
+                Assert::IsTrue(Policy::RefillStock(6,3,3,3,3,hz,true,true)==5);
+                Assert::IsTrue(Policy::RefillStock(6,3,3,3,3,hz,false,true)==6);
+                Assert::IsTrue(Policy::RefillStock(6,3,3,3,3,hz,true,false)==6);
+                Assert::IsTrue(Policy::RefillStock(6,3,3,3,4,hz,true,true)==6);
+                Assert::IsTrue(Policy::RefillStock(7,3,3,4,3,hz,true,true)==7);
+                Assert::IsTrue(Policy::RefillStock(5,3,3,3,3,hz,true,true)==5);
+                Assert::IsTrue(Policy::RefillStock(6,4,2,3,3,hz,true,true)==6);
+            }
+            for (double hz : {0.0,25.0,50.0,59.94,60.0}) {
+                Assert::IsFalse(Policy::LateFilm(delay,hz));
+                Assert::IsTrue(Policy::RefillStock(6,3,3,3,3,hz,true,true)==6);
+            }
+            delay.leadMs=85;
+            Assert::IsFalse(Policy::LateFilm(delay,24));
+            delay.leadMs=138; delay.mode=4;
+            Assert::IsFalse(Policy::LateFilm(delay,24));
+            delay.mode=3; delay.needsReprime=false;
+            Assert::IsFalse(Policy::LateFilm(delay,24));
+        }
+
         struct Feed {
             Policy policy;
             Policy::Submission i{{7,2,11,4,123,321,4},600,1000000,1000000,59.941018,59.941,4,3,true};
