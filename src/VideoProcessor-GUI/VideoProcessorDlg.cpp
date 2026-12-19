@@ -6796,8 +6796,15 @@ LRESULT CVideoProcessorDlg::OnMessageRendererStateChange(WPARAM wParam, LPARAM l
 					m_fullscreenSettleHz = checkRefresh ? currentRate : 0;
 					// One probe inside the existing warm-up. Leave the original
 					// deadline intact on ambiguity or absent display statistics.
-					if (delayMs > 2500)
-						m_fullscreenEarlyCheck = GetTickCount64() + 2300;
+					if (delayMs > 2500) {
+						// On a switch to film the compositor can return to direct
+						// scanout after the first 30+ frames. Leave room for one
+						// second of continuous evidence before the single probe.
+						const bool film = checkRefresh && delayMs >= 4000 &&
+							(PresentationConfig::MatchedSourceRate(24000.0 / 1001, currentRate) ||
+							 PresentationConfig::MatchedSourceRate(24.0, currentRate));
+						m_fullscreenEarlyCheck = GetTickCount64() + (film ? 3500 : 2300);
+					}
 				}
 				if (resetAccepted)
 				{
