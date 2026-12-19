@@ -235,6 +235,8 @@ private:
 	void RenderLoop();
     struct TransferSnapshot;
     bool PlanarTransferEligible() const;
+    void TryEarlyHdr(std::unique_lock<std::mutex>& queue, double& elapsedMs,
+        double& cpuMs, double& idleMs, int64_t waitStart);
     void SnapshotPlanarTransferLocked(TransferSnapshot& snapshot);
     bool AdvancePlanarTransfer(TransferSnapshot& snapshot, bool afterSlot);
     struct CaptureHandoff {

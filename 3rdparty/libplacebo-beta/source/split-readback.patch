@@ -1,0 +1,491 @@
+--- a/src/d3d11/gpu.h
++++ b/src/d3d11/gpu.h
+@@ -65,6 +65,7 @@
+ 
+     // Device capabilities
+     D3D_FEATURE_LEVEL fl;
++    int64_t peak_times[4];
+     bool has_timestamp_queries;
+     bool timer_queries_enabled;
+     bool timer_queries_suspended;
+@@ -112,6 +113,7 @@
+     char *data;
+     bool dirty;
+     bool peak_staged;
++    LARGE_INTEGER peak_copy_start, peak_copy_end;
+ };
+ 
+ void pl_d3d11_buf_destroy(pl_gpu gpu, pl_buf buf);
+--- a/src/d3d11/gpu_buf.c
++++ b/src/d3d11/gpu_buf.c
+@@ -246,11 +246,13 @@
+     if (b->peak_staged || b->data || !b->staging)
+         return;
+ 
++    QueryPerformanceCounter(&b->peak_copy_start);
+     ID3D11DeviceContext_CopyResource(p->imm, (ID3D11Resource *) b->staging,
+                                     (ID3D11Resource *) b->buf);
+     // Kick the native histogram and copy now, before further GPU work
+     // is queued. Flush submits commands and does not wait for completion.
+     ID3D11DeviceContext_Flush(p->imm);
++    QueryPerformanceCounter(&b->peak_copy_end);
+     b->peak_staged = true;
+ }
+ 
+@@ -271,13 +273,23 @@
+         ID3D11DeviceContext_CopyResource(p->imm, (ID3D11Resource *) buf_p->staging,
+             (ID3D11Resource *) buf_p->buf);
+     }
++    bool staged = buf_p->peak_staged;
+     buf_p->peak_staged = false;
+ 
+     // This is the last possible dependency point. Map the exact buffer
+     // even if the GPU is late. Never substitute another frame's peak.
+     D3D11_MAPPED_SUBRESOURCE lock;
++    LARGE_INTEGER before, after;
++    if (staged) QueryPerformanceCounter(&before);
+     D3D(ID3D11DeviceContext_Map(p->imm, (ID3D11Resource *) buf_p->staging, 0,
+                                 D3D11_MAP_READ, 0, &lock));
++    if (staged) {
++        QueryPerformanceCounter(&after);
++        p->peak_times[0] = buf_p->peak_copy_start.QuadPart;
++        p->peak_times[1] = buf_p->peak_copy_end.QuadPart;
++        p->peak_times[2] = before.QuadPart;
++        p->peak_times[3] = after.QuadPart;
++    }
+ 
+     char *csrc = lock.pData;
+     memcpy(dest, csrc + offset, size);
+@@ -328,3 +340,15 @@
+ 
+     pl_d3d11_flush_message_queue(ctx, "After buffer copy");
+ }
++
++// Same serialized device owner as pl_buf_read. Return only completed Maps.
++PL_API int pl_vp_peak_times_v1(pl_gpu gpu, int64_t times[4]);
++int pl_vp_peak_times_v1(pl_gpu gpu, int64_t times[4])
++{
++    if (!gpu || !times || !pl_d3d11_get(gpu)) return 0;
++    struct pl_gpu_d3d11 *p = PL_PRIV(gpu);
++    if (!p->peak_times[3]) return 0;
++    memcpy(times, p->peak_times, sizeof(p->peak_times));
++    p->peak_times[3] = 0;
++    return 1;
++}
+--- a/src/shaders/colorspace.c
++++ b/src/shaders/colorspace.c
+@@ -2624,3 +2624,27 @@
+     pl_shader_delinearize(sh, &csp);
+     GLSL("}\n");
+ }
++
++// A checkpoint contains settled smoothing values only, never pending work.
++bool pl_vp_peak_save(pl_shader_obj state, void **checkpoint);
++void pl_vp_peak_restore(pl_shader_obj state, void *checkpoint);
++
++bool pl_vp_peak_save(pl_shader_obj state, void **checkpoint)
++{
++    if (!state) return true;
++    if (state->type != PL_SHADER_OBJ_COLOR_MAP) return false;
++    struct sh_color_map_obj *obj = state->priv;
++    if (obj->peak.buf || obj->peak.readback) return false;
++    *checkpoint = pl_memdup(NULL, &obj->peak, sizeof(obj->peak));
++    return true;
++}
++
++void pl_vp_peak_restore(pl_shader_obj state, void *checkpoint)
++{
++    if (!state) return;
++    struct sh_color_map_obj *obj = state->priv;
++    pl_reset_detected_peak(state);
++    pl_buf_destroy(state->gpu, &obj->peak.readback);
++    if (checkpoint)
++        memcpy(&obj->peak, checkpoint, sizeof(obj->peak));
++}
+--- a/src/dispatch.c
++++ b/src/dispatch.c
+@@ -1654,3 +1654,11 @@
+ {
+     pl_cache_load(pl_gpu_cache(dp->gpu), cache, SIZE_MAX);
+ }
++
++// Private to the renderer's serialized, single outstanding frame transaction.
++void pl_vp_rewind_frame(pl_dispatch dp);
++void pl_vp_rewind_frame(pl_dispatch dp)
++{
++    dp->current_index--;
++    dp->current_ident = 0;
++}
+--- a/src/renderer.c
++++ b/src/renderer.c
+@@ -54,7 +54,10 @@
+     uint64_t error; // set to profile signature on failure
+ };
+ 
++static void vp_discard(pl_renderer rr);
++
+ struct pl_renderer_t {
++    struct vp_pending *pending;
+     pl_gpu gpu;
+     pl_dispatch dp;
+     pl_log log;
+@@ -143,6 +146,7 @@
+ 
+ static void renderer_uninit(pl_renderer rr)
+ {
++    vp_discard(rr);
+     // Free all intermediate FBOs
+     for (int n = 0; n < PL_ARRAY_SIZE(rr->fbos); n++) {
+         for (int i = 0; i < rr->fbos[n].num; i++)
+@@ -218,6 +222,7 @@
+ 
+ void pl_renderer_flush_cache(pl_renderer rr)
+ {
++    vp_discard(rr);
+     if (!rr)
+         return;
+ 
+@@ -403,6 +408,8 @@
+     // Metadata for `rr->fbos`
+     pl_fmt fbofmt[5];
+     bool *fbos_used;
++    bool preparing, suspended, prelinearized, peak_submitted;
++    pl_tex feature_map;
+     bool need_peak_fbo; // need indirection for peak detection
+ 
+     // Map of acquired frames
+@@ -576,8 +583,10 @@
+     // Start the copy at the first actual dispatch of this image's
+     // detector. This can precede the upscaler or contrast-recovery
+     // passes. Leave crop, source selection and history in native order.
+-    if (img == &pass->img && pass->need_peak_fbo)
++    if (img == &pass->img && pass->need_peak_fbo) {
+         pl_stage_detected_peak(rr->tone_map_state);
++        pass->peak_submitted = true;
++    }
+ 
+     img->tex = tex;
+     return img->tex;
+@@ -1319,6 +1328,7 @@
+ bool pl_renderer_get_hdr_metadata(pl_renderer rr,
+                                   struct pl_hdr_metadata *metadata)
+ {
++    vp_discard(rr);
+     return pl_get_detected_hdr_metadata(rr->tone_map_state, metadata);
+ }
+ 
+@@ -2375,11 +2385,46 @@
+ }
+ 
+ // Transforms image into the output color space (tone-mapping, ICC 3DLUT, etc)
++static void finish_colors(struct pass_state *pass, bool need_conversion,
++                          bool prelinearized, pl_tex feature_map)
++{
++    const struct pl_frame *image = &pass->image, *target = &pass->target;
++    const struct pl_render_params *params = pass->params;
++    pl_renderer rr = pass->rr;
++    struct img *img = &pass->img;
++    pl_shader sh = img_sh(pass, img);
++    const bool linear_xyz = target_encodes_linear_xyz(target);
++    if (need_conversion) {
++        struct pl_color_space target_csp = target->color;
++        if (target->icc || linear_xyz)
++            target_csp.transfer = PL_COLOR_TRC_LINEAR;
++
++        // current -> target
++        pl_shader_color_map_ex(sh, params->color_map_params, pl_color_map_args(
++            .src           = image->color,
++            .dst           = target_csp,
++            .prelinearized = prelinearized,
++            .state         = &rr->tone_map_state,
++            .feature_map   = feature_map,
++        ));
++
++        if (target->icc)
++            pl_icc_encode(sh, target->icc, &rr->icc_state[ICC_TARGET]);
++    }
++
++    enum pl_lut_type lut_type = guess_frame_lut_type(target, true);
++    if (lut_type == PL_LUT_NORMALIZED || lut_type == PL_LUT_CONVERSION)
++        pl_shader_custom_lut(sh, target->lut, &rr->lut_state[LUT_TARGET]);
++
++    img->color = target->color;
++    if (linear_xyz)
++        img->color.transfer = PL_COLOR_TRC_LINEAR;
++}
++
+ static void pass_convert_colors(struct pass_state *pass)
+ {
+     const struct pl_render_params *params = pass->params;
+     const struct pl_frame *image = &pass->image;
+-    const struct pl_frame *target = &pass->target;
+     pl_renderer rr = pass->rr;
+ 
+     struct img *img = &pass->img;
+@@ -2467,39 +2512,20 @@
+         }
+     }
+ 
+-    const bool linear_xyz = target_encodes_linear_xyz(target);
++    pl_tex feature_map = NULL;
+     if (need_conversion) {
+-        struct pl_color_space target_csp = target->color;
+-        if (target->icc || linear_xyz)
+-            target_csp.transfer = PL_COLOR_TRC_LINEAR;
+-
+         if (pass->need_peak_fbo && !img_tex(pass, img))
+             return;
+-
+-        // generate HDR feature map if required
+-        pl_tex feature_map = get_feature_map(pass);
+-        sh = img_sh(pass, img); // `get_feature_map` dispatches previous shader
+-
+-        // current -> target
+-        pl_shader_color_map_ex(sh, params->color_map_params, pl_color_map_args(
+-            .src           = image->color,
+-            .dst           = target_csp,
+-            .prelinearized = prelinearized,
+-            .state         = &rr->tone_map_state,
+-            .feature_map   = feature_map,
+-        ));
+-
+-        if (target->icc)
+-            pl_icc_encode(sh, target->icc, &rr->icc_state[ICC_TARGET]);
+-    }
+-
+-    enum pl_lut_type lut_type = guess_frame_lut_type(target, true);
+-    if (lut_type == PL_LUT_NORMALIZED || lut_type == PL_LUT_CONVERSION)
+-        pl_shader_custom_lut(sh, target->lut, &rr->lut_state[LUT_TARGET]);
+-
+-    img->color = target->color;
+-    if (linear_xyz)
+-        img->color.transfer = PL_COLOR_TRC_LINEAR;
++        feature_map = get_feature_map(pass);
++        img_sh(pass, img);
++        if (pass->preparing) {
++            pass->feature_map = feature_map;
++            pass->prelinearized = prelinearized;
++            pass->suspended = true;
++            return;
++        }
++    }
++    finish_colors(pass, need_conversion, prelinearized, feature_map);
+ }
+ 
+ // Returns true if error diffusion was successfully performed
+@@ -3784,6 +3810,7 @@
+                      const struct pl_frame *ptarget,
+                      const struct pl_render_params *params)
+ {
++    vp_discard(rr);
+     struct pl_render_params fixed;
+     params = fix_params(&fixed, params);
+     pl_dispatch_mark_dynamic(rr->dp, params->dynamic_constants);
+@@ -3965,6 +3992,7 @@
+                          const struct pl_frame *ptarget,
+                          const struct pl_render_params *params)
+ {
++    vp_discard(rr);
+     if (!images->num_frames)
+         return pl_render_image(rr, NULL, ptarget, params);
+ 
+@@ -4580,6 +4608,7 @@
+ void pl_renderer_reset_errors(pl_renderer rr,
+                               const struct pl_render_errors *errors)
+ {
++    vp_discard(rr);
+     if (!rr)
+         return;
+ 
+@@ -4624,3 +4653,191 @@
+             rr->errors |= PL_RENDER_ERR_HOOKS;
+         return;
+ }
++
++// VP private ABI v1. One preparation per serialized renderer. The owner
++// must change the nonzero ticket if pixels or the processing epoch change.
++// No target texture, profile storage or callback is borrowed across calls.
++// A zero/mismatched ticket cancels without consuming the staged histogram.
++PL_API int pl_vp_peak_prepare_v1(pl_renderer, const struct pl_frame *,
++    const struct pl_frame *, const struct pl_render_params *, uint64_t);
++PL_API int pl_vp_peak_finish_v1(pl_renderer, const struct pl_frame *,
++    const struct pl_frame *, const struct pl_render_params *, uint64_t);
++bool pl_vp_peak_save(pl_shader_obj state, void **checkpoint);
++void pl_vp_peak_restore(pl_shader_obj state, void *checkpoint);
++void pl_vp_rewind_frame(pl_dispatch dp);
++
++struct vp_key {
++    struct pl_frame image, target;
++    struct pl_dovi_metadata dovi;
++    bool has_dovi;
++    int w, h;
++    pl_fmt fmt;
++    struct pl_render_params params;
++    struct pl_peak_detect_params peak;
++    struct pl_color_map_params color;
++    struct pl_deband_params deband;
++    struct pl_color_adjustment adjustment;
++    struct pl_sigmoid_params sigmoid;
++    struct pl_cone_params cone;
++};
++
++struct vp_pending {
++    uint64_t ticket;
++    struct vp_key key;
++    struct pass_state pass;
++    void *checkpoint;
++    struct pl_dispatch_info info[16];
++    int count;
++    bool overflow;
++};
++
++static bool vp_simple(const struct pl_frame *f)
++{
++    return f && !f->acquire && !f->release && !f->prev && !f->next &&
++           !f->enhancement_layer && !f->field && !f->icc &&
++           !f->profile.data && !f->film_grain.type;
++}
++
++static bool vp_key_init(struct vp_key *k, const struct pl_frame *src,
++                        const struct pl_frame *dst, const struct pl_render_params *p)
++{
++    if (!vp_simple(src) || !vp_simple(dst) || !p || !p->peak_detect_params ||
++        p->peak_detect_params->allow_delayed || !pl_color_space_is_hdr(&src->color) ||
++        p->lut || p->num_hooks || src->lut || src->num_overlays ||
++        dst->repr.dovi || dst->num_planes != 1 || !dst->planes[0].texture)
++        return false;
++    k->image = *src;
++    if (src->repr.dovi) {
++        k->has_dovi = true;
++        k->dovi = *src->repr.dovi;
++        k->image.repr.dovi = NULL;
++    }
++    k->target = *dst;
++    pl_tex tex = dst->planes[0].texture;
++    k->w = tex->params.w;
++    k->h = tex->params.h;
++    k->fmt = tex->params.format;
++    // Presentation-only attachments are taken from the final draw.
++    k->target.planes[0].texture = NULL;
++    k->target.num_overlays = 0;
++    k->target.overlays = NULL;
++    k->target.lut = NULL;
++    k->params = *p;
++    k->params.info_callback = NULL;
++    k->params.info_priv = NULL;
++    k->params.hooks = NULL;
++    k->peak = *p->peak_detect_params;
++    if (p->color_map_params) k->color = *p->color_map_params;
++    if (p->deband_params) k->deband = *p->deband_params;
++    if (p->color_adjustment) k->adjustment = *p->color_adjustment;
++    if (p->sigmoid_params) k->sigmoid = *p->sigmoid_params;
++    if (p->cone_params) k->cone = *p->cone_params;
++    return true;
++}
++
++static void vp_capture_info(void *priv, const struct pl_render_info *info)
++{
++    struct vp_pending *t = priv;
++    if (t->count < PL_ARRAY_SIZE(t->info))
++        pl_dispatch_info_move(&t->info[t->count++], info->pass);
++    else
++        t->overflow = true;
++}
++
++static void vp_release(struct vp_pending *t)
++{
++    pl_dispatch_callback(t->pass.rr->dp, NULL, NULL);
++    pass_uninit(&t->pass);
++    for (int i = 0; i < t->count; ++i)
++        pl_shader_info_deref(&t->info[i].shader);
++    pl_free(t->checkpoint);
++    pl_free(t);
++}
++
++static void vp_discard(pl_renderer rr)
++{
++    if (!rr || !rr->pending) return;
++    struct vp_pending *t = rr->pending;
++    rr->pending = NULL;
++    pl_vp_peak_restore(rr->tone_map_state, t->checkpoint);
++    pl_vp_rewind_frame(rr->dp);
++    vp_release(t);
++}
++
++int pl_vp_peak_prepare_v1(pl_renderer rr, const struct pl_frame *src,
++    const struct pl_frame *dst, const struct pl_render_params *params, uint64_t ticket)
++{
++    if (!rr || rr->pending || !ticket || rr->errors) return 0;
++    struct vp_pending *t = pl_zalloc(NULL, sizeof(*t));
++    if (!vp_key_init(&t->key, src, dst, params) ||
++        !pl_vp_peak_save(rr->tone_map_state, &t->checkpoint)) {
++        pl_free(t);
++        return 0;
++    }
++    t->ticket = ticket;
++    struct pl_render_params fixed;
++    fix_params(&fixed, params);
++    fixed.info_callback = vp_capture_info;
++    fixed.info_priv = t;
++    struct pass_state *pass = &t->pass;
++    *pass = (struct pass_state) {
++        .rr = rr, .params = &fixed, .image = *src, .target = *dst,
++        .info.stage = PL_RENDER_STAGE_FRAME, .preparing = true,
++    };
++    if (t->key.has_dovi)
++        pass->image.repr.dovi = &t->key.dovi;
++    pass->target.num_overlays = 0;
++    pass->target.overlays = NULL;
++    pass->target.lut = NULL;
++    pl_dispatch_mark_dynamic(rr->dp, fixed.dynamic_constants);
++    if (!pass_init(pass, true)) {
++        pl_free(t->checkpoint);
++        pl_free(t);
++        return 0;
++    }
++    rr->pending = t;
++    pass_begin_frame(pass);
++    if (pl_rect_w(pass->dst_rect) && pl_rect_h(pass->dst_rect) &&
++        pass_read_image(pass) && pass_scale_main(pass))
++        pass_convert_colors(pass);
++    pl_dispatch_callback(rr->dp, NULL, NULL);
++    pass->params = NULL;
++    pass->info.pass = NULL;
++    pass->target.planes[0].texture = NULL;
++    if (!pass->suspended || !pass->peak_submitted || rr->errors || t->overflow) {
++        vp_discard(rr);
++        return 0;
++    }
++    return 1;
++}
++
++// 0 means run ordinary pl_render_image. -1 is an actual output failure
++// after committing the frame, and must never trigger a second history step.
++int pl_vp_peak_finish_v1(pl_renderer rr, const struct pl_frame *src,
++    const struct pl_frame *dst, const struct pl_render_params *params, uint64_t ticket)
++{
++    struct vp_pending *t = rr ? rr->pending : NULL;
++    if (!t) return 0;
++    struct vp_key key = {0};
++    if (ticket != t->ticket || !vp_key_init(&key, src, dst, params) ||
++        memcmp(&key, &t->key, sizeof(key)) || !validate_structs(rr, src, dst)) {
++        vp_discard(rr);
++        return 0;
++    }
++    rr->pending = NULL;
++    struct pass_state *pass = &t->pass;
++    struct pl_render_params fixed;
++    pass->params = fix_params(&fixed, params);
++    pass->target.planes[0].texture = dst->planes[0].texture;
++    pass->target.overlays = dst->overlays;
++    pass->target.num_overlays = dst->num_overlays;
++    pass->target.lut = dst->lut;
++    pass->info.index = 0;
++    for (int i = 0; i < t->count; ++i)
++        info_callback(pass, &t->info[i]);
++    pl_dispatch_callback(rr->dp, pass, info_callback);
++    finish_colors(pass, true, pass->prelinearized, pass->feature_map);
++    bool ok = pass_output_target(pass);
++    vp_release(t);
++    return ok ? 1 : -1;
++}

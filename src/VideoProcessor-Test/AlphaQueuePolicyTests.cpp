@@ -6,6 +6,7 @@
 #include <PresentationRates.h>
 #include <vprenderer/DxgiFlipQueue.h>
 #include <vprenderer/D3D11PlanarStage.h>
+#include <vprenderer/EarlyHdrReadback.h>
 #include <vprenderer/AlphaRecoveryHistory.h>
 #include <vprenderer/DisplayVsyncClock.h>
 #include <vprenderer/AlphaConversionTimingWindow.h>
@@ -22,6 +23,38 @@ namespace Tests
 	TEST_CLASS(AlphaQueuePolicyTests)
 	{
 	public:
+        TEST_METHOD(EarlyHdrWakesOnlyWithTimeRemainingInsideOneInputPeriod)
+        {
+            for(double hz : {23.976,24.0,25.0,29.97,50.0,59.94,60.0}) {
+                const double period=1000.0/hz;
+                const double wake=EarlyHdrReadback::WakeMs(hz,period*0.2);
+                Assert::IsTrue(wake>0 && wake<period*0.5);
+                Assert::IsTrue(EarlyHdrReadback::WakeMs(hz,period*0.7)==0);
+                Assert::IsTrue(EarlyHdrReadback::WakeMs(hz,period*0.9)<0);
+                Assert::IsTrue(EarlyHdrReadback::WakeMs(hz,period)<0);
+            }
+            Assert::IsTrue(EarlyHdrReadback::WakeMs(0,0)<0);
+            Assert::IsTrue(EarlyHdrReadback::WakeMs(24,-1)<0);
+            Assert::IsTrue(EarlyHdrReadback::WakeMs(24,std::numeric_limits<double>::quiet_NaN())<0);
+        }
+
+        TEST_METHOD(EarlyHdrRejectsEveryProcessingBoundaryAndChangedOwner)
+        {
+            using C=EarlyHdrReadback::Context;
+            const C key{1,2,3,4,5};
+            Assert::IsTrue(key.Same(key));
+            for (const C& changed : {C{9,2,3,4,5}, C{1,9,3,4,5}, C{1,2,9,4,5},
+                                     C{1,2,3,9,5}, C{1,2,3,4,9}})
+                Assert::IsFalse(key.Same(changed));
+            auto pixels=std::make_shared<uint8_t>(0);
+            const EarlyHdrReadback::Source original{1,2,pixels,pixels.get(),1};
+            auto replaced=original;
+            replaced.owner=std::make_shared<uint8_t>(0);
+            Assert::IsFalse(original.Same(replaced));
+            replaced=original; ++replaced.sequence;
+            Assert::IsFalse(original.Same(replaced));
+        }
+
         TEST_METHOD(EpsonDrawStallCanUseFreeSlotWithoutLosingSource40100)
         {
             // 2026-12-18 11:05:48. Queue at target before draw, two

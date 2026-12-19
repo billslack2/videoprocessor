@@ -1353,9 +1353,11 @@ public:
         return RenderProcessed(renderer,source,target,params,epoch);
     }
     bool Render(pl_renderer renderer,const pl_frame& source,const pl_frame& target,
-        pl_render_params& params,uint64_t epoch=0,DeadlineDispatchTrace* trace=nullptr) {
+        pl_render_params& params,uint64_t epoch=0,DeadlineDispatchTrace* trace=nullptr,
+        int completedDirectDraw=0) {
         lastSubmittedField=PL_FIELD_NONE;
         lastHdrStatusAvailable=false;lastHdrStatus={};
+        if (completedDirectDraw) return completedDirectDraw>0;
         if(CompleteCompositionSelected())return RenderCompleteComposition(source,target,params,epoch,nullptr,trace);
         if(composition&&Active())return RenderProcessed(renderer,source,target,params,epoch,trace);
         if(!Active()||history.empty())return pl_render_image(renderer,&source,&target,&params);

@@ -3,14 +3,14 @@ Branch: codex/vp-master-beta
 Base commit: a89f8241bfd6c5f5affaa9c3ce39fa2b1767b8c7
 Upstream: a83aaeb4e60fdd7ed01619885f4f42bb0ef34eaa (API 387)
 API: 388; fix version: 0; PE architecture: x86-64
-Source state: base commit with source/early-peak.patch applied. The complete
-source ZIP already includes this change and the historical translated ROI copy.
-The patch is provided for review against normalized LF source files.
+Source state: base commit with source/early-peak.patch and source/split-readback.patch
+applied in order. The complete source ZIP includes both changes and the
+historical translated ROI copy. Patches are against normalized LF sources.
 Runtime pl_version(): v7.388.0
 DLL: libplacebo-388.dll
-DLL SHA256: 0173df87f96dd0eb19afd29bdbbd7fbbcc86a6ca829b5467f8018ecc44f2315d
+DLL SHA256: 7b9b99c579a9d7ce2f2a9917a9d88a93653cf06c2e0244d92daddf3083028f90
 Source archive: libplacebo-7.388.0-vp-source.zip
-Source archive SHA256: d06fdd8d81ecbad165c741d90be23744a665615f7d381902b82187932152e173
+Source archive SHA256: 5c67e880386aa4aeecaac44c43a5698622e94e14bc7533e311e0af59a1316b07
 Build: MSYS2 mingw64 GCC 16.1.0; Meson 1.11.2; Ninja 1.13.2; x64 Release -O3.
 D3D11, shaderc, lcms2 and libdovi enabled; Vulkan/OpenGL and glslang disabled.
 Dependencies: shaderc 2026.2.1; SPIRV-Cross 0.68.0; lcms2 2.19; libdovi 3.4.0.
@@ -20,6 +20,13 @@ D3D11 now submits the single-use peak histogram copy at the first successful
 detector dispatch. Scaling and contrast recovery can overlap readback. Mapping
 still uses this frame's histogram and can wait for its completion. Delayed mode,
 compatibility buffers and the public API are unchanged.
+The private pl_vp_peak_{prepare,finish,times}_v1 exports are resolved by
+name only. The public ABI, headers and import library are unchanged.
+A single per-renderer preparation may run the same direct HDR pass to
+the tone mapping boundary. The owner guarantees immutable queued pixels
+and changes the ticket on source or processing epoch changes. A mismatch,
+normal draw, flush, reset or shutdown discards pending work. The commit
+uses the actual target and overlays. No previous-frame detector fallback.
 All eight transitive runtime DLLs remain byte-identical to stable.
 Pinned submodules:
 74d8a6cb930c68ef617b202c3ff3c59d919e086b 3rdparty/Vulkan-Headers (v1.4.345)

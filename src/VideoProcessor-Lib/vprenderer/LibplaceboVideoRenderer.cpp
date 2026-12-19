@@ -95,6 +95,7 @@
 #include <vprenderer/SourceUploadBatch.h>
 #include <vprenderer/PlanarUpload.h>
 #include <vprenderer/D3D11PlanarStage.h>
+#include <vprenderer/EarlyHdrReadback.h>
 #include <vprenderer/StatsOverlayStage.h>
 #include <vprenderer/ActivePictureMeasurementCache.h>
 #include <SubtitleBoxDetector.h>
@@ -878,6 +879,19 @@ namespace
 		point.x = static_cast<float>(x);
 		point.y = static_cast<float>(y);
 	}
+
+    void CopyDolbyMatrix(const DolbyVisionTunnelFrameMetadata& dm, pl_dovi_metadata& matrix)
+    {
+        for (int row = 0; row < 3; ++row)
+        {
+          matrix.nonlinear_offset[row] = dm.nonlinearOffset[row];
+          for (int col = 0; col < 3; ++col)
+          {
+            matrix.nonlinear.m[row][col] = dm.nonlinear[row][col];
+            matrix.linear.m[row][col] = dm.linear[row][col];
+          }
+        }
+    }
 
 	struct pl_color_space TranslateColorSpace(const VideoState& state)
 	{
@@ -5269,6 +5283,21 @@ struct LibplaceboVideoRenderer::Impl
     };
 
     D3D11PlanarStage transfer;
+    EarlyHdrReadback earlyHdr;
+    EarlyHdrReadback::Context HdrContext(uint64_t generation) const {
+        return {generation,displayCadenceOutputEpoch,pictureProcessingEpoch,
+            startupReadinessRevision.load(std::memory_order_acquire),viewportRequestSerial};
+    }
+    void ReportHdrReadback() {
+        auto& w=earlyHdr.stats;
+        const auto now=GetTickCount64();
+        if (!w.start || now-w.start<5000) return;
+        DebugLog::Log("VP HDR readback: generation=%llu draws=%llu prepared=%llu accepted=%llu discarded=%llu refused=%llu early_maps=%llu early_avg_ms=%.4f early_max_ms=%.4f normal_maps=%llu normal_avg_ms=%.4f normal_max_ms=%.4f prepare_max_ms=%.3f begin_to_finish_call_max_ms=%.3f",
+            w.generation,w.draws,w.staged,w.accepted,w.discarded,w.refused,
+            w.earlyMaps,w.earlyMaps?w.earlyMs/w.earlyMaps:0.0,w.earlyMax,
+            w.normalMaps,w.normalMaps?w.normalMs/w.normalMaps:0.0,w.normalMax,w.prepMax,w.leadMax);
+        w={};
+    }
     // Queue-side snapshots cannot read render-owned transfer or settings.
     std::atomic<bool> preparePlanarTransfer{false};
     std::atomic<bool> settleReserve{false};
@@ -6695,6 +6724,7 @@ struct LibplaceboVideoRenderer::Impl
             subtitleCutPastePresentation.Reset(); subtitleLayoutAnchor.Reset(); subtitleDonorGeometry.Reset();
 			temporalRenderer.Clear();
             subtitlePreparationRenderer.Reset();
+            earlyHdr.Reset(renderer);
             pl_renderer_destroy(&renderer);
 			displayLut = nullptr;
             displayLutSnapshot.reset();
@@ -15906,15 +15936,7 @@ struct LibplaceboVideoRenderer::Impl
 				}
 				auto metadata = std::make_unique<pl_dovi_metadata>();
 				*metadata = {};
-				for (int row = 0; row < 3; ++row)
-				{
-					metadata->nonlinear_offset[row] = dm.nonlinearOffset[row];
-					for (int col = 0; col < 3; ++col)
-					{
-						metadata->nonlinear.m[row][col] = dm.nonlinear[row][col];
-						metadata->linear.m[row][col] = dm.linear[row][col];
-					}
-				}
+                CopyDolbyMatrix(dm,*metadata);
 				found = doviMetadataCache.emplace(std::move(key),
 					std::move(metadata)).first;
 				DebugLog::Log("Dolby Vision RGB tunnel: new display-management matrix");
@@ -21688,6 +21710,17 @@ releaseDriftBaseRetention =
         const bool smCaptureDispatch=smActiveTraceEnabled && temporalRenderer.Mixing();
         double drawWallMs=0.0;
         unsigned drawCalls=0;
+        const auto hdrContext=HdrContext(frameGeneration);
+        const bool directHdr=transferHit && !repeatedTemporalOutput && !cadenceRepeat &&
+            !temporalRenderer.Active() && !subtitleCompositionSucceeded && !peakDetectionSweep &&
+            !videoFrame.IsSourceDiscontinuity() && !resizePending.load() &&
+            !outputRenegotiationPending.load() && !displayCadenceRecovery.Pending() &&
+            !displayCadenceRecovery.Fallback() && !cadencePendingActionId &&
+            renderImage.num_planes==2 && renderImage.planes[0].texture==stagedPlanes.textures[0] &&
+            renderImage.planes[1].texture==stagedPlanes.textures[1];
+        EarlyHdrReadback::Source hdrSource{};
+        if (directHdr) hdrSource={frameGeneration,sourceSequence,convertedPayload,
+            convertedPayload->pixels.data(),convertedPayload->pixels.size()};
         auto renderCallTiming=criticalPath.Detail(FrameCriticalPathProbe::DetailStage::RenderInvocation);
         const auto hookRender = NlsHookRecovery::Render(temporalRenderer.ProcessingRenderer(renderer), d3d11->gpu,
             renderImage, target, baseTarget, renderParams, submittedNls, [&]()
@@ -21707,7 +21740,8 @@ releaseDriftBaseRetention =
                 const auto drawStart=(traceActiveOverrun || traceGeometry)?SteadyClock::now():SteadyClock::time_point{};
                 bool drawn=false;
                 if (!outputTraceEnabled && !incidentTraceEnabled && !smCaptureDispatch && peakSweepPhase<0) {
-                    drawn=temporalRenderer.Render(renderer,source,destination,parameters,pictureProcessingEpoch);
+                    const int early=earlyHdr.Finish(renderer,hdrSource,hdrContext,source,destination,parameters);
+                    drawn=temporalRenderer.Render(renderer,source,destination,parameters,pictureProcessingEpoch,nullptr,early);
                 } else {
                     auto drawParams=parameters;
                     if (outputTraceEnabled || incidentTraceEnabled || smCaptureDispatch) {
@@ -21724,8 +21758,9 @@ releaseDriftBaseRetention =
                         if (peakSweepPhase==2) peakParams.percentile=100.0f;
                         drawParams.peak_detect_params=peakSweepPhase==3?nullptr:&peakParams;
                     }
+                    const int early=earlyHdr.Finish(renderer,hdrSource,hdrContext,source,destination,drawParams);
                     drawn=temporalRenderer.Render(renderer,source,destination,drawParams,pictureProcessingEpoch,
-                        (outputTraceEnabled || incidentTraceEnabled || smCaptureDispatch)?&dispatchTrace:nullptr);
+                        (outputTraceEnabled || incidentTraceEnabled || smCaptureDispatch)?&dispatchTrace:nullptr,early);
                 }
                 if (traceActiveOverrun || traceGeometry)
                 {
@@ -21740,6 +21775,9 @@ releaseDriftBaseRetention =
         const auto invokeCpuMs=CpuStamp::Read().Since(invokeCpuStart);
         auto callbackTiming=criticalPath.Detail(FrameCriticalPathProbe::DetailStage::PostRenderCallbacks);
         bool rendered = hookRender.rendered;
+        earlyHdr.Observe(d3d11->gpu,hdrContext,sourceSequence,directHdr && rendered && !hookRender.retried,
+            renderImage,target,renderParams);
+        ReportHdrReadback();
         if (hookRender.retried)
             DebugLog::Log("VP anamorphic hook recovery: schema=1 sequence=%llu generation=%llu hook=%llu errors=0x%x retry=1 rendered=%d lens=%.6f latch=until_shader_selection_change",
                 sourceSequence, frameGeneration, hookRender.failedSignature, hookRender.errors,
@@ -28362,6 +28400,87 @@ void LibplaceboVideoRenderer::SnapshotPlanarTransferLocked(TransferSnapshot& sna
     }
 }
 
+// Enter and leave with only the queue lock. The condition variable still
+// wakes immediately on admission, stop or a changed head. Never wait for the
+// render lock while holding the queue lock, or submit GPU work under it.
+void LibplaceboVideoRenderer::TryEarlyHdr(std::unique_lock<std::mutex>& queue,
+    double& elapsedMs, double& cpuMs, double& idleMs, int64_t waitStart)
+{
+    auto& out=*m_impl;
+    if (m_stopRequested || m_previewSuspended || m_startupPrefillPending ||
+        m_frameQueue.size()<2 || !m_frameQueue.front().converted ||
+        !out.preparePlanarTransfer.load(std::memory_order_acquire)) return;
+    const auto generation=m_queueGeneration, sequence=m_frameQueue.front().sourceSequence;
+    const auto latest=m_frameQueue.back().callbackQpc;
+    const double hz=m_measuredFrameRate.load(std::memory_order_relaxed);
+    auto remaining=[&]() {
+        return EarlyHdrReadback::WakeMs(hz,DxgiFlipQueue::Ms(DxgiFlipQueue::Now()-latest));
+    };
+    auto changed=[&]() {
+        return m_stopRequested || m_previewSuspended || m_startupPrefillPending ||
+            generation!=m_queueGeneration || m_frameQueue.size()<2 ||
+            m_frameQueue.front().sourceSequence!=sequence ||
+            m_frameQueue.back().callbackQpc!=latest || CanDequeueLocked();
+    };
+    const double wake=remaining();
+    if (wake<0 || changed()) return;
+    {
+        std::unique_lock<std::mutex> render(out.renderMutex,std::try_to_lock);
+        if (!render || !out.earlyHdr.Ready()) return;
+    }
+    if (wake>0 && m_queueChanged.wait_for(queue,std::chrono::duration<double,std::milli>(wake),changed))
+        return;
+    std::unique_lock<std::mutex> render(out.renderMutex,std::try_to_lock);
+    if (!render || changed() || remaining()<0 || !PlanarTransferEligible() ||
+        !out.renderer || out.peakDetectionSweep || out.cadencePendingActionId ||
+        out.pendingProfileIntent.HasPending() || !out.renderParams.peak_detect_params ||
+        out.renderParams.num_hooks || out.renderParams.peak_detect_params->allow_delayed ||
+        !out.flipQueue.HasCredit()) return;
+    TransferSnapshot snapshot{};
+    SnapshotPlanarTransferLocked(snapshot);
+    const auto& head=snapshot.head;
+    const auto context=out.HdrContext(generation);
+    if (!out.earlyHdr.Candidate(head,context) || !out.transfer.Resident(head)) return;
+    auto state=m_frameQueue.front().state;
+    const auto payload=m_frameQueue.front().converted;
+    queue.unlock();
+    using Stamp=ProcessingPerformanceWindow::ThreadCpu;
+    const auto begin=SteadyClockNowNs();
+    const auto threadStart=Stamp::Read();
+    pl_frame image{};
+    image.num_planes=2;
+    for (int i=0;i<2;++i) {
+        image.planes[i]=out.stagedPlanes.planes[i];
+        image.planes[i].shift_x=image.planes[i].shift_y=0.0f;
+        image.planes[i].flipped=state->invertedVertical;
+    }
+    image.repr.sys=state->dolbyVisionTunnel ? PL_COLOR_SYSTEM_DOLBYVISION : TranslateSystem(state->colorspace);
+    image.repr.levels=payload->contract.sampleRange==VideoFrameSampleRange::FULL ?
+        PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED;
+    image.repr.alpha=PL_ALPHA_NONE;
+    image.repr.bits.sample_depth=16;
+    image.repr.bits.color_depth=payload->contract.colorDepth;
+    image.repr.bits.bit_shift=payload->contract.bitShift;
+    image.color=TranslateColorSpace(*state);
+    pl_dovi_metadata matrix{};
+    if (state->dolbyVisionTunnel) {
+        CopyDolbyMatrix(payload->dolby,matrix);
+        image.repr.dovi=&matrix;
+        DolbyVisionLuminancePolicy::Apply(payload->dolby,image.color.hdr);
+    }
+    static const DolbyVisionTunnelFrameMetadata noDolby{};
+    ApplyAssumedMasteringPrimaries(*state,state->dolbyVisionTunnel ? payload->dolby : noDolby,
+        false,out.activeSettings.assumeP3Mastering,image.color);
+    LibplaceboRenderParameters::ApplySourceLuminance(false,image.color);
+    pl_frame_set_chroma_location(&image,PL_CHROMA_LEFT);
+    out.earlyHdr.Begin(out.renderer,head,context,image,out.renderParams);
+    cpuMs=Stamp::Read().Since(threadStart);
+    elapsedMs=(SteadyClockNowNs()-begin)/1.0e6;
+    idleMs=(begin-waitStart)/1.0e6;
+    render.unlock();
+    queue.lock();
+}
+
 bool LibplaceboVideoRenderer::AdvancePlanarTransfer(TransferSnapshot& snapshot, bool afterSlot)
 {
     if (!PlanarTransferEligible()) return false;
@@ -28777,8 +28896,11 @@ void LibplaceboVideoRenderer::RenderLoop()
         CaptureHandoff handoff{};
         TransferSnapshot lateTransfer{};
         AlphaPreRenderTimings preRenderTimings;
+        double earlyHdrMs=0, earlyHdrCpuMs=0, earlyHdrIdleMs=-1;
         {
             std::unique_lock<std::mutex> renderGuard(m_impl->renderMutex);
+            // A discarded source or an early return may not have drawn.
+            m_impl->earlyHdr.Cancel(m_impl->renderer);
             if (m_impl->startupFlip.Pending()) RecoverStartupFlipLocked();
             bool retryTransfer=false;
             if (m_impl->transfer.Active()) {
@@ -29042,6 +29164,8 @@ void LibplaceboVideoRenderer::RenderLoop()
 			m_previewEligibleNs = 0;
 			m_previewEligibleEvent = nullptr;
 			m_previewWaiting = !alreadyReady;
+            if (!alreadyReady)
+                TryEarlyHdr(previewLock,earlyHdrMs,earlyHdrCpuMs,earlyHdrIdleMs,acquired);
 			if (!alreadyReady)
 				m_queueChanged.wait(previewLock, [this]() { return m_stopRequested || CanDequeueLocked(); });
 			const auto resumed = SteadyClockNowNs();
@@ -29086,6 +29210,10 @@ void LibplaceboVideoRenderer::RenderLoop()
 			{
 				const auto ready = alreadyReady ? acquired : m_previewEligibleNs;
 				preRenderTimings.previewEligibilityMs = (ready - acquired) / 1.0e6;
+                // Elapsed frame timing starts at the first GPU work. Do not
+                // subtract the interval in which the early histogram ran.
+                if (earlyHdrIdleMs>=0)
+                    preRenderTimings.previewEligibilityMs=(std::min)(earlyHdrIdleMs,preRenderTimings.previewEligibilityMs);
 				preRenderTimings.previewResumeMs = (resumed - ready) / 1.0e6;
 			}
             const auto lookahead = m_activePictureLookaheadFrames.load(std::memory_order_acquire);
@@ -29641,7 +29769,8 @@ void LibplaceboVideoRenderer::RenderLoop()
         preRenderTimings.lookaheadAttempted=lookaheadAttempted;
         preRenderTimings.previewAvailable=activePictureAvailableLookahead;
         preRenderTimings.previewBacklog=previewBacklog;
-		preRenderTimings.activeMs = preRenderActiveMs;
+		preRenderTimings.activeMs = preRenderActiveMs+earlyHdrMs;
+        preCpuMs=CpuStamp::Sum(preCpuMs,earlyHdrCpuMs);
 		try
 		{
 			const auto lockStarted = SteadyClock::now();
