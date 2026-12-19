@@ -209,6 +209,8 @@ namespace Tests
             Assert::IsTrue(Target(274,268,125.2,3,24,255).preferCurrent);
             Assert::IsFalse(Target(274,268,140.0,3,24,255).preferCurrent);
             Assert::IsTrue(Target(282,276,125.2,3,24,2000).retry);
+            Assert::IsTrue(Target(282,276,125.2,3,24,260).retry);
+            Assert::IsTrue(Target(274,268,125.2,3,24,2000).retry);
         }
 
         TEST_METHOD(StartupExcessRequiresBothFifoAndPresentationEvidence)

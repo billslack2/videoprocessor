@@ -78,8 +78,11 @@ namespace RefillPhase
         // A preference can retain a naturally occurring slightly later
         // phase if it is already a match. Never add a buffer to meet it,
         // forgive a missing reserve, or adopt a whole extra period.
-        const bool preferCurrent = expectedMs > 0 && requested > center &&
-            totalMs >= first && totalMs < center + period &&
+        // A clamped, unattainable value never licenses extra latency.
+        // Keep the same 0.10-period guard around an entire refresh that
+        // the measured one-frame hold detector uses.
+        const bool preferCurrent = expectedMs > center && expectedMs <= first + period &&
+            totalMs >= first && totalMs < center + 0.90 * period &&
             std::abs(queued) <= 0.125 && std::abs(error) <= tolerance;
         const bool earlier = !preferCurrent && totalMs - period >= first &&
             (error > tolerance || totalMs > center + tolerance);
