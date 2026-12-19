@@ -1037,6 +1037,29 @@ public:
         }
     }
 
+    TEST_METHOD(MenuRefillKeepsFullStockAcrossVariableDrawTime)
+    {
+        for(int extra : {0,1}) {
+            Meter meter;
+            for (int n=0;n<90;++n) {
+                const int64_t callback=100000+n*1000;
+                const int64_t screen=callback+6200+extra*1000;
+                const int64_t t=callback+4000+(n%2 ? 250 : 375);
+                auto i=Frame(t);
+                i.hz=60; i.source=n+1; i.settledReserve=4;
+                i.clock={1,t-20,60000,t-20,t-20};
+                i.capture=callback-232; i.callback=callback; i.dequeue=callback+4000;
+                auto e=Present(t,screen); e.mode=3;
+                Assert::IsTrue(meter.SubmitIntent(i));
+                meter.ObserveEvent(e); meter.Drain(60000);
+            }
+            const auto d=meter.LatestDelay();
+            Assert::IsTrue(d.stableSince && d.screen-d.stableSince>=60000);
+            Assert::IsFalse(d.needsReprime);
+            Assert::IsTrue(bool(d.offTargetSince && d.screen-d.offTargetSince>=60000)==bool(extra));
+        }
+    }
+
     TEST_METHOD(StableFullscreenReserveRequiresUninterruptedMatchedSources)
     {
         for (int change=0; change<=8; ++change) {

@@ -435,12 +435,23 @@ class Meter
             (next.screen - i.callback) * i.hz / frequency : -1.0;
         const bool filmReady = lead >= 1.5 && fromDequeue >= 2.0 && fromDequeue <= 3.0 &&
             delivery >= 0 && delivery <= 0.25;
-        if (!normal && !filmReady && !excess && !shortQueue && !lateFlip) return;
+        // At 60 Hz a perfectly aligned queue can have < 2.15 refreshes
+        // left at Present. Qualify the actual source instead of treating
+        // draw time as a lost slot. Leave unsupported and unpaired samples
+        // on the legacy bands, including their discontinuity protections.
+        const bool fast = timed && !film && RefillPhase::Supported(i.hz);
+        const double callbackAge = fast ? (next.screen-i.callback)*i.hz/frequency : 0;
+        const double transfer = next.totalMs/period-callbackAge;
+        const bool paired = fast && transfer>=0 && transfer<=0.35 &&
+            std::abs((i.dequeue-i.callback)*i.hz/frequency-i.settledReserve)<0.125 &&
+            callbackAge-i.settledReserve>=1.75 && callbackAge-i.settledReserve<=4.25 &&
+            lead>=1.5 && lead<=4.25;
+        if (!normal && !filmReady && !paired && !excess && !shortQueue && !lateFlip) return;
         // QueryFullscreenQueue requires a full second of continuous,
         // same-output observations before advancing an existing reset.
-        next.needsReprime = (!normal && !filmReady) || lateFlip;
+        next.needsReprime = (!normal && !filmReady && !paired) || lateFlip;
         next.reserve = i.settledReserve;
-        if ((normal || filmReady || lateFlip) && timed) {
+        if ((normal || filmReady || paired || lateFlip) && timed) {
             next.callbackToScreenMs = (next.screen - i.callback) * 1000.0 / frequency;
             next.callbackToDequeueMs = (i.dequeue - i.callback) * 1000.0 / frequency;
         }
