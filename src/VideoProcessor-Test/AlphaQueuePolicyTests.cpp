@@ -104,6 +104,12 @@ namespace Tests
         {
             using RefillPhase::Outside;
             Assert::IsTrue(Outside(258.98,125.695,3,23.976));
+            // Same Disney+ menu lock with a presentation-slot wait. All
+            // four sources remained buffered after dequeue in both runs.
+            Assert::IsTrue(Outside(122.256,72.325,4,59.941));
+            Assert::IsFalse(Outside(106.583,66.910,4,59.941));
+            Assert::IsFalse(Outside(122.256,84.0,4,59.941));
+            Assert::IsFalse(Outside(98.0,72.325,4,59.941));
             Assert::IsFalse(Outside(230.121,125.457,3,23.976));
             Assert::IsFalse(Outside(258.98,80,3,23.976));
             Assert::IsFalse(Outside(258.98,125.695,3,25));

@@ -33,10 +33,15 @@ namespace RefillPhase
     // edge avoids flipping a full refresh on timestamp quantization alone.
     inline bool Outside(double callbackMs, double dequeueMs, size_t reserve, double hz)
     {
-        if (!Supported(hz) || reserve < 2 || reserve > 16 || !(callbackMs > dequeueMs) ||
-            !(std::abs(dequeueMs*hz/1000.0-reserve) < 0.125)) return false;
+        if (!Supported(hz) || reserve < 2 || reserve > 16 || !(callbackMs > dequeueMs)) return false;
+        const double queued = dequeueMs*hz/1000.0 - reserve;
         const double lead = callbackMs*hz/1000.0 - (reserve+2);
-        return lead < MinimumLead-0.04 || lead > MinimumLead+1.04;
+        // A full FIFO can wait a fraction of a period for its presentation
+        // slot. This is part of end-to-end latency, not a different source.
+        // Require the actual reserve and stay within its capture interval.
+        // Late dequeues can only demonstrate excess, never a short queue.
+        if (!(queued > -0.125 && queued < 1.0)) return false;
+        return (queued < 0.125 && lead < MinimumLead-0.04) || lead > MinimumLead+1.04;
     }
 
     // A renderer reset may only spend time left in its original startup.
