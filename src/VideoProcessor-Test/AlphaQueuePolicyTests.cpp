@@ -205,7 +205,10 @@ namespace Tests
             Assert::IsFalse(Target(258,252,125.2,3,24,221).retry);
             Assert::IsTrue(Target(262,256,125.2,3,24,221).retry);
             Assert::IsFalse(Target(262,256,125.2,3,24,0).retry);
-            Assert::IsTrue(Target(274,268,125.2,3,24,2000).retry);
+            Assert::IsTrue(Target(274,268,125.2,3,24,0).retry);
+            Assert::IsTrue(Target(274,268,125.2,3,24,255).preferCurrent);
+            Assert::IsFalse(Target(274,268,140.0,3,24,255).preferCurrent);
+            Assert::IsTrue(Target(282,276,125.2,3,24,2000).retry);
         }
 
         TEST_METHOD(StartupExcessRequiresBothFifoAndPresentationEvidence)
@@ -213,6 +216,12 @@ namespace Tests
             using RefillPhase::StartupSurplus;
             const double hz=24000.0/1001;
             Assert::IsTrue(StartupSurplus(357.7,154.0,352.0,174.0,3,hz));
+            for (double dequeue : {155.906,156.593,164.954,165.560,158.440,158.843,167.399,167.739})
+                Assert::IsTrue(StartupSurplus(357.7,154.0,352.0,dequeue,3,hz));
+            Assert::IsFalse(StartupSurplus(350,154,344,156,3,hz));
+            Assert::IsFalse(StartupSurplus(357.7,154,352,149,3,hz));
+            Assert::IsTrue(StartupSurplus(357.682,143.0809,351.9111,167.3988,3,hz));
+            Assert::IsFalse(StartupSurplus(357.682,133,351.9111,167.3988,3,hz));
             Assert::IsFalse(StartupSurplus(357.7,154.0,352.0,125.3,3,hz));
             Assert::IsFalse(StartupSurplus(357.7,100.0,352.0,174.0,3,hz));
             Assert::IsFalse(StartupSurplus(357.7,154.0,0,0,3,hz));

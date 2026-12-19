@@ -26271,17 +26271,17 @@ bool LibplaceboVideoRenderer::QueryFullscreenQueue(double& totalMs, bool& reprim
         PrefillTargetLocked() != frame.reserve || m_frameQueue.size() < frame.reserve ||
         m_frameQueue.size() > frame.reserve + (surplus ? 3 : 1)) return false;
     totalMs = frame.totalMs;
-    // Never keep a full queue a refresh away from the schedule used by
-    // its own refill. Require a continuous second on this exact display.
+    // Require a continuous second on this exact display before treating
+    // a phase discrepancy as sustained.
     const bool outside = frame.offTargetSince && frame.screen-frame.offTargetSince>=frequency &&
         frame.phaseSince && frame.screen-frame.phaseSince>=frequency;
     if (!frame.needsReprime && frame.offTargetSince && !outside) return false;
     const auto target=RefillPhase::Target(totalMs,frame.callbackToScreenMs,
         frame.callbackToDequeueMs,frame.reserve,output.refreshHz,configured);
-    // A verified phase outside the native range or a genuinely short
-    // queue takes precedence over a profile preference. One noisy edge
-    // cannot overturn a healthy full queue.
-    reprime = frame.needsReprime || outside || (target.retry && frame.phaseSince &&
+    // A healthy full queue may already satisfy a manual preference.
+    // Surplus, a short queue and a confirmed hold always take precedence.
+    const bool keep = target.preferCurrent && !frame.heldAt;
+    reprime = frame.needsReprime || (outside && !keep) || (target.retry && frame.phaseSince &&
         frame.screen-frame.phaseSince >= frequency);
     guard.unlock();
     DebugLog::Log("VP delay target: generation=%llu source=%llu reserve=%zu refresh_hz=%.6f expected_ms=%.3f configured_ms=%d actual_ms=%.3f tolerance_ms=%.3f paired=%d reprime=%d auto_ms=%.3f surplus=%d",

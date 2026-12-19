@@ -48,7 +48,7 @@ namespace RefillPhase
     // same source. Only this matched three-slot path has a known transfer cost.
     struct DelayTarget {
         double center = 0, requested = 0, tolerance = 0, error = 0;
-        bool retry = false;
+        bool retry = false, preferCurrent = false;
         explicit operator bool() const { return center > 0; }
     };
 
@@ -75,9 +75,15 @@ namespace RefillPhase
         // A late display is recoverable only if the previous edge is
         // admissible and closer. An underfilled queue needs independent
         // reserve evidence, never just a positive delay preference.
-        const bool earlier = totalMs - period >= first &&
+        // A preference can retain a naturally occurring slightly later
+        // phase if it is already a match. Never add a buffer to meet it,
+        // forgive a missing reserve, or adopt a whole extra period.
+        const bool preferCurrent = expectedMs > 0 && requested > center &&
+            totalMs >= first && totalMs < center + period &&
+            std::abs(queued) <= 0.125 && std::abs(error) <= tolerance;
+        const bool earlier = !preferCurrent && totalMs - period >= first &&
             (error > tolerance || totalMs > center + tolerance);
-        return {center,requested,tolerance,error,earlier};
+        return {center,requested,tolerance,error,earlier,preferCurrent};
     }
 
     // A startup can carry surplus sources above the configured reserve.
@@ -88,8 +94,13 @@ namespace RefillPhase
     {
         if (!Target(total,callback,dequeue,reserve,hz,0)) return false;
         const double scale=hz/1000.0;
-        return hz < 30 && lead*scale >= 3.45 && lead*scale <= 5.0 &&
-            dequeue*scale-reserve >= 0.875 && callback*scale-reserve >= 4.0 &&
+        // At two or more excess refreshes the oldest source can alternate
+        // across the reserve boundary as the driver blocks in the draw.
+        // Require stronger capture age before accepting that narrower FIFO.
+        const bool deep = total*scale-reserve >= 5.5;
+        const double minimum = deep ? 0.60 : 0.875;
+        return hz < 30 && lead*scale >= (deep ? 3.25 : 3.45) && lead*scale <= 5.0 &&
+            dequeue*scale-reserve >= minimum && callback*scale-reserve >= 4.0 &&
             callback*scale-reserve <= 6.25 && callback-dequeue >= lead;
     }
 
