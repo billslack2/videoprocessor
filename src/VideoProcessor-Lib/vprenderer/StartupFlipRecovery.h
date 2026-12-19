@@ -30,6 +30,65 @@ public:
         bool eligible;
         double callbackAgeMs = 0; // capture callback to submission, independent of the observer
     };
+    // Read the actual output after warmup, independently of the earlier
+    // fullscreen prime. A stats reset is a boundary, not a delay reference.
+    class SettledQueue {
+        int64_t start=0, deadline=0, after=0;
+        Output bound{};
+        double rate=0, before=0;
+        uint64_t last=0, candidate=0;
+        bool done=false;
+    public:
+        bool Watching(int64_t ticket,int64_t now) const {
+            return ticket>0 && (ticket>start || (ticket==start && !done && now<deadline));
+        }
+        enum class Result { Waiting, Keep, Advance, Verified, Unverified };
+        Result Observe(int64_t ticket,const Submission& i,const Delay& f,
+                       const DisplayCountersV1& c,int preference) {
+            candidate=0;
+            if (!Watching(ticket,i.now) || i.frequency<=0 || i.now<ticket) return Result::Waiting;
+            if (ticket>start) {
+                *this={};
+                start=ticket;
+                deadline=start+30*i.frequency;
+            }
+            const auto& o=i.output;
+            if (!i.eligible || i.now>=deadline || i.now-start<2*i.frequency ||
+                !o.monitor || !o.chain || !o.generation || !o.epoch || i.slots!=3 ||
+                i.depth!=o.reserve || !PresentationConfig::MatchedCaptureRate(i.captureHz,i.displayHz) ||
+                !c.fresh || c.error || c.cutoff!=start || f.mode!=3 || !f.source ||
+                f.source>=i.source || f.source<=last || f.reserve!=o.reserve ||
+                !f.MatchesOutput(o.generation,o.epoch,o.revision,o.viewport,o.chain) ||
+                !f.Recent(i.now,i.frequency/2) || f.phaseSince<start || f.stableSince<start ||
+                f.screen-f.phaseSince<i.frequency || f.screen-f.stableSince<i.frequency ||
+                (after && (f.stableSince<after || !bound.Same(o) ||
+                    !PresentationConfig::MatchedSourceRate(rate,i.displayHz)))) return Result::Waiting;
+            const double period=1000./i.displayHz;
+            const auto t=RefillPhase::Target(f.totalMs,f.callbackToScreenMs,
+                f.callbackToDequeueMs,o.reserve,i.displayHz,preference);
+            if (!t || std::abs(f.callbackToDequeueMs/period-o.reserve)>=0.125) return Result::Waiting;
+            last=f.source;
+            if (after) {
+                done=true;
+                return std::abs((before-f.totalMs)/period-1)<=0.10 && std::abs(t.error)<=t.tolerance
+                    ? Result::Verified : Result::Unverified;
+            }
+            if (!t.retry && std::abs(t.error)<=t.tolerance) {
+                done=true;
+                return Result::Keep;
+            }
+            if (!t.retry || f.offTargetSince<start || f.screen-f.offTargetSince<i.frequency ||
+                std::abs(t.error-period)>t.tolerance || f.leadMs<2*period) return Result::Waiting;
+            candidate=i.source;
+            bound=o;
+            rate=i.displayHz;
+            before=f.totalMs;
+            return Result::Advance;
+        }
+        bool Ready(uint64_t source) const { return source && candidate==source && !after && !done; }
+        void Advanced(int64_t now) { after=now; candidate=0; }
+    };
+
     // First submitted source after input acquisition, a real surface
     // replacement/resize or an observed flip-mode change. An OSD reset,
     // queue edit, crop or same-size resize notification cannot re-arm it.

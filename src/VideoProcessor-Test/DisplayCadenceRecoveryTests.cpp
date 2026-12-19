@@ -1018,6 +1018,42 @@ namespace Tests
             c=b;
             Assert::IsTrue(b.InputSignalGeneration()==51 && c.InputSignalGeneration()==51);
         }
+        TEST_METHOD(SettledQueueRechecksAfterWarmupWithoutReplayingHistoricHolds)
+        {
+            using Check=Policy::SettledQueue;
+            using R=Check::Result;
+            for (int test=0;test<10;++test) {
+                Check v;
+                Policy::Submission i{{1,3,7,0,44,33,3},310,5000000,1000000,23.976,23.976,3,3,true};
+                Policy::Delay f{};
+                f.generation=1; f.epoch=3; f.revision=7; f.chain=44; f.source=300;
+                f.screen=4800000; f.phaseSince=f.stableSince=f.offTargetSince=3200000;
+                f.mode=3; f.reserve=3; f.leadMs=128;
+                f.totalMs=test==0?272.392:271.068;
+                f.callbackToScreenMs=f.totalMs-5.7; f.callbackToDequeueMs=125.45;
+                DisplayCountersV1 c{}; c.fresh=true; c.cutoff=2800000; c.held=test?1:0;
+                if(test==2) f.mode=4;
+                if(test==3) ++f.chain;
+                if(test==4) f.phaseSince=4200000;
+                if(test==5) --i.depth;
+                if(test==6) c.error=1;
+                if(test==7) f.offTargetSince=0;
+                if(test==8) {f.totalMs-=41.708; f.callbackToScreenMs-=41.708;}
+                const auto d=v.Observe(c.cutoff,i,f,c,0);
+                if(test>=2 && test<=8) {
+                    Assert::IsTrue(d==(test==8?R::Keep:R::Waiting) && !v.Ready(i.source));
+                    continue;
+                }
+                Assert::IsTrue(d==R::Advance && v.Ready(i.source));
+                v.Advanced(i.now);
+                Assert::IsFalse(v.Ready(i.source));
+                f.source+=48; i.source+=48; i.now+=2000000; f.screen+=2000000;
+                f.stableSince=5200000;
+                if(test!=9){f.totalMs-=41.708; f.callbackToScreenMs-=41.708;}
+                Assert::IsTrue(v.Observe(c.cutoff,i,f,c,0)==(test==9?R::Unverified:R::Verified));
+                Assert::IsFalse(v.Watching(c.cutoff,i.now));
+            }
+        }
         TEST_METHOD(EarlySignalReserveHandlesStartAndSameFormatReacquireWithoutScene)
         {
             for (double hz : {23.976,24.0,25.0,29.97,30.0,48.0,50.0,59.94,60.0,120.0}) {
