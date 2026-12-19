@@ -9297,10 +9297,11 @@ struct LibplaceboVideoRenderer::Impl
             const auto decision=settledQueue.Observe(live,submitted,frame,counts,activeSettings.delay.expectedMs);
             settledSubmission=decision==Check::Advance ? renderLoadSubmissionSerial : 0;
             if (decision!=Check::Waiting)
-                DebugLog::Log("VP settled queue: generation=%llu source=%llu observed=%llu delay_ms=%.3f action=%s",
+                DebugLog::Log("VP settled queue: generation=%llu source=%llu observed=%llu delay_ms=%.3f action=%s attempts=%u qpc=%lld",
                     record.generation,record.sourceSequence,frame.source,frame.totalMs,
                     decision==Check::Keep?"keep":decision==Check::Advance?"advance":
-                    decision==Check::Verified?"verified":"unverified");
+                    decision==Check::Verified?"verified":decision==Check::Stable?"stable":
+                    decision==Check::Limit?"limit":"unverified",settledQueue.Attempts(),submitted.now);
         }
         using Result = StartupFlipRecovery::Result;
         const auto status = startupFlip.Observe(ticket,submitted,frame,counts);
@@ -15269,6 +15270,7 @@ struct LibplaceboVideoRenderer::Impl
             const bool reserveEnabled = settleReserve.load(std::memory_order_acquire);
             correctionInput.enabled = sceneDetectionEnabled && analysisSource.IsValid() &&
                 !(startupFlip.Verifying() && startupFlip.Ticket() == liveStartCutoff.load()) &&
+                !(activeSettings.delay.startup && settledQueue.Watching(liveStartCutoff.load(),PerformanceCounterNow())) &&
                 reserveEnabled && flipQueue.Depth() == 3 &&
                 !temporalRenderer.Active() && !displayCadenceRecovery.Pending() &&
                 !displayCadenceRecovery.Fallback() && statePtr->displayMode && !statePtr->displayMode->IsInterlaced() &&
@@ -30501,6 +30503,7 @@ void LibplaceboVideoRenderer::RenderLoop()
                         const bool settledCheck = delayPolicy.startup &&
                             m_impl->settledSubmission==m_impl->renderLoadSubmissionSerial &&
                             m_impl->settledQueue.Ready(sourceSequence) &&
+                            m_impl->settledQueue.Watching(m_impl->liveStartCutoff.load(),nowQpc) &&
                             !retire && !sourceCheck && !earlyCheck && !transitionCheck && !m_transferStock &&
                             !m_reserveSettlement.remaining && !m_impl->startupFlip.Pending() &&
                             !m_impl->cadencePendingActionId && correctionDecision.action==AlphaCadenceAction::None &&

@@ -1058,7 +1058,29 @@ namespace Tests
                 f.stableSince=5200000;
                 if(test!=9){f.totalMs-=1000/i.displayHz; f.callbackToScreenMs-=1000/i.displayHz;}
                 Assert::IsTrue(v.Observe(c.cutoff,i,f,c,0)==(test==9?R::Unverified:R::Verified));
+                Assert::IsTrue(v.Watching(c.cutoff,i.now));
+                Assert::IsTrue(v.Attempts()==1);
+                if (test==9) {
+                    for(unsigned n=2;n<=4;++n) {
+                        i.now+=2000000; f.screen+=2000000; i.source+=48; f.source+=48;
+                        f.offTargetSince=f.stableSince=f.screen-1500000;
+                        const auto next=v.Observe(c.cutoff,i,f,c,0);
+                        if(n==4) { Assert::IsTrue(next==R::Limit); break; }
+                        Assert::IsTrue(next==R::Advance);
+                        v.Advanced(i.now);
+                        ++i.source; ++f.source;
+                        Assert::IsTrue(v.Observe(c.cutoff,i,f,c,0)==R::Waiting);
+                        i.now+=2000000; f.screen+=2000000; i.source+=48; f.source+=48;
+                        f.stableSince=f.screen-1500000;
+                        Assert::IsTrue(v.Observe(c.cutoff,i,f,c,0)==R::Unverified);
+                    }
+                    Assert::IsTrue(v.Attempts()==3);
+                } else {
+                    i.now+=10000000; f.screen+=10000000; i.source+=240; f.source+=240;
+                    Assert::IsTrue(v.Observe(c.cutoff,i,f,c,0)==R::Stable);
+                }
                 Assert::IsFalse(v.Watching(c.cutoff,i.now));
+                Assert::IsTrue(v.Watching(i.now,i.now));
             }
         }
         TEST_METHOD(EarlySignalReserveHandlesStartAndSameFormatReacquireWithoutScene)

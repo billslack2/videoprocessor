@@ -35,14 +35,16 @@ public:
     class SettledQueue {
         int64_t start=0, deadline=0, after=0;
         Output bound{};
-        double rate=0, before=0;
+        double rate=0, before=0, baseline=0;
+        unsigned attempts=0;
+        static constexpr unsigned MaxAttempts=3;
         uint64_t last=0, candidate=0;
         bool done=false;
     public:
         bool Watching(int64_t ticket,int64_t now) const {
             return ticket>0 && (ticket>start || (ticket==start && !done && now<deadline));
         }
-        enum class Result { Waiting, Keep, Advance, Verified, Unverified };
+        enum class Result { Waiting, Keep, Advance, Verified, Unverified, Stable, Limit };
         Result Observe(int64_t ticket,const Submission& i,const Delay& f,
                        const DisplayCountersV1& c,int preference) {
             candidate=0;
@@ -61,7 +63,7 @@ public:
                 !f.MatchesOutput(o.generation,o.epoch,o.revision,o.viewport,o.chain) ||
                 !f.Recent(i.now,i.frequency/2) || f.phaseSince<start || f.stableSince<start ||
                 f.screen-f.phaseSince<i.frequency || f.screen-f.stableSince<i.frequency ||
-                (after && (f.stableSince<after || !bound.Same(o) ||
+                (after && (f.stableSince<after || f.screen-after<i.frequency || !bound.Same(o) ||
                     !PresentationConfig::MatchedSourceRate(rate,i.displayHz)))) return Result::Waiting;
             const double period=1000./i.displayHz;
             const auto t=RefillPhase::Target(f.totalMs,f.callbackToScreenMs,
@@ -70,17 +72,41 @@ public:
             // consume the rest of this capture interval with the FIFO full.
             if (!t || f.callbackToDequeueMs/period-o.reserve>=1.0) return Result::Waiting;
             last=f.source;
+            const bool inRange=!t.retry && std::abs(t.error)<=t.tolerance;
+            // A confirmed extra refresh can land inside the tolerance at
+            // both ends. Only restore a previously observed safe phase.
+            if (baseline && (!bound.Same(o) || !PresentationConfig::MatchedSourceRate(rate,i.displayHz)))
+                baseline=0;
+            const bool slipped=baseline && !preference &&
+                std::abs((f.totalMs-baseline)/period-1)<=0.10 &&
+                f.totalMs-period>=t.center-0.5*period;
             if (after) {
-                done=true;
-                return std::abs((before-f.totalMs)/period-1)<=0.10 && std::abs(t.error)<=t.tolerance
-                    ? Result::Verified : Result::Unverified;
+                after=0;
+                if (inRange && !slipped && std::abs((before-f.totalMs)/period-1)<=0.10) {
+                    baseline=f.totalMs;
+                    return Result::Verified;
+                }
+                // Require another independent sample before a retry. Never
+                // move the original deadline or spend a retry on stale data.
+                return Result::Unverified;
             }
-            if (!t.retry && std::abs(t.error)<=t.tolerance) {
-                done=true;
-                return Result::Keep;
+            if (inRange && !slipped) {
+                const bool first=!baseline;
+                baseline=f.totalMs;
+                bound=o;
+                rate=i.displayHz;
+                if (f.screen-f.phaseSince>=10*i.frequency && f.screen-f.stableSince>=10*i.frequency) {
+                    done=true;
+                    return Result::Stable;
+                }
+                return first ? Result::Keep : Result::Waiting;
             }
-            if (!t.retry || f.offTargetSince<start || f.screen-f.offTargetSince<i.frequency ||
+            if ((!slipped && (!t.retry || f.offTargetSince<start || f.screen-f.offTargetSince<i.frequency)) ||
                 std::abs(t.error-period)>t.tolerance || f.leadMs<2*period) return Result::Waiting;
+            if (attempts>=MaxAttempts || deadline-i.now<2*i.frequency) {
+                done=true;
+                return Result::Limit;
+            }
             candidate=i.source;
             bound=o;
             rate=i.displayHz;
@@ -88,7 +114,13 @@ public:
             return Result::Advance;
         }
         bool Ready(uint64_t source) const { return source && candidate==source && !after && !done; }
-        void Advanced(int64_t now) { after=now; candidate=0; }
+        unsigned Attempts() const { return attempts; }
+        void Advanced(int64_t now) {
+            if (!candidate || done || after || now>=deadline) return;
+            ++attempts;
+            after=now;
+            candidate=0;
+        }
     };
 
     // First submitted source after input acquisition, a real surface
