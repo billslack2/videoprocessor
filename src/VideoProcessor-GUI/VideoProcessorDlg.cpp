@@ -9627,6 +9627,17 @@ void CVideoProcessorDlg::RenderStart()
 	}
 	m_preserveFullscreenHostForProfileRestart = false;
 	++m_rendererTargetRevision;
+	// On a cold start the OSD may not have sampled this output before
+	// the renderer switches modes. Read the actual fullscreen target while
+	// it is still in its original mode. Keep the last live rate on resync.
+	if (!m_activeRendererIsDirectShow && m_fullScreenVideoWindow &&
+		m_rendererTargetHwnd && m_rendererTargetHwnd == m_fullScreenVideoWindow->GetHWND() &&
+		(firstRendererConstruction || m_lastTargetRefreshRateHz <= 0))
+	{
+		m_lastTargetRefreshRateHz = GetActiveTargetRefreshRate(m_rendererTargetHwnd);
+		DebugLog::Log("VP fullscreen initial rate: generation=%u target=%p hz=%.6f",
+			rendererGeneration, m_rendererTargetHwnd, m_lastTargetRefreshRateHz);
+	}
 	DebugLog::Log(
 		"Renderer handoff audit: phase=successor-selected generation=%u "
 		"renderer=%S backend=%s target=%p target_revision=%llu "
