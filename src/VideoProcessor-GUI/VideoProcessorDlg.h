@@ -690,7 +690,7 @@ protected:
 	uint64_t m_fullscreenSettleRequest = 0;
 	uint64_t m_fullscreenSettleSignal = 0;
 	double m_fullscreenSettleHz = 0;
-	uint64_t m_fullscreenEarlyCheck = 0;
+	RendererResetCoordinator::FullscreenChecks m_fullscreenChecks;
 	bool m_alphaBackendHandoffPending = false;
 	// These are deterministic reset boundaries, not post-stall hypotheses.
 	// They are consumed only after the replacement/retarget is rendering so the

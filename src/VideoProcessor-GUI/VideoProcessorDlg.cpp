@@ -6654,7 +6654,7 @@ LRESULT CVideoProcessorDlg::OnMessageRendererStateChange(WPARAM wParam, LPARAM l
 			m_rendererFrameBaselineValid = false;
 		}
 		m_fullscreenSettleRequest = 0;
-		m_fullscreenEarlyCheck = 0;
+		m_fullscreenChecks = {};
 		m_osdPlaybackSession.Restart();
 		ResumeRendererIngress();
 		enableButtons = true;
@@ -6771,8 +6771,8 @@ LRESULT CVideoProcessorDlg::OnMessageRendererStateChange(WPARAM wParam, LPARAM l
 						AlphaFreshStartTransition::BackendHandoff ?
 						RendererResetReason::RendererSwitch :
 						RendererResetReason::RefreshTransition;
-				// Refresh, host, and renderer boundaries all wait for the queue's
-				// configured settle delay before the lightweight VP re-prime.
+				// The configured delay remains the fallback deadline. A standalone
+				// fullscreen request can run earlier with measured queue evidence.
 				const UINT delayMs = static_cast<UINT>(
 					m_queueResetDelaySeconds * 1000);
 				const RendererResetCoordinator::SubmissionReceipt resetReceipt =
@@ -6794,17 +6794,8 @@ LRESULT CVideoProcessorDlg::OnMessageRendererStateChange(WPARAM wParam, LPARAM l
 					m_fullscreenSettleRequest = resetReceipt.requestSequence;
 					m_fullscreenSettleSignal = m_captureDevice->InputSignalGeneration();
 					m_fullscreenSettleHz = checkRefresh ? currentRate : 0;
-					// One probe inside the existing warm-up. Leave the original
-					// deadline intact on ambiguity or absent display statistics.
-					if (delayMs > 2500) {
-						// On a switch to film the compositor can return to direct
-						// scanout after the first 30+ frames. Leave room for one
-						// second of continuous evidence before the single probe.
-						const bool film = checkRefresh && delayMs >= 4000 &&
-							(PresentationConfig::MatchedSourceRate(24000.0 / 1001, currentRate) ||
-							 PresentationConfig::MatchedSourceRate(24.0, currentRate));
-						m_fullscreenEarlyCheck = GetTickCount64() + (film ? 3500 : 2300);
-					}
+					if (resetReceipt.disposition == RendererResetCoordinator::SubmissionDisposition::Selected)
+						m_fullscreenChecks.Arm(GetTickCount64(), resetReceipt.selectedDeadlineTick);
 				}
 				if (resetAccepted)
 				{
@@ -10779,7 +10770,7 @@ void CVideoProcessorDlg::PumpRendererResetMailbox()
 #if defined(_WIN64)
 	double totalMs = 0;
 	bool reprime = false;
-	const auto queryQueue = [&](RendererResetReason reason) {
+	const auto queryQueue = [&](RendererResetReason reason, bool early) {
 		if (m_videoRenderer && m_rendererState == RendererState::RENDERSTATE_RENDERING &&
 			!m_activeRendererIsDirectShow && !m_rendererResetTransitionActive &&
 			!m_rendererRetirementPending && !m_fullscreenRetargetPending &&
@@ -10794,19 +10785,21 @@ void CVideoProcessorDlg::PumpRendererResetMailbox()
 			m_fullScreenVideoWindow && m_rendererTargetHwnd == m_fullScreenVideoWindow->GetHWND())
 		{
 			const auto* vp = dynamic_cast<const LibplaceboPluginVideoRenderer*>(m_videoRenderer.get());
+			// Poll only the passive snapshot until it can change the decision.
+			// Querying Windows display paths on every timer wake is expensive.
+			if (!vp || !vp->QueryFullscreenQueue(totalMs, reprime) || (early && !reprime))
+				return false;
 			const auto& input = m_captureDeviceVideoState->displayMode;
-			const bool outputReady = reason == RendererResetReason::HostTransition ||
+			return reason == RendererResetReason::HostTransition ||
 				(input && PresentationConfig::SameCaptureMode(input->RefreshRateHz(),
 					GetActiveTargetRefreshRate(m_rendererTargetHwnd), m_fullscreenSettleHz));
-			return vp && outputReady && vp->QueryFullscreenQueue(totalMs, reprime);
 		}
 		return false;
 	};
-	if (m_fullscreenEarlyCheck && now >= m_fullscreenEarlyCheck) {
-		m_fullscreenEarlyCheck = 0;
+	if (m_fullscreenChecks.Take(now)) {
 		const auto reason = m_fullscreenSettleHz > 0 ?
 			RendererResetReason::RefreshTransition : RendererResetReason::HostTransition;
-		if (queryQueue(reason) && reprime)
+		if (queryQueue(reason, true))
 			earlyFullscreenSequence = m_fullscreenSettleRequest;
 	}
 #endif
@@ -10833,14 +10826,17 @@ void CVideoProcessorDlg::PumpRendererResetMailbox()
 
 #if defined(_WIN64)
 		if (selected.request.sequence == m_fullscreenSettleRequest) {
-			m_fullscreenEarlyCheck = 0;
+			const unsigned probes = m_fullscreenChecks.Count();
+			m_fullscreenChecks = {};
 			const bool early = selected.request.deadlineTick > now;
+			DebugLog::Log("VP fullscreen checks: generation=%u request=%llu probes=%u elapsed_ms=%llu early=%d",
+				currentGeneration, selected.request.sequence, probes, now - selected.request.requestedTick, int(early));
 			if (early)
 				DebugLog::Log("VP fullscreen settle: generation=%u request=%llu action=early_reprime observed_ms=%.3f refresh_hz=%.6f",
 					currentGeneration, selected.request.sequence, totalMs, m_fullscreenSettleHz);
 			if (!early && (selected.request.reason == RendererResetReason::HostTransition ||
 				selected.request.reason == RendererResetReason::RefreshTransition) &&
-				queryQueue(selected.request.reason) && !reprime &&
+				queryQueue(selected.request.reason, false) && !reprime &&
 				m_rendererResetCoordinator->ResolveHealthyFullscreen(selected))
 			{
 				DebugLog::Log("VP fullscreen settle: generation=%u request=%llu action=keep_queue observed_ms=%.3f refresh_hz=%.6f",
@@ -10969,10 +10965,10 @@ void CVideoProcessorDlg::PumpRendererResetMailbox()
 		uint64_t delay =
 			diagnostics.pendingDeadlineTick > now ?
 			diagnostics.pendingDeadlineTick - now : 1;
-		if (m_fullscreenEarlyCheck > now &&
+		if (m_fullscreenChecks.Next() > now &&
 			(diagnostics.pendingReason == RendererResetReason::RefreshTransition ||
 			 diagnostics.pendingReason == RendererResetReason::HostTransition))
-			delay = std::min<uint64_t>(delay, m_fullscreenEarlyCheck - now);
+			delay = std::min<uint64_t>(delay, m_fullscreenChecks.Next() - now);
 		SetTimer(
 			RENDERER_RESET_MAILBOX_TIMER_ID,
 			static_cast<UINT>(std::min<uint64_t>(

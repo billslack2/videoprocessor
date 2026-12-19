@@ -296,6 +296,65 @@ namespace Tests
 				Action::RetainFailedShutdown);
 		}
 
+		TEST_METHOD(FullscreenChecksAreBoundedByDeadlineAndCount)
+		{
+			RendererResetCoordinator::FullscreenChecks checks;
+			for (uint64_t delay : {0ull, 500ull, 1000ull, 1001ull, 2000ull, 5000ull, 60000ull}) {
+				checks.Arm(100, 100+delay);
+				unsigned hits = 0;
+				for (uint64_t t=100; t<=101+delay; ++t) {
+					if (!checks.Take(t)) continue;
+					Assert::IsTrue(t == 1100 + hits * 100 && t < 100+delay);
+					Assert::IsFalse(checks.Take(t));
+					++hits;
+				}
+				Assert::IsTrue(hits == (delay <= 1000 ? 0u : delay == 1001 ? 1u : delay == 2000 ? 10u : 40u));
+				Assert::IsTrue(checks.Next() == 0 && checks.Count() == hits);
+			}
+		}
+
+		TEST_METHOD(FullscreenChecksNeverCatchUpLateTimersOrReuseOldSignal)
+		{
+			RendererResetCoordinator::FullscreenChecks checks;
+			checks.Arm(500,5500);
+			Assert::IsTrue(checks.Take(3286));
+			Assert::IsTrue(checks.Next()==3386);
+			Assert::IsFalse(checks.Take(3287));
+			checks.Arm(3300,8300);
+			Assert::IsTrue(checks.Count()==0 && checks.Next()==4300);
+			Assert::IsFalse(checks.Take(3386));
+			Assert::IsFalse(checks.Take(8300));
+			Assert::IsTrue(checks.Next()==0);
+			checks.Arm(UINT64_MAX-500, UINT64_MAX);
+			Assert::IsTrue(checks.Next()==0);
+		}
+
+		TEST_METHOD(FullscreenChecksCanRetryMissingEvidenceButConsumeOnlyOneReset)
+		{
+			for (const unsigned ready : {1u, 12u, 29u, 40u, 41u}) {
+				FakeResetClock clock;
+				RendererResetCoordinator coordinator([](){return true;},[&clock](){return clock.Now();});
+				coordinator.Bind(18);
+				coordinator.GetIngressState()->OpenAdmission();
+				const auto receipt=coordinator.RequestUiWithReceipt(RendererResetReason::RefreshTransition,
+					RendererResetScope::LiveQueue,5000);
+				RendererResetCoordinator::FullscreenChecks checks;
+				checks.Arm(clock.Now(),receipt.selectedDeadlineTick);
+				RendererResetCoordinator::SelectedReset selected;
+				unsigned selectedCount=0;
+				for (unsigned elapsed=0; elapsed<=6000; elapsed+=100) {
+					const auto now=clock.Now()+elapsed;
+					const auto token=checks.Take(now) && checks.Count()>=ready ? receipt.requestSequence : 0;
+					if (!coordinator.DrainReady(now,selected,token)) continue;
+					Assert::IsTrue(++selectedCount==1 && elapsed==1000+(ready-1)*100);
+					Assert::IsTrue(selected.request.sequence==receipt.requestSequence);
+					checks={};
+					Assert::IsTrue(coordinator.ResolveHealthyFullscreen(selected));
+				}
+				Assert::IsTrue(selectedCount==1 && !coordinator.GetDiagnostics().hasPending);
+			}
+		}
+
 		TEST_METHOD(EarlyFullscreenReprimeCannotAdvanceAnotherOrCoalescedRequest)
 		{
 			for (int scenario=0; scenario<5; ++scenario) {
@@ -311,8 +370,8 @@ namespace Tests
 					RendererResetReason::QueuePressure,RendererResetScope::LiveQueue,5000));
 				RendererResetCoordinator::SelectedReset selected;
 				const auto token=receipt.requestSequence;
-				Assert::IsFalse(coordinator.DrainReady(clock.Now()+1999,selected,token));
-				Assert::IsTrue(coordinator.DrainReady(clock.Now()+2300,selected,
+				Assert::IsFalse(coordinator.DrainReady(clock.Now()+999,selected,token));
+				Assert::IsTrue(coordinator.DrainReady(clock.Now()+1000,selected,
 					scenario==3 ? token+1 : token)==(scenario<2));
 				if (scenario>=2) Assert::IsTrue(coordinator.DrainReady(clock.Now()+5000,selected));
 			}
