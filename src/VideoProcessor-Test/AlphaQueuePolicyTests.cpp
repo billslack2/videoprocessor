@@ -3,6 +3,7 @@
 
 #include <vprenderer/AlphaQueuePolicy.h>
 #include <vprenderer/RefillPhase.h>
+#include <vprenderer/PassiveDisplayStatistics.h>
 #include <vprenderer/PlaybackPreparation.h>
 #include <PresentationRates.h>
 #include <vprenderer/DxgiFlipQueue.h>
@@ -79,6 +80,22 @@ namespace Tests
             Assert::IsFalse(bool(RefillPhase::Schedule(c,10000000,10200000)));
             c.screen=9000000;
             Assert::IsFalse(bool(RefillPhase::Schedule(c,10000000,10400000)));
+            // The real observer can publish a batch 300 ms behind the
+            // renderer. Bind it at the new queue, still within 500 ms.
+            PassiveDisplayStatistics::DisplayDelay d{};
+            d.generation=1; d.epoch=3; d.revision=4; d.viewport=4; d.chain=7;
+            d.mode=3; d.phaseSince=8000000; d.screen=9678000;
+            c.screen=0; c.frequency=0;
+            const auto bind=[&] {return RefillPhase::Bind(c,d,2400000,10400000,3,7);};
+            ++d.viewport; Assert::IsFalse(bind()); --d.viewport;
+            ++d.generation; Assert::IsFalse(bind()); --d.generation;
+            ++d.revision; Assert::IsFalse(bind()); --d.revision;
+            ++d.chain; Assert::IsFalse(bind()); --d.chain;
+            ++d.epoch; Assert::IsFalse(bind()); --d.epoch;
+            ++d.mode; Assert::IsFalse(bind()); --d.mode;
+            d.phaseSince=9600000; Assert::IsFalse(bind()); d.phaseSince=8000000;
+            d.screen=9199999; Assert::IsFalse(bind()); d.screen=9678000;
+            Assert::IsTrue(bind() && bool(RefillPhase::Schedule(c,10000000,10400000)));
             c.screen=10400001;
             Assert::IsFalse(bool(RefillPhase::Schedule(c,10000000,10400000)));
         }

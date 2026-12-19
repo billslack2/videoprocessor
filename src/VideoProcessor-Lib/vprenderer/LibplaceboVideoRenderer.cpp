@@ -4880,7 +4880,11 @@ struct LibplaceboVideoRenderer::Impl
     // Owned by the source queue, including while the timer releases its lock.
     RefillPhase::Clock refillClock{};
     RefillPhase::Plan refillPlan{};
+    uint64_t refillEpoch = 0;
+    uintptr_t refillChain = 0;
     uint64_t refillHead = 0;
+    enum class RefillResult { Unavailable, Pending, Observer, Output, Stock, Ordinary, Timer, Released };
+    RefillResult refillResult = RefillResult::Unavailable;
     StartupFlipRecovery startupFlip; // render thread only
     StartupFlipRecovery::EarlyReserve earlyReserve; // render thread only
     FlipTransitionRecovery flipTransition;
@@ -29164,6 +29168,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 		double cadenceDeadlineSeconds = 0.0;
 		bool prefillReleased = false;
         bool freshStart = false, liveReprime = false;
+        int refillResult = 0;
         bool refillPhaseUsed = false;
         double refillTargetMs = 0, refillClockMs = 0;
         size_t startupRetired = 0;
@@ -29224,7 +29229,10 @@ void LibplaceboVideoRenderer::RenderLoop()
                 TryEarlyHdr(previewLock,earlyHdrMs,earlyHdrCpuMs,earlyHdrIdleMs,acquired);
             if (!alreadyReady && delayPolicy.startup) {
                 m_queueChanged.wait(previewLock, [this]() {
-                    return m_stopRequested || CanDequeueLocked() || RefillReadyLocked();
+                    return m_stopRequested || CanDequeueLocked() ||
+                        (m_startupPrefillPending && m_reprimeLiveOutput && m_impl->refillClock.generation &&
+                         m_frameQueue.size()==PrefillTargetLocked()+2 &&
+                         (!m_impl->formatter || m_frameQueue.front().converted));
                 });
                 if (!m_stopRequested && !CanDequeueLocked()) WaitForRefillLocked(previewLock);
             }
@@ -29535,6 +29543,7 @@ void LibplaceboVideoRenderer::RenderLoop()
                     const auto& plan = m_impl->refillPlan;
                     const auto now = PerformanceCounterNow();
                     const double scale = clock.frequency ? 1000.0 / clock.frequency : 0;
+                    refillResult = static_cast<int>(m_impl->refillResult);
                     refillPhaseUsed = m_impl->refillHead && RefillReadyLocked();
                     refillTargetMs = plan ? (plan.target-now)*scale : 0;
                     refillClockMs = clock.screen ? (now-clock.screen)*scale : 0;
@@ -29763,14 +29772,14 @@ void LibplaceboVideoRenderer::RenderLoop()
 		if (prefillReleased)
 		{
 			DebugLog::Log(
-				"Alpha queue startup prefill released: generation=%llu depth=%zu target=%zu source_target=%zu verified_flip_depth=%u fresh_start=%d source=%llu callback_age_ms=%.3f startup_retired=%zu prior_age_ms=%.3f live_reprime=%d phase_release=%d clock_ms=%.3f target_in_ms=%.3f",
+				"Alpha queue startup prefill released: generation=%llu depth=%zu target=%zu source_target=%zu verified_flip_depth=%u fresh_start=%d source=%llu callback_age_ms=%.3f startup_retired=%zu prior_age_ms=%.3f live_reprime=%d phase_release=%d clock_ms=%.3f target_in_ms=%.3f phase_step=%d",
 				static_cast<unsigned long long>(frameGeneration),
 				prefillDepth,
 				prefillTarget, desiredQueueDepth, m_impl->flipQueue.Depth(),
                 int(freshStart), sourceSequence, startupSelectedMs,
                 startupGeneration == frameGeneration ? startupRetired : size_t(0),
                 startupGeneration == frameGeneration ? startupOldestMs : -1.0, int(liveReprime),
-                int(refillPhaseUsed), refillClockMs, refillTargetMs);
+                int(refillPhaseUsed), refillClockMs, refillTargetMs, refillResult);
 		}
 		if (depthSummaryReady)
 		{
@@ -31069,25 +31078,21 @@ void LibplaceboVideoRenderer::BeginQueueGeneration(
 	bool clearStopRequest, bool liveReset)
 {
     RefillPhase::Clock clock{};
+    uint64_t epoch = 0;
+    uintptr_t chain = 0;
     if (liveReset && m_impl && !m_embeddedPreview && m_impl->settleReserve.load()) {
-        // RequestPresentationStateReset advanced the revision exactly once.
-        // Only bridge the same fullscreen output, using a fresh measured
-        // clock. The observer already checked the actual VidPN source.
-        PassiveDisplayStatistics::DisplayDelay frame{};
-        DisplayCountersV1 counts{};
-        int64_t frequency=0;
-        if (m_impl->displayObserver.TrySample(frame,counts,frequency) && counts.fresh && !counts.error &&
-            frequency>0 && frame.mode==3 && frame.phaseSince>0 &&
-            frame.screen-frame.phaseSince>=frequency/2 &&
-            frame.Recent(PerformanceCounterNow(),frequency/4)) {
-            std::unique_lock<std::mutex> guard(m_impl->osdDelayMutex,std::try_to_lock);
-            if (guard) {
-                const auto& out=m_impl->osdDelayEstimate;
-                if (frame.MatchesOutput(out.generation,out.outputEpoch,out.outputRevision,out.viewport,out.chain) &&
-                    out.monitor && out.monitor==reinterpret_cast<uintptr_t>(MonitorFromWindow(m_videoHwnd,MONITOR_DEFAULTTONULL)) &&
-                    RefillPhase::Supported(out.refreshHz))
-                    clock={frame.screen,frequency,out.refreshHz,frame.generation+1,frame.revision+1,
-                        frame.viewport,m_impl->latestSettledReserve};
+        // Snapshot only the identity here. The observer publishes in batches,
+        // so sample the last flips of this output once the new stock arrives.
+        const auto monitor = reinterpret_cast<uintptr_t>(MonitorFromWindow(m_videoHwnd,MONITOR_DEFAULTTONULL));
+        std::unique_lock<std::mutex> guard(m_impl->osdDelayMutex,std::try_to_lock);
+        if (guard) {
+            const auto& out = m_impl->osdDelayEstimate;
+            if (monitor && out.monitor==monitor && out.chain && RefillPhase::Supported(out.refreshHz)) {
+                epoch = out.outputEpoch;
+                chain = out.chain;
+                // RequestPresentationStateReset advanced the revision once.
+                clock={0,0,out.refreshHz,out.generation+1,out.outputRevision+1,
+                    out.viewport,m_impl->latestSettledReserve};
             }
         }
     }
@@ -31114,8 +31119,12 @@ void LibplaceboVideoRenderer::BeginQueueGeneration(
         if (m_impl) {
             m_impl->refillClock = m_reprimeLiveOutput && clock.generation==m_queueGeneration
                 ? clock : RefillPhase::Clock{};
+            m_impl->refillEpoch = epoch;
+            m_impl->refillChain = chain;
             m_impl->refillPlan = {};
             m_impl->refillHead = 0;
+            m_impl->refillResult = m_impl->refillClock.generation ?
+                Impl::RefillResult::Pending : Impl::RefillResult::Unavailable;
         }
 		m_transferStock = 0;
 		m_reserveSettlement = {};
@@ -31258,21 +31267,34 @@ bool LibplaceboVideoRenderer::RefillReadyLocked() const
 
 void LibplaceboVideoRenderer::WaitForRefillLocked(std::unique_lock<std::mutex>& lock)
 {
-    if (!RefillReadyLocked()) return;
-    const auto clock = m_impl->refillClock;
-    const auto source = m_frameQueue.front().sourceSequence;
+    auto& clock = m_impl->refillClock;
+    auto& result = m_impl->refillResult;
+    result = Impl::RefillResult::Observer;
+    PassiveDisplayStatistics::DisplayDelay last{};
+    DisplayCountersV1 counts{};
+    int64_t frequency = 0;
+    if (!m_impl->displayObserver.TrySample(last,counts,frequency) || !counts.fresh || counts.error) return;
     const auto now = PerformanceCounterNow();
+    result = Impl::RefillResult::Output;
+    if (!RefillPhase::Bind(clock,last,frequency,now,m_impl->refillEpoch,m_impl->refillChain)) return;
+    result = Impl::RefillResult::Stock;
+    if (!RefillReadyLocked()) return;
+    result = Impl::RefillResult::Ordinary;
+    const auto source = m_frameQueue.front().sourceSequence;
     const auto plan = RefillPhase::Schedule(clock,m_frameQueue.front().callbackQpc,now);
     if (!plan) return;
     // Only replace the tail of the ordinary wait for full stock. Stop,
     // reset, format changes or the final capture immediately win the race.
+    const auto generation = clock.generation;
     const auto changed = [&] {
-        return clock.generation!=m_queueGeneration || !RefillReadyLocked() ||
+        return generation!=m_queueGeneration || !RefillReadyLocked() ||
             m_frameQueue.front().sourceSequence!=source;
     };
+    result = Impl::RefillResult::Timer;
     if (plan.release>now && m_queueChanged.WaitForDeadline(lock,
         (plan.release-now)*1000.0/clock.frequency,changed)!=FrameQueueSignal::Wake::Deadline) return;
     if (changed()) return;
+    result = Impl::RefillResult::Released;
     m_impl->refillHead = source;
     m_impl->refillPlan = plan;
 }

@@ -27,6 +27,21 @@ namespace RefillPhase
                MatchedSourceRate(60000.0/1001, hz) || MatchedSourceRate(60, hz);
     }
 
+    // The old pending flips can reach the observer after reset. They can
+    // supply phase only for the immediately following queue on that output.
+    template<class Delay>
+    inline bool Bind(Clock& clock, const Delay& last, int64_t frequency, int64_t now,
+                     uint64_t epoch, uintptr_t chain)
+    {
+        if (!clock.generation || !clock.revision || !chain || frequency <= 0 ||
+            !last.MatchesOutput(clock.generation-1,epoch,clock.revision-1,clock.viewport,chain) ||
+            last.mode != 3 || last.phaseSince <= 0 || last.screen-last.phaseSince < frequency/2 ||
+            !last.Recent(now,frequency/2)) return false;
+        clock.screen = last.screen;
+        clock.frequency = frequency;
+        return true;
+    }
+
     // The normal stock is reserve + three. With reserve + two available,
     // use the unused part of the existing last capture interval for work.
     // Target the first refresh at least 1/8 period beyond normal release.
