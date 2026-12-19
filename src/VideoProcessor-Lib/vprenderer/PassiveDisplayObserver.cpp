@@ -92,6 +92,7 @@ struct PassiveDisplayObserver::State {
     PassiveDisplayStatistics::DisplayDelay publishedDelay{}, loggedDelay{};
     int64_t frequency = 0;
     uint64_t lastStatusTick = 0;
+    uint64_t lastClockLog = 0, lastRejected = 0;
     uint64_t eventsLost = 0, buffersLost = 0, overflows = 0;
     uint32_t error = ERROR_NOT_READY;
     bool hello = false, haveHealth = false;
@@ -101,6 +102,14 @@ struct PassiveDisplayObserver::State {
         const auto now = GetTickCount64();
         next.fresh = running && hello && haveHealth && !error && lastStatusTick &&
             now >= lastStatusTick && now - lastStatusTick <= 2000;
+        const auto& rejected = meter.RejectedClock();
+        if (rejected.count != lastRejected && (!lastClockLog || now - lastClockLog >= 1000)) {
+            DebugLog::Log("VP screen clock rejected: count=%llu generation=%llu source=%llu expected=%u received=%u reason=%s interval_ms=%.3f target_hz=%.6f",
+                rejected.count, rejected.generation, rejected.source, rejected.expected, rejected.received,
+                rejected.reason, rejected.intervalMs, rejected.hz);
+            lastClockLog = now;
+            lastRejected = rejected.count;
+        }
         auto delay = meter.LatestDelay();
         const auto headroom = meter.Headroom();
         const auto current = ObserverQpc();
@@ -130,7 +139,7 @@ struct PassiveDisplayObserver::State {
         using PassiveDisplayProtocol::Kind;
         if(message.kind==Kind::Hello) {
             LARGE_INTEGER nativeHz{}; QueryPerformanceFrequency(&nativeHz);
-            if(hello || (message.version!=1 && message.version!=2 && message.version!=3) || message.frequency!=static_cast<uint64_t>(nativeHz.QuadPart)) return false;
+            if(hello || (message.version!=1 && message.version!=2 && message.version!=3 && message.version!=4) || message.frequency!=static_cast<uint64_t>(nativeHz.QuadPart)) return false;
             frequency=nativeHz.QuadPart; hello=true; error=ERROR_NOT_READY;
             return true;
         }
@@ -243,7 +252,7 @@ struct PassiveDisplayObserver::State {
         if(!parent.value) { error=GetLastError(); IdleUnavailable(); return; }
         const auto session=L"VPDisplay_"+std::to_wstring(GetCurrentProcessId())+L"_"+std::to_wstring(ObserverQpc());
         std::wstring command=L"\""+executable+L"\" --pid "+std::to_wstring(GetCurrentProcessId())+
-            L" --seconds 0 --packet-time 2 --parent-handle "+std::to_wstring(reinterpret_cast<uintptr_t>(parent.value))+
+            L" --seconds 0 --packet-time 3 --parent-handle "+std::to_wstring(reinterpret_cast<uintptr_t>(parent.value))+
             L" --stop-handle "+std::to_wstring(reinterpret_cast<uintptr_t>(childStop.value))+L" --session-name "+session;
         HANDLE inherited[]={inputRead.value,outputWrite.value,childStop.value,parent.value};
         SIZE_T attributeBytes=0;

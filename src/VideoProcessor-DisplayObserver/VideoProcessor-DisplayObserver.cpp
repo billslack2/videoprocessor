@@ -96,7 +96,7 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
     uint64_t parentPid = 0;
     if (!ReadIntegerOption(argc, argv, L"--pid", pid, 10, true) ||
         !ReadIntegerOption(argc, argv, L"--seconds", options.seconds, 10, true) ||
-        !ReadIntegerOption(argc, argv, L"--packet-time", options.packetTime, 10, false) || options.packetTime > 2 ||
+        !ReadIntegerOption(argc, argv, L"--packet-time", options.packetTime, 10, false) || options.packetTime > 3 ||
         !ReadIntegerOption(argc, argv, L"--parent-handle", parentHandleValue, 0, false) ||
         !ReadIntegerOption(argc, argv, L"--stop-handle", stopHandleValue, 0, false) ||
         !ReadIntegerOption(argc, argv, L"--parent-pid", parentPid, 10, false) ||
@@ -195,6 +195,7 @@ void EmitEvents(HANDLE stopEvent, PMTraceConsumer& consumer, const Options& opti
         const auto flags = (event->IsLost ? 1u : 0u) |
                            (event->PresentFailed ? 2u : 0u);
         if (!EmitLine(stopEvent,
+            options.packetTime == 3 ? "EVENT4 %u %u 0x%llX %llu %llu %u %u 0x%02X %llu %llu %llu %u\n" :
             options.packetTime == 2 ? "EVENT3 %u %u 0x%llX %llu %llu %u %u 0x%02X %llu %llu %llu\n" :
             options.packetTime ? "EVENT2 %u %u 0x%llX %llu %llu %u %u 0x%02X %llu\n"
                               : "EVENT %u %u 0x%llX %llu %llu %u %u 0x%02X\n",
@@ -207,7 +208,7 @@ void EmitEvents(HANDLE stopEvent, PMTraceConsumer& consumer, const Options& opti
             static_cast<unsigned>(event->PresentMode),
             flags, static_cast<unsigned long long>(event->PresentPacketEnd),
             static_cast<unsigned long long>(event->WaitBegin),
-            static_cast<unsigned long long>(event->WaitEnd)))
+            static_cast<unsigned long long>(event->WaitEnd), event->ScreenSourceId))
         {
             break;
         }
@@ -261,7 +262,7 @@ int wmain(int argc, wchar_t** argv)
     {
         std::fprintf(stderr,
             "usage: VideoProcessorDisplayObserver --pid N --seconds N "
-            "[--packet-time 0|1|2] [--parent-handle H --stop-handle H --session-name NAME]\n"
+            "[--packet-time 0|1|2|3] [--parent-handle H --stop-handle H --session-name NAME]\n"
             "       seconds=0 requires parent, stop, and session-name handles/options\n");
         return 2;
     }
@@ -304,7 +305,7 @@ int wmain(int argc, wchar_t** argv)
     }
 
     PMTraceConsumer consumer;
-    if (options.packetTime == 2) {
+    if (options.packetTime >= 2) {
         // One target and one ProcessTrace thread for the lifetime of this helper.
         static DisplayQueueWait waits;
         static const auto target = options.targetPid;

@@ -13,6 +13,7 @@ struct Message {
     uint64_t frequency=0, eventsLost=0, buffersLost=0, overflows=0, address=0, start=0, screen=0;
     bool lossKnown=true;
     uint64_t packetEnd=0, waitBegin=0, waitEnd=0;
+    uint32_t screenSourceId=UINT32_MAX; // zero is a real VidPN source
 };
 class Reader {
     const char* cursor;
@@ -61,7 +62,8 @@ inline bool Parse(const char* line, Message& out) {
     if(!size || size==256) return false;
     Message next;
     Reader hello(line), status(line), event(line), error(line);
-    const bool withWait=event.Word("EVENT3");
+    const bool withSource=event.Word("EVENT4");
+    const bool withWait=withSource || event.Word("EVENT3");
     const bool withPacket=withWait || event.Word("EVENT2");
     if(hello.Word("HELLO")) {
         next.kind=Kind::Hello;
@@ -78,6 +80,7 @@ inline bool Parse(const char* line, Message& out) {
             (withPacket && (!event.Number(next.packetEnd) || next.packetEnd>INT64_MAX)) ||
             (withWait && (!event.Number(next.waitBegin) || !event.Number(next.waitEnd) ||
                 next.waitBegin>next.waitEnd || next.waitEnd>next.start || (!next.waitBegin && next.waitEnd))) ||
+            (withSource && !event.Number(next.screenSourceId)) ||
             !event.End() || next.start>INT64_MAX ||
             next.screen>INT64_MAX || next.disposition>2) return false;
     } else if(error.Word("ERROR")) {

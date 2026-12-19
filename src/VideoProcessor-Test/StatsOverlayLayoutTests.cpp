@@ -355,6 +355,96 @@ public:
         return e;
     }
 
+    TEST_METHOD(ScreenClockProtocolDistinguishesZeroFromUnavailable)
+    {
+        using namespace PassiveDisplayProtocol;
+        Message e{};
+        Assert::IsTrue(Parse("EVENT4 4 45 0x7b 1192 1700 1 3 0x00 1205 1010 1100 0",e));
+        Assert::IsTrue(e.screenSourceId==0 && e.waitEnd==1100 && e.screen==1700);
+        Assert::IsTrue(Parse("EVENT3 4 45 0x7b 1192 1700 1 3 0x00 1205 1010 1100",e));
+        Assert::IsTrue(e.screenSourceId==UINT32_MAX);
+        for (const auto* bad : {"", "-1","4294967296","0 trailing"}) {
+            const std::string line=std::string("EVENT4 4 45 0x7b 1192 1700 1 3 0x00 1205 1010 1100 ")+bad;
+            Assert::IsFalse(Parse(line.c_str(),e));
+        }
+    }
+
+    struct ClockRun
+    {
+        Meter meter;
+        int64_t at=1000000;
+        uint64_t source=0, epoch=1;
+        void Step(int64_t interval, uint32_t eventId=1, uint32_t target=1, bool shared=true, double hz=24000.0/1001)
+        {
+            at+=interval;
+            const auto t=at-105000;
+            auto i=Frame(t);
+            i.source=++source; i.hz=hz; i.outputEpoch=epoch; i.settledReserve=3;
+            i.screenSourceId=target; i.requireSource=shared;
+            i.clock={1,t-20,1000000,t-20,t-20}; i.capture=t-143608;
+            i.callback=t-137878; i.dequeue=t-12334; i.slotWorkMs=10;
+            auto e=Present(t,at);
+            e.mode=3; e.screenSourceId=eventId; e.packetEnd=t+25;
+            Assert::IsTrue(meter.SubmitIntent(i));
+            meter.ObserveEvent(e);
+            meter.Drain(1000000);
+        }
+    };
+
+    TEST_METHOD(ScreenClockRejectsForeignEventsEvenAtIdenticalRates)
+    {
+        ClockRun c;
+        for (int n=0;n<40;++n) c.Step(41708);
+        Assert::IsTrue(c.meter.LatestDelay().stableSince>0 && c.meter.Headroom().samples>0);
+        for (int n=0;n<50;++n) {
+            c.Step(41708,0);
+            Assert::IsTrue(!c.meter.LatestDelay().screen && !c.meter.Headroom().samples);
+        }
+        Assert::IsTrue(c.meter.RejectedClock().count==50 && c.meter.Snapshot().held==0);
+        c.Step(41708,UINT32_MAX);
+        c.Step(41708,1,UINT32_MAX);
+        Assert::IsTrue(c.meter.RejectedClock().count==52 && !c.meter.LatestDelay().screen);
+        for(int n=0;n<3;++n) c.Step(41708);
+        Assert::IsTrue(!c.meter.LatestDelay().screen);
+        c.Step(41708);
+        Assert::IsTrue(c.meter.LatestDelay().screen==c.at && !c.meter.LatestDelay().stableSince);
+        for(int n=0;n<28;++n) c.Step(41708);
+        const auto d=c.meter.LatestDelay();
+        Assert::IsTrue(d.stableSince && d.screen-d.stableSince>=1000000 && !d.flipChange);
+    }
+
+    TEST_METHOD(ScreenClockRejectsAlternationAndPreservesRealHolds)
+    {
+        ClockRun c;
+        for(int n=0;n<40;++n) c.Step(41708);
+        c.Step(83417);
+        Assert::IsTrue(c.meter.Snapshot().held==1);
+        for (int n=0;n<60;++n) {
+            c.Step(n%2 ? 50041 : 33359);
+            Assert::IsTrue(!c.meter.LatestDelay().screen);
+        }
+        for (int n=0;n<60;++n) c.Step(n%2 ? 46230 : 37180);
+        Assert::IsTrue(!c.meter.LatestDelay().screen && c.meter.Snapshot().held==1);
+        Assert::IsTrue(!c.meter.Headroom().samples && c.meter.RejectedClock().count>=60);
+    }
+
+    TEST_METHOD(ScreenClockReacquiresAcrossOutputAndRateChanges)
+    {
+        ClockRun c;
+        for(int n=0;n<40;++n) c.Step(41708);
+        ++c.epoch;
+        c.Step(16683,1,0,true,60000.0/1001);
+        Assert::IsTrue(!c.meter.LatestDelay().screen);
+        for(int n=0;n<10;++n) c.Step(16683,0,0,true,60000.0/1001);
+        Assert::IsTrue(c.meter.LatestDelay().screen==c.at);
+        c.Step(41708,0,0);
+        Assert::IsTrue(!c.meter.LatestDelay().screen);
+        c.Step(41708,UINT32_MAX,0,false); // sole path, no DPC identity required
+        Assert::IsTrue(c.meter.LatestDelay().screen==c.at);
+        c.Step(41708,1,0,false);
+        Assert::IsTrue(!c.meter.LatestDelay().screen);
+    }
+
     TEST_METHOD(OnlyCompletedQueueWaitOnSameThreadAndContextIsAttributedOnce)
     {
         DisplayQueueWait q;

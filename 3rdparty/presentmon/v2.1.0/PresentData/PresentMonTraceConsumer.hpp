@@ -162,6 +162,8 @@ struct PresentEvent {
     uint64_t GPUDuration;       // QPC duration during which a frame's DMA packet was running on
                                 // ... any node (if mTrackGPUVideo==false) or non-video nodes (if mTrackGPUVideo==true)
     uint64_t GPUVideoDuration;  // QPC duration during which a frame's DMA packet was running on a video node (if mTrackGPUVideo==true)
+    // VP: provenance belongs to the DPC that actually supplied ScreenTime.
+    uint32_t ScreenSourceId = UINT32_MAX;
     uint64_t ScreenTime;        // QPC value when the present was displayed on screen
     uint64_t InputTime;         // Earliest QPC value when the keyboard/mouse was clicked and used by this frame
 
@@ -429,7 +431,7 @@ struct PMTraceConsumer
     void HandleDxgkQueueSubmit(EVENT_HEADER const& hdr, uint64_t hContext, uint32_t submitSequence, uint32_t packetType, bool isPresentPacket, bool isWin7);
     void HandleDxgkQueueComplete(uint64_t timestamp, uint64_t hContext, uint32_t submitSequence);
     void HandleDxgkMMIOFlip(uint64_t timestamp, uint32_t submitSequence, uint32_t flags);
-    void HandleDxgkSyncDPC(uint64_t timestamp, uint32_t submitSequence);
+    void HandleDxgkSyncDPC(uint64_t timestamp, uint32_t submitSequence, uint32_t sourceId = UINT32_MAX);
     void HandleDxgkPresentHistory(EVENT_HEADER const& hdr, uint64_t token, uint64_t tokenData, Microsoft_Windows_DxgKrnl::PresentModel presentModel);
     void HandleDxgkPresentHistoryInfo(EVENT_HEADER const& hdr, uint64_t token);
 

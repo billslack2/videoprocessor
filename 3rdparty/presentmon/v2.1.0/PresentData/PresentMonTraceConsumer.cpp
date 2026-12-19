@@ -424,6 +424,7 @@ void PMTraceConsumer::HandleDxgkQueueComplete(uint64_t timestamp, uint64_t hCont
                     pEvent->ReadyTime = timestamp;
                 }
 
+                pEvent->ScreenSourceId = UINT32_MAX;
                 pEvent->ScreenTime = timestamp;
                 pEvent->FinalState = PresentResult::Presented;
 
@@ -486,6 +487,7 @@ void PMTraceConsumer::HandleDxgkMMIOFlip(uint64_t timestamp, uint32_t submitSequ
 
         if (flags & (uint32_t) Microsoft_Windows_DxgKrnl::SetVidPnSourceAddressFlags::FlipImmediate) {
             pEvent->FinalState = PresentResult::Presented;
+            pEvent->ScreenSourceId = UINT32_MAX;
             pEvent->ScreenTime = timestamp;
             pEvent->SupportsTearing = true;
             if (pEvent->PresentMode == PresentMode::Hardware_Legacy_Flip) {
@@ -497,12 +499,13 @@ void PMTraceConsumer::HandleDxgkMMIOFlip(uint64_t timestamp, uint32_t submitSequ
 
 // The VSyncDPC/HSyncDPC contains a field telling us what flipped to screen.
 // This is the way to track completion of a fullscreen present.
-void PMTraceConsumer::HandleDxgkSyncDPC(uint64_t timestamp, uint32_t submitSequence)
+void PMTraceConsumer::HandleDxgkSyncDPC(uint64_t timestamp, uint32_t submitSequence, uint32_t sourceId)
 {
     auto pEvent = FindPresentBySubmitSequence(submitSequence);
     if (pEvent != nullptr) {
 
         VerboseTraceBeforeModifyingPresent(pEvent.get());
+        pEvent->ScreenSourceId = sourceId;
         pEvent->ScreenTime = timestamp;
         pEvent->FinalState = PresentResult::Presented;
 
@@ -549,6 +552,7 @@ void PMTraceConsumer::HandleDxgkPresentHistory(
 
     VerboseTraceBeforeModifyingPresent(presentEvent.get());
     presentEvent->ReadyTime = 0;
+    presentEvent->ScreenSourceId = UINT32_MAX;
     presentEvent->ScreenTime = 0;
     presentEvent->SupportsTearing = false;
     presentEvent->FinalState = PresentResult::Unknown;
@@ -804,6 +808,7 @@ void PMTraceConsumer::HandleDXGKEvent(EVENT_RECORD* pEventRecord)
                             present->FinalState = PresentResult::Presented;
 
                             if (FlipEntryStatusAfterFlip == (uint32_t) Microsoft_Windows_DxgKrnl::FlipEntryStatus::FlipWaitComplete) {
+                                present->ScreenSourceId = UINT32_MAX;
                                 present->ScreenTime = hdr.TimeStamp.QuadPart;
                             }
 
@@ -828,9 +833,12 @@ void PMTraceConsumer::HandleDXGKEvent(EVENT_RECORD* pEventRecord)
         // associated display is connected to integrated graphics.
         case Microsoft_Windows_DxgKrnl::VSyncDPC_Info::Id:
         {
-            auto FlipFenceId = mMetadata.GetEventData<uint64_t>(pEventRecord, L"FlipFenceId");
+            EventDataDesc desc[] = { { L"FlipFenceId" }, { L"VidPnSourceId" } };
+            mMetadata.GetEventData(pEventRecord, desc, _countof(desc), 1);
+            auto FlipFenceId = desc[0].GetData<uint64_t>();
             if (FlipFenceId != 0) {
-                HandleDxgkSyncDPC(hdr.TimeStamp.QuadPart, (uint32_t)(FlipFenceId >> 32u));
+                HandleDxgkSyncDPC(hdr.TimeStamp.QuadPart, (uint32_t)(FlipFenceId >> 32u),
+                    desc[1].size_ == sizeof(uint32_t) && desc[1].data_ ? desc[1].GetData<uint32_t>() : UINT32_MAX);
             }
             return;
         }
@@ -842,6 +850,7 @@ void PMTraceConsumer::HandleDXGKEvent(EVENT_RECORD* pEventRecord)
                 { L"ScannedPhysicalAddress" },
                 { L"FlipEntryCount" },
                 { L"FlipSubmitSequence" },
+                { L"VidPnSourceId" },
             };
 
             // Name changed from "ScannedPhysicalAddress" to "PresentIdOrPhysicalAddress"
@@ -850,7 +859,7 @@ void PMTraceConsumer::HandleDXGKEvent(EVENT_RECORD* pEventRecord)
                 desc[1].name_ = L"PresentIdOrPhysicalAddress";
             }
 
-            mMetadata.GetEventData(pEventRecord, desc, _countof(desc));
+            mMetadata.GetEventData(pEventRecord, desc, _countof(desc), 1);
             auto PlaneCount         = desc[0].GetData<uint32_t>();
             auto PlaneAddress       = desc[1].GetArray<uint64_t>(PlaneCount);
             auto FlipEntryCount     = desc[2].GetData<uint32_t>();
@@ -887,6 +896,8 @@ void PMTraceConsumer::HandleDXGKEvent(EVENT_RECORD* pEventRecord)
                             // overwrite it in that case.
                             if (pEvent->FinalState != PresentResult::Presented) {
                                 VerboseTraceBeforeModifyingPresent(pEvent.get());
+                                pEvent->ScreenSourceId = desc[4].size_ == sizeof(uint32_t) && desc[4].data_
+                                    ? desc[4].GetData<uint32_t>() : UINT32_MAX;
                                 pEvent->ScreenTime = hdr.TimeStamp.QuadPart;
                                 pEvent->FinalState = PresentResult::Presented;
                             }
@@ -1816,6 +1827,7 @@ void PMTraceConsumer::CompletePresent(std::shared_ptr<PresentEvent> const& p)
                 } else if (p2->FinalState != PresentResult::Discarded) {
                     VerboseTraceBeforeModifyingPresent(p2.get());
                     p2->FinalState = p->FinalState;
+                    p2->ScreenSourceId = p->ScreenSourceId;
                     p2->ScreenTime = p->ScreenTime;
                 }
 
@@ -2326,6 +2338,7 @@ void PMTraceConsumer::ApplyFlipFrameType(
     present->IsLost = true;
 
     VerboseTraceBeforeModifyingPresent(copy.get());
+    copy->ScreenSourceId = UINT32_MAX;
     copy->ScreenTime = timestamp;
     copy->FrameType = frameType;
     copy->FinalState = PresentResult::Presented;

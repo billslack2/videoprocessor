@@ -3489,9 +3489,10 @@ namespace
 	}
 
     SwapchainOutputProbe::FrameStatisticsScope ResolveStatisticsScope(
-        HWND window, IDXGISwapChain* chain, const DXGI_OUTPUT_DESC& output)
+        HWND window, IDXGISwapChain* chain, const DXGI_OUTPUT_DESC& output, uint32_t& screenSourceId)
     {
         using namespace SwapchainOutputProbe;
+        screenSourceId = UINT32_MAX;
         if (!output.Monitor || MonitorFromWindow(window, MONITOR_DEFAULTTONULL) != output.Monitor)
             return FrameStatisticsScope::Unknown;
 
@@ -3502,6 +3503,7 @@ namespace
         if (!QueryDisplayPath(output.DeviceName, paths, modes, pathCount, modeCount, match))
             return FrameStatisticsScope::Unknown;
 
+        screenSourceId = UniqueSourceId(paths.data(), pathCount, match);
         BOOL exclusive = FALSE;
         CComPtr<IDXGIOutput> exclusiveOutput;
         DXGI_OUTPUT_DESC exclusiveDesc{};
@@ -6285,6 +6287,7 @@ struct LibplaceboVideoRenderer::Impl
 	bool publishedSettingsAvailable = false;
 	HWND videoHwnd = nullptr;
     bool lastPresentUnverified = false;
+    uint32_t screenSourceId = UINT32_MAX;
     SwapchainOutputProbe::FrameStatisticsScope statisticsScope = SwapchainOutputProbe::FrameStatisticsScope::Unknown;
 	HMONITOR negotiatedMonitor = nullptr;
 	bool hasPresentedFrame = false;
@@ -8758,6 +8761,7 @@ struct LibplaceboVideoRenderer::Impl
 	}
 	void ConfigureSwapchainOutput(const char* trigger)
 	{
+        screenSourceId = UINT32_MAX;
         statisticsScope = SwapchainOutputProbe::FrameStatisticsScope::Unknown;
 		osdTelemetry.InvalidateOutput();
 		using namespace LibplaceboOutput;
@@ -8874,12 +8878,12 @@ struct LibplaceboVideoRenderer::Impl
 			DXGI_OUTPUT_DESC outputDesc{};
 			if (SUCCEEDED(output->GetDesc(&outputDesc)))
 			{
-                statisticsScope = ResolveStatisticsScope(videoHwnd, nativeSwapchain, outputDesc);
-                DebugLog::Log("VP frame statistics: target=%ls scope=%s", outputDesc.DeviceName,
+                statisticsScope = ResolveStatisticsScope(videoHwnd, nativeSwapchain, outputDesc, screenSourceId);
+                DebugLog::Log("VP frame statistics: target=%ls scope=%s vidpn_source=%u", outputDesc.DeviceName,
                     statisticsScope == SwapchainOutputProbe::FrameStatisticsScope::SoleTarget ? "sole-active-target" :
                     statisticsScope == SwapchainOutputProbe::FrameStatisticsScope::ExclusiveTarget ? "exclusive-target" :
                     statisticsScope == SwapchainOutputProbe::FrameStatisticsScope::SharedDesktop ? "shared-desktop-filtered" :
-                    "unverified-target");
+                    "unverified-target", screenSourceId);
 				negotiatedMonitor = outputDesc.Monitor;
 				negotiatedDisplayDeviceName = outputDesc.DeviceName;
 				DEVMODEW mode{};
@@ -23648,7 +23652,8 @@ releaseDriftBaseRetention =
             matchedCapture ? settledReserve : 0,
             record.temporalActive || matchedCapture ? slotWorkMs : -1.0,
             drawWorkMs, renderBudgetHz, drawBegin, drawEnd,
-            settledReserve ? record.callbackQpc : 0, settledReserve ? record.dequeueQpc : 0});
+            settledReserve ? record.callbackQpc : 0, settledReserve ? record.dequeueQpc : 0,
+            screenSourceId, !SwapchainOutputProbe::HasTargetStatistics(statisticsScope)});
         {
             // FinishPacing can move ReadyAt past the actual waitable wake.
             // Only an unmodified, successful wait can supply phase.

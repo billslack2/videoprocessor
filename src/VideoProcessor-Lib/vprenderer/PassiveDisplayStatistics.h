@@ -74,6 +74,16 @@ struct OutputIntent
     double drawWorkMs = -1, renderBudgetHz = 0; // active work before submission, for composed copies
     int64_t drawBegin = 0, drawEnd = 0;
     int64_t callback = 0, dequeue = 0;
+    uint32_t screenSourceId = UINT32_MAX;
+    bool requireSource = false; // shared or unresolved display path
+};
+
+struct ClockRejection
+{
+    uint64_t count = 0, generation = 0, source = 0;
+    uint32_t expected = UINT32_MAX, received = UINT32_MAX;
+    const char* reason = "";
+    double intervalMs = 0, hz = 0;
 };
 
 inline DisplayDelay MeasureDelay(const OutputIntent& i, int64_t screen, int64_t hz, uint32_t mode)
@@ -319,8 +329,65 @@ class Meter
             i.start <= static_cast<int64_t>(e.start) && static_cast<int64_t>(e.start) <= i.end;
     }
 
-    void Boundary() { screen = flipChange = 0; delay = {}; headroom.Clear(); }
+    ClockRejection rejected{};
+    int64_t candidate = 0;
+    unsigned cleanIntervals = 0;
+    void Boundary() {
+        screen = flipChange = candidate = 0;
+        cleanIntervals = 0;
+        delay = {};
+        headroom.Clear();
+    }
     void Gap() { ++totals.gaps; Boundary(); }
+
+    // Submit sequence and swapchain establish which frame this was, not
+    // which display supplied its timestamp. Do this before publishing any
+    // timing, including transient flip history and recovery evidence.
+    bool AcceptClock(const OutputIntent& i, const Event& e, int64_t frequency, bool sameDisplay)
+    {
+        const auto at = static_cast<int64_t>(e.screen);
+        const auto reject = [&](const char* why, double interval = 0.0) {
+            rejected = {rejected.count + 1, i.generation, i.source, i.screenSourceId,
+                e.screenSourceId, why, interval, i.hz};
+            Gap();
+            flipHistory = {};
+            return false;
+        };
+        if (i.requireSource && (i.screenSourceId == UINT32_MAX || e.screenSourceId == UINT32_MAX))
+            return reject("unverified_source");
+        if (i.screenSourceId != UINT32_MAX && e.screenSourceId != UINT32_MAX &&
+            i.screenSourceId != e.screenSourceId)
+            return reject("foreign_source");
+
+        // Keep deliberate rate conversion and single-output timestamps.
+        // They cannot establish a new shared-desktop clock.
+        if (!i.requireSource || !i.perRefresh) {
+            candidate = 0;
+            cleanIntervals = 0;
+            return true;
+        }
+        if (frequency <= 0 || !(i.hz >= 10 && i.hz <= 500)) return reject("invalid_clock");
+        if (!sameDisplay || !candidate || !PresentationConfig::MatchedSourceRate(previous.hz, i.hz)) {
+            Boundary();
+            flipHistory = {};
+        } else {
+            // 33/50 ms alternating timestamps average to film rate. Check
+            // each interval. Allow real integer holds, never round a foreign
+            // interval into a held refresh. No wall-clock submission timing.
+            const double periods = (at - candidate) * i.hz / frequency;
+            const double nearest = std::round(periods);
+            if (nearest < 1 || at - candidate > frequency / 4 ||
+                std::abs(periods - nearest) > 0.04)
+                return reject("off_cadence", (at - candidate) * 1000.0 / frequency);
+            if (cleanIntervals < 3) ++cleanIntervals;
+        }
+        candidate = at;
+        if (cleanIntervals == 3) return true;
+        // Reacquire on the observer only. Do not delay HDMI or reuse a
+        // previous delay when observations are missing.
+        previous = i;
+        return false;
+    }
 
     // Classify a fresh fullscreen queue without scheduling any frame.
     // Require agreement between presentation lead and source age before
@@ -377,7 +444,7 @@ class Meter
         const bool same = prior.stableSince && prior.reserve == next.reserve &&
             prior.needsReprime == next.needsReprime &&
             prior.source + 1 == next.source && next.screen > prior.screen &&
-            std::abs((next.screen - prior.screen) * i.hz / frequency - 1.0) <= 0.30 &&
+            std::abs((next.screen - prior.screen) * i.hz / frequency - 1.0) <= 0.04 &&
             std::abs(prior.stableTotalMs - next.totalMs) <= period * 0.30;
         next.stableSince = same ? prior.stableSince : next.screen;
         next.stableTotalMs = same ? prior.stableTotalMs : next.totalMs;
@@ -407,7 +474,9 @@ class Meter
         const auto at = static_cast<int64_t>(e.screen);
         const bool sameDisplay = i.swapchain == previous.swapchain &&
             i.threadId == previous.threadId && i.generation == previous.generation &&
-            i.outputEpoch == previous.outputEpoch;
+            i.outputEpoch == previous.outputEpoch && i.screenSourceId == previous.screenSourceId &&
+            i.requireSource == previous.requireSource;
+        if (!AcceptClock(i, e, frequency, sameDisplay)) return;
         const bool sameOutput = sameDisplay && i.viewport == previous.viewport;
         const bool sameStream = screen && sameOutput && i.revision == previous.revision && at > screen &&
             // The measured rate can move slightly between publications.
@@ -437,7 +506,7 @@ class Meter
             // Neither wall-clock submit gaps nor the clock-drift estimate
             // establish scanout. Reject a discontinuity or ambiguous phase.
             if (at > screen && at - screen <= frequency / 4 && nearest >= 1 &&
-                nearest <= 128 && std::abs(periods - nearest) <= 0.30 &&
+                nearest <= 128 && std::abs(periods - nearest) <= 0.04 &&
                 std::abs(i.hz - previous.hz) <= i.hz * 0.005) {
                 ++totals.intervals;
                 totals.held += static_cast<uint64_t>(nearest) - 1;
@@ -465,6 +534,12 @@ class Meter
         previous = i;
         screen = at;
         mode = e.mode;
+        // Gap() also separates modes and viewports. A qualified interval
+        // on the very same physical output still proves the clock.
+        if (i.perRefresh && i.requireSource) {
+            candidate = at;
+            cleanIntervals = 3;
+        }
     }
 
     void Pop() { head = (head + 1) % Capacity; --size; }
@@ -504,6 +579,7 @@ public:
     PresentationHeadroomV4 Headroom() const { return headroom.Snapshot(); }
     double LastDisplayWaitMs() const { return headroom.LastDisplayWaitMs(); }
     DisplayDelay LatestDelay() const { return delay; }
+    const ClockRejection& RejectedClock() const { return rejected; }
     void ReportGap()
     {
         ApplyReset();
