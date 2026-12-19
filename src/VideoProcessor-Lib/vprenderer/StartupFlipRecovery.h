@@ -11,28 +11,6 @@ class StartupFlipRecovery
 {
 public:
     using Delay = PassiveDisplayStatistics::DisplayDelay;
-    // Only a qualified high display lead can spend the third initial
-    // presentation slot. Never shorten a short-queue or cold-start refill.
-    static bool LateFilm(const Delay& f, double hz)
-    {
-        return f.needsReprime && f.mode == 3 && f.reserve == 3 &&
-            f.leadMs * hz > 3000.0 &&
-            (PresentationConfig::MatchedSourceRate(24000.0 / 1001, hz) ||
-             PresentationConfig::MatchedSourceRate(24.0, hz));
-    }
-    static size_t RefillStock(size_t normal, size_t reserve, size_t slots,
-        size_t preroll, size_t lookahead, double hz, bool late, bool protect)
-    {
-        // Preserve the full source reserve and two frames of startup stock.
-        // Subsequent submissions still require the normal reserve plus one.
-        if (late && protect && normal == 6 && reserve == 3 && slots == 3 &&
-            preroll <= reserve && lookahead <= reserve &&
-            (PresentationConfig::MatchedSourceRate(24000.0 / 1001, hz) ||
-             PresentationConfig::MatchedSourceRate(24.0, hz)))
-            return reserve + 2;
-        return normal;
-    }
-
     struct Output {
         uint64_t generation, epoch, revision, viewport;
         uintptr_t chain, monitor;

@@ -25304,16 +25304,9 @@ void LibplaceboVideoRenderer::ResetLiveQueue()
 	// queue state, so waiting for the GPU render/compile lock is unnecessary.
     // Caption/fill presentation state is invalidated. Only an exact first
     // new-packet native bar proof can revalidate native format continuity.
-    // Revalidate on the reset worker. No UI observation can outlive the
-    // source generation, and an unavailable snapshot keeps the full stock.
-    uint64_t lateFilmGeneration = 0;
-    double totalMs = 0;
-    bool reprime = false;
-    if (m_impl) {
-        QueryFullscreenQueue(totalMs, reprime, &lateFilmGeneration);
+	if (m_impl)
         m_impl->RequestPresentationStateReset(QueueNativeResetKind::QUEUE_ONLY);
-    }
-	BeginQueueGeneration("live queue reset", false, lateFilmGeneration);
+	BeginQueueGeneration("live queue reset");
 	m_sceneDetectorGeneration.fetch_add(1, std::memory_order_acq_rel);
 }
 
@@ -26198,7 +26191,7 @@ void LibplaceboVideoRenderer::SetRenderLoadDisplayRefreshRate(
 
 // Only queried during a standalone fullscreen reset. Never depend on a
 // warmup cutoff or an estimated OSD value. Busy/stale means ordinary reset.
-bool LibplaceboVideoRenderer::QueryFullscreenQueue(double& totalMs, bool& reprime, uint64_t* lateFilmGeneration) const
+bool LibplaceboVideoRenderer::QueryFullscreenQueue(double& totalMs, bool& reprime) const
 {
     if (!m_impl || m_embeddedPreview || !m_useFrameQueue) return false;
     PassiveDisplayStatistics::DisplayDelay frame{};
@@ -26232,8 +26225,6 @@ bool LibplaceboVideoRenderer::QueryFullscreenQueue(double& totalMs, bool& reprim
         m_frameQueue.size() > frame.reserve + 1) return false;
     totalMs = frame.totalMs;
     reprime = frame.needsReprime;
-    if (lateFilmGeneration)
-        *lateFilmGeneration = StartupFlipRecovery::LateFilm(frame, output.refreshHz) ? frame.generation : 0;
     guard.unlock();
     DebugLog::Log("VP fullscreen queue: generation=%llu source=%llu reserve=%zu refresh_hz=%.6f stable_ms=%.3f present_ms=%.3f total_ms=%.3f callback_dequeue_ms=%.3f dequeue_screen_ms=%.3f reprime=%d",
         frame.generation, frame.source, frame.reserve, output.refreshHz,
@@ -31047,15 +31038,13 @@ void LibplaceboVideoRenderer::ClearQueue(const char* reason)
 
 void LibplaceboVideoRenderer::BeginQueueGeneration(
 	const char* reason,
-	bool clearStopRequest,
-    uint64_t lateFilmGeneration)
+	bool clearStopRequest)
 {
 	uint64_t generation = 0;
 	size_t target = 0;
 	size_t capacity = 0;
 	{
 		std::lock_guard<std::mutex> guard(m_queueMutex);
-        m_advanceFilmRefill = lateFilmGeneration && lateFilmGeneration == m_queueGeneration;
 		ClearQueueLocked(reason);
 		m_presentationTimingValidUntilQpc = 0;
 		if (++m_queueGeneration == 0)
@@ -31224,9 +31213,7 @@ size_t LibplaceboVideoRenderer::QueueAdmissionDepthLocked(bool* freshStart) cons
         if (freshStart) *freshStart = true;
         return AlphaQueuePolicy::FreshStartStock(steady, m_reprimeLiveOutput);
     }
-    const auto stock = AlphaQueuePolicy::StartupStock(steady, m_sourcePreroll, slots, m_frameQueueMaxSize);
-    return StartupFlipRecovery::RefillStock(stock, steady, slots, m_sourcePreroll, future,
-        display, m_advanceFilmRefill && m_reprimeLiveOutput, protect);
+    return AlphaQueuePolicy::StartupStock(steady, m_sourcePreroll, slots, m_frameQueueMaxSize);
 }
 
 bool LibplaceboVideoRenderer::CanDequeueLocked() const

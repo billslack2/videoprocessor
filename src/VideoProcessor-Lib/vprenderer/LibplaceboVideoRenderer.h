@@ -145,7 +145,7 @@ public:
 	bool GetPlaybackCounters(PlaybackCountersV1& counts) const;
 	bool GetObservedVideoDelay(ObservedVideoDelayV1& delay, bool allowPendingMode = false,
         ObservedPresentationV2* presentation = nullptr) const;
-	bool QueryFullscreenQueue(double& totalMs, bool& reprime, uint64_t* lateFilmGeneration = nullptr) const;
+	bool QueryFullscreenQueue(double& totalMs, bool& reprime) const;
 	bool GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart = false,
         PresentationHeadroomV4* headroom = nullptr) const;
 	bool GetEstimatedPresentationDelay(double& leadMs, double& totalMs) const;
@@ -269,7 +269,7 @@ private:
 		uint64_t lookaheadPolicyGeneration,
 		uint64_t continuityGeneration, int64_t deadlineQpc, bool repeatSurplus);
 	void ClearQueue(const char* reason = "queue clear");
-	void BeginQueueGeneration(const char* reason, bool clearStopRequest = false, uint64_t lateFilmGeneration = 0);
+	void BeginQueueGeneration(const char* reason, bool clearStopRequest = false);
 	void ClearQueueLocked(const char* reason);
 	size_t PrefillTargetLocked() const;
 	size_t QueueAdmissionDepthLocked(bool* freshStart = nullptr) const;
@@ -328,7 +328,6 @@ private:
 #if defined(VP_SCENE_CORRECTION)
     uint64_t m_sceneCutReadySource = 0; // under m_queueMutex, never carried over a reset
 #endif
-    bool m_advanceFilmRefill = false; // qualified only for this queue generation
     bool m_reprimeLiveOutput = false; // sampled under m_queueMutex at generation start
 	int64_t m_queueDepthWindowStartNs = 0;
 	size_t m_queueDepthWindowMin = 0;
