@@ -1022,7 +1022,7 @@ namespace Tests
         {
             using Check=Policy::SettledQueue;
             using R=Check::Result;
-            for (int test=0;test<10;++test) {
+            for (int test=0;test<12;++test) {
                 Check v;
                 Policy::Submission i{{1,3,7,0,44,33,3},310,5000000,1000000,23.976,23.976,3,3,true};
                 Policy::Delay f{};
@@ -1039,8 +1039,15 @@ namespace Tests
                 if(test==6) c.error=1;
                 if(test==7) f.offTargetSince=0;
                 if(test==8) {f.totalMs-=41.708; f.callbackToScreenMs-=41.708;}
+                if(test>=10) {
+                    i.displayHz=i.captureHz=59.941;
+                    i.depth=i.output.reserve=f.reserve=4;
+                    f.totalMs=132.835; f.callbackToScreenMs=128.553;
+                    f.callbackToDequeueMs=test==10?78.681:83.5;
+                    f.leadMs=48.486;
+                }
                 const auto d=v.Observe(c.cutoff,i,f,c,0);
-                if(test>=2 && test<=8) {
+                if((test>=2 && test<=8) || test==11) {
                     Assert::IsTrue(d==(test==8?R::Keep:R::Waiting) && !v.Ready(i.source));
                     continue;
                 }
@@ -1049,7 +1056,7 @@ namespace Tests
                 Assert::IsFalse(v.Ready(i.source));
                 f.source+=48; i.source+=48; i.now+=2000000; f.screen+=2000000;
                 f.stableSince=5200000;
-                if(test!=9){f.totalMs-=41.708; f.callbackToScreenMs-=41.708;}
+                if(test!=9){f.totalMs-=1000/i.displayHz; f.callbackToScreenMs-=1000/i.displayHz;}
                 Assert::IsTrue(v.Observe(c.cutoff,i,f,c,0)==(test==9?R::Unverified:R::Verified));
                 Assert::IsFalse(v.Watching(c.cutoff,i.now));
             }

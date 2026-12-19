@@ -4896,6 +4896,7 @@ struct LibplaceboVideoRenderer::Impl
     enum class RefillResult { Unavailable, Pending, Observer, Output, Stock, Ordinary, Timer, Released };
     RefillResult refillResult = RefillResult::Unavailable;
     StartupFlipRecovery::SettledQueue settledQueue;
+    uint64_t settledSubmission = 0;
     StartupFlipRecovery startupFlip; // render thread only
     StartupFlipRecovery::EarlyReserve earlyReserve; // render thread only
     FlipTransitionRecovery flipTransition;
@@ -9294,6 +9295,7 @@ struct LibplaceboVideoRenderer::Impl
             !startupFlip.Pending() && !startupFlip.SourcePending()) {
             using Check=StartupFlipRecovery::SettledQueue::Result;
             const auto decision=settledQueue.Observe(live,submitted,frame,counts,activeSettings.delay.expectedMs);
+            settledSubmission=decision==Check::Advance ? renderLoadSubmissionSerial : 0;
             if (decision!=Check::Waiting)
                 DebugLog::Log("VP settled queue: generation=%llu source=%llu observed=%llu delay_ms=%.3f action=%s",
                     record.generation,record.sourceSequence,frame.source,frame.totalMs,
@@ -30496,7 +30498,9 @@ void LibplaceboVideoRenderer::RenderLoop()
                             !sourceCheck && !retire && !m_transferStock && !m_reserveSettlement.remaining &&
                             !m_impl->cadencePendingActionId && correctionDecision.action == AlphaCadenceAction::None &&
                             !frame.IsSourceDiscontinuity() && m_impl->StableFlipOutput();
-                        const bool settledCheck = delayPolicy.startup && m_impl->settledQueue.Ready(sourceSequence) &&
+                        const bool settledCheck = delayPolicy.startup &&
+                            m_impl->settledSubmission==m_impl->renderLoadSubmissionSerial &&
+                            m_impl->settledQueue.Ready(sourceSequence) &&
                             !retire && !sourceCheck && !earlyCheck && !transitionCheck && !m_transferStock &&
                             !m_reserveSettlement.remaining && !m_impl->startupFlip.Pending() &&
                             !m_impl->cadencePendingActionId && correctionDecision.action==AlphaCadenceAction::None &&

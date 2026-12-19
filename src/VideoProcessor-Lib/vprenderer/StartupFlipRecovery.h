@@ -66,7 +66,9 @@ public:
             const double period=1000./i.displayHz;
             const auto t=RefillPhase::Target(f.totalMs,f.callbackToScreenMs,
                 f.callbackToDequeueMs,o.reserve,i.displayHz,preference);
-            if (!t || std::abs(f.callbackToDequeueMs/period-o.reserve)>=0.125) return Result::Waiting;
+            // Target enforces the lower reserve bound. A display wait can
+            // consume the rest of this capture interval with the FIFO full.
+            if (!t || f.callbackToDequeueMs/period-o.reserve>=1.0) return Result::Waiting;
             last=f.source;
             if (after) {
                 done=true;
