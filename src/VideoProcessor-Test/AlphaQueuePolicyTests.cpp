@@ -85,7 +85,13 @@ namespace Tests
                 if (result==Wake::Unavailable) return; // older Windows without high-resolution timers
                 Assert::IsTrue(result==Wake::Interrupted);
                 ready=stop=false;
-                Assert::IsTrue(signal.WaitForHdr(lock,2,interrupted)==Wake::Deadline);
+                if (cause==1) {
+                    Assert::IsTrue(signal.WaitForHdr(lock,2,interrupted)==Wake::Interrupted,
+                        L"A stale generation must stay invalid after the reset");
+                    previous=generation; // snapshot for the next queue head
+                }
+                Assert::IsTrue(signal.WaitForHdr(lock,2,interrupted)==Wake::Deadline,
+                    L"The next current head must be able to arm a new deadline");
                 Assert::IsTrue(lock.owns_lock());
             }
         }
