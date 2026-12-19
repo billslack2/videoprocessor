@@ -77,14 +77,14 @@ public:
                 result = Wake::Interrupted;
                 break;
             }
-            // The millisecond wait bound can expire on the timer's tick.
-            // Use the same deadline, never an extra wait or earlier admission.
-            if (status == WAIT_OBJECT_0 + 1 || (status == WAIT_TIMEOUT && Clock::now() >= end)) {
+            if (status == WAIT_OBJECT_0 + 1) {
                 result = Wake::Deadline;
                 break;
             }
-            // A premature timeout or failed wait forfeits only optional work.
-            if (status != WAIT_OBJECT_0) break;
+            // A millisecond timeout can fire before the one-shot timer.
+            // Like a spurious queue wake, recheck the original absolute
+            // deadline above. Never re-arm the timer or restart the interval.
+            if (status != WAIT_OBJECT_0 && status != WAIT_TIMEOUT) break;
         }
         armed.store(false, std::memory_order_release);
         if (result != Wake::Deadline) CancelWaitableTimer(timer);
