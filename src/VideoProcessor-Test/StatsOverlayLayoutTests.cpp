@@ -884,13 +884,14 @@ public:
 
     TEST_METHOD(FilmWarmupKeepsFullReserveWhenDrawShortensPresentationLead)
     {
-        for (int kind=0;kind<=6;++kind) {
+        for (int kind=0;kind<=9;++kind) {
             Meter meter;
             for (int n=0;n<60;++n) {
                 // 231.6 ms to screen, including 125.5 ms in the capture FIFO.
                 // Only the draw cost varies as the renderer warms up.
                 const int64_t screen=1000000+n*41708;
-                const int64_t lead=n%3==0 ? 81933 : n%3==1 ? 87494 : 95000;
+                const int64_t lead=kind==3 ? 74000 : kind>=8 ? 81000 :
+                    n%3==0 ? 81933 : n%3==1 ? 87494 : 95000;
                 auto i=Frame(screen-lead);
                 i.hz=24000.0/1001; i.source=n+1; i.settledReserve=3;
                 i.clock={1,i.start-20,1000000,i.start-20,i.start-20};
@@ -900,10 +901,17 @@ public:
                 switch(kind) {
                 case 1: i.callback=0; break;
                 case 2: i.dequeue-=41708; break;
-                case 3: i.capture+=14000; i.callback+=14000; i.dequeue+=14000; break;
+                case 3: i.capture+=20000; i.callback+=20000; i.dequeue+=20000; break;
                 case 4: i.settledReserve=0; break;
                 case 5: e.mode=4; break;
                 case 6: if (n==52) ++i.revision; break;
+                case 7: // 228.9 ms, the live fallback that added a refresh.
+                case 8: { // A full reserve despite a shorter delivery phase.
+                    const int64_t shift=kind==7 ? 2724 : 10000;
+                    i.capture+=shift; i.callback+=shift; i.dequeue+=shift;
+                    break;
+                }
+                case 9: i.capture-=20000; break; // inconsistent capture clock
                 }
                 Assert::IsTrue(meter.SubmitIntent(i));
                 meter.ObserveEvent(e);
@@ -913,7 +921,7 @@ public:
             }
             const auto d=meter.LatestDelay();
             const bool keep=d.stableSince && d.screen-d.stableSince>=1000000 && !d.needsReprime;
-            Assert::IsTrue(keep==(kind==0));
+            Assert::IsTrue(keep==(kind==0 || kind==7 || kind==8));
         }
     }
 

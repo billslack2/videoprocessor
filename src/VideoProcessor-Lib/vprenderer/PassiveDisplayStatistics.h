@@ -357,9 +357,14 @@ class Meter
         // The same warm-up draw can also shorten the measured lead below
         // 2.25 while a full reserve and two display periods are intact.
         // Do not let the scheduled reset add a frame to a healthy start.
-        // Keep the short-queue band and ambiguous callback ages separate.
-        const bool filmReady = lead >= 1.5 && lead < 2.25 && age >= 2.5 &&
-            age <= 3.25 && fromDequeue >= 2.25 && fromDequeue <= 3.0;
+        // Measure both intervals in QPC. The hardware timestamp includes
+        // delivery time and cannot distinguish a short queue from a full
+        // one near the old 2.5-period boundary. Require two whole periods
+        // from dequeue and reject an inconsistent capture-clock pair.
+        const double delivery = onTime ? next.totalMs / period -
+            (next.screen - i.callback) * i.hz / frequency : -1.0;
+        const bool filmReady = lead >= 1.5 && fromDequeue >= 2.0 && fromDequeue <= 3.0 &&
+            delivery >= 0 && delivery <= 0.25;
         if (!normal && !filmReady && !excess && !shortQueue && !lateFlip) return;
         // QueryFullscreenQueue requires a full second of continuous,
         // same-output observations before advancing an existing reset.
