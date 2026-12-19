@@ -103,6 +103,19 @@ namespace RefillPhase
         return {clock.screen + std::llround(release), clock.screen + std::llround(target)};
     }
 
+    // During transfer the oldest buffered frame includes the intentional
+    // refill lead. Age alone cannot justify removing it if the current draw
+    // is already submitted ahead of its chosen refresh. No hold or wait.
+    inline bool TransferringOnTime(const Clock& clock, const Plan& plan,
+        uint64_t first, uint64_t source, size_t stock, size_t queued, int64_t now)
+    {
+        if (!stock || !first || source<first || !plan || clock.frequency<=0 ||
+            !Supported(clock.hz) || queued<=clock.reserve || queued>clock.reserve+2 ||
+            source-first>=clock.reserve+2 || now<plan.release) return false;
+        const double period=clock.frequency/clock.hz;
+        return now-plan.target < static_cast<double>(source-first)*period;
+    }
+
     template<class Queue>
     inline bool Ready(const Clock& clock, const Queue& queue, uint64_t generation,
                       uint64_t revision, uint64_t viewport, size_t reserve, unsigned slots,

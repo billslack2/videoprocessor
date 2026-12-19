@@ -129,6 +129,24 @@ namespace Tests
             }
         }
 
+        TEST_METHOD(RefillDoesNotDoubleCorrectWhileSlotsAreFilling)
+        {
+            // Sources 72 and 73 caught their scheduled Epson refreshes.
+            // The old age threshold alone retired 74 at 177.496 ms.
+            const auto hz=24000.0/1001;
+            RefillPhase::Clock c{2622178493380,10000000,hz,2,3,1,3};
+            RefillPhase::Plan p{2622181894340,2622182246490};
+            Assert::IsTrue(AlphaQueuePolicy::ShouldRecoverBacklog(5,3,177.496,31.054,hz));
+            using RefillPhase::TransferringOnTime;
+            const int64_t now=2622182484000;
+            Assert::IsTrue(TransferringOnTime(c,p,72,73,3,5,now));
+            Assert::IsFalse(TransferringOnTime(c,p,72,73,0,5,now));
+            Assert::IsFalse(TransferringOnTime(c,p,72,73,3,6,now));
+            Assert::IsFalse(TransferringOnTime(c,p,72,73,3,5,now+200000));
+            Assert::IsFalse(TransferringOnTime(c,{},72,73,3,5,now));
+            Assert::IsFalse(TransferringOnTime(c,p,72,77,3,5,now));
+        }
+
         TEST_METHOD(RefillVerificationCannotExtendOrCrossTheStartup)
         {
             RefillPhase::Verification v;
