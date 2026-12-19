@@ -10770,7 +10770,7 @@ void CVideoProcessorDlg::PumpRendererResetMailbox()
 #if defined(_WIN64)
 	double totalMs = 0;
 	bool reprime = false;
-	const auto queryQueue = [&](RendererResetReason reason, bool early) {
+	const auto queryQueue = [&](RendererResetReason reason) {
 		if (m_videoRenderer && m_rendererState == RendererState::RENDERSTATE_RENDERING &&
 			!m_activeRendererIsDirectShow && !m_rendererResetTransitionActive &&
 			!m_rendererRetirementPending && !m_fullscreenRetargetPending &&
@@ -10787,7 +10787,7 @@ void CVideoProcessorDlg::PumpRendererResetMailbox()
 			const auto* vp = dynamic_cast<const LibplaceboPluginVideoRenderer*>(m_videoRenderer.get());
 			// Poll only the passive snapshot until it can change the decision.
 			// Querying Windows display paths on every timer wake is expensive.
-			if (!vp || !vp->QueryFullscreenQueue(totalMs, reprime) || (early && !reprime))
+			if (!vp || !vp->QueryFullscreenQueue(totalMs, reprime))
 				return false;
 			const auto& input = m_captureDeviceVideoState->displayMode;
 			return reason == RendererResetReason::HostTransition ||
@@ -10799,7 +10799,7 @@ void CVideoProcessorDlg::PumpRendererResetMailbox()
 	if (m_fullscreenChecks.Take(now)) {
 		const auto reason = m_fullscreenSettleHz > 0 ?
 			RendererResetReason::RefreshTransition : RendererResetReason::HostTransition;
-		if (queryQueue(reason, true))
+		if (queryQueue(reason))
 			earlyFullscreenSequence = m_fullscreenSettleRequest;
 	}
 #endif
@@ -10831,12 +10831,14 @@ void CVideoProcessorDlg::PumpRendererResetMailbox()
 			const bool early = selected.request.deadlineTick > now;
 			DebugLog::Log("VP fullscreen checks: generation=%u request=%llu probes=%u elapsed_ms=%llu early=%d",
 				currentGeneration, selected.request.sequence, probes, now - selected.request.requestedTick, int(early));
-			if (early)
-				DebugLog::Log("VP fullscreen settle: generation=%u request=%llu action=early_reprime observed_ms=%.3f refresh_hz=%.6f",
-					currentGeneration, selected.request.sequence, totalMs, m_fullscreenSettleHz);
-			if (!early && (selected.request.reason == RendererResetReason::HostTransition ||
-				selected.request.reason == RendererResetReason::RefreshTransition) &&
-				queryQueue(selected.request.reason, false) && !reprime &&
+			// An early selection already has a qualified snapshot for this
+			// exact request. Consume it now, including a healthy queue. A
+			// busy observer at the deadline must not undo a proven start.
+			const bool eligible = selected.request.reason == RendererResetReason::HostTransition ||
+				selected.request.reason == RendererResetReason::RefreshTransition;
+			const bool measured = eligible && (early ?
+				earlyFullscreenSequence == selected.request.sequence : queryQueue(selected.request.reason));
+			if (measured && !reprime &&
 				m_rendererResetCoordinator->ResolveHealthyFullscreen(selected))
 			{
 				DebugLog::Log("VP fullscreen settle: generation=%u request=%llu action=keep_queue observed_ms=%.3f refresh_hz=%.6f",
@@ -10847,6 +10849,9 @@ void CVideoProcessorDlg::PumpRendererResetMailbox()
 					TryRevealRendererTransition(currentGeneration);
 				return;
 			}
+			if (early)
+				DebugLog::Log("VP fullscreen settle: generation=%u request=%llu action=early_reprime observed_ms=%.3f refresh_hz=%.6f",
+					currentGeneration, selected.request.sequence, totalMs, m_fullscreenSettleHz);
 		}
 #endif
 		RendererTransitionModel::Actions transitionActions;
@@ -15081,12 +15086,15 @@ void CVideoProcessorDlg::OnSize(UINT nType, int cx, int cy)
 		abs(currentSize.cy - lastSize.cy) > 50) &&
 		lastSize.cx > 0 && lastSize.cy > 0;
 
-	// ... existing OnSize code ...
-
-	// A settled fullscreen resize can invalidate the renderer's window/swapchain
-	// assumptions. Coalesce the burst, then rebuild from fresh live HDMI data.
+	// Apply the same ownership rule to graph resets as to OnSize above.
+	// Resizing the operator dialog does not resize the separate VP host.
+	// Actual host changes arrive via OnMessageFullscreenHostResized.
+	const HWND fullscreenHost = m_fullScreenVideoWindow ?
+		m_fullScreenVideoWindow->GetHWND() : nullptr;
 	if (m_rendererFullscreenCheck.GetCheck() && significantResize && m_videoRenderer &&
-		m_rendererState == RendererState::RENDERSTATE_RENDERING)
+		m_rendererState == RendererState::RENDERSTATE_RENDERING &&
+		WindowResizeLayout::ShouldNotifyOnDialogSize(
+			m_activeRendererIsDirectShow, m_rendererTargetHwnd, fullscreenHost))
 	{
 		RequestRendererReset(RendererResetReason::Resize, true, 250);
 	}
