@@ -24,7 +24,7 @@ public:
         uintptr_t monitor=0;
         uint64_t format=0;
         int64_t liveStart=0;
-        bool allowLearning=true;
+        bool allowLearning=true, startupActive=false;
     };
     void Reset() { *this = {}; }
     // Only the queue owner can account for a hole in input sequence. Preserve
@@ -158,6 +158,7 @@ public:
             // Baseline delay is in milliseconds. Never spend a previous
             // refresh rate's delay or armed cut in a new mode.
             referenceHz = i.displayRateHz;
+            streamAt = ctx.now;
         }
         liveStart = ctx.liveStart;
         lastInput = i.sourceSequence;
@@ -242,6 +243,23 @@ public:
         // Learn the resting delay after the OSD warm-up. No absolute
         // millisecond threshold assumes a particular driver or display queue.
         if (!base) {
+            // A measured hold can precede startup classification. The raised
+            // plateau may itself pass the normal startup band. Recover only
+            // the verified pre-hold age, never a correction vote or a cut.
+            if (f.mode==3 && monitor && format && c.held && f.reserve==reserve &&
+                f.heldAt>c.cutoff && streamAt>0 && f.heldAt>streamAt && f.heldAt<=f.screen &&
+                f.preHoldMs>0 && std::abs((f.totalMs-f.preHoldMs)/period-1.0)<=0.10) {
+                learn=0;
+                // Do not race startup corrections. An inconclusive Present
+                // lead after startup does not invalidate the paired evidence.
+                if (!ctx.startupActive && fresh && i.queueDepth==reserve &&
+                    f.screen-f.heldAt>=s.frequency/2 && f.screen-c.cutoff>=2*s.frequency &&
+                    f.Recent(ctx.now,s.frequency/2)) {
+                    base=f.preHoldMs;
+                    quietUntil=ctx.now+3*s.frequency;
+                }
+                return d;
+            }
             if (!ctx.allowLearning) {
                 // Submission jitter can move the Present-to-screen lead just
                 // below the startup band even at constant capture-to-screen
@@ -396,6 +414,6 @@ private:
     int64_t lastScreen = 0, quietUntil = 0, actedAt = 0, detour = 0, liveStart = 0;
     double mean = 0, base = 0, actedPhase = 0, lastDrift = 0;
     bool locked = false, learningExtra = false;
-    int64_t learningStart = 0;
+    int64_t learningStart = 0, streamAt = 0;
     AlphaCadenceAction candidate = AlphaCadenceAction::None, pending = AlphaCadenceAction::None;
 };

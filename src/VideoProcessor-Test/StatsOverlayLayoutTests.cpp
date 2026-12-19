@@ -932,6 +932,65 @@ public:
         }
     }
 
+    TEST_METHOD(SameOutputHoldCarriesOnlyTheVerifiedPreHoldDelayThroughObserverBatch)
+    {
+        // Wakanda Forever. Sources 220 and 221 straddled an 83.5 ms
+        // screen interval, while callbacks and submissions advanced by one.
+        for (int kind=0;kind<=17;++kind) {
+            Meter meter;
+            meter.RequestReset(1);
+            for (int n=0;n<42;++n) {
+                const int64_t t=1000000+41708*n;
+                auto i=Frame(t);
+                i.hz=24000.0/1001;
+                i.source=205+n;
+                i.settledReserve=3;
+                i.screenSourceId=1;
+                i.requireSource=true;
+                i.clock={1,t-20,1000000,t-20,t-20};
+                i.capture=t-144687;
+                i.callback=t-138806;
+                i.dequeue=t-13545;
+                const bool held=n>=16;
+                auto e=Present(t,t+85789+(held ? 41708 : 0)+(n==16 ? 84 : 0));
+                e.mode=3;
+                e.screenSourceId=1;
+                if (n==16) {
+                    switch (kind) {
+                    case 1: ++i.source; break;
+                    case 2: ++i.revision; break;
+                    case 3: ++i.viewport; break;
+                    case 4: ++i.outputEpoch; break;
+                    case 5: e.screenSourceId=0; break;
+                    case 6: i.repeat=true; break;
+                    case 7: i.capture+=41708; break;
+                    case 8: i.callback=0; break;
+                    case 9: i.dequeue-=10000; break;
+                    case 10: i.settledReserve=0; break;
+                    case 11: e.mode=4; break;
+                    case 12: e.disposition=2; break;
+                    }
+                }
+                if (kind==13) e.screen+=41708; // already late before hold
+                if (kind==14 && n==14) i.perRefresh=false;
+                if (kind==15 && n==20) ++i.source;
+                if (kind==16 && n==20) i.repeat=true;
+                if (kind==17 && n>=20) e.screen-=41708;
+                Assert::IsTrue(meter.SubmitIntent(i));
+                meter.ObserveEvent(e);
+            }
+            meter.Drain(1000000);
+            const auto d=meter.LatestDelay();
+            Assert::IsTrue(d.source==246);
+            Assert::AreEqual(kind ? 0.0 : 230.476,d.preHoldMs,0.001);
+            Assert::IsTrue((d.heldAt>0)==(kind==0));
+            if (!kind) {
+                Assert::IsTrue(meter.Snapshot().held==1);
+                Assert::AreEqual(272.184,d.totalMs,0.001);
+            }
+        }
+    }
+
     TEST_METHOD(FilmReprimeUsesMatchedDequeueAcrossTheWarmupDraw)
     {
         // Times in us. Include the SDR -> film trace before early HDR

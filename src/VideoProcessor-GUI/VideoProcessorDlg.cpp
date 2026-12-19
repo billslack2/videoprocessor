@@ -10827,8 +10827,10 @@ void CVideoProcessorDlg::PumpRendererResetMailbox()
 				RendererResetReason::HostTransition)) {
 			const auto checked = GetTickCount64();
 			const bool correct = reprime && m_refillVerification.CanCorrect(checked);
-			DebugLog::Log("VP refill verification: generation=%u observed_ms=%.3f action=%s",
-				currentGeneration,totalMs,correct ? "reprime" : reprime ? "deadline" : "aligned");
+			const auto attempts = m_refillVerification.Attempts();
+			DebugLog::Log("VP refill verification: generation=%u observed_ms=%.3f action=%s retries=%u",
+				currentGeneration,totalMs,correct ? "reprime" : reprime ?
+					(attempts >= 2 ? "limit" : "deadline") : "aligned", attempts);
 			if (correct) {
 				const auto receipt = RequestRendererReset(RendererResetReason::PostRendererStart,false,0);
 				if (receipt.disposition == RendererResetCoordinator::SubmissionDisposition::Selected) {
@@ -10836,6 +10838,9 @@ void CVideoProcessorDlg::PumpRendererResetMailbox()
 					m_refillVerification.Restarted(checked);
 				} else m_refillVerification = {};
 			} else m_refillVerification = {};
+		} else if (!m_refillVerification.Next()) {
+			DebugLog::Log("VP refill verification: generation=%u action=unavailable retries=%u",
+				currentGeneration, m_refillVerification.Attempts());
 		}
 	}
 	if (m_fullscreenChecks.Take(now)) {

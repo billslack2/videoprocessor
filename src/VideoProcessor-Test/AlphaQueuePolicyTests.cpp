@@ -157,15 +157,66 @@ namespace Tests
             v.Restarted(2100);
             Assert::IsTrue(v.Take(3100,4,7) && v.CanCorrect(3100));
             v.Restarted(3100);
-            Assert::IsTrue(v.Take(5200,4,7) && v.CanCorrect(5200));
-            v.Restarted(5200);
-            Assert::IsFalse(v.Next()!=0 || v.CanCorrect(5600) || v.Take(6200,4,7));
+            Assert::IsTrue(v.Take(4100,4,7));
+            Assert::IsFalse(v.CanCorrect(4100));
+            Assert::IsTrue(v.Attempts()==2);
             v.Begin(1000,1800,4,7);
             Assert::IsFalse(v.Take(2800,5,7) || v.Take(2900,4,7));
             v.Begin(1000,1800,4,7);
             Assert::IsFalse(v.Take(2800,4,8) || v.Take(2900,4,7));
-            v.Begin(1000,5900,4,7);
-            Assert::IsTrue(v.Next()==0);
+            // Even a late ordinary admission gets an observation, but a
+            // late callback must never authorize another interruption.
+            v.Begin(1000,6000,4,7);
+            Assert::IsTrue(v.Take(7000,4,7));
+            Assert::IsFalse(v.CanCorrect(7000) || v.Take(9000,4,7));
+            v.Begin(1000,4100,4,7);
+            Assert::IsTrue(v.CanCorrect(5499));
+            Assert::IsFalse(v.CanCorrect(5500));
+        }
+
+        TEST_METHOD(QueueTargetUsesMeasuredCaptureDeliveryAndOnlyReachableEdges)
+        {
+            using RefillPhase::Target;
+            const double film=24000.0/1001;
+            const auto t=Target(230.476,224.595,125.410,3,film,0);
+            Assert::IsTrue(t && !t.retry && t.center==t.requested);
+            Assert::AreEqual(5.625*1000/film+5.881,t.center,0.001);
+            Assert::AreEqual(25.025,t.tolerance,0.001);
+            const auto late=Target(274.341,268.599,125.401,3,film,0);
+            Assert::IsTrue(late && late.retry);
+            const auto menu=Target(119.868,115.2,66.9,4,60000.0/1001,0);
+            Assert::IsTrue(menu && !menu.retry);
+            Assert::AreEqual(6.625*1001/60+4.668,menu.center,0.001);
+            Assert::IsFalse(bool(Target(100,0,0,3,film,0)));
+            Assert::IsFalse(bool(Target(200,230,125,3,film,0)));
+            Assert::IsFalse(bool(Target(230,225,125,3,25,0)));
+            Assert::IsFalse(bool(Target(230,225,120,1,film,0)));
+            Assert::IsFalse(bool(Target(280,220,125,3,film,0)));
+        }
+
+        TEST_METHOD(QueueTargetClampsManualPreferenceWithoutSacrificingReserve)
+        {
+            using RefillPhase::Target;
+            auto low=Target(239,233,125.2,3,24,1);
+            auto high=Target(239,233,125.2,3,24,2000);
+            Assert::IsTrue(low && high && !low.retry && !high.retry);
+            Assert::AreEqual(5.125*1000/24+6,low.requested,0.001);
+            Assert::AreEqual(6.125*1000/24+6,high.requested,0.001);
+            Assert::IsFalse(Target(258,252,125.2,3,24,221).retry);
+            Assert::IsTrue(Target(262,256,125.2,3,24,221).retry);
+            Assert::IsFalse(Target(262,256,125.2,3,24,0).retry);
+            Assert::IsTrue(Target(274,268,125.2,3,24,2000).retry);
+        }
+
+        TEST_METHOD(StartupExcessRequiresBothFifoAndPresentationEvidence)
+        {
+            using RefillPhase::StartupSurplus;
+            const double hz=24000.0/1001;
+            Assert::IsTrue(StartupSurplus(357.7,154.0,352.0,174.0,3,hz));
+            Assert::IsFalse(StartupSurplus(357.7,154.0,352.0,125.3,3,hz));
+            Assert::IsFalse(StartupSurplus(357.7,100.0,352.0,174.0,3,hz));
+            Assert::IsFalse(StartupSurplus(357.7,154.0,0,0,3,hz));
+            Assert::IsFalse(StartupSurplus(357.7,154.0,352.0,174.0,3,25));
         }
 
         TEST_METHOD(RefillRequiresTheExactNewSourceWindowAndOutput)

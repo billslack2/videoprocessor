@@ -3145,10 +3145,10 @@ namespace VideoProcessorTest
 				std::ofstream file(path);
 				file << "[general]\nrenderer: VP Renderer\npresentation_queue_depth: 3\n"
 					"[vprenderer.primary]\nquality: high\n"
-					"[queue.Normal]\nqueue_size: 8\ntarget_frames: 4\noptimize_startup_delay: false\n"
-					"[queue.Film]\nwhen: $source_rate <= 30\npresentation_queue_depth: 2\ncorrect_presentation_delay: false\n"
+					"[queue.Normal]\nqueue_size: 8\ntarget_frames: 4\noptimize_startup_delay: false\nexpected_delay_ms: 140\n"
+					"[queue.Film]\nwhen: $source_rate <= 30\npresentation_queue_depth: 2\ncorrect_presentation_delay: false\nexpected_delay_ms: 225\n"
 					"[queue.Fast]\nwhen: $source_rate > 50\npresentation_queue_depth: 5\n"
-					"[queue.Manual]\nshortcut: Shift+L\npresentation_queue_depth: 1\n"
+					"[queue.Manual]\nshortcut: Shift+L\npresentation_queue_depth: 1\nexpected_delay_ms: 0\n"
                     "[output_display.Default]\nmonitor: auto\nfullscreen_presentation: windows_managed\n";
 			}
 			ConfigFile config;
@@ -3161,29 +3161,30 @@ namespace VideoProcessorTest
 			};
 			UnifiedProfileRuntime::Runtime runtime;
 			Assert::IsTrue(runtime.Initialize(config,lookup,error),std::wstring(error.begin(),error.end()).c_str());
-			auto verify=[&](int expected, bool startup, bool presentation) {
+			auto verify=[&](int expected, bool startup, bool presentation, int expectedMs) {
 				const auto snapshot=runtime.GetSnapshot();
 				Assert::IsTrue(snapshot!=nullptr);
                 Assert::IsTrue(snapshot->queue.delay.startup == startup);
                 Assert::IsTrue(snapshot->queue.delay.presentation == presentation);
+                Assert::AreEqual(expectedMs,snapshot->queue.delay.expectedMs);
                 Assert::IsFalse(snapshot->preferIndependentFlip);
 				Assert::AreEqual(expected,snapshot->queue.PresentationDepth(config));
 				Assert::AreEqual(size_t(8),snapshot->queue.queueSize);
 				Assert::AreEqual(size_t(4),snapshot->queue.targetFrames);
 				Assert::AreEqual(unsigned(expected+1),PresentationConfig::BufferCount(expected,false));
 			};
-			verify(2,true,false);
+			verify(2,true,false,225);
 			UnifiedProfileRuntime::RefreshResult result;
 			rate="59.94";
 			Assert::IsTrue(runtime.Refresh(lookup,result,error));
-			verify(5,true,true);
+			verify(5,true,true,0);
 			rate="48";
 			Assert::IsTrue(runtime.Refresh(lookup,result,error));
-			verify(3,false,true);
+			verify(3,false,true,140);
 			UnifiedProfileRuntime::SelectionResult selected;
 			Assert::IsTrue(runtime.SelectKey("Shift+L",lookup,selected,error));
 			Assert::IsTrue(selected.changed && selected.rendererChanged);
-			verify(1,true,true);
+			verify(1,true,true,0);
 			DeleteFileA(statePath.c_str());
 			DeleteFileA(path.c_str());
 		}
@@ -4521,9 +4522,9 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(LibplaceboPluginApiVersionCoversSnapshotsDiagnosticsAndExplicitLutReload)
 		{
-			// API 39 combines the local CPU timing snapshot and the aspect callback.
+			// API 40 adds the expected video delay to the queue snapshot.
 			// Host and renderer must reject older payload and vtable layouts.
-			Assert::AreEqual(static_cast<uint32_t>(39),
+			Assert::AreEqual(static_cast<uint32_t>(40),
 				VP_LIBPLACEBO_PLUGIN_API_VERSION);
             using LutApplyMethod=void (IVideoRenderer::*)();
             const LutApplyMethod apply=&IVideoRenderer::RequestCalibrationLutReload;

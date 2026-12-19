@@ -1255,7 +1255,7 @@ namespace
             << settings.sdrTargetNits << '|' << settings.sdrBlackNits << '|'
 			<< static_cast<int>(settings.refreshRateSwitchMode) << '|'
 			<< settings.presentEveryVsync << '|' << settings.presentationQueueDepth << '|'
-			<< settings.delay.startup << '|' << settings.delay.presentation << '|'
+			<< settings.delay.startup << '|' << settings.delay.presentation << '|' << settings.delay.expectedMs << '|'
             << settings.scheduling.playback << '|' << settings.scheduling.gpu << '|'
             << settings.scheduling.capture << '|' << settings.scheduling.conversion << '|'
             << settings.outputDisplayAdvanced << '|' << settings.outputDisplayNative << '|'
@@ -3874,7 +3874,12 @@ namespace
         std::wstring currentDevice;
         if (!QueryDisplayPath(device, paths, modes, pathCount, modeCount, index, &target, &currentDevice) ||
             _wcsicmp(currentDevice.c_str(), device.c_str()) != 0) return DISP_CHANGE_FAILED;
-        return ChangeDisplaySettingsExW(device.c_str(), &request, nullptr, CDS_FULLSCREEN, nullptr);
+        const auto enter = PerformanceCounterNow();
+        const LONG result = ChangeDisplaySettingsExW(device.c_str(), &request, nullptr, CDS_FULLSCREEN, nullptr);
+        const auto exitQpc = PerformanceCounterNow();
+        DebugLog::Log("VP mode switch: device=%ls hz_num=%u hz_den=%u enter_qpc=%lld exit_qpc=%lld result=%ld",
+            device.c_str(), desired.refreshRate.Numerator, desired.refreshRate.Denominator, enter, exitQpc, result);
+        return result;
     }
 
     LONG ApplyCompleteOutputMode(const std::wstring& device, const CurrentDisplayMode& desired,
@@ -4834,6 +4839,8 @@ struct LibplaceboVideoRenderer::Impl
 	std::mutex osdDelayMutex;
 	AlphaOsdDelayEstimate liveDelayEstimate, osdDelayEstimate;
     size_t latestSettledReserve = 0; // protected by osdDelayMutex
+    size_t latestStartupReserve = 0;
+    int latestExpectedMs = 0;
     bool startupDelayPending = false; // protected by osdDelayMutex
     double osdReferenceMs = 0; // published with osdDelayEstimate
     int64_t osdReferenceCutoff = 0;
@@ -9836,8 +9843,8 @@ struct LibplaceboVideoRenderer::Impl
         DebugLog::Log("VP scheduling: gpu_requested=%d gpu_readback=%d readback_valid=%d set_hr=0x%08lX read_hr=0x%08lX",
             settings.scheduling.gpu, gpuPriority, int(SUCCEEDED(readGpu)),
             static_cast<unsigned long>(setGpu), static_cast<unsigned long>(readGpu));
-        DebugLog::Log("VP delay policy: startup=%d presentation=%d",
-            int(settings.delay.startup), int(settings.delay.presentation));
+        DebugLog::Log("VP delay policy: startup=%d presentation=%d expected_ms=%d",
+            int(settings.delay.startup), int(settings.delay.presentation), settings.delay.expectedMs);
         DebugLog::Log("VP presentation queue: requested=%d applied_device_limit=%u scope=device occupancy=unknown flip_buffers_if_flip_model=%u pacing=dxgi_sync_interval_1 render_ahead_flush=driver",
             settings.presentationQueueDepth, appliedPresentationDepth,
             PresentationConfig::BufferCount(appliedPresentationDepth, false));
@@ -10348,6 +10355,7 @@ struct LibplaceboVideoRenderer::Impl
 		changed(current.presentationQueueDepth != next.presentationQueueDepth, "presentation_queue_depth");
         changed(current.delay.startup != next.delay.startup, "optimize_startup_delay");
         changed(current.delay.presentation != next.delay.presentation, "correct_presentation_delay");
+        changed(current.delay.expectedMs != next.delay.expectedMs, "expected_delay_ms");
 		changed(current.hdrToneMapTargetGamma != next.hdrToneMapTargetGamma, "hdr_tone_map_target_gamma");
         changed(current.sdrLutInputGamma != next.sdrLutInputGamma, "sdr_lut_input_gamma");
 		changed(current.sdrTargetNits != next.sdrTargetNits, "sdr_target_nits");
@@ -15299,14 +15307,19 @@ struct LibplaceboVideoRenderer::Impl
                 repeatPrepared=transfer.Ready({frameGeneration,sourceSequence,convertedPayload,
                     convertedPayload->pixels.data(),convertedPayload->pixels.size()});
             }
+            const auto sceneStartTicket = liveStartCutoff.load(std::memory_order_acquire);
             correctionDecision = sceneCut.Evaluate(correctionInput, observation,
                 {frameGeneration, startupReadinessRevision.load(std::memory_order_acquire),
                  viewportRequestSerial, submittedChain, dequeueQpc, credit && cutReady, credit && cutSpace,
                  dropPrepared, repeatPrepared, reinterpret_cast<uintptr_t>(negotiatedMonitor),
-                 activePictureIdentity.sourceFormatGeneration, liveStartCutoff.load(std::memory_order_acquire),
+                 activePictureIdentity.sourceFormatGeneration, sceneStartTicket,
                  !activeSettings.delay.startup || startupFlip.AllowsLearning(
-                     liveStartCutoff.load(std::memory_order_acquire), observation.frame,
-                     correctionInput.displayRateHz, desiredQueueDepth)});
+                     sceneStartTicket, observation.frame, correctionInput.displayRateHz, desiredQueueDepth),
+                 activeSettings.delay.startup && startupFlip.Active(sceneStartTicket)});
+            if (!priorBase && sceneCut.Baseline()>0 && sceneCut.Baseline()==observation.frame.preHoldMs)
+                DebugLog::Log("VP scene delay restored: source=%llu observed=%llu held_qpc=%lld base_ms=%.3f age_ms=%.3f",
+                    sourceSequence, observation.frame.source, observation.frame.heldAt,
+                    sceneCut.Baseline(), observation.frame.totalMs);
             if (correctionDecision.due && correctionDecision.diagnostic.sceneEventFresh &&
                 correctionDecision.blockReason==AlphaCadenceBlockReason::WaitingForFreshScene)
                 DebugLog::Log("VP scene correction deferred: source=%llu scene=%llu action=%d reason=upload_not_ready",
@@ -22654,12 +22667,15 @@ releaseDriftBaseRetention =
             // rates a healthy refresh can outlast the slot watchdog. Allow
             // its actual display event to prove continuity, never its wait
             // timestamp. Failed waits and failed presents remain ineligible.
-            const bool settled = activeSettings.delay.startup && desiredQueueDepth >= 2 &&
-                queueDepthAfterDequeue == desiredQueueDepth && sourceRepeat == SourceRepeatKind::NewSource &&
+            const bool eligibleReserve = activeSettings.delay.startup && desiredQueueDepth >= 2 &&
+                queueDepthAfterDequeue >= desiredQueueDepth && sourceRepeat == SourceRepeatKind::NewSource &&
                 record.selectedSourceSequence == sourceSequence && !record.temporalActive &&
                 !videoFrame.IsSourceDiscontinuity() && state.displayMode && !state.displayMode->IsInterlaced() &&
                 (!flipQueue.Bypassed() || flipQueue.TimedOut()) &&
                 !cadencePendingActionId && StableFlipOutput();
+            const bool settled = eligibleReserve && queueDepthAfterDequeue == desiredQueueDepth;
+            const bool checkSurplus = eligibleReserve && queueDepthAfterDequeue <= desiredQueueDepth+2 &&
+                flipQueue.Depth()==3 && observerSourceHz>0 && observerSourceHz<30;
             // Include live analysis/upload/preparation before the GPU render call.
             // Charge preview only once when this source produces multiple outputs.
             const double beforeRenderMs=repeatedTemporalOutput?0:preRenderTimings.activeMs+preRenderTimings.renderLockWaitMs;
@@ -22669,7 +22685,7 @@ releaseDriftBaseRetention =
                 captureRateHz,nominalSourceRateHz,scheduledOutputHz);
             const AlphaDxgiPresentationSample sample = ObservePresent(record, sourceRepeat, stages,
                 captureRateHz, cadenceRepeat, settled ? desiredQueueDepth : 0, activeSubmissionMs, renderBudgetHz,
-                drawBeginQpc,drawEndQpc);
+                drawBeginQpc,drawEndQpc,checkSurplus ? desiredQueueDepth : 0);
             earlyReserve.Surface(FlipOutput(desiredQueueDepth),submittedWidth,submittedHeight,
                 record.swapEndQpc,sample.qpcFrequency,activeSettings.delay.presentation);
             const auto ticket = liveStartCutoff.load(std::memory_order_acquire);
@@ -23545,7 +23561,7 @@ releaseDriftBaseRetention =
     AlphaDxgiPresentationSample ObservePresent(AlphaPresentationRecord& record, SourceRepeatKind outputKind,
         const AlphaRecoveryHistory::Stages& stages = {}, double sourceHz = 0, bool plannedRepeat = false,
         size_t settledReserve = 0, double drawWorkMs = -1, double renderBudgetHz = 0,
-        int64_t drawBegin = 0, int64_t drawEnd = 0)
+        int64_t drawBegin = 0, int64_t drawEnd = 0, size_t startupReserve = 0)
     {
         const int64_t submittedAtNs = SteadyClockNowNs();
         // Both presenters reach this point only after a successful submission.
@@ -23661,8 +23677,10 @@ releaseDriftBaseRetention =
             matchedCapture ? settledReserve : 0,
             record.temporalActive || matchedCapture ? slotWorkMs : -1.0,
             drawWorkMs, renderBudgetHz, drawBegin, drawEnd,
-            settledReserve ? record.callbackQpc : 0, settledReserve ? record.dequeueQpc : 0,
-            screenSourceId, !SwapchainOutputProbe::HasTargetStatistics(statisticsScope)});
+            settledReserve || startupReserve ? record.callbackQpc : 0,
+            settledReserve || startupReserve ? record.dequeueQpc : 0,
+            screenSourceId, !SwapchainOutputProbe::HasTargetStatistics(statisticsScope),
+            matchedCapture ? startupReserve : 0});
         {
             // FinishPacing can move ReadyAt past the actual waitable wake.
             // Only an unmodified, successful wait can supply phase.
@@ -23693,6 +23711,8 @@ releaseDriftBaseRetention =
             std::unique_lock<std::mutex> guard(osdDelayMutex, std::try_to_lock);
             if (guard.owns_lock()) {
                 latestSettledReserve = settledReserve;
+                latestStartupReserve = startupReserve;
+                latestExpectedMs = activeSettings.delay.expectedMs;
                 osdDelayEstimate = liveDelayEstimate;
                 osdDelayEstimate.chain = reinterpret_cast<uintptr_t>(chain);
                 osdDelayEstimate.viewport = record.presentationEpoch;
@@ -26212,12 +26232,25 @@ bool LibplaceboVideoRenderer::QueryFullscreenQueue(double& totalMs, bool& reprim
     DisplayCountersV1 counts{};
     int64_t frequency = 0;
     if (!m_impl->displayObserver.TrySample(frame,counts,frequency) ||
-        frequency <= 0 || !counts.fresh || counts.error || !frame.stableSince ||
-        frame.screen - frame.stableSince < frequency) return false;
+        frequency <= 0 || !counts.fresh || counts.error) return false;
+    // A very deep initial queue cannot supply settled data. This local
+    // snapshot may only expedite an already pending fullscreen reset.
+    const bool surplus = frame.surplusSince && frame.screen-frame.surplusSince >= frequency;
+    if (surplus) {
+        frame.stableSince=frame.surplusSince;
+        frame.reserve=frame.surplusReserve;
+        frame.callbackToScreenMs=frame.surplusCallbackMs;
+        frame.callbackToDequeueMs=frame.surplusDequeueMs;
+        frame.needsReprime=true;
+    }
+    if (!frame.stableSince || frame.screen-frame.stableSince < frequency) return false;
     AlphaOsdDelayEstimate output;
+    int configured=0;
     {
         std::unique_lock<std::mutex> guard(m_impl->osdDelayMutex,std::try_to_lock);
-        if (!guard || m_impl->latestSettledReserve != frame.reserve) return false;
+        if (!guard || (surplus ? m_impl->latestStartupReserve : m_impl->latestSettledReserve) != frame.reserve)
+            return false;
+        configured=m_impl->latestExpectedMs;
         output = m_impl->osdDelayEstimate;
     }
     const auto now = PerformanceCounterNow();
@@ -26236,15 +26269,24 @@ bool LibplaceboVideoRenderer::QueryFullscreenQueue(double& totalMs, bool& reprim
         frame.revision != m_impl->startupReadinessRevision.load() ||
         frame.viewport != m_viewportRequestSerial.load() ||
         PrefillTargetLocked() != frame.reserve || m_frameQueue.size() < frame.reserve ||
-        m_frameQueue.size() > frame.reserve + 1) return false;
+        m_frameQueue.size() > frame.reserve + (surplus ? 3 : 1)) return false;
     totalMs = frame.totalMs;
     // Never keep a full queue a refresh away from the schedule used by
     // its own refill. Require a continuous second on this exact display.
     const bool outside = frame.offTargetSince && frame.screen-frame.offTargetSince>=frequency &&
         frame.phaseSince && frame.screen-frame.phaseSince>=frequency;
     if (!frame.needsReprime && frame.offTargetSince && !outside) return false;
-    reprime = frame.needsReprime || outside;
+    const auto target=RefillPhase::Target(totalMs,frame.callbackToScreenMs,
+        frame.callbackToDequeueMs,frame.reserve,output.refreshHz,configured);
+    // A verified phase outside the native range or a genuinely short
+    // queue takes precedence over a profile preference. One noisy edge
+    // cannot overturn a healthy full queue.
+    reprime = frame.needsReprime || outside || (target.retry && frame.phaseSince &&
+        frame.screen-frame.phaseSince >= frequency);
     guard.unlock();
+    DebugLog::Log("VP delay target: generation=%llu source=%llu reserve=%zu refresh_hz=%.6f expected_ms=%.3f configured_ms=%d actual_ms=%.3f tolerance_ms=%.3f paired=%d reprime=%d auto_ms=%.3f surplus=%d",
+        frame.generation,frame.source,frame.reserve,output.refreshHz,target.requested,configured,
+        totalMs,target.tolerance,int(bool(target)),int(reprime),target.center,int(surplus));
     DebugLog::Log("VP fullscreen queue: generation=%llu source=%llu reserve=%zu refresh_hz=%.6f stable_ms=%.3f present_ms=%.3f total_ms=%.3f callback_dequeue_ms=%.3f dequeue_screen_ms=%.3f reprime=%d outside_phase=%d",
         frame.generation, frame.source, frame.reserve, output.refreshHz,
         (frame.screen-frame.stableSince)*1000.0/frequency, frame.leadMs, frame.totalMs,
@@ -29176,6 +29218,7 @@ void LibplaceboVideoRenderer::RenderLoop()
         int refillResult = 0;
         bool refillPhaseUsed = false;
         double refillTargetMs = 0, refillClockMs = 0;
+        int64_t refillTargetQpc = 0, refillReleaseQpc = 0;
         size_t startupRetired = 0;
         uint64_t startupGeneration = 0;
         double startupOldestMs = -1, startupSelectedMs = -1;
@@ -29564,6 +29607,8 @@ void LibplaceboVideoRenderer::RenderLoop()
                     const double scale = clock.frequency ? 1000.0 / clock.frequency : 0;
                     refillResult = static_cast<int>(m_impl->refillResult);
                     refillPhaseUsed = m_impl->refillHead && RefillReadyLocked();
+                    refillReleaseQpc = now;
+                    refillTargetQpc = refillPhaseUsed ? plan.target : 0;
                     refillTargetMs = plan ? (plan.target-now)*scale : 0;
                     refillClockMs = clock.screen ? (now-clock.screen)*scale : 0;
                 }
@@ -29791,14 +29836,14 @@ void LibplaceboVideoRenderer::RenderLoop()
 		if (prefillReleased)
 		{
 			DebugLog::Log(
-				"Alpha queue startup prefill released: generation=%llu depth=%zu target=%zu source_target=%zu verified_flip_depth=%u fresh_start=%d source=%llu callback_age_ms=%.3f startup_retired=%zu prior_age_ms=%.3f live_reprime=%d phase_release=%d clock_ms=%.3f target_in_ms=%.3f phase_step=%d",
+				"Alpha queue startup prefill released: generation=%llu depth=%zu target=%zu source_target=%zu verified_flip_depth=%u fresh_start=%d source=%llu callback_age_ms=%.3f startup_retired=%zu prior_age_ms=%.3f live_reprime=%d phase_release=%d clock_ms=%.3f target_in_ms=%.3f phase_step=%d target_qpc=%lld release_qpc=%lld",
 				static_cast<unsigned long long>(frameGeneration),
 				prefillDepth,
 				prefillTarget, desiredQueueDepth, m_impl->flipQueue.Depth(),
                 int(freshStart), sourceSequence, startupSelectedMs,
                 startupGeneration == frameGeneration ? startupRetired : size_t(0),
                 startupGeneration == frameGeneration ? startupOldestMs : -1.0, int(liveReprime),
-                int(refillPhaseUsed), refillClockMs, refillTargetMs, refillResult);
+                int(refillPhaseUsed), refillClockMs, refillTargetMs, refillResult, refillTargetQpc, refillReleaseQpc);
 		}
 		if (depthSummaryReady)
 		{

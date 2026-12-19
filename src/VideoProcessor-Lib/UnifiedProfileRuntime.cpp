@@ -147,6 +147,7 @@ namespace
 			left.preferIndependentFlip != right.preferIndependentFlip ||
 			left.queue.delay.startup != right.queue.delay.startup ||
 			left.queue.delay.presentation != right.queue.delay.presentation ||
+			left.queue.delay.expectedMs != right.queue.delay.expectedMs ||
 			left.queue.hasPresentationQueueDepth != right.queue.hasPresentationQueueDepth ||
 			left.queue.presentationQueueDepth != right.queue.presentationQueueDepth ||
 			left.queue.hasLeadFrames != right.queue.hasLeadFrames ||

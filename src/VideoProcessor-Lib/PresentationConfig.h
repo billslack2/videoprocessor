@@ -8,10 +8,13 @@ namespace PresentationConfig
 {
     constexpr int DefaultDepth = 2;
     constexpr int MaximumDepth = 8;
+    constexpr int MaximumExpectedDelayMs = 2000;
 
     struct DelayOptions {
         bool startup = true;
         bool presentation = true;
+        // Capture to screen event for this queue profile. Zero selects automatic timing.
+        int expectedMs = 0;
     };
 
     // Before per-queue controls, one opt-out covered both kinds of checks.

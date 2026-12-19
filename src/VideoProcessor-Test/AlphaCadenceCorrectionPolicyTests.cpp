@@ -783,6 +783,77 @@ public:
             f.Hold(500,160,true);
         }
     }
+    TEST_METHOD(StartupHoldRetainsVerifiedDelayAndSpendsOnlyOneFreshPreparedCut) {
+        for (double base : {230.476,232.611}) {
+            Feed f;
+            f.SetRate(24000.0/1001);
+            f.i.queueDepth=f.i.desiredQueueDepth=3;
+            f.ctx.monitor=44; f.ctx.format=1;
+            f.ctx.startupActive=true;
+            f.ctx.allowLearning=false;
+            f.s.frame.reserve=3;
+            f.s.frame.leadMs=85.789;
+            f.Hold(16,base,true);
+            ++f.s.counts.held;
+            f.s.frame.leadMs=126.723;
+            f.s.frame.preHoldMs=base;
+            f.s.frame.heldAt=f.s.frame.screen+f.frameTicks;
+            const double late=base+1001.0/24;
+            f.Hold(30,late,true);
+            Assert::IsTrue(!f.policy.Baseline());
+            f.ctx.startupActive=false;
+            // One affected run passed startup classification, the other
+            // stayed inconclusive. Both have independent hold evidence.
+            f.ctx.allowLearning=base<231;
+            f.Hold(1,late,true);
+            Assert::AreEqual(base,f.policy.Baseline(),0.001);
+            f.Hold(110,late);
+            f.ctx.dropPrepared=false;
+            f.Hold(1,late,true);
+            f.ctx.dropPrepared=true;
+            f.Hold(1,late);
+            f.i.queueDepth=2;
+            f.Hold(1,late,true);
+            f.i.queueDepth=3;
+            auto change=f.Step(late,true);
+            Assert::IsTrue(change.action==AlphaCadenceAction::Drop &&
+                change.diagnostic.sceneAuthorized && f.Recheck());
+            f.s.frame.preHoldMs=0; f.s.frame.heldAt=0;
+            f.Hold(6,late,true);
+            const auto verified=f.Step(base);
+            Assert::IsTrue(verified.verificationCompleted && verified.lastVerificationSucceeded);
+            f.Hold(150,base,true);
+        }
+    }
+
+    TEST_METHOD(HoldCannotRestoreAnUnrelatedOrUnconfirmedBaseline) {
+        for (int kind=0;kind<9;++kind) {
+            Feed f;
+            f.SetRate(24000.0/1001);
+            f.i.queueDepth=f.i.desiredQueueDepth=3;
+            f.ctx.monitor=44; f.ctx.format=1;
+            f.ctx.allowLearning=false;
+            f.s.frame.reserve=3;
+            f.Hold(16,230.476);
+            ++f.s.counts.held;
+            f.s.frame.preHoldMs=230.476;
+            f.s.frame.heldAt=f.s.frame.screen+f.frameTicks;
+            switch (kind) {
+            case 0: f.s.counts.held=0; break;
+            case 1: ++f.ctx.monitor; break;
+            case 2: ++f.ctx.format; break;
+            case 3: ++f.s.frame.reserve; break;
+            case 4: f.s.frame.heldAt=f.s.counts.cutoff; break;
+            case 5: f.s.frame.preHoldMs+=8; break;
+            case 6: f.i.queueDepth=2; break;
+            case 7: ++f.i.sourceSequence; break;
+            case 8: break; // too brief
+            }
+            f.Hold(kind==8 ? 9 : 90,272.201,true);
+            Assert::IsTrue(!f.policy.Baseline());
+        }
+    }
+
     TEST_METHOD(UnverifiedStartupDelayDoesNotSeedSceneCorrections) {
         Feed f;
         f.SetRate(24000.0/1001);

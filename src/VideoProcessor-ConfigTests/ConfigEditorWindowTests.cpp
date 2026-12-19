@@ -4258,7 +4258,8 @@ void testQueueUnitsAndLutControlsUseConsistentRows()
         QStringLiteral("queue_size"),
         QStringLiteral("target_frames"),
         QStringLiteral("active_picture_lookahead_frames"),
-        QStringLiteral("presentation_queue_depth")
+        QStringLiteral("presentation_queue_depth"),
+        QStringLiteral("expected_delay_ms")
     };
     for (const QString& key : queueValueKeys)
     {
@@ -8756,6 +8757,11 @@ void testDisplayRefreshPresentationDefaultAndRoundTrip()
     auto* depth = requireControl<QSpinBox>(window, "config.queue.presentation_queue_depth");
     require(depth->isVisible() && depth->isEnabled() && !refresh->isVisible(),
         "Presentation depth must be editable on Queue");
+    auto* delay = requireControl<QSpinBox>(window, "config.queue.expected_delay_ms");
+    require(delay->isVisible() && delay->isEnabled() && delay->minimum()==0 && delay->maximum()==2000 &&
+        delay->value()==0 && delay->specialValueText()=="Auto" &&
+        requireControl<QLabel>(window,"config.queue.expected_delay_ms.unit")->text()=="ms",
+        "Expected video delay must default to Auto on Queue and use milliseconds");
     window.selectPage(22);
     QCoreApplication::processEvents();
     require(refresh->isVisible() && !depth->isVisible() &&
@@ -8783,13 +8789,17 @@ void testDisplayRefreshPresentationDefaultAndRoundTrip()
     require(depth->value()==2 && depth->minimum()==1 && depth->maximum()==8,"Presentation depth defaults/bounds changed");
     auto* profiles = requireControl<QListWidget>(window, "config.queue.profiles");
     depth->setValue(4);
+    delay->setValue(225);
     profiles->setCurrentRow(1);
+    require(delay->value()==0, "A second queue inherited a delay for another rate");
+    delay->setValue(115);
     require(depth->value()==5, "Changing the default overwrote the selected profile");
     require(optimize->isChecked() && correction->isChecked(), "First queue opt-out leaked to another queue");
     correction->setChecked(false);
     depth->setValue(1);
     profiles->setCurrentRow(0);
     require(depth->value()==4, "Queue depth edit leaked between profiles");
+    require(delay->value()==225, "Expected delay edit leaked between queue profiles");
     require(!optimize->isChecked() && correction->isChecked(), "Delay checkboxes leaked between profiles");
     require(!refresh->isChecked(),"Depth edit enabled every-refresh presentation");
     refresh->setChecked(true);
@@ -8807,7 +8817,10 @@ void testDisplayRefreshPresentationDefaultAndRoundTrip()
         "Every-refresh presentation did not persist");
     require(requireControl<QSpinBox>(reopened,"config.queue.presentation_queue_depth")->value()==4,
         "Presentation depth did not persist");
+    delay = requireControl<QSpinBox>(reopened,"config.queue.expected_delay_ms");
+    require(delay->value()==225, "Preferred film delay did not persist");
     requireControl<QListWidget>(reopened,"config.queue.profiles")->setCurrentRow(1);
+    require(delay->value()==115, "Preferred fast queue delay did not persist");
     require(requireControl<QSpinBox>(reopened,"config.queue.presentation_queue_depth")->value()==1,
         "Second queue profile lost its presentation depth");
     require(!correction->isChecked() &&

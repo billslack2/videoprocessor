@@ -43,6 +43,16 @@ struct DisplayDelay
     int64_t independentReturn = 0;
     double priorIndependentMs = 0, displayWaitMs = 0;
 
+    // Same-chain one-refresh hold, invalidated by a missing or changed source.
+    int64_t heldAt = 0;
+    double preHoldMs = 0;
+
+    // Startup-only proof. Never promote an overfull observation to a
+    // settled reserve or make it available for ordinary scene learning.
+    int64_t surplusSince = 0;
+    size_t surplusReserve = 0;
+    double surplusCallbackMs = 0, surplusDequeueMs = 0;
+
     // A sample belongs to exactly one output lifetime. Callers additionally
     // decide which modes, source range and age are appropriate for their use.
     bool MatchesOutput(uint64_t sourceGeneration, uint64_t outputEpoch,
@@ -79,6 +89,7 @@ struct OutputIntent
     int64_t callback = 0, dequeue = 0;
     uint32_t screenSourceId = UINT32_MAX;
     bool requireSource = false; // shared or unresolved display path
+    size_t startupReserve = 0; // only full or overfull, matched, source-driven film
 };
 
 struct ClockRejection
@@ -475,6 +486,44 @@ class Meter
         next.stableTotalMs = same ? prior.stableTotalMs : next.totalMs;
     }
 
+    // A source can be displayed a period late without a mode change or
+    // FIFO surplus. Keep the exact preceding delay through an observer batch.
+    // Never use a gap inferred from submission pacing or two unrelated clocks.
+    static void TrackHold(DisplayDelay& next, const DisplayDelay& prior,
+        const OutputIntent& i, int64_t frequency)
+    {
+        // Ordinary one-refresh playback has no hold to classify.
+        const double elapsed = (next.screen-prior.screen)*i.hz/frequency;
+        if (std::abs(elapsed-(prior.heldAt ? 1.0 : 2.0))>0.04 ||
+            next.reserve != prior.reserve || next.callbackToScreenMs <= 0) return;
+        const double period = 1000.0 / i.hz;
+        const auto full = [&](const DisplayDelay& f) {
+            return std::abs(f.callbackToDequeueMs/period-f.reserve)<0.125 &&
+                RefillPhase::Target(f.totalMs,f.callbackToScreenMs,f.callbackToDequeueMs,f.reserve,i.hz,0);
+        };
+        const auto outside = [&](const DisplayDelay& f) {
+            return RefillPhase::Outside(f.callbackToScreenMs,f.callbackToDequeueMs,f.reserve,i.hz);
+        };
+        if (!full(next) || !outside(next) ||
+            next.callbackToScreenMs/period-next.reserve<=3.0) return;
+        if (!prior.heldAt) {
+            // Eight consecutive refreshes, at least four of them with
+            // stable delay. Leave room for timestamp jitter at each edge.
+            if (!prior.phaseSince || !prior.stableSince ||
+                (prior.screen-prior.phaseSince)*i.hz/frequency < 7.5 ||
+                (prior.screen-prior.stableSince)*i.hz/frequency < 3.5 ||
+                prior.needsReprime || !full(prior) || outside(prior) ||
+                std::abs((next.callbackToScreenMs-prior.callbackToScreenMs)/period-1.0)>0.10 ||
+                std::abs((next.totalMs-prior.totalMs)/period-1.0)>0.10) return;
+            next.heldAt=next.screen;
+            next.preHoldMs=prior.totalMs;
+        } else if (next.screen-prior.heldAt<=20*frequency &&
+            std::abs((next.totalMs-prior.preHoldMs)/period-1.0)<=0.10) {
+            next.heldAt=prior.heldAt;
+            next.preHoldMs=prior.preHoldMs;
+        }
+    }
+
     void Observe(const OutputIntent& i, const Event& e, int64_t frequency)
     {
         if (e.flags || !e.mode || (e.disposition != 1 && e.disposition != 2) ||
@@ -553,8 +602,26 @@ class Meter
             TrackReserve(next, delay, i, frequency);
         if (continuous && screen && next.screen && delay.screen == screen &&
             e.mode == 3 && mode == 3 && !i.repeat && !previous.repeat && previous.source &&
-            i.source == previous.source+1 && std::abs((at-screen)*i.hz/frequency-1.0) <= 0.04)
-            next.phaseSince = delay.phaseSince ? delay.phaseSince : screen;
+            i.source == previous.source+1) {
+            if (std::abs((at-screen)*i.hz/frequency-1.0) <= 0.04)
+                next.phaseSince = delay.phaseSince ? delay.phaseSince : screen;
+            if (i.screenSourceId!=UINT32_MAX && i.screenSourceId==e.screenSourceId)
+                TrackHold(next, delay, i, frequency);
+        }
+        if (i.startupReserve && next.phaseSince && !switched && i.perRefresh &&
+            i.screenSourceId != UINT32_MAX && i.screenSourceId == e.screenSourceId &&
+            i.callback > 0 && i.callback < i.dequeue && i.dequeue <= i.start) {
+            const double callback=(next.screen-i.callback)*1000.0/frequency;
+            const double dequeue=(i.dequeue-i.callback)*1000.0/frequency;
+            if (RefillPhase::StartupSurplus(next.totalMs,next.leadMs,callback,dequeue,i.startupReserve,i.hz)) {
+                next.surplusReserve=i.startupReserve;
+                next.surplusCallbackMs=callback;
+                next.surplusDequeueMs=dequeue;
+                next.surplusSince=delay.surplusSince && delay.surplusReserve==i.startupReserve &&
+                    std::abs(next.totalMs-delay.totalMs)*i.hz < 100.0 ?
+                    delay.surplusSince : next.screen;
+            }
+        }
         if (next.screen) next.displayWaitMs=headroom.LastDisplayWaitMs();
         if (i.perRefresh && !i.repeat) flipHistory.Record(next,i.hz,frequency,i.settledReserve);
         else flipHistory={};

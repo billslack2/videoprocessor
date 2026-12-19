@@ -154,6 +154,14 @@ namespace VideoProcessorTest
                 document.SetKnown("queue.Normal","presentation_queue_depth",std::to_string(depth));
                 Assert::IsTrue(ConfigEditorCore::ValidateCandidate(document,error),error.c_str());
             }
+            for (const auto* invalid : {"-1","2001","240.5","auto","999999999999999"}) {
+                document.SetKnown("queue.Normal","expected_delay_ms",invalid);
+                Assert::IsFalse(ConfigEditorCore::ValidateCandidate(document,error));
+            }
+            for (const auto* valid : {"0","1","2000","225"}) {
+                document.SetKnown("queue.Normal","expected_delay_ms",valid);
+                Assert::IsTrue(ConfigEditorCore::ValidateCandidate(document,error),error.c_str());
+            }
             document.SetKnown("general","optimize_startup_delay","invalid");
             Assert::IsFalse(ConfigEditorCore::ValidateCandidate(document,error));
             document.SetKnown("general","optimize_startup_delay","false");
@@ -176,6 +184,7 @@ namespace VideoProcessorTest
             Assert::IsTrue(reopened.Load(path,error),error.c_str());
             Assert::AreEqual(std::string("4"),reopened.Get("general","presentation_queue_depth"));
             Assert::AreEqual(std::string("8"),reopened.Get("queue.Normal","presentation_queue_depth"));
+            Assert::AreEqual(std::string("225"),reopened.Get("queue.Normal","expected_delay_ms"));
             Assert::AreEqual(std::string("3"),reopened.Get("queue.Normal","target_frames"));
             Assert::IsTrue(ReadBytes(path).find("# presentation comment")!=std::string::npos);
             using ConfigurationApplyPolicy::Action;
@@ -190,6 +199,8 @@ namespace VideoProcessorTest
             for(const char* section : {"queue","queue.Fast","profiles.queue.Normal"}) {
                 Assert::AreEqual(int(Action::RestartRenderer),int(ConfigurationApplyPolicy::ClassifyChange({section,"presentation_queue_depth"},false)));
                 Assert::AreEqual(int(Action::SaveOnly),int(ConfigurationApplyPolicy::ClassifyChange({section,"presentation_queue_depth"},true)));
+                Assert::AreEqual(int(Action::RestartRenderer),int(ConfigurationApplyPolicy::ClassifyChange({section,"expected_delay_ms"},false)));
+                Assert::AreEqual(int(Action::SaveOnly),int(ConfigurationApplyPolicy::ClassifyChange({section,"expected_delay_ms"},true)));
             }
             DeleteFileW(path.c_str());
         }

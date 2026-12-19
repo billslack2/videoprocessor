@@ -5690,6 +5690,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                 key.toStdString().c_str(), std::to_string(selected));
             markDirty();
         });
+        return spin;
     };
 
     if (sectionPrefix == QStringLiteral("output_display"))
@@ -6248,6 +6249,14 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             0, 8, QStringLiteral("frames"));
         addInteger(QStringLiteral("Presentation queue depth"), QStringLiteral("presentation_queue_depth"),
             1, PresentationConfig::MaximumDepth, QStringLiteral("frames"));
+        auto* expectedDelay = addInteger(QStringLiteral("Expected video delay"), QStringLiteral("expected_delay_ms"),
+            0, PresentationConfig::MaximumExpectedDelayMs, QStringLiteral("ms"));
+        expectedDelay->setSpecialValueText(QStringLiteral("Auto"));
+        expectedDelay->setToolTip(QStringLiteral(
+            "VP Renderer measures from video capture to the time Windows reports the frame on screen. "
+            "Exclude any processing delay from your display or receiver. Enter a preferred delay for this "
+            "profile, or enter 0 for Auto to calculate it from the queue and refresh rate. "
+            "VP may use a different delay to keep playback smooth."));
         auto* startup = addBoolean(QStringLiteral("Optimize startup and resync delay"),
             QStringLiteral("optimize_startup_delay"));
         startup->setToolTip(QStringLiteral(
@@ -8077,6 +8086,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                     return value(QStringLiteral("general"), QStringLiteral("optimize_startup_delay"), QStringLiteral("true"));
                 if (key == QStringLiteral("presentation_queue_depth"))
                     return value(QStringLiteral("general"), key, QString::number(PresentationConfig::DefaultDepth));
+                if (key == QStringLiteral("expected_delay_ms")) return QStringLiteral("0");
                 if (key == QStringLiteral("queue_size")) return QStringLiteral("32");
                 if (key == QStringLiteral("target_frames")) return QStringLiteral("4");
                 if (key == QStringLiteral("active_picture_lookahead_frames")) return QStringLiteral("0");
@@ -8251,7 +8261,8 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                  field.key == QStringLiteral("diagnostic_disable_shader_cache"));
             const bool defaultOnlyField = defaultOnlyRendererField;
             const bool ownDefault = (sectionPrefix == QStringLiteral("queue") &&
-                (field.key == QStringLiteral("optimize_startup_delay") || field.key == QStringLiteral("correct_presentation_delay"))) ||
+                (field.key == QStringLiteral("optimize_startup_delay") || field.key == QStringLiteral("correct_presentation_delay") ||
+                 field.key == QStringLiteral("expected_delay_ms"))) ||
                 (sectionPrefix == QStringLiteral("output_display") && field.key == QStringLiteral("fullscreen_presentation"));
             const bool useDefault = defaultProfile || ownDefault;
             QString configured = raw;

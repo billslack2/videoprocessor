@@ -44,27 +44,84 @@ namespace RefillPhase
         return (queued < 0.125 && lead < MinimumLead-0.04) || lead > MinimumLead+1.04;
     }
 
-    // A renderer reset may only spend time left in its original startup.
-    // No count of timer ticks can request another reset. The caller needs
-    // new, measured evidence from the reset queue for each correction.
+    // The capture clock precedes the callback. Use both timestamps from the
+    // same source. Only this matched three-slot path has a known transfer cost.
+    struct DelayTarget {
+        double center = 0, requested = 0, tolerance = 0, error = 0;
+        bool retry = false;
+        explicit operator bool() const { return center > 0; }
+    };
+
+    inline DelayTarget Target(double totalMs, double callbackMs, double dequeueMs,
+                              size_t reserve, double hz, int expectedMs)
+    {
+        if (!Supported(hz) || reserve < 2 || reserve > 16 ||
+            !(totalMs >= callbackMs && callbackMs > dequeueMs && dequeueMs > 0)) return {};
+        const double period = 1000.0 / hz;
+        const double delivery = totalMs - callbackMs;
+        const double queued = dequeueMs / period - reserve;
+        if (!(delivery <= period * (hz < 30 ? 0.25 : 0.35) &&
+              queued > -0.125 && queued <= 2.25)) return {};
+        // The first eligible refresh is at or after full stock plus the
+        // scheduling margin. A user preference cannot demand extra buffering
+        // or a smaller reserve. Compare candidate edges in capture time.
+        const double first = (reserve + 2 + MinimumLead) * period + delivery;
+        const double center = first + period * 0.5;
+        const double requested = expectedMs > 0 ?
+            (expectedMs < first ? first : expectedMs > first + period ? first + period : expectedMs)
+            : center;
+        const double error = totalMs - requested;
+        const double tolerance = 0.60 * period;
+        // A late display is recoverable only if the previous edge is
+        // admissible and closer. An underfilled queue needs independent
+        // reserve evidence, never just a positive delay preference.
+        const bool earlier = totalMs - period >= first &&
+            (error > tolerance || totalMs > center + tolerance);
+        return {center,requested,tolerance,error,earlier};
+    }
+
+    // A startup can carry surplus sources above the configured reserve.
+    // These are diagnostic only. Never pass them to scene or reserve learning
+    // as a settled source. Require both FIFO age and a long presentation lead.
+    inline bool StartupSurplus(double total, double lead, double callback, double dequeue,
+                               size_t reserve, double hz)
+    {
+        if (!Target(total,callback,dequeue,reserve,hz,0)) return false;
+        const double scale=hz/1000.0;
+        return hz < 30 && lead*scale >= 3.45 && lead*scale <= 5.0 &&
+            dequeue*scale-reserve >= 0.875 && callback*scale-reserve >= 4.0 &&
+            callback*scale-reserve <= 6.25 && callback-dequeue >= lead;
+    }
+
+    // Keep the correction deadline tied to the original signal. Even a
+    // fallback release at that deadline gets a passive verification window.
+    // No polling tick extends the correction budget or the attempt limit.
     class Verification {
-        uint64_t end = 0, next = 0, generation = 0, revision = 0;
+        uint64_t end = 0, observeUntil = 0, next = 0, generation = 0, revision = 0;
+        unsigned attempts = 0;
     public:
         void Begin(uint64_t requested, uint64_t now, uint64_t renderer, uint64_t target) {
             end = requested+5000;
             generation = renderer;
             revision = target;
-            Restarted(now);
+            attempts = 0;
+            Arm(now);
         }
-        void Restarted(uint64_t now) { next = now+1000 < end ? now+1000 : 0; }
+        void Restarted(uint64_t now) { ++attempts; Arm(now); }
         bool Take(uint64_t now, uint64_t renderer, uint64_t target) {
-            if (now >= end || generation != renderer || revision != target) next=0;
+            if (now >= observeUntil || generation != renderer || revision != target) next=0;
             if (!next || now<next) return false;
-            next = now+100 < end ? now+100 : 0;
+            next = now+100 < observeUntil ? now+100 : 0;
             return true;
         }
-        bool CanCorrect(uint64_t now) const { return now+500 < end; }
+        bool CanCorrect(uint64_t now) const { return attempts < 2 && now+500 < end; }
+        unsigned Attempts() const { return attempts; }
         uint64_t Next() const { return next; }
+    private:
+        void Arm(uint64_t now) {
+            observeUntil = now+3000 > end ? now+3000 : end;
+            next = now+1000;
+        }
     };
 
     // The old pending flips can reach the observer after reset. They can

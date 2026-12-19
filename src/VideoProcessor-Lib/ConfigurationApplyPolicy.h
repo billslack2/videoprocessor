@@ -252,6 +252,7 @@ namespace ConfigurationApplyPolicy
         // Start with a fresh delay history when a queue policy changes.
         if ((NormalizeSection(change.key) == "presentation_queue_depth" ||
              NormalizeSection(change.key) == "optimize_startup_delay" ||
+             NormalizeSection(change.key) == "expected_delay_ms" ||
              NormalizeSection(change.key) == "correct_presentation_delay") &&
             (HasPrefix(NormalizeSection(change.section), "queue") ||
              HasPrefix(NormalizeSection(change.section), "profiles.queue")))

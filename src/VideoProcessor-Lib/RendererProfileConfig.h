@@ -884,6 +884,8 @@ namespace RendererProfileConfig
 			if (key == "queue_size") return ParseInteger(value, 1, INT_MAX, parsed);
 			if (key == "optimize_startup_delay" || key == "correct_presentation_delay")
 				return IsBoolean(value);
+			if (key == "expected_delay_ms")
+				return ParseInteger(value, 0, PresentationConfig::MaximumExpectedDelayMs, parsed);
 			if (key == "presentation_queue_depth")
 				return ParseInteger(value, 1, PresentationConfig::MaximumDepth, parsed);
 			if (key == "lead_frames" || key == "target_frames" ||
@@ -1925,6 +1927,8 @@ namespace RendererProfileConfig
 				if (group.name == "queue") {
 					profile.settings.erase("optimize_startup_delay");
 					profile.settings.erase("correct_presentation_delay");
+					// The first profile can target an entirely different refresh rate.
+					profile.settings.erase("expected_delay_ms");
 				} else if (group.name == "output_display") {
 					profile.settings.erase("fullscreen_presentation");
 				}
@@ -3303,6 +3307,13 @@ namespace RendererProfileConfig
 		};
 		if (!resolveDelay("optimize_startup_delay", queue.delay.startup) ||
 			!resolveDelay("correct_presentation_delay", queue.delay.presentation)) return false;
+		const auto expectedDelay = settings.find("expected_delay_ms");
+		if (expectedDelay != settings.end() &&
+			!ParseInteger(expectedDelay->second, 0, PresentationConfig::MaximumExpectedDelayMs, queue.delay.expectedMs))
+		{
+			error = "[queue." + profileName + "] expected_delay_ms is invalid";
+			return false;
+		}
 		auto resolveSize = [&](const char* key, int minimum, int maximum,
 			bool& configured, size_t& resolved) -> bool
 		{
