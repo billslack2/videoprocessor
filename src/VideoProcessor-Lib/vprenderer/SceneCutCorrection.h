@@ -25,6 +25,8 @@ public:
         uint64_t format=0;
         int64_t liveStart=0;
         bool allowLearning=true, startupActive=false;
+        int64_t lateRefillSince=0;
+        int expectedMs=0;
     };
     void Reset() { *this = {}; }
     // Only the queue owner can account for a hole in input sequence. Preserve
@@ -259,6 +261,27 @@ public:
                     quietUntil=ctx.now+3*s.frequency;
                 }
                 return d;
+            }
+            // If the last startup check proved an extra refresh but ran
+            // out of time, do not learn that plateau as normal. Only the
+            // same uninterrupted episode can seed the reachable earlier edge.
+            // A fresh prepared cut and ordinary verification are still required.
+            if (ctx.lateRefillSince>0 && f.offTargetSince==ctx.lateRefillSince &&
+                f.mode==3 && monitor && format && f.reserve==reserve && !f.heldAt &&
+                f.offTargetSince>streamAt && f.phaseSince && f.phaseSince<=f.offTargetSince &&
+                f.screen>=f.offTargetSince && f.screen-f.offTargetSince>=2*s.frequency) {
+                const auto t=RefillPhase::Target(f.totalMs,f.callbackToScreenMs,f.callbackToDequeueMs,
+                    reserve,i.displayRateHz,ctx.expectedMs);
+                if (t.retry && std::abs(t.error-period)<=t.tolerance &&
+                    std::abs(f.callbackToDequeueMs/period-reserve)<0.125) {
+                    learn=0;
+                    if (!ctx.startupActive && fresh && i.queueDepth==reserve &&
+                        f.leadMs>=MinimumDropLead(period) && f.Recent(ctx.now,s.frequency/2)) {
+                        base=f.totalMs-period;
+                        quietUntil=ctx.now+3*s.frequency;
+                    }
+                    return d;
+                }
             }
             if (!ctx.allowLearning) {
                 // Submission jitter can move the Present-to-screen lead just

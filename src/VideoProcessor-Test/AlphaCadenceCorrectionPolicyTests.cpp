@@ -826,6 +826,45 @@ public:
         }
     }
 
+    TEST_METHOD(VerifiedLateRefillUsesOnlyItsOwnEpisodeAtAPreparedCut) {
+        for(int condition=0; condition<5; ++condition) {
+            Feed f;
+            f.SetRate(24000.0/1001);
+            f.ctx.startupActive=true;
+            f.ctx.allowLearning=false;
+            f.ctx.monitor=12; f.ctx.format=1;
+            f.i.queueDepth=f.i.desiredQueueDepth=f.s.frame.reserve=3;
+            f.s.frame.leadMs=127.114;
+            f.s.frame.callbackToScreenMs=261.337;
+            f.s.frame.callbackToDequeueMs=125.555;
+            const double late=267.033;
+            f.Hold(12,late);
+            f.ctx.lateRefillSince=f.s.frame.offTargetSince=f.s.frame.phaseSince=f.s.frame.screen;
+            f.Hold(60,late,true);
+            Assert::IsFalse(bool(f.policy.Baseline()));
+            f.ctx.startupActive=false;
+            if(condition==1) ++f.ctx.lateRefillSince;
+            if(condition==2) ++f.ctx.monitor;
+            if(condition==3) f.ctx.expectedMs=254;
+            if(condition==4) f.s.frame.callbackToDequeueMs=137;
+            f.Hold(1,late,true);
+            if(condition) {
+                Assert::IsFalse(bool(f.policy.Baseline()));
+                continue;
+            }
+            Assert::AreEqual(late-1001./24,f.policy.Baseline(),.001);
+            f.Hold(100,late);
+            f.ctx.dropPrepared=false;
+            f.Hold(1,late,true);
+            f.ctx.dropPrepared=true;
+            auto a=f.Step(late,true);
+            Assert::IsTrue(a.action==AlphaCadenceAction::Drop && f.Recheck());
+            f.Hold(6,late,true);
+            Assert::IsTrue(f.Step(late-1001./24).lastVerificationSucceeded);
+            f.Hold(50,late-1001./24,true);
+        }
+    }
+
     TEST_METHOD(HoldCannotRestoreAnUnrelatedOrUnconfirmedBaseline) {
         for (int kind=0;kind<9;++kind) {
             Feed f;

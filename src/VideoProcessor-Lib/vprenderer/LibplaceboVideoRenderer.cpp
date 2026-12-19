@@ -4841,6 +4841,9 @@ struct LibplaceboVideoRenderer::Impl
     size_t latestSettledReserve = 0; // protected by osdDelayMutex
     size_t latestStartupReserve = 0;
     int latestExpectedMs = 0;
+    // Starts of uninterrupted, measured late episodes, never a delay
+    // reused across outputs. A new observation epoch can't match this QPC.
+    std::atomic<int64_t> lateRefillSince{0};
     bool startupDelayPending = false; // protected by osdDelayMutex
     double osdReferenceMs = 0; // published with osdDelayEstimate
     int64_t osdReferenceCutoff = 0;
@@ -15315,11 +15318,17 @@ struct LibplaceboVideoRenderer::Impl
                  activePictureIdentity.sourceFormatGeneration, sceneStartTicket,
                  !activeSettings.delay.startup || startupFlip.AllowsLearning(
                      sceneStartTicket, observation.frame, correctionInput.displayRateHz, desiredQueueDepth),
-                 activeSettings.delay.startup && startupFlip.Active(sceneStartTicket)});
+                 activeSettings.delay.startup && startupFlip.Active(sceneStartTicket),
+                 activeSettings.delay.startup ? lateRefillSince.load(std::memory_order_acquire) : 0,
+                 activeSettings.delay.expectedMs});
             if (!priorBase && sceneCut.Baseline()>0 && sceneCut.Baseline()==observation.frame.preHoldMs)
                 DebugLog::Log("VP scene delay restored: source=%llu observed=%llu held_qpc=%lld base_ms=%.3f age_ms=%.3f",
                     sourceSequence, observation.frame.source, observation.frame.heldAt,
                     sceneCut.Baseline(), observation.frame.totalMs);
+            if (!priorBase && sceneCut.Baseline()>0 && observation.frame.offTargetSince &&
+                observation.frame.offTargetSince==lateRefillSince.load(std::memory_order_acquire))
+                DebugLog::Log("VP late refill reference: source=%llu observed=%llu base_ms=%.3f age_ms=%.3f",
+                    sourceSequence, observation.frame.source, sceneCut.Baseline(), observation.frame.totalMs);
             if (correctionDecision.due && correctionDecision.diagnostic.sceneEventFresh &&
                 correctionDecision.blockReason==AlphaCadenceBlockReason::WaitingForFreshScene)
                 DebugLog::Log("VP scene correction deferred: source=%llu scene=%llu action=%d reason=upload_not_ready",
@@ -26243,7 +26252,7 @@ bool LibplaceboVideoRenderer::QueryFullscreenQueue(double& totalMs, bool& reprim
         frame.callbackToDequeueMs=frame.surplusDequeueMs;
         frame.needsReprime=true;
     }
-    if (!frame.stableSince || frame.screen-frame.stableSince < frequency) return false;
+    if (!frame.stableSince || frame.screen-frame.stableSince < frequency/2) return false;
     AlphaOsdDelayEstimate output;
     int configured=0;
     {
@@ -26271,18 +26280,24 @@ bool LibplaceboVideoRenderer::QueryFullscreenQueue(double& totalMs, bool& reprim
         PrefillTargetLocked() != frame.reserve || m_frameQueue.size() < frame.reserve ||
         m_frameQueue.size() > frame.reserve + (surplus ? 3 : 1)) return false;
     totalMs = frame.totalMs;
-    // Require a continuous second on this exact display before treating
-    // a phase discrepancy as sustained.
-    const bool outside = frame.offTargetSince && frame.screen-frame.offTargetSince>=frequency &&
-        frame.phaseSince && frame.screen-frame.phaseSince>=frequency;
-    if (!frame.needsReprime && frame.offTargetSince && !outside) return false;
     const auto target=RefillPhase::Target(totalMs,frame.callbackToScreenMs,
         frame.callbackToDequeueMs,frame.reserve,output.refreshHz,configured);
-    // A healthy full queue may already satisfy a manual preference.
-    // Surplus, a short queue and a confirmed hold always take precedence.
+    // Only an actual refill with sustained excess, an exact full FIFO and
+    // a reachable previous edge can qualify sooner than the initial reset.
+    const bool afterRefill=m_impl->refillClock.generation==frame.generation;
+    const bool confirmedLate=afterRefill && target.retry && !surplus &&
+        frame.offTargetSince && frame.phaseSince &&
+        std::abs(frame.callbackToDequeueMs*output.refreshHz/1000.0-frame.reserve)<0.125;
+    const int64_t needed=confirmedLate ? frequency/2 : frequency;
+    if (frame.screen-frame.stableSince < needed) return false;
+    const bool outside = frame.offTargetSince && frame.screen-frame.offTargetSince>=needed &&
+        frame.phaseSince && frame.screen-frame.phaseSince>=needed;
+    if (!frame.needsReprime && frame.offTargetSince && !outside) return false;
     const bool keep = target.preferCurrent && !frame.heldAt;
     reprime = frame.needsReprime || (outside && !keep) || (target.retry && frame.phaseSince &&
-        frame.screen-frame.phaseSince >= frequency);
+        frame.screen-frame.phaseSince >= needed);
+    if (confirmedLate && outside && !frame.heldAt)
+        m_impl->lateRefillSince.store(frame.offTargetSince,std::memory_order_release);
     guard.unlock();
     DebugLog::Log("VP delay target: generation=%llu source=%llu reserve=%zu refresh_hz=%.6f expected_ms=%.3f configured_ms=%d actual_ms=%.3f tolerance_ms=%.3f paired=%d reprime=%d auto_ms=%.3f surplus=%d",
         frame.generation,frame.source,frame.reserve,output.refreshHz,target.requested,configured,
@@ -29242,6 +29257,7 @@ void LibplaceboVideoRenderer::RenderLoop()
         bool lookaheadCompleted=false,lookaheadAttempted=false;
         double lookaheadLateMs=0;
         bool previewBacklog=false, repeatSurplus=false;
+        uint64_t previewGeneration=0;
         PresentationAnalysisBudget::Ticket lookaheadTicket;
 		double renderLockWaitMs = 0.0;
 		// Inspect current + future buffered frames before consuming current. Never
@@ -29275,17 +29291,20 @@ void LibplaceboVideoRenderer::RenderLoop()
 			m_previewWaiting = !alreadyReady;
             if (!alreadyReady)
                 TryEarlyHdr(previewLock,earlyHdrMs,earlyHdrCpuMs,earlyHdrIdleMs,acquired);
-            if (!alreadyReady && delayPolicy.startup) {
-                m_queueChanged.wait(previewLock, [this]() {
+            // A live reset can interrupt either wait. Re-enter the timing
+            // check for each new generation, at most once per refill. Waiting
+            // directly for normal stock here can skip the release opportunity.
+            while (!m_stopRequested && !CanDequeueLocked()) {
+                m_queueChanged.wait(previewLock, [&]() {
                     return m_stopRequested || CanDequeueLocked() ||
-                        (m_startupPrefillPending && m_reprimeLiveOutput && m_impl->refillClock.generation &&
+                        (delayPolicy.startup && !m_previewSuspended && m_startupPrefillPending &&
+                         m_reprimeLiveOutput && m_impl->refillResult==Impl::RefillResult::Pending &&
                          m_frameQueue.size()==PrefillTargetLocked()+2 &&
                          (!m_impl->formatter || m_frameQueue.front().converted));
                 });
                 if (!m_stopRequested && !CanDequeueLocked()) WaitForRefillLocked(previewLock);
             }
-            if (!alreadyReady)
-                m_queueChanged.wait(previewLock, [this]() { return m_stopRequested || CanDequeueLocked(); });
+            previewGeneration=m_queueGeneration;
 			const auto resumed = SteadyClockNowNs();
 			m_previewWaiting = false;
 			if (m_stopRequested) break;
@@ -29587,12 +29606,15 @@ void LibplaceboVideoRenderer::RenderLoop()
             preCpuMs=CpuStamp::Read().Since(preCpuStart);
 			const auto waitStarted = SteadyClock::now();
 			std::unique_lock<std::mutex> lock(m_queueMutex);
-			m_queueChanged.wait(lock, [this]()
+			m_queueChanged.wait(lock, [this,previewGeneration]()
 			{
-				return m_stopRequested || CanDequeueLocked();
+				return m_stopRequested || previewGeneration!=m_queueGeneration || CanDequeueLocked();
 			});
 			if (m_stopRequested)
 				break;
+            // Preview references have been released. Never admit a new
+            // generation using the previous generation's preview decision.
+            if (previewGeneration!=m_queueGeneration) continue;
 			dequeueWaitMs = std::chrono::duration<double, std::milli>(
 				SteadyClock::now() - waitStarted).count();
             preCpuStart=CpuStamp::Read();
@@ -31203,6 +31225,7 @@ void LibplaceboVideoRenderer::BeginQueueGeneration(
             m_impl->refillEpoch = epoch;
             m_impl->refillChain = chain;
             m_impl->refillPlan = {};
+            m_impl->lateRefillSince.store(0,std::memory_order_release);
             m_impl->refillHead = 0;
             m_impl->refillResult = m_impl->refillClock.generation ?
                 Impl::RefillResult::Pending : Impl::RefillResult::Unavailable;
