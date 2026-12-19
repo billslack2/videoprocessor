@@ -30,6 +30,7 @@ struct DisplayDelay
     int64_t flipChange = 0;
 
     // Consecutive, individually matched sources on one direct output.
+    int64_t phaseSince = 0; // consecutive single-refresh independent flips on one output
     int64_t stableSince = 0;
     double stableTotalMs = 0;
     bool needsReprime = false;
@@ -526,6 +527,10 @@ class Meter
         auto next = MeasureDelay(i, at, frequency, e.mode);
         if (i.settledReserve && continuous && !switched)
             TrackReserve(next, delay, i, frequency);
+        if (continuous && screen && next.screen && delay.screen == screen &&
+            e.mode == 3 && mode == 3 && !i.repeat && !previous.repeat && previous.source &&
+            i.source == previous.source+1 && std::abs((at-screen)*i.hz/frequency-1.0) <= 0.04)
+            next.phaseSince = delay.phaseSince ? delay.phaseSince : screen;
         if (next.screen) next.displayWaitMs=headroom.LastDisplayWaitMs();
         if (i.perRefresh && !i.repeat) flipHistory.Record(next,i.hz,frequency,i.settledReserve);
         else flipHistory={};

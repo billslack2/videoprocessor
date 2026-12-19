@@ -1,0 +1,76 @@
+#pragma once
+#include <PresentationRates.h>
+#include <cmath>
+#include <cstdint>
+#include <cstddef>
+
+// Carry only scanout phase across an intentional live FIFO reset. Never
+// transplant a delay, a frame or a controller vote into the next generation.
+namespace RefillPhase
+{
+    struct Clock {
+        int64_t screen = 0, frequency = 0;
+        double hz = 0;
+        uint64_t generation = 0, revision = 0, viewport = 0;
+        size_t reserve = 0;
+    };
+
+    struct Plan {
+        int64_t release = 0, target = 0;
+        explicit operator bool() const { return target > 0; }
+    };
+
+    inline bool Supported(double hz)
+    {
+        using PresentationConfig::MatchedSourceRate;
+        return MatchedSourceRate(24000.0/1001, hz) || MatchedSourceRate(24, hz) ||
+               MatchedSourceRate(60000.0/1001, hz) || MatchedSourceRate(60, hz);
+    }
+
+    // The normal stock is reserve + three. With reserve + two available,
+    // use the unused part of the existing last capture interval for work.
+    // Target the first refresh at least 1/8 period beyond normal release.
+    // Opening 7/8 period before that refresh puts the previous edge behind
+    // us, even for very cheap frames. Never extend ordinary admission.
+    inline Plan Schedule(const Clock& clock, int64_t callback, int64_t now)
+    {
+        if (clock.frequency <= 0 || clock.screen <= 0 || !Supported(clock.hz) ||
+            clock.reserve < 2 || clock.reserve > 16 || callback <= 0 || callback > now ||
+            clock.screen > now || now - clock.screen > clock.frequency / 2) return {};
+        const double period = clock.frequency / clock.hz;
+        const double normal = (clock.reserve + 2) * period;
+        if (now - callback >= normal || now - callback < normal - 1.25 * period) return {};
+        const double edge = ((callback - clock.screen) + normal) / period;
+        const double target = std::ceil(edge + 0.125) * period;
+        const double release = target - 0.875 * period;
+        if (release >= callback - clock.screen + normal ||
+            target - (now - clock.screen) < 0.60 * period) return {};
+        return {clock.screen + std::llround(release), clock.screen + std::llround(target)};
+    }
+
+    template<class Queue>
+    inline bool Ready(const Clock& clock, const Queue& queue, uint64_t generation,
+                      uint64_t revision, uint64_t viewport, size_t reserve, unsigned slots,
+                      size_t preroll, size_t future, double displayHz, double captureHz)
+    {
+        if (!clock.screen || clock.frequency <= 0 || generation != clock.generation ||
+            revision != clock.revision || viewport != clock.viewport || slots != 3 ||
+            reserve != clock.reserve || preroll > reserve || future > reserve ||
+            reserve < 2 || queue.size() != reserve + 2 ||
+            !PresentationConfig::SameCaptureMode(captureHz, displayHz, clock.hz)) return false;
+        const auto& first = queue.front();
+        const auto format = first.activePictureIdentity.sourceFormatGeneration;
+        if (!format || !first.sourceSequence) return false;
+        const double period = clock.frequency / clock.hz;
+        size_t n = 0;
+        for (const auto& q : queue) {
+            if (q.generation != generation || q.sourceSequence != first.sourceSequence+n ||
+                q.activePictureIdentity.sourceFormatGeneration != format ||
+                q.conversionFailed || q.cadenceRepeat || q.frame.IsSourceDiscontinuity() ||
+                q.callbackQpc <= 0 || std::abs((q.callbackQpc - first.callbackQpc) - n * period) > period * 0.2)
+                return false;
+            ++n;
+        }
+        return true;
+    }
+}

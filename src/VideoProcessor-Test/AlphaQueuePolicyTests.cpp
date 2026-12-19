@@ -2,6 +2,7 @@
 #include "CppUnitTest.h"
 
 #include <vprenderer/AlphaQueuePolicy.h>
+#include <vprenderer/RefillPhase.h>
 #include <vprenderer/PlaybackPreparation.h>
 #include <PresentationRates.h>
 #include <vprenderer/DxgiFlipQueue.h>
@@ -25,6 +26,96 @@ namespace Tests
 	TEST_CLASS(AlphaQueuePolicyTests)
 	{
 	public:
+        TEST_METHOD(RefillSameDisplayEdgeDespiteDifferentFirstDrawCosts)
+        {
+            // Two identical phase observations with a 1 ms margin on either
+            // side of a refresh used to settle one frame apart.
+            constexpr int64_t start=10000000, ticks=2400000, period=100000;
+            for(int offset : {26000,27000,28000,45000,63000}) {
+                RefillPhase::Clock c{start-period+offset,ticks,24,2,5,4,3};
+                const auto p=RefillPhase::Schedule(c,start,start+4*period);
+                Assert::IsTrue(p && p.release>start+4*period && p.release<start+5*period);
+                Assert::IsTrue(p.target==start+5*period+offset);
+                for(int cost : {offset-2400,offset+2400}) {
+                    Assert::IsTrue(p.release+cost>p.target-period && p.release+cost<p.target);
+                }
+            }
+        }
+
+        TEST_METHOD(RefillDeadlineUsesOnlyOriginalCaptureWait)
+        {
+            for (double hz : {24000.0/1001,24.,60000.0/1001,60.}) {
+                constexpr int64_t ticks=10000000, start=20000000;
+                const double period=ticks/hz;
+                for(size_t reserve : {2u,3u,4u,5u}) {
+                    const auto now=start+std::llround(period*(reserve+1));
+                    const auto limit=start+std::llround(period*(reserve+2));
+                    unsigned opens=0;
+                    for (int j=0;j<1000;++j) {
+                        const auto edge=start-std::llround((1.-j/1000.)*period);
+                        RefillPhase::Clock c{edge,ticks,hz,2,5,4,reserve};
+                        const auto p=RefillPhase::Schedule(c,start,now);
+                        if(!p) continue;
+                        ++opens;
+                        Assert::IsTrue(p.release>=now && p.release<=limit);
+                        Assert::IsTrue(std::abs((p.target-p.release)/period-0.875)<0.0001);
+                        Assert::IsTrue(std::abs((p.target-edge)/period-std::round((p.target-edge)/period))<0.0001);
+                    }
+                    Assert::IsTrue(opens>=740 && opens<=760);
+                }
+            }
+        }
+
+        TEST_METHOD(RefillNeverBorrowsStaleOrUnsupportedClocks)
+        {
+            RefillPhase::Clock c{9999000,2400000,24,2,5,4,3};
+            for(double hz : {0.,25.,30.,50.,120.,std::numeric_limits<double>::quiet_NaN()}) {
+                c.hz=hz;
+                Assert::IsFalse(bool(RefillPhase::Schedule(c,10000000,10400000)));
+            }
+            c.hz=24;
+            Assert::IsFalse(bool(RefillPhase::Schedule(c,0,10400000)));
+            Assert::IsFalse(bool(RefillPhase::Schedule(c,10000000,10501000)));
+            Assert::IsFalse(bool(RefillPhase::Schedule(c,10000000,10200000)));
+            c.screen=9000000;
+            Assert::IsFalse(bool(RefillPhase::Schedule(c,10000000,10400000)));
+            c.screen=10400001;
+            Assert::IsFalse(bool(RefillPhase::Schedule(c,10000000,10400000)));
+        }
+
+        TEST_METHOD(RefillRequiresTheExactNewSourceWindowAndOutput)
+        {
+            struct Sample {
+                struct { uint64_t sourceFormatGeneration=3; } activePictureIdentity;
+                struct { bool gap=false; bool IsSourceDiscontinuity() const { return gap; } } frame;
+                uint64_t generation=4, sourceSequence=0;
+                bool cadenceRepeat=false, conversionFailed=false;
+                int64_t callbackQpc=0;
+            };
+            std::deque<Sample> q(5);
+            for(int i=0;i<5;++i) { q[i].sourceSequence=i+5; q[i].callbackQpc=1000000+i*100000; }
+            const auto base=q;
+            RefillPhase::Clock clock{900000,2400000,24,4,3,1,3};
+            auto check=[&](size_t slots=3,size_t future=3,size_t pre=3,double hz=24.) {
+                return RefillPhase::Ready(clock,q,4,3,1,3,static_cast<unsigned>(slots),pre,future,hz,hz);
+            };
+            Assert::IsTrue(check());
+            Assert::IsFalse(check(2) || check(3,4) || check(3,3,4) || check(3,3,3,23.976));
+            ++clock.revision; Assert::IsFalse(check()); --clock.revision;
+            ++clock.viewport; Assert::IsFalse(check()); --clock.viewport;
+            ++clock.generation; Assert::IsFalse(check()); --clock.generation;
+            auto reject=[&]() { Assert::IsFalse(check()); q=base; };
+            q[3].sourceSequence++; reject();
+            q[0].generation++; reject();
+            q[1].cadenceRepeat=true; reject();
+            q[1].activePictureIdentity.sourceFormatGeneration++; reject();
+            q[2].callbackQpc+=80000; reject();
+            q[2].conversionFailed=true; reject();
+            q[3].frame.gap=true; reject();
+            q.pop_back(); reject();
+            q.emplace_back(); reject();
+        }
+
         TEST_METHOD(EarlyHdrWakesOnlyWithTimeRemainingInsideOneInputPeriod)
         {
             for(double hz : {23.976,24.0,25.0,29.97,50.0,59.94,60.0}) {

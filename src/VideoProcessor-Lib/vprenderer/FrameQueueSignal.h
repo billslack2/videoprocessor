@@ -46,6 +46,11 @@ public:
 
     template<class Predicate>
     Wake WaitForHdr(std::unique_lock<std::mutex>& lock, double ms, Predicate interrupted) {
+        return WaitForDeadline(lock, ms, interrupted);
+    }
+
+    template<class Predicate>
+    Wake WaitForDeadline(std::unique_lock<std::mutex>& lock, double ms, Predicate interrupted) {
         if (interrupted()) return Wake::Interrupted;
         if (!(ms >= 0.0 && ms <= 50.0)) return Wake::Unavailable;
         if (ms == 0.0) return Wake::Deadline;

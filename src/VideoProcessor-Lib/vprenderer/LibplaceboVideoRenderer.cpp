@@ -12,6 +12,7 @@
 #include <SourceAspectPublication.h>
 #include "PassiveDisplayObserver.h"
 #include "StartupFlipRecovery.h"
+#include "RefillPhase.h"
 #if defined(VP_SCENE_CORRECTION)
 #include "SceneCutCorrection.h"
 #endif
@@ -4876,6 +4877,10 @@ struct LibplaceboVideoRenderer::Impl
     std::atomic<uint64_t> longSubmissions{0}, twoRefresh{0}, repeatPresents{0};
     PassiveDisplayObserver displayObserver;
     std::atomic<int64_t> liveStartCutoff{0}; // UI publishes once per completed live warm-up
+    // Owned by the source queue, including while the timer releases its lock.
+    RefillPhase::Clock refillClock{};
+    RefillPhase::Plan refillPlan{};
+    uint64_t refillHead = 0;
     StartupFlipRecovery startupFlip; // render thread only
     StartupFlipRecovery::EarlyReserve earlyReserve; // render thread only
     FlipTransitionRecovery flipTransition;
@@ -25311,7 +25316,7 @@ void LibplaceboVideoRenderer::ResetLiveQueue()
     // new-packet native bar proof can revalidate native format continuity.
 	if (m_impl)
         m_impl->RequestPresentationStateReset(QueueNativeResetKind::QUEUE_ONLY);
-	BeginQueueGeneration("live queue reset");
+	BeginQueueGeneration("live queue reset",false,true);
 	m_sceneDetectorGeneration.fetch_add(1, std::memory_order_acq_rel);
 }
 
@@ -29159,6 +29164,8 @@ void LibplaceboVideoRenderer::RenderLoop()
 		double cadenceDeadlineSeconds = 0.0;
 		bool prefillReleased = false;
         bool freshStart = false, liveReprime = false;
+        bool refillPhaseUsed = false;
+        double refillTargetMs = 0, refillClockMs = 0;
         size_t startupRetired = 0;
         uint64_t startupGeneration = 0;
         double startupOldestMs = -1, startupSelectedMs = -1;
@@ -29215,8 +29222,14 @@ void LibplaceboVideoRenderer::RenderLoop()
 			m_previewWaiting = !alreadyReady;
             if (!alreadyReady)
                 TryEarlyHdr(previewLock,earlyHdrMs,earlyHdrCpuMs,earlyHdrIdleMs,acquired);
-			if (!alreadyReady)
-				m_queueChanged.wait(previewLock, [this]() { return m_stopRequested || CanDequeueLocked(); });
+            if (!alreadyReady && delayPolicy.startup) {
+                m_queueChanged.wait(previewLock, [this]() {
+                    return m_stopRequested || CanDequeueLocked() || RefillReadyLocked();
+                });
+                if (!m_stopRequested && !CanDequeueLocked()) WaitForRefillLocked(previewLock);
+            }
+            if (!alreadyReady)
+                m_queueChanged.wait(previewLock, [this]() { return m_stopRequested || CanDequeueLocked(); });
 			const auto resumed = SteadyClockNowNs();
 			m_previewWaiting = false;
 			if (m_stopRequested) break;
@@ -29517,6 +29530,15 @@ void LibplaceboVideoRenderer::RenderLoop()
 			{
 				prefillTarget = QueueAdmissionDepthLocked(&freshStart);
                 liveReprime = m_reprimeLiveOutput;
+                if (liveReprime && delayPolicy.startup) {
+                    const auto& clock = m_impl->refillClock;
+                    const auto& plan = m_impl->refillPlan;
+                    const auto now = PerformanceCounterNow();
+                    const double scale = clock.frequency ? 1000.0 / clock.frequency : 0;
+                    refillPhaseUsed = m_impl->refillHead && RefillReadyLocked();
+                    refillTargetMs = plan ? (plan.target-now)*scale : 0;
+                    refillClockMs = clock.screen ? (now-clock.screen)*scale : 0;
+                }
                 if (m_frameQueue.front().callbackQpc > 0)
                     startupSelectedMs = DxgiFlipQueue::Ms(PerformanceCounterNow() - m_frameQueue.front().callbackQpc);
 				m_transferStock = prefillTarget;
@@ -29741,13 +29763,14 @@ void LibplaceboVideoRenderer::RenderLoop()
 		if (prefillReleased)
 		{
 			DebugLog::Log(
-				"Alpha queue startup prefill released: generation=%llu depth=%zu target=%zu source_target=%zu verified_flip_depth=%u fresh_start=%d source=%llu callback_age_ms=%.3f startup_retired=%zu prior_age_ms=%.3f live_reprime=%d",
+				"Alpha queue startup prefill released: generation=%llu depth=%zu target=%zu source_target=%zu verified_flip_depth=%u fresh_start=%d source=%llu callback_age_ms=%.3f startup_retired=%zu prior_age_ms=%.3f live_reprime=%d phase_release=%d clock_ms=%.3f target_in_ms=%.3f",
 				static_cast<unsigned long long>(frameGeneration),
 				prefillDepth,
 				prefillTarget, desiredQueueDepth, m_impl->flipQueue.Depth(),
                 int(freshStart), sourceSequence, startupSelectedMs,
                 startupGeneration == frameGeneration ? startupRetired : size_t(0),
-                startupGeneration == frameGeneration ? startupOldestMs : -1.0, int(liveReprime));
+                startupGeneration == frameGeneration ? startupOldestMs : -1.0, int(liveReprime),
+                int(refillPhaseUsed), refillClockMs, refillTargetMs);
 		}
 		if (depthSummaryReady)
 		{
@@ -31043,8 +31066,31 @@ void LibplaceboVideoRenderer::ClearQueue(const char* reason)
 
 void LibplaceboVideoRenderer::BeginQueueGeneration(
 	const char* reason,
-	bool clearStopRequest)
+	bool clearStopRequest, bool liveReset)
 {
+    RefillPhase::Clock clock{};
+    if (liveReset && m_impl && !m_embeddedPreview && m_impl->settleReserve.load()) {
+        // RequestPresentationStateReset advanced the revision exactly once.
+        // Only bridge the same fullscreen output, using a fresh measured
+        // clock. The observer already checked the actual VidPN source.
+        PassiveDisplayStatistics::DisplayDelay frame{};
+        DisplayCountersV1 counts{};
+        int64_t frequency=0;
+        if (m_impl->displayObserver.TrySample(frame,counts,frequency) && counts.fresh && !counts.error &&
+            frequency>0 && frame.mode==3 && frame.phaseSince>0 &&
+            frame.screen-frame.phaseSince>=frequency/2 &&
+            frame.Recent(PerformanceCounterNow(),frequency/4)) {
+            std::unique_lock<std::mutex> guard(m_impl->osdDelayMutex,std::try_to_lock);
+            if (guard) {
+                const auto& out=m_impl->osdDelayEstimate;
+                if (frame.MatchesOutput(out.generation,out.outputEpoch,out.outputRevision,out.viewport,out.chain) &&
+                    out.monitor && out.monitor==reinterpret_cast<uintptr_t>(MonitorFromWindow(m_videoHwnd,MONITOR_DEFAULTTONULL)) &&
+                    RefillPhase::Supported(out.refreshHz))
+                    clock={frame.screen,frequency,out.refreshHz,frame.generation+1,frame.revision+1,
+                        frame.viewport,m_impl->latestSettledReserve};
+            }
+        }
+    }
 	uint64_t generation = 0;
 	size_t target = 0;
 	size_t capacity = 0;
@@ -31065,6 +31111,12 @@ void LibplaceboVideoRenderer::BeginQueueGeneration(
         m_sceneCutReadySource = 0;
 #endif
         m_reprimeLiveOutput = !clearStopRequest && m_hasPresentedLiveFrame.load(std::memory_order_acquire);
+        if (m_impl) {
+            m_impl->refillClock = m_reprimeLiveOutput && clock.generation==m_queueGeneration
+                ? clock : RefillPhase::Clock{};
+            m_impl->refillPlan = {};
+            m_impl->refillHead = 0;
+        }
 		m_transferStock = 0;
 		m_reserveSettlement = {};
         m_reserveCoverUntil.store(m_impl && m_impl->settleReserve.load() ?
@@ -31186,6 +31238,45 @@ bool LibplaceboVideoRenderer::MatchedFlipSlotLocked() const
 			m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire));
 }
 
+bool LibplaceboVideoRenderer::RefillReadyLocked() const
+{
+    if (!m_startupPrefillPending || !m_reprimeLiveOutput || !m_useFrameQueue ||
+        m_stopRequested || m_previewSuspended || !m_impl || !m_impl->refillClock.screen ||
+        m_frameQueue.empty() || !m_impl->settleReserve.load() ||
+        m_impl->resizePending.load() || m_impl->outputRenegotiationPending.load()) return false;
+    const auto& head = m_frameQueue.front();
+    const auto reserve = PrefillTargetLocked();
+    if (m_frameQueue.size()!=reserve+2 || !head.state || !head.state->displayMode ||
+        head.state->displayMode->IsInterlaced() || (m_impl->formatter && !head.converted) ||
+        (m_impl->refillHead && m_impl->refillHead!=head.sourceSequence) ||
+        !AlphaQueuePolicy::CanMaintainReserve(reserve,3,m_frameQueueMaxSize)) return false;
+    return RefillPhase::Ready(m_impl->refillClock,m_frameQueue,m_queueGeneration,
+        m_impl->startupReadinessRevision.load(),m_viewportRequestSerial.load(),reserve,
+        m_impl->flipQueue.Depth(),m_sourcePreroll,m_activePictureLookaheadFrames.load(),
+        m_impl->renderLoadDisplayRefreshHz.load(),head.state->displayMode->RefreshRateHz());
+}
+
+void LibplaceboVideoRenderer::WaitForRefillLocked(std::unique_lock<std::mutex>& lock)
+{
+    if (!RefillReadyLocked()) return;
+    const auto clock = m_impl->refillClock;
+    const auto source = m_frameQueue.front().sourceSequence;
+    const auto now = PerformanceCounterNow();
+    const auto plan = RefillPhase::Schedule(clock,m_frameQueue.front().callbackQpc,now);
+    if (!plan) return;
+    // Only replace the tail of the ordinary wait for full stock. Stop,
+    // reset, format changes or the final capture immediately win the race.
+    const auto changed = [&] {
+        return clock.generation!=m_queueGeneration || !RefillReadyLocked() ||
+            m_frameQueue.front().sourceSequence!=source;
+    };
+    if (plan.release>now && m_queueChanged.WaitForDeadline(lock,
+        (plan.release-now)*1000.0/clock.frequency,changed)!=FrameQueueSignal::Wake::Deadline) return;
+    if (changed()) return;
+    m_impl->refillHead = source;
+    m_impl->refillPlan = plan;
+}
+
 size_t LibplaceboVideoRenderer::QueueAdmissionDepthLocked(bool* freshStart) const
 {
     if (freshStart) *freshStart = false;
@@ -31211,6 +31302,7 @@ size_t LibplaceboVideoRenderer::QueueAdmissionDepthLocked(bool* freshStart) cons
         return AlphaQueuePolicy::AdmissionDepth(steady, m_frameQueueMaxSize,
             m_impl->flipQueue.Depth(), protect && !head.frame.IsSourceDiscontinuity() &&
             !head.conversionFailed && m_sourcePreroll <= steady);
+    if (m_impl->refillHead && RefillReadyLocked()) return steady + 2;
     const auto future = m_activePictureLookaheadFrames.load(std::memory_order_acquire);
     const auto slots = m_impl->flipQueue.Depth();
     if (AlphaQueuePolicy::FreshStartEligible(steady, m_sourcePreroll, slots, m_frameQueueMaxSize,

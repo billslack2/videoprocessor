@@ -269,7 +269,9 @@ private:
 		uint64_t lookaheadPolicyGeneration,
 		uint64_t continuityGeneration, int64_t deadlineQpc, bool repeatSurplus);
 	void ClearQueue(const char* reason = "queue clear");
-	void BeginQueueGeneration(const char* reason, bool clearStopRequest = false);
+	void BeginQueueGeneration(const char* reason, bool clearStopRequest = false, bool liveReset = false);
+    bool RefillReadyLocked() const;
+    void WaitForRefillLocked(std::unique_lock<std::mutex>& lock);
 	void ClearQueueLocked(const char* reason);
 	size_t PrefillTargetLocked() const;
 	size_t QueueAdmissionDepthLocked(bool* freshStart = nullptr) const;
