@@ -439,17 +439,23 @@ class Meter
         // left at Present. Qualify the actual source instead of treating
         // draw time as a lost slot. Leave unsupported and unpaired samples
         // on the legacy bands, including their discontinuity protections.
-        const bool fast = timed && !film && RefillPhase::Supported(i.hz);
-        const double callbackAge = fast ? (next.screen-i.callback)*i.hz/frequency : 0;
+        const bool matched = timed && RefillPhase::Supported(i.hz);
+        const double callbackAge = matched ? (next.screen-i.callback)*i.hz/frequency : 0;
         const double transfer = next.totalMs/period-callbackAge;
-        const bool paired = fast && transfer>=0 && transfer<=0.35 &&
-            std::abs((i.dequeue-i.callback)*i.hz/frequency-i.settledReserve)<0.125 &&
+        const double queued = matched ? (i.dequeue-i.callback)*i.hz/frequency-i.settledReserve : 0;
+        // A late slot changes both the draw and the apparent Present lead.
+        // Do not lose the paired evidence in gaps between the legacy bands.
+        const bool lateSlot = matched && callbackAge-i.settledReserve>3.0 &&
+            RefillPhase::Outside(callbackAge*period,(queued+i.settledReserve)*period,
+                i.settledReserve,i.hz);
+        const bool paired = matched && transfer>=0 && transfer<=(film ? 0.25 : 0.35) &&
+            ((!film && std::abs(queued)<0.125) || lateSlot) &&
             callbackAge-i.settledReserve>=1.75 && callbackAge-i.settledReserve<=4.25 &&
             lead>=1.5 && lead<=4.25;
         if (!normal && !filmReady && !paired && !excess && !shortQueue && !lateFlip) return;
         // QueryFullscreenQueue requires a full second of continuous,
         // same-output observations before advancing an existing reset.
-        next.needsReprime = (!normal && !filmReady && !paired) || lateFlip;
+        next.needsReprime = (!normal && !filmReady && (!paired || excess)) || lateFlip;
         next.reserve = i.settledReserve;
         if ((normal || filmReady || paired || lateFlip) && timed) {
             next.callbackToScreenMs = (next.screen - i.callback) * 1000.0 / frequency;

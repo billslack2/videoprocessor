@@ -1039,16 +1039,16 @@ public:
 
     TEST_METHOD(MenuRefillKeepsFullStockAcrossVariableDrawTime)
     {
-        for(int extra : {0,1,2}) {
+        for(int extra : {0,1,2,3}) {
             Meter meter;
             for (int n=0;n<90;++n) {
                 const int64_t callback=100000+n*1000;
-                const int64_t screen=callback+(extra==2 ? 7328 : 6200+extra*1000);
-                const int64_t t=callback+(extra==2 ? 4335 : 4000)+(n%2 ? 250 : 375);
+                const int64_t screen=callback+(extra==3 ? 8130 : extra==2 ? 7328 : 6200+extra*1000);
+                const int64_t t=callback+(extra==3 ? 4705 : (extra==2 ? 4335 : 4000)+(n%2 ? 250 : 375));
                 auto i=Frame(t);
                 i.hz=60; i.source=n+1; i.settledReserve=4;
                 i.clock={1,t-20,60000,t-20,t-20};
-                i.capture=callback-232; i.callback=callback; i.dequeue=callback+(extra==2 ? 4335 : 4000);
+                i.capture=callback-232; i.callback=callback; i.dequeue=callback+(extra==3 ? 4500 : extra==2 ? 4335 : 4000);
                 auto e=Present(t,screen); e.mode=3;
                 Assert::IsTrue(meter.SubmitIntent(i));
                 meter.ObserveEvent(e); meter.Drain(60000);

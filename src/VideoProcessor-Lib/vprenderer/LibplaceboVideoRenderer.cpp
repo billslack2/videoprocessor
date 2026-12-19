@@ -26242,6 +26242,7 @@ bool LibplaceboVideoRenderer::QueryFullscreenQueue(double& totalMs, bool& reprim
     // its own refill. Require a continuous second on this exact display.
     const bool outside = frame.offTargetSince && frame.screen-frame.offTargetSince>=frequency &&
         frame.phaseSince && frame.screen-frame.phaseSince>=frequency;
+    if (!frame.needsReprime && frame.offTargetSince && !outside) return false;
     reprime = frame.needsReprime || outside;
     guard.unlock();
     DebugLog::Log("VP fullscreen queue: generation=%llu source=%llu reserve=%zu refresh_hz=%.6f stable_ms=%.3f present_ms=%.3f total_ms=%.3f callback_dequeue_ms=%.3f dequeue_screen_ms=%.3f reprime=%d outside_phase=%d",
