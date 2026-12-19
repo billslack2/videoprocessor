@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "CppUnitTest.h"
 #include <vprenderer/FrameHdrStatus.h>
+#include <vprenderer/EarlyHdrReadback.h>
 #include <vprenderer/DolbyVisionLuminancePolicy.h>
 #include <vprenderer/TemporalRenderer.h>
 #include <HdrOsdFormatting.h>
@@ -66,6 +67,51 @@ struct HdrGpuFixture
 namespace Tests {
 TEST_CLASS(HdrStatusTests) {
 public:
+    TEST_METHOD(DirectHdrUsesCurrentPeakAndDiscardsReplacedOrInvalidatedWork)
+    {
+        HdrGpuFixture f;
+        EarlyHdrReadback early;
+        auto params=pl_render_default_params;
+        auto peak=pl_peak_detect_high_quality_params;
+        peak.allow_delayed=false; peak.smoothing_period=0;
+        params.peak_detect_params=&peak;
+        params.dither_params=nullptr;
+        const EarlyHdrReadback::Context context{1,2,3,4,5};
+        auto owner=std::make_shared<uint8_t>(0);
+        EarlyHdrReadback::Source source{1,0,owner,owner.get(),1};
+        double dark=0;
+        for (unsigned i=1;i<=10;++i) {
+            source.sequence=i;
+            const float x=i%2 ? .20f : .85f;
+            const float rgb[]={x,x,x,1.0f};
+            pl_tex_clear(f.device->gpu,f.inputTexture,rgb);
+            if (i>2) {
+                Assert::IsTrue(early.Candidate(source,context));
+                early.Begin(f.renderer,source,context,f.input,params);
+            }
+            auto selected=source;
+            auto epoch=context;
+            auto actual=f.input;
+            if (i==4) selected.owner=std::make_shared<uint8_t>(1);
+            if (i==5) ++epoch.processing;
+            if (i==6) actual.crop.y0=1;
+            if (i==7) actual.color.hdr.max_cll=800;
+            if (i==8) pl_renderer_flush_cache(f.renderer);
+            const int result=early.Finish(f.renderer,selected,epoch,actual,f.output,params);
+            Assert::AreEqual(i==3 || i>=9 ? 1 : 0,result);
+            Assert::IsTrue(f.temporal.Render(f.renderer,actual,f.output,params,0,nullptr,result));
+            early.Observe(f.device->gpu,context,i,true,actual,f.output,params,10001*i);
+            pl_hdr_metadata md{};
+            Assert::IsTrue(pl_renderer_get_hdr_metadata(f.renderer,&md));
+            if (i==1) dark=md.max_pq_y;
+            if (i%2) Assert::AreEqual(dark,double(md.max_pq_y),.002);
+            else Assert::IsTrue(md.max_pq_y>dark+.25);
+        }
+        Assert::IsTrue(early.stats.accepted==3 && early.stats.discarded==5);
+        Assert::IsTrue(early.stats.earlyMaps==3 && early.stats.normalMaps==7);
+        early.Reset(f.renderer);
+    }
+
     TEST_METHOD(CompleteSubtitleMotionRetainsNativePeakDetection)
     {
         HdrGpuFixture gpu;

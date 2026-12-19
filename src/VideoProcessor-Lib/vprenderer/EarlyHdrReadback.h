@@ -66,6 +66,7 @@ public:
         Cancel(rr);
         ready=false; since=0; prior={}; layout={}; descriptor={}; stats={};
     }
+    bool Committed() const { return accepted; }
     bool Ready() const { return enabled && ready; }
     bool Candidate(const Source& s,const Context& c) const {
         return Ready() && s.owner && s.generation==c.generation && prior.Same(c) &&
@@ -106,8 +107,8 @@ public:
         return result;
     }
     void Observe(pl_gpu gpu, const Context& c,uint64_t sequence,bool direct,
-                 const pl_frame& src,const pl_frame& dst,const pl_render_params& params) {
-        const auto now=GetTickCount64();
+                 const pl_frame& src,const pl_frame& dst,const pl_render_params& params,
+                 uint64_t now=GetTickCount64()) {
         if (!stats.start || stats.generation!=c.generation) {
             stats={}; stats.start=now; stats.generation=c.generation;
         }

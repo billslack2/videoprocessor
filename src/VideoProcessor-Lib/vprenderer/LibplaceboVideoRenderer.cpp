@@ -884,12 +884,12 @@ namespace
     {
         for (int row = 0; row < 3; ++row)
         {
-          matrix.nonlinear_offset[row] = dm.nonlinearOffset[row];
-          for (int col = 0; col < 3; ++col)
-          {
-            matrix.nonlinear.m[row][col] = dm.nonlinear[row][col];
-            matrix.linear.m[row][col] = dm.linear[row][col];
-          }
+            matrix.nonlinear_offset[row] = dm.nonlinearOffset[row];
+            for (int col = 0; col < 3; ++col)
+            {
+                matrix.nonlinear.m[row][col] = dm.nonlinear[row][col];
+                matrix.linear.m[row][col] = dm.linear[row][col];
+            }
         }
     }
 
@@ -5284,9 +5284,14 @@ struct LibplaceboVideoRenderer::Impl
 
     D3D11PlanarStage transfer;
     EarlyHdrReadback earlyHdr;
+    unsigned hdrTraceRemaining=[]() {
+        char flag[4]{};
+        return GetEnvironmentVariableA("VP_HDR_READBACK_TRACE",flag,sizeof(flag))==1 &&
+            flag[0]=='1' ? 12000u : 0u;
+    }();
     EarlyHdrReadback::Context HdrContext(uint64_t generation) const {
         return {generation,displayCadenceOutputEpoch,pictureProcessingEpoch,
-            startupReadinessRevision.load(std::memory_order_acquire),viewportRequestSerial};
+            startupReadinessRevision.load(std::memory_order_acquire),renderViewportRequestSerial};
     }
     void ReportHdrReadback() {
         auto& w=earlyHdr.stats;
@@ -21775,6 +21780,7 @@ releaseDriftBaseRetention =
         const auto invokeCpuMs=CpuStamp::Read().Since(invokeCpuStart);
         auto callbackTiming=criticalPath.Detail(FrameCriticalPathProbe::DetailStage::PostRenderCallbacks);
         bool rendered = hookRender.rendered;
+        const bool usedEarlyHdr=earlyHdr.Committed();
         earlyHdr.Observe(d3d11->gpu,hdrContext,sourceSequence,directHdr && rendered && !hookRender.retried,
             renderImage,target,renderParams);
         ReportHdrReadback();
@@ -22002,6 +22008,16 @@ releaseDriftBaseRetention =
                 target.crop.x0,target.crop.y0,target.crop.x1,target.crop.y1,swapStartQpc,swapEndQpc);
         }
         PublishHdrStatus(renderedHdrStatus,hdrPublicationToken,rendered,submitted);
+        // Optional bounded trace of values already retrieved by the OSD.
+        // Never read pixels or run a second detector for diagnostics.
+        if (hdrTraceRemaining && submitted && rendered && renderedHdrStatus.hdr) {
+            --hdrTraceRemaining;
+            DebugLog::Log("VP HDR sample: generation=%llu source=%llu selected=%llu early=%d valid=%d peak=%.6f mean=%.6f scene=%d scene_peak=%.6f scene_mean=%.6f",
+                frameGeneration,sourceSequence,renderedHdrStatus.sourceSequence,int(usedEarlyHdr),
+                int(renderedHdrStatus.detectedValid),renderedHdrStatus.detectedPeakNits,
+                renderedHdrStatus.detectedAvgNits,int(renderedHdrStatus.sceneValid),
+                renderedHdrStatus.scenePeakNits,renderedHdrStatus.sceneAvgNits);
+        }
         const bool restartCadence=displayCadenceTransition.Presented(rendered&&submitted,displayVsyncClock.Active());
         if (rendered && submitted) {
             if (restartCadence) {
