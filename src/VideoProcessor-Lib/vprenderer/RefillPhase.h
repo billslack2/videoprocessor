@@ -27,6 +27,41 @@ namespace RefillPhase
                MatchedSourceRate(60000.0/1001, hz) || MatchedSourceRate(60, hz);
     }
 
+    constexpr double MinimumLead = 0.125;
+
+    // Use the same callback origin as Schedule. A small deadband at either
+    // edge avoids flipping a full refresh on timestamp quantization alone.
+    inline bool Outside(double callbackMs, double dequeueMs, size_t reserve, double hz)
+    {
+        if (!Supported(hz) || reserve < 2 || reserve > 16 || !(callbackMs > dequeueMs) ||
+            !(std::abs(dequeueMs*hz/1000.0-reserve) < 0.125)) return false;
+        const double lead = callbackMs*hz/1000.0 - (reserve+2);
+        return lead < MinimumLead-0.04 || lead > MinimumLead+1.04;
+    }
+
+    // A renderer reset may only spend time left in its original startup.
+    // No count of timer ticks can request another reset. The caller needs
+    // new, measured evidence from the reset queue for each correction.
+    class Verification {
+        uint64_t end = 0, next = 0, generation = 0, revision = 0;
+    public:
+        void Begin(uint64_t requested, uint64_t now, uint64_t renderer, uint64_t target) {
+            end = requested+5000;
+            generation = renderer;
+            revision = target;
+            Restarted(now);
+        }
+        void Restarted(uint64_t now) { next = now+1000 < end ? now+1000 : 0; }
+        bool Take(uint64_t now, uint64_t renderer, uint64_t target) {
+            if (now >= end || generation != renderer || revision != target) next=0;
+            if (!next || now<next) return false;
+            next = now+100 < end ? now+100 : 0;
+            return true;
+        }
+        bool CanCorrect(uint64_t now) const { return now+500 < end; }
+        uint64_t Next() const { return next; }
+    };
+
     // The old pending flips can reach the observer after reset. They can
     // supply phase only for the immediately following queue on that output.
     template<class Delay>
@@ -56,7 +91,7 @@ namespace RefillPhase
         const double normal = (clock.reserve + 2) * period;
         if (now - callback >= normal || now - callback < normal - 1.25 * period) return {};
         const double edge = ((callback - clock.screen) + normal) / period;
-        const double target = std::ceil(edge + 0.125) * period;
+        const double target = std::ceil(edge + MinimumLead) * period;
         const double release = target - 0.875 * period;
         if (release >= callback - clock.screen + normal ||
             target - (now - clock.screen) < 0.60 * period) return {};

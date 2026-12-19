@@ -100,6 +100,50 @@ namespace Tests
             Assert::IsFalse(bool(RefillPhase::Schedule(c,10000000,10400000)));
         }
 
+        TEST_METHOD(RefillAndKeepChooseTheSameRefresh)
+        {
+            using RefillPhase::Outside;
+            Assert::IsTrue(Outside(258.98,125.695,3,23.976));
+            Assert::IsFalse(Outside(230.121,125.457,3,23.976));
+            Assert::IsFalse(Outside(258.98,80,3,23.976));
+            Assert::IsFalse(Outside(258.98,125.695,3,25));
+            for(double hz : {23.976,24.,59.94,60.}) {
+                const auto period=10000000.0/hz;
+                const int64_t start=10000000;
+                for(int n=0;n<1000;++n) {
+                    RefillPhase::Clock c{start-std::llround(period*(1.-n/1000.)),10000000,hz,2,5,4,3};
+                    const auto p=RefillPhase::Schedule(c,start,start+std::llround(period*4));
+                    if(!p) continue;
+                    const auto elapsed=(p.target-start)/10000.0;
+                    const auto ms=period/10000;
+                    Assert::IsFalse(Outside(elapsed,3*ms,3,hz));
+                    if(n>170) Assert::IsTrue(Outside(elapsed+ms,3*ms,3,hz));
+                    Assert::IsTrue(Outside(elapsed-ms,3*ms,3,hz));
+                }
+            }
+        }
+
+        TEST_METHOD(RefillVerificationCannotExtendOrCrossTheStartup)
+        {
+            RefillPhase::Verification v;
+            v.Begin(1000,1100,4,7);
+            Assert::IsFalse(v.Take(2099,4,7));
+            Assert::IsTrue(v.Take(2100,4,7));
+            Assert::IsFalse(v.Take(2100,4,7));
+            v.Restarted(2100);
+            Assert::IsTrue(v.Take(3100,4,7) && v.CanCorrect(3100));
+            v.Restarted(3100);
+            Assert::IsTrue(v.Take(5200,4,7) && v.CanCorrect(5200));
+            v.Restarted(5200);
+            Assert::IsFalse(v.Next()!=0 || v.CanCorrect(5600) || v.Take(6200,4,7));
+            v.Begin(1000,1800,4,7);
+            Assert::IsFalse(v.Take(2800,5,7) || v.Take(2900,4,7));
+            v.Begin(1000,1800,4,7);
+            Assert::IsFalse(v.Take(2800,4,8) || v.Take(2900,4,7));
+            v.Begin(1000,5900,4,7);
+            Assert::IsTrue(v.Next()==0);
+        }
+
         TEST_METHOD(RefillRequiresTheExactNewSourceWindowAndOutput)
         {
             struct Sample {

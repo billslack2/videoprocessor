@@ -34,6 +34,7 @@
 #include <ProcessCpuUsageMeter.h>
 #include <RendererPostStallResetAdvisor.h>
 #include <RendererResetCoordinator.h>
+#include <vprenderer/RefillPhase.h>
 #include <RendererResetPolicy.h>
 #include <RendererRetirementService.h>
 #include <RendererTransitionModel.h>
@@ -691,6 +692,8 @@ protected:
 	uint64_t m_fullscreenSettleSignal = 0;
 	double m_fullscreenSettleHz = 0;
 	RendererResetCoordinator::FullscreenChecks m_fullscreenChecks;
+	RefillPhase::Verification m_refillVerification;
+	uint64_t m_refillCorrection = 0;
 	bool m_alphaBackendHandoffPending = false;
 	// These are deterministic reset boundaries, not post-stall hypotheses.
 	// They are consumed only after the replacement/retarget is rendering so the

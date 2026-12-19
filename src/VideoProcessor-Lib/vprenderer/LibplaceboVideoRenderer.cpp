@@ -26238,12 +26238,16 @@ bool LibplaceboVideoRenderer::QueryFullscreenQueue(double& totalMs, bool& reprim
         PrefillTargetLocked() != frame.reserve || m_frameQueue.size() < frame.reserve ||
         m_frameQueue.size() > frame.reserve + 1) return false;
     totalMs = frame.totalMs;
-    reprime = frame.needsReprime;
+    // Never keep a full queue a refresh away from the schedule used by
+    // its own refill. Require a continuous second on this exact display.
+    const bool outside = frame.offTargetSince && frame.screen-frame.offTargetSince>=frequency &&
+        frame.phaseSince && frame.screen-frame.phaseSince>=frequency;
+    reprime = frame.needsReprime || outside;
     guard.unlock();
-    DebugLog::Log("VP fullscreen queue: generation=%llu source=%llu reserve=%zu refresh_hz=%.6f stable_ms=%.3f present_ms=%.3f total_ms=%.3f callback_dequeue_ms=%.3f dequeue_screen_ms=%.3f reprime=%d",
+    DebugLog::Log("VP fullscreen queue: generation=%llu source=%llu reserve=%zu refresh_hz=%.6f stable_ms=%.3f present_ms=%.3f total_ms=%.3f callback_dequeue_ms=%.3f dequeue_screen_ms=%.3f reprime=%d outside_phase=%d",
         frame.generation, frame.source, frame.reserve, output.refreshHz,
         (frame.screen-frame.stableSince)*1000.0/frequency, frame.leadMs, frame.totalMs,
-        frame.callbackToDequeueMs, frame.callbackToScreenMs-frame.callbackToDequeueMs, int(reprime));
+        frame.callbackToDequeueMs, frame.callbackToScreenMs-frame.callbackToDequeueMs, int(reprime), int(outside));
     return true;
 }
 
@@ -29244,7 +29248,21 @@ void LibplaceboVideoRenderer::RenderLoop()
             if (m_startupPrefillPending) {
                 bool eligible = false;
                 const auto stock = QueueAdmissionDepthLocked(&eligible);
-                if (eligible && m_frameQueue.size() > stock) {
+                // A delayed wake may leave several old frames in front of
+                // a complete fresh film-rate window. Coalesce before taking
+                // any preview references, using the normal safety checks.
+                const bool filmRefill = delayPolicy.startup && m_reprimeLiveOutput &&
+                    m_impl->refillClock.generation == m_queueGeneration &&
+                    m_impl->refillClock.revision == m_impl->startupReadinessRevision.load() &&
+                    m_impl->refillClock.viewport == m_viewportRequestSerial.load() &&
+                    m_impl->settleReserve.load() && m_impl->flipQueue.Depth()==3 &&
+                    stock == PrefillTargetLocked()+3 && m_sourcePreroll <= PrefillTargetLocked() &&
+                    m_impl->refillClock.hz < 25 && !m_frameQueue.empty() &&
+                    m_frameQueue.front().state && m_frameQueue.front().state->displayMode &&
+                    !m_frameQueue.front().state->displayMode->IsInterlaced() &&
+                    PresentationConfig::SameCaptureMode(m_frameQueue.front().state->displayMode->RefreshRateHz(),
+                        m_impl->renderLoadDisplayRefreshHz.load(),m_impl->refillClock.hz);
+                if ((eligible || filmRefill) && m_frameQueue.size() > stock) {
                     LARGE_INTEGER frequency{};
                     QueryPerformanceFrequency(&frequency);
                     const int64_t now = PerformanceCounterNow();

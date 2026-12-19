@@ -2,6 +2,7 @@
 #include <PlaybackCounters.h>
 #include <PresentationRates.h>
 #include "PassiveDisplayProtocol.h"
+#include "RefillPhase.h"
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -30,6 +31,7 @@ struct DisplayDelay
     int64_t flipChange = 0;
 
     // Consecutive, individually matched sources on one direct output.
+    int64_t offTargetSince = 0;
     int64_t phaseSince = 0; // consecutive single-refresh independent flips on one output
     int64_t stableSince = 0;
     double stableTotalMs = 0;
@@ -447,6 +449,11 @@ class Meter
             prior.source + 1 == next.source && next.screen > prior.screen &&
             std::abs((next.screen - prior.screen) * i.hz / frequency - 1.0) <= 0.04 &&
             std::abs(prior.stableTotalMs - next.totalMs) <= period * 0.30;
+        // This evidence is only used by the fullscreen startup decision.
+        // It must not override ordinary scene or playback recovery policy.
+        if (RefillPhase::Outside(next.callbackToScreenMs,next.callbackToDequeueMs,
+                next.reserve,i.hz))
+            next.offTargetSince = same && prior.offTargetSince ? prior.offTargetSince : next.screen;
         next.stableSince = same ? prior.stableSince : next.screen;
         next.stableTotalMs = same ? prior.stableTotalMs : next.totalMs;
     }

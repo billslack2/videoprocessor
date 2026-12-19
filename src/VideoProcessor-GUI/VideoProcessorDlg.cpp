@@ -6653,6 +6653,8 @@ LRESULT CVideoProcessorDlg::OnMessageRendererStateChange(WPARAM wParam, LPARAM l
 			m_rendererStartCapturedFrameCount = 0;
 			m_rendererFrameBaselineValid = false;
 		}
+		m_refillVerification = {};
+		m_refillCorrection = 0;
 		m_fullscreenSettleRequest = 0;
 		m_fullscreenChecks = {};
 		m_osdPlaybackSession.Restart();
@@ -6823,9 +6825,16 @@ LRESULT CVideoProcessorDlg::OnMessageRendererStateChange(WPARAM wParam, LPARAM l
 			{
 				// A real display-mode transition still needs its bounded hardware
 				// settle interval even though the Alpha queue itself is fresh.
-				RequestRendererReset(
+				const auto startReset = RequestRendererReset(
 					RendererResetReason::PostRendererStart,
 					false, windowSettleDelayMs);
+				if (startReset.disposition == RendererResetCoordinator::SubmissionDisposition::Selected &&
+					m_captureDevice && m_fullScreenVideoWindow &&
+					m_rendererTargetHwnd == m_fullScreenVideoWindow->GetHWND()) {
+					m_fullscreenSettleRequest = startReset.requestSequence;
+					m_fullscreenSettleSignal = m_captureDevice->InputSignalGeneration();
+					m_fullscreenSettleHz = 0;
+				}
 				DebugLog::Log(
 					"Post-start reset retained: renderer=%S backend=Alpha "
 					"reason=display-settle delay=%u",
@@ -10807,6 +10816,28 @@ void CVideoProcessorDlg::PumpRendererResetMailbox()
 		}
 		return false;
 	};
+	if (m_refillVerification.Take(now,currentGeneration,m_rendererTargetRevision)) {
+		const auto state = m_rendererResetCoordinator->GetDiagnostics();
+		if (state.closed || !state.hasBinding || state.hasPending || state.selectionPrepared ||
+			state.restartCoverRequired || !m_captureDevice ||
+			m_captureDevice->InputSignalGeneration()!=m_fullscreenSettleSignal) {
+			m_refillVerification = {};
+		} else if (!state.operationActive && !state.completionPending &&
+			queryQueue(m_fullscreenSettleHz > 0 ? RendererResetReason::RefreshTransition :
+				RendererResetReason::HostTransition)) {
+			const auto checked = GetTickCount64();
+			const bool correct = reprime && m_refillVerification.CanCorrect(checked);
+			DebugLog::Log("VP refill verification: generation=%u observed_ms=%.3f action=%s",
+				currentGeneration,totalMs,correct ? "reprime" : reprime ? "deadline" : "aligned");
+			if (correct) {
+				const auto receipt = RequestRendererReset(RendererResetReason::PostRendererStart,false,0);
+				if (receipt.disposition == RendererResetCoordinator::SubmissionDisposition::Selected) {
+					m_refillCorrection = receipt.requestSequence;
+					m_refillVerification.Restarted(checked);
+				} else m_refillVerification = {};
+			} else m_refillVerification = {};
+		}
+	}
 	if (m_fullscreenChecks.Take(now)) {
 		const auto reason = m_fullscreenSettleHz > 0 ?
 			RendererResetReason::RefreshTransition : RendererResetReason::HostTransition;
@@ -10945,6 +10976,22 @@ void CVideoProcessorDlg::PumpRendererResetMailbox()
 		}
 		m_rendererTransitionModel.OnResetStarted(
 			m_rendererTransitionModel.Key());
+#if defined(_WIN64)
+		// Only a standalone automatic fullscreen queue reset can start
+		// verification. Manual, profile, graph and combined work cancel it.
+		const auto& request = selected.request;
+		if (request.scope != RendererResetScope::LiveQueue || request.originContributors ||
+			request.origin != RendererResetOrigin::Unspecified ||
+			(request.reason != RendererResetReason::HostTransition &&
+			 request.reason != RendererResetReason::RefreshTransition &&
+			 request.reason != RendererResetReason::PostRendererStart))
+			m_refillVerification = {};
+		else if (request.sequence == m_fullscreenSettleRequest)
+			m_refillVerification.Begin(request.requestedTick, now, currentGeneration, m_rendererTargetRevision);
+		else if (request.sequence != m_refillCorrection)
+			m_refillVerification = {};
+		m_refillCorrection = 0;
+#endif
 		// Display events are attributable to readiness only after this exact
 		// selected operation starts. Merely pending/coalesced coverage may sit
 		// behind a delayed profile reset while an unrelated display event occurs.
@@ -10976,6 +11023,9 @@ void CVideoProcessorDlg::PumpRendererResetMailbox()
 
 	const RendererResetCoordinator::Diagnostics diagnostics =
 		m_rendererResetCoordinator->GetDiagnostics();
+	if (m_refillVerification.Next() > now && !diagnostics.hasPending)
+		SetTimer(RENDERER_RESET_MAILBOX_TIMER_ID,
+			static_cast<UINT>(m_refillVerification.Next()-now), nullptr);
 	if (diagnostics.hasPending)
 	{
 		uint64_t delay =
