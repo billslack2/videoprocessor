@@ -1,4 +1,4 @@
-﻿#include "pch.h"
+#include "pch.h"
 #include "CppUnitTest.h"
 
 #include <vprenderer/AlphaQueuePolicy.h>
@@ -45,7 +45,7 @@ namespace Tests
             using Wake=FrameQueueSignal::Wake;
             FrameQueueSignal disabled(false);
             std::mutex mutex;
-            std::unique_lock lock(mutex);
+            std::unique_lock<std::mutex> lock(mutex);
             Assert::IsTrue(disabled.WaitForHdr(lock,15,[]{return false;})==Wake::Unavailable);
             Assert::IsTrue(disabled.WaitForHdr(lock,15,[]{return true;})==Wake::Interrupted);
             Assert::IsTrue(disabled.WaitForHdr(lock,0,[]{return false;})==Wake::Deadline);
@@ -61,15 +61,15 @@ namespace Tests
             std::mutex mutex;
             bool ready=false, stop=false;
             unsigned generation=1;
-            std::unique_lock lock(mutex);
+            std::unique_lock<std::mutex> lock(mutex);
             for (int cause=0;cause<3;++cause) {
                 auto previous=generation;
                 auto interrupted=[&]{ return stop || ready || previous!=generation; };
                 std::thread notify([&] {
-                    { std::lock_guard guard(mutex); }
+                    { std::lock_guard<std::mutex> guard(mutex); }
                     signal.notify_all(); // unrelated conversion completion
                     {
-                        std::lock_guard guard(mutex);
+                        std::lock_guard<std::mutex> guard(mutex);
                         if (!cause) ready=true;
                         else if (cause==1) ++generation;
                         else stop=true;

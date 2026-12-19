@@ -55,17 +55,20 @@ public:
         // notification wakes us early. Never create a second input-period wait.
         LARGE_INTEGER due{};
         due.QuadPart = -static_cast<LONGLONG>(std::ceil(ms * 10000.0));
+        using Clock = std::chrono::steady_clock;
+        const auto end = Clock::now() + std::chrono::duration<double, std::milli>(ms);
         if (!SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE))
             return Wake::Unavailable;
         HANDLE handles[] = {interrupt, timer};
-        const auto end = std::chrono::steady_clock::now() +
-            std::chrono::milliseconds(static_cast<int>(std::ceil(ms)));
         armed.store(true, std::memory_order_release);
         Wake result = Wake::Unavailable;
         for (;;) {
-            const auto left = end - std::chrono::steady_clock::now();
-            if (left <= decltype(left)::zero()) break;
-            const auto bound = std::chrono::ceil<std::chrono::milliseconds>(left).count();
+            const auto left = end - Clock::now();
+            if (left.count() <= 0) {
+                result = Wake::Deadline;
+                break;
+            }
+            const auto bound = std::ceil(std::chrono::duration<double, std::milli>(left).count());
             lock.unlock();
             const auto status = WaitForMultipleObjects(2, handles, FALSE, static_cast<DWORD>(bound));
             lock.lock();
@@ -74,11 +77,13 @@ public:
                 result = Wake::Interrupted;
                 break;
             }
-            if (status == WAIT_OBJECT_0 + 1) {
+            // The millisecond wait bound can expire on the timer's tick.
+            // Use the same deadline, never an extra wait or earlier admission.
+            if (status == WAIT_OBJECT_0 + 1 || (status == WAIT_TIMEOUT && Clock::now() >= end)) {
                 result = Wake::Deadline;
                 break;
             }
-            // Timeout or a failed wait only forfeits optional work.
+            // A premature timeout or failed wait forfeits only optional work.
             if (status != WAIT_OBJECT_0) break;
         }
         armed.store(false, std::memory_order_release);
