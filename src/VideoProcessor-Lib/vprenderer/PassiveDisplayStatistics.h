@@ -349,16 +349,23 @@ class Meter
             i.dequeue <= i.start && i.start <= next.screen;
         const bool film = PresentationConfig::MatchedSourceRate(24000.0/1001, i.hz) ||
             PresentationConfig::MatchedSourceRate(24.0, i.hz);
-        const bool lateFlip = timed && film && lead > 3.0 && lead <= 3.45 &&
-            age >= 3.5 && age <= 4.25 &&
-            std::abs((i.dequeue - i.callback) * i.hz / frequency - i.settledReserve) < 0.125 &&
-            (next.screen - i.dequeue) * i.hz / frequency >= 3.0 + 1.0 / 3;
-        if (!normal && !excess && !shortQueue && !lateFlip) return;
+        const bool onTime = timed && film &&
+            std::abs((i.dequeue - i.callback) * i.hz / frequency - i.settledReserve) < 0.125;
+        const double fromDequeue = onTime ? (next.screen - i.dequeue) * i.hz / frequency : 0;
+        const bool lateFlip = lead > 3.0 && lead <= 3.45 &&
+            age >= 3.5 && age <= 4.25 && fromDequeue >= 3.0 + 1.0 / 3;
+        // The same warm-up draw can also shorten the measured lead below
+        // 2.25 while a full reserve and two display periods are intact.
+        // Do not let the scheduled reset add a frame to a healthy start.
+        // Keep the short-queue band and ambiguous callback ages separate.
+        const bool filmReady = lead >= 1.5 && lead < 2.25 && age >= 2.5 &&
+            age <= 3.25 && fromDequeue >= 2.25 && fromDequeue <= 3.0;
+        if (!normal && !filmReady && !excess && !shortQueue && !lateFlip) return;
         // QueryFullscreenQueue requires a full second of continuous,
         // same-output observations before advancing an existing reset.
-        next.needsReprime = !normal || lateFlip;
+        next.needsReprime = (!normal && !filmReady) || lateFlip;
         next.reserve = i.settledReserve;
-        if ((normal || lateFlip) && timed) {
+        if ((normal || filmReady || lateFlip) && timed) {
             next.callbackToScreenMs = (next.screen - i.callback) * 1000.0 / frequency;
             next.callbackToDequeueMs = (i.dequeue - i.callback) * 1000.0 / frequency;
         }

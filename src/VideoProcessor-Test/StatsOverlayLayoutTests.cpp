@@ -882,6 +882,41 @@ public:
         }
     }
 
+    TEST_METHOD(FilmWarmupKeepsFullReserveWhenDrawShortensPresentationLead)
+    {
+        for (int kind=0;kind<=6;++kind) {
+            Meter meter;
+            for (int n=0;n<60;++n) {
+                // 231.6 ms to screen, including 125.5 ms in the capture FIFO.
+                // Only the draw cost varies as the renderer warms up.
+                const int64_t screen=1000000+n*41708;
+                const int64_t lead=n%3==0 ? 81933 : n%3==1 ? 87494 : 95000;
+                auto i=Frame(screen-lead);
+                i.hz=24000.0/1001; i.source=n+1; i.settledReserve=3;
+                i.clock={1,i.start-20,1000000,i.start-20,i.start-20};
+                i.capture=screen-231627; i.callback=screen-225927; i.dequeue=screen-100427;
+                auto e=Present(i.start,screen);
+                e.mode=3;
+                switch(kind) {
+                case 1: i.callback=0; break;
+                case 2: i.dequeue-=41708; break;
+                case 3: i.capture+=14000; i.callback+=14000; i.dequeue+=14000; break;
+                case 4: i.settledReserve=0; break;
+                case 5: e.mode=4; break;
+                case 6: if (n==52) ++i.revision; break;
+                }
+                Assert::IsTrue(meter.SubmitIntent(i));
+                meter.ObserveEvent(e);
+                meter.Drain(1000000);
+                const auto d=meter.LatestDelay();
+                if (n==58 && kind==3) Assert::IsTrue(d.needsReprime);
+            }
+            const auto d=meter.LatestDelay();
+            const bool keep=d.stableSince && d.screen-d.stableSince>=1000000 && !d.needsReprime;
+            Assert::IsTrue(keep==(kind==0));
+        }
+    }
+
     TEST_METHOD(MovieRefreshSeparatesOrdinaryPhaseFromExtraOrMissingFlip)
     {
         for (int lead : {2070, 2770, 3140, 3300, 3500, 3910}) {
