@@ -26225,6 +26225,11 @@ bool LibplaceboVideoRenderer::QueryFullscreenQueue(double& totalMs, bool& reprim
         m_frameQueue.size() > frame.reserve + 1) return false;
     totalMs = frame.totalMs;
     reprime = frame.needsReprime;
+    guard.unlock();
+    DebugLog::Log("VP fullscreen queue: generation=%llu source=%llu reserve=%zu refresh_hz=%.6f stable_ms=%.3f present_ms=%.3f total_ms=%.3f callback_dequeue_ms=%.3f dequeue_screen_ms=%.3f reprime=%d",
+        frame.generation, frame.source, frame.reserve, output.refreshHz,
+        (frame.screen-frame.stableSince)*1000.0/frequency, frame.leadMs, frame.totalMs,
+        frame.callbackToDequeueMs, frame.callbackToScreenMs-frame.callbackToDequeueMs, int(reprime));
     return true;
 }
 

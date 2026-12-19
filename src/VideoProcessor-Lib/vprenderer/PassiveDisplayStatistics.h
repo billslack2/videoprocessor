@@ -340,13 +340,25 @@ class Meter
         const bool normal = lead >= 2.25 && lead <= 3.40 && age >= 2.5 && age <= 4.25;
         const bool excess = lead >= 3.45 && lead <= 5 && age >= 3.65 && age <= 5.5;
         const bool shortQueue = lead >= 1.50 && lead <= 2.15 && age >= 1.75 && age <= 2.45;
-        if (!normal && !excess && !shortQueue) return;
-        next.needsReprime = !normal;
+        // During a matched film-rate switch the warm-up draw can hide a
+        // queued refresh: 3.28 periods after Present, but 3.58 from dequeue.
+        // Check the same source in QPC time. Require the configured FIFO
+        // reserve, more than three full periods *after* Present and at least
+        // a third of a period of margin to prime one refresh earlier.
+        const bool timed = i.callback > 0 && i.callback < i.dequeue &&
+            i.dequeue <= i.start && i.start <= next.screen;
+        const bool film = PresentationConfig::MatchedSourceRate(24000.0/1001, i.hz) ||
+            PresentationConfig::MatchedSourceRate(24.0, i.hz);
+        const bool lateFlip = timed && film && lead > 3.0 && lead <= 3.45 &&
+            age >= 3.5 && age <= 4.25 &&
+            std::abs((i.dequeue - i.callback) * i.hz / frequency - i.settledReserve) < 0.125 &&
+            (next.screen - i.dequeue) * i.hz / frequency >= 3.0 + 1.0 / 3;
+        if (!normal && !excess && !shortQueue && !lateFlip) return;
+        // QueryFullscreenQueue requires a full second of continuous,
+        // same-output observations before advancing an existing reset.
+        next.needsReprime = !normal || lateFlip;
         next.reserve = i.settledReserve;
-        // Never combine an earlier displayed source with the callback for
-        // a later submission. Only settled, direct submissions carry these.
-        if (normal && i.callback > 0 && i.callback < i.dequeue &&
-            i.dequeue <= i.start && i.start <= next.screen) {
+        if ((normal || lateFlip) && timed) {
             next.callbackToScreenMs = (next.screen - i.callback) * 1000.0 / frequency;
             next.callbackToDequeueMs = (i.dequeue - i.callback) * 1000.0 / frequency;
         }

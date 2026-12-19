@@ -842,6 +842,45 @@ public:
         }
     }
 
+    TEST_METHOD(FilmReprimeUsesMatchedDequeueAcrossTheWarmupDraw)
+    {
+        // Times in us. Include the SDR -> film trace before early HDR
+        // activation and its ordinary direct-start control.
+        for (int kind=0; kind<=10; ++kind) {
+            Meter meter;
+            for (int n=0; n<48; ++n) {
+                const int64_t t=1000000+n*41708;
+                auto i=Frame(t);
+                i.hz=24000.0/1001; i.source=n+1; i.settledReserve=3;
+                i.clock={1,t-20,1000000,t-20,t-20};
+                i.capture=t-143608; i.callback=t-137878; i.dequeue=t-12334;
+                auto e=Present(t,t+136703);
+                e.mode=3;
+                switch (kind) {
+                case 1: i.hz=24.0; break;
+                case 2: i.capture=t-138605; i.callback=t-132904; i.dequeue=t-7000;
+                        e.screen=t+96263; break; // direct start
+                case 3: i.callback=0; break;
+                case 4: i.dequeue=t+1; break;
+                case 5: i.callback-=41708; break;
+                case 6: i.hz=25; break;
+                case 7: i.capture=t-163608; i.dequeue=t-32334;
+                        i.callback=t-157878; e.screen=t+116703; break; // long draw
+                case 8: i.capture=t-139000; i.callback=t-133270; i.dequeue=t-7726;
+                        e.screen=t+130163; break; // ordinary phase
+                case 9: e.screen=t+142510; break; // old unclassified gap
+                case 10: if (n==47) i.callback=0; break;
+                }
+                Assert::IsTrue(meter.SubmitIntent(i));
+                meter.ObserveEvent(e);
+                meter.Drain(1000000);
+            }
+            const auto d=meter.LatestDelay();
+            Assert::IsTrue(d.needsReprime == (kind==0 || kind==1 || kind==9));
+            Assert::IsTrue(d.stableSince && (d.screen-d.stableSince>=1000000)==(kind!=10));
+        }
+    }
+
     TEST_METHOD(MovieRefreshSeparatesOrdinaryPhaseFromExtraOrMissingFlip)
     {
         for (int lead : {2070, 2770, 3140, 3300, 3500, 3910}) {
