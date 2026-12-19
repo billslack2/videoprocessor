@@ -5297,11 +5297,13 @@ struct LibplaceboVideoRenderer::Impl
         auto& w=earlyHdr.stats;
         const auto now=GetTickCount64();
         if (!w.start || now-w.start<5000) return;
-        DebugLog::Log("VP HDR readback: generation=%llu draws=%llu prepared=%llu accepted=%llu discarded=%llu refused=%llu early_maps=%llu early_avg_ms=%.4f early_max_ms=%.4f normal_maps=%llu normal_avg_ms=%.4f normal_max_ms=%.4f prepare_max_ms=%.3f begin_to_finish_call_max_ms=%.3f",
+        DebugLog::Log("VP HDR readback: generation=%llu draws=%llu prepared=%llu accepted=%llu discarded=%llu refused=%llu early_maps=%llu early_avg_ms=%.4f early_max_ms=%.4f normal_maps=%llu normal_avg_ms=%.4f normal_max_ms=%.4f prepare_max_ms=%.3f begin_to_finish_call_max_ms=%.3f wakes=%llu interrupts=%llu timer_unavailable=%llu late=%llu wake_avg_late_ms=%.4f wake_max_late_ms=%.4f",
             w.generation,w.draws,w.staged,w.accepted,w.discarded,w.refused,
             w.earlyMaps,w.earlyMaps?w.earlyMs/w.earlyMaps:0.0,w.earlyMax,
-            w.normalMaps,w.normalMaps?w.normalMs/w.normalMaps:0.0,w.normalMax,w.prepMax,w.leadMax);
-        w={};
+            w.normalMaps,w.normalMaps?w.normalMs/w.normalMaps:0.0,w.normalMax,w.prepMax,w.leadMax,
+            w.wakes,w.interrupted,w.unavailable,w.late,w.wakes?w.overshootMs/w.wakes:0.0,w.overshootMax);
+        // Preserve the next draw's Begin/Finish counters before Observe runs.
+        w.Restart(now);
     }
     // Queue-side snapshots cannot read render-owned transfer or settings.
     std::atomic<bool> preparePlanarTransfer{false};
@@ -28444,10 +28446,31 @@ void LibplaceboVideoRenderer::TryEarlyHdr(std::unique_lock<std::mutex>& queue,
         std::unique_lock<std::mutex> render(out.renderMutex,std::try_to_lock);
         if (!render || !out.earlyHdr.Ready()) return;
     }
-    if (wake>0 && m_queueChanged.wait_for(queue,std::chrono::duration<double,std::milli>(wake),changed))
-        return;
+    // The low-water wait is interruptible by any new input, reset or stop.
+    // Keep exactly the same lead and late cutoff regardless of wake precision.
+    const auto before=DxgiFlipQueue::Now();
+    const auto result=m_queueChanged.WaitForHdr(queue,wake,changed);
+    const auto after=DxgiFlipQueue::Now();
     std::unique_lock<std::mutex> render(out.renderMutex,std::try_to_lock);
-    if (!render || changed() || remaining()<0 || !PlanarTransferEligible() ||
+    if (!render || out.earlyHdr.stats.generation!=generation) return;
+    auto& window=out.earlyHdr.stats;
+    if (result==FrameQueueSignal::Wake::Interrupted || changed()) {
+        ++window.interrupted;
+        return;
+    }
+    if (result==FrameQueueSignal::Wake::Unavailable) {
+        ++window.unavailable;
+        return;
+    }
+    const double overshoot=(std::max)(0.0,DxgiFlipQueue::Ms(after-before)-wake);
+    ++window.wakes;
+    window.overshootMs+=overshoot;
+    window.overshootMax=(std::max)(window.overshootMax,overshoot);
+    if (remaining()<0) {
+        ++window.late;
+        return;
+    }
+    if (!PlanarTransferEligible() ||
         !out.renderer || out.peakDetectionSweep || out.cadencePendingActionId ||
         out.pendingProfileIntent.HasPending() || !out.renderParams.peak_detect_params ||
         out.renderParams.num_hooks || out.renderParams.peak_detect_params->allow_delayed ||

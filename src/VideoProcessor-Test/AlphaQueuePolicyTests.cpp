@@ -7,6 +7,8 @@
 #include <vprenderer/DxgiFlipQueue.h>
 #include <vprenderer/D3D11PlanarStage.h>
 #include <vprenderer/EarlyHdrReadback.h>
+#include <vprenderer/FrameQueueSignal.h>
+#include <thread>
 #include <vprenderer/AlphaRecoveryHistory.h>
 #include <vprenderer/DisplayVsyncClock.h>
 #include <vprenderer/AlphaConversionTimingWindow.h>
@@ -36,6 +38,68 @@ namespace Tests
             Assert::IsTrue(EarlyHdrReadback::WakeMs(0,0)<0);
             Assert::IsTrue(EarlyHdrReadback::WakeMs(24,-1)<0);
             Assert::IsTrue(EarlyHdrReadback::WakeMs(24,std::numeric_limits<double>::quiet_NaN())<0);
+        }
+
+        TEST_METHOD(EarlyHdrWakeReturnsWithQueueLockAndSkipsAnUnavailableTimer)
+        {
+            using Wake=FrameQueueSignal::Wake;
+            FrameQueueSignal disabled(false);
+            std::mutex mutex;
+            std::unique_lock lock(mutex);
+            Assert::IsTrue(disabled.WaitForHdr(lock,15,[]{return false;})==Wake::Unavailable);
+            Assert::IsTrue(disabled.WaitForHdr(lock,15,[]{return true;})==Wake::Interrupted);
+            Assert::IsTrue(disabled.WaitForHdr(lock,0,[]{return false;})==Wake::Deadline);
+            for (double invalid : {-1.,51.,std::numeric_limits<double>::quiet_NaN()})
+                Assert::IsTrue(disabled.WaitForHdr(lock,invalid,[]{return false;})==Wake::Unavailable);
+            Assert::IsTrue(lock.owns_lock());
+        }
+
+        TEST_METHOD(EarlyHdrInputResetAndShutdownInterruptOnlyTheCurrentDeadline)
+        {
+            using Wake=FrameQueueSignal::Wake;
+            FrameQueueSignal signal;
+            std::mutex mutex;
+            bool ready=false, stop=false;
+            unsigned generation=1;
+            std::unique_lock lock(mutex);
+            for (int cause=0;cause<3;++cause) {
+                auto previous=generation;
+                auto interrupted=[&]{ return stop || ready || previous!=generation; };
+                std::thread notify([&] {
+                    { std::lock_guard guard(mutex); }
+                    signal.notify_all(); // unrelated conversion completion
+                    {
+                        std::lock_guard guard(mutex);
+                        if (!cause) ready=true;
+                        else if (cause==1) ++generation;
+                        else stop=true;
+                    }
+                    signal.notify_all();
+                });
+                const auto result=signal.WaitForHdr(lock,45,interrupted);
+                const bool owned=lock.owns_lock();
+                if (owned) lock.unlock();
+                notify.join();
+                lock.lock();
+                Assert::IsTrue(owned);
+                if (result==Wake::Unavailable) return; // older Windows without high-resolution timers
+                Assert::IsTrue(result==Wake::Interrupted);
+                ready=stop=false;
+                Assert::IsTrue(signal.WaitForHdr(lock,2,interrupted)==Wake::Deadline);
+                Assert::IsTrue(lock.owns_lock());
+            }
+        }
+
+        TEST_METHOD(EarlyHdrWindowIncludesFirstCompletionAfterReporting)
+        {
+            EarlyHdrReadback::Window window{};
+            window.generation=2;
+            window.staged=window.accepted=window.wakes=window.late=1;
+            window.overshootMs=0.5;
+            window.Restart(123);
+            Assert::IsTrue(window.generation==2 && window.start==123);
+            Assert::IsTrue(!window.staged && !window.accepted && !window.wakes &&
+                           !window.late && window.overshootMs==0);
         }
 
         TEST_METHOD(EarlyHdrRejectsEveryProcessingBoundaryAndChangedOwner)

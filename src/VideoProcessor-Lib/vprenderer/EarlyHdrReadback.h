@@ -28,6 +28,14 @@ public:
         uint64_t generation=0, start=0, draws=0, staged=0, accepted=0, discarded=0;
         uint64_t earlyMaps=0, normalMaps=0, refused=0;
         double earlyMs=0, normalMs=0, earlyMax=0, normalMax=0, prepMax=0, leadMax=0;
+        uint64_t wakes=0, interrupted=0, unavailable=0, late=0;
+        double overshootMs=0, overshootMax=0;
+        void Restart(uint64_t now) {
+            const auto current=generation;
+            *this={};
+            generation=current;
+            start=now;
+        }
     } stats;
 private:
     using Operation=int (*)(pl_renderer,const pl_frame*,const pl_frame*,const pl_render_params*,uint64_t);

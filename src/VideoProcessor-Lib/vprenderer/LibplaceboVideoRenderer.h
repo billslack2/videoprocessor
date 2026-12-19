@@ -24,7 +24,7 @@ struct AnalysisDiagnosticRecordV1;
 
 #include <array>
 #include <atomic>
-#include <condition_variable>
+#include <vprenderer/FrameQueueSignal.h>
 #include <deque>
 #include <memory>
 #include <map>
@@ -311,7 +311,7 @@ private:
 	mutable uint64_t m_lastReportedShaderStatusSerial = 0;
 
 	mutable std::mutex m_queueMutex;
-	std::condition_variable m_queueChanged;
+	FrameQueueSignal m_queueChanged;
 	std::deque<QueuedFrame> m_frameQueue;
 	ActivePictureDecisionTimeline m_activePictureTimeline;
 	size_t m_frameQueueDesiredDepth = 1;
