@@ -27,6 +27,7 @@ public:
         bool allowLearning=true, startupActive=false;
         int64_t lateRefillSince=0;
         int expectedMs=0;
+        bool settledLate=false;
     };
     void Reset() { *this = {}; }
     // Only the queue owner can account for a hole in input sequence. Preserve
@@ -275,6 +276,16 @@ public:
                     base=f.preHoldMs;
                     quietUntil=ctx.now+3*s.frequency;
                 }
+                return d;
+            }
+            // The settled check covered the interval before streamAt.
+            // Seed only a target. Discard this cut and collect new votes.
+            if (ctx.settledLate && fresh && !ctx.startupActive && !natural &&
+                monitor && format && i.queueDepth==reserve && f.reserve==reserve &&
+                f.mode==3 && f.totalMs>period && f.Recent(ctx.now,s.frequency/2)) {
+                learn=0;
+                base=f.totalMs-period;
+                quietUntil=ctx.now+3*s.frequency;
                 return d;
             }
             // If the last startup check proved an extra refresh but ran

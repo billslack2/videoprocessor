@@ -39,8 +39,33 @@ public:
         unsigned attempts=0;
         static constexpr unsigned MaxAttempts=3;
         uint64_t last=0, candidate=0;
-        bool done=false;
+        bool done=false, reported=false;
+        int64_t lateSince=0, limitScreen=0;
+        DisplayCountersV1 lateCounts{};
     public:
+        bool ReportRequest() {
+            if (reported) return false;
+            reported=true;
+            return true;
+        }
+        // A refused advance is not a step. Carry only the measured episode
+        // across the startup boundary and require a new display observation.
+        bool LateReference(int64_t ticket,const Output& o,double hz,int64_t now,int64_t frequency,
+                           const Delay& f,const DisplayCountersV1& c,int preference) const {
+            if (!limitScreen || preference || ticket!=start || frequency<=0 || now>deadline ||
+                !bound.Same(o) || !PresentationConfig::MatchedSourceRate(rate,hz) ||
+                !c.fresh || c.error || c.cutoff!=ticket || !DisplayEventsUnchanged(lateCounts,c) ||
+                c.displayed<=lateCounts.displayed || f.source<=last || f.screen<=limitScreen ||
+                f.mode!=3 || f.reserve!=o.reserve || f.heldAt || f.offTargetSince!=lateSince ||
+                !f.MatchesOutput(o.generation,o.epoch,o.revision,o.viewport,o.chain) ||
+                !f.Recent(now,frequency/2) || f.phaseSince<start || f.phaseSince>lateSince ||
+                f.stableSince<start || f.stableSince>lateSince) return false;
+            const double period=1000./hz;
+            const auto t=RefillPhase::Target(f.totalMs,f.callbackToScreenMs,
+                f.callbackToDequeueMs,o.reserve,hz,preference);
+            return t.retry && std::abs(t.error-period)<=t.tolerance && f.leadMs>=2*period &&
+                f.callbackToDequeueMs/period-o.reserve<1 && std::abs(f.totalMs-before)<=0.10*period;
+        }
         bool Watching(int64_t ticket,int64_t now) const {
             return ticket>0 && (ticket>start || (ticket==start && !done && now<deadline));
         }
@@ -104,9 +129,18 @@ public:
             if ((!slipped && (!t.retry || f.offTargetSince<start || f.screen-f.offTargetSince<i.frequency)) ||
                 std::abs(t.error-period)>t.tolerance || f.leadMs<2*period) return Result::Waiting;
             if (attempts>=MaxAttempts || deadline-i.now<2*i.frequency) {
+                if (!attempts && !preference && t.retry && !f.heldAt && lateSince>=start &&
+                    f.offTargetSince==lateSince && f.screen-lateSince>=2*i.frequency &&
+                    bound.Same(o) && PresentationConfig::MatchedSourceRate(rate,i.displayHz) &&
+                    DisplayEventsUnchanged(lateCounts,c) && std::abs(f.totalMs-before)<=0.10*period) {
+                    limitScreen=f.screen;
+                    lateCounts=c;
+                }
                 done=true;
                 return Result::Limit;
             }
+            lateSince=t.retry && !preference ? f.offTargetSince : 0;
+            lateCounts=c;
             candidate=i.source;
             bound=o;
             rate=i.displayHz;
@@ -118,6 +152,7 @@ public:
         void Advanced(int64_t now) {
             if (!candidate || done || after || now>=deadline) return;
             ++attempts;
+            reported=false;
             after=now;
             candidate=0;
         }

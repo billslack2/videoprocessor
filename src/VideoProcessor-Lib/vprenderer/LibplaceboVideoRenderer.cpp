@@ -9294,10 +9294,10 @@ struct LibplaceboVideoRenderer::Impl
             using Check=StartupFlipRecovery::SettledQueue::Result;
             const auto decision=settledQueue.Observe(live,submitted,frame,counts,activeSettings.delay.expectedMs);
             settledSubmission=decision==Check::Advance ? renderLoadSubmissionSerial : 0;
-            if (decision!=Check::Waiting)
+            if (decision!=Check::Waiting && (decision!=Check::Advance || settledQueue.ReportRequest()))
                 DebugLog::Log("VP settled queue: generation=%llu source=%llu observed=%llu delay_ms=%.3f action=%s attempts=%u qpc=%lld",
                     record.generation,record.sourceSequence,frame.source,frame.totalMs,
-                    decision==Check::Keep?"keep":decision==Check::Advance?"advance":
+                    decision==Check::Keep?"keep":decision==Check::Advance?"request_advance":
                     decision==Check::Verified?"verified":decision==Check::Stable?"stable":
                     decision==Check::Limit?"limit":"unverified",settledQueue.Attempts(),submitted.now);
         }
@@ -15326,6 +15326,10 @@ struct LibplaceboVideoRenderer::Impl
                     convertedPayload->pixels.data(),convertedPayload->pixels.size()});
             }
             const auto sceneStartTicket = liveStartCutoff.load(std::memory_order_acquire);
+            const bool settledLate = !priorBase && correctionInput.enabled && activeSettings.delay.startup &&
+                settledQueue.LateReference(sceneStartTicket,FlipOutput(desiredQueueDepth),
+                    correctionInput.displayRateHz,dequeueQpc,observation.frequency,
+                    observation.frame,observation.counts,activeSettings.delay.expectedMs);
             correctionDecision = sceneCut.Evaluate(correctionInput, observation,
                 {frameGeneration, startupReadinessRevision.load(std::memory_order_acquire),
                  viewportRequestSerial, submittedChain, dequeueQpc, credit && cutReady, credit && cutSpace,
@@ -15335,7 +15339,10 @@ struct LibplaceboVideoRenderer::Impl
                      sceneStartTicket, observation.frame, correctionInput.displayRateHz, desiredQueueDepth),
                  activeSettings.delay.startup && startupFlip.Active(sceneStartTicket),
                  activeSettings.delay.startup ? lateRefillSince.load(std::memory_order_acquire) : 0,
-                 activeSettings.delay.expectedMs});
+                 activeSettings.delay.expectedMs, settledLate});
+            if (settledLate && sceneCut.Baseline()>0)
+                DebugLog::Log("VP settled delay reference: source=%llu observed=%llu base_ms=%.3f age_ms=%.3f",
+                    sourceSequence, observation.frame.source, sceneCut.Baseline(), observation.frame.totalMs);
             if (!priorBase && sceneCut.Baseline()>0 && sceneCut.Baseline()==observation.frame.preHoldMs)
                 DebugLog::Log("VP scene delay restored: source=%llu observed=%llu held_qpc=%lld base_ms=%.3f age_ms=%.3f",
                     sourceSequence, observation.frame.source, observation.frame.heldAt,

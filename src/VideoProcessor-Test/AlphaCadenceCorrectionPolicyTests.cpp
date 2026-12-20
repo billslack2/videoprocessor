@@ -633,6 +633,51 @@ TEST_CLASS(SceneCutCorrectionTests)
         }
     };
 public:
+    TEST_METHOD(DeferredStartupAdvanceSeedsOnlyTheSameMeasuredEpisode)
+    {
+        using Check=StartupFlipRecovery::SettledQueue;
+        for (int change=0;change<10;++change) {
+            Check check;
+            StartupFlipRecovery::Submission i{{7,1,1,4,123,44,6},2000,27000000,1000000,59.941,59.941,6,3,true};
+            Feed a;
+            auto& c=a.s.counts;
+            auto& f=a.s.frame;
+            f.source=1980; f.screen=i.now-250000; f.reserve=6;
+            f.phaseSince=f.stableSince=f.offTargetSince=2000000;
+            f.totalMs=159.844; f.callbackToScreenMs=155.778; f.callbackToDequeueMs=106.538;
+            Assert::IsTrue(check.Observe(1,i,f,c,0)==Check::Result::Advance);
+            Assert::IsTrue(check.ReportRequest());
+            Assert::IsFalse(check.ReportRequest());
+            i.source+=120; f.source+=120; i.now+=2000000; f.screen+=2000000;
+            Assert::IsTrue(check.Observe(1,i,f,c,0)==Check::Result::Limit);
+            if (change!=1) { ++f.source; f.screen+=16683; ++c.displayed; }
+            if (change==2) ++c.gaps;
+            if (change==3) ++f.offTargetSince;
+            if (change==4) ++i.output.viewport;
+            if (change==5) f.callbackToDequeueMs=118;
+            if (change==6) f.leadMs=30;
+            if (change==7) f.heldAt=f.screen;
+            if (change==8) i.now+=1000000;
+            const bool late=check.LateReference(change==9?2:1,i.output,i.displayHz,i.now,i.frequency,f,c,0);
+            Assert::IsTrue(late==(change==0));
+        }
+    }
+    TEST_METHOD(DeferredStartupDelayNeedsANewPreparedCut)
+    {
+        Feed a;
+        a.ctx.monitor=44; a.ctx.format=9; a.ctx.liveStart=1;
+        a.ctx.settledLate=true;
+        a.i.queueDepth=a.i.desiredQueueDepth=a.s.frame.reserve=6;
+        Assert::IsTrue(a.Step(159.844,true).action==AlphaCadenceAction::None);
+        Assert::IsTrue(std::abs(a.policy.Baseline()-143.161)<0.01);
+        a.ctx.settledLate=false;
+        a.Hold(190,159.844);
+        a.ctx.dropPrepared=false;
+        Assert::IsTrue(a.Step(159.844,true).action==AlphaCadenceAction::None);
+        a.ctx.dropPrepared=true;
+        Assert::IsTrue(a.Step(159.844).action==AlphaCadenceAction::None);
+        Assert::IsTrue(a.Step(159.844,true).action==AlphaCadenceAction::Drop);
+    }
     TEST_METHOD(OsdReferenceIsTheCurrentSceneBaselineAndRejectsOutputChanges)
     {
         Feed f;
