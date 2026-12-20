@@ -1,6 +1,7 @@
 #include <pch.h>
 #include "PassiveDisplayObserver.h"
 #include "PassiveDisplayProtocol.h"
+#include "DisplayObserverRetry.h"
 #include <algorithm>
 #include <DebugLog.h>
 #include <evntrace.h>
@@ -92,6 +93,7 @@ struct PassiveDisplayObserver::State {
     PassiveDisplayStatistics::DisplayDelay publishedDelay{}, loggedDelay{};
     int64_t frequency = 0;
     uint64_t lastStatusTick = 0;
+    DisplayObserverRetry retry;
     uint64_t lastClockLog = 0, lastRejected = 0;
     uint64_t eventsLost = 0, buffersLost = 0, overflows = 0;
     uint32_t error = ERROR_NOT_READY;
@@ -155,6 +157,7 @@ struct PassiveDisplayObserver::State {
             }
             error=message.status ? message.status : message.lossKnown ? ERROR_SUCCESS : ERROR_NOT_READY;
             haveHealth=!error; lastStatusTick=GetTickCount64();
+            retry.Health(lastStatusTick,haveHealth);
             return true;
         }
         if(!hello || message.kind!=Kind::Event) return false;
@@ -180,19 +183,21 @@ struct PassiveDisplayObserver::State {
         SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);
 #if defined(VP_SCENE_CORRECTION)
         try {
-            for (unsigned attempt=0; ; ++attempt) {
+            for (;;) {
                 Collect();
                 if (WaitForSingleObject(stop.value,0)!=WAIT_TIMEOUT) return;
                 meter.ReportGap();
                 Publish(false);
-                DebugLog::Log("VP display observer stopped: error=%lu retries=%u",error,attempt);
-                if (attempt >= 3 || (error!=WAIT_TIMEOUT && error!=ERROR_BROKEN_PIPE)) {
+                if (error!=WAIT_TIMEOUT && error!=ERROR_BROKEN_PIPE) {
+                    DebugLog::Log("VP display observer stopped: error=%lu",error);
                     IdleUnavailable();
                     return;
                 }
                 // No old intents can be matched by a new trace. Consume
                 // them with observation disabled during the capped backoff.
-                for (unsigned i=0;i<(10u<<attempt);++i) {
+                const unsigned delay = retry.BackoffSeconds();
+                DebugLog::Log("VP display observer interrupted: error=%lu retry_seconds=%u",error,delay);
+                for (unsigned i=0;i<10u*delay;++i) {
                     meter.Drain(frequency,false);
                     if (WaitForSingleObject(stop.value,100)!=WAIT_TIMEOUT) return;
                 }
@@ -226,6 +231,7 @@ struct PassiveDisplayObserver::State {
             accepting.store(false, std::memory_order_release);
             meter.Drain(frequency, false);
             hello = haveHealth = false;
+            retry.Health(0,false);
             frequency = lastStatusTick = eventsLost = buffersLost = overflows = 0;
             error = ERROR_NOT_READY;
             Publish(false);
