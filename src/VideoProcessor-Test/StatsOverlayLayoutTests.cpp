@@ -1877,6 +1877,25 @@ public:
         VerifyNative(s);
     }
 
+    TEST_METHOD(LastObservedTimingRemainsVisibleWithoutLiveTiming)
+    {
+        auto stats = Example(true);
+        stats.sceneDetectMode = L"Correction";
+        stats.lastObservedPresentMode = 3;
+        stats.lastObservedDrift = L"+2.00 ms";
+        stats.lastObservedCorrection = L"24.0 ms to nearest threshold";
+        Graphics graphics;
+        const auto rows = StatsOverlayLayout::Arrange(graphics.dc, StatsOverlayWindow::BuildStatsRows(stats));
+        Assert::IsTrue(Find(rows, L"Presentation:").value.find(L"Independent Flip (last seen)") == 0);
+        Assert::IsTrue(Find(rows, L"Clock drift:").value == L"Last seen: +2.00 ms");
+        Assert::IsTrue(Find(rows, L"Correction:").value == L"Last seen: 24.0 ms to nearest threshold");
+        Assert::AreEqual(0u, stats.observedPresentMode);
+        stats.sceneDetectMode = L"Off";
+        CString drift, correction;
+        stats.FormatClockRows(drift, correction);
+        Assert::IsTrue(correction == L"Off");
+    }
+
     TEST_METHOD(CorrectionUsesSignedDistanceAndRequiresActualDueEvidenceForCutStatus)
     {
         auto s=Example(true);

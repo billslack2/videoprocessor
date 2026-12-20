@@ -1086,6 +1086,19 @@ protected:
 	OsdCounters m_statsBaseline;
 	uint64_t m_lastDisplayCountLogTick = 0;
 	OsdPlaybackSession m_osdPlaybackSession;
+	struct
+	{
+		HWND window = nullptr;
+		uint64_t rendererGeneration = 0;
+		int64_t cutoff = 0;
+		CadenceIntervalEstimate::Contract cadenceContract;
+		uint64_t modeTick = 0;
+		uint64_t clockTick = 0;
+		uint32_t mode = 0;
+		uint64_t correctionDrops = 0;
+		uint64_t correctionRepeats = 0;
+		CString drift, correction;
+	} m_lastOsdObservation;
 	SettledVideoDelay m_videoDelay;
 	void PublishSettledVideoDelay();
 	void PollAspectRatioOsd();

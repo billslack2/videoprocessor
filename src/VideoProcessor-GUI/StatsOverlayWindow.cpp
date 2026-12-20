@@ -563,7 +563,12 @@ CString StatsData::DtmDisplayName(CString identifier, CString label)
 const wchar_t* StatsData::ObservedPresentName() const
 {
     if (!isAlphaRenderer) return L"";
-    switch (observedPresentMode) {
+    return PresentModeName(observedPresentMode);
+}
+
+const wchar_t* StatsData::PresentModeName(uint32_t mode)
+{
+    switch (mode) {
     case 1: return L"Legacy Flip";
     case 2: return L"Legacy Copy";
     case 3: return L"Independent Flip";
@@ -596,6 +601,12 @@ void StatsData::FormatClockRows(CString& drift, CString& correction) const
     const bool havePhase = measured && enabled && observedHz > 0;
     const bool trend = measured && std::isfinite(projectedDifferenceHz) && projectedDifferenceHz != 0;
     drift = L"Measuring trend";
+    if (!havePhase && enabled && !lastObservedCorrection.IsEmpty())
+    {
+        drift = L"Last seen: " + lastObservedDrift;
+        correction = L"Last seen: " + lastObservedCorrection;
+        return;
+    }
     if (havePhase) drift.Format(L"%+.2f ms   Measuring trend", observedDriftMs);
     if (trend) {
         const CString interval = ApproximateInterval(1.0 / std::abs(projectedDifferenceHz));
@@ -693,6 +704,12 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
     add(L"Viewport:", present(stats.viewport, L"default (renderer native)"), false);
     add(L"Surface:", present(stats.surfaceMode));
     CString presentationMode = stats.ObservedPresentName();
+    if (presentationMode.IsEmpty() && stats.lastObservedPresentMode)
+    {
+        const wchar_t* previous = stats.lastObservedPresentMode == 8
+            ? L"HW Composed Independent Flip" : StatsData::PresentModeName(stats.lastObservedPresentMode);
+        presentationMode = CString(previous) + L" (last seen)";
+    }
     if (!stats.outputMode.IsEmpty())
     {
         const int targetSeparator = stats.outputMode.Find(L" | ");

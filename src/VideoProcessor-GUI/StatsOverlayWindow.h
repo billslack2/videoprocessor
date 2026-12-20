@@ -104,6 +104,9 @@ struct StatsData : OsdCounters
     DisplayCountersV2 displayCounters;
     PresentationHeadroomV4 headroom;
     uint32_t observedPresentMode = 0;
+    uint32_t lastObservedPresentMode = 0;
+    CString lastObservedDrift, lastObservedCorrection;
+    static const wchar_t* PresentModeName(uint32_t mode);
     const wchar_t* ObservedPresentName() const;
     void FormatClockRows(CString& drift, CString& correction) const;
     void SetObservedPresentMode(const ObservedVideoDelayV1& sample)

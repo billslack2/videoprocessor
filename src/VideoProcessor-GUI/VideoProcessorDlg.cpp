@@ -17913,6 +17913,58 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 	if (displayed.playbackPhase == OsdPlaybackSession::Phase::Counting)
 		displayed.Subtract(m_statsBaseline);
 	displayed.playbackSeconds = m_osdPlaybackSession.ElapsedSeconds(statsTick);
+
+    // Keep the last valid strings for display only. The live observation
+    // and the correction state retain their original validity and values.
+    auto& lastObservation = m_lastOsdObservation;
+    constexpr uint64_t observationHoldMs = 3000;
+    const bool observationContextValid = displayed.isAlphaRenderer && presentedLiveFrame &&
+        displayed.playbackPhase == OsdPlaybackSession::Phase::Counting &&
+        !snapshotBaseline && !resetCounters && displayed.displayCounters.cutoff;
+    if (!observationContextValid || lastObservation.window != displayWindow ||
+        lastObservation.rendererGeneration != m_transitionGeneration ||
+        lastObservation.cutoff != displayed.displayCounters.cutoff ||
+        !(lastObservation.cadenceContract == cadenceContract))
+        lastObservation = {};
+    if (observationContextValid)
+    {
+        const auto mode = displayed.observedPresentMode;
+        if (mode)
+        {
+            if (mode != lastObservation.mode)
+                lastObservation = {};
+            lastObservation.window = displayWindow;
+            lastObservation.rendererGeneration = m_transitionGeneration;
+            lastObservation.cutoff = displayed.displayCounters.cutoff;
+            lastObservation.cadenceContract = cadenceContract;
+            lastObservation.modeTick = statsTick;
+            lastObservation.mode = mode;
+        }
+        else if (lastObservation.mode && statsTick - lastObservation.modeTick <= observationHoldMs)
+            displayed.lastObservedPresentMode = lastObservation.mode;
+
+        if (displayed.sceneDetectMode != L"Correction" ||
+            !lastObservation.mode || lastObservation.mode != 3 ||
+            lastObservation.correctionDrops != displayed.sceneDetectCorrectionDrops ||
+            lastObservation.correctionRepeats != displayed.sceneDetectCorrectionRepeats)
+        {
+            lastObservation.correction.Empty();
+            lastObservation.correctionDrops = displayed.sceneDetectCorrectionDrops;
+            lastObservation.correctionRepeats = displayed.sceneDetectCorrectionRepeats;
+        }
+        if (mode == 3 && displayed.observedHz > 0 && displayed.sceneTimingRatesCompatible &&
+            displayed.sceneTimingStatus != L"Checking" && displayed.sceneDetectMode == L"Correction")
+        {
+            displayed.FormatClockRows(lastObservation.drift, lastObservation.correction);
+            lastObservation.clockTick = statsTick;
+        }
+        else if (displayed.observedHz == 0 && !lastObservation.correction.IsEmpty() &&
+            statsTick - lastObservation.clockTick <= observationHoldMs)
+        {
+            displayed.lastObservedDrift = lastObservation.drift;
+            displayed.lastObservedCorrection = lastObservation.correction;
+        }
+    }
     if (displayed.hasPlaybackCounters && displayed.playbackPhase == OsdPlaybackSession::Phase::Counting &&
         (snapshotBaseline || statsTick - m_lastDisplayCountLogTick >= 5000))
     {
