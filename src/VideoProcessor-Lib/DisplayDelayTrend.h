@@ -29,13 +29,22 @@ private:
         const auto& a = last.counts;
         const auto& b = s.counts;
         if (b.dxgiHeld != a.dxgiHeld) return false;
-        if (DisplayEventsUnchanged(a, b)) return true;
-        if (b.gaps <= a.gaps || b.held != a.held || b.repeated != a.repeated ||
+        const auto elapsed = s.screen - last.screen;
+        const bool shortRead = elapsed <= 3 * s.frequency;
+        if (shortRead && DisplayEventsUnchanged(a, b)) return true;
+        if (b.gaps < a.gaps || b.held != a.held || b.repeated != a.repeated ||
             b.discarded != a.discarded || b.intervals <= a.intervals) return false;
 
         const auto frames = b.displayed - a.displayed;
         const auto intervals = b.intervals - a.intervals;
-        if (intervals >= frames || intervals <= frames / 2) return false;
+        if (intervals > frames || intervals <= frames / 2) return false;
+        // A longer observer stall, or a gap without missing intervals,
+        // also needs advancing present timestamps at the same cadence.
+        if (!shortRead || intervals == frames) {
+            if (a.lastPresent <= 0 || b.lastPresent <= a.lastPresent ||
+                std::abs(double(b.lastPresent - a.lastPresent) - elapsed) * s.hz >= s.frequency)
+                return false;
+        }
         // Require independent agreement from elapsed scanout time and
         // capture-to-screen delay. Never interpolate missing timestamps.
         const double periods = double(s.screen - last.screen) * s.hz / s.frequency;
@@ -53,7 +62,7 @@ private:
             s.counts.displayed >= last.counts.displayed && s.source >= last.source &&
             s.source - last.source == s.counts.displayed - last.counts.displayed &&
             ((s.source == last.source) == (s.screen == last.screen)) &&
-            s.screen >= last.screen && s.screen - last.screen <= 3 * s.frequency &&
+            s.screen >= last.screen && s.screen - last.screen <= 10 * s.frequency &&
             std::abs(s.totalMs - last.totalMs) < 200.0 / s.hz && SameCadence(s);
     }
 
@@ -114,7 +123,7 @@ public:
     void Observe(const ObservedVideoDelayV1& s, double captureHz)
     {
         // A stale publication casts no vote. A fresh endpoint must still
-        // prove continuity with the last good one within three seconds.
+        // prove continuity with the last good one before resuming.
         if (!s.counts.fresh && !s.counts.error) { Miss(); return; }
         if (s.counts.error || !s.counts.intervals || !s.counts.displayed ||
             s.counts.cutoff <= 0 || s.frequency <= 0 || s.screen <= s.counts.cutoff ||

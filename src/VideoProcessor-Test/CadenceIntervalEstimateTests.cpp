@@ -183,6 +183,31 @@ namespace Tests
                 }
             }
         }
+        TEST_METHOD(ObserverCatchupRequiresMatchingPresentAndScreenProgress)
+        {
+            Estimate::Contract c{};
+            c.rateSource=3;
+            Estimate baseline;
+            constexpr double diff=1.0/14400;
+            for (int sec=0;sec<=700;++sec) {
+                auto s=Observation(sec,diff);
+                s.counts.lastPresent=s.screen-480000;
+                baseline.Update(sec*1000,60,60-diff,c,false,&s);
+            }
+            baseline.Update(704000,60,60-diff,c);
+            Assert::AreEqual(0.0,baseline.ProjectionHz());
+            for (int fault=0;fault<=5;++fault) {
+                auto e=baseline;
+                auto s=Observation(fault==5?711:708,diff);
+                s.counts.lastPresent=s.screen-480000;
+                if (fault==1) s.counts.lastPresent=0;
+                if (fault==2) s.counts.lastPresent-=s.frequency/10;
+                if (fault==3) ++s.counts.held;
+                if (fault==4) ++s.source;
+                e.Update(fault==5?711000:708000,60,60-diff,c,false,&s);
+                Assert::AreEqual(fault ? 0.0 : diff,e.ProjectionHz(),1e-10);
+            }
+        }
         TEST_METHOD(EpsonTrendRejectsJumpsAndUsesExistingEstimateDuringReacquisition)
         {
             Estimate::Contract c{};
