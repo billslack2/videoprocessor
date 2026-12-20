@@ -144,6 +144,12 @@ namespace
 		if (left.queue.profile != right.queue.profile ||
 			left.queue.hasQueueSize != right.queue.hasQueueSize ||
 			left.queue.queueSize != right.queue.queueSize ||
+			left.preferIndependentFlip != right.preferIndependentFlip ||
+			left.queue.delay.startup != right.queue.delay.startup ||
+			left.queue.delay.presentation != right.queue.delay.presentation ||
+			left.queue.delay.expectedMs != right.queue.delay.expectedMs ||
+			left.queue.hasPresentationQueueDepth != right.queue.hasPresentationQueueDepth ||
+			left.queue.presentationQueueDepth != right.queue.presentationQueueDepth ||
 			left.queue.hasLeadFrames != right.queue.hasLeadFrames ||
 			left.queue.leadFrames != right.queue.leadFrames ||
 			left.queue.hasTargetFrames != right.queue.hasTargetFrames ||
@@ -1566,6 +1572,7 @@ namespace UnifiedProfileRuntime
             }
         }
 		RendererProfileConfig::ResolvedQueue queue;
+		queue.delay = m_model.delayDefaults;
 		const auto selectedQueue = effective.find("queue");
 		if (selectedQueue != effective.end() && !selectedQueue->second.empty() &&
 			!RendererProfileConfig::ResolveQueue(
@@ -1695,9 +1702,11 @@ namespace UnifiedProfileRuntime
 		next->queue = queue;
 		next->lldv = lldv;
         const auto selectedDisplay = effective.find("output_display");
-        if (selectedDisplay != effective.end() && !selectedDisplay->second.empty())
-            next->outputDisplayMonitor = RendererProfileConfig::ResolveOutputDisplayMonitor(
-                m_model, selectedDisplay->second.front());
+        if (selectedDisplay != effective.end() && !selectedDisplay->second.empty()) {
+            const auto& name = selectedDisplay->second.front();
+            next->outputDisplayMonitor = RendererProfileConfig::ResolveOutputDisplayMonitor(m_model, name);
+            next->preferIndependentFlip = RendererProfileConfig::PreferIndependentFlip(m_model, name);
+        }
 		next->variables = StateVariables::Snapshot(
 			generation, variables);
 		snapshot = next;

@@ -43,7 +43,10 @@ namespace
 		QueryFullscreenQueueFn queryFullscreenQueue = nullptr;
 		GetObservedDelayFn getObservedDelay = nullptr;
 		GetObservedDelayFn getObservedPresentation = nullptr;
+		GetObservedPresentationV2Fn getObservedPresentationV2 = nullptr;
 		GetDisplayCountersV5Fn getDisplayCountersV5 = nullptr;
+		GetDisplayCountersV6Fn getDisplayCountersV6 = nullptr;
+		GetDisplayCountersV7Fn getDisplayCountersV7 = nullptr;
 		VideoProcessorLibplaceboGetHdrStatusFn getHdrStatus = nullptr; // optional
 	};
 
@@ -169,12 +172,18 @@ namespace
 			GetProcAddress(result.module, VP_REFRESH_HANDOFF_EXPORT));
 		result.queryFullscreenQueue = reinterpret_cast<QueryFullscreenQueueFn>(
 			GetProcAddress(result.module, VP_QUERY_FULLSCREEN_QUEUE_EXPORT));
+		result.getObservedPresentationV2 = reinterpret_cast<GetObservedPresentationV2Fn>(
+			GetProcAddress(result.module, VP_OBSERVED_PRESENTATION_V2_EXPORT));
 		result.getObservedPresentation = reinterpret_cast<GetObservedDelayFn>(
 			GetProcAddress(result.module, VP_OBSERVED_PRESENTATION_EXPORT));
 		result.getObservedDelay = reinterpret_cast<GetObservedDelayFn>(
 			GetProcAddress(result.module, VP_OBSERVED_DELAY_EXPORT));
 		result.getDisplayCountersV5 = reinterpret_cast<GetDisplayCountersV5Fn>(
 			GetProcAddress(result.module, VP_DISPLAY_COUNTERS_V5_EXPORT));
+		result.getDisplayCountersV6 = reinterpret_cast<GetDisplayCountersV6Fn>(
+			GetProcAddress(result.module, VP_DISPLAY_COUNTERS_V6_EXPORT));
+		result.getDisplayCountersV7 = reinterpret_cast<GetDisplayCountersV7Fn>(
+			GetProcAddress(result.module, VP_DISPLAY_COUNTERS_V7_EXPORT));
 		result.getHdrStatus = reinterpret_cast<VideoProcessorLibplaceboGetHdrStatusFn>(
 			GetProcAddress(result.module, VP_LIBPLACEBO_HDR_STATUS_EXPORT));
 
@@ -283,7 +292,10 @@ LibplaceboPluginVideoRenderer::LibplaceboPluginVideoRenderer(
 	m_queryFullscreenQueue = plugin.queryFullscreenQueue;
 	m_getObservedDelay = plugin.getObservedDelay;
 	m_getObservedPresentation = plugin.getObservedPresentation;
+	m_getObservedPresentationV2 = plugin.getObservedPresentationV2;
 	m_getDisplayCountersV5 = plugin.getDisplayCountersV5;
+	m_getDisplayCountersV6 = plugin.getDisplayCountersV6;
+	m_getDisplayCountersV7 = plugin.getDisplayCountersV7;
 	m_getHdrStatus = plugin.getHdrStatus;
     activeDiagnosticProducers.fetch_add(1, std::memory_order_relaxed);
     AnalysisDiagnosticTrace::Instance().SetProducerAvailable(true,true);
@@ -692,8 +704,10 @@ bool LibplaceboPluginVideoRenderer::QueryFullscreenQueue(double& totalMs, bool& 
 	return m_queryFullscreenQueue && m_queryFullscreenQueue(m_renderer, &totalMs, &reprime);
 }
 
-bool LibplaceboPluginVideoRenderer::GetObservedPresentation(ObservedVideoDelayV1& sample) const
+bool LibplaceboPluginVideoRenderer::GetObservedPresentation(ObservedPresentationV2& sample) const
 {
+	sample = {};
+	if (m_getObservedPresentationV2) return m_getObservedPresentationV2(m_renderer, &sample);
 	return m_getObservedPresentation ? m_getObservedPresentation(m_renderer, &sample)
 		: GetObservedVideoDelay(sample);
 }
@@ -703,10 +717,14 @@ bool LibplaceboPluginVideoRenderer::GetObservedVideoDelay(ObservedVideoDelayV1& 
 	return m_getObservedDelay && m_getObservedDelay(m_renderer, &delay);
 }
 
-bool LibplaceboPluginVideoRenderer::GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart, PresentationHeadroomV2* headroom) const
+bool LibplaceboPluginVideoRenderer::GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart, PresentationHeadroomV4* headroom) const
 {
     counts = {};
     if (headroom) *headroom = {};
+    if (m_getDisplayCountersV7)
+        return m_getDisplayCountersV7(m_renderer, &counts, reset, liveStart, headroom);
+    if (m_getDisplayCountersV6)
+        return m_getDisplayCountersV6(m_renderer, &counts, reset, liveStart, headroom);
     return m_getDisplayCountersV5 && m_getDisplayCountersV5(m_renderer, &counts, reset, liveStart, headroom);
 }
 

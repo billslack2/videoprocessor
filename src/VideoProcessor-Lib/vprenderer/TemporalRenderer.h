@@ -1,5 +1,6 @@
 #pragma once
 #include <MotionConfig.h>
+#include <PresentationRates.h>
 #include <vprenderer/FrameHdrStatus.h>
 #include <vprenderer/OutputDeadlineTrace.h>
 #include <libplacebo/renderer.h>
@@ -137,8 +138,8 @@ private:
     const char* subtitleFallbackReason="not-selected";
     bool initialized=false,interlaced=false,topFirst=true,mixing=false,composition=false,nativeMode=false;
     bool lastSourceDiscontinuity=false;
-    bool cueBoundaryTrial=false;
-    const char* cueBoundaryDecision="off";
+    bool cueBoundaryEnabled=true;
+    const char* cueBoundaryDecision="no-neighbor";
     int delay=0;
     MotionConfig::Settings settings;
     const pl_filter_config* mixer=nullptr;
@@ -163,7 +164,7 @@ private:
     bool lastHdrStatusAvailable=false;
     void ResetHistory(bool keepProcessingRenderer) {
         lastHdrStatusAvailable=false;lastHdrStatus={};
-        cueBoundaryDecision=cueBoundaryTrial?"no-neighbor":"off";
+        cueBoundaryDecision=cueBoundaryEnabled?"no-neighbor":"off";
         submittedOutputAvailable=false;subtitleFallbackSequence=0;subtitleFallbackReason="history-reset";history.clear();
         if(keepProcessingRenderer && sourceRenderer) {
             // Discard all temporal/peak evidence, retaining only the renderer's
@@ -254,10 +255,10 @@ public:
         return true;
     }
     // Repeated calls with the same value are idempotent. A real toggle
-    // invalidates only trial evidence; no source pixels are copied or held.
-    void SetCueBoundaryTrial(bool enabled) {
-        if(cueBoundaryTrial==enabled)return;
-        cueBoundaryTrial=enabled;
+    // invalidates only cue evidence; no source pixels are copied or held.
+    void SetCueBoundaryForTesting(bool enabled) {
+        if(cueBoundaryEnabled==enabled)return;
+        cueBoundaryEnabled=enabled;
         cueBoundaryDecision=enabled?"no-neighbor":"off";
         for(auto& packet:history) {
             packet->cueMixEvidence={};
@@ -266,12 +267,11 @@ public:
         }
         if(enabled) {subtitleFallbackSequence=0;subtitleFallbackReason="cue-trial-enabled";}
     }
-    bool CueBoundaryTrialEnabled() const { return cueBoundaryTrial; }
     const char* CueBoundaryDecisionName() const { return cueBoundaryDecision; }
     // A packet's evidence is immutable once recorded. The caller must annotate
     // only after a successful NEW or explicitly revised complete capture.
     bool AnnotateCueMixEvidence(uint64_t sequence,const CueMixEvidence& evidence) {
-        if(!cueBoundaryTrial||!mixing||!composition||interlaced||history.empty())return false;
+        if(!cueBoundaryEnabled||!mixing||!composition||interlaced||history.empty())return false;
         auto& packet=*history.back();
         if(packet.sequence!=sequence||packet.sequence!=lastSequence||packet.pts!=currentPts||
             !packet.completeComposition||!packet.signature||packet.cueMixEvidenceAnnotated)return false;
@@ -331,6 +331,17 @@ public:
         const double nominalHz=sourceHz*(WillDeinterlace(requested,inputInterlaced,inputOrder)&&
             requested.cadence=="field"?2.0:1.0);
         return MotionConfig::Mix(requested,nominalHz,displayHz);
+    }
+    // The queue primes before Begin has a measured capture cadence. Use the
+    // HDMI mode for that decision, then let the actual temporal path veto it.
+    // Auto can also bypass at multiples of the input rate, which are not 1:1.
+    static bool AllowsSourceReserve(const MotionConfig::Settings& requested,
+        int inputOrder, double inputHz, double displayHz, bool temporalActive) {
+        if (temporalActive || WillDeinterlace(requested,false,inputOrder)) return false;
+        if (requested.smoothMotion=="off") return true;
+        return requested.smoothMotion=="auto" &&
+            PresentationConfig::MatchedSourceRate(inputHz,displayHz) &&
+            !WillMix(requested,inputHz,displayHz,false,inputOrder);
     }
     double NlsPreparationMixDuration() const {
         const double unit = sourceDuration / (interlaced && settings.cadence == "field" ? 2.0 : 1.0);
@@ -1059,7 +1070,7 @@ public:
         auto entries=held?std::vector<NativeEntry>{{selectedIndex,0,0.0}}:NativeEntriesForOutput();
         CueMixRelation cueRelation=CueMixRelation::Compatible;
         bool cueNeighbor=false,cueFloorOnly=false,cueFloorNoAdmissible=false;
-        if(cueBoundaryTrial && !held && mixing && composition && !interlaced) {
+        if(cueBoundaryEnabled && !held && mixing && composition && !interlaced) {
             cueBoundaryDecision="no-neighbor";
             bool floorAdmitted=false;
             for(const auto& entry:entries) {
@@ -1087,7 +1098,7 @@ public:
                 cueFloorNoAdmissible=true;
                 cueBoundaryDecision="floor-no-admissible";
             }
-        } else if(!cueBoundaryTrial)cueBoundaryDecision="off";
+        } else if(!cueBoundaryEnabled)cueBoundaryDecision="off";
         if(trace)trace->candidatesSuppressedByFallback=held;
         std::array<DeadlineDispatchTrace::SourceTag,8> traceTags{};
         std::vector<pl_frame> owned;
@@ -1170,7 +1181,7 @@ public:
             trace->currentInputSignature=priorTraceInputSignature;trace->currentField=priorTraceField;}
         if(!mixRendered)return false;
         if(cueFloorNoAdmissible)++processingStatistics.cueTrialFloorOnlyNoAdmissible;
-        if(cueBoundaryTrial && !held && mixing && composition && !interlaced && cueNeighbor) {
+        if(cueBoundaryEnabled && !held && mixing && composition && !interlaced && cueNeighbor) {
             if(!cueFloorOnly)++processingStatistics.cueTrialMixedOutputs;
             else if(cueRelation==CueMixRelation::Changed)++processingStatistics.cueTrialFloorOnlyChanged;
             else if(cueRelation==CueMixRelation::Context)++processingStatistics.cueTrialFloorOnlyContext;
@@ -1341,9 +1352,11 @@ public:
         return RenderProcessed(renderer,source,target,params,epoch);
     }
     bool Render(pl_renderer renderer,const pl_frame& source,const pl_frame& target,
-        pl_render_params& params,uint64_t epoch=0,DeadlineDispatchTrace* trace=nullptr) {
+        pl_render_params& params,uint64_t epoch=0,DeadlineDispatchTrace* trace=nullptr,
+        int completedDirectDraw=0) {
         lastSubmittedField=PL_FIELD_NONE;
         lastHdrStatusAvailable=false;lastHdrStatus={};
+        if (completedDirectDraw) return completedDirectDraw>0;
         if(CompleteCompositionSelected())return RenderCompleteComposition(source,target,params,epoch,nullptr,trace);
         if(composition&&Active())return RenderProcessed(renderer,source,target,params,epoch,trace);
         if(!Active()||history.empty())return pl_render_image(renderer,&source,&target,&params);

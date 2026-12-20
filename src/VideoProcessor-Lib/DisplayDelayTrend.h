@@ -13,7 +13,7 @@ class DisplayDelayTrend
 public:
     // Grow the UI history after qualification so small clock differences
     // are less sensitive to short-term variation in screen timestamps.
-    static constexpr int64_t WindowSeconds = 10 * 60;
+    static constexpr int64_t WindowSeconds = 30 * 60;
 private:
     struct Point { int64_t screen; double ms; };
     std::deque<Point> points;
@@ -44,23 +44,34 @@ private:
         const auto time = [&](const Point& p) {
             return double(p.screen - points.front().screen) / last.frequency;
         };
-        double sx = 0, sy = 0, xx = 0, xy = 0;
+        // Taper each end of the growing window. Incomplete cycles of
+        // timestamp jitter otherwise have the most leverage just as they
+        // enter or leave the fit. Use elapsed screen time, not sample count.
+        const double span = Seconds();
+        const auto weight = [span](double x) {
+            const double edge = x < span - x ? x : span - x;
+            return edge < span * 0.20 ? edge / (span * 0.20) : 1.0;
+        };
+        double n = 0, sx = 0, sy = 0, xx = 0, xy = 0;
         for (const auto& p : points) {
             const double x = time(p), y = p.ms - start;
-            sx += x;
-            sy += y;
-            xx += x*x;
-            xy += x*y;
+            const double w = weight(x);
+            n += w;
+            sx += w*x;
+            sy += w*y;
+            xx += w*x*x;
+            xy += w*x*y;
         }
-        const double n = double(points.size());
+        if (n <= 2) return;
         const double spread = xx - sx*sx/n;
         if (!(spread > 0)) return;
         const double slope = (xy - sx*sy/n) / spread;
         const double offset = (sy - slope*sx) / n;
         double error = 0;
         for (const auto& p : points) {
-            const double residual = p.ms - start - offset - slope*time(p);
-            error += residual*residual;
+            const double x = time(p);
+            const double residual = p.ms - start - offset - slope*x;
+            error += weight(x)*residual*residual;
         }
         // Require a resolved direction above timestamp noise. This is a
         // quality check on the fit, not a confidence interval for a future cut.

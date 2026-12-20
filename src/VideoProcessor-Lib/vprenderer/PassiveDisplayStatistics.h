@@ -2,6 +2,7 @@
 #include <PlaybackCounters.h>
 #include <PresentationRates.h>
 #include "PassiveDisplayProtocol.h"
+#include "RefillPhase.h"
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -30,10 +31,27 @@ struct DisplayDelay
     int64_t flipChange = 0;
 
     // Consecutive, individually matched sources on one direct output.
+    int64_t offTargetSince = 0;
+    int64_t phaseSince = 0; // consecutive single-refresh independent flips on one output
     int64_t stableSince = 0;
     double stableTotalMs = 0;
     bool needsReprime = false;
     size_t reserve = 0;
+    // Same displayed source, in QPC time. Zero means no qualified evidence.
+    double callbackToScreenMs = 0, callbackToDequeueMs = 0;
+    // Internal observer evidence. A confirmed wait belongs to this draw.
+    int64_t independentReturn = 0;
+    double priorIndependentMs = 0, displayWaitMs = 0;
+
+    // Same-chain one-refresh hold, invalidated by a missing or changed source.
+    int64_t heldAt = 0;
+    double preHoldMs = 0;
+
+    // Startup-only proof. Never promote an overfull observation to a
+    // settled reserve or make it available for ordinary scene learning.
+    int64_t surplusSince = 0;
+    size_t surplusReserve = 0;
+    double surplusCallbackMs = 0, surplusDequeueMs = 0;
 
     // A sample belongs to exactly one output lifetime. Callers additionally
     // decide which modes, source range and age are appropriate for their use.
@@ -67,6 +85,19 @@ struct OutputIntent
     size_t settledReserve = 0; // zero for ineligible submissions
     double slotWorkMs = -1; // qualified work through swap return, less intentional waits
     double drawWorkMs = -1, renderBudgetHz = 0; // active work before submission, for composed copies
+    int64_t drawBegin = 0, drawEnd = 0;
+    int64_t callback = 0, dequeue = 0;
+    uint32_t screenSourceId = UINT32_MAX;
+    bool requireSource = false; // shared or unresolved display path
+    size_t startupReserve = 0; // only full or overfull, matched, source-driven film
+};
+
+struct ClockRejection
+{
+    uint64_t count = 0, generation = 0, source = 0;
+    uint32_t expected = UINT32_MAX, received = UINT32_MAX;
+    const char* reason = "";
+    double intervalMs = 0, hz = 0;
 };
 
 inline DisplayDelay MeasureDelay(const OutputIntent& i, int64_t screen, int64_t hz, uint32_t mode)
@@ -87,6 +118,60 @@ inline DisplayDelay MeasureDelay(const OutputIntent& i, int64_t screen, int64_t 
         toSubmit + (screen - i.start) * 1000.0 / hz, mode};
 }
 
+// The render thread can miss the exact change during a stall. Keep the
+// worker's most recent same-output return independent of one missing clock
+// pair. It can open a measurement window, never authorize a retirement.
+struct FlipHistory {
+    DisplayDelay last{};
+    double reference=0, hz=0;
+    int64_t referenceAt=0, returned=0, directSince=0;
+    size_t directReserve=0;
+    double directMs=0;
+    void Record(DisplayDelay& f, double rate, int64_t ticks, size_t reserve) {
+        if (!f.screen || !f.source || ticks<=0) return;
+        if (!last.screen || f.screen<=last.screen || f.screen-last.screen>ticks ||
+            f.source<=last.source || !PresentationConfig::MatchedSourceRate(hz,rate) ||
+            !last.MatchesOutput(f.generation,f.epoch,f.revision,f.viewport,f.chain)) {
+            *this={};
+        }
+        if (f.mode==3) {
+            if (last.mode==4) returned=f.screen;
+            if (returned && f.screen-returned<=ticks) {
+                f.independentReturn=returned;
+                if (referenceAt && returned>=referenceAt && returned-referenceAt<=10*ticks)
+                    f.priorIndependentMs=reference;
+            }
+            // A short but steady presentation lead (e.g. 90 ms at 24 Hz)
+            // is a valid before/after reference even when the absolute
+            // startup delay classification is inconclusive. Keep the two
+            // policies independent and require consecutive at-target sources.
+            const double lead=f.leadMs*rate/1000.0;
+            const double age=f.totalMs*rate/1000.0-reserve;
+            if (!reserve || lead<1.5 || lead>3.4 || age<1.75 || age>4.25) {
+                directSince=0;
+            } else {
+                if (!directSince || reserve!=directReserve || f.source!=last.source+1 ||
+                    std::abs(directMs-f.totalMs)*rate>250 ||
+                    std::abs((f.screen-last.screen)*rate/ticks-1.0)>0.30) {
+                    directSince=f.screen;
+                    directReserve=reserve;
+                    directMs=f.totalMs;
+                }
+                if (f.screen-directSince>=ticks/2 && (!returned || f.screen-returned>ticks)) {
+                    referenceAt=f.screen;
+                    reference=f.totalMs;
+                }
+            }
+        } else {
+            directSince=0;
+            returned=0;
+            if (f.mode!=4) referenceAt=0;
+        }
+        last=f;
+        hz=rate;
+    }
+};
+
 inline bool ComposedCopy(uint32_t mode)
 {
     return mode == 5 || mode == 6; // PresentMon Composed_Copy_GPU_GDI / CPU_GDI
@@ -96,14 +181,35 @@ inline bool ComposedCopy(uint32_t mode)
 // use the previous display event as the expected refresh anchor.
 class HeadroomWindow
 {
-    struct Point { int64_t at; double used, period, flip; };
+    struct Point { int64_t at; double submit, period, flip, sync, packetLag; };
     std::array<Point, 5120> points{}; // 10 s at the maximum supported 500 Hz
     size_t first = 0, count = 0;
     int64_t ticksPerSecond = 0;
     bool copyPath = false;
+    int64_t recent[5]{};
+    double lastWait = 0;
 
 public:
-    void Clear() { first = count = 0; }
+    void Clear() {
+        first = count = 0;
+        for (auto& t : recent) t=0;
+        lastWait=0;
+    }
+    double LastDisplayWaitMs() const { return lastWait; }
+    // A wait packet alone might be a transfer, not a display dependency.
+    // Require the current render call, the same uninterrupted direct output,
+    // and a release at one of that output's actual recent screen events.
+    static double ConfirmedWait(const OutputIntent& i, const PassiveDisplayProtocol::Message& e,
+                                int64_t screen, int64_t frequency) {
+        if (e.mode != 3 || i.repeat || !i.perRefresh || i.drawBegin <= 0 ||
+            i.drawEnd <= i.drawBegin || i.drawEnd > i.start || !screen || frequency <= 0 ||
+            !e.waitBegin || e.waitEnd <= e.waitBegin || e.waitEnd > uint64_t(i.drawEnd) ||
+            e.waitBegin < uint64_t(i.drawBegin) || !(i.hz >= 10 && i.hz <= 240)) return 0;
+        const double delta=std::abs(double(int64_t(e.waitEnd)-screen)) * 1000.0 / frequency;
+        const double ms=double(e.waitEnd-e.waitBegin) * 1000.0 / frequency;
+        return delta <= 0.20 && ms >= 0.50 && ms <= 1000.0/i.hz &&
+               ms < i.slotWorkMs && ms < i.drawWorkMs ? ms : 0;
+    }
 
     void Record(const OutputIntent& i, const PassiveDisplayProtocol::Message& e,
         int64_t priorScreen, int64_t frequency)
@@ -127,9 +233,18 @@ public:
         // Flip work already includes Present, so only add its uncovered tail.
         const auto covered = copy ? i.start : i.end;
         const double tail = packet > covered ? (packet - covered) * 1000.0 / frequency : 0;
-        const double used = work + tail;
+        if (frequency != ticksPerSecond || copy != copyPath) Clear();
+        for (size_t j=4; j; --j) recent[j]=recent[j-1];
+        recent[0]=priorScreen;
+        lastWait=0;
+        for (auto t : recent) {
+            lastWait=ConfirmedWait(i,e,t,frequency);
+            if (lastWait > 0) break;
+        }
+        // Packet completion may overlap the following draw. Preserve that
+        // latency for diagnostics without charging it to submission cost.
+        const double submit = work - lastWait;
         if (frequency != ticksPerSecond || copy != copyPath) {
-            Clear();
             ticksPerSecond = frequency;
             copyPath = copy;
         }
@@ -139,20 +254,29 @@ public:
             first = (first + 1) % points.size();
             --count;
         }
-        points[(first + count) % points.size()] = {at, used, period, flip};
+        points[(first + count) % points.size()] = {at, submit, period, flip, lastWait, tail};
         ++count;
     }
 
     // Snapshot only on observer publication, never on the render thread.
-    PresentationHeadroomV2 Snapshot() const
+    PresentationHeadroomV4 Snapshot() const
     {
-        PresentationHeadroomV2 result{};
+        PresentationHeadroomV4 result{};
         if (!count) return result;
         const auto newest = points[(first + count - 1) % points.size()].at;
-        auto& average = result.average;
+        const auto add = [&](PresentationHeadroomV2::Frame& average,
+                             PresentationHeadroomV2::Frame& peak, double used, double period) {
+            const double percent = 100.0 * used / period;
+            if (!result.frameSamples || used > peak.usedMs)
+                peak = {used, percent, period - used};
+            average.usedMs += used;
+            average.usedPercent += percent;
+            average.remainingMs += period - used;
+        };
         for (size_t n = 0; n < count; ++n) {
             const auto& p = points[(first+n) % points.size()];
-            const double remaining = p.period - p.used;
+            const double throughPacket = p.submit + p.packetLag;
+            const double remaining = p.period - throughPacket;
             // The legacy minima require real flip evidence.
             if (!copyPath) {
                 if (!n || remaining < result.workMs) result.workMs = remaining;
@@ -163,17 +287,23 @@ public:
 
             // Keep cost, utilization and signed margin paired. Never combine
             // maxima from different submissions or add time queued for display.
-            const double percent = 100.0 * p.used / p.period;
-            if (!result.frameSamples || p.used > result.peak.usedMs)
-                result.peak = {p.used, percent, remaining};
-            average.usedMs += p.used;
-            average.usedPercent += percent;
-            average.remainingMs += remaining;
+            add(result.average, result.peak, throughPacket, p.period);
+            if (!result.frameSamples || remaining < result.worstRemainingMs)
+                result.worstRemainingMs = remaining;
+            add(result.submitAverage, result.submitPeak, p.submit, p.period);
+            result.displayWaitAverageMs += p.sync;
+            result.packetLagAverageMs += p.packetLag;
             ++result.frameSamples;
         }
-        average.usedMs /= result.frameSamples;
-        average.usedPercent /= result.frameSamples;
-        average.remainingMs /= result.frameSamples;
+        for (auto* average : {&result.average, &result.submitAverage}) {
+            average->usedMs /= result.frameSamples;
+            average->usedPercent /= result.frameSamples;
+            average->remainingMs /= result.frameSamples;
+        }
+        result.displayWaitAverageMs /= result.frameSamples;
+        result.packetLagAverageMs /= result.frameSamples;
+        result.hasSubmission = true;
+        result.hasWorstRemaining = true;
         return result;
     }
 };
@@ -204,6 +334,7 @@ class Meter
     int64_t screen = 0, latestMatched = 0, flipChange = 0;
     DisplayCountersV2 totals{};
     DisplayDelay delay{};
+    FlipHistory flipHistory;
     HeadroomWindow headroom;
 
     static bool Matches(const OutputIntent& i, const Event& e)
@@ -212,8 +343,65 @@ class Meter
             i.start <= static_cast<int64_t>(e.start) && static_cast<int64_t>(e.start) <= i.end;
     }
 
-    void Boundary() { screen = flipChange = 0; delay = {}; headroom.Clear(); }
+    ClockRejection rejected{};
+    int64_t candidate = 0;
+    unsigned cleanIntervals = 0;
+    void Boundary() {
+        screen = flipChange = candidate = 0;
+        cleanIntervals = 0;
+        delay = {};
+        headroom.Clear();
+    }
     void Gap() { ++totals.gaps; Boundary(); }
+
+    // Submit sequence and swapchain establish which frame this was, not
+    // which display supplied its timestamp. Do this before publishing any
+    // timing, including transient flip history and recovery evidence.
+    bool AcceptClock(const OutputIntent& i, const Event& e, int64_t frequency, bool sameDisplay)
+    {
+        const auto at = static_cast<int64_t>(e.screen);
+        const auto reject = [&](const char* why, double interval = 0.0) {
+            rejected = {rejected.count + 1, i.generation, i.source, i.screenSourceId,
+                e.screenSourceId, why, interval, i.hz};
+            Gap();
+            flipHistory = {};
+            return false;
+        };
+        if (i.requireSource && (i.screenSourceId == UINT32_MAX || e.screenSourceId == UINT32_MAX))
+            return reject("unverified_source");
+        if (i.screenSourceId != UINT32_MAX && e.screenSourceId != UINT32_MAX &&
+            i.screenSourceId != e.screenSourceId)
+            return reject("foreign_source");
+
+        // Keep deliberate rate conversion and single-output timestamps.
+        // They cannot establish a new shared-desktop clock.
+        if (!i.requireSource || !i.perRefresh) {
+            candidate = 0;
+            cleanIntervals = 0;
+            return true;
+        }
+        if (frequency <= 0 || !(i.hz >= 10 && i.hz <= 500)) return reject("invalid_clock");
+        if (!sameDisplay || !candidate || !PresentationConfig::MatchedSourceRate(previous.hz, i.hz)) {
+            Boundary();
+            flipHistory = {};
+        } else {
+            // 33/50 ms alternating timestamps average to film rate. Check
+            // each interval. Allow real integer holds, never round a foreign
+            // interval into a held refresh. No wall-clock submission timing.
+            const double periods = (at - candidate) * i.hz / frequency;
+            const double nearest = std::round(periods);
+            if (nearest < 1 || at - candidate > frequency / 4 ||
+                std::abs(periods - nearest) > 0.04)
+                return reject("off_cadence", (at - candidate) * 1000.0 / frequency);
+            if (cleanIntervals < 3) ++cleanIntervals;
+        }
+        candidate = at;
+        if (cleanIntervals == 3) return true;
+        // Reacquire on the observer only. Do not delay HDMI or reuse a
+        // previous delay when observations are missing.
+        previous = i;
+        return false;
+    }
 
     // Classify a fresh fullscreen queue without scheduling any frame.
     // Require agreement between presentation lead and source age before
@@ -233,16 +421,107 @@ class Meter
         const bool normal = lead >= 2.25 && lead <= 3.40 && age >= 2.5 && age <= 4.25;
         const bool excess = lead >= 3.45 && lead <= 5 && age >= 3.65 && age <= 5.5;
         const bool shortQueue = lead >= 1.50 && lead <= 2.15 && age >= 1.75 && age <= 2.45;
-        if (!normal && !excess && !shortQueue) return;
-        next.needsReprime = !normal;
+        // During a matched film-rate switch the warm-up draw can hide a
+        // queued refresh: 3.28 periods after Present, but 3.58 from dequeue.
+        // Check the same source in QPC time. Require the configured FIFO
+        // reserve, more than three full periods *after* Present and at least
+        // a third of a period of margin to prime one refresh earlier.
+        const bool timed = i.callback > 0 && i.callback < i.dequeue &&
+            i.dequeue <= i.start && i.start <= next.screen;
+        const bool film = PresentationConfig::MatchedSourceRate(24000.0/1001, i.hz) ||
+            PresentationConfig::MatchedSourceRate(24.0, i.hz);
+        const bool onTime = timed && film &&
+            std::abs((i.dequeue - i.callback) * i.hz / frequency - i.settledReserve) < 0.125;
+        const double fromDequeue = onTime ? (next.screen - i.dequeue) * i.hz / frequency : 0;
+        const bool lateFlip = lead > 3.0 && lead <= 3.45 &&
+            age >= 3.5 && age <= 4.25 && fromDequeue >= 3.0 + 1.0 / 3;
+        // The same warm-up draw can also shorten the measured lead below
+        // 2.25 while a full reserve and two display periods are intact.
+        // Do not let the scheduled reset add a frame to a healthy start.
+        // Measure both intervals in QPC. The hardware timestamp includes
+        // delivery time and cannot distinguish a short queue from a full
+        // one near the old 2.5-period boundary. Require two whole periods
+        // from dequeue and reject an inconsistent capture-clock pair.
+        const double delivery = onTime ? next.totalMs / period -
+            (next.screen - i.callback) * i.hz / frequency : -1.0;
+        const bool filmReady = lead >= 1.5 && fromDequeue >= 2.0 && fromDequeue <= 3.0 &&
+            delivery >= 0 && delivery <= 0.25;
+        // At 60 Hz a perfectly aligned queue can have < 2.15 refreshes
+        // left at Present. Qualify the actual source instead of treating
+        // draw time as a lost slot. Leave unsupported and unpaired samples
+        // on the legacy bands, including their discontinuity protections.
+        const bool matched = timed && RefillPhase::Supported(i.hz);
+        const double callbackAge = matched ? (next.screen-i.callback)*i.hz/frequency : 0;
+        const double transfer = next.totalMs/period-callbackAge;
+        const double queued = matched ? (i.dequeue-i.callback)*i.hz/frequency-i.settledReserve : 0;
+        // A late slot changes both the draw and the apparent Present lead.
+        // Do not lose the paired evidence in gaps between the legacy bands.
+        const bool lateSlot = matched && callbackAge-i.settledReserve>3.0 &&
+            RefillPhase::Outside(callbackAge*period,(queued+i.settledReserve)*period,
+                i.settledReserve,i.hz);
+        const bool paired = matched && transfer>=0 && transfer<=(film ? 0.25 : 0.35) &&
+            ((!film && std::abs(queued)<0.125) || lateSlot) &&
+            callbackAge-i.settledReserve>=1.75 && callbackAge-i.settledReserve<=4.25 &&
+            lead>=1.5 && lead<=4.25;
+        if (!normal && !filmReady && !paired && !excess && !shortQueue && !lateFlip) return;
+        // QueryFullscreenQueue requires a full second of continuous,
+        // same-output observations before advancing an existing reset.
+        next.needsReprime = (!normal && !filmReady && (!paired || excess)) || lateFlip;
         next.reserve = i.settledReserve;
+        if ((normal || filmReady || paired || lateFlip) && timed) {
+            next.callbackToScreenMs = (next.screen - i.callback) * 1000.0 / frequency;
+            next.callbackToDequeueMs = (i.dequeue - i.callback) * 1000.0 / frequency;
+        }
         const bool same = prior.stableSince && prior.reserve == next.reserve &&
             prior.needsReprime == next.needsReprime &&
             prior.source + 1 == next.source && next.screen > prior.screen &&
-            std::abs((next.screen - prior.screen) * i.hz / frequency - 1.0) <= 0.30 &&
+            std::abs((next.screen - prior.screen) * i.hz / frequency - 1.0) <= 0.04 &&
             std::abs(prior.stableTotalMs - next.totalMs) <= period * 0.30;
+        // This evidence is only used by the fullscreen startup decision.
+        // It must not override ordinary scene or playback recovery policy.
+        if (RefillPhase::Outside(next.callbackToScreenMs,next.callbackToDequeueMs,
+                next.reserve,i.hz))
+            next.offTargetSince = same && prior.offTargetSince ? prior.offTargetSince : next.screen;
         next.stableSince = same ? prior.stableSince : next.screen;
         next.stableTotalMs = same ? prior.stableTotalMs : next.totalMs;
+    }
+
+    // A source can be displayed a period late without a mode change or
+    // FIFO surplus. Keep the exact preceding delay through an observer batch.
+    // Never use a gap inferred from submission pacing or two unrelated clocks.
+    static void TrackHold(DisplayDelay& next, const DisplayDelay& prior,
+        const OutputIntent& i, int64_t frequency)
+    {
+        // Ordinary one-refresh playback has no hold to classify.
+        const double elapsed = (next.screen-prior.screen)*i.hz/frequency;
+        if (std::abs(elapsed-(prior.heldAt ? 1.0 : 2.0))>0.04 ||
+            next.reserve != prior.reserve || next.callbackToScreenMs <= 0) return;
+        const double period = 1000.0 / i.hz;
+        const auto full = [&](const DisplayDelay& f) {
+            return std::abs(f.callbackToDequeueMs/period-f.reserve)<0.125 &&
+                RefillPhase::Target(f.totalMs,f.callbackToScreenMs,f.callbackToDequeueMs,f.reserve,i.hz,0);
+        };
+        const auto outside = [&](const DisplayDelay& f) {
+            return RefillPhase::Outside(f.callbackToScreenMs,f.callbackToDequeueMs,f.reserve,i.hz);
+        };
+        if (!full(next) || !outside(next) ||
+            next.callbackToScreenMs/period-next.reserve<=3.0) return;
+        if (!prior.heldAt) {
+            // Eight consecutive refreshes, at least four of them with
+            // stable delay. Leave room for timestamp jitter at each edge.
+            if (!prior.phaseSince || !prior.stableSince ||
+                (prior.screen-prior.phaseSince)*i.hz/frequency < 7.5 ||
+                (prior.screen-prior.stableSince)*i.hz/frequency < 3.5 ||
+                prior.needsReprime || !full(prior) || outside(prior) ||
+                std::abs((next.callbackToScreenMs-prior.callbackToScreenMs)/period-1.0)>0.10 ||
+                std::abs((next.totalMs-prior.totalMs)/period-1.0)>0.10) return;
+            next.heldAt=next.screen;
+            next.preHoldMs=prior.totalMs;
+        } else if (next.screen-prior.heldAt<=20*frequency &&
+            std::abs((next.totalMs-prior.preHoldMs)/period-1.0)<=0.10) {
+            next.heldAt=prior.heldAt;
+            next.preHoldMs=prior.preHoldMs;
+        }
     }
 
     void Observe(const OutputIntent& i, const Event& e, int64_t frequency)
@@ -267,9 +546,12 @@ class Meter
             if (i.plannedRepeat) ++totals.plannedRepeats;
         }
         const auto at = static_cast<int64_t>(e.screen);
-        const bool sameOutput = i.swapchain == previous.swapchain &&
+        const bool sameDisplay = i.swapchain == previous.swapchain &&
             i.threadId == previous.threadId && i.generation == previous.generation &&
-            i.outputEpoch == previous.outputEpoch && i.viewport == previous.viewport;
+            i.outputEpoch == previous.outputEpoch && i.screenSourceId == previous.screenSourceId &&
+            i.requireSource == previous.requireSource;
+        if (!AcceptClock(i, e, frequency, sameDisplay)) return;
+        const bool sameOutput = sameDisplay && i.viewport == previous.viewport;
         const bool sameStream = screen && sameOutput && i.revision == previous.revision && at > screen &&
             // The measured rate can move slightly between publications.
             PresentationConfig::MatchedSourceRate(previous.hz, i.hz) &&
@@ -282,14 +564,23 @@ class Meter
         // PresentMon flip paths: legacy, independent, composed and hardware-composed independent.
         const auto flip = [](uint32_t m) { return m==1 || m==3 || m==4 || m==8; };
         const bool switched = continuous && mode != e.mode && flip(mode) && flip(e.mode);
-        if (screen && (!sameOutput || mode != e.mode)) Gap();
+        // A viewport publication invalidates measurements for the old
+        // framing, but two directly observed, consecutive presents can still
+        // prove their display interval. Keep the normal interval/hold test
+        // below. Never carry headroom or reserve samples across the change.
+        const bool viewChange = !sameOutput && sameDisplay && mode==3 && e.mode==3 &&
+            i.viewport>previous.viewport && i.revision>previous.revision &&
+            previous.source && i.source==previous.source+1 && !previous.repeat && !i.repeat &&
+            previous.perRefresh && i.perRefresh && frequency>0 &&
+            PresentationConfig::MatchedSourceRate(previous.hz,i.hz);
+        if (screen && ((!sameOutput && !viewChange) || mode != e.mode)) Gap();
         if (screen && previous.perRefresh && i.perRefresh && frequency > 0) {
             const double periods = (at - screen) * i.hz / frequency;
             const double nearest = std::round(periods);
             // Neither wall-clock submit gaps nor the clock-drift estimate
             // establish scanout. Reject a discontinuity or ambiguous phase.
             if (at > screen && at - screen <= frequency / 4 && nearest >= 1 &&
-                nearest <= 128 && std::abs(periods - nearest) <= 0.30 &&
+                nearest <= 128 && std::abs(periods - nearest) <= 0.04 &&
                 std::abs(i.hz - previous.hz) <= i.hz * 0.005) {
                 ++totals.intervals;
                 totals.held += static_cast<uint64_t>(nearest) - 1;
@@ -309,11 +600,42 @@ class Meter
         auto next = MeasureDelay(i, at, frequency, e.mode);
         if (i.settledReserve && continuous && !switched)
             TrackReserve(next, delay, i, frequency);
+        if (continuous && screen && next.screen && delay.screen == screen &&
+            e.mode == 3 && mode == 3 && !i.repeat && !previous.repeat && previous.source &&
+            i.source == previous.source+1) {
+            if (std::abs((at-screen)*i.hz/frequency-1.0) <= 0.04)
+                next.phaseSince = delay.phaseSince ? delay.phaseSince : screen;
+            if (i.screenSourceId!=UINT32_MAX && i.screenSourceId==e.screenSourceId)
+                TrackHold(next, delay, i, frequency);
+        }
+        if (i.startupReserve && next.phaseSince && !switched && i.perRefresh &&
+            i.screenSourceId != UINT32_MAX && i.screenSourceId == e.screenSourceId &&
+            i.callback > 0 && i.callback < i.dequeue && i.dequeue <= i.start) {
+            const double callback=(next.screen-i.callback)*1000.0/frequency;
+            const double dequeue=(i.dequeue-i.callback)*1000.0/frequency;
+            if (RefillPhase::StartupSurplus(next.totalMs,next.leadMs,callback,dequeue,i.startupReserve,i.hz)) {
+                next.surplusReserve=i.startupReserve;
+                next.surplusCallbackMs=callback;
+                next.surplusDequeueMs=dequeue;
+                next.surplusSince=delay.surplusSince && delay.surplusReserve==i.startupReserve &&
+                    std::abs(next.totalMs-delay.totalMs)*i.hz < 100.0 ?
+                    delay.surplusSince : next.screen;
+            }
+        }
+        if (next.screen) next.displayWaitMs=headroom.LastDisplayWaitMs();
+        if (i.perRefresh && !i.repeat) flipHistory.Record(next,i.hz,frequency,i.settledReserve);
+        else flipHistory={};
         delay = next;
         if (delay.screen) delay.flipChange = flipChange;
         previous = i;
         screen = at;
         mode = e.mode;
+        // Gap() also separates modes and viewports. A qualified interval
+        // on the very same physical output still proves the clock.
+        if (i.perRefresh && i.requireSource) {
+            candidate = at;
+            cleanIntervals = 3;
+        }
     }
 
     void Pop() { head = (head + 1) % Capacity; --size; }
@@ -325,6 +647,7 @@ class Meter
         latestMatched = 0;
         totals = {};
         totals.cutoff = floor;
+        flipHistory={};
         Boundary();
     }
 
@@ -349,8 +672,10 @@ public:
         result.hasPlannedRepeats = true;
         return result;
     }
-    PresentationHeadroomV2 Headroom() const { return headroom.Snapshot(); }
+    PresentationHeadroomV4 Headroom() const { return headroom.Snapshot(); }
+    double LastDisplayWaitMs() const { return headroom.LastDisplayWaitMs(); }
     DisplayDelay LatestDelay() const { return delay; }
+    const ClockRejection& RejectedClock() const { return rejected; }
     void ReportGap()
     {
         ApplyReset();

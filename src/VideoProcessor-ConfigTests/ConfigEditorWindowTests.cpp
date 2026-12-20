@@ -1378,9 +1378,7 @@ void testEveryPageRoundTrips()
 		"Zero profile change display duration is not labelled Off");
 
     requireControl<QSpinBox>(window, QStringLiteral("config.queue.queue_size"))->setValue(48);
-    requireControl<QSpinBox>(window, QStringLiteral("config.queue.lead_frames"))->setValue(3);
-    requireControl<QSpinBox>(window,
-        QStringLiteral("config.queue.reset_queue_too_large_percent"))->setValue(200);
+    requireControl<QSpinBox>(window, QStringLiteral("config.queue.presentation_queue_depth"))->setValue(6);
     requireControl<QLineEdit>(window, QStringLiteral("config.queue.shortcut"))
         ->setText(QStringLiteral("Ctrl+q"));
 
@@ -1746,7 +1744,7 @@ void testEveryPageRoundTrips()
 		"profile_change_display_seconds: 0",
         "scene_detect: false",
         "monitor: Test Display", "container_colorspace: BT2020",
-        "queue_size: 48", "lead_frames: 3", "reset_queue_too_large_percent: 200",
+        "queue_size: 48", "presentation_queue_depth: 6",
         "shortcut: Ctrl+Q", "sdr_target_nits: 220", "tone_mapping: spline",
         "screen_aspect: 21:10", "vertical_alignment: bottom", "anamorphic_scale: 4:3",
         "automatic_crop: true",
@@ -4233,29 +4231,35 @@ void testQueueUnitsAndLutControlsUseConsistentRows()
     window.show();
     QCoreApplication::processEvents();
 
-    auto* optimize = requireControl<QCheckBox>(window, "config.general.optimize_startup_delay");
+    auto* optimize = requireControl<QCheckBox>(window, "config.queue.optimize_startup_delay");
     require(optimize->isVisible() && optimize->isEnabled(),
         "Startup delay checkbox must be available on Queue outside Advanced");
-    auto* advanced = requireControl<QToolButton>(window, "rendererSection.queueAdvanced");
-    if (!advanced->isChecked()) advanced->click();
-    QCoreApplication::processEvents();
+    auto* correction = requireControl<QCheckBox>(window, "config.queue.correct_presentation_delay");
+    require(correction->isVisible() && correction->isEnabled() &&
+        !window.findChild<QCheckBox*>("config.general.optimize_startup_delay"),
+        "Presentation correction must be editable per queue without a global toggle");
+    require(!window.findChild<QToolButton*>("rendererSection.queueAdvanced") &&
+        !window.findChild<QComboBox*>("config.queue.policy_preset"),
+        "Queue settings must be directly editable without a preset or expander");
+    for (const auto* key : {"lead_frames","startup_preroll_frames",
+        "reset_after_render_restart_seconds","reset_queue_too_large_percent"})
+        require(!window.findChild<QSpinBox*>(QStringLiteral("config.queue.") + QString::fromLatin1(key)),
+            "Legacy queue tuning leaked into the main form");
 
     QSpinBox* queueDepth = requireControl<QSpinBox>(window,
         QStringLiteral("config.queue.queue_size"));
     QLabel* queueUnit = requireControl<QLabel>(window,
         QStringLiteral("config.queue.queue_size.unit"));
-    QLabel* recoveryUnit = requireControl<QLabel>(window,
-        QStringLiteral("config.queue.reset_queue_too_large_percent.unit"));
+    QLabel* presentationUnit = requireControl<QLabel>(window,
+        QStringLiteral("config.queue.presentation_queue_depth.unit"));
     const int fixedUnitFieldWidth = requireControl<QLineEdit>(window,
         QStringLiteral("config.vprenderer.subtitles.offset_pixels"))->minimumWidth();
     const QStringList queueValueKeys = {
         QStringLiteral("queue_size"),
-        QStringLiteral("lead_frames"),
-        QStringLiteral("startup_preroll_frames"),
         QStringLiteral("target_frames"),
         QStringLiteral("active_picture_lookahead_frames"),
-        QStringLiteral("reset_after_render_restart_seconds"),
-        QStringLiteral("reset_queue_too_large_percent")
+        QStringLiteral("presentation_queue_depth"),
+        QStringLiteral("expected_delay_ms")
     };
     for (const QString& key : queueValueKeys)
     {
@@ -4268,17 +4272,20 @@ void testQueueUnitsAndLutControlsUseConsistentRows()
     }
     require(queueDepth->suffix().isEmpty() &&
         queueUnit->text() == QStringLiteral("frames") &&
-        recoveryUnit->text() == QStringLiteral("%"),
+        presentationUnit->text() == QStringLiteral("frames"),
         "Queue units are still embedded in their value controls");
     // Qt can defer laying out children that have not yet entered the scroll viewport.
     for (auto* p = queueDepth->parentWidget(); p; p = p->parentWidget())
         if (auto* scroll = qobject_cast<QScrollArea*>(p)) {
-            scroll->ensureWidgetVisible(queueDepth);
+            scroll->ensureWidgetVisible(correction, 0, 30);
             break;
         }
     QCoreApplication::processEvents();
     require(queueDepth->isVisible() && queueUnit->isVisible(),
-        "Expand Queue Advanced before measuring the value and unit row");
+        "Queue capacity must be visible in the profile form");
+    require(!correction->visibleRegion().isEmpty() && !optimize->visibleRegion().isEmpty() &&
+        optimize->mapTo(&window, QPoint()).y() < correction->mapTo(&window, QPoint()).y(),
+        "The two queue delay checkboxes must be visible together on separate rows");
     require(queueUnit->mapTo(&window, QPoint()).x() >=
         queueDepth->mapTo(&window, QPoint(queueDepth->width(), 0)).x(),
         "Queue unit label is not aligned beside its bounded value input");
@@ -8531,6 +8538,8 @@ void testOffZoomHoldRoundTrip()
     auto* hold=requireControl<QLineEdit>(window,"config.vprenderer.subtitles.off_zoom_hold_seconds");
     require(type->currentData().toString()=="off" && hold->isVisible(),"Off zoom hold must be visible in Off");
     auto* hint=requireControl<QComboBox>(window,"config.vprenderer.subtitles.subtitle_script_hint");
+    auto* cadence=requireControl<QComboBox>(window,"config.vprenderer.subtitles.subtitle_analysis_cadence");
+    require(!cadence->isVisible() && cadence->currentData().toString()=="paired","Off must hide the default paired analysis mode");
     require(!hint->isVisible(),"Off must not offer a glyph script hint");
     require(hold->text()=="2","Off zoom hold must default to two seconds");
     require(!hasPendingConfigurationChanges(window),"Loading default Off hold dirtied configuration");
@@ -8542,9 +8551,12 @@ void testOffZoomHoldRoundTrip()
     selectData(hint,"cjk");
     classicHold->setText("7");
     selectData(type,"generated_gray");QApplication::processEvents();require(!hold->isVisible() && hint->isVisible(),"Reconstruction control visibility is incorrect");
+    require(cadence->isVisible(),"Reconstruction needs an analysis cadence control");
+    selectData(cadence,"every_frame");
     selectData(type,"black");QApplication::processEvents();require(!hold->isVisible() && hint->isVisible(),"Solid subtitle control visibility is incorrect");
     selectData(type,"off");QApplication::processEvents();require(hold->isVisible() && hold->text()=="5.25","Switching styles lost Off hold");
     require(!hint->isVisible() && hint->currentData().toString()=="cjk","Off must hide and preserve the subtitle hint");
+    require(!cadence->isVisible() && cadence->currentData().toString()=="every_frame","Off must preserve the cadence choice");
     save(window);QApplication::processEvents();
     if(!qEnvironmentVariable("VP_CONFIG_REVIEW_IMAGES").isEmpty())
         window.grab().save(qEnvironmentVariable("VP_CONFIG_REVIEW_IMAGES")+QStringLiteral("/off-zoom-hold.png"));
@@ -8552,6 +8564,8 @@ void testOffZoomHoldRoundTrip()
     require(requireControl<QLineEdit>(reopened,"config.vprenderer.subtitles.off_zoom_hold_seconds")->text()=="5.25","Off hold did not survive save and reopen");
     require(requireControl<QLineEdit>(reopened,"config.vprenderer.subtitles.subtitle_hold_seconds")->text()=="7","Off hold changed Classic's independent timer");
     require(requireControl<QComboBox>(reopened,"config.vprenderer.subtitles.subtitle_script_hint")->currentData().toString()=="cjk","Hidden subtitle hint did not survive save and reopen");
+    require(requireControl<QComboBox>(reopened,"config.vprenderer.subtitles.subtitle_analysis_cadence")->currentData().toString()=="every_frame",
+        "Subtitle cadence did not survive save and reopen");
     QFile saved(path);require(saved.open(QIODevice::ReadOnly),"Cannot read saved Off hold fixture");
     const auto content=saved.readAll();require(content.contains("# keep user comment") && content.contains("off_zoom_hold_seconds: 5.25"),"Off hold save lost settings or comments");
 }
@@ -8677,6 +8691,42 @@ void testNativeDisplayPolicyRoundTrip()
         saved.contains("allowed_modes: 2560x1440p75"), "Native mode changed other display settings");
 }
 
+void testQueueDepthLegacyFallback()
+{
+    QTemporaryDir dir;
+    const QString path = dir.filePath("VideoProcessor.cfg");
+    QFile file(path);
+    require(file.open(QIODevice::WriteOnly), "Cannot write old queue fixture");
+    file.write("[general]\nrenderer: VP Renderer\npresentation_queue_depth: 3\noptimize_startup_delay: false\n"
+        "[queue.Normal]\nqueue_size: 8\n[queue.Fast]\nqueue_size: 12\n");
+    file.close();
+    ConfigEditorWindow window(path, 0, true);
+    auto* depth = requireControl<QSpinBox>(window, "config.queue.presentation_queue_depth");
+    auto* list = requireControl<QListWidget>(window, "config.queue.profiles");
+    require(depth->value()==3, "Missing legacy presentation depth");
+    list->setCurrentRow(1);
+    require(depth->value()==3, "Unset Queue profile lost legacy fallback");
+    require(!requireControl<QCheckBox>(window, "config.queue.optimize_startup_delay")->isChecked(),
+        "Old global startup opt-out was lost");
+    auto* correction = requireControl<QCheckBox>(window, "config.queue.correct_presentation_delay");
+    require(!correction->isChecked(), "Old global opt-out was lost on presentation changes");
+    correction->setChecked(true);
+    depth->setValue(7);
+    save(window);
+    ConfigEditorWindow reopened(path, 0, true);
+    list = requireControl<QListWidget>(reopened, "config.queue.profiles");
+    depth = requireControl<QSpinBox>(reopened, "config.queue.presentation_queue_depth");
+    list->setCurrentRow(0);
+    require(depth->value()==3, "Profile edit changed the old fallback");
+    correction = requireControl<QCheckBox>(reopened, "config.queue.correct_presentation_delay");
+    require(!correction->isChecked(), "Override changed the legacy fallback on another queue");
+    list->setCurrentRow(1);
+    require(depth->value()==7, "Per-profile override did not win over [general]");
+    require(correction->isChecked() &&
+        !requireControl<QCheckBox>(reopened, "config.queue.optimize_startup_delay")->isChecked(),
+        "Per-profile delay override did not persist independently");
+}
+
 void testDisplayRefreshPresentationDefaultAndRoundTrip()
 {
     QTemporaryDir dir;
@@ -8685,31 +8735,103 @@ void testDisplayRefreshPresentationDefaultAndRoundTrip()
     require(file.open(QIODevice::WriteOnly), "Cannot write display refresh fixture");
     file.write("[general]\nrenderer: VP Renderer\nswitch_refresh_rate: fullscreen_only\n"
         "# Preserve this display preference comment\n"
-        "[output_display.Default]\nmonitor: auto\nmode_policy: auto\nrestore_previous_mode: true\n");
+        "[queue.Film]\nqueue_size: 8\nlead_frames: 3\nstartup_preroll_frames: 4\n"
+        "reset_after_render_restart_seconds: 7\nreset_queue_too_large_percent: 85\n"
+        "[queue.Fast]\nqueue_size: 16\npresentation_queue_depth: 5\n"
+        "[output_display.Default]\nmonitor: auto\nmode_policy: auto\nrestore_previous_mode: true\n"
+        "[output_display.Other]\nmonitor: auto\n");
     file.close();
     ConfigEditorWindow window(path, 0, true);
     auto* refresh = requireControl<QCheckBox>(window, "config.general.present_every_vsync");
-    auto* optimize = requireControl<QCheckBox>(window, "config.general.optimize_startup_delay");
+    auto* optimize = requireControl<QCheckBox>(window, "config.queue.optimize_startup_delay");
     require(optimize->isChecked() && optimize->toolTip().contains("Audio"), "Missing default-on startup setting");
+    auto* correction = requireControl<QCheckBox>(window, "config.queue.correct_presentation_delay");
+    require(correction->isChecked(), "Presentation correction must default on");
     optimize->setChecked(false);
     require(!refresh->isChecked(), "Every-refresh presentation must be off for existing configurations");
     require(refresh->text() == "Present on every display refresh", "Display control has an unexpected label");
     require(refresh->toolTip().contains("VP Renderer only"), "Display presentation scope is not explained");
-    auto* depth=requireControl<QSpinBox>(window,"config.general.presentation_queue_depth");
+    window.selectPage(1);
+    window.show();
+    QCoreApplication::processEvents();
+    auto* depth = requireControl<QSpinBox>(window, "config.queue.presentation_queue_depth");
+    require(depth->isVisible() && depth->isEnabled() && !refresh->isVisible(),
+        "Presentation depth must be editable on Queue");
+    auto* delay = requireControl<QSpinBox>(window, "config.queue.expected_delay_ms");
+    require(delay->isVisible() && delay->isEnabled() && delay->minimum()==0 && delay->maximum()==2000 &&
+        delay->value()==0 && delay->specialValueText()=="Auto" &&
+        requireControl<QLabel>(window,"config.queue.expected_delay_ms.unit")->text()=="ms",
+        "Expected video delay must default to Auto on Queue and use milliseconds");
+    window.selectPage(22);
+    QCoreApplication::processEvents();
+    require(refresh->isVisible() && !depth->isVisible() &&
+        window.findChildren<QSpinBox*>("config.queue.presentation_queue_depth").size() == 1,
+        "Display must keep every-refresh presentation without a duplicate depth control");
+    auto* flip = requireControl<QComboBox>(window, "config.output_display.fullscreen_presentation");
+    require(flip->isVisible() && flip->count()==2 && flip->currentData()=="prefer_independent",
+        "Display must default to Prefer Independent Flip");
+    for (auto* p = flip->parentWidget(); p; p = p->parentWidget())
+        if (auto* scroll = qobject_cast<QScrollArea*>(p)) {
+            scroll->ensureWidgetVisible(flip, 0, 105);
+            break;
+        }
+    QCoreApplication::processEvents();
+    require(!flip->visibleRegion().isEmpty() && flip->fontMetrics().horizontalAdvance(flip->currentText()) + 24 <= flip->width(),
+        "Fullscreen preference is clipped");
+    const auto images = qEnvironmentVariable("VP_CONFIG_REVIEW_IMAGES");
+    if (!images.isEmpty())
+        require(window.grab().save(QDir(images).filePath("display-queue.png")), "Cannot capture Display controls");
+    auto* displays = requireControl<QListWidget>(window, "config.output_display.profiles");
+    flip->setCurrentIndex(flip->findData("windows_managed"));
+    displays->setCurrentRow(1);
+    require(flip->currentData()=="prefer_independent", "Fullscreen preference leaked to another display");
+    displays->setCurrentRow(0);
     require(depth->value()==2 && depth->minimum()==1 && depth->maximum()==8,"Presentation depth defaults/bounds changed");
+    auto* profiles = requireControl<QListWidget>(window, "config.queue.profiles");
     depth->setValue(4);
+    delay->setValue(225);
+    profiles->setCurrentRow(1);
+    require(delay->value()==0, "A second queue inherited a delay for another rate");
+    delay->setValue(115);
+    require(depth->value()==5, "Changing the default overwrote the selected profile");
+    require(optimize->isChecked() && correction->isChecked(), "First queue opt-out leaked to another queue");
+    correction->setChecked(false);
+    depth->setValue(1);
+    profiles->setCurrentRow(0);
+    require(depth->value()==4, "Queue depth edit leaked between profiles");
+    require(delay->value()==225, "Expected delay edit leaked between queue profiles");
+    require(!optimize->isChecked() && correction->isChecked(), "Delay checkboxes leaked between profiles");
     require(!refresh->isChecked(),"Depth edit enabled every-refresh presentation");
     refresh->setChecked(true);
     save(window);
     ConfigEditorWindow reopened(path, 0, true);
-    require(!requireControl<QCheckBox>(reopened, "config.general.optimize_startup_delay")->isChecked(),
+    require(!requireControl<QCheckBox>(reopened, "config.queue.optimize_startup_delay")->isChecked(),
         "Startup optimization opt-out did not persist");
+    correction = requireControl<QCheckBox>(reopened, "config.queue.correct_presentation_delay");
+    require(correction->isChecked(), "Presentation correction default did not persist");
+    flip = requireControl<QComboBox>(reopened, "config.output_display.fullscreen_presentation");
+    require(flip->currentData()=="windows_managed", "Windows managed did not persist");
+    requireControl<QListWidget>(reopened, "config.output_display.profiles")->setCurrentRow(1);
+    require(flip->currentData()=="prefer_independent", "Other display lost its default on reload");
     require(requireControl<QCheckBox>(reopened, "config.general.present_every_vsync")->isChecked(),
         "Every-refresh presentation did not persist");
-    require(requireControl<QSpinBox>(reopened,"config.general.presentation_queue_depth")->value()==4,
+    require(requireControl<QSpinBox>(reopened,"config.queue.presentation_queue_depth")->value()==4,
         "Presentation depth did not persist");
+    delay = requireControl<QSpinBox>(reopened,"config.queue.expected_delay_ms");
+    require(delay->value()==225, "Preferred film delay did not persist");
+    requireControl<QListWidget>(reopened,"config.queue.profiles")->setCurrentRow(1);
+    require(delay->value()==115, "Preferred fast queue delay did not persist");
+    require(requireControl<QSpinBox>(reopened,"config.queue.presentation_queue_depth")->value()==1,
+        "Second queue profile lost its presentation depth");
+    require(!correction->isChecked() &&
+        requireControl<QCheckBox>(reopened, "config.queue.optimize_startup_delay")->isChecked(),
+        "Second queue lost its independent delay settings");
     require(file.open(QIODevice::ReadOnly), "Cannot read display refresh result");
-    require(file.readAll().contains("# Preserve this display preference comment"), "Display edit lost an existing comment");
+    const auto saved=file.readAll();
+    require(saved.contains("# Preserve this display preference comment"), "Display edit lost an existing comment");
+    require(saved.count("presentation_queue_depth:")==2 && saved.contains("lead_frames: 3") &&
+        saved.contains("startup_preroll_frames: 4") && saved.contains("reset_after_render_restart_seconds: 7") &&
+        saved.contains("reset_queue_too_large_percent: 85"), "Hidden settings were rewritten by Queue edits");
 }
 
 void testSubtitleBackgroundShapeRoundTripAndVisibility()
@@ -9235,6 +9357,7 @@ int main(int argc, char** argv)
     failures += run("AR oscillation protection round trip", testArOscillationProtectionRoundTrips);
     failures += run("Auto picture alignment round trips", testAutoPictureAlignmentRoundTrips);
     failures += run("Screen Config sections and inline units", testScreenConfigSectionsAndInlineUnits);
+    failures += run("queue depth legacy fallback", testQueueDepthLegacyFallback);
     failures += run("queue units and LUT controls use consistent rows",
         testQueueUnitsAndLutControlsUseConsistentRows);
     failures += run("all profile lists share active status", testAllProfileListsShareActiveStatus);

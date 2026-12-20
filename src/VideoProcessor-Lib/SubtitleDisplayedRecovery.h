@@ -1,11 +1,11 @@
 #pragma once
-#include <SubtitleBackedCueShadow.h>
+#include <SubtitleCueSeed.h>
 
 // A displayed cue may nominate a bounded native-pixel verification after a
 // weaker grouping. No old picture pixels, source identity or bar measurements
 // are published. A recovered observation never renews its own lease.
 class SubtitleDisplayedRecovery {
-    using Seed=SubtitleBackedCueShadow::Seed;
+    using Seed=SubtitleCueSeed::Seed;
     Seed seed{};
     uint64_t replacementFor=0;
     ActivePictureFrameIdentity last{};

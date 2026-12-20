@@ -9,6 +9,7 @@
 #include <SubtitleCueContinuation.h>
 #include <vprenderer/SubtitleAspectRetention.h>
 #include <vprenderer/SubtitleBarRecovery.h>
+#include <vprenderer/AlphaQueuePolicy.h>
 #include <future>
 #include <memory>
 #include <atomic>
@@ -1462,6 +1463,46 @@ public:
         const auto live=presentation.Consume(restored);
         Assert::IsTrue(live.detected && !live.held);Assert::AreEqual(acquired.cue,live.cue);
         Assert::IsTrue(compositor.Consume(live,restored).valid);
+    }
+    TEST_METHOD(WorkerContinuationRequiresExactAcceptedTemplateAndCurrentMovie) {
+        for(bool p210:{false,true}) {
+            ContinuationFixture f(p210);
+            auto worker=std::make_unique<SubtitleWorkerPresentation>();
+            auto tracker=std::make_unique<SubtitleBoxPresentation>();
+            auto measurement=f.acquired.current;
+            measurement.text.cue=873;
+            worker->After(f.Native(),measurement,40);
+            Assert::IsTrue(measurement.workerHasReference);
+            const auto accepted=tracker->Consume(f.acquired);
+            Assert::IsTrue(accepted.detected);
+            auto missing=f.Missing(2);
+            worker->After(f.Native(),missing.current,40);
+            Assert::IsTrue(missing.current.workerContinuation && missing.current.workerContinuation->valid);
+            SubtitleCueContinuation proof;
+            auto other=f.base;other.bottom--;
+            Assert::IsFalse(tracker->AdoptWorkerContinuation(missing,other,250,proof));
+            Assert::IsFalse(tracker->AdoptWorkerContinuation(missing,f.base,0,proof));
+            ++missing.current.continuityGeneration;
+            Assert::IsFalse(tracker->AdoptWorkerContinuation(missing,f.base,250,proof));
+            --missing.current.continuityGeneration;
+            ++missing.current.identity.sourceFrameNumber;
+            Assert::IsFalse(tracker->AdoptWorkerContinuation(missing,f.base,250,proof));
+            --missing.current.identity.sourceFrameNumber;
+            Assert::IsTrue(tracker->AdoptWorkerContinuation(missing,f.base,250,proof));
+            Assert::AreEqual(accepted.cue,proof.accepted.cue);
+            Assert::IsTrue(proof.samples>0 && proof.samples<=65536);
+            tracker->RefreshReferencePixels(missing,f.Native(),true);
+            Assert::AreEqual(0u,tracker->ReferenceSampleCount());
+            const auto held=tracker->Consume(missing,250,40,nullptr,false,false,&proof);
+            Assert::IsTrue(held.detected && held.held && held.cue==accepted.cue);
+            Assert::IsFalse(tracker->AdoptWorkerContinuation(missing,f.base,250,proof));
+            tracker->Reset();
+            Assert::IsFalse(tracker->AdoptWorkerContinuation(missing,f.base,250,proof));
+            auto next=f.Missing(3);
+            std::fill(f.pixels.begin(),f.pixels.begin()+640*360,uint16_t(12<<6));
+            worker->After(f.Native(),next.current,40);
+            Assert::IsFalse(next.current.workerContinuation && next.current.workerContinuation->valid);
+        }
     }
     TEST_METHOD(PresentationConsumeKeepsCueAndGeometryAcrossMissingEdgeAndRecovery) {
         ContinuationFixture f;SubtitleCueContinuationGuard guard;
@@ -5363,6 +5404,68 @@ TEST_METHOD(ConfirmedExtensionOutsideCurrentCaptureIsNotPublishedAsNarrowCue) {
             Assert::IsFalse(guard.Resolve(pending,Source(pixels),40,250));
         }
     }
+    TEST_METHOD(WorkerBarProofSurvivesStrideTwoLookaheadWithoutVotingOrRetainingErasedText) {
+        for(bool dark:{false,true}) {
+            auto pixels=std::make_shared<std::vector<uint16_t>>(Pixels(!dark));
+            if(dark)Fill(*pixels,0,0,640,360,64);
+            Text(*pixels,220,324,12);
+            PreparedAnalysisFrame frame;
+            frame.source=Source(*pixels);frame.sourceOwner=pixels;frame.domainKey=19;
+            frame.domain=AnalysisFrameDomain::ConvertedP010;
+            auto key=[&](int n) {
+                SubtitleBoxObservation k;
+                k.width=640;k.height=360;k.identity=Identity(n);k.identity.analysisDomainKey=19;
+                k.identity.captureTimestamp=n*16667;k.analysisStride=2;k.cadenceSkipped=n%2!=0;
+                k.policyGeneration=7;k.continuityGeneration=9;k.nearBarDistance=20;
+                k.sharedPicture.required=true;k.sharedPicture.identity=k.identity;
+                k.sharedPicture.bounds={0,45,640,315,640,360,640.0/270,ActivePictureBounds::BarAxes::TOP_BOTTOM};
+                SubtitleBoxLookahead::BindNativeGeometryHint(k);
+                return k;
+            };
+            auto worker=std::make_unique<SubtitleMeasurementWorker>();
+            auto tracker=std::make_unique<SubtitleBoxPresentation>();
+            auto get=[&](int n,const PreparedAnalysisFrame& data) {
+                auto k=key(n);worker->SubmitPrepared(k,data,{},60,{},false);
+                SubtitleBoxObservation ready;
+                const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+                while(!worker->TryRead(k,ready) && std::chrono::steady_clock::now()<end)
+                    std::this_thread::yield();
+                Assert::IsTrue(SameAnalysisFrameIdentity(k.identity,ready.identity));
+                return ready;
+            };
+            auto a=get(2,frame);get(3,frame);auto b=get(4,frame);
+            auto pair=std::make_unique<std::array<SubtitleBoxObservation,2>>();
+            (*pair)[0]=a;(*pair)[1]=b;
+            auto preview=std::make_unique<SubtitleBoxPreview>();
+            SubtitleBoxLookahead::ResolveInto(*preview,pair->data(),2,7,9);
+            tracker->Consume(*preview,250,1000./60);
+            SubtitleBoxLookahead::ResolveInto(*preview,&b,1,7,9);
+            auto accepted=tracker->Consume(*preview,250,1000./60);
+            Assert::IsTrue(accepted.detected && !accepted.held);
+            auto ready=get(5,frame);
+            Assert::IsFalse(ready.analyzed);
+            get(6,frame);
+            auto k=key(5);
+            SubtitleBoxLookahead::ResolveInto(*preview,&k,1,7,9);
+            Assert::IsFalse(worker->TryPendingBar(*preview,*tracker,0));
+            ++preview->current.identity.sourceFrameNumber;
+            Assert::IsFalse(worker->TryPendingBar(*preview,*tracker,250));
+            --preview->current.identity.sourceFrameNumber;
+            Assert::IsTrue(worker->TryPendingBar(*preview,*tracker,250));
+            Assert::IsFalse(preview->current.ink->rawEvidenceComplete ||
+                preview->current.subtitleArProof.accepted || preview->currentLinesConfirmed);
+            const auto kept=tracker->Consume(*preview,250,1000./60);
+            Assert::IsTrue(kept.detected && kept.cue==accepted.cue && kept.observations==accepted.observations);
+            auto current=key(7);
+            auto blank=std::make_shared<std::vector<uint16_t>>(Pixels(!dark));
+            if(dark)Fill(*blank,0,0,640,360,64);
+            frame.source=Source(*blank);frame.sourceOwner=blank;
+            get(7,frame);
+            SubtitleBoxLookahead::ResolveInto(*preview,&current,1,7,9);
+            Assert::IsFalse(worker->TryPendingBar(*preview,*tracker,250));
+            Assert::IsFalse(tracker->Consume(*preview,250,1000./60).detected);
+        }
+    }
     TEST_METHOD(PendingSharedBarGlyphsRemainCurrentAcrossStrideTwoAndExpireWithoutRenewal) {
         constexpr uint64_t policy=7,continuity=9,domain=19;
         constexpr double frameMs=1000.0/60.0;
@@ -7046,6 +7149,71 @@ TEST_METHOD(ConfirmedExtensionOutsideCurrentCaptureIsNotPublishedAsNarrowCue) {
         const auto rejected=EvaluateSymmetricVerticalBarHypothesis(expandedSource,expandedRaw,true);
         Assert::IsTrue(rejected.classification!=ActivePictureClassification::BAR_CROP_TRUSTED ||
             rejected.trustedBounds.bottom>=330,L"connected picture must not become an inferred subtitle bar");
+    }
+    TEST_METHOD(ReconstructionWindowMatchesEnabledPreviewThroughOnsetLossAndReset) {
+        struct Entry { bool cadenceRepeat; size_t index; };
+        for (bool top : {false,true}) {
+            std::array<SubtitleBoxResult,13> reference{};
+            // Measure the normal AR preview first, then require exactly the
+            // same outputs from the independent zero-lookahead window.
+            for (size_t depth : {size_t{3},size_t{0}}) {
+                SubtitleBoxPresentation tracker;
+                for (size_t head=1;head<=12;++head) {
+                    const std::array<Entry,5> queue{{{false,head},{true,head},
+                        {false,head+1},{false,head+2},{false,head+3}}};
+                    const auto picture=AlphaQueuePolicy::SelectActivePicturePreview(queue,depth,8);
+                    auto frames=std::make_unique<std::array<SubtitleBoxObservation,4>>();
+                    std::array<ActivePictureFrameIdentity,4> owned;
+                    size_t count=0;
+                    const auto add=[&](const Entry& entry) {
+                        Assert::IsTrue(count<owned.size() && entry.index==head+count);
+                        auto& f=(*frames)[count];
+                        f=NearCardThreeRows(entry.index,top);
+                        f.policyGeneration=entry.index<7 ? 11 : 12;
+                        f.continuityGeneration=21;
+                        if (entry.index==1 || entry.index==6 || entry.index==12) {
+                            f.text={};
+                            auto empty=std::make_shared<SubtitleInkSnapshot>(*f.ink);
+                            std::fill(empty->rawInk.begin(),empty->rawInk.end(),0);
+                            std::fill(empty->ownedInk.begin(),empty->ownedInk.end(),0);
+                            f.ink=empty;
+                        }
+                        if (entry.index==4) f.analyzed=false;
+                        owned[count++]=f.identity;
+                    };
+                    for(auto index:picture.indices) add(queue[index]);
+                    AlphaQueuePolicy::VisitReconstructionWindow(queue,depth,add);
+                    Assert::IsTrue(count==4 && picture.effectiveFutureFrames==depth);
+                    const auto preview=SubtitleBoxLookahead::ResolveOwnedWindow(
+                        frames->data(),owned.data(),count,head<7?11:12,21);
+                    if (head==4) {
+                        Assert::IsFalse(preview.available,L"Missing current work cannot borrow the next source");
+                        continue;
+                    }
+                    Assert::IsTrue(preview.available && preview.current.identity.acceptedSequence==head);
+                    if (head==6) Assert::IsFalse(preview.futureAvailable,L"New profile cannot vote for old profile");
+                    const auto accepted=tracker.Consume(preview);
+                    if (head==1 || head==6 || head==12)
+                        Assert::IsFalse(accepted.detected);
+                    if (head==2) {
+                        // Source 4 is unfinished. Only the anchor and nearest
+                        // row have proof on this unbounded synthetic card.
+                        Assert::AreEqual(1u,preview.followingCount);
+                        Assert::AreEqual(2,accepted.lineCount);
+                    }
+                    if (head==7 || head==8)
+                        Assert::IsTrue(accepted.detected && accepted.lineCount==3);
+                    if (depth) reference[head]=accepted;
+                    else {
+                        const auto& expected=reference[head];
+                        Assert::IsTrue(expected.detected==accepted.detected && expected.cue==accepted.cue &&
+                            expected.held==accepted.held && expected.lineCount==accepted.lineCount &&
+                            expected.bounds.left==accepted.bounds.left && expected.bounds.right==accepted.bounds.right &&
+                            expected.bounds.top==accepted.bounds.top && expected.bounds.bottom==accepted.bounds.bottom);
+                    }
+                }
+            }
+        }
     }
     TEST_METHOD(OwnedSubtitleWindowAcquiresAllThreeRowsFromItsOwnReadyEvidence) {
         for(bool top:{false,true}) {

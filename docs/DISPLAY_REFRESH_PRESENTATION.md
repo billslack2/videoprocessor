@@ -22,19 +22,22 @@ The render thread still owns the immediate context, libplacebo rendering and
 presentation. Only the optional matched every-refresh mode can hold an
 already rendered picture for a timestamp deadline.
 
-## Display controls
+## Queue and Display controls
 
-Config's Display page has two independent global VP Renderer controls:
+These two VP Renderer settings apply to all profiles. Applying a change to
+either setting restarts VP Renderer.
 
-- **Presentation queue depth**: `[general] presentation_queue_depth`, integer
-  1 through 8, default 2. Bounds pending device presentations, including repeated
-  pictures. Higher values can absorb short stalls but add latency. This does not
-  change the source FIFO's Queue profile, target, capacity or lookahead.
-- **Present on every display refresh**: `[general] present_every_vsync`, Boolean,
-  default false. Allows repeats of final processed output when progressive input
-  and display rates match and temporal processing is inactive.
+- **Queue → Presentation queue depth** sets the maximum number of pending
+  device presentations, including repeated pictures. Higher values can absorb
+  short stalls but add latency. The setting is independent of the capture
+  queue's capacity, target and lookahead. Set `presentation_queue_depth` from
+  1 through 8 in each Queue profile. Profiles inherit missing settings from
+  the first profile. If no depth is defined, VP uses the legacy `[general]`
+  value or 2. A depth change rebuilds the VP Renderer swap chain.
+- **Display → Present on every display refresh** allows repeats of final
+  processed output when progressive input and display rates match and temporal
+  processing is inactive. The `[general] present_every_vsync` key defaults to false.
 
-Apply restarts VP Renderer. Both settings are shared across Display profiles.
 DirectShow/madVR retain their own presentation policy. Absent keys preserve the
 old device-latency request of two and ordinary source-paced presentation.
 
@@ -271,6 +274,11 @@ progressive, source-driven D3D11 output. Native planes, packed RGB, temporal
 output, unsupported dimensions and invalid DV tunnel pictures retain their
 current paths. Valid DV still requires its own source metadata.
 
+For asynchronous planar uploads the conversion worker can prepare the
+current draw and the next two sources if they are already queued. Larger
+conversion windows retain their configured depth. This adds no queue
+entries, startup delay or wait for a future source.
+
 The renderer snapshots the first two available converted source references
 without waiting for the queue mutex. It can issue a ready copy for the head
 before waiting for DXGI capacity, then offer the successor to one worker.
@@ -324,8 +332,13 @@ recovery, consecutive observations of excess reserve under DXGI backpressure
 permit a single bounded correction. The controller disarms once settled.
 Check `VP transfer worker` for `settle_reserve=1` and compare `fifo_after` in
 settled windows with the source target. A target of four can appear as four
-or five in the OSD as captures arrive. Startup correction is disabled during
-Smooth Motion, deinterlacing or every-refresh presentation.
+or five in the OSD as captures arrive.
+
+On matched progressive input, Smooth Motion Auto uses the same reserve as Off
+while mixing is bypassed. VP can prime from the HDMI mode and display rate
+before the measured capture rate is available. Active mixing, deinterlacing
+and every-refresh presentation exclude this path. An integer multiple such
+as 24 fps on 120 Hz can bypass mixing but does not qualify as a 1:1 match.
 
 For example, with a reserve of four and three slots, the normal startup
 target is seven sources if capacity allows it. Matched 59.94/60 Hz worker
@@ -359,20 +372,63 @@ signaling was requested. Driver acceptance cannot verify the HDMI wire.
 
 ## Per-frame budget in the OSD
 
-**Frame (5s)** shows average and maximum work in milliseconds and percent
-of one frame budget. The maximum and its percentage belong to the same
-frame. Both readings cover the last five seconds of matched display events.
-At 23.976 fps, 4.00 ms uses 9.6% of the 41.71 ms budget. Usage can exceed
-100%. Buffering may absorb an overrun, so check actual drops and repeats.
+**Frame (5s)** shows the average and longest render time over five
+seconds of matched presentations. Each total includes the submission work
+below and any time still needed for that frame's GPU presentation packet
+to complete. Work completed during submission is counted once. The time
+waiting in the display queue after completion is excluded.
 
-For flip presentations VP measures from the DXGI slot opening through the
-later of Present return and packet completion. It subtracts identified queue
-eligibility and deliberate handoff waits. A windowed composed copy has no
-waitable slot. VP uses the active draw time from the CPU diagnostic, plus
-submission through the end of the matched copy packet. This excludes any
-subsequent VSync wait inside Present and the desktop composition queue.
-The copy path uses the render budget, including for 24p on a 60 Hz desktop.
-The CPU and GPU diagnostic rows overlap this measurement.
+**Headroom (5s)** shows the average and smallest remaining time over those
+same frames. Each sample uses its own render budget minus its total.
+For example, a 43.71 ms total at 23.976 Hz leaves about -2.00 ms. A negative
+margin can occur while the next frame is already in progress. Use the
+display counters to check for an actual missed refresh. Unavailable or
+stale completion timestamps show dashes.
+
+**Submit (5s)** shows the average and maximum time the renderer spent
+submitting frames over five seconds of matched Windows display events.
+The maximum and its budget percentage belong to the same frame. At 23.976
+fps, 4.00 ms uses 9.6% of the 41.71 ms budget. A slow submission can exceed
+100%. Check actual output counts and gaps to assess playback continuity.
+
+For flip presentations VP measures from the DXGI slot opening to Present
+return, excluding measured queue eligibility and deliberate handoff waits.
+**Timing (5s avg)** separates two durations from that budget.
+**Sync wait** is the time excluded when a graphics queue wait blocks a
+packet from the presenting thread inside this draw and ends at a measured
+refresh of the same Independent Flip output. Zero means VP confirmed no
+such wait. Other waits remain in the submission measurement.
+**Packet lag** measures time from Present return until the matched packet
+completes. That interval can overlap the next draw. Adding it to each
+submission would overstate the time needed between successive frames.
+
+The two-second CPU rows report the renderer thread's average CPU time,
+average elapsed time off CPU (including waits and preemption), peak wall
+time and call count. Prep is a subset of drawing. The five-second sync
+wait estimate uses a different set of frames, so subtracting it from the
+two-second off-CPU average would be unreliable. GPU timestamps measure
+elapsed time between commands and can include stalls. The GPU span as a
+percentage of the budget is separate from hardware utilization.
+
+On ordinary direct flip draws, VP leaves the first backbuffer write to
+libplacebo's output pass. This keeps display ownership waits out of the
+command stream preceding the same-frame HDR histogram readback. The output
+pass clears an opaque black border on partial destinations. Diagnostics,
+temporal draws, custom borders, blending and failed draws retain explicit
+clears. Check the VP output matte entry, new frame timing, Present time,
+display delay and source progression together when comparing runs.
+
+A windowed composed copy has no waitable slot. VP reports draw cost
+against the render budget, including for 24p on a 60 Hz desktop. Packet
+lag starts at submission and ends at copy packet completion. This excludes
+subsequent VSync waits inside Present and the desktop composition queue.
+
+The V7 observer supplies the five-second minimum headroom independently
+of the peak render duration. V5 and V6 still provide total render time and
+average headroom. V5 lacks the separate submission and wait measurements.
+The OSD log retains its previous submission fields and adds render_avg_ms,
+render_max_ms, headroom_avg_ms, headroom_worst_ms and worst_available.
+Use frame_samples to check coverage. A negative margin is valid.
 
 The observer log retains separate ten-second minima. Its flip margin
 includes queued frames and can exceed one period. It measures time from
@@ -422,12 +478,35 @@ or missing mode can prevent a switch. Check the Surface and Resolution rows
 in the OSD. A GPU scaling line means the desktop and signal sizes differ.
 The Auto and Advanced policies retain their existing behavior.
 
-### Optimize startup delay
+### Delay settings per queue profile
 
-Queue's **Optimize startup delay** setting (`[general] optimize_startup_delay`)
-defaults to true across profiles. It controls the one-time check for an
-additional refresh in Windows. It leaves the configured source reserve,
-presentation depth and audio settings alone.
+The VP Renderer has two independent checkboxes on **Queue**. Both default
+to checked. Changing the first queue leaves other profiles alone. An older
+file with an explicit `[general] optimize_startup_delay` supplies the fallback
+for both settings until the selected queue supplies its own value. Applying a
+change restarts VP Renderer. The audio settings, configured source reserve,
+presentation depth and scene correction settings stay unchanged.
+
+- **Optimize startup and resync delay** (`optimize_startup_delay`) checks
+  for excess delay during initial playback and after HDMI reacquisition.
+- **Correct delay after presentation changes** (`correct_presentation_delay`)
+  checks for excess delay after a surface or flip transition, preview restore
+  or a recovered late presentation slot. If desktop interruptions keep
+  triggering recovery skips, clear this box to keep startup optimization
+  while accepting that an extra frame of delay may remain during playback.
+
+For example, this profile keeps only the startup and HDMI checks enabled.
+
+```ini
+[queue.Film]
+optimize_startup_delay: true
+correct_presentation_delay: false
+```
+
+Neither option disables ordinary overflow or stall recovery. The log records
+both effective values under `VP delay policy`.
+
+#### Startup and HDMI resync
 
 On the first eligible submission at the live warm-up boundary, a source
 reserve still above target can reopen the normal bounded settlement check
@@ -440,32 +519,85 @@ output rate as queue admission.
 
 After live warm-up, matched progressive playback with a settled source reserve,
 three presentation slots and Independent Flip can qualify. VP needs at least
-four distinct measurements over three seconds. Both the post-Present delay
-and total source age must indicate an extra refresh. Ordinary phase variation
-and Composed Flip do not qualify. A new HDMI session can arm a new check.
+four distinct measurements over three seconds. A high total with a normal
+post-Present delay can qualify for a single source advance if the independent
+capture callback clock also shows an extra frame. The live queue must have
+one spare and the following source must be ready. Verification requires a
+one-frame decrease in total delay with steady presentation delay. Scene
+correction waits for a valid baseline before learning its target.
+
+Hardware capture precedes delivery to VP. At the normal delay boundary,
+the observer checks the callback, dequeue and screen timestamps for the
+same settled source. A frame dequeued at the target reserve can qualify
+if the draw through Present takes at most one period and callback to screen
+fits within the reserve plus one draw and three presentation slots. The
+learned target still includes capture delivery time. Missing or contradictory
+timestamps cannot authorize this exception. The observed delay log includes
+`callback_screen_ms` and `callback_dequeue_ms` when available.
+
+Ordinary phase variation and Composed Flip cannot trigger a startup
+correction. A new HDMI session can arm a new check.
 Resetting the OSD counters or changing a viewport cannot.
 
-VP rechecks the monitor, queue head and measurement before dequeue. It can
+For an extra post-Present refresh, VP rechecks the monitor, queue head and
+measurement before dequeue. It can
 retire one already signaled spare slot without waiting or replacing the live
 swapchain. Only a measured improvement in both presentation and total delay
 counts as verified. A missing spare or inconclusive result ends the check.
 Look for `VP startup flip` in the log.
 
-Independent of this setting, a successful timeout fallback in matched
-progressive worker playback accounts for one late DXGI signal inside the
-existing wait budget. If that wait also times out, VP does not chain another
-repayment. This applies at film and higher rates. The next valid slot on that chain or a
-measured return from Composed Flip to Independent Flip on the same output
-can reopen the bounded reserve check.
+#### Presentation changes
+
+A successful timeout fallback in matched progressive worker playback
+accounts for one late DXGI signal inside the existing wait budget, even
+when correction is disabled. If that wait also times out, VP ends the check.
+With presentation correction enabled, the next valid slot on that chain
+or a measured return to Independent Flip can reopen the bounded reserve
+check at film and higher rates.
 The transition alone cannot retire a source. Existing backpressure,
 continuity, age and conversion checks still apply, and any skipped sources
 are counted as recovery drops.
 
-### Optional scene correction and delay actions
+When Composed Flip changes to Independent Flip, VP checks for delay that
+moved into the source queue. It can recognize the change from successive
+fresh PresentMon modes on the same output even if a batch omitted the
+transition timestamp. For five seconds it compares capture age with
+distinct displayed sources. A correction requires sustained excess source
+delay and a ready successor that preserves the configured reserve. If the
+delay after Present is also elevated, VP requires an extra queued source
+after dequeue and at least one extra period of callback age. A longer
+wait after Present alone cannot cause a skip. VP can retire at most two
+sources, one at a time, and verifies a one-frame improvement before a
+second skip. Each step needs
+fresh evidence after the preceding correction. On a brief return from
+composition, a wait during the draw can also qualify if PresentMon ties
+the wait to the display and the prior direct output confirms the extra
+delay. See VP flip transition and VP source reserve in the log.
+
+With scene detection enabled and a learned matched-rate reference, the
+scene controller owns discretionary correction instead of this short
+transition check. Queue overflow and stalled video retain their separate
+safety handling.
+
+After one verified backlog retirement, Reconstruction can still use a
+completed scan for the exact next source when the picture bounds and
+analysis settings agree and that scan verified local glyph pixels. A
+new source, a profile or format change, or incomplete evidence disqualifies
+the result. This does not carry over a prior cue, cleanup or movie framing.
+Video submission never waits for a replacement scan.
+
+### Optional scene correction
 
 `[general] scene_detect` defaults to false. When enabled, VP loads the
 scene-enabled renderer and observer at construction. The ordinary renderer
 excludes the scene correction code. Both use the same presentation path.
+
+Scene correction uses the same reserve eligibility and requires matched
+measured capture and display rates. When Auto starts mixing, correction
+discards its reference. Returning to matched bypass requires fresh evidence.
+The `VP display cadence owner` log records the reserve policy as mixing
+starts or stops. Check `settle_reserve` alongside `enabled` and `base_ms` in
+`VP cut evidence` to distinguish queue eligibility from a learned delay.
 
 Correction learns a reference from distinct displayed sources. It requires a
 confirmed change in delay, a fresh cut and prepared pixels. A drop needs its
@@ -474,6 +606,20 @@ A new Windows hold, discard, repeat or loss of observation can invalidate the
 decision. The renderer verifies the effect before authorizing another step.
 The OSD separates planned corrections from unplanned outcomes. A submit gap
 alone is insufficient evidence of either.
+
+During matched playback there is no time limit after a taskbar or flip
+event. Each confirmed boundary can correct one frame in the measured
+direction. VP checks the next displayed sources for a one-frame change
+and waits at least five seconds before considering another boundary.
+Larger offsets above 3.5 frames require consistent direct display timing
+near a whole number of refreshes. A viewport-only change on the same
+input and output keeps the target and any outstanding verification.
+Reports for the previous viewport cannot authorize a new action.
+
+When the delay indicates a likely drop, the upload worker can prepare
+the following source while the current frame draws. The completed next
+source stays in the existing staging pool until needed. No capture slot
+is added. A missed upload spends that cut and playback continues.
 
 If VP retires a contiguous range of queued sources during a brief disruption,
 scene correction keeps the original delay target on the same input and output.
@@ -496,13 +642,33 @@ A drop, repeat, queue step, mode change or break in observation continuity
 starts a new window. This estimate neither schedules corrections nor predicts
 the time of the next cut. It cannot measure the projector's internal latency.
 
-Windows selects the flip mode. If fullscreen VP remains in Composed Flip,
-the UI checks whether the only overlap above its topmost window is a thin
-edge of a retracted Windows taskbar. It can raise the fullscreen window
-without activation, resizing or restarting playback. It leaves the taskbar
-alone while the pointer is on the edge or another window covers the video.
-After two attempts it stops until the presentation changes. The observer
-confirms a return to Independent Flip, even with the OSD hidden.
+### Fullscreen presentation
+
+Windows selects the actual flip mode. Under **Display**, each output display
+profile has a `fullscreen_presentation` setting. Choose **Prefer Independent
+Flip** (default, `prefer_independent`) or **Windows managed** (`windows_managed`).
+This preference
+does not change VSync or swap effect. Windows managed leaves fullscreen
+detection and window ordering to Windows. VP skips explicit shell registration
+and taskbar recovery. Queue delay settings still apply independently.
+
+With Prefer Independent Flip, VP registers its fullscreen window with the
+Windows shell. After VP presents live video on the named fullscreen display,
+a UI timer checks whether the retracted taskbar has moved above VP.
+Advancing capture renews the check even if the display observer times out.
+This works with the primary or a secondary taskbar. VP checks the window stack
+and can raise its own topmost host without taking focus, moving it, resizing
+it or restarting playback. The watch stops on display changes, loss of playback
+evidence or fullscreen exit. Windows keeps control of taskbar visibility.
+
+A pointer over the edge, an open or active taskbar, or another window covering
+the picture prevents this intervention. After a raise the early check backs
+off for five seconds. If Composed Flip persists, the existing recovery can
+still try twice and uses the display observer to confirm Independent Flip.
+The log distinguishes an early "VP fullscreen edge intervention" from a
+later "VP fullscreen flip recovery". Neither guarantees uninterrupted scanout.
+
+### Delay actions
 
 An action subscribed to `renderer.delay_ready` can read `${video_delay_ms}`.
 VP requires at least three distinct stable observations across 1.5 seconds

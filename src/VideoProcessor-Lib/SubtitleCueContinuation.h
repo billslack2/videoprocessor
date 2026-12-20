@@ -169,7 +169,8 @@ public:
         // local cue is re-proved from this frame's glyph and cue-side pixels;
         // that proof does not renew or acquire any picture/backing authority.
         if(workerMiss && m_elapsed>3*frameMs+0.000001)return fail("lease-expired");
-        if((workerMiss || edgeLoss==1) && m_elapsed>(std::max)(0,(std::min)(250,holdMs)))
+        out.leaseLimited=workerMiss || edgeLoss==1;
+        if(out.leaseLimited && m_elapsed>(std::max)(0,(std::min)(250,holdMs)))
             return fail("lease-expired");
         auto fresh=Verify(c,source,maxSamples,out.samples,out.reason,
             edgeLoss==2 || localCurrent,&out,workerMiss);

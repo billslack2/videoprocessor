@@ -1,9 +1,9 @@
 #pragma once
-#include <SubtitleBackedCueShadow.h>
+#include <SubtitleCueSeed.h>
 
 // Measurements only. A seed is an accepted caption from the renderer mailbox.
-class SubtitleStrokeTrial {
-    using Seed=SubtitleBackedCueShadow::Seed;
+class SubtitleStrokeDiagnostics {
+    using Seed=SubtitleCueSeed::Seed;
     struct Tap { int x,y; bool dark; };
     struct Guard { int x,y; bool narrow; };
     Seed seed{};
@@ -85,7 +85,7 @@ public:
             if(!pass){match=false;failedRows|=1<<(index/18);if(first<0){first=index;failure=p;measured=v;}}
             ++index;
         }
-        if(first>=0)DebugLog::Log("VP stroke mismatch: generation=%llu source=%llu seed=%llu cue=%llu failed_row_mask=%d row_index=%d stroke_index=%d tap=%s xy=%d,%d yuv=%d,%d,%d ink_floor=%d black_limit=%d palette_uv=%d,%d chroma_tolerance=80",
+        if(first>=0)DEBUGLOG_ENHANCED("VP stroke mismatch: generation=%llu source=%llu seed=%llu cue=%llu failed_row_mask=%d row_index=%d stroke_index=%d tap=%s xy=%d,%d yuv=%d,%d,%d ink_floor=%d black_limit=%d palette_uv=%d,%d chroma_tolerance=80",
             b.transportGeneration,b.acceptedSequence,a.acceptedSequence,seed.cue.cue,failedRows,first/18,(first%18)/3,
             first%3==0?"ink":first%3==1?"left-backing":"right-backing",failure.x,failure.y,int(measured.luma),int(measured.chromaU),int(measured.chromaV),ink.inkFloor,ink.blackLimit,ink.inkU,ink.inkV);
         if(match)for(auto p:guards){
@@ -102,7 +102,7 @@ public:
             fits&=covered;
         }
         const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
-        DebugLog::Log("VP subtitle stroke trial: generation=%llu source=%llu source_frame=%llu capture_timestamp=%llu seed=%llu cue=%llu old_rows=%d full_rows=%d full_detected=%d full_complete=%d full_fits=%d anchors=%d narrow_reuse=%d wide_reuse=%d taps=%zu guard_points=%zu check_ms=%.3f authority=none",
+        DEBUGLOG_ENHANCED("VP subtitle stroke diagnostics: generation=%llu source=%llu source_frame=%llu capture_timestamp=%llu seed=%llu cue=%llu old_rows=%d full_rows=%d full_detected=%d full_complete=%d full_fits=%d anchors=%d narrow_reuse=%d wide_reuse=%d taps=%zu guard_points=%zu check_ms=%.3f authority=none",
             b.transportGeneration,b.acceptedSequence,b.sourceFrameNumber,b.captureTimestamp,a.acceptedSequence,seed.cue.cue,seed.cue.lineCount,o.text.lineCount,
             int(o.text.detected),int(o.analyzed && !o.text.workLimit && !o.analysisRefresh && !o.pendingRefresh),int(fits),int(match),int(match&&narrow),int(match&&wide),strokes.size(),guards.size(),ms);
     }

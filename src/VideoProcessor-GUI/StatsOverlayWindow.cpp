@@ -9,6 +9,7 @@
 #include <pch.h>
 #include <DisplayRasterInfo.h>
 #include <OsdTimingPolicy.h>
+#include <PresentationRates.h>
 #include "StatsOverlayWindow.h"
 #include <algorithm>
 #include <cmath>
@@ -562,7 +563,12 @@ CString StatsData::DtmDisplayName(CString identifier, CString label)
 const wchar_t* StatsData::ObservedPresentName() const
 {
     if (!isAlphaRenderer) return L"";
-    switch (observedPresentMode) {
+    return PresentModeName(observedPresentMode);
+}
+
+const wchar_t* StatsData::PresentModeName(uint32_t mode)
+{
+    switch (mode) {
     case 1: return L"Legacy Flip";
     case 2: return L"Legacy Copy";
     case 3: return L"Independent Flip";
@@ -572,6 +578,72 @@ const wchar_t* StatsData::ObservedPresentName() const
     case 8: return L"Hardware Composed Independent Flip";
     default: return L"";
     }
+}
+
+// Round only the displayed intervals. Compute eligibility from the signed
+// distance to the threshold in the direction the current trend is moving.
+static CString ApproximateInterval(double seconds)
+{
+    CString value;
+    if (seconds > 48 * 3600) return L">48h";
+    if (seconds < 1) return L"<1s";
+    if (seconds >= 3599.5) value.Format(L"~%.0fh", seconds / 3600);
+    else if (seconds >= 59.5) value.Format(L"~%.0fm", seconds / 60);
+    else value.Format(L"~%.0fs", seconds);
+    return value;
+}
+
+void StatsData::FormatClockRows(CString& drift, CString& correction) const
+{
+    const bool enabled = sceneDetectMode.CompareNoCase(L"Correction") == 0;
+    const bool measured = playbackPhase == OsdPlaybackSession::Phase::Counting &&
+        observedPresentMode == 3 && displayCounters.fresh && !displayCounters.error;
+    const bool havePhase = measured && enabled && observedHz > 0;
+    const bool trend = measured && std::isfinite(projectedDifferenceHz) && projectedDifferenceHz != 0;
+    drift = L"Measuring trend";
+    if (!havePhase && enabled && !lastObservedCorrection.IsEmpty())
+    {
+        drift = L"Last seen: " + lastObservedDrift;
+        correction = L"Last seen: " + lastObservedCorrection;
+        return;
+    }
+    if (havePhase) drift.Format(L"%+.2f ms   Measuring trend", observedDriftMs);
+    if (trend) {
+        const CString interval = ApproximateInterval(1.0 / std::abs(projectedDifferenceHz));
+        drift.Format(L"%s per frame", interval.GetString());
+        if (havePhase) {
+            const double perHour = 3600000.0 * projectedDifferenceHz / observedHz;
+            drift.Format(L"%+.2f ms   %+.1f ms/h   %s per frame", observedDriftMs, perHour, interval.GetString());
+        }
+    }
+    if (!enabled) { correction = L"Off"; return; }
+    if (!havePhase || !sceneTimingRatesCompatible || sceneTimingStatus == L"Checking") {
+        correction = !sceneTimingStatus.IsEmpty() && sceneTimingStatus != L"Ready" &&
+            sceneTimingStatus != L"Awaiting cut" ? sceneTimingStatus : CString(L"Measuring");
+        return;
+    }
+    const double phase = observedDriftMs * observedHz / 1000.0;
+    const double magnitude = std::abs(phase);
+    const double threshold = PresentationConfig::SceneCorrectionFrames;
+    if (magnitude >= threshold) {
+        const bool due = sceneCorrectionDue && (phase > 0 ? sceneCorrectionAction == -1 : sceneCorrectionAction == 1);
+        const auto frames = static_cast<int>(std::round(magnitude));
+        const wchar_t* state = !due ? L"Confirming" :
+            sceneCorrectionBlockReason == L"scene" ? L"Waiting for scene cut" :
+            sceneCorrectionBlockReason == L"buffer" ? L"Waiting for buffer" : L"Waiting for timing";
+        correction.Format(L"%d frame%s %s   %s", frames, frames == 1 ? L"" : L"s",
+            phase > 0 ? L"late" : L"early", state);
+        return;
+    }
+    const double remaining = threshold - (trend ? (projectedDifferenceHz > 0 ? phase : -phase) : magnitude);
+    const double remainingMs = remaining * 1000.0 / observedHz;
+    if (!trend) {
+        correction.Format(L"%.1f ms to nearest threshold", remainingMs);
+        return;
+    }
+    const CString eta = ApproximateInterval(remaining / std::abs(projectedDifferenceHz));
+    correction.Format(L"%s eligible in %s   %.1f ms left", projectedDifferenceHz > 0 ? L"Drop" : L"Repeat",
+        eta.GetString(), remainingMs);
 }
 
 std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const StatsData& stats)
@@ -631,6 +703,13 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
     add(L"Pixel Format:", present(stats.pixelFormat));
     add(L"Viewport:", present(stats.viewport, L"default (renderer native)"), false);
     add(L"Surface:", present(stats.surfaceMode));
+    CString presentationMode = stats.ObservedPresentName();
+    if (presentationMode.IsEmpty() && stats.lastObservedPresentMode)
+    {
+        const wchar_t* previous = stats.lastObservedPresentMode == 8
+            ? L"HW Composed Independent Flip" : StatsData::PresentModeName(stats.lastObservedPresentMode);
+        presentationMode = CString(previous) + L" (last seen)";
+    }
     if (!stats.outputMode.IsEmpty())
     {
         const int targetSeparator = stats.outputMode.Find(L" | ");
@@ -660,13 +739,11 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
         if (!signal.IsEmpty() && signal != L"---" && signal.CompareNoCase(L"not requested") != 0)
             add(L"Signal:", signal, false);
         addDetail(L"Swapchain:", L" | SWAPCHAIN: ");
-        const auto observed = stats.ObservedPresentName();
-        if (*observed)
-            add(L"Present:", observed, false);
-        else if (stats.isAlphaRenderer && (presentation == L"Flip" || presentation == L"Blt"))
-            add(L"Present:", presentation + L" (swapchain)", false);
-        else
+        if (!stats.isAlphaRenderer)
             add(L"Present:", presentation, false);
+        else if (presentationMode.IsEmpty())
+            presentationMode = presentation == L"Flip" || presentation == L"Blt"
+                ? presentation + L" (swapchain)" : presentation;
         addDetail(L"Presenter:", L" | PRESENTER: ");
         addDetail(L"Contract:", L" | CONTRACT: ");
         addDetail(L"Display:", L" | DISPLAY: ");
@@ -695,28 +772,45 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
         add(L"Offset:", format(L"%d ms", stats.frameOffsetMs));
     }
     gap = StatsOverlayLayout::SectionGap;
-    const bool delayKnown = stats.isAlphaRenderer ? stats.presentationTargetTimingKnown : stats.scheduledLatencyKnown;
-    constexpr auto delayFormat = L"%.0f ms";
-    add(L"Delay:", delayKnown ? format(delayFormat, stats.isAlphaRenderer
-        ? stats.captureToPresentationTargetMs : stats.scheduledLatencyMs) : CString(L"---"));
-    const bool matchedDelay = stats.isAlphaRenderer && delayKnown;
-    const double rendererMs = matchedDelay
-        ? stats.captureToPresentationTargetMs - stats.presentationTargetLeadMs : stats.vpInternalLatencyMs;
-    add(L"- Renderer:", matchedDelay || stats.vpInternalLatencyKnown
-        ? format(L"%.0f ms", rendererMs) : CString(L"---"));
-    CString presentDelay(L"---");
-    if (delayKnown) presentDelay = format(delayFormat, stats.isAlphaRenderer
-        ? stats.presentationTargetLeadMs : stats.dsScheduleLeadMs);
-    else if (stats.isAlphaRenderer && !stats.presentationTimingStatus.IsEmpty())
-        presentDelay = format(L"--- (%s)", OsdTimingPolicy::Status(stats.presentationTimingStatus.GetString()).c_str());
-    add(L"- Present:", presentDelay);
-    gap = StatsOverlayLayout::SectionGap;
+    const bool sceneEnabled = !stats.sceneDetectMode.IsEmpty() && stats.sceneDetectMode.CompareNoCase(L"Off") != 0;
     if (stats.isAlphaRenderer)
-        add(L"Queue:", format(L"%zu / %zu", stats.rawQueueSize, stats.maxQueueSize));
+    {
+        if (stats.observedPresentMode == 8) presentationMode = L"HW Composed Independent Flip";
+        add(L"Presentation:", format(L"%s    Queue %zu/%zu", present(presentationMode).GetString(),
+            stats.rawQueueSize, stats.maxQueueSize), false);
+
+        CString delay(L"---");
+        if (stats.presentationTargetTimingKnown) {
+            const double total = stats.captureToPresentationTargetMs;
+            const double lead = stats.presentationTargetLeadMs;
+            delay = format(L"%.0f ms   Renderer %.0f ms   Present %.0f ms", total, total - lead, lead);
+        } else if (!stats.presentationTimingStatus.IsEmpty())
+            delay = OsdTimingPolicy::Status(stats.presentationTimingStatus.GetString()).c_str();
+        add(L"Delay:", delay, false);
+
+        const auto& h = stats.headroom;
+        const bool counting = stats.playbackPhase == OsdPlaybackSession::Phase::Counting;
+        CString frame(counting ? L"---" : L"warming...");
+        if (counting && stats.displayCounters.fresh && !stats.displayCounters.error && h.frameSamples)
+            frame = format(L"avg %.2f ms (%.0f%%)   max %.2f ms (%.0f%%)",
+                h.average.usedMs, h.average.usedPercent, h.peak.usedMs, h.peak.usedPercent);
+        add(L"Frame (5s):", frame, false);
+
+        CString drift, correction;
+        stats.FormatClockRows(drift, correction);
+        add(L"Clock drift:", drift, false);
+        add(L"Correction:", correction, false);
+    }
     else
+    {
+        add(L"Delay:", stats.scheduledLatencyKnown ? format(L"%.0f ms", stats.scheduledLatencyMs) : CString(L"---"));
+        add(L"- Renderer:", stats.vpInternalLatencyKnown ? format(L"%.0f ms", stats.vpInternalLatencyMs) : CString(L"---"));
+        add(L"- Present:", stats.scheduledLatencyKnown ? format(L"%.0f ms", stats.dsScheduleLeadMs) : CString(L"---"));
+        gap = StatsOverlayLayout::SectionGap;
         add(L"Queue R/C/T:", format(L"%zu/%zu/%zu/%zu%s", stats.rawQueueSize,
             stats.convertedQueueSize, stats.currentQueueSize, stats.maxQueueSize, stats.isQueueFull ? L" [FULL]" : L""));
-    if (stats.renderLoadKnown)
+    }
+    if (!stats.isAlphaRenderer && stats.renderLoadKnown)
     {
         CString gpuTime(L"measuring...");
         if (OsdTimingPolicy::WarmingEnabled && stats.renderLoadSettling) gpuTime = L"settling...";
@@ -725,25 +819,13 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
             stats.renderLoadGpuFrames, stats.renderLoadFrames);
         // Live timings and sample counts can gain a digit at any refresh.
         // Keep one line per metric and let the native text fitter trim extremes.
-        add(L"GPU frame:", gpuTime, false);
-        if (stats.isAlphaRenderer)
-        {
-            const auto& timing=stats.processingPerformance;
-            const auto cpuTiming=[&](const RendererRenderLoadStat& cost,uint64_t count) {
-                if(!timing.available)return CString(L"measuring...");
-                if(!count)return CString(L"no calls in window");
-                return format(L"avg/max %.2f / %.2f ms; n=%llu (%.1f s)",cost.average,cost.peak,
-                    static_cast<unsigned long long>(count),timing.windowMilliseconds/1000.0);
-            };
-            add(L"Prep CPU/wait:",cpuTiming(timing.preparationCpu,timing.preparationCalls),false);
-            add(L"New CPU/wait:",cpuTiming(timing.sourceDrawCpu,timing.sourceDraws),false);
-            add(L"Reuse CPU/wait:",cpuTiming(timing.reusedDrawCpu,timing.reusedDraws),false);
-        }
+        // D3D timestamps span any idle gaps between commands.
+        add(L"GPU span:", gpuTime, false);
         const CString cpuLoad = stats.cpuUsageKnown ? format(L"%.0f/%.0f%%", stats.cpuUsageAvgPercent,
             stats.cpuUsagePeakPercent) : CString(L"measuring");
         const CString gpuLoad = stats.renderLoadGpuPercentValid ? format(L"%.0f/%.0f%%",
             stats.renderLoadGpuAvgPercent, stats.renderLoadGpuPercent) : CString(L"measuring");
-        add(L"10s avg/max:", format(L"CPU %s, GPU output load %s", cpuLoad.GetString(), gpuLoad.GetString()), false);
+        add(L"10s avg/max:", format(L"CPU %s, GPU span/budget %s", cpuLoad.GetString(), gpuLoad.GetString()), false);
         const double sourceRate = OsdTimingPolicy::FrameBudgetRate(stats.measuredRefreshRate, stats.theoreticalRefreshRate);
         add(L"Source interval:", sourceRate > 0.0 ? format(L"%.2f ms @ %.3f fps", 1000.0 / sourceRate,
             sourceRate) : CString(L"unavailable"));
@@ -753,17 +835,6 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
                 ? format(L"%.2f ms @ %.3f fps", stats.renderLoadFramePeriodMs, 1000.0 / stats.renderLoadFramePeriodMs)
                 : CString(L"cadence unavailable");
         add(L"Render budget:", outputInterval);
-        if (stats.isAlphaRenderer)
-        {
-            CString frameCost(L"---");
-            if (stats.playbackPhase != OsdPlaybackSession::Phase::Counting)
-                frameCost = L"warming...";
-            else if (stats.displayCounters.fresh && stats.headroom.frameSamples)
-                frameCost = format(L"avg %.2f ms (%.1f%%)  max %.2f ms (%.1f%%)",
-                    stats.headroom.average.usedMs, stats.headroom.average.usedPercent,
-                    stats.headroom.peak.usedMs, stats.headroom.peak.usedPercent);
-            add(L"Frame (5s):", frameCost, false);
-        }
     }
     gap = StatsOverlayLayout::SectionGap;
     // Only the elapsed clock and counters rebased by OsdCounters::Subtract
@@ -789,7 +860,6 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
     }
     add(L"Input frames:", formatCounter(L"%llu captured, %llu missed",
         stats.rendererCapturedFrames, stats.capturedDroppedFrames));
-    const bool sceneEnabled = !stats.sceneDetectMode.IsEmpty() && stats.sceneDetectMode.CompareNoCase(L"Off") != 0;
     if (sceneEnabled || stats.sceneDetectCorrectionDrops || stats.sceneDetectCorrectionRepeats)
     {
         const auto counts = stats.OutputByCause();
@@ -811,16 +881,25 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
         add(L"Drop detail:", formatCounter(L"%llu overflow, %llu recovery", stats.overflowDrops, stats.recoveryDrops));
         add(L"Submit gaps:", formatCounter(L"%llu", stats.longSubmissions));
     }
-    add(L"D/R estimate:", present(stats.cadenceIntervalEstimate, L"Unavailable"));
-    add(L"Scene Mode:", present(stats.sceneDetectMode, L"Off"));
+    if (!stats.isAlphaRenderer)
+    {
+        add(L"D/R estimate:", present(stats.cadenceIntervalEstimate, L"Unavailable"));
+        add(L"Scene Mode:", present(stats.sceneDetectMode, L"Off"));
+    }
     CString sceneStatus;
     if (!sceneEnabled) sceneStatus = L"None";
     else if (!stats.sceneTimingStatus.IsEmpty()) sceneStatus = OsdTimingPolicy::Status(stats.sceneTimingStatus.GetString()).c_str();
     else if (!stats.sceneTimingReady) sceneStatus = OsdTimingPolicy::WarmingEnabled ? L"Warming" : L"Measuring";
     else sceneStatus = stats.sceneTimingRatesCompatible ? L"Ready" : L"Unavailable";
-    add(L"- Status:", sceneStatus);
-    if (sceneEnabled)
-        add(L"- Detected:", formatCounter(L"%llu", stats.sceneDetectDetected));
+    if (stats.isAlphaRenderer) {
+        if (sceneEnabled)
+            add(L"Scene detection:", formatCounter(L"%llu detected   %s", stats.sceneDetectDetected,
+                sceneStatus.GetString()), false);
+    } else {
+        add(L"- Status:", sceneStatus);
+        if (sceneEnabled)
+            add(L"- Detected:", formatCounter(L"%llu", stats.sceneDetectDetected));
+    }
     return rows;
 }
 

@@ -8,6 +8,22 @@ namespace PresentationConfig
 {
     constexpr int DefaultDepth = 2;
     constexpr int MaximumDepth = 8;
+    constexpr int MaximumExpectedDelayMs = 2000;
+
+    struct DelayOptions {
+        bool startup = true;
+        bool presentation = true;
+        // Capture to screen event for this queue profile. Zero selects automatic timing.
+        int expectedMs = 0;
+    };
+
+    // Before per-queue controls, one opt-out covered both kinds of checks.
+    inline DelayOptions DelayDefaults(const ConfigFile& config)
+    {
+        bool enabled = true;
+        config.TryGetBool("general", "optimize_startup_delay", enabled);
+        return {enabled, enabled};
+    }
     // NormalizeName also strips command-line prefixes. A file value like
     // -1 must never silently opt a driver callback into priority changes.
     inline ConfigSchema::KeyRule SchedulingSwitch(const char* key)

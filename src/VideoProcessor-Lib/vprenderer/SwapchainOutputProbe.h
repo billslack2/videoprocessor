@@ -24,6 +24,17 @@ namespace SwapchainOutputProbe
         return scope == FrameStatisticsScope::SoleTarget || scope == FrameStatisticsScope::ExclusiveTarget;
     }
 
+    // Kernel flip events carry a source number, not the display-config
+    // adapter LUID. Never guess between clones or equal IDs on two GPUs.
+    inline UINT32 UniqueSourceId(const DISPLAYCONFIG_PATH_INFO* paths, UINT32 count, size_t match)
+    {
+        if (!paths || match >= count) return UINT32_MAX;
+        const auto id = paths[match].sourceInfo.id;
+        for (UINT32 n = 0; n < count; ++n)
+            if (n != match && paths[n].sourceInfo.id == id) return UINT32_MAX;
+        return id;
+    }
+
     // A probe must not lend a COM reference to the subsequent same-HWND
     // recreation. DXGI permits only one live flip swapchain per window;
     // retaining the old chain makes libplacebo silently fall back to bitblt.

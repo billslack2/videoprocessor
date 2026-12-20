@@ -2,6 +2,7 @@
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
     <ClInclude Include="FullscreenActivation.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="FullscreenShellRegistration.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="StartupPresentationReadiness.h">
       <Filter>Header Files</Filter>
     </ClInclude>

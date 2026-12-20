@@ -7,6 +7,7 @@
  */
 
 #pragma once
+#include <FullscreenShellRegistration.h>
 
 
 const wchar_t FULLSCREEN_WINDOW_CLASS_NAME[] = L"Fullscreen Window";
@@ -29,6 +30,8 @@ public:
     void Create(HMONITOR hmon, HWND parentWindow, bool physicalCoordinates = false);
     void CreateWindowedFullscreen(HMONITOR hmon, HWND parentWindow, bool physicalCoordinates = false);
 
+    void SetShellFullscreen(bool preferred, bool directShow, bool windowedFullscreen);
+
     // Get the window handler
     HWND GetHWND() const { return m_hwnd; }
     bool UsesPhysicalCoordinates() const { return m_physicalCoordinates; }
@@ -39,6 +42,7 @@ protected:
 
     HWND m_hwnd = nullptr;
     bool m_physicalCoordinates = false;
+    FullscreenShellRegistration m_shellRegistration;
 
     void OnClose();
 };

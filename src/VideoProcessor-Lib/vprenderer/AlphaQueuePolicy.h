@@ -69,6 +69,25 @@ namespace AlphaQueuePolicy
 		return result;
 	}
 
+    // Reconstruction normally shares the AR preview. When that preview is
+    // disabled, use only sources already present at normal dequeue eligibility.
+    // At paired cadence +2 is the next independent scan; +3 lets the worker
+    // start it a frame early. This window never participates in AR admission.
+    constexpr size_t ReconstructionWindowSize = 4;
+    template<typename Queue, typename Visit>
+    void VisitReconstructionWindow(const Queue& queue, size_t configuredLookahead,
+        Visit visit)
+    {
+        if (configuredLookahead || queue.empty() || queue.front().cadenceRepeat)
+            return;
+        size_t count = 0;
+        for (const auto& entry : queue) {
+            if (entry.cadenceRepeat) continue;
+            visit(entry);
+            if (++count == ReconstructionWindowSize) break;
+        }
+    }
+
 	// Preparation may cover the independent next-source outward certificate even
 	// when the configured AR admission horizon is shorter or disabled. This is
 	// only a union of already buffered entries: no extra queue wait or proof vote.
@@ -337,10 +356,14 @@ namespace AlphaQueuePolicy
 			flipSlot || queueDepth > HealthyLowWater(desired);
 	}
 
+	// Before dequeue, prepare the current draw and the two sources the
+	// planar uploader will snapshot next (head and successor). This only
+	// bounds work on frames already in the FIFO. Admission is independent.
 	inline size_t ConversionPreparationDepth(size_t queueDepth,
-		size_t desiredDepth)
+		size_t desiredDepth, bool planarTransfer = false)
 	{
-		return std::min(queueDepth, NormalizeDesiredDepth(desiredDepth));
+		const size_t window = planarTransfer ? 3 : 1;
+		return std::min(queueDepth, std::max(window, desiredDepth));
 	}
 
 	inline bool CanDequeuePrepared(size_t queueDepth, size_t desiredDepth,

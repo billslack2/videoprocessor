@@ -4,6 +4,10 @@
 // Rate comparisons select a policy. They never generate presentation deadlines.
 namespace PresentationConfig
 {
+    // A threshold crossing is only a candidate. Confirmation and a safe
+    // cut are still required by the renderer.
+    constexpr double SceneCorrectionFrames = 0.65;
+
     // Allow normal oscillator/measurement error while distinguishing 60 from
     // 60000/1001. This selects a presentation mode; it never adjusts a rate.
     inline bool MatchedSourceRate(double sourceHz, double displayHz)

@@ -301,11 +301,6 @@ try {
     $null = Copy-VerifiedFile $PSCommandPath (Join-Path $stageReceipts 'stage_vp0240_ar_trial.ps1')
     Write-SourcePatch $trialBaseline (Join-Path $payload 'source-changes.patch')
 
-    $topologySources = @(Get-ChildItem -LiteralPath (Join-Path $sourceRoot 'src\VideoProcessor-Lib') -Recurse -File |
-        Where-Object { $_.Extension -in '.h','.cpp' } |
-        Select-String -SimpleMatch 'VP_SUBTITLE_TOPOLOGY_REUSE')
-    if (-not $topologySources.Count) { throw 'Topology trial switch is not present in the current production source.' }
-
     $launcher = @'
 @echo off
 setlocal
@@ -316,13 +311,10 @@ set "VP_DIAG_GPU_TIMERS="
 set "VP_ACTIVE_WORK_TRACE="
 set "VP_SUBTITLE_CAPTURE_PATH="
 set "VP_SUBTITLE_CAPTURE_ALLOW_DARK="
-set "VP_SM_CUE_BOUNDARY_TRIAL=1"
 set "VP_SM_ACTIVE_TRACE=1"
 set "VP_OUTPUT_STALL_TRACE=1"
 set "VP_INCIDENT_TRACE=1"
 set "VP_CRITICAL_PATH=1"
-set "VP_SUBTITLE_BACKED_SHADOW=0"
-set "VP_SUBTITLE_TOPOLOGY_REUSE=1"
 set "VP_UNCERTAIN_PICTURE_TRACE=__TRACE_ENABLED__"
 start "" "%~dp0VideoProcessor.exe"
 '@
@@ -337,8 +329,8 @@ start "" "%~dp0VideoProcessor.exe"
 
 This isolated x64 Release experiment uses copies of the preceding topology
 trial's configuration and state. Close other players before launching. Both use
-the same experimental binaries, topology reuse, Smooth Motion cue-boundary
-trial and native HDR peak analysis as the preceding topology trial. The trace
+the same binaries with topology reuse, Smooth Motion cue-boundary handling
+and native HDR peak analysis. The trace
 launcher also enables bounded opt-in AR decision tracing; the no-trace launcher
 disables that particular trace. These are not an A/B comparison of the AR fix.
 

@@ -64,6 +64,7 @@ struct AlphaPreRenderTimings
     bool previewBacklog = false, lookaheadAttempted = false;
 	double renderLockWaitMs = 0.0;
 	double activeMs = 0.0;
+    double activeAndLockCpuMs = -1.0;
 };
 
 struct AlphaPresentationRecord

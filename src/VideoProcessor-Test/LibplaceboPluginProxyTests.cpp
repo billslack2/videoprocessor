@@ -20,11 +20,14 @@ namespace
     std::mutex snapshotTestLogMutex;
     std::ofstream snapshotTestLog;
     std::atomic<unsigned> snapshotTestReads{0};
+    std::atomic<int> snapshotDeviceDepth{0};
     std::atomic<unsigned> nativeP210Initializations{0};
     void __cdecl SnapshotTestLog(const char* message)
     {
         if (strstr(message, "native P210 (no CPU repack) upload")) ++nativeP210Initializations;
         if (strstr(message, "Configuration disk read:")) ++snapshotTestReads;
+        if (const auto* limit = strstr(message, "applied_device_limit="))
+            snapshotDeviceDepth = std::atoi(limit + sizeof("applied_device_limit=") - 1);
         std::lock_guard<std::mutex> guard(snapshotTestLogMutex);
         if (snapshotTestLog) snapshotTestLog << message << std::endl;
     }
@@ -55,10 +58,14 @@ namespace VideoProcessorTest
 	public:
         TEST_METHOD(PluginApiVersionCompatibilityFailsClosed)
         {
-            Assert::AreEqual(uint32_t(37), VP_LIBPLACEBO_PLUGIN_API_VERSION);
-            Assert::IsTrue(IsCompatibleLibplaceboPluginApiVersion(37));
+            Assert::AreEqual(uint32_t(40), VP_LIBPLACEBO_PLUGIN_API_VERSION);
+            Assert::IsTrue(IsCompatibleLibplaceboPluginApiVersion(40));
+            Assert::IsFalse(IsCompatibleLibplaceboPluginApiVersion(35));
             Assert::IsFalse(IsCompatibleLibplaceboPluginApiVersion(36));
+            Assert::IsFalse(IsCompatibleLibplaceboPluginApiVersion(37));
             Assert::IsFalse(IsCompatibleLibplaceboPluginApiVersion(38));
+            Assert::IsFalse(IsCompatibleLibplaceboPluginApiVersion(39));
+            Assert::IsFalse(IsCompatibleLibplaceboPluginApiVersion(41));
             Assert::IsFalse(IsCompatibleLibplaceboPluginApiVersion(0));
         }
 
@@ -234,10 +241,14 @@ namespace VideoProcessorTest
 			const std::string path = std::string(temp) + "vp0188-renderer-synthetic.cfg";
 			const std::string initial = "[general]\npersist_profile_selection: false\nswitch_refresh_rate: never\n"
 				"[vprenderer]\nquality: high\nprofile_update_mode: live\n"
-				"[vprenderer.fast]\nshortcut: F4\nquality: fast\n";
+				"[vprenderer.fast]\nshortcut: F4\nquality: fast\n"
+				"[queue.Normal]\nqueue_size: 8\npresentation_queue_depth: 4\n"
+				"[queue.Same]\nshortcut: F1\npresentation_queue_depth: 4\n"
+				"[queue.Fast]\nshortcut: F2\npresentation_queue_depth: 1\n";
 			std::ofstream(path) << initial;
 			snapshotTestLog.open(root + L"\\vp0188-renderer-integration.log", std::ios::trunc);
 			snapshotTestReads = 0;
+			snapshotDeviceDepth = 0;
 			SnapshotTestCallback callback;
 			struct Cleanup
 			{
@@ -277,19 +288,41 @@ namespace VideoProcessorTest
 			state->hdrData->masteringDisplayMaxLuminance = 1000;
 			state->hdrData->maxCll = 1000;
 			state->hdrData->maxFall = 400;
-			Assert::IsTrue(cleanup.renderer->OnVideoState(state));
-			cleanup.renderer->Build();
-			cleanup.renderer->Start();
-			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-			while (callback.state != RENDERSTATE_RENDERING && callback.state != RENDERSTATE_FAILED &&
-				std::chrono::steady_clock::now() < deadline)
-			{
-				MSG message;
-				while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))
-				{ TranslateMessage(&message); DispatchMessageW(&message); }
-				std::this_thread::sleep_for(std::chrono::milliseconds(10));
-			}
-			Assert::IsTrue(callback.state == RENDERSTATE_RENDERING, L"Renderer did not initialize; see vp0188-renderer-integration.log");
+			const auto startRenderer = [&]() {
+				Assert::IsTrue(cleanup.renderer->OnVideoState(state));
+				cleanup.renderer->Build();
+				cleanup.renderer->Start();
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+				while (callback.state != RENDERSTATE_RENDERING && callback.state != RENDERSTATE_FAILED &&
+					std::chrono::steady_clock::now() < deadline)
+				{
+					MSG message;
+					while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))
+					{ TranslateMessage(&message); DispatchMessageW(&message); }
+					std::this_thread::sleep_for(std::chrono::milliseconds(10));
+				}
+				Assert::IsTrue(callback.state == RENDERSTATE_RENDERING, L"Renderer did not initialize; see vp0188-renderer-integration.log");
+			};
+			startRenderer();
+			Assert::AreEqual(4,snapshotDeviceDepth.load(),L"Initial Queue depth was not applied to the D3D device");
+			UnifiedProfileRuntime::SelectionResult queue;
+			Assert::IsTrue(runtime.SelectKey("F1",{},queue,error));
+			Assert::IsTrue(cleanup.renderer->ApplyApplicationState(*queue.snapshot,active,restart,reset));
+			Assert::IsFalse(restart,L"Identical presentation depth requested a device rebuild");
+			Assert::IsTrue(runtime.SelectKey("F2",{},queue,error));
+			Assert::IsTrue(cleanup.renderer->ApplyApplicationState(*queue.snapshot,active,restart,reset));
+			Assert::IsTrue(restart,L"Changing Queue depth needs a new swap chain");
+			cleanup.renderer->Stop();
+			destroy(cleanup.renderer);
+			cleanup.renderer = nullptr;
+			callback.state = RENDERSTATE_UNKNOWN;
+			snapshotDeviceDepth = 0;
+			cleanup.renderer = create(&callback,189,cleanup.window,nullptr,false,1,
+				VideoConversionOverride::VIDEOCONVERSION_NONE,path.c_str(),SnapshotTestLog);
+			Assert::IsNotNull(cleanup.renderer);
+			Assert::IsTrue(cleanup.renderer->ApplyApplicationState(*queue.snapshot,active,restart,reset));
+			startRenderer();
+			Assert::AreEqual(1,snapshotDeviceDepth.load(),L"Rebuilt renderer used the wrong Queue profile");
 			const unsigned reads = snapshotTestReads.load();
 			// Disk now disagrees with the accepted snapshot. Source updates must ignore it.
 			std::ofstream(path) << "[general]\nswitch_refresh_rate: never\n[vprenderer]\nquality: balanced\n";

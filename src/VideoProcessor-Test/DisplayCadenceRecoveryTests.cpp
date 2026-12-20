@@ -2,6 +2,7 @@
 #include "CppUnitTest.h"
 
 #include <cmath>
+#include <string>
 #include <vprenderer/DisplayCadenceHealth.h>
 #include <vprenderer/DisplayCadenceRecovery.h>
 #include <vprenderer/DisplayVsyncClock.h>
@@ -594,6 +595,319 @@ namespace Tests
             }
         };
     public:
+        struct TransitionFeed : Feed {
+            FlipTransitionRecovery transition;
+            TransitionFeed() { i.now+=32000000; } // already past live startup
+            const char* Observe(unsigned mode, size_t depth, double callback, double lead, double total,
+                                bool marked=false, bool enabled=true, bool startup=false) {
+                i.now+=int64_t(1000000.0/i.displayHz);
+                ++i.source; ++counts.displayed; ++counts.intervals;
+                f.generation=i.output.generation; f.viewport=i.output.viewport;
+                f.epoch=i.output.epoch; f.revision=i.output.revision; f.chain=i.output.chain;
+                f.source=i.source-6; f.screen=i.now-80000; f.swapEnd=f.screen-int64_t(lead*1000);
+                f.leadMs=lead; f.totalMs=total; f.mode=mode;
+                if (marked) f.flipChange=f.screen;
+                i.depth=depth; i.callbackAgeMs=callback;
+                return transition.Observe(i,f,counts,enabled,startup);
+            }
+            void Switch(bool marked=false) {
+                Observe(4,4,67.995,80.783,152.757);
+                Assert::IsTrue(Observe(3,5,99.968,80.260,152.768,marked)!=nullptr);
+                Assert::IsTrue(transition.Active());
+            }
+            bool CanTrim(size_t queued=5, double oldest=67.45, bool reliable=true) {
+                return transition.CanRetire(i.output,i.source,i.depth,queued,oldest,i.displayHz,reliable);
+            }
+            bool High(size_t depth=5, double callback=99.38, double total=152.78, int frames=60) {
+                for (int n=0; n<frames; ++n) {
+                    Observe(3,depth,callback,47.87,total);
+                    if (CanTrim()) return true;
+                }
+                return false;
+            }
+            void Trim() {
+                transition.Repaired(i.source,i.now);
+                ++i.source;
+            }
+        };
+
+        TEST_METHOD(LateEpsonFlipRestoresReserveThenVerifiesTheRemainingSourceDelay) {
+            // Dec 17, 21:14:38: Composed -> Independent, five left, 152.78 ms.
+            // Model each retirement as one 59.94 Hz source period. Vary the
+            // post-trim phase around five periods of callback age.
+            for (bool marked : {false,true}) {
+                TransitionFeed a;
+                a.Switch(marked);
+                Assert::IsFalse(a.High(5,99.38,152.78,25));
+                Assert::IsTrue(a.High());
+                Assert::IsFalse(a.CanTrim(4) || a.CanTrim(5,62) || a.CanTrim(5,82,false));
+                a.Trim();
+                Assert::IsFalse(a.CanTrim());
+                Assert::IsFalse(a.High(4,82.704,136.10,25));
+                Assert::IsTrue(a.High(4,84.169,136.10));
+                Assert::IsFalse(a.CanTrim(4));
+                a.Trim();
+                Assert::IsFalse(a.High(4,69.91,121.736));
+                Assert::IsFalse(a.transition.Active());
+                Assert::IsTrue(a.transition.Retired()==2);
+            }
+        }
+
+        TEST_METHOD(LateFlipVerifiesEachRecoveryAndCannotLoop) {
+            for (size_t depth : {size_t(4),size_t(5)}) {
+                TransitionFeed a;
+                a.Switch(true);
+                Assert::IsTrue(a.High());
+                a.Trim();
+                Assert::IsTrue(a.High(depth,82.70,136.1));
+                a.Trim();
+                Assert::IsFalse(a.High(5,100,153.25));
+                Assert::IsFalse(a.transition.Active());
+            }
+            TransitionFeed healthy;
+            healthy.Switch();
+            Assert::IsTrue(healthy.High());
+            healthy.Trim();
+            Assert::IsFalse(healthy.High(4,69.91,121.736));
+            Assert::IsFalse(healthy.transition.Active());
+            TransitionFeed unchanged;
+            unchanged.Switch();
+            Assert::IsTrue(unchanged.High());
+            unchanged.Trim();
+            Assert::IsFalse(unchanged.High());
+            Assert::IsFalse(unchanged.transition.Active());
+            TransitionFeed mixed;
+            mixed.Switch();
+            // A single high vote cannot borrow a normal window.
+            for (int n=0;n<37;++n) mixed.Observe(3,4,69.91,47.87,132.0);
+            Assert::IsFalse(mixed.High(4,84.17,135.0,1));
+        }
+
+        TEST_METHOD(ShortPresentationLeadNeedsProvenQueuedExcessBeforeRetirement) {
+            for (double rate : {23.976,24.0,25.0,30.0,50.0,59.94,60.0}) {
+                const double p=1000.0/rate;
+                for (int backlog : {0,1,2}) {
+                    TransitionFeed a;
+                    a.i.captureHz=a.i.displayHz=rate;
+                    a.Switch();
+                    int spent=0;
+                    for (int n=0;n<int(6*rate);++n) {
+                        const int extra=backlog-spent;
+                        a.Observe(3,4+extra,(4.18+extra)*p,2.32*p,(6.66+extra)*p);
+                        if (a.CanTrim(4+extra,(3.18+extra)*p)) {
+                            a.Trim();
+                            ++spent;
+                        }
+                    }
+                    Assert::AreEqual(backlog,spent);
+                }
+                for (bool queued : {true,false}) {
+                    TransitionFeed a;
+                    a.i.captureHz=a.i.displayHz=rate;
+                    a.Switch();
+                    for (int n=0;n<int(6*rate);++n) {
+                        a.Observe(3,queued?5:4,(queued?4.95:5.18)*p,2.32*p,7.66*p);
+                        Assert::IsFalse(a.CanTrim(5,4.18*p));
+                    }
+                }
+            }
+        }
+
+        TEST_METHOD(LateFlipOnlyRetiresTheQueuedPartOfASplitDelay) {
+            // Dec 17 at 23:30:35. A period in the FIFO and another after
+            // Present. Retire one source and preserve all four successors.
+            for (int kind=0;kind<5;++kind) {
+                TransitionFeed a;
+                a.Observe(4,4,77.0,81.071,162.993);
+                a.f.independentReturn=a.i.now+16683-80000;
+                a.f.priorIndependentMs=129.576;
+                a.Observe(3,5,95.0,78.284,163.024);
+                bool verified=false;
+                int spent=0;
+                for (int n=0;n<360;++n) {
+                    const bool queued=kind!=1 && !spent;
+                    const double callback=queued && kind!=2 ? 95.0 : 79.0;
+                    const double lead=kind==3 ? 72.0 : 63.6;
+                    const double total=kind==4 ? 147.0 : (spent ? 146.32 : 163.0);
+                    auto result=a.Observe(3,queued?5:4,callback,lead,total);
+                    if (result && std::string(result)=="reserve_restored_extra_delay") verified=true;
+                    if (a.CanTrim(5,75.91)) {
+                        Assert::IsTrue(kind==0 && !spent);
+                        Assert::IsFalse(a.CanTrim(4,75.91) || a.CanTrim(5,59.09));
+                        a.Trim();
+                        ++spent;
+                    }
+                }
+                Assert::AreEqual(kind==0?1:0,spent);
+                Assert::IsTrue(verified==(kind==0));
+                Assert::IsFalse(a.transition.Active());
+            }
+        }
+
+        TEST_METHOD(LateFlipRequiresDistinctVotesButCanUseTheNextReadyHead) {
+            TransitionFeed a;
+            a.Switch();
+            Assert::IsFalse(a.High(5,99.38,152.78,12));
+            auto next=[&] {
+                ++a.i.source;
+                a.i.now+=16683;
+                a.transition.Observe(a.i,a.f,a.counts,true,false);
+            };
+            for (int n=0;n<31;++n) {
+                next();
+                Assert::IsFalse(a.CanTrim());
+            }
+            Assert::IsTrue(a.High());
+            Assert::IsFalse(a.CanTrim(4));
+            next();
+            Assert::IsTrue(a.CanTrim());
+            ++a.counts.gaps;
+            next();
+            Assert::IsFalse(a.CanTrim());
+        }
+
+        TEST_METHOD(FilmReturnUsesDisplayWaitAndPreCompositionTimingAtFourQueued) {
+            // 23:18:03 to 23:18:09. Two stall recoveries left the FIFO on
+            // target, but an extra refresh was spent inside the draw.
+            for (int kind=0;kind<5;++kind) {
+                TransitionFeed a;
+                a.i.captureHz=a.i.displayHz=24;
+                PassiveDisplayStatistics::FlipHistory history;
+                for (int n=0;n<16;++n) {
+                    a.Observe(3,4,174,117.326,296.409);
+                    history.Record(a.f,24,1000000,4);
+                }
+                a.Observe(4,4,207.9,206.353,421.390);
+                history.Record(a.f,24,1000000,0);
+                a.i.now+=730000;
+                a.i.source+=17;
+                a.Observe(3,4,208.7,124.346,338.075);
+                if (kind==2) ++a.f.revision;
+                history.Record(a.f,24,1000000,4);
+                if (kind==2) {
+                    Assert::IsTrue(!a.f.independentReturn && !a.f.priorIndependentMs);
+                    continue;
+                }
+                Assert::AreEqual(296.409,a.f.priorIndependentMs,0.001);
+                Assert::IsFalse(a.transition.Active()); // sparse mode pair missed
+                a.f.displayWaitMs=kind==1 ? 0 : 33;
+                if (kind==3) a.f.priorIndependentMs=338.0;
+                if (kind==4) a.f.priorIndependentMs=0;
+                bool ready=false;
+                for (int k=0;k<65;++k) {
+                    a.f.callbackToDequeueMs=k%2 ? 170.141 : 167.046;
+                    a.f.callbackToScreenMs=332.414;
+                    a.Observe(3,4,k%2 ? 211.142 : 208.007,k%2 ? 124.346 : 121.254,338.075);
+                    if (a.CanTrim(5,169.10,a.transition.ConfirmedDrawWait(a.i.source))) {
+                        ready=true;
+                        break;
+                    }
+                }
+                Assert::IsTrue(ready==(kind==0));
+                if (ready) {
+                    a.Trim();
+                    for (int k=0;k<45;++k) {
+                        a.Observe(3,4,174,117.326,296.409);
+                        Assert::IsFalse(a.CanTrim(5,170.0));
+                    }
+                    Assert::IsTrue(a.transition.Retired()==1 && !a.transition.Active());
+                }
+            }
+        }
+
+        TEST_METHOD(FilmReturnDoesNotSpendAnotherSourceOnResidualDrawTime) {
+            TransitionFeed a;
+            a.i.captureHz=a.i.displayHz=24;
+            a.Observe(4,4,208,206.395,417.703);
+            a.f.independentReturn=a.i.now+41666-80000;
+            a.f.priorIndependentMs=292.629;
+            a.Observe(3,4,249,120.875,376.039);
+            a.f.displayWaitMs=32.8;
+            bool verified=false;
+            for (int n=0;n<144;++n) {
+                const bool repaired=a.transition.Retired()!=0;
+                a.f.callbackToDequeueMs=repaired?167.1:208.8;
+                auto result=a.Observe(3,4,repaired?207.0:248.7,120.9,repaired?334.4:376.04);
+                if (result && std::string(result)=="reserve_restored_extra_delay") verified=true;
+                if (a.CanTrim(5,167.9,a.transition.ConfirmedDrawWait(a.i.source))) {
+                    Assert::IsFalse(repaired);
+                    a.Trim();
+                }
+            }
+            Assert::IsTrue(verified && !a.transition.Active() && a.transition.Retired()==1);
+        }
+
+        TEST_METHOD(FilmReturnRetainsShortLeadWithoutStartupCallbackFields) {
+            // 23:26:04, 23:26:05 and 23:26:08, VP_24. Both direct
+            // measurements were outside the absolute startup band.
+            for (int kind=0;kind<4;++kind) {
+                TransitionFeed a;
+                a.i.captureHz=a.i.displayHz=24;
+                PassiveDisplayStatistics::FlipHistory history;
+                for (int n=0;n<16;++n) {
+                    a.Observe(3,4,180,90.499,269.968);
+                    history.Record(a.f,24,1000000,kind==1 ? 0 : 4);
+                }
+                a.Observe(4,4,181.7,207.561,394.972);
+                history.Record(a.f,24,1000000,0);
+                a.i.now+=730000;
+                a.i.source+=17;
+                a.Observe(3,4,226.47,124.235,353.355);
+                history.Record(a.f,24,1000000,4);
+                Assert::AreEqual(kind==1 ? 0.0 : 269.968,a.f.priorIndependentMs,0.001);
+                bool ready=false;
+                for (int n=0;n<60;++n) {
+                    a.f.displayWaitMs=kind==2 ? 0.0 : 34.833;
+                    a.Observe(3,4,kind==3 ? 173.0 : 226.47,121.144,353.368);
+                    if (a.CanTrim(5,184.5,a.transition.ConfirmedDrawWait(a.i.source))) {
+                        ready=true;
+                        break;
+                    }
+                }
+                Assert::IsTrue(ready==(kind==0));
+            }
+        }
+
+        TEST_METHOD(LateFlipNeedsActualChangeFreshDisplayAndIndependentCallbackEvidence) {
+            TransitionFeed steady;
+            Assert::IsFalse(steady.High());
+            TransitionFeed reset;
+            reset.Observe(4,4,68,80,153);
+            ++reset.counts.cutoff;
+            Assert::IsFalse(reset.High());
+            TransitionFeed disabled;
+            disabled.Observe(4,4,68,80,153);
+            disabled.Observe(3,5,100,47,153,false,false);
+            Assert::IsFalse(disabled.High());
+            TransitionFeed startup;
+            startup.Observe(3,5,100,47,153,true,true,true);
+            Assert::IsFalse(startup.High());
+            for (int k=0;k<9;++k) {
+                TransitionFeed a;
+                a.Switch();
+                if (k==0) ++a.i.output.epoch;
+                if (k==1) ++a.counts.gaps;
+                if (k==2) ++a.i.source;
+                if (k==3) a.counts.fresh=false;
+                if (k==4) a.i.captureHz=a.i.displayHz=60;
+                if (k==5) a.i.now+=6000000;
+                if (k==6) ++a.counts.held;
+                if (k==7) ++a.i.output.monitor;
+                if (k==8) ++a.counts.cutoff;
+                Assert::IsFalse(a.High());
+            }
+            TransitionFeed low;
+            low.Switch();
+            Assert::IsFalse(low.High(5,69,153));
+            Assert::IsFalse(low.High(4,85,121.736));
+            TransitionFeed composed;
+            composed.Switch();
+            for (int n=0;n<60;++n) {
+                composed.Observe(4,5,100,80,153);
+                Assert::IsFalse(composed.CanTrim());
+            }
+        }
+
         TEST_METHOD(ExtraRefreshAndVerificationScaleWithTheMatchedPeriod) {
             for (double hz : {10.0, 23.976, 24.0, 25.0, 29.97, 30.0, 47.952, 48.0, 50.0,
                               59.94, 60.0, 72.0, 100.0, 119.88, 120.0, 144.0, 240.0}) {
@@ -704,6 +1018,71 @@ namespace Tests
             c=b;
             Assert::IsTrue(b.InputSignalGeneration()==51 && c.InputSignalGeneration()==51);
         }
+        TEST_METHOD(SettledQueueRechecksAfterWarmupWithoutReplayingHistoricHolds)
+        {
+            using Check=Policy::SettledQueue;
+            using R=Check::Result;
+            for (int test=0;test<12;++test) {
+                Check v;
+                Policy::Submission i{{1,3,7,0,44,33,3},310,5000000,1000000,23.976,23.976,3,3,true};
+                Policy::Delay f{};
+                f.generation=1; f.epoch=3; f.revision=7; f.chain=44; f.source=300;
+                f.screen=4800000; f.phaseSince=f.stableSince=f.offTargetSince=3200000;
+                f.mode=3; f.reserve=3; f.leadMs=128;
+                f.totalMs=test==0?272.392:271.068;
+                f.callbackToScreenMs=f.totalMs-5.7; f.callbackToDequeueMs=125.45;
+                DisplayCountersV1 c{}; c.fresh=true; c.cutoff=2800000; c.held=test?1:0;
+                if(test==2) f.mode=4;
+                if(test==3) ++f.chain;
+                if(test==4) f.phaseSince=4200000;
+                if(test==5) --i.depth;
+                if(test==6) c.error=1;
+                if(test==7) f.offTargetSince=0;
+                if(test==8) {f.totalMs-=41.708; f.callbackToScreenMs-=41.708;}
+                if(test>=10) {
+                    i.displayHz=i.captureHz=59.941;
+                    i.depth=i.output.reserve=f.reserve=4;
+                    f.totalMs=132.835; f.callbackToScreenMs=128.553;
+                    f.callbackToDequeueMs=test==10?78.681:83.5;
+                    f.leadMs=48.486;
+                }
+                const auto d=v.Observe(c.cutoff,i,f,c,0);
+                if((test>=2 && test<=8) || test==11) {
+                    Assert::IsTrue(d==(test==8?R::Keep:R::Waiting) && !v.Ready(i.source));
+                    continue;
+                }
+                Assert::IsTrue(d==R::Advance && v.Ready(i.source));
+                v.Advanced(i.now);
+                Assert::IsFalse(v.Ready(i.source));
+                f.source+=48; i.source+=48; i.now+=2000000; f.screen+=2000000;
+                f.stableSince=5200000;
+                if(test!=9){f.totalMs-=1000/i.displayHz; f.callbackToScreenMs-=1000/i.displayHz;}
+                Assert::IsTrue(v.Observe(c.cutoff,i,f,c,0)==(test==9?R::Unverified:R::Verified));
+                Assert::IsTrue(v.Watching(c.cutoff,i.now));
+                Assert::IsTrue(v.Attempts()==1);
+                if (test==9) {
+                    for(unsigned n=2;n<=4;++n) {
+                        i.now+=2000000; f.screen+=2000000; i.source+=48; f.source+=48;
+                        f.offTargetSince=f.stableSince=f.screen-1500000;
+                        const auto next=v.Observe(c.cutoff,i,f,c,0);
+                        if(n==4) { Assert::IsTrue(next==R::Limit); break; }
+                        Assert::IsTrue(next==R::Advance);
+                        v.Advanced(i.now);
+                        ++i.source; ++f.source;
+                        Assert::IsTrue(v.Observe(c.cutoff,i,f,c,0)==R::Waiting);
+                        i.now+=2000000; f.screen+=2000000; i.source+=48; f.source+=48;
+                        f.stableSince=f.screen-1500000;
+                        Assert::IsTrue(v.Observe(c.cutoff,i,f,c,0)==R::Unverified);
+                    }
+                    Assert::IsTrue(v.Attempts()==3);
+                } else {
+                    i.now+=10000000; f.screen+=10000000; i.source+=240; f.source+=240;
+                    Assert::IsTrue(v.Observe(c.cutoff,i,f,c,0)==R::Stable);
+                }
+                Assert::IsFalse(v.Watching(c.cutoff,i.now));
+                Assert::IsTrue(v.Watching(i.now,i.now));
+            }
+        }
         TEST_METHOD(EarlySignalReserveHandlesStartAndSameFormatReacquireWithoutScene)
         {
             for (double hz : {23.976,24.0,25.0,29.97,30.0,48.0,50.0,59.94,60.0,120.0}) {
@@ -727,6 +1106,24 @@ namespace Tests
                     Assert::IsFalse(s.Active(signal,now+3600000,1000000,true));
                     Assert::IsFalse(s.Active(signal-1,now+3700000,1000000,true));
                 }
+            }
+        }
+        TEST_METHOD(QueueDelayChecksAreIndependentAcrossSignalsAndPresentationChanges)
+        {
+            for (bool startup : {false,true}) for (bool presentation : {false,true}) {
+                Feed a;
+                Policy::EarlyReserve s;
+                const auto o = a.i.output;
+                s.Surface(o,2560,1440,1000,1000,presentation);
+                Assert::IsTrue(s.Active(1,1000,1000,startup) == startup);
+                Assert::IsFalse(s.Active(1,6200,1000,startup));
+                s.Surface(o,3840,2160,7000,1000,presentation);
+                Assert::IsTrue(s.Active(1,7100,1000,startup) == presentation);
+                Assert::IsFalse(s.Active(1,8100,1000,startup));
+                s.Flip(9000,1000,presentation);
+                Assert::IsTrue(s.Active(1,9100,1000,startup) == presentation);
+                Assert::IsTrue(s.Active(2,9200,1000,startup) == startup);
+                Assert::IsTrue(s.Active(2,9300,1000,startup) == startup);
             }
         }
         TEST_METHOD(SurfaceAndFlipTransitionsOpenOneShortCheckWithoutSceneOrQueueReset)
@@ -894,6 +1291,112 @@ namespace Tests
                 Assert::IsTrue(a.Step()==Result::Waiting);
             }
         }
+        TEST_METHOD(EpsonLateCapturePhaseDoesNotBecomeAQueueCorrection) {
+            for (double hz : {24000.0/1001, 24.0, 25.0, 29.97, 30.0, 50.0, 59.94, 60.0}) {
+                Feed a;
+                a.i.captureHz=a.i.displayHz=hz;
+                const auto scale=(24000.0/1001)/hz;
+                const double p=1000.0/hz;
+                const size_t reserve=hz==50.0 ? 9 : 4;
+                const double shift=(reserve-4)*p;
+                a.i.depth=a.i.output.reserve=a.f.reserve=reserve;
+                a.f.stableSince=a.counts.cutoff;
+                a.f.callbackToDequeueMs=168.5*scale+shift;
+                a.f.callbackToScreenMs=329.8*scale+shift;
+                a.i.callbackAgeMs=209.5*scale+shift;
+                Assert::IsTrue(a.Run(55,120.289*scale,335.278*scale+shift)==Result::Normal);
+                Assert::IsFalse(a.policy.SourcePending() || a.policy.Pending());
+                Assert::IsTrue(a.policy.AllowsLearning(a.counts.cutoff,a.f,hz,reserve));
+                // A later extra frame must not inherit the original decision.
+                a.f.totalMs+=p;
+                a.f.callbackToScreenMs+=p;
+                Assert::IsFalse(a.policy.AllowsLearning(a.counts.cutoff,a.f,hz,reserve));
+            }
+        }
+        TEST_METHOD(LatePhaseRequiresAlignedDirectCallbackAndDequeueEvidence) {
+            for (int kind=0;kind<10;++kind) {
+                Feed a;
+                a.i.captureHz=a.i.displayHz=24000.0/1001;
+                a.f.reserve=4; a.f.stableSince=a.counts.cutoff;
+                a.f.callbackToDequeueMs=168.5;
+                a.f.callbackToScreenMs=329.8;
+                a.i.callbackAgeMs=209.5;
+                switch (kind) {
+                case 0: a.f.callbackToScreenMs=0; break;
+                case 1: a.f.callbackToScreenMs=334.0; break; // callback itself over budget
+                case 2: a.f.callbackToDequeueMs=179.0; break; // late before draw
+                case 3: a.f.callbackToScreenMs=310; break; // implausible delivery gap
+                case 4: a.f.callbackToScreenMs=336; break;
+                case 5: a.f.reserve=5; break;
+                case 6: a.f.needsReprime=true; break;
+                case 7: a.f.stableSince=0; break;
+                case 8: a.f.callbackToDequeueMs=165.0; break; // draw longer than one period
+                case 9: a.f.callbackToDequeueMs=NAN; break;
+                }
+                Assert::IsTrue(a.Run(180,120.289,335.278)==Result::Inconclusive);
+                Assert::IsFalse(a.policy.Pending() || a.policy.SourcePending() ||
+                    a.policy.AllowsLearning(a.counts.cutoff,a.f,a.i.displayHz,4));
+            }
+        }
+        TEST_METHOD(RealSurplusCannotUseTheLatePhaseException) {
+            for (bool windows : {true,false}) {
+                Feed a;
+                a.i.captureHz=a.i.displayHz=24000.0/1001;
+                a.f.reserve=4; a.f.stableSince=a.counts.cutoff;
+                a.f.callbackToDequeueMs=windows ? 167.0 : 179.0;
+                a.f.callbackToScreenMs=340.9;
+                a.i.callbackAgeMs=windows ? 178.5 : 220.1;
+                auto result=a.Run(55,windows ? 162.5 : 121.0,346.43);
+                Assert::IsTrue(result==(windows ? Result::CheckSpare : Result::CheckSource));
+                Assert::IsFalse(a.policy.AllowsLearning(a.counts.cutoff,a.f,a.i.displayHz,4));
+            }
+        }
+
+        TEST_METHOD(StartupExtraSourceWithNormalFlipLeadNeedsTwoClocksAndVerification) {
+            for (double hz : {24000.0/1001, 24.0, 30.0, 50.0, 59.94}) {
+                Feed a;
+                a.i.captureHz=a.i.displayHz=hz;
+                const double p=1000.0/hz;
+                a.i.callbackAgeMs=5.25*p;
+                Assert::IsTrue(a.Run(55,2.90*p,8.31*p)==Result::CheckSource);
+                Assert::IsTrue(a.policy.SourcePending() && !a.policy.Pending());
+                const auto ticket=a.counts.cutoff;
+                Assert::IsFalse(a.policy.AllowsLearning(ticket,a.f,hz,4));
+                auto ready=[&](size_t depth,double age) {
+                    return a.policy.CanAdvanceSource(ticket,a.i.output,a.i.source,depth,age*p,hz);
+                };
+                Assert::IsTrue(ready(5,4.25));
+                Assert::IsFalse(ready(4,4.25) || ready(6,4.25) || ready(5,3.9) || ready(5,5.1));
+                Assert::IsFalse(a.policy.CanAdvanceSource(ticket+1,a.i.output,a.i.source,5,4.25*p,hz));
+                Assert::IsFalse(a.policy.CanAdvanceSource(ticket,a.i.output,a.i.source+1,5,4.25*p,hz));
+                Assert::IsFalse(a.policy.CanAdvanceSource(ticket,a.i.output,a.i.source,5,4.25*p,hz*2));
+                a.policy.CheckedSource(true,a.i.now+1000);
+                Assert::IsFalse(ready(5,4.25));
+                ++a.i.source;
+                a.i.callbackAgeMs=4.25*p;
+                Assert::IsTrue(a.Run(55,2.90*p,7.31*p)==Result::Verified);
+                Assert::IsTrue(a.policy.AllowsLearning(ticket,a.f,hz,4));
+            }
+        }
+        TEST_METHOD(StartupAmbiguousAgeCannotRetireOrBecomeSceneTarget) {
+            Feed a;
+            a.i.captureHz=a.i.displayHz=23.976;
+            a.i.callbackAgeMs=177;
+            Assert::IsTrue(a.Run(180,121,347)==Result::Inconclusive);
+            Assert::IsFalse(a.policy.SourcePending());
+            Assert::IsFalse(a.policy.AllowsLearning(a.counts.cutoff,a.f,23.976,4));
+            for (bool advanced : {true,false}) {
+                Feed b;
+                b.i.captureHz=b.i.displayHz=23.976;
+                b.i.callbackAgeMs=219;
+                Assert::IsTrue(b.Run(55,121,347)==Result::CheckSource);
+                b.policy.CheckedSource(advanced,b.i.now+1000);
+                if (advanced) Assert::IsTrue(b.Run(55,121,347)==Result::StillHigh);
+                Assert::IsFalse(b.policy.SourcePending() || b.policy.Active(b.counts.cutoff));
+                Assert::IsFalse(b.policy.AllowsLearning(b.counts.cutoff,b.f,23.976,4));
+            }
+        }
+
         TEST_METHOD(EpsonSourceSurplusMustClearBeforeOnePresentationAttempt) {
             Feed a;
             a.i.depth=5;

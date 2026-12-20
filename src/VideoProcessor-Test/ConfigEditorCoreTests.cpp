@@ -146,23 +146,62 @@ namespace VideoProcessorTest
                 Assert::IsFalse(ConfigEditorCore::ValidateCandidate(document,error));
             }
             document.SetKnown("general","presentation_queue_depth","4");
+            for(const auto* invalid:{"0","9","-1","1.5","broken"}) {
+                document.SetKnown("queue.Normal","presentation_queue_depth",invalid);
+                Assert::IsFalse(ConfigEditorCore::ValidateCandidate(document,error));
+            }
+            for(int depth=1;depth<=8;++depth) {
+                document.SetKnown("queue.Normal","presentation_queue_depth",std::to_string(depth));
+                Assert::IsTrue(ConfigEditorCore::ValidateCandidate(document,error),error.c_str());
+            }
+            for (const auto* invalid : {"-1","2001","240.5","auto","999999999999999"}) {
+                document.SetKnown("queue.Normal","expected_delay_ms",invalid);
+                Assert::IsFalse(ConfigEditorCore::ValidateCandidate(document,error));
+            }
+            for (const auto* valid : {"0","1","2000","225"}) {
+                document.SetKnown("queue.Normal","expected_delay_ms",valid);
+                Assert::IsTrue(ConfigEditorCore::ValidateCandidate(document,error),error.c_str());
+            }
             document.SetKnown("general","optimize_startup_delay","invalid");
             Assert::IsFalse(ConfigEditorCore::ValidateCandidate(document,error));
             document.SetKnown("general","optimize_startup_delay","false");
+            for (const char* key : {"optimize_startup_delay","correct_presentation_delay"}) {
+                document.SetKnown("queue.Normal",key,"unknown");
+                Assert::IsFalse(ConfigEditorCore::ValidateCandidate(document,error));
+                document.SetKnown("queue.Normal",key,"true");
+                using ConfigurationApplyPolicy::Action;
+                Assert::AreEqual(int(Action::RestartRenderer),int(ConfigurationApplyPolicy::ClassifyChange({"queue.Normal",key},false)));
+                Assert::AreEqual(int(Action::SaveOnly),int(ConfigurationApplyPolicy::ClassifyChange({"queue.Normal",key},true)));
+            }
+            document.SetKnown("output_display.Default","monitor","auto");
+            document.SetKnown("output_display.Default","fullscreen_presentation","invalid");
+            Assert::IsFalse(ConfigEditorCore::ValidateCandidate(document,error));
+            document.SetKnown("output_display.Default","fullscreen_presentation","windows_managed");
             Assert::IsTrue(ConfigEditorCore::ValidateCandidate(document,error),error.c_str());
             ConfigEditorCore::SaveResult saved;
             Assert::IsTrue(ConfigEditorCore::SaveSafely(document,saved,error),error.c_str());
             ConfigEditorCore::ConfigDocument reopened;
             Assert::IsTrue(reopened.Load(path,error),error.c_str());
             Assert::AreEqual(std::string("4"),reopened.Get("general","presentation_queue_depth"));
+            Assert::AreEqual(std::string("8"),reopened.Get("queue.Normal","presentation_queue_depth"));
+            Assert::AreEqual(std::string("225"),reopened.Get("queue.Normal","expected_delay_ms"));
             Assert::AreEqual(std::string("3"),reopened.Get("queue.Normal","target_frames"));
             Assert::IsTrue(ReadBytes(path).find("# presentation comment")!=std::string::npos);
             using ConfigurationApplyPolicy::Action;
             Assert::AreEqual(std::string("false"),reopened.Get("general","optimize_startup_delay"));
+            Assert::AreEqual(std::string("true"),reopened.Get("queue.Normal","optimize_startup_delay"));
+            Assert::AreEqual(std::string("true"),reopened.Get("queue.Normal","correct_presentation_delay"));
+            Assert::AreEqual(std::string("windows_managed"),reopened.Get("output_display.Default","fullscreen_presentation"));
             Assert::AreEqual(int(Action::RestartRenderer),int(ConfigurationApplyPolicy::ClassifyChange({"general","optimize_startup_delay"},false)));
             Assert::AreEqual(int(Action::SaveOnly),int(ConfigurationApplyPolicy::ClassifyChange({"general","optimize_startup_delay"},true)));
             Assert::AreEqual(int(Action::RestartRenderer),int(ConfigurationApplyPolicy::ClassifyChange({"general","presentation_queue_depth"},false)));
             Assert::AreEqual(int(Action::SaveOnly),int(ConfigurationApplyPolicy::ClassifyChange({"general","presentation_queue_depth"},true)));
+            for(const char* section : {"queue","queue.Fast","profiles.queue.Normal"}) {
+                Assert::AreEqual(int(Action::RestartRenderer),int(ConfigurationApplyPolicy::ClassifyChange({section,"presentation_queue_depth"},false)));
+                Assert::AreEqual(int(Action::SaveOnly),int(ConfigurationApplyPolicy::ClassifyChange({section,"presentation_queue_depth"},true)));
+                Assert::AreEqual(int(Action::RestartRenderer),int(ConfigurationApplyPolicy::ClassifyChange({section,"expected_delay_ms"},false)));
+                Assert::AreEqual(int(Action::SaveOnly),int(ConfigurationApplyPolicy::ClassifyChange({section,"expected_delay_ms"},true)));
+            }
             DeleteFileW(path.c_str());
         }
         TEST_METHOD(OutputDisplayProfilesRoundTripAndRejectInvalidAdvancedModes)

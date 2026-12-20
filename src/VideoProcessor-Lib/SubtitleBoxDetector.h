@@ -119,7 +119,7 @@ enum class SubtitleScriptHint : int
 class SubtitleBoxDetector
 {
 public:
-    SubtitleBoxDetector();
+    SubtitleBoxDetector() = default;
     // Diagnostic counters are independent of detection state and survive Reset.
     // Analyze elapsed includes nested Detect elapsed; these are wall durations.
     struct Diagnostics {
@@ -127,6 +127,7 @@ public:
         double analyzeElapsedMs=0,analyzePeakMs=0,detectElapsedMs=0,detectPeakMs=0;
         uint64_t overlapPasses=0,widenedPasses=0,finiteCardReuses=0;
         uint64_t topologyReuseHits=0,topologyReuseMisses=0,topologyComparedCells=0,topologyBudgetSkips=0;
+        uint64_t verifiedMaskHits=0,verifiedLayoutHits=0;
         double overlapElapsedMs=0,overlapPeakMs=0,widenedElapsedMs=0,widenedPeakMs=0;
     };
     Diagnostics TakeDiagnostics() {auto out=m_diagnostics;m_diagnostics={};return out;}
@@ -150,6 +151,7 @@ public:
         uint64_t domain, uint64_t renderer, uint64_t viewport, uint64_t policy,
         uint64_t continuity, uint64_t sequence, uint64_t sourceFrame,
         uint64_t timestamp, unsigned analysisStride, bool discontinuity);
+    void SetVerifiedReuseForTesting(bool enabled) {m_verifiedReuse=enabled;InvalidateTopology();}
     void SetTopologyReuseEnabledForTesting(bool enabled) {
         m_topologyEnabled=enabled; InvalidateTopology(); m_topologyContext={};
     }
@@ -178,7 +180,12 @@ private:
     struct TopologyComponent {
         int origin=0; SubtitleBoxRect bounds; size_t offset=0, count=0;
     };
+    struct RowLayout;
+    static constexpr size_t MaxComponents=768;
     struct TopologyPass {
+        bool accepted=false,positive=false;
+        uint64_t generation=0;
+        std::shared_ptr<const RowLayout> layout;
         bool valid=false, discarded=false;
         int w=0,h=0,step=0,top=0,bottom=0,topEnd=0,bottomStart=0,nearBar=0;
         int pictureTop=0,pictureBottom=0; uint64_t sourceSequence=0;
@@ -208,6 +215,13 @@ private:
         bool hasTextCore = true;
         bool actualBarInk = false;
     };
+    struct RowLayout {
+        std::vector<Line> inputs,lines;
+        std::array<uint16_t,MaxComponents+1> owners{};
+        int glyphHeight=0;
+        bool sparse=false;
+    };
+    bool m_verifiedReuse=true;
     bool Detect(const AnalysisLumaSource& source, int pictureTop, int pictureBottom,
         SubtitleBoxRect& box, int& lines, std::array<uint64_t, 16>& signature, int nearBarDistance, const SubtitleBoxRect* discardedCard, bool acceptedPictureBounds);
     SubtitleBoxRect m_discardedCard;

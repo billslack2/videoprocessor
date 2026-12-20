@@ -15,7 +15,7 @@ public:
     void Submit(const PassiveDisplayStatistics::OutputIntent& intent) noexcept;
     // UI boundary only. The observer worker owns all helper lifecycle work.
     void SetPreviewSuspended(bool suspended) noexcept;
-    DisplayCountersV2 Snapshot(bool reset, PresentationHeadroomV2* headroom = nullptr) const;
+    DisplayCountersV2 Snapshot(bool reset, PresentationHeadroomV4* headroom = nullptr) const;
     PassiveDisplayStatistics::DisplayDelay LatestDelay() const;
     bool TrySample(PassiveDisplayStatistics::DisplayDelay&, DisplayCountersV1&, int64_t&) const;
 private:

@@ -74,8 +74,7 @@ Require ($receiptPaths -contains 'vprenderer-beta/VideoProcessorVPRendererBeta.d
     'The installer receipt omits the 388 plugin.'
 Require ($receiptPaths -contains 'VideoProcessorOutputProbe.exe' -and $destinations -contains 'VideoProcessorOutputProbe.exe') `
     'The installer and portable payload must contain the matching root output probe.'
-foreach ($relative in @('tools/stage_vp0240_ar_trial.ps1',
-        'tools/stage_vp0240_backed_trial.ps1')) {
+foreach ($relative in @('tools/stage_vp0240_ar_trial.ps1')) {
     $stager = Read-RepoText $relative
     Require ($stager -notmatch "vprenderer\\VideoProcessorVPRenderer\.dll|vprenderer\s*=\s*libplacebo") `
         "$relative still stages the retired renderer family."

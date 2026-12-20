@@ -102,9 +102,13 @@ struct StatsData : OsdCounters
 {
     bool hasPlaybackCounters = false;
     DisplayCountersV2 displayCounters;
-    PresentationHeadroomV2 headroom;
+    PresentationHeadroomV4 headroom;
     uint32_t observedPresentMode = 0;
+    uint32_t lastObservedPresentMode = 0;
+    CString lastObservedDrift, lastObservedCorrection;
+    static const wchar_t* PresentModeName(uint32_t mode);
     const wchar_t* ObservedPresentName() const;
+    void FormatClockRows(CString& drift, CString& correction) const;
     void SetObservedPresentMode(const ObservedVideoDelayV1& sample)
     {
         // The observer can reset or cross a mode boundary between UI reads.
@@ -112,6 +116,27 @@ struct StatsData : OsdCounters
             sample.counts.fresh && !sample.counts.error && sample.counts.cutoff &&
             sample.counts.cutoff == displayCounters.cutoff && sample.counts.gaps == displayCounters.gaps
             ? sample.mode : 0;
+    }
+    // Display-only. Never infer phase from a queue estimate or a reference
+    // that predates the current observer cutoff.
+    double observedHz = 0, observedDriftMs = 0, projectedDifferenceHz = 0;
+    void SetObservedPresentation(const ObservedPresentationV2& sample, double projectionHz)
+    {
+        SetObservedPresentMode(sample);
+        observedHz = observedDriftMs = projectedDifferenceHz = 0;
+        if (!observedPresentMode || !DisplayEventsUnchanged(sample.counts, displayCounters) ||
+            !(sample.totalMs > 0 && sample.totalMs < 2000)) return;
+        if (sample.presentMs > 0 && sample.presentMs <= sample.totalMs) {
+            presentationTargetTimingKnown = true;
+            presentationTargetTimingEstimated = false;
+            captureToPresentationTargetMs = sample.totalMs;
+            presentationTargetLeadMs = sample.presentMs;
+        }
+        if (observedPresentMode != 3 || !(sample.hz >= 10 && sample.hz <= 500)) return;
+        projectedDifferenceHz = projectionHz;
+        if (!(sample.referenceMs > 0 && sample.referenceMs < 2000)) return;
+        observedHz = sample.hz;
+        observedDriftMs = sample.totalMs - sample.referenceMs;
     }
     OutputBreakdown OutputByCause() const {
         return SplitOutput(queueDroppedFrames, repeatPresents, sceneDetectCorrectionDrops,

@@ -24,7 +24,7 @@ struct AnalysisDiagnosticRecordV1;
 
 #include <array>
 #include <atomic>
-#include <condition_variable>
+#include <vprenderer/FrameQueueSignal.h>
 #include <deque>
 #include <memory>
 #include <map>
@@ -143,10 +143,11 @@ public:
 	bool GetRenderLoad(RendererRenderLoad& load) const override;
 	// Reached through the plugin's HDR status export, not IRenderer.
 	bool GetPlaybackCounters(PlaybackCountersV1& counts) const;
-	bool GetObservedVideoDelay(ObservedVideoDelayV1& delay, bool allowPendingMode = false) const;
+	bool GetObservedVideoDelay(ObservedVideoDelayV1& delay, bool allowPendingMode = false,
+        ObservedPresentationV2* presentation = nullptr) const;
 	bool QueryFullscreenQueue(double& totalMs, bool& reprime) const;
 	bool GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart = false,
-        PresentationHeadroomV2* headroom = nullptr) const;
+        PresentationHeadroomV4* headroom = nullptr) const;
 	bool GetEstimatedPresentationDelay(double& leadMs, double& totalMs) const;
 	bool GetHdrStatus(RendererHdrStatus& status) const;
 	void SetRenderLoadDisplayRefreshRate(double refreshRateHz) override;
@@ -234,6 +235,8 @@ private:
 	void RenderLoop();
     struct TransferSnapshot;
     bool PlanarTransferEligible() const;
+    void TryEarlyHdr(std::unique_lock<std::mutex>& queue, double& elapsedMs,
+        double& cpuMs, double& idleMs, int64_t waitStart);
     void SnapshotPlanarTransferLocked(TransferSnapshot& snapshot);
     bool AdvancePlanarTransfer(TransferSnapshot& snapshot, bool afterSlot);
     struct CaptureHandoff {
@@ -246,11 +249,13 @@ private:
     bool WaitForDisplaySlot(std::unique_lock<std::mutex>& renderGuard, uint64_t sourceGeneration,
         CaptureHandoff* handoff = nullptr, TransferSnapshot* retry = nullptr);
 	void ConversionLoop();
+	size_t ConversionWindowLocked() const;
 	bool HasConversionWorkLocked() const;
 	std::shared_ptr<QueuedFrame::ConvertedPayload> AcquireConversionPayload();
 	void StopInternal(const std::function<void()>& drainAfterGraphStop);
-    void PrimeSubtitleMeasurements(const std::vector<QueuedFrame>& frames,
-        uint64_t policyGeneration, uint64_t continuityGeneration);
+    template<class Frames>
+    void PrimeSubtitleMeasurements(const Frames& frames,
+        uint64_t policyGeneration, uint64_t continuityGeneration, bool reconstructionOnly=false);
     void PrimePictureProofMeasurements(const std::vector<QueuedFrame>& frames,
         uint64_t policyGeneration, uint64_t continuityGeneration);
     void PrimeActivePictureMeasurements(const std::vector<QueuedFrame>& frames,
@@ -264,7 +269,9 @@ private:
 		uint64_t lookaheadPolicyGeneration,
 		uint64_t continuityGeneration, int64_t deadlineQpc, bool repeatSurplus);
 	void ClearQueue(const char* reason = "queue clear");
-	void BeginQueueGeneration(const char* reason, bool clearStopRequest = false);
+	void BeginQueueGeneration(const char* reason, bool clearStopRequest = false, bool liveReset = false);
+    bool RefillReadyLocked() const;
+    void WaitForRefillLocked(std::unique_lock<std::mutex>& lock);
 	void ClearQueueLocked(const char* reason);
 	size_t PrefillTargetLocked() const;
 	size_t QueueAdmissionDepthLocked(bool* freshStart = nullptr) const;
@@ -306,7 +313,7 @@ private:
 	mutable uint64_t m_lastReportedShaderStatusSerial = 0;
 
 	mutable std::mutex m_queueMutex;
-	std::condition_variable m_queueChanged;
+	FrameQueueSignal m_queueChanged;
 	std::deque<QueuedFrame> m_frameQueue;
 	ActivePictureDecisionTimeline m_activePictureTimeline;
 	size_t m_frameQueueDesiredDepth = 1;

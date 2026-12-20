@@ -132,7 +132,7 @@ public:
         if (wake) { CloseHandle(wake); wake=nullptr; }
         if (mapped) Unmap();
         state.store(State::Idle);
-        pending={}; resident={};
+        pending={}; resident={}; parked=nullptr; prepared={}; preparedJob={};
         declined={}; cursor=0; stats={}; job={}; issued={};
         for (auto& p : pool) for (auto& t : p.plane) t.Reset();
         for (auto& t : output) t.Reset();
@@ -149,7 +149,7 @@ public:
     // Readiness does not issue a copy or change the resident planes. A scene
     // decision may still be cancelled before the renderer spends its credit.
     bool Ready(const Source& src) const {
-        return Resident(src) || (pending.Same(src) &&
+        return Resident(src) || prepared.Same(src) || (pending.Same(src) &&
             state.load(std::memory_order_acquire)==State::Ready);
     }
 
@@ -184,6 +184,27 @@ public:
             next.sequence!=head.sequence+1 || !pending.Same(head) || !Issue(head)) return false;
         ++stats.beforeSlot;
         if (TryOffer(next,"ahead")!=OfferResult::Submitted) return false;
+        ++stats.aheadOffers;
+        return true;
+    }
+
+    // At matched rates the pacing wait can occur inside the current draw,
+    // leaving no slot wait to prepare a possible cut replacement. Preserve
+    // the completed next source in its existing staging pair and offer the
+    // following source to the same worker. No GPU copy until Issue selects
+    // that exact payload. A busy pool just uses the normal next-frame path.
+    bool PrepareCut(const Source& next, const Source& following) {
+        if (parked || !resident.owner || !next.sequence || !following.sequence ||
+            resident.generation!=next.generation || next.generation!=following.generation ||
+            resident.sequence+1!=next.sequence || next.sequence+1!=following.sequence ||
+            !following.owner || !pending.Same(next) ||
+            state.load(std::memory_order_acquire)!=State::Ready) return false;
+        parked=mapped;
+        preparedJob=job;
+        Unmap();
+        prepared=std::move(pending);
+        state.store(State::Idle,std::memory_order_release);
+        if (TryOffer(following,"cut")!=OfferResult::Submitted) return false;
         ++stats.aheadOffers;
         return true;
     }
@@ -261,6 +282,7 @@ private:
         const size_t first=cursor;
         const HRESULT result=MapAvailable(cursor,[&](size_t index) {
             auto& pair=pool[index];
+            if (&pair==parked) return DXGI_ERROR_WAS_STILL_DRAWING;
             for (int i=0; i<2; ++i) {
                 const HRESULT hr=context->Map(pair.plane[i].Get(),0,D3D11_MAP_WRITE,
                     D3D11_MAP_FLAG_DO_NOT_WAIT,&pair.mapped[i]);
@@ -302,17 +324,27 @@ public:
     // source's draw. No query, Flush or GPU fence is needed for consumption.
     bool Issue(const Source& src) {
         if (Resident(src)) return true;
-        if (state.load(std::memory_order_acquire)!=State::Ready || !pending.Same(src)) return false;
-        issued=job;
+        Pair* pair=parked;
+        if (pair && prepared.Same(src)) {
+            issued=preparedJob;
+            resident=std::move(prepared);
+            parked=nullptr;
+        } else {
+            // A skipped or replaced head cannot lend readiness to a new owner.
+            parked=nullptr;
+            prepared={};
+            if (state.load(std::memory_order_acquire)!=State::Ready || !pending.Same(src)) return false;
+            issued=job;
+            pair=mapped;
+            Unmap();
+            resident=std::move(pending);
+            state.store(State::Idle,std::memory_order_release);
+        }
         issued.issue=DxgiFlipQueue::Now();
         const double wait=DxgiFlipQueue::Ms(issued.issue-issued.ready);
         if (wait>stats.waitPeakMs) stats.waitPeakMs=wait;
-        Pair* pair=mapped;
-        Unmap();
         for (int i=0; i<2; ++i) context->CopyResource(output[i].Get(),pair->plane[i].Get());
-        resident=std::move(pending);
         ++stats.copied;
-        state.store(State::Idle,std::memory_order_release);
         return true;
     }
 
@@ -395,6 +427,9 @@ private:
     unsigned rowBytes=0;
     int rows[2]{};
     Pair* mapped=nullptr;
+    Pair* parked=nullptr;
+    Source prepared{};
+    Timing preparedJob{};
     Source pending{}, resident{};
     std::thread worker;
     HANDLE wake=nullptr;

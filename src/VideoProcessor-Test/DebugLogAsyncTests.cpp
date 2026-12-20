@@ -34,6 +34,20 @@ namespace DebugLogAsync
 
 struct DebugLogTestAccess
 {
+    static void WriteAcrossLimit(const std::string& path, size_t retention)
+    {
+        std::ofstream file(path, std::ios::binary | std::ios::app | std::ios::ate);
+        DebugLog::FileSink sink(file, path, retention, 60);
+        DebugLogAsync::Transport<>::Record record{};
+        record.timestamp = 1700000000;
+        record.length = 6;
+        for (const char* line : {"first1", "first2", "second", "third1", "fourth"})
+        {
+            std::memcpy(record.message, line, record.length);
+            Assert::AreEqual(size_t(29), sink.WriteBatch(&record, 1));
+        }
+    }
+
     static size_t WriteMaximumBatch(const std::string& path)
     {
         using Queue = DebugLogAsync::Transport<>;
@@ -565,6 +579,28 @@ namespace VideoProcessorTest
             DebugLog::SetLoggingRequested(true);
             DEBUGLOG_ENHANCED("detail %d", ++calls);
             Assert::AreEqual(std::string("detail 1"), forwardedLog);
+        }
+
+        TEST_METHOD(SizeRotationPreservesCompleteRecordsAndNewestArchive)
+        {
+            TemporaryLogDirectory directory;
+            const auto path = directory.Path("vp.log");
+            DebugLogTestAccess::WriteAcrossLimit(path, 2);
+            Assert::AreEqual(size_t(29), Contents(path).size());
+            Assert::IsTrue(Contents(path).find("fourth") != std::string::npos);
+            const auto archive = Contents(path + ".0");
+            Assert::AreEqual(size_t(58), archive.size());
+            Assert::IsTrue(archive.find("second") < archive.find("third1"));
+            Assert::AreEqual(INVALID_FILE_ATTRIBUTES, GetFileAttributesA((path + ".1").c_str()));
+        }
+
+        TEST_METHOD(SizeRotationWithSingleFileRestartsAtRecordBoundary)
+        {
+            TemporaryLogDirectory directory;
+            const auto path = directory.Path("vp.log");
+            DebugLogTestAccess::WriteAcrossLimit(path, 1);
+            Assert::AreEqual(size_t(29), Contents(path).size());
+            Assert::AreEqual(INVALID_FILE_ATTRIBUTES, GetFileAttributesA((path + ".0").c_str()));
         }
 
         TEST_METHOD(ProductionFileSinkWritesOneCompleteMaximumSizedBatch)

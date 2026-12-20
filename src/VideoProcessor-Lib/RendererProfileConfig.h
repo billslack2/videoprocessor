@@ -190,6 +190,7 @@ namespace RendererProfileConfig
 
 	struct Model
 	{
+		PresentationConfig::DelayOptions delayDefaults;
 		bool persistSelection = true;
 		std::vector<std::string> warnings;
 		std::vector<Group> groups;
@@ -291,6 +292,12 @@ namespace RendererProfileConfig
 		std::string profile;
 		bool hasQueueSize = false;
 		size_t queueSize = 0;
+		bool hasPresentationQueueDepth = false;
+		PresentationConfig::DelayOptions delay;
+		int presentationQueueDepth = PresentationConfig::DefaultDepth;
+		int PresentationDepth(const ConfigFile& config) const {
+			return hasPresentationQueueDepth ? presentationQueueDepth : PresentationConfig::Depth(config);
+		}
 		bool hasLeadFrames = false;
 		size_t leadFrames = 0;
 		bool hasTargetFrames = false;
@@ -631,6 +638,7 @@ namespace RendererProfileConfig
 	{
         if (group == "subtitles") {
             if (key == "type") return IsChoice(value, { "off", "classic", "generated_gray", "black" });
+            if (key == "subtitle_analysis_cadence") return IsChoice(value, { "paired", "every_frame" });
             if (key == "subtitle_script_hint") return IsChoice(value, { "general", "latin", "cjk", "arabic", "thai" });
             if (key == "hdr_peak_analysis_picture_only" || key == "hdr_peak_analysis_motion_compensation") return IsBoolean(value);
             if (key == "hdr_peak_analysis_height_percent") { int n=0; return ParseInteger(value,MIN_HDR_PEAK_ANALYSIS_HEIGHT_PERCENT,MAX_HDR_PEAK_ANALYSIS_HEIGHT_PERCENT,n); }
@@ -772,6 +780,8 @@ namespace RendererProfileConfig
             if (key == "monitor") return !ConfigFile::Trim(value).empty() && value.size() <= 1024 &&
                 std::none_of(value.begin(), value.end(), [](unsigned char c) { return c < 32; });
 			if (key == "mode_policy") return IsChoice(value, { "auto", "native", "advanced" });
+			if (key == "fullscreen_presentation")
+				return IsChoice(value, { "prefer_independent", "windows_managed" });
 			if (key == "restore_previous_mode") return IsBoolean(value);
 			if (key == "allowed_modes")
 			{
@@ -781,7 +791,7 @@ namespace RendererProfileConfig
 				expected = valid ? "an ordered list of complete display modes" : detail;
 				return valid;
 			}
-			expected = "monitor, mode_policy, allowed_modes, or restore_previous_mode";
+			expected = "monitor, mode_policy, allowed_modes, restore_previous_mode, or fullscreen_presentation";
 			return false;
 		}
 		if (group == "output")
@@ -872,6 +882,12 @@ namespace RendererProfileConfig
 		{
 			int parsed = 0;
 			if (key == "queue_size") return ParseInteger(value, 1, INT_MAX, parsed);
+			if (key == "optimize_startup_delay" || key == "correct_presentation_delay")
+				return IsBoolean(value);
+			if (key == "expected_delay_ms")
+				return ParseInteger(value, 0, PresentationConfig::MaximumExpectedDelayMs, parsed);
+			if (key == "presentation_queue_depth")
+				return ParseInteger(value, 1, PresentationConfig::MaximumDepth, parsed);
 			if (key == "lead_frames" || key == "target_frames" ||
 				key == "startup_preroll_frames" || key == "steady_reserve_frames")
 				return ParseInteger(value, 0, 16, parsed);
@@ -1631,6 +1647,7 @@ namespace RendererProfileConfig
 		}
 
         if (!PresentationConfig::Validate(config, error)) return false;
+        model.delayDefaults = PresentationConfig::DelayDefaults(config);
 
         // Valid legacy Output profiles have already migrated during Load.
         // Any remaining member is malformed and must not disappear silently.
@@ -1906,6 +1923,15 @@ namespace RendererProfileConfig
 				const std::string variantSection = prefix + variant;
 				const auto* values = config.GetSectionValues(variantSection);
 				Profile profile = base;
+				// Opting out on the first profile must not opt out other queues or displays.
+				if (group.name == "queue") {
+					profile.settings.erase("optimize_startup_delay");
+					profile.settings.erase("correct_presentation_delay");
+					// The first profile can target an entirely different refresh rate.
+					profile.settings.erase("expected_delay_ms");
+				} else if (group.name == "output_display") {
+					profile.settings.erase("fullscreen_presentation");
+				}
 				profile.name = variant;
 				profile.when.clear();
 				profile.whenExpression = {};
@@ -2235,6 +2261,7 @@ namespace RendererProfileConfig
 		model = {};
 		error.clear();
         if (!PresentationConfig::Validate(config, error)) return false;
+        model.delayDefaults = PresentationConfig::DelayDefaults(config);
 
         // Valid legacy Output profiles have already migrated during Load.
         // Any remaining member is malformed and must not disappear silently.
@@ -3271,6 +3298,22 @@ namespace RendererProfileConfig
 		}
 		queue.profile = profileName;
 		const auto& settings = profile->second.settings;
+		queue.delay = model.delayDefaults;
+		auto resolveDelay = [&](const char* key, bool& enabled) {
+			const auto item = settings.find(key);
+			if (item == settings.end() || ParseBoolean(item->second, enabled)) return true;
+			error = "[queue." + profileName + "] " + key + " is invalid";
+			return false;
+		};
+		if (!resolveDelay("optimize_startup_delay", queue.delay.startup) ||
+			!resolveDelay("correct_presentation_delay", queue.delay.presentation)) return false;
+		const auto expectedDelay = settings.find("expected_delay_ms");
+		if (expectedDelay != settings.end() &&
+			!ParseInteger(expectedDelay->second, 0, PresentationConfig::MaximumExpectedDelayMs, queue.delay.expectedMs))
+		{
+			error = "[queue." + profileName + "] expected_delay_ms is invalid";
+			return false;
+		}
 		auto resolveSize = [&](const char* key, int minimum, int maximum,
 			bool& configured, size_t& resolved) -> bool
 		{
@@ -3301,6 +3344,8 @@ namespace RendererProfileConfig
 		};
 		if (!resolveSize("queue_size", 1, INT_MAX,
 			queue.hasQueueSize, queue.queueSize) ||
+			!resolveInteger("presentation_queue_depth", 1, PresentationConfig::MaximumDepth,
+				queue.hasPresentationQueueDepth, queue.presentationQueueDepth) ||
 			!resolveSize("lead_frames", 0, 16,
 				queue.hasLeadFrames, queue.leadFrames) ||
 			!resolveSize("target_frames", 0, 16,
@@ -3324,6 +3369,15 @@ namespace RendererProfileConfig
 			return false;
 		return true;
 	}
+
+    inline bool PreferIndependentFlip(const Model& model, const std::string& profileName)
+    {
+        const auto profile = model.profiles.find("output_display." + ConfigFile::NormalizeName(profileName));
+        if (profile == model.profiles.end()) return true;
+        const auto preference = profile->second.settings.find("fullscreen_presentation");
+        return preference == profile->second.settings.end() ||
+            ConfigFile::NormalizeName(preference->second) != "windows_managed";
+    }
 
     // Profiles already contain inherited settings after Read. An absent key
     // preserves the legacy global target until Config migrates it on Save.

@@ -56,6 +56,28 @@ struct PresentationHeadroomV2 : PresentationHeadroomV1
     uint32_t frameSamples = 0; // newest five seconds of display events
 };
 
+// Optional V6 export. Keep the complete V5 prefix and its packet-inclusive
+// values for older hosts. The two latencies belong to the same matched
+// submissions but can overlap work and must not be summed as throughput.
+struct PresentationHeadroomV3 : PresentationHeadroomV2
+{
+    Frame submitAverage{}, submitPeak{};
+    double displayWaitAverageMs = 0, packetLagAverageMs = 0;
+    bool hasSubmission = false;
+
+    const Frame& OsdAverage() const { return hasSubmission ? submitAverage : average; }
+    const Frame& OsdPeak() const { return hasSubmission ? submitPeak : peak; }
+};
+
+// V7 adds the least time left on any one completed frame in the same
+// five seconds. The longest frame need not have the smallest margin when
+// the measured budget moves. V5/V6 callers retain their original layout.
+struct PresentationHeadroomV4 : PresentationHeadroomV3
+{
+    double worstRemainingMs = 0;
+    bool hasWorstRemaining = false;
+};
+
 // Optional observer export. No queue-derived or predicted delay values.
 struct ObservedVideoDelayV1
 {
@@ -65,6 +87,14 @@ struct ObservedVideoDelayV1
     int64_t frequency=0, screen=0;
     uint32_t mode=0;
     double hz=0, totalMs=0;
+};
+
+// Optional V2 presentation export. Both delay components belong to the
+// observed frame. Zero reference means the correction policy has no
+// applicable learned baseline. V1 readers and the action API are unchanged.
+struct ObservedPresentationV2 : ObservedVideoDelayV1
+{
+    double presentMs = 0, referenceMs = 0;
 };
 
 struct OutputBreakdown

@@ -13,6 +13,14 @@
 
 Stored type names and appearance key names remain compatible with existing subtitle profiles. Renaming a profile changes its name in the OSD independently of its processing style.
 
+## Reconstruction and active-picture lookahead
+
+Move / Reconstruction (Beta) can prepare subtitles even when active-picture lookahead is zero. The subtitle worker can use the current source and up to three following sources already buffered in the queue. Repeated outputs do not count as new sources. VP keeps the configured queue depth and advances video without waiting for subtitle analysis. With only the current source buffered, a new cue may appear late.
+
+Above 30 fps, paired analysis normally scans every other input. If playback starts on a caption before VP has confirmed the movie boundaries, an independently verified native bar candidate can request fresh measurements on the intervening inputs. At zero AR lookahead, this adds up to six optional worker scans over twelve inputs. Confirmation ends the extra work. A failed attempt requires a fresh candidate after at least twelve more inputs at the normal cadence. Each scan checks the current source. Video continues at its configured latency while the usual picture confirmation rules apply.
+
+With lookahead enabled, Reconstruction continues to share the active-picture preview at the configured depth. The separate subtitle window applies only to Reconstruction at zero lookahead. It gives subtitles no control over movie framing.
+
 ## Placement and Classic controls
 
 `offset_pixels` reserves bar-edge padding (0-500 source pixels): below bottom subtitles or above top subtitles. Text is vertically centered in the remaining final owned subtitle background, including accepted original backing. Floating boxes keep this gap outside the box. The resulting glyph-to-edge clearance can be larger than the reserved strip. In Classic this is the original subtitle padding; Off ignores placement.

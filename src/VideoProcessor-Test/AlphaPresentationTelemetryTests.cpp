@@ -11,6 +11,19 @@ namespace Tests
 	TEST_CLASS(AlphaPresentationTelemetryTests)
 	{
 	public:
+		TEST_METHOD(ScreenClockRequiresAUniqueActiveSource)
+		{
+			DISPLAYCONFIG_PATH_INFO paths[3]{};
+			paths[1].sourceInfo.id=1;
+			paths[2].sourceInfo.id=1;
+			using SwapchainOutputProbe::UniqueSourceId;
+			Assert::IsTrue(UniqueSourceId(paths,1,0)==0 && UniqueSourceId(paths,2,1)==1);
+			Assert::IsTrue(UniqueSourceId(paths,2,2)==UINT32_MAX && UniqueSourceId(nullptr,1,0)==UINT32_MAX);
+			Assert::IsTrue(UniqueSourceId(paths,3,1)==UINT32_MAX); // cloned
+			paths[2].sourceInfo.adapterId.LowPart=7;
+			Assert::IsTrue(UniqueSourceId(paths,3,1)==UINT32_MAX); // same ID, different GPU
+		}
+
 		static AlphaPresentationRecord Record(
 			uint64_t sequence, uint64_t generation = 1)
 		{

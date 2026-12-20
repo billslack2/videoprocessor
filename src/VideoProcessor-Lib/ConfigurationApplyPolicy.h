@@ -249,6 +249,14 @@ namespace ConfigurationApplyPolicy
 			NormalizeSection(change.section) == "command_line") &&
 			NormalizeSection(change.key) == "profile_change_display_seconds")
 			return Action::ApplyInterface;
+        // Start with a fresh delay history when a queue policy changes.
+        if ((NormalizeSection(change.key) == "presentation_queue_depth" ||
+             NormalizeSection(change.key) == "optimize_startup_delay" ||
+             NormalizeSection(change.key) == "expected_delay_ms" ||
+             NormalizeSection(change.key) == "correct_presentation_delay") &&
+            (HasPrefix(NormalizeSection(change.section), "queue") ||
+             HasPrefix(NormalizeSection(change.section), "profiles.queue")))
+            return directShowRendererActive ? Action::SaveOnly : Action::RestartRenderer;
         if (NormalizeSection(change.section) == "general" &&
             (NormalizeSection(change.key) == "present_every_vsync" ||
              NormalizeSection(change.key) == "optimize_startup_delay" ||

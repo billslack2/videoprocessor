@@ -172,8 +172,8 @@ TEST_CLASS(SubtitleCutPasteTests) {
         auto accepted=tracker.Consume(preview,250,1000.0/24);
         const auto initial=CurrentExtractionFixture::Compose(cutter,anchor,accepted,preview);
         Assert::IsTrue(initial.valid && accepted.lineCount==2);
-        SubtitleBackedCueShadow::Seed seed;
-        Assert::IsTrue(SubtitleBackedCueShadow::ExtractAccepted(preview,accepted,seed));
+        SubtitleCueSeed::Seed seed;
+        Assert::IsTrue(SubtitleCueSeed::ExtractAccepted(preview,accepted,seed));
         SubtitleDisplayedRecovery verification;
         verification.Learn(seed);
         for(int i=1;i<3;++i) {

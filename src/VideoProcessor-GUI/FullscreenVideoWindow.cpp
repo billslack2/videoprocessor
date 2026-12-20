@@ -9,12 +9,28 @@
 #include <pch.h>
 #include <ApplicationShutdownPolicy.h>
 #include <DisplayWindowGeometry.h>
+#include <shobjidl.h>
+#include <wrl/client.h>
 
 #include "FullscreenVideoWindow.h"
 #include "VideoProcessorDlg.h"
 
 namespace
 {
+// Keep shell COM calls off both the render loop and the flip observer.
+// No global taskbar settings, activation or swap-chain changes.
+HRESULT MarkShellFullscreen(HWND host, bool enable)
+{
+    Microsoft::WRL::ComPtr<ITaskbarList2> taskbar;
+    HRESULT hr = ::CoCreateInstance(CLSID_TaskbarList, nullptr, CLSCTX_INPROC_SERVER,
+        IID_PPV_ARGS(taskbar.GetAddressOf()));
+    if (SUCCEEDED(hr)) hr = taskbar->HrInit();
+    if (SUCCEEDED(hr)) hr = taskbar->MarkFullscreenWindow(host, enable ? TRUE : FALSE);
+    DebugLog::Log("VP shell fullscreen: host=%p enabled=%d hr=0x%08X",
+        reinterpret_cast<void*>(host), int(enable), static_cast<unsigned>(hr));
+    return hr;
+}
+
 bool ForwardFullscreenShortcut(HWND fullscreen, UINT message,
 	WPARAM virtualKey, LPARAM keyData)
 {
@@ -199,6 +215,14 @@ void FullscreenVideoWindow::Create(HMONITOR hmon, HWND parentWindow, bool physic
 }
 
 
+void FullscreenVideoWindow::SetShellFullscreen(bool preferred, bool directShow, bool windowedFullscreen)
+{
+    if (preferred)
+        m_shellRegistration.Attach(m_hwnd, directShow, windowedFullscreen, MarkShellFullscreen);
+    else
+        m_shellRegistration.Detach(MarkShellFullscreen);
+}
+
 void FullscreenVideoWindow::OnClose()
 {
 	// Redirect Alt-F4 to close the main application window instead
@@ -317,6 +341,7 @@ LRESULT __forceinline FullscreenVideoWindow::HandleMessage(UINT uMsg, WPARAM wPa
 		break;
 
     case WM_DESTROY:
+        m_shellRegistration.Detach(MarkShellFullscreen);
         return 0;  // no PostQuitMessage, not it's own thread
 
     }

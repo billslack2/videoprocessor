@@ -784,7 +784,7 @@ public:
             else {PanelToBar(base,150,275,490);Text(base,220,320,14);}
             auto native=ScaledFixture(base,1,p210);
             SubtitleBoxDetector baseline,trial;
-            baseline.SetTopologyReuseEnabledForTesting(false);trial.SetTopologyReuseEnabledForTesting(true);
+            baseline.SetTopologyReuseEnabledForTesting(false);
             baseline.SetNearBarDistance(20);trial.SetNearBarDistance(20);
             uint64_t totalHits=0,totalCompared=0;
             for(uint64_t seq=1;seq<=10;++seq) {
@@ -844,7 +844,7 @@ public:
             source.rowBytes=source.chromaRowBytes=width*2;source.generation=1;
             source.format=p210?AnalysisLumaFormat::P210:AnalysisLumaFormat::P010;
             SubtitleBoxDetector baseline,trial;baseline.SetTopologyReuseEnabledForTesting(false);
-            trial.SetTopologyReuseEnabledForTesting(true);uint64_t hits=0;
+            uint64_t hits=0;
             for(uint64_t seq=1;seq<=3;++seq) {
                 baseline.ResetForFreshFrame();trial.ResetForFreshFrame();
                 trial.SetTopologyReuseContext(1,2,3,4,5,6,7,seq,seq,seq*100,1,false);
@@ -1277,6 +1277,31 @@ public:
         Assert::AreEqual(315,result.sourcePanel.bottom);
     }
 
+    TEST_METHOD(CurrentInkAndBackingAgreeWithNativeCellsOnAlignedAndPartialRows) {
+        for(const int width : {640,642,654}) {
+            auto original=Frame();
+            Text(original,189,328,20);
+            std::vector<uint16_t> pixels(size_t(width)*H*3/2,uint16_t(512<<6));
+            for(int y=0;y<H;++y)
+                for(int x=0;x<width;++x)
+                    pixels[size_t(y)*width+x]=original[y*W+(std::min)(x,W-1)];
+            auto source=Source(pixels);
+            source.width=width;source.rowBytes=source.chromaRowBytes=width*2;
+            SubtitleBoxDetector detector;
+            detector.Analyze(source,45,315,1,1);
+            const auto ink=detector.InkSnapshot();
+            Assert::IsTrue(ink && ink->rawEvidenceComplete && ink->step==1);
+            for(int y=0;y<H;++y)for(int x=0;x<width;++x) {
+                const size_t i=size_t(y)*width+x;
+                const uint64_t bit=uint64_t(1)<<(i%64);
+                const int value=pixels[i]>>6;
+                const bool visited=y<ink->rawTopEnd || y>=ink->rawBottomStart;
+                if(bool(ink->blackBacking[i/64]&bit)!=(visited && value<=ink->blackLimit) ||
+                   bool(ink->rawInk[i/64]&bit)!=(value==510))
+                    Assert::Fail(L"Packed evidence differs from the native caption grid");
+            }
+        }
+    }
     TEST_METHOD(OptimizationModesPreserveExactDetectionAndInkAcrossFramesAndFormats) {
         unsigned found=0;size_t reused=0;
         auto rect=[](const SubtitleBoxRect& a,const SubtitleBoxRect& b){

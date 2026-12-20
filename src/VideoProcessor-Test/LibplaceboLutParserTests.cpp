@@ -694,8 +694,11 @@ namespace
                 const pl_frame fullTarget = target;
                 target.crop = {static_cast<float>(rect.left),static_cast<float>(rect.top),
                     static_cast<float>(rect.right),static_cast<float>(rect.bottom)};
-                const float black[] = {0,0,0};
-                pl_frame_clear(gpu, &fullTarget, black);
+                // Simulate stale backbuffer contents. Black pre-clearing here
+                // would mask an omitted border on a shrinking destination.
+                const float stale[] = {1,0,1};
+                pl_frame_clear(gpu, &fullTarget, stale);
+                Assert::IsTrue(LibplaceboRenderParameters::OutputPassClearsMatte(target,params));
                 pl_tex overlayTexture = nullptr;
                 pl_overlay overlay{};
                 pl_overlay_part part{};
@@ -2129,6 +2132,57 @@ namespace VideoProcessorTest
 				L"Distinct calibration LUT was not applied after HDR-to-SDR DTM");
 		}
 
+
+        TEST_METHOD(OutputPassMatteRejectsCustomOrBlendedTargets)
+        {
+            using LibplaceboRenderParameters::OutputPassClearsMatte;
+            pl_frame target{};
+            target.num_planes=1;
+            target.repr.sys=PL_COLOR_SYSTEM_RGB;
+            auto params=pl_render_fast_params;
+            Assert::IsTrue(OutputPassClearsMatte(target,params));
+            for (auto mode : {PL_CLEAR_SKIP,PL_CLEAR_TILES,PL_CLEAR_BLUR}) {
+                params.border=mode;
+                Assert::IsFalse(OutputPassClearsMatte(target,params));
+            }
+            params.border=PL_CLEAR_COLOR;
+            params.background_color[1]=0.5f;
+            Assert::IsFalse(OutputPassClearsMatte(target,params));
+            params.background_color[1]=0;
+            params.background_transparency=0.5f;
+            Assert::IsFalse(OutputPassClearsMatte(target,params));
+            params.background_transparency=0;
+            pl_blend_params blend{};
+            params.blend_params=&blend;
+            Assert::IsFalse(OutputPassClearsMatte(target,params));
+            params.blend_params=nullptr;
+            target.num_planes=2;
+            Assert::IsFalse(OutputPassClearsMatte(target,params));
+        }
+
+        TEST_METHOD(OutputPassMatteReplacesStalePixelsAroundFittedVideo)
+        {
+            TargetLutGpuFixture fixture;
+            Assert::IsTrue(fixture.Create());
+            for (bool hdr : {false,true}) {
+                AnamorphicGpuCase g;
+                g.lens=1; g.screenAspect=2.35;
+                g.sourceCrop={0,0,256,144};
+                LuminanceCase l{};
+                l.hdr=hdr;
+                const auto pixels=fixture.RenderCoordinateField(nullptr,256,144,hdr?&l:nullptr,&g);
+                const auto& c=g.submittedCrop;
+                Assert::IsTrue(c.x0>1 && c.y0>1);
+                for(int y=0;y<g.outputHeight;++y) for(int x=0;x<g.outputWidth;++x) {
+                    const auto& pixel=pixels[y*g.outputWidth+x];
+                    if(x<std::lround(c.x0) || x>=std::lround(c.x1) ||
+                       y<std::lround(c.y0) || y>=std::lround(c.y1))
+                        Assert::IsTrue(pixel.r<3 && pixel.g<3 && pixel.b<3);
+                }
+                const auto& center=pixels[54*g.outputWidth+96];
+                Assert::IsTrue(center.g>12);
+            }
+        }
 
         TEST_METHOD(AutoPictureAlignmentGpuPinsScopeEdgesWithPixelTrim)
         {

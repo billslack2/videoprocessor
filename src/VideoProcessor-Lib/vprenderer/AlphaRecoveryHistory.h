@@ -155,6 +155,42 @@ public:
         return true;
     }
 
+    // A single long direct draw can cross the stale threshold just as
+    // the compositor releases a slot. No waiting or capacity increase:
+    // the caller must acquire the next real credit immediately, or use
+    // normal recovery. A second slow draw fails the history test.
+    bool CanDrainAfterDraw(uint64_t gen, uint64_t outputEpoch, uint64_t serial,
+        uint64_t head, size_t queued, size_t target, size_t capacity,
+        double age, double stale, double period, double cycle) const
+    {
+        if (!gen || !outputEpoch || gen != generation || outputEpoch != epoch ||
+            !serial || serial != last || count < Before + 1 || target < 2 ||
+            queued != target + 2 || queued >= capacity || capacity - queued < 2 ||
+            !(period > 0 && cycle >= period * 1.5 && cycle < period * 2) ||
+            !(age >= stale && age < stale + period && age < queued * period)) return false;
+        const auto& draw = rows[last % Capacity];
+        if (draw.source + 1 != head || draw.depth != target ||
+            !(draw.gap >= period * 1.5 && draw.gap <= period * 2.125) ||
+            !(draw.stages.render >= period * 1.5 && draw.stages.render <= draw.work) ||
+            !(draw.work - draw.stages.render < period * 0.5)) return false;
+        double elapsed = 0;
+        for (size_t i=0; i<=Before; ++i) {
+            const auto& r=rows[(last-i)%Capacity];
+            if (r.repeat || r.bypass || r.slotTimeout || r.source+i != draw.source ||
+                r.source != r.selectedSource || r.depth != target ||
+                !(r.credit >= 0 && r.credit < period/8 && r.swap >= 0 && r.swap < period/8) ||
+                !(r.oldest > 0 && r.oldest < stale)) return false;
+            if (i) {
+                if (!(r.gap > period*0.75 && r.gap < period*1.25 &&
+                      r.work > 0 && r.work < period*1.25)) return false;
+                elapsed += r.gap;
+            }
+        }
+        const auto& first=rows[(last-Before)%Capacity];
+        return draw.oldest <= first.oldest + period/4 &&
+            elapsed >= (Before-0.25)*period && elapsed <= (Before+0.25)*period;
+    }
+
     // One isolated slot timeout after steady one-to-one delivery. The
     // existing steady-progress exception deliberately rejects any bypass.
     // A local credit wait must account for the long gap, and the submitted

@@ -34,6 +34,7 @@
 #include <ProcessCpuUsageMeter.h>
 #include <RendererPostStallResetAdvisor.h>
 #include <RendererResetCoordinator.h>
+#include <vprenderer/RefillPhase.h>
 #include <RendererResetPolicy.h>
 #include <RendererRetirementService.h>
 #include <RendererTransitionModel.h>
@@ -57,6 +58,7 @@
 #include <StatsOverlayWindow.h>
 #include <AspectRatioOsd.h>
 #include <CadenceIntervalEstimate.h>
+#include <OsdDisplayRate.h>
 #include <FullscreenFlipRecovery.h>
 #include <ApplicationInterface.h>
 #include <ConfigurationApplyPolicy.h>
@@ -91,6 +93,7 @@
 #define WM_MESSAGE_RENDERER_ACTION_EVENT                 (WM_APP + 20)
 #define WM_MESSAGE_RENDERER_QUEUE_CONTRACT_CHANGED       (WM_APP + 21)
 #define WM_MESSAGE_CONFIGURATION_RPC_REQUEST             (WM_APP + 22)
+#define WM_MESSAGE_FULLSCREEN_SHELL_REORDER               (WM_APP + 23)
 
 static_assert(WM_MESSAGE_DIRECTSHOW_NOTIFICATION !=
 	WM_MESSAGE_DIRECTSHOW_OWNER_COMPLETION,
@@ -122,6 +125,7 @@ static_assert(WM_MESSAGE_RENDERER_ACTION_EVENT !=
 #define ANALYSIS_DIAGNOSTIC_STATUS_TIMER_ID 17
 #define PROFILE_ACTIVATION_TIMER_ID 18
 #define FULLSCREEN_ACTIVATION_TIMER_ID 20
+#define FULLSCREEN_EDGE_TIMER_ID 21
 #define CONFIGURATION_EDITOR_HOTKEY_ID 0x5650
 #define SHADER_RULE_REFRESH_INTERVAL_MS 25
 #define CONFIGURATION_LIVE_APPLY_INTERVAL_MS 250
@@ -687,7 +691,9 @@ protected:
 	uint64_t m_fullscreenSettleRequest = 0;
 	uint64_t m_fullscreenSettleSignal = 0;
 	double m_fullscreenSettleHz = 0;
-	uint64_t m_fullscreenEarlyCheck = 0;
+	RendererResetCoordinator::FullscreenChecks m_fullscreenChecks;
+	RefillPhase::Verification m_refillVerification;
+	uint64_t m_refillCorrection = 0;
 	bool m_alphaBackendHandoffPending = false;
 	// These are deterministic reset boundaries, not post-stall hypotheses.
 	// They are consumed only after the replacement/retarget is rendering so the
@@ -932,7 +938,13 @@ protected:
 	AspectRatioOsd m_aspectRatioOsd;
 	InputLocked m_cadenceInputLocked = InputLocked::UNKNOWN;
 	CadenceIntervalEstimate m_cadenceIntervalEstimate;
+	OsdDisplayRate m_osdDisplayRate;
 	FullscreenFlipRecovery m_fullscreenFlipRecovery;
+	FullscreenEdgeWatch m_fullscreenEdgeWatch;
+	FullscreenEdgeWatch::Progress m_fullscreenEdgeProgress;
+	void StopFullscreenEdgeWatch();
+	afx_msg LRESULT OnFullscreenShellReorder(WPARAM hook, LPARAM);
+	void CheckFullscreenEdge(ULONGLONG now, bool fromShell = false);
 	ULONGLONG m_lastCadenceIntervalLogTick = 0;
 	StatsData* m_lastStatsData = nullptr;
 	// Renderer telemetry getters are deliberately nonblocking. Retain their
@@ -1073,7 +1085,21 @@ protected:
 	void UpdateStatsOverlay(bool resetCounters = false);
 	OsdCounters m_statsBaseline;
 	uint64_t m_lastDisplayCountLogTick = 0;
+	OutputBreakdown m_lastLoggedOutput{};
 	OsdPlaybackSession m_osdPlaybackSession;
+	struct
+	{
+		HWND window = nullptr;
+		uint64_t rendererGeneration = 0;
+		int64_t cutoff = 0;
+		CadenceIntervalEstimate::Contract cadenceContract;
+		uint64_t modeTick = 0;
+		uint64_t clockTick = 0;
+		uint32_t mode = 0;
+		uint64_t correctionDrops = 0;
+		uint64_t correctionRepeats = 0;
+		CString drift, correction;
+	} m_lastOsdObservation;
 	SettledVideoDelay m_videoDelay;
 	void PublishSettledVideoDelay();
 	void PollAspectRatioOsd();

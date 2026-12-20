@@ -5,6 +5,8 @@
 static constexpr const char* VP_PLAYBACK_COUNTERS_EXPORT = "VideoProcessorGetPlaybackCountersV1";
 // Optional. During startup qualification only the mode is usable (totalMs=0).
 static constexpr const char* VP_OBSERVED_PRESENTATION_EXPORT = "VideoProcessorGetObservedPresentationV1";
+static constexpr const char* VP_OBSERVED_PRESENTATION_V2_EXPORT = "VideoProcessorGetObservedPresentationV2";
+using GetObservedPresentationV2Fn = bool (__cdecl *)(const IVideoRenderer*, ObservedPresentationV2*);
 static constexpr const char* VP_OBSERVED_DELAY_EXPORT = "VideoProcessorGetObservedDelayV1";
 // Optional. Older plugins continue to restore on every retirement.
 static constexpr const char* VP_REFRESH_HANDOFF_EXPORT = "VideoProcessorRefreshHandoffV1";
@@ -19,6 +21,10 @@ using GetPlaybackCountersFn = bool (__cdecl *)(const IVideoRenderer*, PlaybackCo
 // V5 is the first shipped display-counter interface. Versions 1-4 were local trials.
 static constexpr const char* VP_DISPLAY_COUNTERS_V5_EXPORT = "VideoProcessorGetDisplayCountersV5";
 using GetDisplayCountersV5Fn = bool (__cdecl *)(const IVideoRenderer*, DisplayCountersV2*, bool, bool, PresentationHeadroomV2*);
+static constexpr const char* VP_DISPLAY_COUNTERS_V6_EXPORT = "VideoProcessorGetDisplayCountersV6";
+using GetDisplayCountersV6Fn = bool (__cdecl *)(const IVideoRenderer*, DisplayCountersV2*, bool, bool, PresentationHeadroomV3*);
+static constexpr const char* VP_DISPLAY_COUNTERS_V7_EXPORT = "VideoProcessorGetDisplayCountersV7";
+using GetDisplayCountersV7Fn = bool (__cdecl *)(const IVideoRenderer*, DisplayCountersV2*, bool, bool, PresentationHeadroomV4*);
 #include <StartupPresentationReadiness.h>
 #include <AnalysisDiagnosticTrace.h>
 #include <ITimingClock.h>
@@ -31,7 +37,7 @@ using GetDisplayCountersV5Fn = bool (__cdecl *)(const IVideoRenderer*, DisplayCo
 // Increment whenever the factory signature or any shared interface vtable
 // or shared snapshot layout changes. The executable and optional renderer DLL are deployed separately,
 // so this is the fail-closed ABI boundary for a mismatched pair.
-static constexpr uint32_t VP_LIBPLACEBO_PLUGIN_API_VERSION = 37; // IRendererCallback::OnSourceAspect
+static constexpr uint32_t VP_LIBPLACEBO_PLUGIN_API_VERSION = 40; // Snapshot queue delay includes expectedMs.
 inline bool IsCompatibleLibplaceboPluginApiVersion(uint32_t actual) noexcept
 {
 	return actual == VP_LIBPLACEBO_PLUGIN_API_VERSION;

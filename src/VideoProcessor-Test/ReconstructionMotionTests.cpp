@@ -390,7 +390,7 @@ TEST_CLASS(ReconstructionMotionTests) { public:
         markSource(pixels,2);
         auto cue=std::make_unique<MeasuredReconstructionCue>();cue->Acquire(pixels,2);
         auto g=std::make_unique<ReconstructionMotionGpu>();
-        g->settings.mixer="linear";g->temporal.SetCueBoundaryTrial(true);
+        g->settings.mixer="linear";
         g->Capture(pixels,2,&cue->geometry);
         Evidence first{};first.status=Status::Present;first.cue=1;
         first.glyphFingerprint=101;first.placementFingerprint=201;first.contextFingerprint=301;
@@ -442,7 +442,7 @@ TEST_CLASS(ReconstructionMotionTests) { public:
             auto cue=std::make_unique<MeasuredReconstructionCue>();cue->Acquire(pixels,2);
             auto replacement=std::make_unique<MeasuredReconstructionCue>();replacement->Acquire(changed,6);
             auto g=std::make_unique<ReconstructionMotionGpu>();
-            g->temporal.SetCueBoundaryTrial(trial);
+            g->temporal.SetCueBoundaryForTesting(trial);
             g->Capture(pixels,2,&cue->geometry);g->Draw();
             for(uint64_t sequence=3;sequence<=5;++sequence) {
                 g->Capture(blank,sequence);Assert::IsFalse(g->Select());

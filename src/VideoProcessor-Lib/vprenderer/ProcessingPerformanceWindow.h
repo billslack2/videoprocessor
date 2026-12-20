@@ -1,5 +1,6 @@
 #pragma once
 #include <RendererLiveness.h>
+#include <Windows.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -18,11 +19,26 @@ public:
         }
     };
     static constexpr uint64_t WindowMilliseconds=2000, MaximumAgeMilliseconds=4000;
-    void RecordPreparation(Context context,uint64_t now,double milliseconds) {
-        Begin(context,now);preparation.Add(milliseconds);PublishIfDue(now);
+    // GetThreadTimes is coarse on Windows. Accumulate unclipped deltas over
+    // the entire cohort. A per-frame subtraction or CPU peak would be misleading.
+    struct ThreadCpu {
+        int64_t ticks = -1;
+        static ThreadCpu Read() {
+            FILETIME created{},exited{},kernel{},user{};
+            if(!GetThreadTimes(GetCurrentThread(),&created,&exited,&kernel,&user))return {};
+            const auto units=[](FILETIME t) { return (int64_t(t.dwHighDateTime)<<32)+t.dwLowDateTime; };
+            return {units(kernel)+units(user)};
+        }
+        double Since(ThreadCpu earlier) const {
+            return earlier.ticks<0 || ticks<earlier.ticks ? -1.0 : double(ticks-earlier.ticks)/10000.0;
+        }
+        static double Sum(double a,double b) { return a<0 || b<0 ? -1.0 : a+b; }
+    };
+    void RecordPreparation(Context context,uint64_t now,double milliseconds,double cpuMs) {
+        Begin(context,now);preparation.Add(milliseconds,cpuMs);PublishIfDue(now);
     }
-    void RecordDraw(Context context,uint64_t now,bool reused,double milliseconds) {
-        Begin(context,now);(reused?repeat:source).Add(milliseconds);PublishIfDue(now);
+    void RecordDraw(Context context,uint64_t now,bool reused,double milliseconds,double cpuMs) {
+        Begin(context,now);(reused?repeat:source).Add(milliseconds,cpuMs);PublishIfDue(now);
     }
     void PublishIfDue(uint64_t now) {
         if(!initialized || now<start || now-start<WindowMilliseconds)return;
@@ -30,7 +46,7 @@ public:
         next.available=preparation.count+source.count+repeat.count>0;
         next.windowMilliseconds=now-start;
         next.preparationCalls=preparation.count;next.sourceDraws=source.count;next.reusedDraws=repeat.count;
-        next.preparationCpu=preparation.Snapshot();next.sourceDrawCpu=source.Snapshot();next.reusedDrawCpu=repeat.Snapshot();
+        next.preparation=preparation.Snapshot();next.sourceDraw=source.Snapshot();next.reusedDraw=repeat.Snapshot();
         { std::lock_guard<std::mutex> lock(publicationMutex);published=next;publishedTick=now; }
         preparation={};source={};repeat={};start=now;
     }
@@ -43,12 +59,25 @@ public:
 private:
     struct Cost {
         uint64_t count=0;double total=0,last=0,peak=0;
-        void Add(double ms) {
+        double cpuTotal=0;
+        bool cpuValid=true;
+        void Add(double ms,double cpuMs) {
             if(!std::isfinite(ms)||ms<0)return;
             ++count;total+=ms;last=ms;peak=(std::max)(peak,ms);
+            if(!std::isfinite(cpuMs) || cpuMs<0)cpuValid=false;
+            else cpuTotal+=cpuMs;
         }
-        RendererRenderLoadStat Snapshot() const {
-            RendererRenderLoadStat result;result.last=last;result.average=count?total/count:0;result.peak=peak;return result;
+        RendererProcessingPerformance::Cost Snapshot() const {
+            RendererProcessingPerformance::Cost result;
+            result.wall.last=last;result.wall.average=count?total/count:0;result.wall.peak=peak;
+            // A failed counter or inconsistent total cannot establish a wait.
+            // Keep the measured wall data available even for those windows.
+            if(count && cpuValid && cpuTotal<=total) {
+                result.splitAvailable=true;
+                result.cpuAverageMs=cpuTotal/count;
+                result.waitAverageMs=(total-cpuTotal)/count;
+            }
+            return result;
         }
     };
     void Begin(Context next,uint64_t now) {

@@ -24,6 +24,9 @@ public:
         uintptr_t monitor=0;
         uint64_t format=0;
         int64_t liveStart=0;
+        bool allowLearning=true, startupActive=false;
+        int64_t lateRefillSince=0;
+        int expectedMs=0;
     };
     void Reset() { *this = {}; }
     // Only the queue owner can account for a hole in input sequence. Preserve
@@ -66,7 +69,8 @@ public:
             f.MatchesOutput(actedGeneration, actedEpoch, revision, viewport, chain) &&
             ValidDelay(f);
         const double residual = (base - f.totalMs) * static_cast<int>(pending);
-        if (eligible && WithinCorrectionRange(residual, actedPeriod) &&
+        if (eligible && WithinCorrectionRange(residual / actedPeriod, f, s.frequency) &&
+            (std::abs(actedPhase)<=3.5 || std::abs(residual / actedPeriod - std::abs(actedPhase)) <= 0.25) &&
             (pending != AlphaCadenceAction::Drop || f.leadMs >= MinimumDropLead(actedPeriod))) return true;
         // No submission took place. Do not lock out the session or let the
         // same cut retry. Only fresh post-event measurements can arm a new cut.
@@ -75,7 +79,28 @@ public:
         quietUntil = now + 3 * actedFrequency;
         return false;
     }
+    // The first draw of a new viewport publishes its startup context
+    // *after* Evaluate. Follow just that publication, never a later resize,
+    // output invalidation, or an intervening UI request.
+    bool PublishViewport(uint64_t priorRevision, uint64_t serial, uint64_t source) {
+        if (!source || source!=viewportSource || source!=lastInput ||
+            priorRevision!=revision || serial!=viewport) return false;
+        ++revision;
+        viewportSource=0;
+        return true;
+    }
     double Baseline() const { return base; }
+    // Called by the render owner when publishing its nonblocking OSD snapshot.
+    // A retained reference during a mode detour must not leak to another output.
+    double ReferenceForDisplay(uint64_t gen, uint64_t outputEpoch, uint64_t rev,
+        uint64_t view, uintptr_t swapchain, uintptr_t display, double hz, int64_t& cutoff) const
+    {
+        cutoff = counts.cutoff;
+        return base && !locked && !detour && !recoveryFloor && mode == 3 &&
+            gen == queueGeneration && outputEpoch == epoch && rev == revision && view == viewport &&
+            swapchain == chain && display == monitor && PresentationConfig::MatchedSourceRate(referenceHz, hz)
+            ? base : 0.0;
+    }
     unsigned Learning() const { return learn; }
     unsigned Confirmed() const { return streak; }
 
@@ -104,12 +129,24 @@ public:
             Reset();
             return d;
         }
-        if (generation != i.generation || revision != ctx.revision || viewport != ctx.viewport ||
-            queueGeneration != ctx.generation || epoch != i.presentationGeneration ||
-            monitor != ctx.monitor || format != ctx.format ||
-            chain != ctx.chain || reserve != i.desiredQueueDepth ||
-            !PresentationConfig::MatchedSourceRate(referenceHz, i.displayRateHz) ||
-            (lastInput && i.sourceSequence != lastInput + 1)) {
+        const bool sameStream = generation == i.generation && queueGeneration == ctx.generation &&
+            epoch == i.presentationGeneration && monitor == ctx.monitor && format == ctx.format &&
+            chain == ctx.chain && reserve == i.desiredQueueDepth &&
+            PresentationConfig::MatchedSourceRate(referenceHz, i.displayRateHz) &&
+            lastInput && i.sourceSequence == lastInput + 1;
+        // ApplyViewportTarget advances both serials, including for a live
+        // framing change on the same display. Keep the physical delay target
+        // and any verification obligation, never the votes or a missed cut.
+        // MatchesOutput below excludes reports still in flight for the old view.
+        if (sameStream && base && mode==3 && monitor && format && !recoveryFloor &&
+            ctx.viewport>viewport && ctx.revision>revision && ctx.liveStart==liveStart) {
+            revision=ctx.revision;
+            viewportSource=i.sourceSequence;
+            viewport=ctx.viewport;
+            candidate=AlphaCadenceAction::None;
+            streak=0;
+        }
+        if (!sameStream || revision != ctx.revision || viewport != ctx.viewport) {
             Reset();
             generation = i.generation;
             queueGeneration = ctx.generation;
@@ -123,7 +160,9 @@ public:
             // Baseline delay is in milliseconds. Never spend a previous
             // refresh rate's delay or armed cut in a new mode.
             referenceHz = i.displayRateHz;
+            streamAt = ctx.now;
         }
+        liveStart = ctx.liveStart;
         lastInput = i.sourceSequence;
         d.ratesCompatible = true;
         d.timingStatus = AlphaCadenceTimingStatus::Measuring;
@@ -206,6 +245,56 @@ public:
         // Learn the resting delay after the OSD warm-up. No absolute
         // millisecond threshold assumes a particular driver or display queue.
         if (!base) {
+            // A measured hold can precede startup classification. The raised
+            // plateau may itself pass the normal startup band. Recover only
+            // the verified pre-hold age, never a correction vote or a cut.
+            if (f.mode==3 && monitor && format && c.held && f.reserve==reserve &&
+                f.heldAt>c.cutoff && streamAt>0 && f.heldAt>streamAt && f.heldAt<=f.screen &&
+                f.preHoldMs>0 && std::abs((f.totalMs-f.preHoldMs)/period-1.0)<=0.10) {
+                learn=0;
+                // Do not race startup corrections. An inconclusive Present
+                // lead after startup does not invalidate the paired evidence.
+                if (!ctx.startupActive && fresh && i.queueDepth==reserve &&
+                    f.screen-f.heldAt>=s.frequency/2 && f.screen-c.cutoff>=2*s.frequency &&
+                    f.Recent(ctx.now,s.frequency/2)) {
+                    base=f.preHoldMs;
+                    quietUntil=ctx.now+3*s.frequency;
+                }
+                return d;
+            }
+            // If the last startup check proved an extra refresh but ran
+            // out of time, do not learn that plateau as normal. Only the
+            // same uninterrupted episode can seed the reachable earlier edge.
+            // A fresh prepared cut and ordinary verification are still required.
+            if (ctx.lateRefillSince>0 && f.offTargetSince==ctx.lateRefillSince &&
+                f.mode==3 && monitor && format && f.reserve==reserve && !f.heldAt &&
+                f.offTargetSince>streamAt && f.phaseSince && f.phaseSince<=f.offTargetSince &&
+                f.screen>=f.offTargetSince && f.screen-f.offTargetSince>=2*s.frequency) {
+                const auto t=RefillPhase::Target(f.totalMs,f.callbackToScreenMs,f.callbackToDequeueMs,
+                    reserve,i.displayRateHz,ctx.expectedMs);
+                if (t.retry && std::abs(t.error-period)<=t.tolerance &&
+                    std::abs(f.callbackToDequeueMs/period-reserve)<0.125) {
+                    learn=0;
+                    if (!ctx.startupActive && fresh && i.queueDepth==reserve &&
+                        f.leadMs>=MinimumDropLead(period) && f.Recent(ctx.now,s.frequency/2)) {
+                        base=f.totalMs-period;
+                        quietUntil=ctx.now+3*s.frequency;
+                    }
+                    return d;
+                }
+            }
+            if (!ctx.allowLearning) {
+                // Submission jitter can move the Present-to-screen lead just
+                // below the startup band even at constant capture-to-screen
+                // age. Skip that reading without erasing recent good samples.
+                // No ineligible reading votes, seeds or completes the target.
+                const bool sameDelay = learn && !learningExtra && f.mode==3 &&
+                    i.queueDepth==reserve && f.screen-learningStart<s.frequency &&
+                    f.leadMs>=2*period && f.leadMs<2.25*period &&
+                    std::abs(f.totalMs-mean)<=0.05*period;
+                if (!sameDelay) learn=0;
+                return d;
+            }
             // A late startup can settle with a genuine extra source.
             // Require both the age of the next queued picture and stable
             // excess for two seconds before discounting exactly one period.
@@ -261,13 +350,15 @@ public:
         // a cut arrives in either direction. Keep the same plausibility bound
         // for both. Each step still needs its own fresh cut and verification.
         const double drift = std::abs(phase);
-        if (locked || ctx.now < quietUntil || !WithinCorrectionRange(drift, 1.0) || natural) {
+        if (locked || ctx.now < quietUntil || !WithinCorrectionRange(drift, f, s.frequency) || natural) {
             streak = 0;
             return d;
         }
         const auto direction = phase > 0 ? AlphaCadenceAction::Drop : AlphaCadenceAction::Repeat;
         if (fresh) {
-            if (direction != candidate) streak = 0;
+            if (direction != candidate || ((drift>3.5 || lastDrift>3.5) && std::abs(drift-lastDrift)>0.25))
+                streak = 0;
+            lastDrift = drift;
             candidate = direction;
             if (streak < 3) ++streak;
         }
@@ -316,15 +407,23 @@ private:
     static bool ValidDelay(const PassiveDisplayStatistics::DisplayDelay& f) {
         return f.totalMs > 0 && f.totalMs < 500 && f.leadMs >= 0;
     }
-    // Evaluation has already normalized the absolute drift to refreshes.
-    // Recheck uses a signed residual in ms, so a reversal must fail here.
-    static bool WithinCorrectionRange(double change, double period) {
-        return change >= 0.65 * period && change <= 3.5 * period;
+    // Recheck passes a signed residual, so a reversal must fail here.
+    // Larger shifts need a whole-refresh step on a directly timed output.
+    // Never plan a batch. Each next step is measured again after verification.
+    bool WithinCorrectionRange(double frames, const PassiveDisplayStatistics::DisplayDelay& f,
+        int64_t frequency) const {
+        if (!(frames>=PresentationConfig::SceneCorrectionFrames)) return false;
+        if (frames<=3.5) return true;
+        if (!monitor || !format || f.mode!=3 || frequency<=0 || f.swapEnd<=0 ||
+            f.screen<=f.swapEnd || f.totalMs<=f.leadMs || std::abs(frames-std::round(frames))>0.25)
+            return false;
+        return std::abs((f.screen-f.swapEnd)*1000.0/frequency - f.leadMs)<0.1;
     }
     static double MinimumDropLead(double period) { return 1.25 * period; }
 
     double referenceHz = 0;
     uint64_t generation = 0, revision = 0, viewport = 0, lastInput = 0, lastCut = 0;
+    uint64_t viewportSource = 0;
     uint64_t queueGeneration = 0, epoch = 0, format = 0, recoveryFloor = 0;
     uintptr_t monitor = 0;
     uint64_t actedGeneration = 0, actedEpoch = 0;
@@ -335,9 +434,9 @@ private:
     size_t reserve = 0;
     uint32_t mode = 0, streak = 0, learn = 0;
     DisplayCountersV1 counts{};
-    int64_t lastScreen = 0, quietUntil = 0, actedAt = 0, detour = 0;
-    double mean = 0, base = 0, actedPhase = 0;
+    int64_t lastScreen = 0, quietUntil = 0, actedAt = 0, detour = 0, liveStart = 0;
+    double mean = 0, base = 0, actedPhase = 0, lastDrift = 0;
     bool locked = false, learningExtra = false;
-    int64_t learningStart = 0;
+    int64_t learningStart = 0, streamAt = 0;
     AlphaCadenceAction candidate = AlphaCadenceAction::None, pending = AlphaCadenceAction::None;
 };

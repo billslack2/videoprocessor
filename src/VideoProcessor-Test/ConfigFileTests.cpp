@@ -64,6 +64,38 @@ namespace VideoProcessorTest
 	TEST_CLASS(ConfigurationReadCacheTests)
 	{
 	public:
+        TEST_METHOD(LocalDeploymentConfigInitializesPlayerProfiles)
+        {
+            char path[MAX_PATH]{};
+            const auto length = GetEnvironmentVariableA("VP_TEST_STARTUP_CONFIG", path, MAX_PATH);
+            CachedConfigTestFile fixture;
+            if (!length)
+            {
+                std::ofstream(fixture.path) <<
+                    "[general]\npersist_profile_selection: false\n"
+                    "[vprenderer.subtitles.Classic]\ntype: classic\nsubtitle_analysis_cadence: every_frame\n"
+                    "[vprenderer.subtitles.Reconstruction]\ntype: generated_gray\nsubtitle_analysis_cadence: paired\n"
+                    "[actions.wide]\non: source.aspect.changed\nwhen: ${source_aspect} >= 2.30\n"
+                    "run: C:\\Windows\\System32\\cmd.exe ${source_aspect}\n";
+                strcpy_s(path, fixture.path.c_str());
+            }
+            Assert::IsTrue(length < MAX_PATH);
+            ConfigFile config;
+            Assert::IsTrue(config.Load(path));
+            Assert::IsTrue(config.GetWarnings().empty(), L"Configuration syntax warning");
+            std::string error;
+            const auto check = [&](bool ok) {
+                if (!ok) Assert::Fail(std::wstring(error.begin(), error.end()).c_str());
+            };
+            check(MainConfigSchema::Validate(config, error));
+            check(DisplayRuleExpression::ValidateConfig(config, error));
+            check(RendererProfileConfig::ValidateOwnedSections(config, error));
+            UnifiedProfileRuntime::Runtime runtime;
+            check(runtime.Initialize(config, {}, error));
+            Assert::IsTrue(runtime.IsInitialized());
+            Assert::IsTrue(runtime.GetSnapshot() != nullptr);
+        }
+
         TEST_METHOD(SourceAspectProfileActivationKeepsMovieAndScreenIndependent)
         {
             CachedConfigTestFile fixture;
@@ -3102,6 +3134,61 @@ namespace VideoProcessorTest
 			DeleteFileA((statePath + ".tmp").c_str());
 		}
 
+		TEST_METHOD(QueueDepthTracksRateAndManualSelectionWithoutChangingCapacity)
+		{
+			char temp[MAX_PATH] = {};
+			Assert::IsTrue(GetTempPathA(ARRAYSIZE(temp),temp)>0);
+			const auto path = std::string(temp)+"vp-queue-depth-selection.cfg";
+			const auto statePath=path.substr(0,path.size()-4)+".state";
+			DeleteFileA(statePath.c_str());
+			{
+				std::ofstream file(path);
+				file << "[general]\nrenderer: VP Renderer\npresentation_queue_depth: 3\n"
+					"[vprenderer.primary]\nquality: high\n"
+					"[queue.Normal]\nqueue_size: 8\ntarget_frames: 4\noptimize_startup_delay: false\nexpected_delay_ms: 140\n"
+					"[queue.Film]\nwhen: $source_rate <= 30\npresentation_queue_depth: 2\ncorrect_presentation_delay: false\nexpected_delay_ms: 225\n"
+					"[queue.Fast]\nwhen: $source_rate > 50\npresentation_queue_depth: 5\n"
+					"[queue.Manual]\nshortcut: Shift+L\npresentation_queue_depth: 1\nexpected_delay_ms: 0\n"
+                    "[output_display.Default]\nmonitor: auto\nfullscreen_presentation: windows_managed\n";
+			}
+			ConfigFile config;
+			std::string error,rate="24";
+			Assert::IsTrue(config.Load(path));
+			Assert::IsTrue(MainConfigSchema::Validate(config,error),std::wstring(error.begin(),error.end()).c_str());
+			const auto lookup=[&rate](const std::string& name,std::string& value){
+				if(name!="source_rate")return false;
+				value=rate;return true;
+			};
+			UnifiedProfileRuntime::Runtime runtime;
+			Assert::IsTrue(runtime.Initialize(config,lookup,error),std::wstring(error.begin(),error.end()).c_str());
+			auto verify=[&](int expected, bool startup, bool presentation, int expectedMs) {
+				const auto snapshot=runtime.GetSnapshot();
+				Assert::IsTrue(snapshot!=nullptr);
+                Assert::IsTrue(snapshot->queue.delay.startup == startup);
+                Assert::IsTrue(snapshot->queue.delay.presentation == presentation);
+                Assert::AreEqual(expectedMs,snapshot->queue.delay.expectedMs);
+                Assert::IsFalse(snapshot->preferIndependentFlip);
+				Assert::AreEqual(expected,snapshot->queue.PresentationDepth(config));
+				Assert::AreEqual(size_t(8),snapshot->queue.queueSize);
+				Assert::AreEqual(size_t(4),snapshot->queue.targetFrames);
+				Assert::AreEqual(unsigned(expected+1),PresentationConfig::BufferCount(expected,false));
+			};
+			verify(2,true,false,225);
+			UnifiedProfileRuntime::RefreshResult result;
+			rate="59.94";
+			Assert::IsTrue(runtime.Refresh(lookup,result,error));
+			verify(5,true,true,0);
+			rate="48";
+			Assert::IsTrue(runtime.Refresh(lookup,result,error));
+			verify(3,false,true,140);
+			UnifiedProfileRuntime::SelectionResult selected;
+			Assert::IsTrue(runtime.SelectKey("Shift+L",lookup,selected,error));
+			Assert::IsTrue(selected.changed && selected.rendererChanged);
+			verify(1,true,true,0);
+			DeleteFileA(statePath.c_str());
+			DeleteFileA(path.c_str());
+		}
+
 		TEST_METHOD(UnifiedQueueProfileRestartPolicyUsesCommittedLatestQueueSelection)
 		{
 			char temporaryDirectory[MAX_PATH] = {};
@@ -3451,6 +3538,14 @@ namespace VideoProcessorTest
             }
         }
 
+        TEST_METHOD(SubtitleAnalysisCadenceIsAnExplicitProfileChoice)
+        {
+            std::string expected;
+            for(const auto value:{"paired","every_frame"})
+                Assert::IsTrue(RendererProfileConfig::ValidateProfileSetting("subtitles","subtitle_analysis_cadence",value,expected));
+            for(const auto value:{"","skip","2","off"})
+                Assert::IsFalse(RendererProfileConfig::ValidateProfileSetting("subtitles","subtitle_analysis_cadence",value,expected));
+        }
         TEST_METHOD(SubtitleSpatialCleanupModesValidateWithoutChangingLegacyChoices)
         {
             std::string expected;
@@ -4427,9 +4522,9 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(LibplaceboPluginApiVersionCoversSnapshotsDiagnosticsAndExplicitLutReload)
 		{
-			// API 37 adds the native picture aspect callback.
+			// API 40 adds the expected video delay to the queue snapshot.
 			// Host and renderer must reject older payload and vtable layouts.
-			Assert::AreEqual(static_cast<uint32_t>(37),
+			Assert::AreEqual(static_cast<uint32_t>(40),
 				VP_LIBPLACEBO_PLUGIN_API_VERSION);
             using LutApplyMethod=void (IVideoRenderer::*)();
             const LutApplyMethod apply=&IVideoRenderer::RequestCalibrationLutReload;

@@ -169,6 +169,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClInclude Include="FullscreenActivation.h" />
+    <ClInclude Include="FullscreenShellRegistration.h" />
     <ClInclude Include="StartupPresentationReadiness.h" />
     <ClInclude Include="PresentationConfig.h" />
     <ClInclude Include="PresentationRates.h" />
@@ -220,6 +221,7 @@
 	<ClInclude Include="DisplayRefreshRateEstimator.h" />
 	<ClInclude Include="DisplayRefreshRateWindow.h" />
 	<ClInclude Include="CadenceIntervalEstimate.h" />
+	<ClInclude Include="OsdDisplayRate.h" />
 	<ClInclude Include="DisplayDelayTrend.h" />
 	<ClInclude Include="OsdTimingPolicy.h" />
 	<ClInclude Include="DisplayTopologySession.h" />

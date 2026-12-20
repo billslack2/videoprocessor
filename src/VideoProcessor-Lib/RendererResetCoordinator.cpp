@@ -568,7 +568,7 @@ bool RendererResetCoordinator::DrainReady(
 			 pending.scope != RendererResetScope::LiveQueue ||
 			 pending.origin != RendererResetOrigin::Unspecified || pending.originContributors ||
 			 m_state->restartCoverRequired || now < pending.requestedTick ||
-			 now - pending.requestedTick < 2000))
+			 now - pending.requestedTick < FullscreenChecks::EarliestMs))
 			return false;
 
 		selected.request = m_state->pending;

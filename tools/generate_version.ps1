@@ -47,7 +47,6 @@ $VerDescribe = ($ExactTags -split '\r?\n' | Select-Object -First 1)
 $VerCommitShort = Invoke-GitText -GitArguments @("rev-parse", "--short=7", "HEAD")
 $VerBranch = Invoke-GitText -GitArguments @("symbolic-ref", "--quiet", "--short", "HEAD")
 $DefaultRemoteRef = Invoke-GitText -GitArguments @("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD")
-$DefaultBranch = $DefaultRemoteRef -replace '^origin/', ''
 
 # Detached CI checkouts do not have a symbolic branch. Prefer the source
 # branch supplied by common CI systems, while keeping local builds exact.
@@ -70,7 +69,7 @@ if ([String]::IsNullOrWhiteSpace($VerBranch)) {
 # from `git describe`.
 if ([String]::IsNullOrWhiteSpace($VerBranch)) {
   $ExactRemoteBranches = @(
-    (& git for-each-ref '--format=%(refname:short)' --points-at HEAD refs/remotes/origin 2>$null) |
+    (& git for-each-ref '--sort=-version:refname' '--format=%(refname:short)' --points-at HEAD refs/remotes/origin 2>$null) |
       Where-Object {
         -not [String]::IsNullOrWhiteSpace($_) -and $_ -ne 'origin/HEAD'
       })
@@ -87,17 +86,6 @@ if ([String]::IsNullOrWhiteSpace($VerBranch)) {
     if (-not [String]::IsNullOrWhiteSpace($Head) -and $Head -eq $DefaultHead) {
       $VerBranch = $DefaultRemoteRef
     }
-  }
-}
-
-# The beta integration line is a moving branch rather than a rolling tag.
-# A descendant build must not inherit an unrelated historical tag (for
-# example v1.1.016-beta) from git describe.
-if ($DefaultBranch -match '^v\d+\.\d+\.\d+-beta$' -and
-    -not [String]::IsNullOrWhiteSpace($VerCommitShort)) {
-  & git merge-base --is-ancestor $DefaultRemoteRef HEAD 2>$null
-  if ($LASTEXITCODE -eq 0) {
-    $VerDescribe = "$DefaultBranch-$VerCommitShort"
   }
 }
 
@@ -121,6 +109,22 @@ if ([String]::IsNullOrWhiteSpace($VerCommitShort)) {
       $VerCommitShort.Length -gt 7) {
     $VerCommitShort = $VerCommitShort.Substring(0, 7)
   }
+}
+
+# The next beta can exist before the repository default changes. Preserve an
+# explicitly checked out beta, otherwise require a reachable remote beta tip.
+# Never label an older checkout with a newer branch it does not contain.
+$BetaPattern = '^v\d+\.\d+\.\d+-beta$'
+$BetaBranch = $VerBranch
+if ($BetaBranch -notmatch $BetaPattern) {
+  $MergedBetas = Invoke-GitText -GitArguments @(
+    "for-each-ref", "--merged=HEAD", "--sort=-version:refname",
+    "--format=%(refname:strip=3)", "refs/remotes/origin/v*-beta")
+  $BetaBranch = $MergedBetas -split '\r?\n' |
+    Where-Object { $_ -match $BetaPattern } | Select-Object -First 1
+}
+if ($BetaBranch -and -not [String]::IsNullOrWhiteSpace($VerCommitShort)) {
+  $VerDescribe = "$BetaBranch-$VerCommitShort"
 }
 
 # A shallow checkout, missing release tag, or moved remote default branch

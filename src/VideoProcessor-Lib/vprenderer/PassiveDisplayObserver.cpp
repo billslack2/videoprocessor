@@ -87,11 +87,12 @@ struct PassiveDisplayObserver::State {
     std::atomic<uint32_t> targetThread{0};
     mutable std::mutex publicationMutex;
     DisplayCountersV2 publication;
-    PresentationHeadroomV2 publishedHeadroom{};
+    PresentationHeadroomV4 publishedHeadroom{};
     int64_t publishedFrequency = 0;
     PassiveDisplayStatistics::DisplayDelay publishedDelay{}, loggedDelay{};
     int64_t frequency = 0;
     uint64_t lastStatusTick = 0;
+    uint64_t lastClockLog = 0, lastRejected = 0;
     uint64_t eventsLost = 0, buffersLost = 0, overflows = 0;
     uint32_t error = ERROR_NOT_READY;
     bool hello = false, haveHealth = false;
@@ -101,6 +102,14 @@ struct PassiveDisplayObserver::State {
         const auto now = GetTickCount64();
         next.fresh = running && hello && haveHealth && !error && lastStatusTick &&
             now >= lastStatusTick && now - lastStatusTick <= 2000;
+        const auto& rejected = meter.RejectedClock();
+        if (rejected.count != lastRejected && (!lastClockLog || now - lastClockLog >= 1000)) {
+            DebugLog::Log("VP screen clock rejected: count=%llu generation=%llu source=%llu expected=%u received=%u reason=%s interval_ms=%.3f target_hz=%.6f",
+                rejected.count, rejected.generation, rejected.source, rejected.expected, rejected.received,
+                rejected.reason, rejected.intervalMs, rejected.hz);
+            lastClockLog = now;
+            lastRejected = rejected.count;
+        }
         auto delay = meter.LatestDelay();
         const auto headroom = meter.Headroom();
         const auto current = ObserverQpc();
@@ -108,10 +117,13 @@ struct PassiveDisplayObserver::State {
             current - delay.screen > 3 * frequency) delay = {};
         if (delay.screen && (delay.generation != loggedDelay.generation ||
             delay.epoch != loggedDelay.epoch || delay.mode != loggedDelay.mode ||
-            delay.screen - loggedDelay.screen >= frequency)) {
-            DebugLog::Log("VP observed display delay: generation=%llu epoch=%llu source=%llu mode=%u swap_end_qpc=%lld screen_qpc=%lld present_ms=%.3f total_ms=%.3f headroom_samples=%u work_min_ms=%.3f flip_min_ms=%.3f",
+            delay.screen - loggedDelay.screen >= frequency * (DebugLog::IsEnhancedLoggingEnabled() ? 1 : 60))) {
+            DebugLog::Log("VP observed display delay: generation=%llu epoch=%llu source=%llu mode=%u swap_end_qpc=%lld screen_qpc=%lld present_ms=%.3f total_ms=%.3f headroom_samples=%u work_min_ms=%.3f flip_min_ms=%.3f display_wait_ms=%.3f callback_screen_ms=%.3f callback_dequeue_ms=%.3f render_samples_5s=%u render_avg_ms=%.3f render_max_ms=%.3f headroom_avg_ms=%.3f headroom_worst_ms=%.3f submit_avg_ms=%.3f packet_lag_avg_ms=%.3f",
                 delay.generation, delay.epoch, delay.source, delay.mode, delay.swapEnd, delay.screen,
-                delay.leadMs, delay.totalMs, headroom.samples, headroom.workMs, headroom.flipMs);
+                delay.leadMs, delay.totalMs, headroom.samples, headroom.workMs, headroom.flipMs, meter.LastDisplayWaitMs(),
+                delay.callbackToScreenMs, delay.callbackToDequeueMs, headroom.frameSamples,
+                headroom.average.usedMs, headroom.peak.usedMs, headroom.average.remainingMs,
+                headroom.worstRemainingMs, headroom.submitAverage.usedMs, headroom.packetLagAverageMs);
             loggedDelay = delay;
         }
         std::lock_guard<std::mutex> lock(publicationMutex);
@@ -127,7 +139,7 @@ struct PassiveDisplayObserver::State {
         using PassiveDisplayProtocol::Kind;
         if(message.kind==Kind::Hello) {
             LARGE_INTEGER nativeHz{}; QueryPerformanceFrequency(&nativeHz);
-            if(hello || (message.version!=1 && message.version!=2) || message.frequency!=static_cast<uint64_t>(nativeHz.QuadPart)) return false;
+            if(hello || (message.version!=1 && message.version!=2 && message.version!=3 && message.version!=4) || message.frequency!=static_cast<uint64_t>(nativeHz.QuadPart)) return false;
             frequency=nativeHz.QuadPart; hello=true; error=ERROR_NOT_READY;
             return true;
         }
@@ -240,7 +252,7 @@ struct PassiveDisplayObserver::State {
         if(!parent.value) { error=GetLastError(); IdleUnavailable(); return; }
         const auto session=L"VPDisplay_"+std::to_wstring(GetCurrentProcessId())+L"_"+std::to_wstring(ObserverQpc());
         std::wstring command=L"\""+executable+L"\" --pid "+std::to_wstring(GetCurrentProcessId())+
-            L" --seconds 0 --packet-time 1 --parent-handle "+std::to_wstring(reinterpret_cast<uintptr_t>(parent.value))+
+            L" --seconds 0 --packet-time 3 --parent-handle "+std::to_wstring(reinterpret_cast<uintptr_t>(parent.value))+
             L" --stop-handle "+std::to_wstring(reinterpret_cast<uintptr_t>(childStop.value))+L" --session-name "+session;
         HANDLE inherited[]={inputRead.value,outputWrite.value,childStop.value,parent.value};
         SIZE_T attributeBytes=0;
@@ -367,7 +379,7 @@ void PassiveDisplayObserver::SetPreviewSuspended(bool suspended) noexcept {
 }
 // UI only. This mutex protects a short snapshot copy and never touches
 // the render producer. The cutoff makes delayed pre-reset events harmless.
-DisplayCountersV2 PassiveDisplayObserver::Snapshot(bool reset, PresentationHeadroomV2* headroom) const {
+DisplayCountersV2 PassiveDisplayObserver::Snapshot(bool reset, PresentationHeadroomV4* headroom) const {
     if (headroom) *headroom = {};
     if (!state) return {};
     if (reset) state->meter.RequestReset(ObserverQpc());

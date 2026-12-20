@@ -30,6 +30,7 @@ namespace UnifiedProfileRuntime
 		RendererProfileConfig::ResolvedQueue queue;
 		RendererProfileConfig::ResolvedLldv lldv;
         std::string outputDisplayMonitor;
+        bool preferIndependentFlip = true;
 		StateVariables::Snapshot variables;
 		// Last effective transition per group, also retained when a group is removed.
 		std::map<std::string, uint64_t> selectionRevisions;

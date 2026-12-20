@@ -101,6 +101,13 @@ VideoProcessorQueryFullscreenQueueV1(const IVideoRenderer* renderer, double* tot
 }
 
 extern "C" __declspec(dllexport) bool __cdecl
+VideoProcessorGetObservedPresentationV2(const IVideoRenderer* renderer, ObservedPresentationV2* sample)
+{
+    return renderer && sample &&
+        static_cast<const LibplaceboVideoRenderer*>(renderer)->GetObservedVideoDelay(*sample, true, sample);
+}
+
+extern "C" __declspec(dllexport) bool __cdecl
 VideoProcessorGetObservedPresentationV1(const IVideoRenderer* renderer, ObservedVideoDelayV1* sample)
 {
     return renderer && sample &&
@@ -131,6 +138,30 @@ VideoProcessorGetPlaybackCountersV1(const IVideoRenderer* renderer, PlaybackCoun
 extern "C" __declspec(dllexport) bool __cdecl
 VideoProcessorGetDisplayCountersV5(const IVideoRenderer* renderer, DisplayCountersV2* counts, bool reset,
     bool liveStart, PresentationHeadroomV2* headroom)
+{
+    PresentationHeadroomV4 sample{};
+    if (!renderer || !counts ||
+        !static_cast<const LibplaceboVideoRenderer*>(renderer)->GetDisplayCounters(
+            *counts, reset, liveStart, headroom ? &sample : nullptr)) return false;
+    if (headroom) *headroom = sample;
+    return true;
+}
+
+extern "C" __declspec(dllexport) bool __cdecl
+VideoProcessorGetDisplayCountersV6(const IVideoRenderer* renderer, DisplayCountersV2* counts, bool reset,
+    bool liveStart, PresentationHeadroomV3* headroom)
+{
+    PresentationHeadroomV4 sample{};
+    if (!renderer || !counts ||
+        !static_cast<const LibplaceboVideoRenderer*>(renderer)->GetDisplayCounters(
+            *counts, reset, liveStart, headroom ? &sample : nullptr)) return false;
+    if (headroom) *headroom = sample;
+    return true;
+}
+
+extern "C" __declspec(dllexport) bool __cdecl
+VideoProcessorGetDisplayCountersV7(const IVideoRenderer* renderer, DisplayCountersV2* counts, bool reset,
+    bool liveStart, PresentationHeadroomV4* headroom)
 {
     return renderer && counts &&
         static_cast<const LibplaceboVideoRenderer*>(renderer)->GetDisplayCounters(*counts, reset, liveStart, headroom);

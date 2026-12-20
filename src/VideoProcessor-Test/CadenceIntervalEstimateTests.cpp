@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "CppUnitTest.h"
 #include <CadenceIntervalEstimate.h>
+#include <OsdDisplayRate.h>
 #include <SettledVideoDelay.h>
 #include <limits>
 
@@ -18,6 +19,66 @@ namespace Tests
                 estimate.Update(ms, 24.0 + difference, 24.0, contract);
         }
     public:
+        TEST_METHOD(OsdDisplayRateUsesScreenTimeAcrossHoldsRepeatsAndDiscards)
+        {
+            for (int cycles : {24, 60}) {
+                OsdDisplayRate rate;
+                const double actual = cycles / 1.001;
+                for (int i = 0; i <= 620; ++i) {
+                    auto s = Observation(i, 0, actual + 0.001);
+                    s.screen = (10LL * s.frequency) + i * 10010000LL;
+                    s.counts.intervals = s.counts.displayed = 10 + i * (cycles - 1);
+                    s.counts.held = s.counts.repeated = s.counts.discarded = i;
+                    s.counts.dxgiHeld = i * 3;
+                    s.totalMs = 0; // Startup delay is independent of ScreenTime.
+                    const double expected = i < 5 ? 0.0 : actual;
+                    Assert::AreEqual(expected, rate.Observe(s), 1e-8);
+                    Assert::AreEqual(expected, rate.Observe(s), 1e-8);
+                }
+            }
+        }
+
+        TEST_METHOD(OsdDisplayRateFallsBackAndRequalifiesAfterGapsOrReset)
+        {
+            OsdDisplayRate rate;
+            for (int i = 0; i <= 5; ++i)
+                Assert::AreEqual(i < 5 ? 0.0 : 60.0, rate.Observe(Observation(i, 0)), 1e-8);
+            for (int i = 6; i <= 11; ++i) {
+                auto s = Observation(i, 0);
+                ++s.counts.gaps;
+                Assert::AreEqual(i < 11 ? 0.0 : 60.0, rate.Observe(s), 1e-8);
+            }
+            auto next = Observation(12, 0);
+            ++next.counts.gaps;
+            auto rejects = [&](ObservedVideoDelayV1 changed) {
+                auto copy = rate;
+                Assert::AreEqual(0.0, copy.Observe(changed));
+            };
+            auto s = next; s.counts.fresh = false; rejects(s);
+            s = next; s.counts.error = 1; rejects(s);
+            s = next; ++s.counts.cutoff; rejects(s);
+            s = next; ++s.monitor; rejects(s);
+            s = next; ++s.generation; rejects(s);
+            s = next; ++s.mode; rejects(s);
+            s = next; --s.counts.intervals; rejects(s);
+            s = next; s.screen += 4*s.frequency; rejects(s);
+            s = next; s.screen -= 2*s.frequency; rejects(s);
+            s = next; s.hz = 59.94; rejects(s);
+            rate.Reset();
+            Assert::AreEqual(0.0, rate.Observe(next));
+        }
+
+        TEST_METHOD(OsdDisplayRateRejectsUnmatchedCadenceAndImplausibleRates)
+        {
+            OsdDisplayRate rate;
+            for (int i = 0; i <= 12; ++i) {
+                auto s = Observation(i, 0);
+                if (i < 6) s.counts.intervals = 0;
+                else s.counts.displayed = s.counts.intervals = 24 * i;
+                Assert::AreEqual(0.0, rate.Observe(s));
+            }
+        }
+
         static ObservedVideoDelayV1 Observation(int sec, double deltaHz, double hz=60)
         {
             ObservedVideoDelayV1 s{};
@@ -46,7 +107,8 @@ namespace Tests
                         e.Update(sec*1000+1,hz,hz-0.0002,c,false,&s);
                         Assert::IsTrue(e.UsingTrend()==(sec>=60));
                         if (sec%5==0)
-                            Assert::AreEqual(sec<600 ? double(sec) : 600.0,e.TrendSeconds());
+                            Assert::AreEqual(double(sec),e.TrendSeconds());
+                        Assert::AreEqual(sec < 599 ? 0.0 : diff, e.ProjectionHz(), 1e-10);
                     }
                     Assert::AreEqual(600.0,e.EvidenceSeconds());
                     Assert::AreEqual(diff,e.EstimatedDifferenceHz(),1e-10);
@@ -60,7 +122,7 @@ namespace Tests
             Estimate::Contract c{};
             c.rateSource=3;
             constexpr double drift=1.0/28800;
-            for (int sec=0;sec<=1500;++sec) {
+            for (int sec=0;sec<=2700;++sec) {
                 auto s=Observation(sec,drift);
                 // A 20 microsecond oscillation can distort a three-minute fit.
                 // Stop it at a zero crossing so the last window is noise free.
@@ -72,11 +134,12 @@ namespace Tests
                     Assert::AreEqual(drift,e.EstimatedDifferenceHz(),5e-7);
                 }
             }
-            Assert::AreEqual(600.0,e.TrendSeconds());
+            Assert::AreEqual(1800.0,e.TrendSeconds());
             Assert::AreEqual(drift,e.EstimatedDifferenceHz(),1e-10);
-            auto step=Observation(1501,drift);
+            auto step=Observation(2701,drift);
             ++step.counts.held;
-            e.Update(1501000,60,59.999,c,false,&step);
+            e.Update(2701000,60,59.999,c,false,&step);
+            Assert::AreEqual(0.0,e.ProjectionHz());
             Assert::IsFalse(e.UsingTrend());
             Assert::AreEqual(0.0,e.TrendSeconds());
             Assert::AreEqual(600.0,e.EvidenceSeconds());

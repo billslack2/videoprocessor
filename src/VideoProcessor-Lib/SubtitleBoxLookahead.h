@@ -119,8 +119,16 @@ struct SubtitleContinuityEvidence {
     std::shared_ptr<const SubtitleInkSnapshot> detector,comparison;
 };
 
+struct WorkerSubtitleBacking;
+struct PreparedSubtitleTracking;
 struct SubtitleBoxObservation
 {
+    std::shared_ptr<const WorkerSubtitleBacking> workerBacking;
+    // Exact-source nomination only. Presentation must still match its accepted
+    // cue, preceding source, current movie bounds and the live hold setting.
+    std::shared_ptr<const SubtitleCueContinuation> workerContinuation;
+    bool workerHasReference=false;
+    const char* workerSeedReason="not-attempted";
     SubtitlePictureAuthority sharedPicture;
     int nearBarDistance=0;
     int optimizationMode=0;
@@ -192,6 +200,7 @@ struct SubtitleBoxObservation
     // Worker-certified current pixels on the stable y*step comparison grid.
     // The original ink remains the detector/capture/cleanup authority.
     std::shared_ptr<const SubtitleContinuityEvidence> continuityEvidence;
+    std::shared_ptr<const PreparedSubtitleTracking> preparedTracking;
 };
 
 // Enhanced diagnostics for the two-line acquisition rule. Values come from the
@@ -270,6 +279,7 @@ public:
     }
 private:
     friend class SubtitleBoxPresentation;
+    friend struct PreparedSubtitleTracking;
     static bool SameRect(const SubtitleBoxRect& a,const SubtitleBoxRect& b) {
         return a.left==b.left && a.top==b.top && a.right==b.right && a.bottom==b.bottom;
     }
@@ -1853,13 +1863,16 @@ namespace SubtitleBoxLookahead
 
     // Consecutive independent analyses may be two input frames apart. They
     // still count as two observations; a skipped frame never adds a vote.
+    inline bool NextIndependentAnalysis(unsigned stride,uint64_t previousSequence,
+        const SubtitleBoxObservation& next) {
+        return !next.interveningGlyphs && (stride==1 || stride==2) &&
+            stride==next.analysisStride && next.identity.acceptedSequence>previousSequence &&
+            next.identity.acceptedSequence-previousSequence==stride;
+    }
     inline bool NextIndependentAnalysis(const SubtitleBoxObservation& previous,
         const SubtitleBoxObservation& next) {
-        return !previous.interveningGlyphs && !next.interveningGlyphs &&
-            (previous.analysisStride==1 || previous.analysisStride==2) &&
-            previous.analysisStride==next.analysisStride &&
-            next.identity.acceptedSequence>previous.identity.acceptedSequence &&
-            next.identity.acceptedSequence-previous.identity.acceptedSequence==previous.analysisStride;
+        return !previous.interveningGlyphs &&
+            NextIndependentAnalysis(previous.analysisStride,previous.identity.acceptedSequence,next);
     }
 
     struct PictureGlyphAcquisitionConfirmation
@@ -2709,6 +2722,77 @@ namespace SubtitleBoxLookahead
     }
 }
 
+// A pure comparison of an acquired mask with one exact source. No temporal
+// decisions, video surfaces, cleanup pixels or chains of older answers.
+struct PreparedSubtitleTracking {
+    using Observation=SubtitleBoxObservation;
+    std::shared_ptr<const Observation> reference;
+    Observation current;
+    SubtitleBoxLookahead::InkMatchDiagnostics diagnostic;
+    SubtitleBoxRect extension;
+    bool sameInk=false;
+
+    static void CopyMaskInputs(Observation& dst,const Observation& src) {
+        dst=src;
+        dst.preparedTracking.reset();
+        dst.workerBacking.reset();dst.workerContinuation.reset();
+        dst.publishedPictureCaption.reset();dst.publishedGuardCaption.reset();
+        dst.guardScanHint.reset();
+    }
+    static bool SameInputs(const Observation& a,const Observation& b) {
+        using Certificate=SubtitleAcceptedCueSeedCertificate;
+        return a.ink && a.ink==b.ink && a.continuityEvidence==b.continuityEvidence &&
+            SameAnalysisFrameIdentity(a.identity,b.identity) &&
+            a.analyzed && !a.discontinuity && !a.analysisRefresh && !a.pendingRefresh &&
+            a.policyGeneration==b.policyGeneration && a.continuityGeneration==b.continuityGeneration &&
+            a.analysisStride==b.analysisStride && a.optimizationMode==b.optimizationMode &&
+            a.scriptHint==b.scriptHint && a.nearBarDistance==b.nearBarDistance &&
+            a.width==b.width && a.height==b.height && a.pictureTop==b.pictureTop &&
+            a.pictureBottom==b.pictureBottom && a.glyphLocalTop==b.glyphLocalTop &&
+            a.glyphLocalBottom==b.glyphLocalBottom &&
+            Certificate::SameRect(a.glyphLocalVerifiedBounds,b.glyphLocalVerifiedBounds) &&
+            Certificate::SameCueResult(a.text,b.text);
+    }
+    bool Matches(const Observation& acquired,const Observation& now) const {
+        // Rebinding or normalizing geometry must still pass the live context gate.
+        return reference && SameInputs(acquired,*reference) && SameInputs(now,current) &&
+            SubtitleBoxLookahead::SameContext(acquired,now);
+    }
+    static bool FindExtension(const Observation& seed,const SubtitleInkSnapshot& reference,
+        const SubtitleInkSnapshot& current,SubtitleBoxRect& extension) {
+        extension={};
+        for(int line=0;line<seed.text.lineCount && line<3;++line) {
+            SubtitleBoxRect found;
+            if(!SubtitleBoxLookahead::FindNewInkExtension(reference,current,
+                seed.text.lineBounds[line],seed.width,seed.height,found) ||
+                !found.Valid())continue;
+            if(!extension.Valid())extension=found;
+            else extension={(std::min)(extension.left,found.left),(std::min)(extension.top,found.top),
+                (std::max)(extension.right,found.right),(std::max)(extension.bottom,found.bottom)};
+        }
+        return extension.Valid();
+    }
+    static void Prepare(const std::shared_ptr<const Observation>& seed,Observation& source) {
+        using namespace SubtitleBoxLookahead;
+        if(!seed || !source.analyzed || !source.ink || source.discontinuity ||
+            source.pendingRefresh || source.analysisRefresh || source.text.workLimit ||
+            seed->policyGeneration!=source.policyGeneration ||
+            seed->continuityGeneration!=source.continuityGeneration ||
+            seed->analysisStride!=source.analysisStride || seed->optimizationMode!=source.optimizationMode ||
+            source.identity.acceptedSequence<=seed->identity.acceptedSequence ||
+            !SameContext(*seed,source))return;
+        auto proof=std::make_shared<PreparedSubtitleTracking>();
+        proof->reference=seed;
+        CopyMaskInputs(proof->current,source);
+        if(HasCanonicalContinuity(*seed) && HasCanonicalContinuity(source))
+            proof->current.ink=source.continuityEvidence->comparison;
+        proof->sameInk=ConfidentSameInk(*seed,proof->current,&proof->diagnostic);
+        if(proof->sameInk)
+            FindExtension(*seed,*seed->ink,*proof->current.ink,proof->extension);
+        source.preparedTracking=std::move(proof);
+    }
+};
+
 // Only presentation advances this state. Looking into future pixels never moves
 // the current cue forward, and repeated output cannot manufacture confirmation.
 class SubtitleBoxPresentation
@@ -2716,6 +2800,7 @@ class SubtitleBoxPresentation
 public:
     void Reset() {
         m_acceptedCueSeedCertificate = {};
+        m_usedWorkerTracking=false;
         m_previous = {}; m_rawCurrentInk.reset();m_rawFollowingInk={}; m_reference = {}; m_inkReference = {}; m_result = {};
         m_barTrackingReference = {};
         m_pendingPictureGlyphAcquisition = {};
@@ -2726,6 +2811,45 @@ public:
         m_weakTemplateMilliseconds = 0; m_weakTemplateExhausted = false;
         m_handoffResult={};m_handoffSources=0;m_handoffActive=false;
         m_handoffMilliseconds=0;m_handoffReason="reset";m_handoffProof={};
+    }
+    // A worker never assigns presentation cue IDs. Bind only after an exact
+    // match to this tracker's established layout and immediate prior source.
+    bool OwnsWorkerTemplate(const ActivePictureFrameIdentity& previous,const SubtitleBoxResult& text) const {
+        if(!HasAcceptedSourceTemplate() || !SameAnalysisFrameIdentity(previous,m_previous.current.identity) ||
+            !text.detected || text.confirmationPending || text.workLimit || text.lineCount<1 || text.lineCount>3 ||
+            text.signature!=m_result.signature || text.anchorSignature!=m_result.anchorSignature ||
+            !SubtitleCueContinuation::SameRect(text.anchor,m_result.anchor))return false;
+        SubtitleCueContinuation candidate;
+        candidate.valid=true;candidate.accepted=text;candidate.accepted.cue=m_result.cue;
+        if(!candidate.MatchesCue(m_result))return false;
+        for(int i=0;i<text.lineCount;++i)
+            if(text.lineSignatures[i]!=m_result.lineSignatures[i])return false;
+        return true;
+    }
+    bool AdoptWorkerContinuation(const SubtitleBoxPreview& preview,const ActivePictureBounds& movie,
+        int holdMs,SubtitleCueContinuation& out) const {
+        const auto& c=preview.current;
+        const auto& proof=c.workerContinuation;
+        if(!preview.available || !proof || !c.analyzed || c.pendingRefresh || c.discontinuity ||
+            c.policyGeneration!=preview.policyGeneration || c.continuityGeneration!=preview.continuityGeneration ||
+            !proof->Matches(c.identity,preview.policyGeneration,preview.continuityGeneration,movie) ||
+            proof->previousIdentity.acceptedSequence+1!=c.identity.acceptedSequence ||
+            !OwnsWorkerTemplate(proof->previousIdentity,proof->accepted) ||
+            (proof->leaseLimited && proof->elapsedMs>(std::max)(0,(std::min)(250,holdMs))))return false;
+        out=*proof;
+        out.accepted=m_result;
+        out.accepted.held=true;
+        return true;
+    }
+    bool BindPendingBar(const ActivePictureFrameIdentity& previous,SubtitleBoxObservation& c) const {
+        if(!SubtitleBoxLookahead::HasPendingSharedBarGlyphSupport(c) ||
+            !OwnsWorkerTemplate(previous,c.text) || m_result.held || m_result.revised ||
+            previous.acceptedSequence+1!=c.identity.acceptedSequence ||
+            m_previous.policyGeneration!=c.policyGeneration ||
+            m_previous.continuityGeneration!=c.continuityGeneration ||
+            !SubtitleBoxLookahead::SameContext(m_inkReference,c))return false;
+        c.text.cue=m_result.cue;
+        return true;
     }
     bool HasAcceptedSourceTemplate() const {
         return m_hasPrevious && !m_handoffActive && m_result.detected && !m_result.confirmationPending && m_inkReference.ink &&
@@ -2751,6 +2875,13 @@ public:
             m_previous.continuityGeneration,visible.detected ? visible.cue : 0};
     }
     const char* DecisionReason() const { return m_decisionReason; }
+    bool UsedWorkerTracking() const { return m_usedWorkerTracking; }
+    const SubtitleBoxObservation* TrackingReference() const {
+        return m_hasPrevious && m_result.detected && !m_handoffActive && m_expansionEvidence.empty() &&
+            m_inkReference.analyzed && m_inkReference.ink && m_inkReference.text.detected &&
+            !m_inkReference.discontinuity && !m_inkReference.pendingRefresh && !m_inkReference.analysisRefresh
+            ? &m_inkReference : nullptr;
+    }
     // Diagnostic only: valid high bit, then current-template, grouping,
     // capture-containment, visible-template, weak-template, held, fewer current
     // rows and fewer resolved rows in bits0..7; bit8 marks containment checked,
@@ -2775,7 +2906,7 @@ public:
     // Re-read established glyphs and their immediate backing from this frame
     // before continuity decides whether a partial grouping is a new caption.
     // No remembered image pixels or ownership bits are copied into the result.
-    bool RefreshReferencePixels(const SubtitleBoxPreview& preview,const AnalysisLumaSource& source) {
+    bool RefreshReferencePixels(const SubtitleBoxPreview& preview,const AnalysisLumaSource& source,bool workerOnly=false) {
         m_referenceSamples=0; m_referenceRefresh="not-eligible"; m_refreshedReference={};
         if(!preview.available || !m_hasPrevious || !m_result.detected ||
             preview.current.discontinuity || preview.current.pendingRefresh ||
@@ -2792,6 +2923,7 @@ public:
             m_referenceRefresh="worker-canonical-current-pixels";
             return true;
         }
+        if(workerOnly) {m_referenceRefresh="worker-comparison-unavailable";return false;}
         const auto& palette=*m_inkReference.ink;
         if(!preview.current.ink || preview.current.ink->width!=palette.width ||
             preview.current.ink->height!=palette.height || preview.current.ink->step!=palette.step ||
@@ -2867,6 +2999,7 @@ public:
         bool backlogPendingPixelsVerified = false,
         const SubtitleCueContinuation* cueContinuation = nullptr)
     {
+        m_usedWorkerTracking=false;
         m_templateDecisionFlags=0;m_currentExtractionRefreshed=false;
         // Pin a certified comparison grid at acquisition. Never reinterpret a
         // legacy acquired mask on a different grid midway through its cue.
@@ -3116,7 +3249,11 @@ public:
                     SubtitleBoxLookahead::ContainsMatchedInk(m_result.bounds,preview.current.text,m_result,
                 (std::max)(4,preview.current.height/180)))) ||
                 SubtitleBoxLookahead::ContainsCurrentInk(m_result.bounds,preview.current.text));
-        const bool currentTemplatePixelsMatch=
+        const auto& prepared=preview.current.preparedTracking;
+        m_usedWorkerTracking=prepared && m_expansionEvidence.empty() &&
+            continuity.ink==preview.current.ink && prepared->Matches(inkReferenceForCue,continuity);
+        if(m_usedWorkerTracking)m_inkDiagnostic=prepared->diagnostic;
+        const bool currentTemplatePixelsMatch=m_usedWorkerTracking ? prepared->sameInk :
             SubtitleBoxLookahead::ConfidentSameInk(inkReferenceForCue,continuity,&m_inkDiagnostic);
         // Coarse grouping signatures preserve geometry, but cannot overrule a
         // changed local glyph at the fixed acquisition coordinates.
@@ -3175,8 +3312,10 @@ public:
                 backedPartialEligible || workLimitCurrentPixelsMatch) &&
             NoNewInkOutsideReference(continuity);
         SubtitleBoxRect novelExtension,confirmedExtension;
+        if(m_usedWorkerTracking)novelExtension=prepared->extension;
         const bool hasNovelExtension=currentTemplateEligible && preview.current.ink &&
-            GatherNewInkExtension(*preview.current.ink,novelExtension);
+            (m_usedWorkerTracking ? novelExtension.Valid() :
+                GatherNewInkExtension(*preview.current.ink,novelExtension));
         const bool extensionConfirmed=hasNovelExtension &&
             FindConfirmedInkExtension(preview,novelExtension,confirmedExtension) &&
             ExtensionHasCurrentBacking(preview.current,confirmedExtension) &&
@@ -3555,6 +3694,8 @@ private:
     {
         extension={};
         if(!m_inkReference.ink || !m_inkReference.text.detected)return false;
+        if(m_expansionEvidence.empty())
+            return PreparedSubtitleTracking::FindExtension(m_inkReference,*m_inkReference.ink,current,extension);
         auto reference=*m_inkReference.ink;
         // Already accepted extensions are part of discovery's reference, while
         // their own fixed masks are independently revalidated every frame.
@@ -3563,16 +3704,7 @@ private:
                 learned.ink->sourceRows!=reference.sourceRows)continue;
             for(size_t i=0;i<reference.rawInk.size();++i)reference.rawInk[i]|=learned.ink->rawInk[i];
         }
-        for(int line=0;line<m_inkReference.text.lineCount && line<3;++line) {
-            SubtitleBoxRect found;
-            if(!SubtitleBoxLookahead::FindNewInkExtension(reference,current,
-                m_inkReference.text.lineBounds[line],m_inkReference.width,m_inkReference.height,found) ||
-                !found.Valid())continue;
-            if(!extension.Valid())extension=found;
-            else extension={(std::min)(extension.left,found.left),(std::min)(extension.top,found.top),
-                (std::max)(extension.right,found.right),(std::max)(extension.bottom,found.bottom)};
-        }
-        return extension.Valid();
+        return PreparedSubtitleTracking::FindExtension(m_inkReference,reference,current,extension);
     }
     bool NoNewOwnedInkOutsideReference(const SubtitleBoxObservation& current) const
     {
@@ -3913,6 +4045,7 @@ private:
     std::vector<ExpansionEvidence> m_expansionEvidence;
     unsigned m_bridgedFrames = 0;
     double m_diagnosticWeakMs=0;
+    bool m_usedWorkerTracking=false;
     SubtitleBoxLookahead::InkMatchDiagnostics m_inkDiagnostic;
     const char* m_decisionReason = "reset";
     uint32_t m_templateDecisionFlags=0;

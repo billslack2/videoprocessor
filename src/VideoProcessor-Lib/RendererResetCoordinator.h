@@ -24,6 +24,44 @@ public:
 	// the permanent executor so a request cannot remain stranded.
 	using WakeUi = std::function<bool()>;
 
+	// UI timer policy for a single pending live-queue reset. The display
+	// observer still has to prove a continuous second of stable scanout.
+	// Timer wakes can only advance the original request, never submit one.
+	class FullscreenChecks
+	{
+	public:
+		static constexpr uint64_t EarliestMs = 1000;
+		static constexpr uint64_t RetryMs = 100;
+		static constexpr unsigned Limit = 40;
+
+		void Arm(uint64_t now, uint64_t deadline)
+		{
+			*this = {};
+			if (deadline > now && deadline - now > EarliestMs) {
+				end = deadline;
+				next = now + EarliestMs;
+			}
+		}
+
+		bool Take(uint64_t now)
+		{
+			if (!next || now < next) return false;
+			next = 0;
+			if (now >= end) return false;
+			// Base each retry on this wake. Never catch up missed ticks in a burst.
+			if (++count < Limit && end - now > RetryMs)
+				next = now + RetryMs;
+			return true;
+		}
+
+		uint64_t Next() const { return next; }
+		unsigned Count() const { return count; }
+
+	private:
+		uint64_t next = 0, end = 0;
+		unsigned count = 0;
+	};
+
 	struct Binding
 	{
 		RendererBindingToken token = 0;

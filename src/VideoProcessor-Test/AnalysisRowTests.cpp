@@ -71,7 +71,7 @@ bool Same(const Sample &a, const Sample &b)
 }
 void CheckRow(const AnalysisLumaSource &src, int y, int x, int step, int n)
 {
-    std::array<Sample, 516> row{};
+    std::array<Sample, 962> row{};
     const Sample sentinel{65535, 65535, 65535};
     row[0] = row[n + 1] = sentinel;
     Assert::IsTrue(src.SampleRow(y, x, step, row.data() + 1, n));
@@ -138,6 +138,25 @@ for (const auto &c : layouts)
     Assert::IsFalse(src.SampleRow(0, 0, 2, out, 16));
 }
 } // namespace VideoProcessorTest
+TEST_METHOD(V210UhdSubtitleGridMatchesSingleSamplesAtEveryGroupPhaseAndTail)
+{
+    std::mt19937 rng(2104);
+    const Layout layout{"v210", F::NativeYuv422, E::V210};
+    for (int width : {3832, 3834, 3836, 3838, 3840})
+    {
+        auto src = MakeSource(layout, width, 3, 7);
+        std::vector<uint8_t> bytes(src.dataBytes + 1);
+        for (auto &value : bytes) value = static_cast<uint8_t>(rng());
+        src.data = bytes.data() + 1;
+        for (int x = 0; x < 12; ++x)
+        {
+            const int columns = (width - x + 3) / 4;
+            CheckRow(src, 2, x, 4, columns);
+            CheckRow(src, 1, x, 4, 1);
+            CheckRow(src, 1, x, 4, 2);
+        }
+    }
+}
 TEST_METHOD(PackedTailsCannotReadBeyondLastAccessiblePage)
 {
     SYSTEM_INFO system{};
@@ -162,6 +181,8 @@ TEST_METHOD(PackedTailsCannotReadBeyondLastAccessiblePage)
             CheckRow(src, 1, src.width - 2 * n, 2, n);
             CheckRow(src, 1, src.width - 2 * n + 1, 2, n);
         }
+        if (c.encoding == E::V210 && c.format == F::NativeYuv422)
+            for (int x : {0, 6, 12, 18}) CheckRow(src, 1, x, 4, (src.width - x + 3) / 4);
         CheckThreshold(src, 1, 0, src.width, 2, 96);
         if (CpuFeatures::SupportsAvx2Kernels())
         {
