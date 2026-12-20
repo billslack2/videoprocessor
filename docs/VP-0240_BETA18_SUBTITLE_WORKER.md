@@ -29,9 +29,9 @@ trigger frame and cannot prove panel scanout.
 - At rates above 30 fps, full scans can be two inputs apart. An intervening verification may
   confirm current glyphs against the last full proof. It adds no acquisition vote or hold time.
   Fresh or changed text on an intervening input may wait one frame for the next full scan.
-- Live displayed-cue recovery is enabled by default. Set `VP_SUBTITLE_DISPLAYED_RECOVERY=0` to
-  disable it for comparison. `VP_SUBTITLE_STROKE_TRIAL=1` independently enables diagnostics.
-  Start a new process for each switch combination.
+- Displayed-cue recovery, topology reuse and Smooth Motion cue-boundary handling are standard.
+  Enhanced logging adds stroke comparisons for diagnostics only. These measurements cannot
+  change picture framing or supply subtitle pixels.
 - Reuse starts with current calibrated ink across both search bands. Identical masks can reuse
   component traversal. Identical surviving components can reuse row grouping. Native backing,
   punctuation, fringe, ownership and cleanup checks remain current. An exhausted search budget
