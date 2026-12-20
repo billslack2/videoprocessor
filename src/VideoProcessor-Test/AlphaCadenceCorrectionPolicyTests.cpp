@@ -1282,6 +1282,9 @@ public:
             Assert::IsTrue(f.Step(age,true).action==action);
             ++f.s.counts.gaps;
             f.Hold(480,age,true); // no chain of ambiguous attempts
+            f.Hold(240,116,true); // independently return to the resting band
+            f.Hold(6,age);
+            Assert::IsTrue(f.Step(age,true).action==action);
         }
     }
     TEST_METHOD(RecoveredTimingNeverReplaysACompletedStep) {

@@ -101,6 +101,7 @@ public:
             swapchain == chain && display == monitor && PresentationConfig::MatchedSourceRate(referenceHz, hz)
             ? base : 0.0;
     }
+    bool Reacquiring() const { return reacquiring; }
     unsigned Learning() const { return learn; }
     unsigned Confirmed() const { return streak; }
 
@@ -230,13 +231,12 @@ public:
             // count the disappearance of evidence as a successful step.
             if (!locked && pending != AlphaCadenceAction::None && !detour &&
                 mode == 3 && f.mode == 3 && c.gaps >= counts.gaps &&
-                s.frequency == actedFrequency && !rearmSpent) {
+                s.frequency == actedFrequency) {
                 d.verificationCompleted = true;
                 d.verificationAction = pending;
                 d.lastVerificationValid = false;
                 pending = AlphaCadenceAction::None;
                 reacquiring = true;
-                rearmSpent = true;
             }
             if (reacquiring) stableStart = 0;
             PauseForEvidence();
@@ -359,6 +359,12 @@ public:
                 return d;
             }
             if (ctx.now < quietUntil || f.screen - stableStart < 3 * s.frequency) return d;
+            // One new attempt at outstanding debt. If its verification was
+            // also lost, require a return to the resting band before any
+            // more actions. A lost observation never proves a step.
+            const bool atRest = std::abs(phase) <= 0.30;
+            if (rearmSpent && !atRest) return d;
+            rearmSpent = !atRest;
             reacquiring = false;
             stableStart = 0;
             candidate = AlphaCadenceAction::None;
@@ -477,7 +483,7 @@ private:
     DisplayCountersV1 counts{};
     int64_t lastScreen = 0, quietUntil = 0, actedAt = 0, detour = 0, liveStart = 0;
     double mean = 0, base = 0, actedPhase = 0, lastDrift = 0;
-    // Only one independent rearm until a later step is actually verified.
+    // One independent rearm per unresolved episode.
     bool reacquiring = false, rearmSpent = false;
     int64_t stableStart = 0;
     double stablePhase = 0;

@@ -15314,6 +15314,7 @@ struct LibplaceboVideoRenderer::Impl
             SceneCutCorrection::Sample observation{};
             if (correctionInput.enabled)
                 displayObserver.TrySample(observation.frame, observation.counts, observation.frequency);
+            const bool wasReacquiring = sceneCut.Reacquiring();
             const double priorBase = sceneCut.Baseline();
             const bool credit = flipQueue.HasCredit() && !flipQueue.Bypassed();
             bool dropPrepared=false, repeatPrepared=false;
@@ -15369,6 +15370,11 @@ struct LibplaceboVideoRenderer::Impl
                     observation.frequency > 0 && observation.frame.screen ?
                         double(dequeueQpc-observation.frame.screen)*1000.0 / observation.frequency : -1.0,
                     sceneCut.Confirmed(), int(reserveEnabled));
+            if (wasReacquiring != sceneCut.Reacquiring())
+                DebugLog::Log("VP scene recovery: state=%s source=%llu observed=%llu gaps=%llu base_ms=%.3f age_ms=%.3f",
+                    sceneCut.Reacquiring() ? "reacquiring" : (sceneCut.Baseline() ? "settled" : "reset"),
+                    sourceSequence, observation.frame.source, observation.counts.gaps,
+                    sceneCut.Baseline(), observation.frame.totalMs);
             if (sceneCut.Baseline() != priorBase || correctionDecision.action != AlphaCadenceAction::None ||
                 correctionDecision.verificationCompleted)
                 DebugLog::Log("VP scene correction: source=%llu observed=%llu base_ms=%.3f age_ms=%.3f phase=%.5f action=%d scene=%llu frames_back=%u checked=%d verified=%d",
