@@ -1254,6 +1254,51 @@ public:
         f.Hold(600,133,true);
         Assert::IsFalse(f.policy.PreparingDrop());
     }
+    TEST_METHOD(InterruptedSceneStepNeedsNewIndependentEvidenceAndNewCut) {
+        for (const bool drop : {false,true}) {
+            Feed f; f.Learn();
+            const double age=drop ? 168.93 : 95.0;
+            const auto action=drop ? AlphaCadenceAction::Drop : AlphaCadenceAction::Repeat;
+            f.Hold(6,age);
+            Assert::IsTrue(f.Step(age,true).action==action);
+            f.s.counts.gaps+=19;
+            const auto lost=f.Step(age,true);
+            Assert::IsTrue(lost.verificationCompleted && !lost.lastVerificationSucceeded &&
+                !lost.lastVerificationValid && lost.verificationAction==action);
+            Assert::IsFalse(f.policy.RepeatQueued());
+            f.Hold(300,age,true); // no per-refresh proof
+            f.s.frame.phaseSince=f.s.frame.screen;
+            f.Hold(120,age,true);
+            ++f.s.counts.gaps; // restart qualification
+            f.Hold(120,age,true);
+            ++f.s.counts.held;
+            f.Hold(120,age,true);
+            f.Hold(1,age+8,true);
+            f.Hold(170,age,true);
+            f.Hold(60,age);
+            Assert::IsTrue(std::abs(f.policy.Baseline()-116)<0.001);
+            --f.i.sceneEventId;
+            Assert::IsTrue(f.Step(age,true).action==AlphaCadenceAction::None);
+            Assert::IsTrue(f.Step(age,true).action==action);
+            ++f.s.counts.gaps;
+            f.Hold(480,age,true); // no chain of ambiguous attempts
+            f.Hold(240,116,true); // independently return to the resting band
+            f.Hold(6,age);
+            Assert::IsTrue(f.Step(age,true).action==action);
+        }
+    }
+    TEST_METHOD(RecoveredTimingNeverReplaysACompletedStep) {
+        Feed f; f.Learn();
+        f.Hold(6,133);
+        Assert::IsTrue(f.Step(133,true).action==AlphaCadenceAction::Drop);
+        ++f.s.counts.gaps;
+        f.s.frame.phaseSince=f.s.frame.screen;
+        f.Hold(440,116,true);
+        f.Hold(6,102);
+        Assert::IsTrue(f.Step(102,true).action==AlphaCadenceAction::Repeat);
+        f.Hold(6,102);
+        Assert::IsTrue(f.Step(118.683).lastVerificationSucceeded);
+    }
     TEST_METHOD(StatsClearPreservesTargetButCancelsEvidenceWithoutArmingStartup) {
         Feed f; f.Learn();
         f.Hold(6,133);
