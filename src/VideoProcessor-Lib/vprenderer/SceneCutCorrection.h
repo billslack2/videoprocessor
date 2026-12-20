@@ -183,6 +183,7 @@ public:
             !f.mode || !f.source || f.source >= i.sourceSequence ||
             f.screen <= c.cutoff || !f.Recent(ctx.now, s.frequency) || !ValidDelay(f)) {
             streak = 0;
+            stableStart = 0;
             return d;
         }
         const double period = 1000.0 / i.displayRateHz;
@@ -224,6 +225,20 @@ public:
         // Do not replace an established delay with accumulated drift.
         const bool interrupted = lastScreen && f.screen - lastScreen > 3 * s.frequency;
         if (lastScreen && (interrupted || detour || c.gaps != counts.gaps || mode != f.mode)) {
+            // A lost observer interval can hide the result of a submitted
+            // action. Retire its ID as inconclusive. Never replay its cut or
+            // count the disappearance of evidence as a successful step.
+            if (!locked && pending != AlphaCadenceAction::None && !detour &&
+                mode == 3 && f.mode == 3 && c.gaps >= counts.gaps &&
+                s.frequency == actedFrequency && !rearmSpent) {
+                d.verificationCompleted = true;
+                d.verificationAction = pending;
+                d.lastVerificationValid = false;
+                pending = AlphaCadenceAction::None;
+                reacquiring = true;
+                rearmSpent = true;
+            }
+            if (reacquiring) stableStart = 0;
             PauseForEvidence();
             detour = 0;
             quietUntil = ctx.now + 3 * s.frequency;
@@ -326,6 +341,30 @@ public:
         const double phase = (f.totalMs - base) / period;
         d.phaseFrames = diag.phaseFrames = phase;
         diag.rawMismatchPpm = (i.captureRateHz / i.displayRateHz - 1) * 1e6;
+        if (reacquiring && !locked) {
+            // A new decision needs independent proof from the directly
+            // displayed stream. UI estimates and queued packets cannot vote.
+            d.timingStatus = AlphaCadenceTimingStatus::Measuring;
+            if (natural || f.mode != 3 || s.frequency != actedFrequency ||
+                f.source <= actedSource || f.screen <= actedAt || f.phaseSince <= 0 ||
+                f.phaseSince > f.screen || !f.Recent(ctx.now, s.frequency / 2)) {
+                stableStart = 0;
+                return d;
+            }
+            if (!fresh) return d;
+            if (!stableStart || f.phaseSince > stableStart ||
+                std::abs(phase - stablePhase) > 0.20) {
+                stableStart = f.screen;
+                stablePhase = phase;
+                return d;
+            }
+            if (ctx.now < quietUntil || f.screen - stableStart < 3 * s.frequency) return d;
+            reacquiring = false;
+            stableStart = 0;
+            candidate = AlphaCadenceAction::None;
+            streak = 0;
+            return d; // even a cut on the settling frame is already spent
+        }
         if (pending != AlphaCadenceAction::None) {
             // Ignore old reports still in flight. An unverified correction
             // cannot authorize another attempt.
@@ -341,6 +380,7 @@ public:
                 d.verificationCompleted = true;
                 d.verificationAction = pending;
                 d.lastVerificationValid = d.lastVerificationSucceeded = true;
+                rearmSpent = false;
             }
             pending = AlphaCadenceAction::None;
             streak = 0;
@@ -400,6 +440,7 @@ public:
     }
 private:
     void PauseForEvidence() {
+        stableStart = 0;
         if (pending != AlphaCadenceAction::None) locked = true;
         candidate = pending = AlphaCadenceAction::None;
         streak = learn = 0;
@@ -436,6 +477,10 @@ private:
     DisplayCountersV1 counts{};
     int64_t lastScreen = 0, quietUntil = 0, actedAt = 0, detour = 0, liveStart = 0;
     double mean = 0, base = 0, actedPhase = 0, lastDrift = 0;
+    // Only one independent rearm until a later step is actually verified.
+    bool reacquiring = false, rearmSpent = false;
+    int64_t stableStart = 0;
+    double stablePhase = 0;
     bool locked = false, learningExtra = false;
     int64_t learningStart = 0, streamAt = 0;
     AlphaCadenceAction candidate = AlphaCadenceAction::None, pending = AlphaCadenceAction::None;
