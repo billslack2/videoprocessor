@@ -21,19 +21,49 @@ private:
     double differenceHz = 0;
     bool qualified = false;
 
+    // A missing interval can break the observer's per-refresh accounting
+    // without changing either clock. Only the OSD fit may bridge that hole.
+    // Continuous also checks identity, one source per display and elapsed time.
+    bool SameCadence(const ObservedVideoDelayV1& s) const
+    {
+        const auto& a = last.counts;
+        const auto& b = s.counts;
+        if (b.dxgiHeld != a.dxgiHeld) return false;
+        const auto elapsed = s.screen - last.screen;
+        const bool shortRead = elapsed <= 3 * s.frequency;
+        if (shortRead && DisplayEventsUnchanged(a, b)) return true;
+        if (b.gaps < a.gaps || b.held != a.held || b.repeated != a.repeated ||
+            b.discarded != a.discarded || b.intervals <= a.intervals) return false;
+
+        const auto frames = b.displayed - a.displayed;
+        const auto intervals = b.intervals - a.intervals;
+        if (intervals > frames || intervals <= frames / 2) return false;
+        // A longer observer stall, or a gap without missing intervals,
+        // also needs advancing present timestamps at the same cadence.
+        if (!shortRead || intervals == frames) {
+            if (a.lastPresent <= 0 || b.lastPresent <= a.lastPresent ||
+                std::abs(double(b.lastPresent - a.lastPresent) - elapsed) * s.hz >= s.frequency)
+                return false;
+        }
+        // Require independent agreement from elapsed scanout time and
+        // capture-to-screen delay. Never interpolate missing timestamps.
+        const double periods = double(s.screen - last.screen) * s.hz / s.frequency;
+        return std::abs(periods - double(frames)) < 0.20 &&
+            std::abs(s.totalMs - last.totalMs) < 50.0 / s.hz;
+    }
+
     bool Continuous(const ObservedVideoDelayV1& s) const
     {
         return last.counts.cutoff == s.counts.cutoff && last.generation == s.generation &&
             last.epoch == s.epoch && last.revision == s.revision && last.viewport == s.viewport &&
             last.chain == s.chain && last.monitor == s.monitor && last.frequency == s.frequency &&
             PresentationConfig::MatchedSourceRate(last.hz, s.hz) &&
-            DisplayEventsUnchanged(last.counts, s.counts) &&
             s.counts.intervals >= last.counts.intervals &&
             s.counts.displayed >= last.counts.displayed && s.source >= last.source &&
             s.source - last.source == s.counts.displayed - last.counts.displayed &&
             ((s.source == last.source) == (s.screen == last.screen)) &&
-            s.screen >= last.screen && s.screen - last.screen <= 3 * s.frequency &&
-            std::abs(s.totalMs - last.totalMs) < 200.0 / s.hz;
+            s.screen >= last.screen && s.screen - last.screen <= 10 * s.frequency &&
+            std::abs(s.totalMs - last.totalMs) < 200.0 / s.hz && SameCadence(s);
     }
 
     void Fit(double captureHz)
@@ -92,7 +122,10 @@ public:
     double DifferenceHz() const { return qualified ? differenceHz : 0.0; }
     void Observe(const ObservedVideoDelayV1& s, double captureHz)
     {
-        if (!s.counts.fresh || s.counts.error || !s.counts.intervals || !s.counts.displayed ||
+        // A stale publication casts no vote. A fresh endpoint must still
+        // prove continuity with the last good one before resuming.
+        if (!s.counts.fresh && !s.counts.error) { Miss(); return; }
+        if (s.counts.error || !s.counts.intervals || !s.counts.displayed ||
             s.counts.cutoff <= 0 || s.frequency <= 0 || s.screen <= s.counts.cutoff ||
             !s.source || !s.generation || !s.epoch || !s.chain || !s.monitor || s.mode != 3 ||
             !(s.totalMs > 0 && s.totalMs < 2000) ||

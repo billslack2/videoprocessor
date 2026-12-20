@@ -17959,7 +17959,7 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
             lastObservation.clockTick = statsTick;
         }
         else if (displayed.observedHz == 0 && !lastObservation.correction.IsEmpty() &&
-            statsTick - lastObservation.clockTick <= observationHoldMs)
+            statsTick - lastObservation.clockTick <= 10000)
         {
             displayed.lastObservedDrift = lastObservation.drift;
             displayed.lastObservedCorrection = lastObservation.correction;
