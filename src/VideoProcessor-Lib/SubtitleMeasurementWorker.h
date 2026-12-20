@@ -1,14 +1,14 @@
 #pragma once
 #include <AnalysisFrame.h>
 #include <SubtitleBoxLookahead.h>
-#include <SubtitleBackedCueShadow.h>
+#include <SubtitleCueSeed.h>
 #include <SubtitleBackingPaddingEstimate.h>
 #include <SubtitleContinuitySampling.h>
 #include <SubtitleWorkerCueRecovery.h>
 #include <SubtitleWorkerPresentation.h>
 #include <AnalysisDiagnosticHooks.h>
 #include <DebugLog.h>
-#include <SubtitleStrokeTrial.h>
+#include <SubtitleStrokeDiagnostics.h>
 #include <SubtitleDisplayedRecovery.h>
 #include <SubtitleBarMissTrace.h>
 #include <algorithm>
@@ -84,28 +84,14 @@ public:
     SubtitleBoxDetector::Diagnostics TakeDetectorDiagnostics() {
         return (m_lastIntervening?m_interveningScanner:m_scanner).TakeDiagnostics();
     }
-    struct ShadowDiagnostics {
-        uint64_t checks=0,matches=0,changed=0,unknown=0,samples=0,seedBuilds=0,seedFailures=0,maxSeedGap=0;
-        uint64_t fullAgree=0,fullMissing=0,fullDifferent=0,fullPanelDifferent=0,apertureUnknown=0,contextChanges=0,discontinuities=0,firstSource=0,lastSource=0;
-        double checkMs=0,checkPeakMs=0,seedMs=0,seedPeakMs=0;
-    };
-    ShadowDiagnostics TakeShadowDiagnostics(){auto out=m_shadowDiagnostics;m_shadowDiagnostics={};return out;}
-    void ApplyShadowMailbox(SubtitleBackedCueShadow::Seed seed,uint64_t epoch) {
-        const auto start=std::chrono::steady_clock::now();
-        ++m_shadowDiagnostics.seedBuilds;
-        if(m_displayedEnabled && !seed.recovered)m_displayed.Learn(seed);
-        if(m_strokeEnabled){m_stroke.Learn(seed);m_shadowEpoch=epoch;return;}
-        if(!m_shadowEnabled){m_shadowEpoch=epoch;return;}
-        try {if(!m_shadow.SetSeed(std::move(seed)))++m_shadowDiagnostics.seedFailures;}
-        catch(...) {m_shadow.Reset();++m_shadowDiagnostics.seedFailures;}
-        const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
-        m_shadowDiagnostics.seedMs+=ms;m_shadowDiagnostics.seedPeakMs=(std::max)(m_shadowDiagnostics.seedPeakMs,ms);
-        m_shadowEpoch=epoch;
+    void ApplyCueSeed(const SubtitleCueSeed::Seed& seed,uint64_t epoch) {
+        if(!seed.recovered)m_displayed.Learn(seed);
+        if(DebugLog::IsEnhancedLoggingEnabled())m_stroke.Learn(seed);
+        m_seedEpoch=epoch;
     }
-    void InvalidateShadow(uint64_t epoch) {if(m_shadowEpoch!=epoch){m_stroke.Reset();m_shadow.Reset();m_shadowEpoch=epoch;}}
-    void EnableDisplayedRecovery(bool enable){m_displayedEnabled=enable;}
-    void EnableStrokeTrial(bool enabled){m_strokeEnabled=enabled;}
-    void EnableShadow(bool enabled){m_shadowEnabled=enabled;}
+    void InvalidateSeed(uint64_t epoch) {
+        if(m_seedEpoch!=epoch){m_stroke.Reset();m_seedEpoch=epoch;}
+    }
     // Prepared inputs are tagged with the format generation. Validate it
     // before binding the continuation verifier to the transport generation.
     template<class Publish>
@@ -156,30 +142,6 @@ public:
                 return current;
             }
         }
-        SubtitleBackedCueShadow::Result sample;
-        if(m_shadowEnabled) {
-            try {sample=m_shadow.Observe(source,key);} catch(...) {m_shadow.Reset();}
-            ++m_shadowDiagnostics.checks;
-            if(!m_shadowDiagnostics.firstSource)m_shadowDiagnostics.firstSource=key.identity.acceptedSequence;
-            m_shadowDiagnostics.lastSource=key.identity.acceptedSequence;
-            if(key.discontinuity)++m_shadowDiagnostics.discontinuities;
-            const auto& a=m_shadowLastKey.identity;const auto& b=key.identity;
-            if(m_shadowLastKey.width && (a.transportGeneration!=b.transportGeneration ||
-                a.sourceFormatGeneration!=b.sourceFormatGeneration || a.viewportGeneration!=b.viewportGeneration ||
-                a.rendererGeneration!=b.rendererGeneration || a.analysisDomainKey!=b.analysisDomainKey ||
-                m_shadowLastKey.policyGeneration!=key.policyGeneration || m_shadowLastKey.continuityGeneration!=key.continuityGeneration ||
-                m_shadowLastKey.width!=key.width || m_shadowLastKey.height!=key.height ||
-                m_shadowLastKey.nearBarDistance!=key.nearBarDistance || m_shadowLastKey.scriptHint!=key.scriptHint))
-                ++m_shadowDiagnostics.contextChanges;
-            m_shadowLastKey=key;
-            if(sample.decision==SubtitleBackedCueShadow::Result::Match)++m_shadowDiagnostics.matches;
-            else if(sample.decision==SubtitleBackedCueShadow::Result::Changed)++m_shadowDiagnostics.changed;
-            else ++m_shadowDiagnostics.unknown;
-            m_shadowDiagnostics.samples+=sample.samples;
-            m_shadowDiagnostics.maxSeedGap=(std::max)(m_shadowDiagnostics.maxSeedGap,sample.seedGap);
-            m_shadowDiagnostics.checkMs+=sample.elapsedMs;
-            m_shadowDiagnostics.checkPeakMs=(std::max)(m_shadowDiagnostics.checkPeakMs,sample.elapsedMs);
-        }
         if(m_analysisDomainKey!=key.identity.analysisDomainKey) {
             m_scanner.Reset();m_analysisDomainKey=key.identity.analysisDomainKey;
         }
@@ -227,16 +189,6 @@ public:
             m_barCueReference.scriptHint=key.scriptHint;m_barCueReference.nearBarDistance=key.nearBarDistance;
             m_barCueReference.optimizationMode=key.optimizationMode;m_barCueReference.analysisStride=key.analysisStride;
             m_barCueReference.text.bounds=result.text.bounds;m_barCueReference.ink=result.ink;
-        }
-        if(m_shadowEnabled && sample.decision==SubtitleBackedCueShadow::Result::Match) {
-            // The ordinary current-source scan remains the independent reference.
-            const int relation=m_shadow.CompareFullResult(result);
-            if(relation==0) {--m_shadowDiagnostics.matches;++m_shadowDiagnostics.unknown;
-                ++m_shadowDiagnostics.apertureUnknown;m_shadow.Reset();}
-            else if(relation==1)++m_shadowDiagnostics.fullMissing;
-            else if(relation==2)++m_shadowDiagnostics.fullDifferent;
-            else if(relation==4)++m_shadowDiagnostics.fullPanelDifferent;
-            else ++m_shadowDiagnostics.fullAgree;
         }
         // Presentation consumes the AR owner's planes. Keep the existing
         // independent subtitle-assisted AR measurement separate: it may report
@@ -529,9 +481,9 @@ public:
                 }
             }
         }
-        if(m_strokeEnabled)m_stroke.Compare(source,result);
+        if(DebugLog::IsEnhancedLoggingEnabled())m_stroke.Compare(source,result);
         m_cueRecovery.Apply(source,result,fps);
-        if(m_displayedEnabled && m_displayed.Apply(source,result,fps)) {
+        if(m_displayed.Apply(source,result,fps)) {
             m_cueRecovery.SetInterveningReference(result);
             DEBUGLOG_ENHANCED("VP displayed subtitle recovery: generation=%llu source=%llu current_rows=%d",result.identity.transportGeneration,result.identity.acceptedSequence,result.text.lineCount);
         }
@@ -545,14 +497,8 @@ private:
     SubtitleDisplayedRecovery m_displayed;
     SubtitleBarMissTrace m_barMissTrace;
     SubtitleBoxObservation m_barCueReference;
-    bool m_displayedEnabled=false;
-    SubtitleStrokeTrial m_stroke;
-    bool m_strokeEnabled=false;
-    SubtitleBackedCueShadow m_shadow;
-    ShadowDiagnostics m_shadowDiagnostics{};
-    SubtitleBoxObservation m_shadowLastKey{};
-    uint64_t m_shadowEpoch=0;
-    bool m_shadowEnabled=false;
+    SubtitleStrokeDiagnostics m_stroke;
+    uint64_t m_seedEpoch=0;
     std::unique_ptr<SubtitleWorkerPresentation> m_presentation;
     SubtitleWorkerCueRecovery m_cueRecovery;
     // Keep fallback grouping independent from the full scan's topology and tracking state.
@@ -644,40 +590,18 @@ public:
         uint64_t fullScans=0,refreshes=0,failed=0,dropped=0,requestMisses=0;
         uint64_t submitted=0,exactReads=0,deduplicated=0,expired=0;
         double fullMs=0,fullPeakMs=0,refreshMs=0,refreshPeakMs=0,queueWaitMs=0,queueWaitPeakMs=0;
-        uint64_t shadowChecks=0,shadowMatches=0,shadowChanged=0,shadowUnknown=0,shadowSamples=0;
-        uint64_t shadowSeedBuilds=0,shadowSeedFailures=0,shadowMaxSeedGap=0,shadowPublished=0,shadowMailboxDrops=0;
-        uint64_t shadowFullAgree=0,shadowFullMissing=0,shadowFullDifferent=0,shadowFullPanelDifferent=0,shadowApertureUnknown=0;
-        uint64_t shadowContextChanges=0,shadowDiscontinuities=0,shadowFirstSource=0,shadowLastSource=0;
+        uint64_t seedsPublished=0,seedMailboxDrops=0;
         uint64_t topologyReuseHits=0,topologyReuseMisses=0,topologyComparedCells=0,topologyBudgetSkips=0;
         uint64_t verifiedMaskHits=0,verifiedLayoutHits=0;
-        double shadowCheckMs=0,shadowCheckPeakMs=0,shadowSeedMs=0,shadowSeedPeakMs=0;
         size_t pending=0,ready=0;bool active=false;
     };
     Diagnostics TakeDiagnostics() {
         std::lock_guard<std::mutex> lock(m_mutex);
         auto out=m_diagnostics;out.pending=m_pending.size();out.ready=m_ready.size();out.active=m_active;
         m_diagnostics={};
-        out.shadowPublished=m_shadowPublished.exchange(0,std::memory_order_relaxed);
-        out.shadowMailboxDrops=m_shadowMailboxDrops.exchange(0,std::memory_order_relaxed);
+        out.seedsPublished=m_seedsPublished.exchange(0,std::memory_order_relaxed);
+        out.seedMailboxDrops=m_seedMailboxDrops.exchange(0,std::memory_order_relaxed);
         return out;
-    }
-    static bool StrokeTrialEnabled() {
-        static const bool enabled=[] {char value[2]{};const DWORD n=GetEnvironmentVariableA("VP_SUBTITLE_STROKE_TRIAL",value,sizeof(value));return n==1 && value[0]=='1';}();
-        return enabled;
-    }
-    static bool DisplayedRecoveryEnabled() {
-        static const bool enabled=[] {
-            char flag[2]{};
-            const auto size=GetEnvironmentVariableA("VP_SUBTITLE_DISPLAYED_RECOVERY",flag,2);
-            return !size || (size==1 && flag[0]=='1');
-        }();
-        return enabled;
-    }
-    static bool SeedMailboxEnabled() {return DisplayedRecoveryEnabled() || BackedShadowEnabled();}
-    static bool BackedShadowEnabled() {
-        if(StrokeTrialEnabled())return true;
-        static const bool enabled=[] {char value[2]{};return GetEnvironmentVariableA("VP_SUBTITLE_BACKED_SHADOW",value,sizeof(value))==1 && value[0]=='1';}();
-        return enabled;
     }
     // One immutable acquired mask. Contention only loses an optimization:
     // neither thread waits, and the renderer checks both inputs on every use.
@@ -695,43 +619,43 @@ public:
     }
     // Called only for the currently consumed cue. Never wait on the worker;
     // the bounded mailbox is drained and its prior references destroyed there.
-    void PublishBackedShadowSeed(const SubtitleBoxPreview& preview,const SubtitleBoxResult& accepted) {
-        if(!SeedMailboxEnabled() || preview.current.interveningGlyphs)return;
-        SubtitleBackedCueShadow::Seed seed;
-        if(!SubtitleBackedCueShadow::ExtractAccepted(preview,accepted,seed)) {
-            m_shadowEpoch.fetch_add(1,std::memory_order_relaxed);m_shadowLastCue=0;return;
+    void PublishCueSeed(const SubtitleBoxPreview& preview,const SubtitleBoxResult& accepted) {
+        if(preview.current.interveningGlyphs)return;
+        SubtitleCueSeed::Seed seed;
+        if(!SubtitleCueSeed::ExtractAccepted(preview,accepted,seed)) {
+            m_seedEpoch.fetch_add(1,std::memory_order_relaxed);m_seedLastCue=0;return;
         }
         const auto& id=seed.identity;
         // A recovered result can be published for stroke diagnostics without
         // installing a displayed seed. One genuinely fresh, newer result may
         // replace the exact nomination that this recovery consumed.
         const auto retired=preview.current.displayedSeedReplacementFor;
-        const bool freshReplacement=!seed.recovered && retired && id.acceptedSequence>m_shadowLastSequence &&
-            (retired==m_shadowLastSequence || retired==m_shadowRecoveredFrom);
-        if(m_shadowLastCue==seed.cue.cue && m_shadowLastTransport==id.transportGeneration &&
-           m_shadowLastDomain==id.analysisDomainKey && m_shadowLastPolicy==seed.policy &&
-           m_shadowLastContinuity==seed.continuity && m_shadowLastViewport==id.viewportGeneration &&
-           m_shadowLastFormat==id.sourceFormatGeneration && m_shadowLastRenderer==id.rendererGeneration &&
-           m_shadowLastNear==seed.nearBar && m_shadowLastOptimization==seed.optimization &&
-           m_shadowLastScript==int(seed.script) && m_shadowLastStride==seed.stride &&
-           m_shadowLastWidth==seed.width && m_shadowLastHeight==seed.height &&
+        const bool freshReplacement=!seed.recovered && retired && id.acceptedSequence>m_seedLastSequence &&
+            (retired==m_seedLastSequence || retired==m_seedRecoveredFrom);
+        if(m_seedLastCue==seed.cue.cue && m_seedLastTransport==id.transportGeneration &&
+           m_seedLastDomain==id.analysisDomainKey && m_seedLastPolicy==seed.policy &&
+           m_seedLastContinuity==seed.continuity && m_seedLastViewport==id.viewportGeneration &&
+           m_seedLastFormat==id.sourceFormatGeneration && m_seedLastRenderer==id.rendererGeneration &&
+           m_seedLastNear==seed.nearBar && m_seedLastOptimization==seed.optimization &&
+           m_seedLastScript==int(seed.script) && m_seedLastStride==seed.stride &&
+           m_seedLastWidth==seed.width && m_seedLastHeight==seed.height &&
            !freshReplacement &&
-           id.acceptedSequence>=m_shadowLastSequence && id.acceptedSequence-m_shadowLastSequence<16u*seed.stride)return;
-        std::unique_lock<std::mutex> lock(m_shadowMutex,std::try_to_lock);
-        if(!lock.owns_lock() || m_shadowPending) {
-            m_shadowMailboxDrops.fetch_add(1,std::memory_order_relaxed);
-            m_shadowEpoch.fetch_add(1,std::memory_order_relaxed);m_shadowLastCue=0;return;
+           id.acceptedSequence>=m_seedLastSequence && id.acceptedSequence-m_seedLastSequence<16u*seed.stride)return;
+        std::unique_lock<std::mutex> lock(m_seedMutex,std::try_to_lock);
+        if(!lock.owns_lock() || m_seedPending) {
+            m_seedMailboxDrops.fetch_add(1,std::memory_order_relaxed);
+            m_seedEpoch.fetch_add(1,std::memory_order_relaxed);m_seedLastCue=0;return;
         }
-        m_shadowRecoveredFrom=seed.recovered?retired:0;
-        m_shadowMailbox=std::move(seed);m_shadowMailboxEpoch=m_shadowEpoch.load(std::memory_order_relaxed);m_shadowPending=true;
-        m_shadowLastCue=accepted.cue;m_shadowLastTransport=id.transportGeneration;m_shadowLastDomain=id.analysisDomainKey;
-        m_shadowLastPolicy=preview.policyGeneration;m_shadowLastContinuity=preview.continuityGeneration;
-        m_shadowLastViewport=id.viewportGeneration;m_shadowLastFormat=id.sourceFormatGeneration;
-        m_shadowLastRenderer=id.rendererGeneration;m_shadowLastSequence=id.acceptedSequence;
-        m_shadowLastNear=m_shadowMailbox.nearBar;m_shadowLastOptimization=m_shadowMailbox.optimization;
-        m_shadowLastScript=int(m_shadowMailbox.script);m_shadowLastStride=m_shadowMailbox.stride;
-        m_shadowLastWidth=m_shadowMailbox.width;m_shadowLastHeight=m_shadowMailbox.height;
-        m_shadowPublished.fetch_add(1,std::memory_order_relaxed);
+        m_seedRecoveredFrom=seed.recovered?retired:0;
+        m_seedMailbox=std::move(seed);m_seedMailboxEpoch=m_seedEpoch.load(std::memory_order_relaxed);m_seedPending=true;
+        m_seedLastCue=accepted.cue;m_seedLastTransport=id.transportGeneration;m_seedLastDomain=id.analysisDomainKey;
+        m_seedLastPolicy=preview.policyGeneration;m_seedLastContinuity=preview.continuityGeneration;
+        m_seedLastViewport=id.viewportGeneration;m_seedLastFormat=id.sourceFormatGeneration;
+        m_seedLastRenderer=id.rendererGeneration;m_seedLastSequence=id.acceptedSequence;
+        m_seedLastNear=m_seedMailbox.nearBar;m_seedLastOptimization=m_seedMailbox.optimization;
+        m_seedLastScript=int(m_seedMailbox.script);m_seedLastStride=m_seedMailbox.stride;
+        m_seedLastWidth=m_seedMailbox.width;m_seedLastHeight=m_seedMailbox.height;
+        m_seedsPublished.fetch_add(1,std::memory_order_relaxed);
     }
     // Join worker and renderer records across threads on one monotonic clock.
     static int64_t TraceMonotonicUs() noexcept {
@@ -1204,12 +1128,7 @@ private:
             return GetEnvironmentVariableA("VP_OUTPUT_STALL_TRACE",value,sizeof(value))==1 && value[0]=='1';
         }();
         scanner.SetDetailedDiagnostics(detailed);
-        const bool displayed=DisplayedRecoveryEnabled();
-        scanner.EnableDisplayedRecovery(displayed);
-        if(displayed)DebugLog::Log("VP displayed subtitle recovery: enabled=1");
-        scanner.EnableStrokeTrial(StrokeTrialEnabled());
-        scanner.EnableShadow(BackedShadowEnabled() && !StrokeTrialEnabled());
-        if(StrokeTrialEnabled())DebugLog::Log("VP subtitle stroke trial: enabled=1 authority=none full_detector=1");
+        DEBUGLOG_ENHANCED("VP displayed subtitle recovery enabled with stroke diagnostics");
         SubtitleBarTrackingReference previous;
         for(;;) {
             Job job;
@@ -1224,17 +1143,17 @@ private:
             }
             Trace(job.key,"worker-start");
             const auto workStart=std::chrono::steady_clock::now();
-            const auto shadowRunEpoch=m_shadowEpoch.load(std::memory_order_relaxed);
-            if(!job.key.cadenceSkipped && SeedMailboxEnabled()) {
-                SubtitleBackedCueShadow::Seed seed;bool haveSeed=false;uint64_t seedEpoch=0;
+            const auto seedRunEpoch=m_seedEpoch.load(std::memory_order_relaxed);
+            if(!job.key.cadenceSkipped) {
+                SubtitleCueSeed::Seed seed;bool haveSeed=false;uint64_t seedEpoch=0;
                 {
-                    std::unique_lock<std::mutex> lock(m_shadowMutex,std::try_to_lock);
-                    if(lock.owns_lock() && m_shadowPending) {
-                        seed=std::move(m_shadowMailbox);seedEpoch=m_shadowMailboxEpoch;m_shadowPending=false;haveSeed=true;
+                    std::unique_lock<std::mutex> lock(m_seedMutex,std::try_to_lock);
+                    if(lock.owns_lock() && m_seedPending) {
+                        seed=std::move(m_seedMailbox);seedEpoch=m_seedMailboxEpoch;m_seedPending=false;haveSeed=true;
                     }
                 }
-                scanner.InvalidateShadow(shadowRunEpoch);
-                if(haveSeed && seedEpoch==shadowRunEpoch)scanner.ApplyShadowMailbox(std::move(seed),shadowRunEpoch);
+                scanner.InvalidateSeed(seedRunEpoch);
+                if(haveSeed && seedEpoch==seedRunEpoch)scanner.ApplyCueSeed(seed,seedRunEpoch);
             }
             const double waited=std::chrono::duration<double,std::milli>(workStart-job.queued).count();
             SubtitleBoxObservation result=job.key;
@@ -1250,12 +1169,6 @@ private:
             const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-workStart).count();
             const auto detector=scanner.TakeDetectorDiagnostics();
             const auto regroup=scanner.TakeRegroupDiagnostics();
-            auto shadow=scanner.TakeShadowDiagnostics();
-            if(BackedShadowEnabled() && m_shadowEpoch.load(std::memory_order_relaxed)!=shadowRunEpoch) {
-                shadow.unknown+=shadow.matches;shadow.matches=0;
-                shadow.fullAgree=shadow.fullMissing=shadow.fullDifferent=shadow.fullPanelDifferent=0;
-                ++shadow.contextChanges;
-            }
             if(!job.key.cadenceSkipped || result.analyzed) {
                 std::lock_guard<std::mutex> lock(m_earlyMutex);
                 auto& slot=m_early[job.key.identity.acceptedSequence%m_early.size()];
@@ -1265,21 +1178,6 @@ private:
             {
                 LifecycleEvents<2> events;
                 std::lock_guard<std::mutex> lock(m_mutex);
-                m_diagnostics.shadowChecks+=shadow.checks;m_diagnostics.shadowMatches+=shadow.matches;
-                m_diagnostics.shadowChanged+=shadow.changed;m_diagnostics.shadowUnknown+=shadow.unknown;
-                m_diagnostics.shadowSamples+=shadow.samples;m_diagnostics.shadowSeedBuilds+=shadow.seedBuilds;
-                m_diagnostics.shadowFullAgree+=shadow.fullAgree;m_diagnostics.shadowFullMissing+=shadow.fullMissing;
-                m_diagnostics.shadowFullDifferent+=shadow.fullDifferent;m_diagnostics.shadowFullPanelDifferent+=shadow.fullPanelDifferent;
-                m_diagnostics.shadowApertureUnknown+=shadow.apertureUnknown;
-                m_diagnostics.shadowContextChanges+=shadow.contextChanges;m_diagnostics.shadowDiscontinuities+=shadow.discontinuities;
-                if(!m_diagnostics.shadowFirstSource)m_diagnostics.shadowFirstSource=shadow.firstSource;
-                if(shadow.lastSource)m_diagnostics.shadowLastSource=shadow.lastSource;
-                m_diagnostics.shadowSeedFailures+=shadow.seedFailures;
-                m_diagnostics.shadowMaxSeedGap=(std::max)(m_diagnostics.shadowMaxSeedGap,shadow.maxSeedGap);
-                m_diagnostics.shadowCheckMs+=shadow.checkMs;
-                m_diagnostics.shadowCheckPeakMs=(std::max)(m_diagnostics.shadowCheckPeakMs,shadow.checkPeakMs);
-                m_diagnostics.shadowSeedMs+=shadow.seedMs;
-                m_diagnostics.shadowSeedPeakMs=(std::max)(m_diagnostics.shadowSeedPeakMs,shadow.seedPeakMs);
                 ++m_diagnostics.completedJobs;
                 if(result.analyzed)++m_diagnostics.successfulJobs;
                 else m_diagnostics.failedJobElapsedMs+=ms;
@@ -1339,16 +1237,16 @@ private:
     Diagnostics m_diagnostics;
     std::mutex m_trackingMutex;
     std::shared_ptr<const SubtitleBoxObservation> m_trackingReference;
-    std::mutex m_shadowMutex;
-    SubtitleBackedCueShadow::Seed m_shadowMailbox{};
-    bool m_shadowPending=false;uint64_t m_shadowMailboxEpoch=0;
-    std::atomic<uint64_t> m_shadowEpoch{1},m_shadowPublished{0},m_shadowMailboxDrops{0};
+    std::mutex m_seedMutex;
+    SubtitleCueSeed::Seed m_seedMailbox{};
+    bool m_seedPending=false;uint64_t m_seedMailboxEpoch=0;
+    std::atomic<uint64_t> m_seedEpoch{1},m_seedsPublished{0},m_seedMailboxDrops{0};
     // Only the renderer publishes; the worker never reads these tags.
-    uint64_t m_shadowRecoveredFrom=0;
-    uint64_t m_shadowLastCue=0,m_shadowLastTransport=0,m_shadowLastDomain=0,m_shadowLastPolicy=0;
-    uint64_t m_shadowLastContinuity=0,m_shadowLastViewport=0,m_shadowLastFormat=0,m_shadowLastRenderer=0,m_shadowLastSequence=0;
-    int m_shadowLastNear=0,m_shadowLastOptimization=0,m_shadowLastScript=0,m_shadowLastWidth=0,m_shadowLastHeight=0;
-    unsigned m_shadowLastStride=0;
+    uint64_t m_seedRecoveredFrom=0;
+    uint64_t m_seedLastCue=0,m_seedLastTransport=0,m_seedLastDomain=0,m_seedLastPolicy=0;
+    uint64_t m_seedLastContinuity=0,m_seedLastViewport=0,m_seedLastFormat=0,m_seedLastRenderer=0,m_seedLastSequence=0;
+    int m_seedLastNear=0,m_seedLastOptimization=0,m_seedLastScript=0,m_seedLastWidth=0,m_seedLastHeight=0;
+    unsigned m_seedLastStride=0;
     std::mutex m_earlyMutex;
     std::array<std::shared_ptr<const SubtitleWorkerPresentation::Early>,SubtitleBoxLookahead::MaxFrames> m_early{};
     std::mutex m_mutex;

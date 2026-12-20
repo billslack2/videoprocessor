@@ -119,7 +119,7 @@ enum class SubtitleScriptHint : int
 class SubtitleBoxDetector
 {
 public:
-    SubtitleBoxDetector();
+    SubtitleBoxDetector() = default;
     // Diagnostic counters are independent of detection state and survive Reset.
     // Analyze elapsed includes nested Detect elapsed; these are wall durations.
     struct Diagnostics {

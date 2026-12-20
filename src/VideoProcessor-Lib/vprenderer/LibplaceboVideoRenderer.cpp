@@ -5543,11 +5543,6 @@ struct LibplaceboVideoRenderer::Impl
     SmActiveWorkTrace smActiveTrace;
     SmActiveWorkTrace::EmissionGate smActiveTraceEmission;
     bool smActiveTraceAnnounced=false;
-    const bool cueBoundaryTrialEnabled = [] {
-        char value[2]{};
-        const DWORD n=GetEnvironmentVariableA("VP_SM_CUE_BOUNDARY_TRIAL",value,sizeof(value));
-        return n==0 || (n==1 && value[0]=='1');
-    }();
     uint64_t cueEvidencePresent=0,cueEvidenceAbsent=0,cueEvidenceUnknown=0,cueEvidenceRejected=0;
     double cueEvidenceTotalMs=0,cueEvidencePeakMs=0;
     uint64_t incidentAttemptSerial=0;
@@ -16644,7 +16639,7 @@ struct LibplaceboVideoRenderer::Impl
                 }
             }
             subtitleMeasurementWorker.PublishTrackingReference(subtitleBoxPresentation);
-            subtitleMeasurementWorker.PublishBackedShadowSeed(currentSubtitlePreview,subtitleBoxResult);
+            subtitleMeasurementWorker.PublishCueSeed(currentSubtitlePreview,subtitleBoxResult);
             bool subtitleMoveValid=false,subtitleHookBound=false;
             const auto previousDisplayBounds=subtitlePaddingGuard.DisplayBounds();
             const int previousGlyphHeight=subtitlePaddingGuard.GlyphHeight();
@@ -17365,7 +17360,7 @@ struct LibplaceboVideoRenderer::Impl
             // Only an actual new/revised packet can seal the new conclusion.
             subtitleSourcePreparation.completeForRepeat=currentSubtitleComplete &&
                 (!temporalSubtitleComposition || capturedSubtitlePacketNew);
-            if(cueBoundaryTrialEnabled && completeSubtitleComposition && capturedSubtitlePacketNew) {
+            if(completeSubtitleComposition && capturedSubtitlePacketNew) {
                 const auto evidenceStart=SteadyClock::now();
                 const auto evidence=TemporalCueEvidence::Build<TemporalRenderer::CueMixEvidence>(
                     currentSubtitlePreview,subtitleBoxResult,relocatedSubtitle,sourcePreparationContext,
@@ -17590,22 +17585,11 @@ struct LibplaceboVideoRenderer::Impl
                     static_cast<unsigned long long>(worker.guardRegroupAttempts),static_cast<unsigned long long>(worker.guardRegroupCompleted),
                     worker.guardRegroupElapsedMs,worker.guardRegroupPeakMs);
             }
-            {char topology[2]{};
-                const DWORD topologyLength=GetEnvironmentVariableA("VP_SUBTITLE_TOPOLOGY_REUSE",topology,sizeof(topology));
-                if(topologyLength==0 || (topologyLength==1 && topology[0]=='1'))
-                    DEBUGLOG_ENHANCED("VP subtitle topology reuse: schema=2 window_s=%.3f hits=%llu misses=%llu compared_cells=%llu budget_skips=%llu verified_masks=%llu verified_rows=%llu scope=current_mask_component_traversal",
-                        seconds,worker.topologyReuseHits,worker.topologyReuseMisses,worker.topologyComparedCells,worker.topologyBudgetSkips,
-                        worker.verifiedMaskHits,worker.verifiedLayoutHits);
-            }
-            if(SubtitleMeasurementWorker::BackedShadowEnabled())
-                DEBUGLOG_ENHANCED("VP backed subtitle shadow: schema=1 window_s=%.3f checks=%llu matches=%llu changed=%llu unknown=%llu samples=%llu seed_builds=%llu seed_failures=%llu published=%llu mailbox_drops=%llu max_seed_gap=%llu full_agree=%llu full_missing=%llu full_different=%llu full_panel_different=%llu aperture_unknown=%llu context_changes=%llu discontinuities=%llu first_source=%llu last_source=%llu check_sum_ms=%.3f check_peak_ms=%.3f seed_sum_ms=%.3f seed_peak_ms=%.3f full_grouping_skipped=0 authority=none",
-                    seconds,worker.shadowChecks,worker.shadowMatches,worker.shadowChanged,worker.shadowUnknown,
-                    worker.shadowSamples,worker.shadowSeedBuilds,worker.shadowSeedFailures,worker.shadowPublished,
-                    worker.shadowMailboxDrops,worker.shadowMaxSeedGap,worker.shadowFullAgree,worker.shadowFullMissing,
-                    worker.shadowFullDifferent,worker.shadowFullPanelDifferent,worker.shadowApertureUnknown,
-                    worker.shadowContextChanges,worker.shadowDiscontinuities,worker.shadowFirstSource,worker.shadowLastSource,
-                    worker.shadowCheckMs,worker.shadowCheckPeakMs,
-                    worker.shadowSeedMs,worker.shadowSeedPeakMs);
+            DEBUGLOG_ENHANCED("VP subtitle topology reuse: schema=2 window_s=%.3f hits=%llu misses=%llu compared_cells=%llu budget_skips=%llu verified_masks=%llu verified_rows=%llu scope=current_mask_component_traversal",
+                seconds,worker.topologyReuseHits,worker.topologyReuseMisses,worker.topologyComparedCells,worker.topologyBudgetSkips,
+                worker.verifiedMaskHits,worker.verifiedLayoutHits);
+            DEBUGLOG_ENHANCED("VP subtitle cue seeds: published=%llu mailbox_drops=%llu",
+                worker.seedsPublished,worker.seedMailboxDrops);
             for(int mode=0;mode<2;++mode) {
                 DEBUGLOG_ENHANCED("SUBTITLE PERFORMANCE GPU: schema=2 window_s=%.3f mode=%s composition_attempts=%llu attempt_cpu_avg_ms=%.3f gpu_samples=%llu gpu_avg_ms=%.3f gpu_peak_ms=%.3f timing=async_stage sampled=alternating_frames included_in_gpu_frame_total=1",
                     seconds,mode?"generated_gray":"black",subtitlePerf.compose[mode],subtitlePerf.compose[mode]?subtitlePerf.composeCpu[mode]/subtitlePerf.compose[mode]:0,
@@ -23036,17 +23020,15 @@ releaseDriftBaseRetention =
                     processed.subtitleFallbackOutputs-oldProcessing.subtitleFallbackOutputs,
                     temporalRenderer.SubtitleFallbackReason(),
                     subtitlePacketCaptures,subtitlePacketReuses,subtitlePacketRevisions);
-                if(cueBoundaryTrialEnabled) {
-                    DEBUGLOG_ENHANCED("VP cue-boundary trial: mixed_draws=%llu floor_unknown=%llu floor_changed=%llu floor_context=%llu floor_no_admissible=%llu avoided_older_fallback=%llu last_decision=%s evidence_present_total=%llu evidence_absent_total=%llu evidence_unknown_total=%llu evidence_rejected_total=%llu evidence_total_ms=%.3f evidence_peak_ms=%.3f",
-                        processed.cueTrialMixedOutputs-oldProcessing.cueTrialMixedOutputs,
-                        processed.cueTrialFloorOnlyUnknown-oldProcessing.cueTrialFloorOnlyUnknown,
-                        processed.cueTrialFloorOnlyChanged-oldProcessing.cueTrialFloorOnlyChanged,
-                        processed.cueTrialFloorOnlyContext-oldProcessing.cueTrialFloorOnlyContext,
-                        processed.cueTrialFloorOnlyNoAdmissible-oldProcessing.cueTrialFloorOnlyNoAdmissible,
-                        processed.cueTrialAvoidedFallback-oldProcessing.cueTrialAvoidedFallback,
-                        temporalRenderer.CueBoundaryDecisionName(),cueEvidencePresent,cueEvidenceAbsent,
-                        cueEvidenceUnknown,cueEvidenceRejected,cueEvidenceTotalMs,cueEvidencePeakMs);
-                }
+                DEBUGLOG_ENHANCED("VP cue-boundary: mixed_draws=%llu floor_unknown=%llu floor_changed=%llu floor_context=%llu floor_no_admissible=%llu avoided_older_fallback=%llu last_decision=%s evidence_present_total=%llu evidence_absent_total=%llu evidence_unknown_total=%llu evidence_rejected_total=%llu evidence_total_ms=%.3f evidence_peak_ms=%.3f",
+                    processed.cueTrialMixedOutputs-oldProcessing.cueTrialMixedOutputs,
+                    processed.cueTrialFloorOnlyUnknown-oldProcessing.cueTrialFloorOnlyUnknown,
+                    processed.cueTrialFloorOnlyChanged-oldProcessing.cueTrialFloorOnlyChanged,
+                    processed.cueTrialFloorOnlyContext-oldProcessing.cueTrialFloorOnlyContext,
+                    processed.cueTrialFloorOnlyNoAdmissible-oldProcessing.cueTrialFloorOnlyNoAdmissible,
+                    processed.cueTrialAvoidedFallback-oldProcessing.cueTrialAvoidedFallback,
+                    temporalRenderer.CueBoundaryDecisionName(),cueEvidencePresent,cueEvidenceAbsent,
+                    cueEvidenceUnknown,cueEvidenceRejected,cueEvidenceTotalMs,cueEvidencePeakMs);
                 lastPictureProcessingStatistics=processed;
                 const auto worker=lookaheadMeasurementWorker.Snapshot();
                 const auto& old=previousWorkerMetrics;
@@ -30145,7 +30127,6 @@ void LibplaceboVideoRenderer::RenderLoop()
                     sourceSubtitleMode==SubtitlePreviewMode::GeneratedGrayBackground;
                 const uint64_t temporalCaptureEpoch=frameGeneration*1315423911ULL+
                     static_cast<uint64_t>(sourceSubtitleMode)+1ULL;
-                m_impl->temporalRenderer.SetCueBoundaryTrial(m_impl->cueBoundaryTrialEnabled);
                 m_impl->temporalRenderer.Begin(m_impl->activeSettings.motion,captureRateHz,motionDisplayHz,
                     state&&state->displayMode&&state->displayMode->IsInterlaced(),
                     state&&state->displayMode?static_cast<int>(state->displayMode->FirstFieldOrder()):0,

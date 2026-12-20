@@ -186,13 +186,6 @@ namespace
 
 
 }
-SubtitleBoxDetector::SubtitleBoxDetector()
-{
-    char* value=nullptr;size_t length=0;
-    if(_dupenv_s(&value,&length,"VP_SUBTITLE_TOPOLOGY_REUSE")==0 && value)
-        m_topologyEnabled=value[0]=='1' && value[1]=='\0';
-    std::free(value);
-}
 
 void SubtitleBoxDetector::InvalidateTopology()
 {
@@ -644,7 +637,7 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
     // must match before replay. No old luma, labels, decisions or output pixels
     // are reused. Scratch and retained topology are capped on the worker heap.
     constexpr size_t TopologyPixelLimit=65536;
-    const bool topologyTrial=m_topologyEnabled && m_topologyContext.valid;
+    const bool reuseTopology=m_topologyEnabled && m_topologyContext.valid;
     const auto sameRect=[](const SubtitleBoxRect& a,const SubtitleBoxRect& b) {
         return a.left==b.left && a.top==b.top && a.right==b.right && a.bottom==b.bottom;
     };
@@ -653,9 +646,9 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
     std::shared_ptr<const RowLayout> priorLayout;
     bool sameMask=false;
     TopologyPass nextTopology;
-    bool topologyCollect=topologyTrial;
+    bool topologyCollect=reuseTopology;
     size_t topologyCompareRemaining=65536; // Bound total verification work per Detect.
-    if(topologyTrial) {
+    if(reuseTopology) {
         for(auto& pass:m_topologyPasses)if(pass.valid && pass.w==w && pass.h==h &&
             pass.generation==source.generation && pass.accepted==acceptedPictureBounds &&
             pass.step==step && pass.top==top && pass.bottom==bottom && pass.pictureTop==pictureTop &&
@@ -743,7 +736,7 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
             }
         }
         if(!reused) {m_flood.clear();m_flood.push_back(origin);m_mask[origin]=2;
-            if(topologyTrial)++m_diagnostics.topologyReuseMisses;}
+            if(reuseTopology)++m_diagnostics.topologyReuseMisses;}
         for(size_t q=0;q<m_flood.size();++q)
         {
             const int i=m_flood[q], cy=i/w, cx=i-cy*w;
@@ -806,7 +799,7 @@ bool SubtitleBoxDetector::Detect(const AnalysisLumaSource& source, int pictureTo
         }
         if(nextComponentLabel>=MaxComponents) { m_workLimit=true;m_diagnosticReason="component-budget";m_diagnosticComponentCount=nextComponentLabel;return false; }
     }
-    if(topologyTrial) {
+    if(reuseTopology) {
         if(topologyCollect) {
             nextTopology.valid=true;
             TopologyPass* destination=priorTopology;

@@ -784,7 +784,7 @@ public:
             else {PanelToBar(base,150,275,490);Text(base,220,320,14);}
             auto native=ScaledFixture(base,1,p210);
             SubtitleBoxDetector baseline,trial;
-            baseline.SetTopologyReuseEnabledForTesting(false);trial.SetTopologyReuseEnabledForTesting(true);
+            baseline.SetTopologyReuseEnabledForTesting(false);
             baseline.SetNearBarDistance(20);trial.SetNearBarDistance(20);
             uint64_t totalHits=0,totalCompared=0;
             for(uint64_t seq=1;seq<=10;++seq) {
@@ -844,7 +844,7 @@ public:
             source.rowBytes=source.chromaRowBytes=width*2;source.generation=1;
             source.format=p210?AnalysisLumaFormat::P210:AnalysisLumaFormat::P010;
             SubtitleBoxDetector baseline,trial;baseline.SetTopologyReuseEnabledForTesting(false);
-            trial.SetTopologyReuseEnabledForTesting(true);uint64_t hits=0;
+            uint64_t hits=0;
             for(uint64_t seq=1;seq<=3;++seq) {
                 baseline.ResetForFreshFrame();trial.ResetForFreshFrame();
                 trial.SetTopologyReuseContext(1,2,3,4,5,6,7,seq,seq,seq*100,1,false);

@@ -867,7 +867,7 @@ TEST_CLASS(MotionRendererTests){public:
 
     TEST_METHOD(MissingSubtitleNeverReplaysMovieAcrossCueFlagModes) {
         for(bool trial:{false,true}) for(bool confirmedNoCue:{false,true}) {
-            SubtitlePacketHoldFixture f;f.g.temporal.SetCueBoundaryTrial(trial);f.Seed();
+            SubtitlePacketHoldFixture f;f.g.temporal.SetCueBoundaryForTesting(trial);f.Seed();
             for(uint64_t sequence=2;sequence<=7;++sequence) {
                 f.Capture(sequence,false,false,1,1,false,24,confirmedNoCue);
                 for(int output=0;output<4;++output) {
@@ -986,7 +986,7 @@ TEST_CLASS(MotionRendererTests){public:
 
     TEST_METHOD(MissingSubtitleUsesCurrentFloorBeforeTargetAcquisition) {
         for(bool trial:{false,true}) for(int fault=0;fault<4;++fault) {
-            SubtitlePacketHoldFixture f;f.g.temporal.SetCueBoundaryTrial(trial);
+            SubtitlePacketHoldFixture f;f.g.temporal.SetCueBoundaryForTesting(trial);
             f.geometry.outputContract=101;f.Seed();f.Capture(2,false,false);
             auto current=f.geometry;current.cleaned=false;
             if(fault==1)current.outputContract=102;
@@ -1893,7 +1893,7 @@ TEST_CLASS(MotionRendererTests){public:
             // Discard packet, temporal and peak history between cases while
             // retaining this device's compiled shader programs.
             g.temporal.ResetHistoryAfterSourceGap();
-            g.temporal.SetCueBoundaryTrial(trial);
+            g.temporal.SetCueBoundaryForTesting(trial);
             const auto before=g.temporal.ProcessingSnapshot();
             MotionConfig::Settings settings;
             settings.smoothMotion="always";settings.mixer="linear";settings.deinterlace="off";
@@ -1958,7 +1958,7 @@ TEST_CLASS(MotionRendererTests){public:
     TEST_METHOD(CueTrialRetainsScheduledFloorWhenRadiusAndGeometryExcludeAllCandidates) {
         constexpr double sourceHz=24000.0/1001.0, displayHz=59.951;
         for(bool trial:{false,true}) {
-            GpuFixture g;g.temporal.SetCueBoundaryTrial(trial);
+            GpuFixture g;g.temporal.SetCueBoundaryForTesting(trial);
             MotionConfig::Settings settings;
             settings.smoothMotion="always";settings.mixer="linear";settings.deinterlace="off";
             for(uint64_t sequence=1;sequence<=2;++sequence) {
@@ -1998,7 +1998,7 @@ TEST_CLASS(MotionRendererTests){public:
     TEST_METHOD(CueBoundaryEvidenceRejectsLateContradictoryAndDuplicateAnnotations) {
         using Evidence=TemporalRenderer::CueMixEvidence;
         using Status=Evidence::Status;
-        GpuFixture g;g.temporal.SetCueBoundaryTrial(true);
+        GpuFixture g;
         MotionConfig::Settings settings;
         settings.smoothMotion="always";settings.mixer="linear";settings.deinterlace="off";
         Evidence present{};present.status=Status::Present;present.cue=1;
@@ -2011,20 +2011,19 @@ TEST_CLASS(MotionRendererTests){public:
         Assert::IsFalse(g.temporal.AnnotateCueMixEvidence(1,absent),L"Present cue was annotated absent");
         Assert::IsTrue(g.temporal.AnnotateCueMixEvidence(1,present));
         Assert::IsFalse(g.temporal.AnnotateCueMixEvidence(1,present),L"Immutable evidence was overwritten");
-        g.temporal.SetCueBoundaryTrial(true);
+        g.temporal.SetCueBoundaryForTesting(true);
         Assert::IsFalse(g.temporal.AnnotateCueMixEvidence(1,present),L"Idempotent setter reset evidence");
         g.temporal.Begin(settings,24000.0/1001.0,59.951,false,0,1,2,1001.0/24000.0,false,true);
         Assert::IsTrue(g.temporal.CaptureCompleteComposition(g.device->gpu,g.cleanInput,2,false));
         Assert::IsFalse(g.temporal.AnnotateCueMixEvidence(1,present),L"Late worker evidence changed old history");
         Assert::IsFalse(g.temporal.AnnotateCueMixEvidence(2,present),L"Absent cue was annotated present");
         Assert::IsTrue(g.temporal.AnnotateCueMixEvidence(2,absent));
-        g.temporal.SetCueBoundaryTrial(false);g.temporal.SetCueBoundaryTrial(true);
+        g.temporal.SetCueBoundaryForTesting(false);g.temporal.SetCueBoundaryForTesting(true);
         Assert::IsFalse(g.temporal.AnnotateCueMixEvidence(2,absent),L"Mode toggle resurrected stale proof");
     }
     TEST_METHOD(CueBoundaryTrialDoesNotReplayOldMovieWhileSubtitleIsAbsentOrUnknown) {
         for(bool confirmedNoCue:{false,true}) {
             SubtitlePacketHoldFixture f;
-            f.g.temporal.SetCueBoundaryTrial(true);
             const auto capture=[&](uint64_t source,bool cue,bool oldScene) {
                 std::vector<float> picture(64*64*4),layer(64*64*4);
                 for(int y=0;y<64;++y)for(int x=0;x<64;++x) {
