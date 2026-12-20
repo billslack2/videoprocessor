@@ -117,7 +117,7 @@ struct PassiveDisplayObserver::State {
             current - delay.screen > 3 * frequency) delay = {};
         if (delay.screen && (delay.generation != loggedDelay.generation ||
             delay.epoch != loggedDelay.epoch || delay.mode != loggedDelay.mode ||
-            delay.screen - loggedDelay.screen >= frequency)) {
+            delay.screen - loggedDelay.screen >= frequency * (DebugLog::IsEnhancedLoggingEnabled() ? 1 : 60))) {
             DebugLog::Log("VP observed display delay: generation=%llu epoch=%llu source=%llu mode=%u swap_end_qpc=%lld screen_qpc=%lld present_ms=%.3f total_ms=%.3f headroom_samples=%u work_min_ms=%.3f flip_min_ms=%.3f display_wait_ms=%.3f callback_screen_ms=%.3f callback_dequeue_ms=%.3f render_samples_5s=%u render_avg_ms=%.3f render_max_ms=%.3f headroom_avg_ms=%.3f headroom_worst_ms=%.3f submit_avg_ms=%.3f packet_lag_avg_ms=%.3f",
                 delay.generation, delay.epoch, delay.source, delay.mode, delay.swapEnd, delay.screen,
                 delay.leadMs, delay.totalMs, headroom.samples, headroom.workMs, headroom.flipMs, meter.LastDisplayWaitMs(),

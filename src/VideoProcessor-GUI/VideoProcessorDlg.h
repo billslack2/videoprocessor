@@ -1085,6 +1085,7 @@ protected:
 	void UpdateStatsOverlay(bool resetCounters = false);
 	OsdCounters m_statsBaseline;
 	uint64_t m_lastDisplayCountLogTick = 0;
+	OutputBreakdown m_lastLoggedOutput{};
 	OsdPlaybackSession m_osdPlaybackSession;
 	struct
 	{

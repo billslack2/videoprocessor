@@ -5168,7 +5168,8 @@ struct LibplaceboVideoRenderer::Impl
         const double inputHz = w.firstCallback && w.lastCallback > w.firstCallback ?
             (w.lastSequence - w.firstSequence) * static_cast<double>(sample.qpcFrequency) /
             (w.lastCallback - w.firstCallback) : 0.0;
-        DebugLog::Log("VP async flip window: generation=%llu epoch=%llu window_ms=%llu source=%llu sources=%llu repeats=%llu skipped=%llu nonadvancing=%llu fifo_after=%zu..%zu slot_wait_peak_ms=%.3f slot_to_submit_end_peak_ms=%.3f over_budget=%llu swap_peak_ms=%.3f callback_to_submit_peak_ms=%.3f submit_gap_peak_ms=%.3f source_gap_peak_ms=%.3f two_refresh=%lld slot_failures_total=%llu busy_retries_total=%llu software_sleeps=%llu sleep_peak_ms=%.3f avoided_sleeps=%llu avoided_peak_ms=%.3f pending_est=%d..%d sync_hz=%.6f source_hz=%.6f sync_span_s=%.2f stats_status=%s target_hz=%.6f dxgi_diagnostic_only=1 capture_holds=%llu capture_peak_ms=%.3f render_ahead=%llu handoff_wait_peak_ms=%.3f handoff_late_peak_ms=%.3f"
+        if (DebugLog::IsEnhancedLoggingEnabled() || w.skipped || w.repeats || w.nonadvancing || w.overBudget || w.captureHolds)
+            DebugLog::Log("VP async flip window: generation=%llu epoch=%llu window_ms=%llu source=%llu sources=%llu repeats=%llu skipped=%llu nonadvancing=%llu fifo_after=%zu..%zu slot_wait_peak_ms=%.3f slot_to_submit_end_peak_ms=%.3f over_budget=%llu swap_peak_ms=%.3f callback_to_submit_peak_ms=%.3f submit_gap_peak_ms=%.3f source_gap_peak_ms=%.3f two_refresh=%lld slot_failures_total=%llu busy_retries_total=%llu software_sleeps=%llu sleep_peak_ms=%.3f avoided_sleeps=%llu avoided_peak_ms=%.3f pending_est=%d..%d sync_hz=%.6f source_hz=%.6f sync_span_s=%.2f stats_status=%s target_hz=%.6f dxgi_diagnostic_only=1 capture_holds=%llu capture_peak_ms=%.3f render_ahead=%llu handoff_wait_peak_ms=%.3f handoff_late_peak_ms=%.3f"
             " display_intervals=%llu longest_refreshes=%u held_present=%u held_source=%llu"
             " pid=%lu chain=%p epoch_start_qpc=%lld first_submit_qpc=%lld last_end_qpc=%lld qpc_hz=%lld first_input=%llu over_budget_within_after_queue_wait=%llu"
             " slot_excluding_eligibility_peak_ms=%.3f eligibility_peak_ms=%.3f transfer_hits=%llu transfer_fallbacks=%llu"
@@ -5426,17 +5427,18 @@ struct LibplaceboVideoRenderer::Impl
         const auto now=GetTickCount64();
         if (now<transferReportAt) return;
         transferReportAt=now+5000;
-        if (preparationPeak.source) preparationPeak.Log("peak");
+        if (preparationPeak.source && DebugLog::IsEnhancedLoggingEnabled()) preparationPeak.Log("peak");
         auto& osd=statsOverlayStage.stats;
         if (osd.started || osd.applied || osd.issued || osd.failures || osd.stale || osd.busy || osd.deferred) {
-            DebugLog::Log("VP stats stage window: started=%llu issued=%llu applied=%llu stale=%llu map_busy=%llu pending_polls=%llu failures=%llu worker_peak_ms=%.4f issue_peak_ms=%.4f after_present_peak_ms=%.4f update_peak_ms=%.3f",
+            if (DebugLog::IsEnhancedLoggingEnabled() || osd.failures)
+                DebugLog::Log("VP stats stage window: started=%llu issued=%llu applied=%llu stale=%llu map_busy=%llu pending_polls=%llu failures=%llu worker_peak_ms=%.4f issue_peak_ms=%.4f after_present_peak_ms=%.4f update_peak_ms=%.3f",
                 osd.started,osd.issued,osd.applied,osd.stale,osd.busy,osd.deferred,osd.failures,
                 osd.cpuPeak,osd.issuePeak,osd.servicePeak,osd.latencyPeak);
             osd={};
         }
         if (cropOffered || cropDirect || cropUsed) {
             const auto jobs=cropHandoffWorker.Snapshot();
-            DebugLog::Log("VP crop preparation window: offered=%llu used=%llu direct=%llu direct_peak_ms=%.3f worker_peak_ms=%.3f cancelled_total=%llu incomplete_total=%llu",
+            DEBUGLOG_ENHANCED("VP crop preparation window: offered=%llu used=%llu direct=%llu direct_peak_ms=%.3f worker_peak_ms=%.3f cancelled_total=%llu incomplete_total=%llu",
                 cropOffered,cropUsed,cropDirect,cropDirectPeakMs,cropWorkerPeakMs,jobs.cancelled,jobs.failed);
             cropOffered=cropUsed=cropDirect=0;
             cropDirectPeakMs=cropWorkerPeakMs=0;
@@ -5445,7 +5447,8 @@ struct LibplaceboVideoRenderer::Impl
         auto& s=transfer.stats;
         if (s.stale) DebugLog::Log("VP transfer last stale: generation=%llu source=%llu offer_qpc=%lld wake_qpc=%lld ready_qpc=%lld",
             s.staleGeneration,s.staleSequence,s.staleOffer,s.staleWake,s.staleReady);
-        DebugLog::Log("VP transfer worker window: offered=%llu copies=%llu before_slot=%llu stale=%llu busy=%llu map_miss=%llu failures=%llu worker_peak_ms=%.3f prepare_peak_ms=%.3f"
+        if (DebugLog::IsEnhancedLoggingEnabled() || s.failures || s.stale)
+            DebugLog::Log("VP transfer worker window: offered=%llu copies=%llu before_slot=%llu stale=%llu busy=%llu map_miss=%llu failures=%llu worker_peak_ms=%.3f prepare_peak_ms=%.3f"
             " busy_pairs=%llu alternate_maps=%llu retries=%llu retry_offers=%llu after_slot=%llu"
             " early_lock_miss=%llu head_pending_early=%llu head_pending_slot=%llu missing_head=%llu missing_next=%llu"
             " draw_attempts=%llu draw_offers=%llu draw_peak_ms=%.3f wake_peak_ms=%.3f offer_ready_peak_ms=%.3f ready_issue_peak_ms=%.3f"
@@ -5570,7 +5573,7 @@ struct LibplaceboVideoRenderer::Impl
             invokePeak=(std::max)(invokePeak,invokeMs);hdrPeak=(std::max)(hdrPeak,hdrMs);
             if(now-start<5000)return;
             const auto mean=[this](double total){return total<0?-1.0:total/count;};
-            DebugLog::Log("VP new frame timing: generation=%llu first=%llu last=%llu n=%llu window_ms=%llu thread=%lu wall_ms=%.3f cpu_ms=%.3f wait_ms=%.3f pre_ms=%.3f prepare_ms=%.3f invoke_ms=%.3f invoke_cpu_ms=%.3f invoke_peak_ms=%.3f callbacks_ms=%.3f hdr_ms=%.3f hdr_cpu_ms=%.3f hdr_peak_ms=%.3f basis=mean_thread_kernel_user invalid=-1",
+            DEBUGLOG_ENHANCED("VP new frame timing: generation=%llu first=%llu last=%llu n=%llu window_ms=%llu thread=%lu wall_ms=%.3f cpu_ms=%.3f wait_ms=%.3f pre_ms=%.3f prepare_ms=%.3f invoke_ms=%.3f invoke_cpu_ms=%.3f invoke_peak_ms=%.3f callbacks_ms=%.3f hdr_ms=%.3f hdr_cpu_ms=%.3f hdr_peak_ms=%.3f basis=mean_thread_kernel_user invalid=-1",
                 current.generation,first,source,count,now-start,GetCurrentThreadId(),mean(wall),mean(cpu),
                 cpu<0 || cpu>wall?-1.0:mean(wall-cpu),mean(pre),mean(prepare),mean(invoke),mean(invokeCpu),
                 invokePeak,mean(callbacks),mean(hdr),mean(hdrCpu),hdrPeak);
@@ -17576,7 +17579,7 @@ struct LibplaceboVideoRenderer::Impl
                 worker.completedJobs?worker.queueWaitMs/worker.completedJobs:0,worker.queueWaitPeakMs,
                 worker.pending,worker.active?1:0,worker.ready,worker.dropped,worker.requestMisses);
             if (outputTraceEnabled) {
-                DebugLog::Log("VP subtitle worker detail: schema=1 window_s=%.3f generation=%llu through_source=%llu mode=%d overlap_passes=%llu overlap_sum_ms=%.3f overlap_peak_ms=%.3f widened_passes=%llu widened_sum_ms=%.3f widened_peak_ms=%.3f finite_card_reuses=%llu physical_regroup_attempts=%llu physical_regroup_completed=%llu physical_regroup_sum_ms=%.3f physical_regroup_peak_ms=%.3f guard_regroup_attempts=%llu guard_regroup_completed=%llu guard_regroup_sum_ms=%.3f guard_regroup_peak_ms=%.3f timing=elapsed_worker subsets_overlap_do_not_sum",
+                DEBUGLOG_ENHANCED("VP subtitle worker detail: schema=1 window_s=%.3f generation=%llu through_source=%llu mode=%d overlap_passes=%llu overlap_sum_ms=%.3f overlap_peak_ms=%.3f widened_passes=%llu widened_sum_ms=%.3f widened_peak_ms=%.3f finite_card_reuses=%llu physical_regroup_attempts=%llu physical_regroup_completed=%llu physical_regroup_sum_ms=%.3f physical_regroup_peak_ms=%.3f guard_regroup_attempts=%llu guard_regroup_completed=%llu guard_regroup_sum_ms=%.3f guard_regroup_peak_ms=%.3f timing=elapsed_worker subsets_overlap_do_not_sum",
                     seconds, static_cast<unsigned long long>(frameGeneration),
                     static_cast<unsigned long long>(sourceSequence), static_cast<int>(subtitlePreviewMode),
                     static_cast<unsigned long long>(worker.overlapPasses),worker.overlapElapsedMs,worker.overlapPeakMs,
@@ -17590,12 +17593,12 @@ struct LibplaceboVideoRenderer::Impl
             {char topology[2]{};
                 const DWORD topologyLength=GetEnvironmentVariableA("VP_SUBTITLE_TOPOLOGY_REUSE",topology,sizeof(topology));
                 if(topologyLength==0 || (topologyLength==1 && topology[0]=='1'))
-                    DebugLog::Log("VP subtitle topology reuse: schema=2 window_s=%.3f hits=%llu misses=%llu compared_cells=%llu budget_skips=%llu verified_masks=%llu verified_rows=%llu scope=current_mask_component_traversal",
+                    DEBUGLOG_ENHANCED("VP subtitle topology reuse: schema=2 window_s=%.3f hits=%llu misses=%llu compared_cells=%llu budget_skips=%llu verified_masks=%llu verified_rows=%llu scope=current_mask_component_traversal",
                         seconds,worker.topologyReuseHits,worker.topologyReuseMisses,worker.topologyComparedCells,worker.topologyBudgetSkips,
                         worker.verifiedMaskHits,worker.verifiedLayoutHits);
             }
             if(SubtitleMeasurementWorker::BackedShadowEnabled())
-                DebugLog::Log("VP backed subtitle shadow: schema=1 window_s=%.3f checks=%llu matches=%llu changed=%llu unknown=%llu samples=%llu seed_builds=%llu seed_failures=%llu published=%llu mailbox_drops=%llu max_seed_gap=%llu full_agree=%llu full_missing=%llu full_different=%llu full_panel_different=%llu aperture_unknown=%llu context_changes=%llu discontinuities=%llu first_source=%llu last_source=%llu check_sum_ms=%.3f check_peak_ms=%.3f seed_sum_ms=%.3f seed_peak_ms=%.3f full_grouping_skipped=0 authority=none",
+                DEBUGLOG_ENHANCED("VP backed subtitle shadow: schema=1 window_s=%.3f checks=%llu matches=%llu changed=%llu unknown=%llu samples=%llu seed_builds=%llu seed_failures=%llu published=%llu mailbox_drops=%llu max_seed_gap=%llu full_agree=%llu full_missing=%llu full_different=%llu full_panel_different=%llu aperture_unknown=%llu context_changes=%llu discontinuities=%llu first_source=%llu last_source=%llu check_sum_ms=%.3f check_peak_ms=%.3f seed_sum_ms=%.3f seed_peak_ms=%.3f full_grouping_skipped=0 authority=none",
                     seconds,worker.shadowChecks,worker.shadowMatches,worker.shadowChanged,worker.shadowUnknown,
                     worker.shadowSamples,worker.shadowSeedBuilds,worker.shadowSeedFailures,worker.shadowPublished,
                     worker.shadowMailboxDrops,worker.shadowMaxSeedGap,worker.shadowFullAgree,worker.shadowFullMissing,

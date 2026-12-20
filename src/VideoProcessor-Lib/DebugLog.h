@@ -156,7 +156,7 @@ public:
 			GetLoggingEnabled().store(true, std::memory_order_release);
 			try
 			{
-				GetWriterThread() = std::thread(WriterThreadProc);
+				GetWriterThread() = std::thread(WriterThreadProc, retentionCount);
 			}
 			catch (...)
 			{
@@ -231,7 +231,39 @@ private:
 		std::time_t cachedTimestamp = static_cast<std::time_t>(-1);
 		char timestampText[32]{};
 		bool haveTimestamp = false;
-		explicit FileSink(std::ofstream& output) : file(output) {}
+		const std::string path;
+		const size_t retention;
+		const uint64_t limit;
+		uint64_t written = 0;
+		uint64_t retryAt = 0;
+		ULONGLONG nextReport = 0;
+		Metrics previous{};
+
+		explicit FileSink(std::ofstream& output, const std::string& activePath = {},
+			size_t count = DebugLogRetention::DEFAULT_COUNT, uint64_t maxBytes = 20ull * 1024 * 1024)
+			: file(output), path(activePath), retention(count), limit(maxBytes)
+		{
+			if (!path.empty()) written = static_cast<uint64_t>(file.tellp());
+		}
+
+		// Only the consumer touches the filesystem. Rotate between complete batches.
+		void RotateIfNeeded(size_t bytes)
+		{
+			if (path.empty() || written + bytes <= limit || GetTickCount64() < retryAt) return;
+			file.close();
+			if (retention == 1)
+				file.open(path, std::ios::binary | std::ios::trunc);
+			else
+			{
+				DebugLogRetention::Rotate(path, retention);
+				file.open(path, std::ios::binary | std::ios::app | std::ios::ate);
+			}
+			if (!file) file.open(path, std::ios::binary | std::ios::app | std::ios::ate);
+			written = file ? static_cast<uint64_t>(file.tellp()) : limit;
+			// A locked archive can prevent rotation. Preserve incoming diagnostics
+			// and avoid retrying every batch while another process holds the file.
+			retryAt = written ? GetTickCount64() + 60000 : 0;
+		}
 		size_t WriteBatch(const Transport::Record* records, size_t count)
 		{
 			size_t used = 0;
@@ -253,12 +285,20 @@ private:
 				std::memcpy(buffer.get() + used, record.message, record.length); used += record.length;
 				buffer[used++] = '\n';
 			}
+			RotateIfNeeded(used);
 			file.write(buffer.get(), static_cast<std::streamsize>(used));
+			if (file.good()) written += used;
 			return file.good() ? used : 0;
 		}
 		void Flush() { file.flush(); }
 		size_t Report(const Metrics& metrics)
 		{
+			const auto now = GetTickCount64();
+			if (!IsEnhancedLoggingEnabled() && now < nextReport &&
+				metrics.droppedFull == previous.droppedFull && metrics.truncated == previous.truncated &&
+				metrics.writeFailures == previous.writeFailures) return 0;
+			nextReport = now + 60000;
+			previous = metrics;
 			Transport::Record record;
 			record.timestamp = std::time(nullptr);
 			const int length = std::snprintf(record.message, sizeof(record.message),
@@ -291,16 +331,16 @@ private:
 		}
 	};
 
-	static void WriterThreadProc()
+	static void WriterThreadProc(size_t retentionCount)
 	{
-		std::ofstream file(GetLogFilePath(), std::ios::app);
+		std::ofstream file(GetLogFilePath(), std::ios::binary | std::ios::app | std::ios::ate);
 		if (!file.is_open())
 		{
 			GetLoggingEnabled().store(false, std::memory_order_release);
 			GetTransport().Close();
 			return;
 		}
-		FileSink sink{file};
+		FileSink sink{file, GetLogFilePath(), retentionCount};
 		GetTransport().Run(sink, IsLoggingRequested);
 		file.close(); // Also outside every producer bookkeeping section.
 	}

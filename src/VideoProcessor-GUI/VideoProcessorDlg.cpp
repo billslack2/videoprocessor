@@ -17412,7 +17412,7 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 		cadenceDisplayRate, cadenceContract, cadenceWaitingForRates, observedDrift ? &driftSample : nullptr);
 	const ULONGLONG cadenceLogTick = GetTickCount64();
 	if (cadenceCaptureActive &&
-		cadenceLogTick - m_lastCadenceIntervalLogTick >= 10000)
+		cadenceLogTick - m_lastCadenceIntervalLogTick >= (DebugLog::IsEnhancedLoggingEnabled() ? 10000 : 60000))
 	{
 		m_lastCadenceIntervalLogTick = cadenceLogTick;
 		if (measureDisplayRate)
@@ -17457,7 +17457,7 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 	{
 		m_processCpuUsage.Sample();
 		const uint64_t cpuLogTick = GetTickCount64();
-		if (m_processCpuUsage.Valid() && cpuLogTick - m_lastCpuLoadLogTick >= 10000)
+		if (m_processCpuUsage.Valid() && cpuLogTick - m_lastCpuLoadLogTick >= (DebugLog::IsEnhancedLoggingEnabled() ? 10000 : 60000))
 		{
 			m_lastCpuLoadLogTick = cpuLogTick;
 			DebugLog::Log(
@@ -17965,11 +17965,17 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
             displayed.lastObservedCorrection = lastObservation.correction;
         }
     }
+    const auto split = displayed.OutputByCause();
+    const bool outputChanged = split.plannedDrops != m_lastLoggedOutput.plannedDrops ||
+        split.unplannedDrops != m_lastLoggedOutput.unplannedDrops ||
+        split.plannedRepeats != m_lastLoggedOutput.plannedRepeats ||
+        split.unplannedRepeats != m_lastLoggedOutput.unplannedRepeats;
     if (displayed.hasPlaybackCounters && displayed.playbackPhase == OsdPlaybackSession::Phase::Counting &&
-        (snapshotBaseline || statsTick - m_lastDisplayCountLogTick >= 5000))
+        (snapshotBaseline || outputChanged || !m_lastDisplayCountLogTick ||
+            statsTick - m_lastDisplayCountLogTick >= (DebugLog::IsEnhancedLoggingEnabled() ? 5000 : 60000)))
     {
         m_lastDisplayCountLogTick = statsTick;
-        const auto split = displayed.OutputByCause();
+        m_lastLoggedOutput = split;
         const auto output = displayed.OutputFrames();
         const auto& d = displayed.displayCounters;
         DebugLog::Log("OSD output counts: cutoff=%lld first_qpc=%lld last_qpc=%lld shown=%llu discarded=%llu held=%llu repeated_presents=%llu intervals=%llu gaps=%llu fresh=%d error=%u dxgi_held=%llu vp_drops=%llu vp_repeats=%llu dropped=%llu repeated=%llu coverage=%s planned_drops=%llu planned_repeats=%llu unplanned_drops=%llu unplanned_repeats=%llu",
