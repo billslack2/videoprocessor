@@ -2,6 +2,7 @@
 #include "CppUnitTest.h"
 #include <CadenceIntervalEstimate.h>
 #include <OsdDisplayRate.h>
+#include <vprenderer/DisplayObserverRetry.h>
 #include <SettledVideoDelay.h>
 #include <limits>
 
@@ -143,6 +144,24 @@ namespace Tests
             Assert::IsFalse(e.UsingTrend());
             Assert::AreEqual(0.0,e.TrendSeconds());
             Assert::AreEqual(600.0,e.EvidenceSeconds());
+        }
+        TEST_METHOD(ObserverRetrySurvivesRepeatedTimeoutsAndResetsAfterHealth)
+        {
+            DisplayObserverRetry retry;
+            for (unsigned delay : {1u,2u,4u,8u,16u,32u,32u,32u}) {
+                retry.Health(1000,true);
+                retry.Health(30000,true);
+                Assert::AreEqual(delay,retry.BackoffSeconds());
+            }
+            retry.Health(1000,true);
+            retry.Health(30000,false);
+            retry.Health(33000,true);
+            Assert::AreEqual(32u,retry.BackoffSeconds());
+            for (unsigned session=0;session<8;++session) {
+                retry.Health(1000,true);
+                retry.Health(31000,true);
+                Assert::AreEqual(1u,retry.BackoffSeconds());
+            }
         }
         TEST_METHOD(ObserverGapsPreserveOnlyProvenClockContinuity)
         {
