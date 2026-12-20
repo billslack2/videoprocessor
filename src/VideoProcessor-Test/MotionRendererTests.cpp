@@ -1330,8 +1330,16 @@ TEST_CLASS(MotionRendererTests){public:
                 g.UploadComposition(false,0);
                 g.temporal.Begin(settings,24,60,false,0,1,sequence,double(sequence-1)/24,false,complete);
                 Assert::IsTrue(complete?
-                    g.temporal.CaptureCompleteComposition(g.device->gpu,source,sequence,true):
+                    g.temporal.CaptureCompleteComposition(g.device->gpu,source,sequence,false):
                     g.temporal.Capture(g.device->gpu,source,sequence));
+                if (complete) {
+                    // UploadComposition(false,0) supplies two glyph-free inputs.
+                    // Unknown cue evidence intentionally prevents cross-frame mixing.
+                    TemporalRenderer::CueMixEvidence evidence{};
+                    evidence.status=TemporalRenderer::CueMixEvidence::Status::ConfirmedAbsent;
+                    evidence.contextFingerprint=1;
+                    Assert::IsTrue(g.temporal.AnnotateCueMixEvidence(sequence,evidence));
+                }
             }
             auto params=pl_render_default_params;
             params.deband_params=nullptr;
