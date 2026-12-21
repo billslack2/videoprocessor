@@ -36,14 +36,20 @@ class OsdClockOffset
     struct Point { int64_t screen; double ms; };
     std::deque<Point> points;
     ObservedVideoDelayV1 last{};
-    double origin = 0;
+    double origin = 0, stepsMs = 0;
+    ScanoutProgress previous{};
+    bool stepChanged=false;
     uint64_t signal = 0;
 public:
-    void Reset() { points.clear(); last={}; origin=0; }
+    void Reset() { points.clear(); last={}; previous={}; origin=stepsMs=0; stepChanged=false; }
+    double AccountedMs() const { return stepsMs; }
+    bool StepChanged() const { return stepChanged; }
     double OriginMs() const { return origin; }
 
-    bool Observe(const ObservedVideoDelayV1& s, double& offset, uint64_t inputSignal=0)
+    bool Observe(const ObservedVideoDelayV1& s, double& offset, uint64_t inputSignal=0,
+        const ScanoutProgress& progress={})
     {
+        stepChanged=false;
         if (signal!=inputSignal) Reset();
         signal=inputSignal;
         if (!s.counts.fresh || s.counts.error) { points.clear(); return false; }
@@ -69,6 +75,20 @@ public:
         }
         const bool duplicate = last.screen && s.screen==last.screen && s.source==last.source;
         if (duplicate && points.empty()) return false;
+        // Remove the signed whole-refresh change from accumulated clock
+        // drift exactly once. Raw timing error stays relative to the scene
+        // target. A hold and a skip in one batch can have zero net effect.
+        if (last.screen && progress.tracked && previous.tracked && progress.serial>previous.serial) {
+            stepChanged=true;
+            const double frames=(double(progress.held)-previous.held) +
+                (double(progress.reused)-previous.reused) - (double(progress.skipped)-previous.skipped);
+            const double step=frames*1000.0/s.hz;
+            if (origin && progress.screen>last.screen && progress.screen<=s.screen &&
+                std::abs(s.totalMs-last.totalMs-step)<250.0/s.hz)
+                stepsMs+=step;
+            points.clear();
+        }
+        previous=progress;
         // Never smooth a queue step into a series of fractional frames.
         if (last.screen && (s.screen-last.screen>last.frequency ||
             !DisplayEventsUnchanged(last.counts,s.counts) || last.counts.dxgiHeld!=s.counts.dxgiHeld ||
@@ -86,7 +106,7 @@ public:
         std::sort(sorted,sorted+n);
         const double median=(sorted[(n-1)/2]+sorted[n/2])*0.5;
         if (!origin) origin=median;
-        offset=median-origin;
+        offset=median-origin-stepsMs;
         return true;
     }
 };

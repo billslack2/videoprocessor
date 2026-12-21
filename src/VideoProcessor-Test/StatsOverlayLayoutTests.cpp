@@ -412,6 +412,34 @@ public:
         return e;
     }
 
+    TEST_METHOD(ScanoutProgressPreservesCombinedEventsAndRejectsObserverGaps)
+    {
+        Meter m;
+        int64_t at=1000000;
+        auto push=[&](uint64_t src,int refresh,bool repeat=false) {
+            at+=16683*refresh;
+            auto i=Frame(at-40000);
+            i.hz=59.941; i.trackSources=true; i.source=src;
+            i.clock={1,i.start-20,1000000,i.start-20,i.start-20};
+            i.capture=at-148000;
+            i.repeat=i.plannedRepeat=repeat;
+            auto e=Present(i.start,at); e.mode=3;
+            m.SubmitIntent(i); m.ObserveEvent(e); m.Drain(1000000);
+        };
+        push(10,1); push(11,1); push(13,1); push(14,1);
+        auto p=m.LatestDelay().progress;
+        Assert::IsTrue(p.serial==1 && p.skipped==1 && p.Matches(-1,12));
+        push(14,1,true); push(15,1);
+        p=m.LatestDelay().progress;
+        Assert::IsTrue(p.serial==2 && p.reused==1 && p.Matches(1,14));
+        push(17,2);
+        p=m.LatestDelay().progress;
+        Assert::IsTrue(p.serial==3 && p.held==1 && p.skipped==2 && !p.Matches(-1,16));
+        m.ReportGap(); push(22,1); push(23,1);
+        p=m.LatestDelay().progress;
+        Assert::IsTrue(p.serial==3 && p.skipped==2);
+    }
+
     TEST_METHOD(ScreenClockProtocolDistinguishesZeroFromUnavailable)
     {
         using namespace PassiveDisplayProtocol;
@@ -1981,7 +2009,7 @@ public:
             VerifyNative(s);
         }
     }
-    TEST_METHOD(EpsonTimingFitsFiveNativeLinesAndUsesTheObservedDelayPair)
+    TEST_METHOD(EpsonTimingFitsNativeLinesAndUsesTheObservedDelayPair)
     {
         auto s = Example(true);
         s.sceneDetectMode=L"Correction";
@@ -1992,6 +2020,9 @@ public:
         sample.mode=3; sample.counts=s.displayCounters; sample.hz=24;
         sample.totalMs=264; sample.presentMs=126; sample.referenceMs=263.19;
         s.SetObservedPresentation(sample,1.0/57600);
+        s.adjustment={-1,SceneAdjustment::Verified,120};
+        auto& p=s.scanoutProgress;
+        p.tracked=p.paired=true; p.serial=1; p.priorSource=119; p.source=121; p.refreshes=1;
         s.headroom.frameSamples=120;
         s.headroom.average={8.78,21.05,32.92};
         s.headroom.peak={9.28,22.25,32.42};
@@ -2000,7 +2031,7 @@ public:
         const int available=StatsOverlayLayout::Width-StatsOverlayLayout::Padding-StatsOverlayLayout::ValueX(g.dc);
         const auto* first=&Find(layout,L"Presentation:");
         const auto* end=&Find(layout,L"Stats elapsed:");
-        Assert::IsTrue(end-first==5);
+        Assert::IsTrue(end-first==9);
         for (auto* row=first;row!=end;++row) {
             Assert::IsFalse(row->wrap);
             Assert::IsTrue(StatsOverlayLayout::FitText(g.dc,row->value,available)==row->value);
@@ -2008,8 +2039,12 @@ public:
         Assert::IsTrue(first[0].value==L"Independent Flip    Queue 3/8");
         Assert::IsTrue(first[1].value==L"264 ms   Renderer 138 ms   Present 126 ms");
         Assert::IsTrue(first[2].value==L"avg 8.78 ms (21%)   max 9.28 ms (22%)");
-        Assert::IsTrue(first[3].value==L"+0.81 ms   +2.6 ms/h   ~16h per frame");
-        Assert::IsTrue(first[4].value==L"Drop eligible in ~10h   26.3 ms left");
+        Assert::IsTrue(first[3].value==L"+0.81 ms   +2.6 ms/h");
+        Assert::IsTrue(first[4].value==L"Drop every ~16h");
+        Assert::IsTrue(first[5].value==L"+0.02 frames   +0.81 ms");
+        Assert::IsTrue(first[6].value==L"Drop eligible in ~10h   26.3 ms left");
+        Assert::IsTrue(first[7].value==L"Drop 1 frame   verified");
+        Assert::IsTrue(first[8].value==L"2 source steps / 1 refresh");
         VerifyNative(s);
     }
 

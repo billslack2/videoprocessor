@@ -5,6 +5,8 @@
 static constexpr const char* VP_PLAYBACK_COUNTERS_EXPORT = "VideoProcessorGetPlaybackCountersV1";
 // Optional. During startup qualification only the mode is usable (totalMs=0).
 static constexpr const char* VP_OBSERVED_PRESENTATION_EXPORT = "VideoProcessorGetObservedPresentationV1";
+static constexpr const char* VP_OBSERVED_PRESENTATION_V3_EXPORT = "VideoProcessorGetObservedPresentationV3";
+using GetObservedPresentationV3Fn = bool (__cdecl *)(const IVideoRenderer*, ObservedPresentationV3*);
 static constexpr const char* VP_OBSERVED_PRESENTATION_V2_EXPORT = "VideoProcessorGetObservedPresentationV2";
 using GetObservedPresentationV2Fn = bool (__cdecl *)(const IVideoRenderer*, ObservedPresentationV2*);
 static constexpr const char* VP_OBSERVED_DELAY_EXPORT = "VideoProcessorGetObservedDelayV1";

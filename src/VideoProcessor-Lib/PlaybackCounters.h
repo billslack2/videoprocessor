@@ -97,6 +97,34 @@ struct ObservedPresentationV2 : ObservedVideoDelayV1
     double presentMs = 0, referenceMs = 0;
 };
 
+// Same-source scanout evidence, retained through batched observer delivery.
+// An extra hold and a skipped source may occur in the very same interval.
+struct ScanoutProgress
+{
+    uint64_t serial=0, skipped=0, reused=0, held=0;
+    uint64_t priorSource=0, source=0;
+    int64_t screen=0;
+    uint32_t refreshes=0;
+    bool tracked=false, paired=false, plannedRepeat=false;
+    bool Matches(int direction, uint64_t requested) const {
+        if (!requested || !priorSource || refreshes!=1) return false;
+        if (direction<0) return priorSource+1==requested && source==requested+1;
+        return direction>0 && plannedRepeat && priorSource==requested && source==requested;
+    }
+};
+struct SceneAdjustment
+{
+    enum State : uint32_t { None, Checking, Verified, Unconfirmed };
+    int direction=0;
+    State state=None;
+    uint64_t source=0;
+};
+struct ObservedPresentationV3 : ObservedPresentationV2
+{
+    ScanoutProgress progress{};
+    SceneAdjustment adjustment{};
+};
+
 struct OutputBreakdown
 {
     uint64_t plannedDrops, plannedRepeats, unplannedDrops, unplannedRepeats;

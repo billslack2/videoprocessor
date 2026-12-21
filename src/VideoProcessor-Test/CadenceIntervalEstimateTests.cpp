@@ -208,6 +208,34 @@ namespace Tests
             }
         }
 
+        TEST_METHOD(ScanoutStepsLeaveContinuousMeasuredDriftAndAreAppliedOnce)
+        {
+            OsdClockOffset clock;
+            ScanoutProgress p{};
+            p.tracked=p.paired=true;
+            double ms=0;
+            for(int i=0;i<35;++i) {
+                auto s=Observation(0,0);
+                s.screen+=i*s.frequency/5;
+                s.counts.lastPresent=s.screen-480000;
+                s.source+=12*i; s.counts.intervals+=12*i; s.counts.displayed+=12*i;
+                s.totalMs=148+(i>=6 ? 0.3 : 0);
+                if(i>=12 && i<18) s.totalMs-=1000.0/60;
+                if(i==12 || i==18 || i==24) {
+                    ++p.serial; p.screen=s.screen;
+                    if(i==12) ++p.skipped;
+                    if(i==18) ++p.reused;
+                    if(i==24) { ++p.skipped; ++p.held; }
+                }
+                clock.Observe(s,ms,1,p);
+                if(i>=11) {
+                    Assert::IsTrue(clock.Observe(s,ms,1,p));
+                    Assert::AreEqual(0.3,ms,1e-8);
+                }
+            }
+            Assert::AreEqual(0.0,clock.AccountedMs(),1e-8);
+        }
+
         TEST_METHOD(PhysicalClockSurvivesProfileOutageAndSceneCorrections)
         {
             Estimate::Contract c{};

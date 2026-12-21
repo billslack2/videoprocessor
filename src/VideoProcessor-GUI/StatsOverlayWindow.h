@@ -143,6 +143,8 @@ struct StatsData : OsdCounters
 {
     bool hasPlaybackCounters = false;
     DisplayCountersV2 displayCounters;
+    SceneAdjustment adjustment{};
+    ScanoutProgress scanoutProgress{};
     PresentationHeadroomV4 headroom;
     uint32_t observedPresentMode = 0;
     uint32_t lastObservedPresentMode = 0;

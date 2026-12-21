@@ -101,6 +101,13 @@ VideoProcessorQueryFullscreenQueueV1(const IVideoRenderer* renderer, double* tot
 }
 
 extern "C" __declspec(dllexport) bool __cdecl
+VideoProcessorGetObservedPresentationV3(const IVideoRenderer* renderer, ObservedPresentationV3* sample)
+{
+    return renderer && sample &&
+        static_cast<const LibplaceboVideoRenderer*>(renderer)->GetObservedVideoDelay(*sample, true, sample, sample);
+}
+
+extern "C" __declspec(dllexport) bool __cdecl
 VideoProcessorGetObservedPresentationV2(const IVideoRenderer* renderer, ObservedPresentationV2* sample)
 {
     return renderer && sample &&

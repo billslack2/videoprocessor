@@ -56,6 +56,7 @@ struct DisplayDelay
     // Scene-only evidence. Never label a short queue as settled.
     int64_t earlySince = 0;
     size_t earlyReserve = 0;
+    ScanoutProgress progress{};
 
     // A sample belongs to exactly one output lifetime. Callers additionally
     // decide which modes, source range and age are appropriate for their use.
@@ -94,6 +95,7 @@ struct OutputIntent
     uint32_t screenSourceId = UINT32_MAX;
     bool requireSource = false; // shared or unresolved display path
     size_t startupReserve = 0; // only full or overfull, matched, source-driven film
+    bool trackSources = false; // one progressive source per refresh only
 };
 
 struct ClockRejection
@@ -338,6 +340,7 @@ class Meter
     int64_t screen = 0, latestMatched = 0, flipChange = 0;
     DisplayCountersV2 totals{};
     DisplayDelay delay{};
+    ScanoutProgress progress{};
     FlipHistory flipHistory;
     HeadroomWindow headroom;
 
@@ -592,6 +595,7 @@ class Meter
             previous.perRefresh && i.perRefresh && frequency>0 &&
             PresentationConfig::MatchedSourceRate(previous.hz,i.hz);
         if (screen && ((!sameOutput && !viewChange) || mode != e.mode)) Gap();
+        uint32_t cycles=0;
         if (screen && previous.perRefresh && i.perRefresh && frequency > 0) {
             const double periods = (at - screen) * i.hz / frequency;
             const double nearest = std::round(periods);
@@ -601,7 +605,8 @@ class Meter
                 nearest <= 128 && std::abs(periods - nearest) <= 0.04 &&
                 std::abs(i.hz - previous.hz) <= i.hz * 0.005) {
                 ++totals.intervals;
-                totals.held += static_cast<uint64_t>(nearest) - 1;
+                cycles=static_cast<uint32_t>(nearest);
+                totals.held += cycles - 1;
             } else Gap();
         } else if (screen && (!previous.perRefresh || !i.perRefresh)) {
             if (copyWork) ++totals.gaps; // still no cadence evidence across unmatched rates
@@ -616,6 +621,28 @@ class Meter
         if (switched) flipChange = at;
         else if (!continuous || mode != e.mode) flipChange = 0;
         auto next = MeasureDelay(i, at, frequency, e.mode);
+        // Only a consecutive, matched, direct pair proves a source step.
+        // Never infer a skip from missing ETW data or an elapsed CPU timer.
+        progress.tracked=i.trackSources;
+        progress.paired=i.trackSources && previous.trackSources && continuous &&
+            cycles && mode==3 && e.mode==3 && previous.source && i.source>=previous.source &&
+            PresentationConfig::MatchedSourceRate(previous.hz,i.hz) &&
+            (!i.repeat || i.source==previous.source);
+        if (progress.paired) {
+            const auto advance=i.source-previous.source;
+            if (advance!=1 || cycles!=1) {
+                ++progress.serial;
+                progress.skipped+=advance>1 ? advance-1 : 0;
+                progress.reused+=advance==0 ? 1 : 0;
+                progress.held+=cycles-1;
+                progress.priorSource=previous.source;
+                progress.source=i.source;
+                progress.refreshes=cycles;
+                progress.screen=at;
+                progress.plannedRepeat=i.repeat && i.plannedRepeat;
+            }
+        }
+        if (next.screen) next.progress=progress;
         const bool paired = continuous && screen && next.screen && delay.screen == screen &&
             e.mode == 3 && mode == 3 && !i.repeat && !previous.repeat && previous.source &&
             i.source == previous.source+1;
@@ -664,6 +691,7 @@ class Meter
         latestMatched = 0;
         totals = {};
         totals.cutoff = floor;
+        progress = {};
         flipHistory={};
         Boundary();
     }

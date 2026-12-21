@@ -4849,6 +4849,7 @@ struct LibplaceboVideoRenderer::Impl
     bool startupDelayPending = false; // protected by osdDelayMutex
     double osdReferenceMs = 0; // published with osdDelayEstimate
     int64_t osdReferenceCutoff = 0;
+    SceneAdjustment osdAdjustment{};
 	uint64_t lastFramePacingGeneration = 0;
 	int64_t lastFramePacingSubmitQpc = 0;
 	int64_t lastFramePacingCallbackQpc = 0;
@@ -15398,6 +15399,13 @@ struct LibplaceboVideoRenderer::Impl
                     observation.frequency > 0 && observation.frame.screen ?
                         double(dequeueQpc-observation.frame.screen)*1000.0 / observation.frequency : -1.0,
                     sceneCut.Confirmed(), int(reserveEnabled));
+            if (correctionDecision.verificationCompleted) {
+                const auto& evidence=observation.frame.progress;
+                DebugLog::Log("VP scene verification: requested=%llu previous=%llu displayed=%llu refreshes=%u serial=%llu phase_frames=%.4f valid=%d verified=%d",
+                    sceneCut.Adjustment().source,evidence.priorSource,evidence.source,evidence.refreshes,
+                    evidence.serial,correctionDecision.phaseFrames,int(correctionDecision.lastVerificationValid),
+                    int(correctionDecision.lastVerificationSucceeded));
+            }
             if (wasReacquiring != sceneCut.Reacquiring())
                 DebugLog::Log("VP scene recovery: state=%s source=%llu observed=%llu gaps=%llu base_ms=%.3f age_ms=%.3f",
                     sceneCut.Reacquiring() ? "reacquiring" : (sceneCut.Baseline() ? "settled" : "reset"),
@@ -23725,7 +23733,8 @@ releaseDriftBaseRetention =
             settledReserve || startupReserve ? record.callbackQpc : 0,
             settledReserve || startupReserve ? record.dequeueQpc : 0,
             screenSourceId, !SwapchainOutputProbe::HasTargetStatistics(statisticsScope),
-            matchedCapture ? startupReserve : 0});
+            matchedCapture ? startupReserve : 0,
+            matchedCapture && !record.temporalActive});
         {
             // FinishPacing can move ReadyAt past the actual waitable wake.
             // Only an unmodified, successful wait can supply phase.
@@ -23762,6 +23771,7 @@ releaseDriftBaseRetention =
                 osdDelayEstimate.chain = reinterpret_cast<uintptr_t>(chain);
                 osdDelayEstimate.viewport = record.presentationEpoch;
 #if defined(VP_SCENE_CORRECTION)
+                osdAdjustment = sceneCut.Adjustment();
                 osdReferenceMs = sceneCut.ReferenceForDisplay(osdDelayEstimate.generation,
                     osdDelayEstimate.outputEpoch, osdDelayEstimate.outputRevision,
                     osdDelayEstimate.viewport, osdDelayEstimate.chain, osdDelayEstimate.monitor,
@@ -26351,7 +26361,7 @@ bool LibplaceboVideoRenderer::QueryFullscreenQueue(double& totalMs, bool& reprim
 // Optional action data. Read the passive observer only after any startup attempt
 // has closed. Never substitute an OSD estimate for a measured screen timestamp.
 bool LibplaceboVideoRenderer::GetObservedVideoDelay(ObservedVideoDelayV1& delay, bool allowPendingMode,
-    ObservedPresentationV2* presentation) const
+    ObservedPresentationV2* presentation, ObservedPresentationV3* detail) const
 {
     if (!m_impl) return false;
     AlphaOsdDelayEstimate output;
@@ -26365,6 +26375,7 @@ bool LibplaceboVideoRenderer::GetObservedVideoDelay(ObservedVideoDelayV1& delay,
         if (pending && !allowPendingMode) return false;
         reference = m_impl->osdReferenceMs;
         referenceCutoff = m_impl->osdReferenceCutoff;
+        if (detail) detail->adjustment=m_impl->osdAdjustment;
         output = m_impl->osdDelayEstimate;
     }
     PassiveDisplayStatistics::DisplayDelay f{};
@@ -26393,6 +26404,10 @@ bool LibplaceboVideoRenderer::GetObservedVideoDelay(ObservedVideoDelayV1& delay,
     delay = {counts, f.generation, f.epoch, f.revision, f.viewport, f.source,
         f.chain, output.monitor, frequency, f.screen, f.mode, output.refreshHz, pending ? 0.0 : f.totalMs};
     if (presentation) {
+        if (detail) {
+            detail->progress=f.progress;
+            if (pending || counts.cutoff!=referenceCutoff) detail->adjustment={};
+        }
         presentation->presentMs = pending ? 0.0 : f.leadMs;
         presentation->referenceMs = !pending && f.mode == 3 && counts.cutoff == referenceCutoff ? reference : 0.0;
     }

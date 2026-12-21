@@ -651,7 +651,7 @@ void StatsData::FormatClockRows(CString& drift, CString& correction) const
         drift.Format(L"%s per frame", interval.GetString());
         if (havePhase) {
             const double perHour = 3600000.0 * projectedDifferenceHz / observedHz;
-            drift.Format(L"%+.2f ms   %+.1f ms/h   %s per frame", observedDriftMs, perHour, interval.GetString());
+            drift.Format(L"%+.2f ms   %+.1f ms/h", observedDriftMs, perHour);
         }
     }
     if (!enabled) { correction = L"Off"; return; }
@@ -840,7 +840,37 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
         CString drift, correction;
         stats.FormatClockRows(drift, correction);
         add(L"Clock drift:", drift, false);
+        const bool direct=counting && stats.observedPresentMode==3 && stats.observedHz>0 &&
+            stats.displayCounters.fresh && !stats.displayCounters.error;
+        const auto interval=stats.projectedDifferenceHz;
+        CString cadence=present(stats.cadenceIntervalEstimate,L"Measuring");
+        if (direct && std::isfinite(interval) && interval!=0)
+            cadence.Format(L"%s every %s",interval>0 ? L"Drop" : L"Repeat",
+                ApproximateInterval(1.0/std::abs(interval)).GetString());
+        add(L"Frame interval:", cadence, false);
+        CString timing(L"Measuring");
+        if (direct && stats.haveCorrectionTarget)
+            timing.Format(L"%+.2f frames   %+.2f ms",stats.correctionOffsetMs*stats.observedHz/1000.0,
+                stats.correctionOffsetMs);
+        add(L"Timing error:", timing, false);
         add(L"Correction:", correction, false);
+        const auto& a=stats.adjustment;
+        CString adjustment(L"None");
+        if (!counting || !stats.observedPresentMode) adjustment=L"Unavailable";
+        else if (a.direction && a.state!=SceneAdjustment::None)
+            adjustment.Format(L"%s 1 frame   %s",a.direction<0 ? L"Drop" : L"Repeat",
+                a.state==SceneAdjustment::Verified ? L"verified" :
+                a.state==SceneAdjustment::Checking ? L"checking" : L"unconfirmed");
+        add(L"Last adjustment:", adjustment, false);
+        const auto& p=stats.scanoutProgress;
+        CString event(L"Unavailable");
+        if (counting && p.tracked) {
+            event=p.paired ? L"None" : L"Awaiting paired samples";
+            if (p.serial && p.source>=p.priorSource && p.refreshes)
+                event.Format(L"%llu source step%s / %u refresh%s",p.source-p.priorSource,
+                    p.source-p.priorSource==1 ? L"" : L"s", p.refreshes,p.refreshes==1 ? L"" : L"es");
+        }
+        add(L"Last discontinuity:", event, false);
     }
     else
     {

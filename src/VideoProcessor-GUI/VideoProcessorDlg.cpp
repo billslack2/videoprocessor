@@ -17336,7 +17336,7 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 		(!hasMeasuredCaptureRate || cadenceDisplayRate <= 0.0);
 	// One read of the observer's nonblocking snapshot. This UI-only trend
 	// does not select images, alter the scene target or schedule delay actions.
-	ObservedPresentationV2 driftSample{};
+	ObservedPresentationV3 driftSample{};
 	const auto* driftRenderer = dynamic_cast<const LibplaceboPluginVideoRenderer*>(m_videoRenderer.get());
 	// Check window stacking independently of OSD visibility, measured
 	// clock availability and drift overrides. Never run this on a preview.
@@ -17363,7 +17363,7 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 		m_osdClockOffset.Reset();
 	double measuredOffsetMs = 0;
 	const bool haveMeasuredOffset = observedDisplay &&
-		m_osdClockOffset.Observe(driftSample, measuredOffsetMs, cadenceContract.signalGeneration);
+		m_osdClockOffset.Observe(driftSample, measuredOffsetMs, cadenceContract.signalGeneration, driftSample.progress);
 	const double presentMonHz = measureDisplayRate && observedDisplay ?
 		m_osdDisplayRate.Observe(driftSample) : 0.0;
 	const double fallbackHz = OsdTimingPolicy::WarmingEnabled ?
@@ -17414,6 +17414,15 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 	// delay may still change. Never use a mode-only report as drift evidence.
 	const bool observedDrift = observedDisplay && trendEligible && driftSample.totalMs > 0;
 	const bool wasRecoveringTrend = m_cadenceIntervalEstimate.RecoveringTrend();
+	if (observedDrift && m_osdClockOffset.StepChanged()) {
+		// Do not fit a clock slope across a source or refresh step, even
+		// if the net timing change in this UI interval was zero.
+		m_cadenceIntervalEstimate.PauseRenderer();
+		const auto& p=driftSample.progress;
+		DebugLog::Log("OSD scanout event: serial=%llu from=%llu to=%llu refreshes=%u skipped=%llu reused=%llu held=%llu accounted_ms=%.4f retained_s=%.3f",
+			p.serial,p.priorSource,p.source,p.refreshes,p.skipped,p.reused,p.held,
+			m_osdClockOffset.AccountedMs(),m_cadenceIntervalEstimate.TrendSeconds());
+	}
 	if (!cadenceCaptureActive && cadenceContract.signalGeneration && m_cadenceInputLocked == InputLocked::YES)
 		m_cadenceIntervalEstimate.PauseRenderer();
 	else
@@ -17738,6 +17747,11 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
             stats.SetObservedPresentation(driftSample, estimate.ProjectionHz(),
                 haveEstimate ? estimate.EstimatedDifferenceHz() : 0.0, !estimate.UsingTrend(),
                 haveMeasuredOffset ? &measuredOffsetMs : nullptr);
+            if (stats.observedPresentMode==3 && !stats.displayCounters.error &&
+                DisplayEventsUnchanged(driftSample.counts,stats.displayCounters)) {
+                stats.adjustment=driftSample.adjustment;
+                stats.scanoutProgress=driftSample.progress;
+            }
             if (haveEstimate && estimate.UsingTrend())
                 stats.driftEvidenceSeconds = estimate.TrendSeconds();
         }

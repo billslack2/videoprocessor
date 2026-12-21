@@ -661,7 +661,16 @@ A telemetry gap by itself never requests a correction.
 The first Clock drift value compares recent measured capture-to-screen
 delay with the initial measured median for this output. The UI samples
 distinct independent flips over roughly one second. Proven one-to-one
-viewport updates preserve the origin. A queue step flushes smoothing
+viewport updates preserve the origin.
+For matched progressive Independent Flip, VP compares consecutive displayed
+source identities with elapsed refreshes. It removes a signed whole-frame
+delay change from accumulated drift once when the observed change agrees.
+A held refresh and a skipped source can cancel in timing while both remain
+visible in the source and refresh counts. The last discontinuity is evidence
+for the existing counters and does not increment them a second time.
+A verified scene adjustment requires the intended source skip or reuse and
+the corresponding change in measured delay. Ambiguous observations require
+a fresh measurement of the outstanding error before another adjustment. A queue step flushes smoothing
 immediately. The correction row separately uses the current controller
 target and raw delay. No filtered value enters the playback controller.
 

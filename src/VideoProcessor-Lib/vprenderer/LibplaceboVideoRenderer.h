@@ -144,7 +144,7 @@ public:
 	// Reached through the plugin's HDR status export, not IRenderer.
 	bool GetPlaybackCounters(PlaybackCountersV1& counts) const;
 	bool GetObservedVideoDelay(ObservedVideoDelayV1& delay, bool allowPendingMode = false,
-        ObservedPresentationV2* presentation = nullptr) const;
+        ObservedPresentationV2* presentation = nullptr, ObservedPresentationV3* detail = nullptr) const;
 	bool QueryFullscreenQueue(double& totalMs, bool& reprime) const;
 	bool GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart = false,
         PresentationHeadroomV4* headroom = nullptr) const;

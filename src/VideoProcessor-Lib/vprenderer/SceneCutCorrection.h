@@ -44,7 +44,12 @@ public:
         lastInput = retained - 1;
         recoveryFloor = retained;
     }
-    void Reject() { locked = true; pending = AlphaCadenceAction::None; }
+    void Reject() {
+        if (adjustment.state==SceneAdjustment::Checking) adjustment.state=SceneAdjustment::Unconfirmed;
+        locked = true;
+        pending = AlphaCadenceAction::None;
+    }
+    SceneAdjustment Adjustment() const { return adjustment; }
     // A scheduling hint only. The next observation and a fresh scene must
     // still authorize a correction. No additional timer or display wait.
     bool PreparingDrop() const {
@@ -65,7 +70,8 @@ public:
         const auto& f = s.frame;
         const bool eligible = pending != AlphaCadenceAction::None && s.frequency > 0 &&
             c.fresh && !c.error && c.cutoff == counts.cutoff &&
-            DisplayEventsUnchanged(counts, c) &&
+            DisplayEventsUnchanged(counts, c) && counts.dxgiHeld==c.dxgiHeld &&
+            (!actedTracked || (f.progress.tracked && f.progress.paired && f.progress.serial==actedSerial)) &&
             f.screen >= lastScreen && f.Recent(now, s.frequency / 2) &&
             f.source >= lastObserved && f.mode == mode &&
             f.MatchesOutput(actedGeneration, actedEpoch, revision, viewport, chain) &&
@@ -73,7 +79,10 @@ public:
         const double residual = (base - f.totalMs) * static_cast<int>(pending);
         if (eligible && WithinCorrectionRange(residual / actedPeriod, f, s.frequency) &&
             (std::abs(actedPhase)<=3.5 || std::abs(residual / actedPeriod - std::abs(actedPhase)) <= 0.25) &&
-            (pending != AlphaCadenceAction::Drop || f.leadMs >= MinimumDropLead(actedPeriod))) return true;
+            (pending != AlphaCadenceAction::Drop || f.leadMs >= MinimumDropLead(actedPeriod))) {
+            adjustment={static_cast<int>(pending),SceneAdjustment::Checking,actedSource};
+            return true;
+        }
         // No submission took place. Do not lock out the session or let the
         // same cut retry. Only fresh post-event measurements can arm a new cut.
         pending = AlphaCadenceAction::None;
@@ -239,6 +248,7 @@ public:
                 d.verificationCompleted = true;
                 d.verificationAction = pending;
                 d.lastVerificationValid = false;
+                adjustment={static_cast<int>(pending),SceneAdjustment::Unconfirmed,actedSource};
                 pending = AlphaCadenceAction::None;
                 reacquiring = true;
             }
@@ -258,8 +268,13 @@ public:
             gapStart = observationOnly ? f.screen : 0;
             quietUntil = (std::max)(quietUntil,ctx.now + 3 * s.frequency);
         }
-        const bool natural = lastScreen && (c.held != counts.held || c.discarded != counts.discarded ||
-            c.repeated != counts.repeated);
+        // Windows holds and source skips can cancel out inside one ETW
+        // batch. They invalidate outstanding votes, not the measured target.
+        const bool changed = f.progress.tracked && f.progress.serial!=lastSerial;
+        lastSerial=f.progress.serial;
+        const bool natural = lastScreen && (changed || c.held != counts.held ||
+            c.discarded != counts.discarded || c.repeated != counts.repeated ||
+            c.dxgiHeld != counts.dxgiHeld);
         if (c.dxgiHeld != counts.dxgiHeld) gapStart = 0;
         mode = f.mode;
         counts = c;
@@ -435,6 +450,22 @@ public:
             // Ignore old reports still in flight. An unverified correction
             // cannot authorize another attempt.
             if (!fresh || f.source <= actedSource || f.screen <= actedAt) return d;
+            // Prove *our* source transition, not just a compatible change
+            // in delay. A different skip, a combined hold or a second step
+            // cannot be credited to this cut. Reacquire from the residual.
+            if (actedTracked && (!f.progress.tracked || !f.progress.paired ||
+                f.progress.serial!=actedSerial+1 || f.progress.screen<=actedAt ||
+                !f.progress.Matches(static_cast<int>(pending),actedSource))) {
+                d.verificationCompleted=true;
+                d.verificationAction=pending;
+                d.lastVerificationValid=false;
+                adjustment={static_cast<int>(pending),SceneAdjustment::Unconfirmed,actedSource};
+                pending=AlphaCadenceAction::None;
+                reacquiring=true;
+                stableStart=0;
+                streak=0;
+                return d;
+            }
             const double step = phase - actedPhase;
             if (std::abs(step - static_cast<int>(pending)) > 0.30) {
                 if (ctx.now - actedAt < 3 * s.frequency) return d;
@@ -448,6 +479,8 @@ public:
                 d.lastVerificationValid = d.lastVerificationSucceeded = true;
                 rearmSpent = false;
             }
+            adjustment={static_cast<int>(pending),d.lastVerificationSucceeded ?
+                SceneAdjustment::Verified : SceneAdjustment::Unconfirmed,actedSource};
             pending = AlphaCadenceAction::None;
             streak = 0;
             return d;
@@ -467,7 +500,8 @@ public:
             }
         }
         const double drift = std::abs(phase);
-        if (locked || ctx.now < quietUntil || !WithinCorrectionRange(drift, f, s.frequency) || natural) {
+        if (locked || ctx.now < quietUntil || !WithinCorrectionRange(drift, f, s.frequency) || natural ||
+            (f.progress.tracked && !f.progress.paired)) {
             streak = 0;
             return d;
         }
@@ -518,6 +552,8 @@ public:
         actedFrequency = s.frequency;
         actedPeriod = period;
         actedSource = i.sourceSequence;
+        actedTracked=f.progress.tracked;
+        actedSerial=f.progress.serial;
         quietUntil = ctx.now + 5 * s.frequency;
         streak = 0;
         return d;
@@ -526,7 +562,7 @@ private:
     void PauseForEvidence() {
         gapStart = 0;
         stableStart = 0;
-        if (pending != AlphaCadenceAction::None) locked = true;
+        if (pending != AlphaCadenceAction::None) Reject();
         candidate = pending = AlphaCadenceAction::None;
         streak = learn = 0;
     }
@@ -556,6 +592,9 @@ private:
     int64_t actedFrequency = 0;
     double actedPeriod = 0;
     uint64_t lastObserved = 0, actedSource = 0;
+    uint64_t lastSerial=0, actedSerial=0;
+    bool actedTracked=false;
+    SceneAdjustment adjustment{};
     uintptr_t chain = 0;
     size_t reserve = 0;
     uint32_t mode = 0, streak = 0, learn = 0;

@@ -1103,6 +1103,35 @@ public:
         }
     }
 
+    TEST_METHOD(ScanoutRequiresTheRequestedSourceAndOneMatchingTransition) {
+        for(int direction : {-1,1}) for(int fault=0;fault<6;++fault) {
+            Feed f;
+            auto& p=f.s.frame.progress;
+            p.tracked=p.paired=true;
+            f.Learn();
+            const double delay=116-direction*16.683;
+            f.Hold(20,delay);
+            auto d=f.Step(delay,true);
+            Assert::IsTrue(static_cast<int>(d.action)==direction);
+            if (fault==5) { ++p.serial; Assert::IsFalse(f.Recheck()); continue; }
+            Assert::IsTrue(f.Recheck());
+            const auto requested=f.i.sourceSequence;
+            f.Hold(6,delay);
+            p.serial=fault==1 ? 2 : 1;
+            p.priorSource=direction<0 ? requested-1 : requested;
+            p.source=direction<0 ? requested+1 : requested;
+            p.plannedRepeat=direction>0;
+            p.refreshes=fault==2 ? 2 : 1;
+            p.screen=f.s.frame.screen+16683;
+            if(fault==3) ++p.priorSource;
+            if(fault==4) p.paired=false;
+            d=f.Step(116);
+            Assert::IsTrue(d.verificationCompleted && d.lastVerificationSucceeded==(fault==0));
+            Assert::IsTrue(f.policy.Adjustment().state==(fault==0 ?
+                SceneAdjustment::Verified : SceneAdjustment::Unconfirmed));
+            f.Hold(380,116,true);
+        }
+    }
     TEST_METHOD(TwoFrameLatePlateauUsesFirstTwoPreparedCutsWithSeparateVerification) {
         Feed f;
         f.i.queueDepth=f.i.desiredQueueDepth=f.s.frame.reserve=6;
