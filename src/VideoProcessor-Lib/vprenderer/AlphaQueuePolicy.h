@@ -366,6 +366,20 @@ namespace AlphaQueuePolicy
 		return std::min(queueDepth, std::max(window, desiredDepth));
 	}
 
+	// A settled one-source advance retires index 0. The planar uploader
+	// then needs the new head and its successor. A capture arriving during
+	// Present can be outside the conversion window, even at full reserve.
+	// Check identity and known failures on the entire queue independently.
+	template<class Continuous, class Converted>
+	inline bool SettledAdvanceReady(size_t queued, size_t reserve,
+		Continuous continuous, Converted converted)
+	{
+		if (reserve < 3 || queued < reserve || queued - reserve > 1) return false;
+		for (size_t n = 0; n < queued; ++n)
+			if (!continuous(n) || (n < 3 && !converted(n))) return false;
+		return true;
+	}
+
 	inline bool CanDequeuePrepared(size_t queueDepth, size_t desiredDepth,
 		bool startupPrefillPending, bool requiresConversion,
 		bool converted, bool conversionFailed, bool flipSlot = false)
