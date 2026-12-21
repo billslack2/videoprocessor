@@ -770,6 +770,57 @@ public:
         Assert::IsTrue(m.Headroom().frameSamples==0);
     }
 
+    TEST_METHOD(FrameHistoryMarksMissingAndPartialSamplesWithoutChangingLiveCounters)
+    {
+        auto s=Example(true);
+        StatsData::FrameHistory saved;
+        s.displayCounters.fresh=true;
+        s.displayCounters.cutoff=10;
+        s.displayCounters.lastPresent=600;
+        s.headroom.frameSamples=300;
+        s.headroom.average.usedMs=8.185;
+        s.headroom.peak.usedMs=9.558;
+        s.UpdateFrameHistory(saved,1000,59.941);
+        Assert::IsTrue(saved.tick==1000 && s.frameHistoryText.IsEmpty());
+        s.UpdateFrameHistory(saved,2000,59.941);
+        Assert::IsTrue(saved.tick==1000); // redraw cannot renew a measurement
+        s.displayCounters.fresh=false;
+        s.displayCounters.error=WAIT_TIMEOUT;
+        s.headroom={};
+        s.UpdateFrameHistory(saved,13000,0);
+        Assert::IsTrue(s.frameHistoryText.Find(L"12 s ago")==0 && s.frameHistoryText.Find(L"9.56 ms")>0);
+        Assert::IsTrue(!s.headroom.frameSamples && !s.displayCounters.fresh && s.displayCounters.error==WAIT_TIMEOUT);
+        Graphics g;
+        const auto rows=StatsOverlayLayout::Arrange(g.dc,StatsOverlayWindow::BuildStatsRows(s));
+        Assert::IsTrue(Find(rows,L"Frame (5s):").value==s.frameHistoryText.GetString());
+        const int width=StatsOverlayLayout::Width-StatsOverlayLayout::Padding-StatsOverlayLayout::ValueX(g.dc);
+        const auto& value=Find(rows,L"Frame (5s):").value;
+        Assert::IsTrue(StatsOverlayLayout::FitText(g.dc,value,width)==value);
+        s.displayCounters.fresh=true;
+        s.displayCounters.error=0;
+        s.displayCounters.lastPresent=1200;
+        s.headroom.frameSamples=4;
+        s.UpdateFrameHistory(saved,14000,59.941);
+        Assert::IsTrue(s.frameHistoryText.Find(L"13 s ago")==0 && saved.present==600);
+        s.UpdateFrameHistory(saved,17000,59.941);
+        Assert::IsTrue(s.frameHistoryText.Find(L"Partial")==0);
+        s.headroom.frameSamples=300;
+        s.headroom.peak.usedMs=4.25;
+        s.UpdateFrameHistory(saved,18000,59.941);
+        Assert::IsTrue(saved.peak==4.25 && s.frameHistoryText.IsEmpty());
+        s.headroom={};
+        auto prior=saved;
+        ++s.displayCounters.cutoff;
+        s.UpdateFrameHistory(prior,18500,59.941);
+        Assert::IsTrue(!prior.present && s.frameHistoryText.IsEmpty());
+        --s.displayCounters.cutoff;
+        s.UpdateFrameHistory(saved,19000,24);
+        Assert::IsTrue(!saved.present && s.frameHistoryText.IsEmpty());
+        s.displayCounters.cutoff=0;
+        s.UpdateFrameHistory(saved,20000,0);
+        Assert::IsTrue(!saved.present && s.frameHistoryText.IsEmpty());
+    }
+
     TEST_METHOD(FrameKeepsFiveSecondCompletionAndMaxWithoutSubmitOrHeadroomRows)
     {
         auto s=Example(true);
@@ -1912,6 +1963,12 @@ public:
         };
         show(2.0,0);
         Assert::IsTrue(drift==L"+2.00 ms   Measuring trend" && correction==L"24.0 ms to nearest threshold");
+        s.SetObservedPresentation(sample,0,1.0/36000,true);
+        s.FormatClockRows(drift,correction);
+        Assert::IsTrue(drift==L"+2.00 ms   +4.0 ms/h (rates)" && correction==L"24.0 ms to nearest threshold");
+        s.SetObservedPresentation(sample,0,-1.0/36000,false);
+        s.FormatClockRows(drift,correction);
+        Assert::IsTrue(drift==L"+2.00 ms   -4.0 ms/h (estimate)" && correction==L"24.0 ms to nearest threshold");
         show(2.0,-1.0/36000);
         Assert::IsTrue(correction==L"Repeat eligible in ~7h   28.0 ms left");
         show(-2.0,-1.0/36000);

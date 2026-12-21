@@ -593,6 +593,34 @@ static CString ApproximateInterval(double seconds)
     return value;
 }
 
+void StatsData::UpdateFrameHistory(FrameHistory& saved, uint64_t now, double hz)
+{
+    frameHistoryText.Empty();
+    if (playbackPhase != OsdPlaybackSession::Phase::Counting || !displayCounters.cutoff) {
+        saved = {};
+        return;
+    }
+    if (saved.cutoff != displayCounters.cutoff || now < saved.tick ||
+        (hz > 0 && saved.hz > 0 && !PresentationConfig::MatchedSourceRate(saved.hz,hz)) ||
+        (displayCounters.lastPresent && displayCounters.lastPresent < saved.present))
+        saved = {};
+
+    const bool live = displayCounters.fresh && !displayCounters.error && headroom.frameSamples;
+    const double rate = hz > 0 ? hz : saved.hz;
+    // Allow endpoint rounding. A handful of new samples after a gap
+    // must not overwrite the previous complete five-second measurement.
+    if (live && rate >= 10 && rate <= 500 && headroom.frameSamples + 2 >= 5*rate) {
+        if (displayCounters.lastPresent > saved.present)
+            saved = {now,displayCounters.lastPresent,displayCounters.cutoff,rate,headroom.average.usedMs,headroom.peak.usedMs};
+        return;
+    }
+    if (saved.present && now-saved.tick <= ObservationHistoryMs)
+        frameHistoryText.Format(L"%.0f s ago   avg %.2f ms   max %.2f ms",
+            (now-saved.tick)/1000.0,saved.average,saved.peak);
+    else if (live && rate >= 10 && rate <= 500)
+        frameHistoryText.Format(L"Partial   avg %.2f ms   max %.2f ms",headroom.average.usedMs,headroom.peak.usedMs);
+}
+
 void StatsData::FormatClockRows(CString& drift, CString& correction) const
 {
     const bool enabled = sceneDetectMode.CompareNoCase(L"Correction") == 0;
@@ -607,7 +635,13 @@ void StatsData::FormatClockRows(CString& drift, CString& correction) const
         correction = L"Last seen: " + lastObservedCorrection;
         return;
     }
-    if (havePhase) drift.Format(L"%+.2f ms   Measuring trend", observedDriftMs);
+    if (havePhase && !trend) {
+        if (std::isfinite(estimatedDriftHz) && estimatedDriftHz != 0)
+            drift.Format(L"%+.2f ms   %+.1f ms/h (%s)",observedDriftMs,
+                3600000.0 * estimatedDriftHz / observedHz, driftFromRates ? L"rates" : L"estimate");
+        else
+            drift.Format(L"%+.2f ms   Measuring trend", observedDriftMs);
+    }
     if (trend) {
         const CString interval = ApproximateInterval(1.0 / std::abs(projectedDifferenceHz));
         drift.Format(L"%s per frame", interval.GetString());
@@ -792,7 +826,9 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
         const auto& h = stats.headroom;
         const bool counting = stats.playbackPhase == OsdPlaybackSession::Phase::Counting;
         CString frame(counting ? L"---" : L"warming...");
-        if (counting && stats.displayCounters.fresh && !stats.displayCounters.error && h.frameSamples)
+        if (counting && !stats.frameHistoryText.IsEmpty())
+            frame = stats.frameHistoryText;
+        else if (counting && stats.displayCounters.fresh && !stats.displayCounters.error && h.frameSamples)
             frame = format(L"avg %.2f ms (%.0f%%)   max %.2f ms (%.0f%%)",
                 h.average.usedMs, h.average.usedPercent, h.peak.usedMs, h.peak.usedPercent);
         add(L"Frame (5s):", frame, false);

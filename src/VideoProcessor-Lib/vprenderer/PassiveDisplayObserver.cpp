@@ -278,8 +278,13 @@ struct PassiveDisplayObserver::State {
         PROCESS_INFORMATION process{};
         const bool configured=UpdateProcThreadAttribute(list,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
             inherited,sizeof(inherited),nullptr,nullptr)!=FALSE;
+#if defined(VP_SCENE_CORRECTION)
+        constexpr DWORD helperPriority = NORMAL_PRIORITY_CLASS;
+#else
+        constexpr DWORD helperPriority = BELOW_NORMAL_PRIORITY_CLASS;
+#endif
         const bool created=configured && CreateProcessW(executable.c_str(),&command[0],nullptr,nullptr,TRUE,
-            CREATE_NO_WINDOW|BELOW_NORMAL_PRIORITY_CLASS|EXTENDED_STARTUPINFO_PRESENT,nullptr,nullptr,
+            CREATE_NO_WINDOW|helperPriority|EXTENDED_STARTUPINFO_PRESENT,nullptr,nullptr,
             &startup.StartupInfo,&process)!=FALSE;
         const DWORD creationError=created ? ERROR_SUCCESS : GetLastError();
         DeleteProcThreadAttributeList(list);
@@ -292,12 +297,21 @@ struct PassiveDisplayObserver::State {
         bool protocolValid=true;
         const uint64_t started=GetTickCount64();
         uint64_t nextPublish=0;
+#if defined(VP_SCENE_CORRECTION)
+        uint64_t lastPoll=started, lastRead=started, peakPoll=0;
+#endif
         while(WaitForSingleObject(stop.value,20)==WAIT_TIMEOUT) {
             if (previewRevision.load(std::memory_order_acquire) != revision) break;
             meter.Drain(frequency);
             DWORD available=0;
             if(!PeekNamedPipe(outputRead.value,nullptr,0,nullptr,&available,nullptr)) break;
             // Bound each iteration even if the collector floods/stalls/restarts.
+#if defined(VP_SCENE_CORRECTION)
+            const auto poll=GetTickCount64();
+            peakPoll=(std::max)(peakPoll,poll-lastPoll);
+            lastPoll=poll;
+            if (available) lastRead=poll;
+#endif
             DWORD remaining=(std::min)(available,DWORD(65536));
             while(remaining && protocolValid) {
                 char chunk[4096]; DWORD read=0;
@@ -319,6 +333,12 @@ struct PassiveDisplayObserver::State {
             const uint64_t now=GetTickCount64();
             if(now>=nextPublish) { Publish(true); nextPublish=now+100; }
             if((!hello && now-started>5000) || (hello && ((!lastStatusTick && now-started>5000) || (lastStatusTick && now-lastStatusTick>5000)))) {
+#if defined(VP_SCENE_CORRECTION)
+                const auto last=meter.Snapshot().lastPresent;
+                DebugLog::Log("VP display observer timeout: hello=%d status_age_ms=%llu pipe_idle_ms=%llu poll_peak_ms=%llu matched_age_ms=%.1f",
+                    int(hello),now-(lastStatusTick ? lastStatusTick : started),now-lastRead,peakPoll,
+                    last && frequency ? (ObserverQpc()-last)*1000.0/frequency : -1.0);
+#endif
                 error=WAIT_TIMEOUT; break;
             }
             if(WaitForSingleObject(child.value,0)==WAIT_OBJECT_0) break;

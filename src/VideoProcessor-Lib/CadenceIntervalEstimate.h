@@ -68,9 +68,11 @@ public:
         if (!std::isfinite(captureHz) || !std::isfinite(displayHz) ||
             captureHz <= 0.0 || displayHz <= 0.0)
         {
-            m_trend.Reset();
             if (waitingForRates && m_started)
             {
+                // Same active input and output. Require a fresh, validated
+                // endpoint before using any retained observations.
+                m_trend.Miss();
                 m_ratesPaused = true;
                 return; // Display the established estimate; add no synthetic evidence.
             }
@@ -108,7 +110,7 @@ public:
         m_samples.push_back({m_lastMs, nowMs, captureHz - displayHz});
         m_lastMs = nowMs;
         // Keep the ten-minute rate fallback independent of the longer
-        // uninterrupted display-delay fit. Overrides and madVR use three.
+        // segmented display-delay fit. Overrides and madVR use three.
         const uint64_t windowMs = contract.rateSource == 3 && contract.overrideHz == 0.0
             ? 600000 : 180000;
         const uint64_t cutoff = nowMs > windowMs ? nowMs - windowMs : 0;
@@ -137,7 +139,8 @@ public:
     // Never turn a rates-only fallback or a short regression into a countdown.
     // Allow one UI observation interval at the edge of ten minutes.
     double ProjectionHz() const {
-        return UsingTrend() && TrendSeconds() >= 599.0 ? m_trend.DifferenceHz() : 0.0;
+        return UsingTrend() && TrendSeconds() >= DisplayDelayTrend::ProjectionSeconds
+            ? m_trend.DifferenceHz() : 0.0;
     }
 
     double MeanDifferenceHz() const

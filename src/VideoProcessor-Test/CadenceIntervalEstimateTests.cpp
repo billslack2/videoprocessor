@@ -145,6 +145,147 @@ namespace Tests
             Assert::AreEqual(0.0,e.TrendSeconds());
             Assert::AreEqual(600.0,e.EvidenceSeconds());
         }
+        // Advance the two clocks by whole source periods. The Epson outage
+        // lost about 719 observations, with 119 observer gap notifications.
+        static ObservedVideoDelayV1 EpsonPoint(int sec, double diff, unsigned outages = 0)
+        {
+            const double hz = 59.941;
+            auto s = Observation(sec, diff, hz);
+            const auto frames = std::llround(sec * hz);
+            const auto ticks = std::llround(double(frames) * s.frequency / hz);
+            s.source = 600 + frames;
+            s.screen = 10 * s.frequency + ticks;
+            s.counts.lastPresent = s.screen - 400000;
+            s.counts.gaps = 119 * outages;
+            s.counts.displayed = s.source - 719 * outages;
+            s.counts.intervals = s.counts.displayed - 1 - 4 * outages;
+            s.totalMs = 130 + double(ticks) / s.frequency * 1000.0 * diff / hz + 0.2 * outages;
+            return s;
+        }
+
+        TEST_METHOD(VerifiedObserverLossKeepsOnlyWithinSegmentDriftAndMeasuredSeconds)
+        {
+            Estimate::Contract c{};
+            c.rateSource = 3;
+            for (double diff : {1.0/14400, -1.0/14400}) {
+                Estimate e;
+                auto feed = [&](int sec, unsigned losses) {
+                    auto s = EpsonPoint(sec, diff, losses);
+                    e.Update(sec*1000, s.hz, s.hz, c, false, &s);
+                };
+                for (int sec=0; sec<=626; ++sec) feed(sec,0);
+                Assert::AreEqual(diff,e.ProjectionHz(),1e-10);
+                const double before = e.TrendSeconds();
+                auto delayed = EpsonPoint(626,diff);
+                delayed.counts.gaps = 119;
+                e.Update(627000,delayed.hz,delayed.hz,c,false,&delayed);
+                Assert::IsFalse(e.UsingTrend());
+                Assert::AreEqual(before,e.TrendSeconds());
+                e.Update(628000,0,0,c,true);
+                Assert::IsFalse(e.UsingTrend());
+                Assert::AreEqual(before,e.TrendSeconds());
+                for (int sec=629; sec<640; ++sec) e.Update(sec*1000,59.941,59.941,c);
+                feed(640,1);
+                feed(640,1);
+                Assert::AreEqual(before,e.TrendSeconds());
+                Assert::AreEqual(0.0,e.ProjectionHz());
+                feed(641,1);
+                Assert::IsFalse(e.UsingTrend());
+                feed(642,1);
+                Assert::AreEqual(diff,e.ProjectionHz(),1e-10);
+                Assert::AreEqual(before+2,e.TrendSeconds(),0.02);
+                // A second outage is a separate intercept, never another clock step.
+                feed(656,2);
+                feed(657,2);
+                feed(658,2);
+                Assert::AreEqual(diff,e.ProjectionHz(),1e-10);
+                Assert::AreEqual(before+4,e.TrendSeconds(),0.04);
+                if (diff > 0) {
+                    for (int sec=659; sec<=2500; ++sec) feed(sec,2);
+                    Assert::AreEqual(1800.0,e.TrendSeconds(),1.1);
+                    Assert::AreEqual(diff,e.ProjectionHz(),1e-10);
+                }
+            }
+        }
+
+        TEST_METHOD(VerifiedOutagesDuringAcquisitionNeverSupplyCountdownEvidence)
+        {
+            Estimate e;
+            Estimate::Contract c{};
+            c.rateSource = 3;
+            const double diff = 1.0/14400;
+            for (int sec=0; sec<=630; ++sec) {
+                if ((sec>120 && sec<134) || (sec>250 && sec<264)) {
+                    e.Update(sec*1000,59.941,59.941,c);
+                    continue;
+                }
+                auto s = EpsonPoint(sec,diff,(sec>=134)+(sec>=264));
+                e.Update(sec*1000,s.hz,s.hz,c,false,&s);
+                if (sec==136 || sec==266) Assert::IsTrue(e.UsingTrend());
+                if (sec<=626) Assert::AreEqual(0.0,e.ProjectionHz());
+            }
+            Assert::AreEqual(602.0,e.TrendSeconds(),0.05);
+            Assert::AreEqual(diff,e.ProjectionHz(),1e-10);
+        }
+
+        TEST_METHOD(ObserverRecoveryRejectsUnprovenClocksAndContradictoryFollowup)
+        {
+            Estimate baseline;
+            Estimate::Contract c{};
+            c.rateSource = 3;
+            const double diff = 1.0/14400;
+            for (int sec=0; sec<=626; ++sec) {
+                auto s = EpsonPoint(sec,diff);
+                baseline.Update(sec*1000,s.hz,s.hz,c,false,&s);
+            }
+            for (int fault=0; fault<=23; ++fault) {
+                Estimate e=baseline;
+                auto s=EpsonPoint(fault==0 ? 657 : 640,diff,1);
+                switch (fault) {
+                case 0: break; // >30 s
+                case 1: s.counts.gaps=0; break;
+                case 2: ++s.source; break;
+                case 3: s.totalMs+=1.5; break;
+                case 4: s.screen+=s.frequency/60; break;
+                case 5: s.counts.lastPresent-=s.frequency/10; break;
+                case 6: s.counts.intervals=s.counts.displayed+1; break;
+                case 7: s.counts.displayed=1; break;
+                case 8: ++s.counts.held; break;
+                case 9: ++s.counts.repeated; break;
+                case 10: ++s.counts.discarded; break;
+                case 11: ++s.counts.dxgiHeld; break;
+                case 12: ++s.counts.cutoff; break;
+                case 13: ++s.revision; break;
+                case 14: ++s.generation; break;
+                case 15: ++s.chain; break;
+                case 16: ++s.epoch; break;
+                case 17: ++s.viewport; break;
+                case 18: ++s.monitor; break;
+                case 19: s.mode=4; break;
+                case 20: s.counts.error=1; break;
+                case 21: s.totalMs=std::numeric_limits<double>::quiet_NaN(); break;
+                case 22: ++s.frequency; break;
+                case 23: s.hz=60; break;
+                }
+                e.Update(657000,59.941,59.941,c,false,&s);
+                Assert::IsFalse(e.UsingTrend());
+                Assert::AreEqual(0.0,e.TrendSeconds());
+            }
+            for (int fault=0; fault<3; ++fault) {
+                Estimate e=baseline;
+                for (int sec=628; sec<=630; ++sec) {
+                    auto s=EpsonPoint(sec,diff);
+                    s.counts.gaps=1;
+                    s.counts.intervals-=100; // Few measured intervals, but all sources shown.
+                    if (sec==629 && fault==1) ++s.counts.held;
+                    if (sec==629 && fault==2) ++s.source;
+                    e.Update(sec*1000,s.hz,s.hz,c,false,&s);
+                    if (sec<630) Assert::IsFalse(e.UsingTrend());
+                }
+                Assert::AreEqual(fault ? 0.0 : diff,e.ProjectionHz(),1e-10);
+            }
+        }
+
         TEST_METHOD(ObserverRetrySurvivesRepeatedTimeoutsAndResetsAfterHealth)
         {
             DisplayObserverRetry retry;

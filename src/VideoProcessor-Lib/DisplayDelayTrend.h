@@ -14,12 +14,15 @@ public:
     // Grow the UI history after qualification so small clock differences
     // are less sensitive to short-term variation in screen timestamps.
     static constexpr int64_t WindowSeconds = 30 * 60;
+    static constexpr double ProjectionSeconds = 599.0;
 private:
-    struct Point { int64_t screen; double ms; };
+    struct Point { int64_t screen; double ms; bool startsSegment; };
     std::deque<Point> points;
     ObservedVideoDelayV1 last{};
     double differenceHz = 0;
-    bool qualified = false;
+    bool qualified = false, paused = false;
+    unsigned confirmations = 0;
+    double slope = 0; // ms/s, from the last fit, never from a queue step
 
     // A missing interval can break the observer's per-refresh accounting
     // without changing either clock. Only the OSD fit may bridge that hole.
@@ -30,7 +33,7 @@ private:
         const auto& b = s.counts;
         if (b.dxgiHeld != a.dxgiHeld) return false;
         const auto elapsed = s.screen - last.screen;
-        const bool shortRead = elapsed <= 3 * s.frequency;
+        const bool shortRead = double(elapsed) / s.frequency <= 3;
         if (shortRead && DisplayEventsUnchanged(a, b)) return true;
         if (b.gaps < a.gaps || b.held != a.held || b.repeated != a.repeated ||
             b.discarded != a.discarded || b.intervals <= a.intervals) return false;
@@ -52,7 +55,7 @@ private:
             std::abs(s.totalMs - last.totalMs) < 50.0 / s.hz;
     }
 
-    bool Continuous(const ObservedVideoDelayV1& s) const
+    bool SameOutput(const ObservedVideoDelayV1& s) const
     {
         return last.counts.cutoff == s.counts.cutoff && last.generation == s.generation &&
             last.epoch == s.epoch && last.revision == s.revision && last.viewport == s.viewport &&
@@ -60,10 +63,45 @@ private:
             PresentationConfig::MatchedSourceRate(last.hz, s.hz) &&
             s.counts.intervals >= last.counts.intervals &&
             s.counts.displayed >= last.counts.displayed && s.source >= last.source &&
-            s.source - last.source == s.counts.displayed - last.counts.displayed &&
+            s.screen >= last.screen;
+    }
+
+    bool Continuous(const ObservedVideoDelayV1& s) const
+    {
+        return SameOutput(s) && s.source - last.source == s.counts.displayed - last.counts.displayed &&
             ((s.source == last.source) == (s.screen == last.screen)) &&
-            s.screen >= last.screen && s.screen - last.screen <= 10 * s.frequency &&
+            double(s.screen - last.screen) / s.frequency <= 10 &&
             std::abs(s.totalMs - last.totalMs) < 200.0 / s.hz && SameCadence(s);
+    }
+
+    // A loss of events is not proof of uninterrupted playback. Only reuse
+    // the clock slope. Require the same output, advancing present times and
+    // agreement of both endpoint clocks with the actual source advance.
+    bool ClockAgrees(const ObservedVideoDelayV1& s, double captureHz, bool afterLoss) const
+    {
+        if (!SameOutput(s) || (afterLoss && (!qualified || confirmations)))
+            return false;
+        const auto& a = last.counts;
+        const auto& b = s.counts;
+        const auto sources = s.source - last.source;
+        const auto shown = b.displayed - a.displayed;
+        const double seconds = double(s.screen - last.screen) / s.frequency;
+        const auto intervals = b.intervals - a.intervals;
+        if (b.held != a.held || b.dxgiHeld != a.dxgiHeld || b.dxgiIntervals < a.dxgiIntervals ||
+            b.repeated != a.repeated || b.discarded != a.discarded ||
+            !shown || shown > sources || intervals > shown || seconds <= 0 ||
+            a.firstPresent != b.firstPresent || a.lastPresent <= 0 || b.lastPresent <= a.lastPresent)
+            return false;
+        if (afterLoss) {
+            if (b.gaps <= a.gaps || (intervals == sources && seconds <= 10) || seconds > 30)
+                return false;
+        } else if (b.gaps != a.gaps || intervals != sources || seconds > 3) return false;
+        const double present = double(b.lastPresent - a.lastPresent) / s.frequency;
+        const double change = s.totalMs - last.totalMs;
+        return std::abs(present - seconds) * s.hz < 1.0 &&
+            std::abs(seconds * s.hz - double(sources)) < 0.20 &&
+            std::abs((seconds - change / 1000.0) * captureHz - double(sources)) < 0.20 &&
+            std::abs(change - slope * seconds) < 50.0 / s.hz;
     }
 
     void Fit(double captureHz)
@@ -77,49 +115,62 @@ private:
         // Taper each end of the growing window. Incomplete cycles of
         // timestamp jitter otherwise have the most leverage just as they
         // enter or leave the fit. Use elapsed screen time, not sample count.
-        const double span = Seconds();
+        const double span = time(points.back());
         const auto weight = [span](double x) {
             const double edge = x < span - x ? x : span - x;
             return edge < span * 0.20 ? edge / (span * 0.20) : 1.0;
         };
-        double n = 0, sx = 0, sy = 0, xx = 0, xy = 0;
-        for (const auto& p : points) {
-            const double x = time(p), y = p.ms - start;
-            const double w = weight(x);
-            n += w;
-            sx += w*x;
-            sy += w*y;
-            xx += w*x*x;
-            xy += w*x*y;
+        // One intercept per observed segment. An offset across an outage
+        // has no leverage on the slope. Only within-segment variation counts.
+        double spread = 0, covariance = 0, variation = 0, df = -1;
+        for (auto first = points.begin(); first != points.end();) {
+            auto end = first;
+            double n = 0, sx = 0, sy = 0;
+            do {
+                const double x = time(*end), w = weight(x);
+                n += w;
+                sx += w*x;
+                sy += w*(end->ms - start);
+                ++end;
+            } while (end != points.end() && !end->startsSegment);
+            if (n > 0) {
+                df += n - 1;
+                const double mx = sx/n, my = sy/n;
+                for (auto it = first; it != end; ++it) {
+                    const double x = time(*it), w = weight(x);
+                    const double dx = x - mx, dy = it->ms - start - my;
+                    spread += w*dx*dx;
+                    covariance += w*dx*dy;
+                    variation += w*dy*dy;
+                }
+            }
+            first = end;
         }
-        if (n <= 2) return;
-        const double spread = xx - sx*sx/n;
-        if (!(spread > 0)) return;
-        const double slope = (xy - sx*sy/n) / spread;
-        const double offset = (sy - slope*sx) / n;
-        double error = 0;
-        for (const auto& p : points) {
-            const double x = time(p);
-            const double residual = p.ms - start - offset - slope*x;
-            error += weight(x)*residual*residual;
-        }
-        // Require a resolved direction above timestamp noise. This is a
-        // quality check on the fit, not a confidence interval for a future cut.
-        if (std::abs(slope) > 0.20 || slope*slope*spread <= 9*error/(n - 2)) return;
+        if (!(df > 0 && spread > 0)) return;
+        slope = covariance / spread;
+        // Residual sum of squares for the common slope. Roundoff can
+        // produce a tiny negative residual on an exactly linear trace.
+        const double error = variation - slope*covariance;
+        if (!std::isfinite(slope) || !std::isfinite(error) || std::abs(slope) > 0.20 ||
+            slope == 0 || slope*slope*spread <= 9*error/df) return;
         differenceHz = slope * captureHz / 1000.0;
         qualified = true;
     }
 public:
-    void Reset() { points.clear(); last = {}; qualified = false; }
-    // A failed try-lock cannot supply evidence. Keep the points until the
-    // next publication proves continuity or invalidates the whole window.
-    void Miss() { qualified = false; }
+    void Reset() { points.clear(); last = {}; qualified = paused = false; confirmations = 0; }
+    // Missing data cannot vote. Keep the last fit for validation only.
+    void Miss() { paused = true; }
     double Seconds() const {
-        return points.empty() ? 0.0 :
-            double(points.back().screen - points.front().screen) / last.frequency;
+        if (points.empty()) return 0;
+        int64_t ticks = 0, previous = points.front().screen;
+        for (const auto& p : points) {
+            if (!p.startsSegment) ticks += p.screen - previous;
+            previous = p.screen;
+        }
+        return double(ticks) / last.frequency;
     }
-    bool Ready() const { return qualified; }
-    double DifferenceHz() const { return qualified ? differenceHz : 0.0; }
+    bool Ready() const { return qualified && !paused && !confirmations; }
+    double DifferenceHz() const { return Ready() ? differenceHz : 0.0; }
     void Observe(const ObservedVideoDelayV1& s, double captureHz)
     {
         // A stale publication casts no vote. A fresh endpoint must still
@@ -133,13 +184,32 @@ public:
             Reset();
             return;
         }
-        if (!points.empty() && !Continuous(s)) Reset();
+        // A loss notification may precede the next measured source. Do not
+        // erase the only pre-loss endpoint or advance its counters on a poll.
+        if (!points.empty() && SameOutput(s) && s.source == last.source && s.screen == last.screen &&
+            s.counts.gaps > last.counts.gaps && s.counts.displayed == last.counts.displayed &&
+            s.counts.intervals == last.counts.intervals && s.counts.lastPresent == last.counts.lastPresent &&
+            s.counts.held == last.counts.held && s.counts.dxgiHeld == last.counts.dxgiHeld &&
+            s.counts.repeated == last.counts.repeated && s.counts.discarded == last.counts.discarded) {
+            Miss();
+            return;
+        }
+        bool resumed = false;
+        if (!points.empty() && !Continuous(s)) {
+            resumed = ClockAgrees(s, captureHz, true);
+            if (!resumed) Reset();
+        }
         if (!points.empty() && (s.source == last.source || s.screen == last.screen)) return;
+        if (confirmations && !ClockAgrees(s, captureHz, false)) Reset();
         last = s;
         // UI redraws must not give a burst of observations extra weight.
-        if (!points.empty() && s.screen - points.back().screen < s.frequency / 2) return;
-        points.push_back({s.screen, s.totalMs});
-        while (s.screen - points.front().screen > WindowSeconds * s.frequency) points.pop_front();
+        if (!resumed && !points.empty() && double(s.screen - points.back().screen) / s.frequency < 0.5) return;
+        points.push_back({s.screen, s.totalMs, resumed});
+        // Bound retention in wall time, but never count the outage as evidence.
+        while (double(s.screen - points.front().screen) / s.frequency > WindowSeconds) points.pop_front();
+        paused = false;
+        if (resumed) confirmations = 2;
+        else if (confirmations) --confirmations;
         Fit(captureHz);
     }
 };

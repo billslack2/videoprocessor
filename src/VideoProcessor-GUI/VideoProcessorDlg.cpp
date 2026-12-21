@@ -17710,7 +17710,15 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
             libplaceboRenderer->GetDisplayCounters(stats.displayCounters, snapshotBaseline,
                 snapshotBaseline && finishingWarmup, &stats.headroom);
         if (observedDisplay && !snapshotBaseline && presentedLiveFrame)
-            stats.SetObservedPresentation(driftSample, m_cadenceIntervalEstimate.ProjectionHz());
+        {
+            // A qualified short fit or a full measured-rate window can
+            // describe drift. Only a mature fit can forecast threshold crossing.
+            const auto& estimate = m_cadenceIntervalEstimate;
+            const bool haveEstimate = trendEligible && !estimate.HoldingMeasurements() &&
+                (estimate.UsingTrend() || estimate.EvidenceSeconds() >= DisplayDelayTrend::ProjectionSeconds);
+            stats.SetObservedPresentation(driftSample, estimate.ProjectionHz(),
+                haveEstimate ? estimate.EstimatedDifferenceHz() : 0.0, !estimate.UsingTrend());
+        }
         if (snapshotBaseline)
             m_videoDelay.Arm(finishingWarmup && stats.hasPlaybackCounters &&
                 m_profileRuntime.HasActionForEvent("renderer.delay_ready") ? stats.displayCounters.cutoff : 0);
@@ -17931,8 +17939,17 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
         const auto mode = displayed.observedPresentMode;
         if (mode)
         {
-            if (mode != lastObservation.mode)
+            if (mode != lastObservation.mode || lastObservation.generation != driftSample.generation ||
+                lastObservation.epoch != driftSample.epoch || lastObservation.revision != driftSample.revision ||
+                lastObservation.viewport != driftSample.viewport || lastObservation.chain != driftSample.chain ||
+                lastObservation.monitor != driftSample.monitor)
                 lastObservation = {};
+            lastObservation.generation = driftSample.generation;
+            lastObservation.epoch = driftSample.epoch;
+            lastObservation.revision = driftSample.revision;
+            lastObservation.viewport = driftSample.viewport;
+            lastObservation.chain = driftSample.chain;
+            lastObservation.monitor = driftSample.monitor;
             lastObservation.window = displayWindow;
             lastObservation.rendererGeneration = m_transitionGeneration;
             lastObservation.cutoff = displayed.displayCounters.cutoff;
@@ -17942,6 +17959,9 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
         }
         else if (lastObservation.mode && statsTick - lastObservation.modeTick <= observationHoldMs)
             displayed.lastObservedPresentMode = lastObservation.mode;
+
+        if (lastObservation.mode)
+            displayed.UpdateFrameHistory(lastObservation.frame,statsTick,mode ? driftSample.hz : 0);
 
         if (displayed.sceneDetectMode != L"Correction" ||
             !lastObservation.mode || lastObservation.mode != 3 ||
@@ -17959,7 +17979,7 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
             lastObservation.clockTick = statsTick;
         }
         else if (displayed.observedHz == 0 && !lastObservation.correction.IsEmpty() &&
-            statsTick - lastObservation.clockTick <= 10000)
+            statsTick - lastObservation.clockTick <= StatsData::ObservationHistoryMs)
         {
             displayed.lastObservedDrift = lastObservation.drift;
             displayed.lastObservedCorrection = lastObservation.correction;

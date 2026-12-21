@@ -381,6 +381,12 @@ below and any time still needed for that frame's GPU presentation packet
 to complete. Work completed during submission is counted once. The time
 waiting in the display queue after completion is excluded.
 
+If observation stops, the OSD can show the previous complete window with
+its age for up to 15 seconds on the same output. A few new measurements
+cannot replace that window. Once it expires, a shorter reading is marked
+"Partial". The observer still clears invalid measurements immediately.
+Historical values are never used for presentation or correction.
+
 **Headroom (5s)** shows the average and smallest remaining time over those
 same frames. Each sample uses its own render budget minus its total.
 For example, a 43.71 ms total at 23.976 Hz leaves about -2.00 ms. A negative
@@ -647,15 +653,27 @@ VP leaves the next cut alone.
 The OSD drop/repeat estimate describes how long the clocks would take to
 drift apart by one frame. For matched progressive VP playback in Independent
 Flip, the UI estimates drift from at least 40 observations of capture-to-screen
-delay spanning at least 60 seconds. It gradually uses up to ten minutes of
-continuous history to smooth small timing fluctuations. Rising delay suggests
-a drop and falling delay suggests a repeat. While the trend is uncertain or
-missing, VP uses up to ten minutes of measured rates. The rate history
-survives a flip-mode change on the same output. Overrides and madVR keep
-their three-minute rate window.
-A drop, repeat, queue step, mode change or break in observation continuity
-starts a new window. This estimate neither schedules corrections nor predicts
-the time of the next cut. It cannot measure the projector's internal latency.
+delay spanning at least 60 seconds. A short, qualified fit is marked
+"estimate". The fallback marked "rates" uses a full ten-minute window of
+measured rates. Neither can start the countdown. The countdown requires
+ten minutes of qualified display timing, allowing one UI sampling interval
+at the boundary. VP retains up to 30 minutes of observations. Overrides
+and madVR keep their three-minute rate window.
+
+The scene observer runs at normal process priority. One worker serializes
+ETW queries and flushes so a slow request cannot hold the event writer.
+The writer sends each health measurement once. Missing health and stale
+timestamps still block live decisions.
+
+A reported observer gap pauses the display fit. After a gap of at most
+30 seconds, VP checks the source advance against capture and screen time,
+the present timestamps, output identity, counters and delay. Two clean
+follow-up observations are required. Each segment has its own starting
+delay, so an offset across the gap cannot count as drift. The unobserved
+interval earns no time toward the countdown. A genuine reset, clock change,
+drop, repeat, queue step or failed continuity check discards the fit.
+This estimate neither schedules corrections nor predicts the next cut.
+It cannot measure the projector's internal latency.
 
 ### Fullscreen presentation
 
