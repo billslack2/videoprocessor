@@ -144,7 +144,21 @@ struct StatsData : OsdCounters
     bool hasPlaybackCounters = false;
     DisplayCountersV2 displayCounters;
     SceneAdjustment adjustment{};
-    ScanoutProgress scanoutProgress{};
+    // UI samples only. Never change observer validity or the scheduler's inputs.
+    static constexpr uint64_t BriefGapMs = 6000;
+    struct TimingHistory {
+        int64_t cutoff=0;
+        uint64_t rateTick=0, clockTick=0, phaseTick=0, displayTick=0;
+        double estimate=0, projection=0, seconds=0, displayHz=0;
+        bool fromRates=false;
+        CString interval, drift, correction, rate;
+        DisplayCountersV2 counts{};
+        uint64_t drops=0, repeats=0;
+    };
+    void UpdateTimingHistory(TimingHistory& saved, uint64_t now, bool recovering);
+    CString DriftRateText() const;
+    CString lastDriftRate;
+    bool briefClockGap=false;
     PresentationHeadroomV4 headroom;
     uint32_t observedPresentMode = 0;
     uint32_t lastObservedPresentMode = 0;
@@ -172,19 +186,19 @@ struct StatsData : OsdCounters
     }
     // Display-only. Never infer phase from a queue estimate or a reference
     // that predates the current observer cutoff.
-    double observedHz = 0, observedDriftMs = 0, projectedDifferenceHz = 0;
+    double observedHz = 0, projectedDifferenceHz = 0;
     double correctionOffsetMs = 0;
     bool haveCorrectionTarget = false;
     double estimatedDriftHz = 0, driftEvidenceSeconds = 0;
     bool driftFromRates = false;
     void SetObservedPresentation(const ObservedPresentationV2& sample, double projectionHz,
-        double estimateHz=0, bool fromRates=false, const double* measuredOffsetMs=nullptr)
+        double estimateHz=0, bool fromRates=false)
     {
         SetObservedPresentMode(sample);
         estimatedDriftHz = 0;
         driftFromRates = false;
         haveCorrectionTarget = false;
-        observedHz = observedDriftMs = correctionOffsetMs = projectedDifferenceHz = 0;
+        observedHz = correctionOffsetMs = projectedDifferenceHz = 0;
         if (!observedPresentMode || !DisplayEventsUnchanged(sample.counts, displayCounters) ||
             !(sample.totalMs > 0 && sample.totalMs < 2000)) return;
         if (sample.presentMs > 0 && sample.presentMs <= sample.totalMs) {
@@ -196,10 +210,11 @@ struct StatsData : OsdCounters
         if (observedPresentMode != 3 || !(sample.hz >= 10 && sample.hz <= 500)) return;
         projectedDifferenceHz = projectionHz;
         haveCorrectionTarget = sample.referenceMs > 0 && sample.referenceMs < 2000;
-        if (!haveCorrectionTarget && !measuredOffsetMs) return;
+        if (!haveCorrectionTarget) return;
         observedHz = sample.hz;
-        if (haveCorrectionTarget) correctionOffsetMs = sample.totalMs - sample.referenceMs;
-        observedDriftMs = measuredOffsetMs ? *measuredOffsetMs : correctionOffsetMs;
+        // Positive is late. Display the residual actually measured after
+        // each correction, including any fractional overshoot.
+        correctionOffsetMs = sample.totalMs - sample.referenceMs;
         estimatedDriftHz = estimateHz;
         driftFromRates = fromRates;
     }

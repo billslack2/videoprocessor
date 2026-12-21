@@ -107,7 +107,7 @@ public:
             const auto rows = StatsOverlayWindow::BuildStatsRows(stats);
             Assert::AreEqual(L"Fullscreen / EPSON PJ", Find(rows,L"Surface:").value.c_str());
             Assert::AreEqual(L"3840 x 2160 -> 3840x2160", Find(rows,L"Resolution:").value.c_str());
-            Assert::AreEqual(L"Measuring trend", Find(rows,L"Clock drift:").value.c_str());
+            Assert::AreEqual(L"Measuring", Find(rows,L"Clock drift:").value.c_str());
             Assert::IsTrue(scaled == std::any_of(rows.begin(), rows.end(), [](const auto& r) {
                 return r.value == L"[GPU-scaled from 2560x1440]";
             }));
@@ -2020,9 +2020,6 @@ public:
         sample.mode=3; sample.counts=s.displayCounters; sample.hz=24;
         sample.totalMs=264; sample.presentMs=126; sample.referenceMs=263.19;
         s.SetObservedPresentation(sample,1.0/57600);
-        s.adjustment={-1,SceneAdjustment::Verified,120};
-        auto& p=s.scanoutProgress;
-        p.tracked=p.paired=true; p.serial=1; p.priorSource=119; p.source=121; p.refreshes=1;
         s.headroom.frameSamples=120;
         s.headroom.average={8.78,21.05,32.92};
         s.headroom.peak={9.28,22.25,32.42};
@@ -2031,7 +2028,7 @@ public:
         const int available=StatsOverlayLayout::Width-StatsOverlayLayout::Padding-StatsOverlayLayout::ValueX(g.dc);
         const auto* first=&Find(layout,L"Presentation:");
         const auto* end=&Find(layout,L"Stats elapsed:");
-        Assert::IsTrue(end-first==9);
+        Assert::IsTrue(end-first==7);
         for (auto* row=first;row!=end;++row) {
             Assert::IsFalse(row->wrap);
             Assert::IsTrue(StatsOverlayLayout::FitText(g.dc,row->value,available)==row->value);
@@ -2039,20 +2036,13 @@ public:
         Assert::IsTrue(first[0].value==L"Independent Flip    Queue 3/8");
         Assert::IsTrue(first[1].value==L"264 ms   Renderer 138 ms   Present 126 ms");
         Assert::IsTrue(first[2].value==L"avg 8.78 ms (21%)   max 9.28 ms (22%)");
-        Assert::IsTrue(first[3].value==L"+0.81 ms   +2.6 ms/h");
-        Assert::IsTrue(first[4].value==L"Drop every ~16h");
-        Assert::IsTrue(first[5].value==L"+0.02 frames   +0.81 ms");
+        Assert::IsTrue(first[3].value==L"+0.81 ms   +0.02 frames");
+        Assert::IsTrue(first[4].value==L"+2.6 ms/h");
+        Assert::IsTrue(first[5].value==L"Drop every ~16h");
         Assert::IsTrue(first[6].value==L"Drop eligible in ~10h   26.3 ms left");
-        Assert::IsTrue(first[7].value==L"Drop 1 frame   verified");
-        Assert::IsTrue(first[8].value==L"Skipped 1   1 refresh");
-        Assert::IsTrue(StatsOverlayLayout::FitText(g.dc,first[8].label,
-            StatsOverlayLayout::ValueX(g.dc)-StatsOverlayLayout::Padding-9)==first[8].label);
-        p.refreshes=2;
-        auto rows=StatsOverlayWindow::BuildStatsRows(s);
-        Assert::IsTrue(Find(rows,L"Last frame event:").value==L"Skipped 1   Held 1   2 refreshes");
-        p.source=p.priorSource; p.refreshes=1;
-        rows=StatsOverlayWindow::BuildStatsRows(s);
-        Assert::IsTrue(Find(rows,L"Last frame event:").value==L"Repeated 1   1 refresh");
+        for (const auto& row:layout)
+            Assert::IsTrue(row.label!=L"Last adjustment:" && row.label!=L"Last frame event:" &&
+                row.label!=L"Timing error:");
         VerifyNative(s);
     }
 
@@ -2075,27 +2065,65 @@ public:
         Assert::IsTrue(correction == L"Off");
     }
 
-    TEST_METHOD(ClockOffsetDoesNotFollowRelearnedSceneReference)
+    TEST_METHOD(LgShowsResidualAfterVerifiedStepsAndKeepsTheRateThroughRechecks)
     {
-        auto s=Example(true);
-        s.sceneDetectMode=L"Correction";
-        s.sceneTimingRatesCompatible=true;
-        s.sceneTimingStatus=L"Ready";
-        s.displayCounters.fresh=true; s.displayCounters.cutoff=11;
-        ObservedPresentationV2 sample{};
-        sample.mode=3; sample.counts=s.displayCounters; sample.hz=60;
-        sample.totalMs=156.592;
-        const double measured=0.184;
+        StatsData::TimingHistory history;
+        auto sample=[](double error, uint64_t repeats, bool recovering) {
+            auto s=Example(true);
+            s.sceneDetectMode=L"Correction";
+            s.sceneTimingRatesCompatible=true;
+            s.sceneTimingStatus=L"Ready";
+            s.displayCounters.fresh=true; s.displayCounters.cutoff=11;
+            s.displayCounters.repeated=s.sceneDetectCorrectionRepeats=repeats;
+            s.cadenceIntervalEstimate=recovering ? L"Unavailable" : L"Repeat every 1m47s";
+            ObservedPresentationV2 o{};
+            o.mode=3; o.counts=s.displayCounters; o.hz=59.95;
+            o.referenceMs=149.133; o.totalMs=o.referenceMs+error;
+            s.SetObservedPresentation(o,0,recovering ? 0 : -0.0094);
+            s.driftEvidenceSeconds=recovering ? 0 : 302.9;
+            return s;
+        };
+        auto before=sample(-16.392,2,false);
+        before.sceneCorrectionDue=true; before.sceneCorrectionAction=1; before.sceneCorrectionBlockReason=L"scene";
+        before.UpdateTimingHistory(history,1000,false);
         CString drift, correction;
-        for(double target : {0.0,156.598,139.925}) {
-            sample.referenceMs=target;
-            s.SetObservedPresentation(sample,0,0,false,&measured);
-            s.FormatClockRows(drift,correction);
-            Assert::IsTrue(drift.Find(L"+0.18 ms")==0);
-            if(!target) Assert::IsTrue(correction==L"Measuring");
-            else if(target>150) Assert::IsTrue(correction.Find(L"nearest threshold")>=0);
-            else Assert::IsTrue(correction==L"1 frame late   Confirming");
-        }
+        before.FormatClockRows(drift,correction);
+        Assert::IsTrue(drift==L"-16.39 ms   -0.98 frames" && correction.Find(L"Waiting for scene cut")>=0);
+        auto after=sample(0.232,3,true);
+        after.adjustment={1,SceneAdjustment::Verified,20123};
+        after.UpdateTimingHistory(history,2000,true);
+        after.FormatClockRows(drift,correction);
+        Assert::IsTrue(drift==L"+0.23 ms   +0.01 frames" && correction.Find(L"Waiting")==-1);
+        Assert::IsTrue(after.DriftRateText()==before.DriftRateText());
+        auto missing=sample(0,3,true);
+        missing.displayCounters.fresh=false;
+        missing.observedPresentMode=0; missing.observedHz=0;
+        missing.sceneTimingStatus=L"Unavailable";
+        missing.sceneTimingRatesCompatible=false;
+        missing.displayRefreshRate=0; missing.displayRefreshRateStatus=L"unavailable";
+        auto held=missing;
+        held.UpdateTimingHistory(history,5500,true);
+        const auto rows=StatsOverlayWindow::BuildStatsRows(held);
+        Assert::IsTrue(Find(rows,L"Clock drift:").value==drift.GetString());
+        Assert::IsTrue(Find(rows,L"Correction:").value==correction.GetString());
+        Assert::IsTrue(Find(rows,L"Drift rate:").value==before.DriftRateText().GetString());
+        Assert::IsTrue(Find(rows,L"Frame interval:").value==L"Est. Repeat every 1m47s");
+        Assert::IsTrue(held.displayRefreshRate==after.displayRefreshRate);
+        Assert::IsTrue(!held.observedPresentMode && !held.displayCounters.fresh);
+        for(const auto& row:rows) Assert::IsTrue(row.value.find(L"Unavailable")==std::wstring::npos);
+        auto expired=missing;
+        expired.UpdateTimingHistory(history,10000,true);
+        expired.FormatClockRows(drift,correction);
+        Assert::IsTrue(drift.Find(L"Last seen:")==0 && correction==L"Unavailable");
+        Assert::IsTrue(expired.lastDriftRate.IsEmpty() && expired.displayRefreshRate==0);
+        auto drop=sample(-1.09,3,false);
+        ++drop.sceneDetectCorrectionDrops;
+        drop.UpdateTimingHistory(history,11000,false);
+        drop.FormatClockRows(drift,correction);
+        Assert::IsTrue(drift==L"-1.09 ms   -0.07 frames");
+        ++missing.displayCounters.cutoff;
+        missing.UpdateTimingHistory(history,11500,true);
+        Assert::IsTrue(missing.lastObservedDrift.IsEmpty() && missing.lastDriftRate.IsEmpty());
     }
 
     TEST_METHOD(CorrectionUsesSignedDistanceAndRequiresActualDueEvidenceForCutStatus)
@@ -2113,16 +2141,16 @@ public:
             s.FormatClockRows(drift, correction);
         };
         show(2.0,0);
-        Assert::IsTrue(drift==L"+2.00 ms   Measuring trend" && correction==L"24.0 ms to nearest threshold");
+        Assert::IsTrue(drift==L"+2.00 ms   +0.05 frames" && s.DriftRateText()==L"Measuring trend" && correction==L"24.0 ms to nearest threshold");
         s.SetObservedPresentation(sample,0,1.0/36000,true);
         s.FormatClockRows(drift,correction);
-        Assert::IsTrue(drift==L"+2.00 ms   +4.0 ms/h (rates)" && correction==L"24.0 ms to nearest threshold");
+        Assert::IsTrue(drift==L"+2.00 ms   +0.05 frames" && s.DriftRateText()==L"+4.0 ms/h (rates)" && correction==L"24.0 ms to nearest threshold");
         s.SetObservedPresentation(sample,0,-1.0/36000,false);
         s.FormatClockRows(drift,correction);
-        Assert::IsTrue(drift==L"+2.00 ms   -4.0 ms/h (estimate)" && correction==L"24.0 ms to nearest threshold");
+        Assert::IsTrue(drift==L"+2.00 ms   +0.05 frames" && s.DriftRateText()==L"-4.0 ms/h (estimate)" && correction==L"24.0 ms to nearest threshold");
         s.driftEvidenceSeconds=242.0;
         s.FormatClockRows(drift,correction);
-        Assert::IsTrue(drift==L"+2.00 ms   -4.0 ms/h (242 s fit)" && correction==L"24.0 ms to nearest threshold");
+        Assert::IsTrue(drift==L"+2.00 ms   +0.05 frames" && s.DriftRateText()==L"-4.0 ms/h   242 s fit" && correction==L"24.0 ms to nearest threshold");
         show(2.0,-1.0/36000);
         Assert::IsTrue(correction==L"Repeat eligible in ~7h   28.0 ms left");
         show(-2.0,-1.0/36000);
@@ -2144,11 +2172,11 @@ public:
         Assert::IsTrue(correction==L"1 frame early   Waiting for buffer");
         ++s.displayCounters.cutoff;
         show(-40,1.0/36000);
-        Assert::IsTrue(correction==L"Measuring" && drift==L"Measuring trend");
+        Assert::IsTrue(correction==L"Measuring" && drift==L"Measuring");
         sample.counts=s.displayCounters;
         sample.referenceMs=0;
         show(10,0);
-        Assert::IsTrue(correction==L"Measuring" && drift==L"Measuring trend");
+        Assert::IsTrue(correction==L"Measuring" && drift==L"Measuring");
         s.sceneDetectMode=L"Off";
         show(10,0);
         Assert::IsTrue(correction==L"Off");
@@ -2209,7 +2237,7 @@ public:
         Assert::IsTrue(Find(rows, L"- Display Rate:").value.find(L"quarantined") != std::wstring::npos);
         Assert::IsTrue(Find(rows, L"Delay:").value == L"Measuring");
         Assert::IsTrue(Find(rows, L"Frame (5s):").value == L"---");
-        Assert::IsTrue(Find(rows, L"Clock drift:").value == L"Measuring trend");
+        Assert::IsTrue(Find(rows, L"Clock drift:").value == L"Measuring");
         VerifyNative(stats);
     }
 };

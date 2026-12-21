@@ -17525,10 +17525,6 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 	StatsData stats;
 	stats.enhancedLogging = DebugLog::IsEnhancedLoggingEnabled();
 	stats.cadenceIntervalEstimate = m_cadenceIntervalEstimate.Text().c_str();
-    if (driftRenderer && m_cadenceIntervalEstimate.RecoveringTrend() &&
-        m_cadenceIntervalEstimate.TrendSeconds()>=1)
-        stats.cadenceIntervalEstimate.Format(L"Rechecking   %.0f s retained",
-            m_cadenceIntervalEstimate.TrendSeconds());
 	stats.outputSweep = m_activeOutputSweepStatus;
 	stats.surfaceMode = m_fullScreenVideoWindow &&
 		::IsWindow(m_fullScreenVideoWindow->GetHWND()) ?
@@ -17749,12 +17745,10 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
             const bool haveEstimate = trendEligible && !estimate.HoldingMeasurements() &&
                 (estimate.UsingTrend() || estimate.EvidenceSeconds() >= DisplayDelayTrend::ProjectionSeconds);
             stats.SetObservedPresentation(driftSample, estimate.ProjectionHz(),
-                haveEstimate ? estimate.EstimatedDifferenceHz() : 0.0, !estimate.UsingTrend(),
-                haveMeasuredOffset ? &measuredOffsetMs : nullptr);
+                haveEstimate ? estimate.EstimatedDifferenceHz() : 0.0, !estimate.UsingTrend());
             if (stats.observedPresentMode==3 && !stats.displayCounters.error &&
                 DisplayEventsUnchanged(driftSample.counts,stats.displayCounters)) {
                 stats.adjustment=driftSample.adjustment;
-                stats.scanoutProgress=driftSample.progress;
             }
             if (haveEstimate && estimate.UsingTrend())
                 stats.driftEvidenceSeconds = estimate.TrendSeconds();
@@ -17969,7 +17963,7 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
     // Keep the last valid strings for display only. The live observation
     // and the correction state retain their original validity and values.
     auto& lastObservation = m_lastOsdObservation;
-    constexpr uint64_t observationHoldMs = 3000;
+    constexpr uint64_t observationHoldMs = StatsData::BriefGapMs;
     const bool observationContextValid = displayed.isAlphaRenderer && presentedLiveFrame &&
         displayed.playbackPhase == OsdPlaybackSession::Phase::Counting &&
         !snapshotBaseline && displayed.displayCounters.cutoff;
@@ -18007,27 +18001,9 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
         if (lastObservation.mode)
             displayed.UpdateFrameHistory(lastObservation.frame,statsTick,mode ? driftSample.hz : 0);
 
-        if (displayed.sceneDetectMode != L"Correction" ||
-            !lastObservation.mode || lastObservation.mode != 3 ||
-            lastObservation.correctionDrops != displayed.sceneDetectCorrectionDrops ||
-            lastObservation.correctionRepeats != displayed.sceneDetectCorrectionRepeats)
-        {
-            lastObservation.correction.Empty();
-            lastObservation.correctionDrops = displayed.sceneDetectCorrectionDrops;
-            lastObservation.correctionRepeats = displayed.sceneDetectCorrectionRepeats;
-        }
-        if (mode == 3 && displayed.observedHz > 0 && displayed.sceneTimingRatesCompatible &&
-            displayed.sceneTimingStatus != L"Checking" && displayed.sceneDetectMode == L"Correction")
-        {
-            displayed.FormatClockRows(lastObservation.drift, lastObservation.correction);
-            lastObservation.clockTick = statsTick;
-        }
-        else if (displayed.observedHz == 0 && !lastObservation.correction.IsEmpty() &&
-            statsTick - lastObservation.clockTick <= StatsData::ObservationHistoryMs)
-        {
-            displayed.lastObservedDrift = lastObservation.drift;
-            displayed.lastObservedCorrection = lastObservation.correction;
-        }
+        if (lastObservation.mode == 3)
+            displayed.UpdateTimingHistory(lastObservation.timing,statsTick,
+                m_cadenceIntervalEstimate.RecoveringTrend() || m_cadenceIntervalEstimate.HoldingMeasurements());
     }
     // Keep the clock, last-observation cache and correction decisions on
     // session counts. Only the final displayed outcome rows are relative.

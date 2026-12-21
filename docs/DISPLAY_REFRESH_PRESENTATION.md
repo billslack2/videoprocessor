@@ -658,26 +658,28 @@ refresh puts the sample inside the normal band. The controller still
 requires fresh confirmations, a prepared cut and post-step verification.
 A telemetry gap by itself never requests a correction.
 
-The first Clock drift value compares recent measured capture-to-screen
-delay with the initial measured median for this output. The UI samples
-distinct independent flips over roughly one second. Proven one-to-one
-viewport updates preserve the origin.
-For matched progressive Independent Flip, VP compares consecutive displayed
-source identities with elapsed refreshes. It removes a signed whole-frame
-delay change from accumulated drift once when the observed change agrees.
-A held refresh and a skipped source can cancel in timing while both remain
-visible in the source and refresh counts. The last discontinuity is evidence
-for the existing counters and does not increment them a second time.
-A verified scene adjustment requires the intended source skip or reuse and
-the corresponding change in measured delay. Ambiguous observations require
-a fresh measurement of the outstanding error before another adjustment. A queue step flushes smoothing
-immediately. The correction row separately uses the current controller
-target and raw delay. No filtered value enters the playback controller.
+Clock drift shows current capture-to-screen delay minus the active correction
+target in milliseconds and frames. Positive means late. A repeat or drop
+changes the displayed error by its measured effect, leaving any residual
+visible. The historical rate in ms/h and the predicted frame interval
+remain separate. The cumulative clock offset is diagnostic log data only.
+
+For up to six seconds the OSD can reuse the last valid estimate for the
+same signal and output during revalidation. New measured errors take effect
+immediately. An observed step invalidates the old correction message.
+These display values cannot vote for, verify or schedule a correction.
+
+Matched progressive Independent Flip compares consecutive displayed
+source identities with elapsed refreshes. A held refresh and a skipped
+source can cancel in timing. The same event never increments the planned
+and unplanned rows twice. Verification requires both the intended source
+skip or reuse and the corresponding change in measured delay. Ambiguous
+observations require a fresh measurement of outstanding error.
 
 The OSD drop/repeat estimate describes how long the clocks would take to
 drift apart by one frame. For matched progressive VP playback in Independent
 Flip, the UI estimates drift from at least 40 observations of capture-to-screen
-delay spanning at least 60 seconds. The clock row shows the duration
+delay spanning at least 60 seconds. The drift rate row shows the duration
 of the measured fit while it grows. A viewport change on the same output
 can retain the previous fit and measured refresh rate when capture,
 scanout, present times and source counts prove continuous progress.

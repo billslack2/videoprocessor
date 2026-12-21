@@ -1096,11 +1096,8 @@ protected:
 		int64_t cutoff = 0;
 		CadenceIntervalEstimate::Contract cadenceContract;
 		uint64_t modeTick = 0;
-		uint64_t clockTick = 0;
+        StatsData::TimingHistory timing;
 		uint32_t mode = 0;
-		uint64_t correctionDrops = 0;
-		uint64_t correctionRepeats = 0;
-		CString drift, correction;
         StatsData::FrameHistory frame;
         uint64_t generation=0, epoch=0, revision=0, viewport=0;
         uintptr_t chain=0, monitor=0;
