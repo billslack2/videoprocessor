@@ -17525,6 +17525,10 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 	StatsData stats;
 	stats.enhancedLogging = DebugLog::IsEnhancedLoggingEnabled();
 	stats.cadenceIntervalEstimate = m_cadenceIntervalEstimate.Text().c_str();
+    if (driftRenderer && m_cadenceIntervalEstimate.RecoveringTrend() &&
+        m_cadenceIntervalEstimate.TrendSeconds()>=1)
+        stats.cadenceIntervalEstimate.Format(L"Rechecking   %.0f s retained",
+            m_cadenceIntervalEstimate.TrendSeconds());
 	stats.outputSweep = m_activeOutputSweepStatus;
 	stats.surfaceMode = m_fullScreenVideoWindow &&
 		::IsWindow(m_fullScreenVideoWindow->GetHWND()) ?

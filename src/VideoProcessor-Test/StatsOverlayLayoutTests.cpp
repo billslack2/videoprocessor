@@ -2044,7 +2044,15 @@ public:
         Assert::IsTrue(first[5].value==L"+0.02 frames   +0.81 ms");
         Assert::IsTrue(first[6].value==L"Drop eligible in ~10h   26.3 ms left");
         Assert::IsTrue(first[7].value==L"Drop 1 frame   verified");
-        Assert::IsTrue(first[8].value==L"2 source steps / 1 refresh");
+        Assert::IsTrue(first[8].value==L"Skipped 1   1 refresh");
+        Assert::IsTrue(StatsOverlayLayout::FitText(g.dc,first[8].label,
+            StatsOverlayLayout::ValueX(g.dc)-StatsOverlayLayout::Padding-9)==first[8].label);
+        p.refreshes=2;
+        auto rows=StatsOverlayWindow::BuildStatsRows(s);
+        Assert::IsTrue(Find(rows,L"Last frame event:").value==L"Skipped 1   Held 1   2 refreshes");
+        p.source=p.priorSource; p.refreshes=1;
+        rows=StatsOverlayWindow::BuildStatsRows(s);
+        Assert::IsTrue(Find(rows,L"Last frame event:").value==L"Repeated 1   1 refresh");
         VerifyNative(s);
     }
 

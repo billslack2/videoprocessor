@@ -847,6 +847,8 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
         if (direct && std::isfinite(interval) && interval!=0)
             cadence.Format(L"%s every %s",interval>0 ? L"Drop" : L"Repeat",
                 ApproximateInterval(1.0/std::abs(interval)).GetString());
+        else if (cadence.Find(L"Drop")==0 || cadence.Find(L"Repeat")==0)
+            cadence=L"Est. " + cadence;
         add(L"Frame interval:", cadence, false);
         CString timing(L"Measuring");
         if (direct && stats.haveCorrectionTarget)
@@ -866,11 +868,19 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
         CString event(L"Unavailable");
         if (counting && p.tracked) {
             event=p.paired ? L"None" : L"Awaiting paired samples";
-            if (p.serial && p.source>=p.priorSource && p.refreshes)
-                event.Format(L"%llu source step%s / %u refresh%s",p.source-p.priorSource,
-                    p.source-p.priorSource==1 ? L"" : L"s", p.refreshes,p.refreshes==1 ? L"" : L"es");
+            if (p.serial && p.source>=p.priorSource && p.refreshes) {
+                const auto advance=p.source-p.priorSource;
+                event.Empty();
+                if (!advance) event=L"Repeated 1";
+                if (advance>1) event.Format(L"Skipped %llu",advance-1);
+                if (p.refreshes>1) {
+                    if (!event.IsEmpty()) event+=L"   ";
+                    event.AppendFormat(L"Held %u",p.refreshes-1);
+                }
+                event.AppendFormat(L"   %u refresh%s",p.refreshes,p.refreshes==1 ? L"" : L"es");
+            }
         }
-        add(L"Last discontinuity:", event, false);
+        add(L"Last frame event:", event, false);
     }
     else
     {

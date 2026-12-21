@@ -1103,6 +1103,23 @@ public:
         }
     }
 
+    TEST_METHOD(ScanoutNaturalRecoveryCancelsArmedCorrectionAtTheCut) {
+        for(int direction : {-1,1}) {
+            Feed f;
+            auto& p=f.s.frame.progress;
+            p.tracked=p.paired=true;
+            f.Learn();
+            f.Hold(20,116-direction*16.683);
+            ++p.serial;
+            p.screen=f.s.frame.screen+16683;
+            if(direction<0) ++p.skipped; else ++p.held;
+            // The observer can report the source step before the new delay.
+            Assert::IsTrue(f.Step(116-direction*16.683,true).action==AlphaCadenceAction::None);
+            f.Hold(380,116,true);
+            Assert::AreEqual(116.0,f.policy.Baseline(),1e-6);
+            Assert::IsTrue(f.policy.Adjustment().state==SceneAdjustment::None);
+        }
+    }
     TEST_METHOD(ScanoutRequiresTheRequestedSourceAndOneMatchingTransition) {
         for(int direction : {-1,1}) for(int fault=0;fault<6;++fault) {
             Feed f;
