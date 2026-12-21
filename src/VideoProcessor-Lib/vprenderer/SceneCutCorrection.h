@@ -419,11 +419,15 @@ public:
             candidate = direction;
             if (streak < 3) ++streak;
         }
+        // Remember only the explanation for this continuous run of votes.
+        // A missed boundary never authorizes a later correction.
+        if (streak < 3 || cut) missedUpload = false;
         if (streak < 3 || candidate != direction || !ctx.readyNext || c.displayed < 10 ||
             !f.Recent(ctx.now, s.frequency / 2)) return d;
         d.due = d.planned = true;
         d.predictedAction = direction;
-        d.blockReason = AlphaCadenceBlockReason::WaitingForFreshScene;
+        d.blockReason = missedUpload ? AlphaCadenceBlockReason::SceneUploadMissed :
+            AlphaCadenceBlockReason::WaitingForFreshScene;
         if (!cut) return d;
         if (direction == AlphaCadenceAction::Drop &&
             (i.queueDepth < reserve || f.leadMs < MinimumDropLead(period))) {
@@ -437,8 +441,11 @@ public:
         // A drop immediately consumes the following source on this slot.
         // A repeat needs the current planes to stay resident. A cold cut is
         // spent, but ordinary current-source rendering must still proceed.
-        if (direction==AlphaCadenceAction::Drop ? !ctx.dropPrepared : !ctx.repeatPrepared)
+        if (direction==AlphaCadenceAction::Drop ? !ctx.dropPrepared : !ctx.repeatPrepared) {
+            missedUpload = true;
+            d.blockReason = AlphaCadenceBlockReason::SceneUploadMissed;
             return d;
+        }
         d.action = pending = direction;
         diag.sceneAuthorized = true;
         d.verificationPending = true;
@@ -498,7 +505,7 @@ private:
     bool reacquiring = false, rearmSpent = false;
     int64_t stableStart = 0;
     double stablePhase = 0;
-    bool locked = false, learningExtra = false;
+    bool locked = false, learningExtra = false, missedUpload = false;
     int64_t learningStart = 0, streamAt = 0;
     AlphaCadenceAction candidate = AlphaCadenceAction::None, pending = AlphaCadenceAction::None;
 };

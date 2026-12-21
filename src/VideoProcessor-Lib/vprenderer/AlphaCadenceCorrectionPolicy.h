@@ -41,7 +41,8 @@ enum class AlphaCadenceBlockReason
 	RepeatPresentationDebtPresent,
 	WaitingForFreshScene,
 	FallbackNotMature,
-	DropFallbackQueueTooYoung
+	DropFallbackQueueTooYoung,
+	SceneUploadMissed
 };
 
 struct AlphaCadenceCorrectionInput

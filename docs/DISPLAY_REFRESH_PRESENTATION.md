@@ -283,10 +283,12 @@ The renderer snapshots the first two available converted source references
 without waiting for the queue mutex. It can issue a ready copy for the head
 before waiting for DXGI capacity, then offer the successor to one worker.
 The worker only copies CPU bytes to memory already mapped by the renderer.
-Three reusable staging pairs allow previous GPU transfers to finish. Only
-one worker job and one pair of destination textures exist. At 3840x2160 P210
-the four pairs hold about 127 MiB before driver padding. They add no source
-queue entries. The renderer retains the immediate context and uses a
+Three reusable staging pairs allow previous GPU transfers to finish. The
+scene renderer also tries to allocate a spare pair at startup. At 3840x2160
+P210 the three pairs and the destination textures use about 127 MiB before
+driver padding. The optional spare costs another 32 MiB. Both paths keep
+one worker job, one destination and the same number of queued sources.
+The renderer retains the immediate context and uses a
 nonblocking map. On a miss the existing upload still uses the exact current
 payload. No previous frame is held for the worker.
 
@@ -299,8 +301,9 @@ coincidences on those submissions. `long_submits`, skipped sources, repeated
 sources and Windows display intervals answer separate questions. Use settled
 windows for playback comparisons and inspect startup separately.
 
-Each offer checks up to three staging pairs. Only a GPU-busy result permits
-trying another pair. If the pool or worker is busy, or conversion is still
+Each offer checks the three regular pairs before using the spare. Only
+a busy or reserved pair permits trying another pair. A mapping error ends
+the attempt. If the pool or worker is busy, or conversion is still
 pending, the render thread can try once more after its normal DXGI wait.
 It takes a fresh snapshot and protects a job for the current source while
 checking the successor. Neither pass can wait for the worker or introduce
@@ -618,8 +621,20 @@ Reports for the previous viewport cannot authorize a new action.
 
 When the delay indicates a likely drop, the upload worker can prepare
 the following source while the current frame draws. The completed next
-source stays in the existing staging pool until needed. No capture slot
-is added. A missed upload spends that cut and playback continues.
+source stays in the staging pool until needed. While waiting for DXGI,
+VP can also wake when the worker finishes the current source. That signal
+allows another upload attempt without granting a presentation slot. DXGI
+takes priority when both signals are ready. If the current source was
+already issued but the successor could not be mapped, the renderer can
+retry on existing DXGI wait timeouts with the exact same current source
+and its immediate successor. It never waits for an upload or replaces an
+outstanding job on these retries. No capture slot or timer is added.
+
+A missed upload spends that cut and playback continues. The OSD shows
+"Last cut missed (upload)" while the same correction remains due. A new
+cut is required. The deferred correction log identifies the target source,
+offer pass, offer age and any worker or mapping refusal. The transfer
+window reports spare uses and retries with an already resident source.
 
 If VP retires a contiguous range of queued sources during a brief disruption,
 scene correction keeps the original delay target on the same input and output.

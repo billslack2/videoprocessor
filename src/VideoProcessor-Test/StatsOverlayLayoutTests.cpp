@@ -1921,6 +1921,10 @@ public:
         s.sceneCorrectionDue=true; s.sceneCorrectionAction=-1; s.sceneCorrectionBlockReason=L"scene";
         show(80,0);
         Assert::IsTrue(correction==L"2 frames late   Waiting for scene cut");
+        s.sceneCorrectionBlockReason=L"upload";
+        show(80,0);
+        Assert::IsTrue(correction==L"2 frames late   Last cut missed (upload)");
+        s.sceneCorrectionBlockReason=L"scene";
         s.sceneCorrectionAction=1;
         show(-40,0);
         Assert::IsTrue(correction==L"1 frame early   Waiting for scene cut");

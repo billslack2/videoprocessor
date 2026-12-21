@@ -630,6 +630,7 @@ void StatsData::FormatClockRows(CString& drift, CString& correction) const
         const auto frames = static_cast<int>(std::round(magnitude));
         const wchar_t* state = !due ? L"Confirming" :
             sceneCorrectionBlockReason == L"scene" ? L"Waiting for scene cut" :
+            sceneCorrectionBlockReason == L"upload" ? L"Last cut missed (upload)" :
             sceneCorrectionBlockReason == L"buffer" ? L"Waiting for buffer" : L"Waiting for timing";
         correction.Format(L"%d frame%s %s   %s", frames, frames == 1 ? L"" : L"s",
             phase > 0 ? L"late" : L"early", state);

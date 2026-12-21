@@ -1085,7 +1085,11 @@ public:
             f.ctx.repeatPrepared=direction<0;
             auto d=f.Step(ms,true);
             Assert::IsTrue(d.due && d.diagnostic.sceneEventFresh && !d.verificationPending &&
+                d.blockReason==AlphaCadenceBlockReason::SceneUploadMissed &&
                 d.action==AlphaCadenceAction::None && !f.policy.RepeatQueued());
+            d=f.Step(ms);
+            Assert::IsTrue(d.due && !d.diagnostic.sceneEventFresh &&
+                d.blockReason==AlphaCadenceBlockReason::SceneUploadMissed && d.action==AlphaCadenceAction::None);
             f.ctx.dropPrepared=direction<0;
             f.ctx.repeatPrepared=direction>0;
             --f.i.sceneEventId;
@@ -1097,6 +1101,28 @@ public:
             f.policy.Reset();
             Assert::IsFalse(f.policy.PreparingDrop());
         }
+    }
+
+    TEST_METHOD(TwoFrameLatePlateauUsesFirstTwoPreparedCutsWithSeparateVerification) {
+        Feed f;
+        f.i.queueDepth=f.i.desiredQueueDepth=f.s.frame.reserve=6;
+        f.i.sourceSequence=87373-40;
+        f.i.sceneEventId=159;
+        f.Hold(20,144.948);
+        f.Hold(20,178.738);
+        Assert::IsTrue(f.policy.PreparingDrop());
+        auto d=f.Step(178.738,true); // cut 160
+        Assert::IsTrue(d.action==AlphaCadenceAction::Drop && f.Recheck());
+        f.Hold(6,178.738);
+        Assert::IsTrue(f.Step(162.063).lastVerificationSucceeded);
+        f.Hold(336,162.063);
+        Assert::IsTrue(f.i.sourceSequence==87717 && f.policy.PreparingDrop());
+        d=f.Step(162.077,true); // cut 161, 344 sources later
+        Assert::IsTrue(d.action==AlphaCadenceAction::Drop && f.Recheck());
+        f.Hold(6,162.077);
+        d=f.Step(145.385);
+        Assert::IsTrue(d.lastVerificationSucceeded && std::abs(d.phaseFrames)<0.03);
+        f.Hold(360,145.385,true);
     }
 
     TEST_METHOD(WindowsDropDuringUploadDeferralStopsPreparationWithoutAnotherStep) {

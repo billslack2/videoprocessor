@@ -620,6 +620,66 @@ namespace Tests
             }
         }
 
+        TEST_METHOD(SceneDropRetriesResidentHeadDuringExistingSlotWait)
+        {
+            using Stage=D3D11PlanarStage;
+            Microsoft::WRL::ComPtr<ID3D11Device> device;
+            Assert::IsTrue(SUCCEEDED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,
+                nullptr,0,D3D11_SDK_VERSION,device.GetAddressOf(),nullptr,nullptr)));
+            for (int chroma:{4,8}) {
+                Stage stage;
+                Assert::IsTrue(stage.Start(device.Get(),16,8,chroma,true) && stage.HasSpare());
+                const auto make=[](uint64_t seq) {
+                    auto data=std::make_shared<std::array<uint8_t,512>>();
+                    data->fill(static_cast<uint8_t>(seq));
+                    return Stage::Source{2,seq,data,data->data(),data->size()};
+                };
+                const auto wait=[&](const Stage::Source& src) {
+                    const auto deadline=GetTickCount64()+2000;
+                    while (!stage.Ready(src)) {
+                        Assert::IsTrue(GetTickCount64()<deadline);
+                        Sleep(1);
+                    }
+                };
+                const auto head=make(87374), next=make(87375), after=make(87376);
+                Assert::IsFalse(bool(stage.WatchPending()));
+                stage.Advance(make(87373),head,false);
+                auto slot=std::make_shared<DxgiFlipQueue::Signal>();
+                slot->handle=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+                Assert::IsTrue(slot->handle!=nullptr);
+                const auto completion=stage.WatchPending();
+                Assert::IsTrue(bool(completion));
+                Assert::IsTrue(DxgiFlipQueue::Wait(slot,2000,completion)==WAIT_OBJECT_0+1);
+                Assert::IsTrue(stage.Ready(head) && DxgiFlipQueue::Wait(slot,0)==WAIT_TIMEOUT);
+                // Already published, with both signals ready. DXGI wins.
+                SetEvent(slot->handle);
+                Assert::IsTrue(DxgiFlipQueue::Wait(slot,0,stage.WatchPending())==WAIT_OBJECT_0);
+                // Same state as a busy pool after a successful head issue.
+                Assert::IsTrue(stage.Issue(head));
+                auto reset=next; ++reset.generation;
+                Assert::IsFalse(stage.AdvanceWhileWaiting(head,reset));
+                Assert::IsFalse(stage.AdvanceWhileWaiting(head,after));
+                Assert::IsFalse(stage.AdvanceWhileWaiting(make(87374),next));
+                Assert::IsTrue(stage.AdvanceWhileWaiting(head,next));
+                Assert::IsFalse(stage.AdvanceWhileWaiting(head,next));
+                wait(next);
+                Assert::IsFalse(stage.AdvanceWhileWaiting(head,make(87375)));
+                Assert::IsTrue(stage.Resident(head) && stage.Ready(next));
+                Assert::IsTrue(stage.stats.residentRetries==1 && stage.stats.copied==1 &&
+                    stage.stats.offered==2 && !stage.stats.stale);
+                Assert::IsTrue(stage.PrepareCut(next,after));
+                wait(after);
+                Assert::IsFalse(stage.AdvanceWhileWaiting(head,next));
+                Assert::IsTrue(stage.Issue(next) && stage.Issue(after));
+                Assert::IsTrue(stage.stats.copied==3 && !stage.stats.stale);
+                stage.Stop();
+                Assert::IsFalse(stage.HasSpare());
+                Assert::IsTrue(WaitForSingleObject(completion->handle,0)!=WAIT_FAILED);
+                Assert::IsTrue(stage.Start(device.Get(),16,8,chroma) && !stage.HasSpare());
+                Assert::IsFalse(bool(stage.WatchPending()));
+            }
+        }
+
         TEST_METHOD(EpsonCutPreparesSuccessorDuringDrawWithoutReplacingCurrentPixels)
         {
             using Stage=D3D11PlanarStage;
@@ -760,6 +820,24 @@ namespace Tests
                 return i==1 ? S_OK : E_FAIL;
             });
             Assert::IsTrue(hr==S_OK && cursor==2);
+        }
+
+        TEST_METHOD(SceneUploadUsesSpareOnlyAfterThreeBusyPairs)
+        {
+            using Stage=D3D11PlanarStage;
+            size_t cursor=1, probes=0;
+            const auto busy=[&](size_t i) {
+                ++probes;
+                return i==Stage::PoolSize ? S_OK : DXGI_ERROR_WAS_STILL_DRAWING;
+            };
+            Assert::IsTrue(Stage::MapAvailable(cursor,busy)==DXGI_ERROR_WAS_STILL_DRAWING && probes==3);
+            probes=0;
+            Assert::IsTrue(Stage::MapAvailable(cursor,busy,true)==S_OK && probes==4 && cursor==1);
+            probes=0;
+            auto hr=Stage::MapAvailable(cursor,[&](size_t) { ++probes; return E_FAIL; },true);
+            Assert::IsTrue(hr==E_FAIL && probes==1 && cursor==1);
+            hr=Stage::MapAvailable(cursor,[&](size_t) { ++probes; return S_OK; },true);
+            Assert::IsTrue(hr==S_OK && probes==2 && cursor==2);
         }
 
         TEST_METHOD(PlanarMapStopsImmediatelyOnDeviceFailure)
