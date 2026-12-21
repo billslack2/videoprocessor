@@ -232,6 +232,7 @@ public:
         }
         return double(ticks) / last.frequency;
     }
+    bool Recovering() const { return recovering; }
     bool Ready() const { return qualified && !paused && !confirmations; }
     double DifferenceHz() const { return Ready() ? differenceHz : 0.0; }
     void Observe(const ObservedVideoDelayV1& s, double captureHz)

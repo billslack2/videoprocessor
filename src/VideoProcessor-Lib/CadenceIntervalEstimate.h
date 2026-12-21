@@ -130,6 +130,7 @@ public:
 
     bool HoldingMeasurements() const { return m_ratesPaused; }
 
+    bool RecoveringTrend() const { return m_trend.Recovering(); }
     bool UsingTrend() const { return m_trend.Ready(); }
     double TrendSeconds() const { return m_trend.Seconds(); }
     double EstimatedDifferenceHz() const {

@@ -17407,9 +17407,16 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 	// During startup the renderer can already see composition, but its
 	// delay may still change. Never use a mode-only report as drift evidence.
 	const bool observedDrift = observedDisplay && trendEligible && driftSample.totalMs > 0;
+	const bool wasRecoveringTrend = m_cadenceIntervalEstimate.RecoveringTrend();
 	m_cadenceIntervalEstimate.Update(GetTickCount64(),
 		hasMeasuredCaptureRate && cadenceCaptureActive ? measuredCaptureRate : 0.0,
 		cadenceDisplayRate, cadenceContract, cadenceWaitingForRates, observedDrift ? &driftSample : nullptr);
+	if (wasRecoveringTrend != m_cadenceIntervalEstimate.RecoveringTrend()) {
+		const double retained = m_cadenceIntervalEstimate.TrendSeconds();
+		DebugLog::Log("OSD trend recovery: state=%s retained_s=%.3f source=%llu mode=%u gaps=%llu",
+			m_cadenceIntervalEstimate.RecoveringTrend() ? "paused" : retained > 0 ? "resumed" : "reset",
+			retained, driftSample.source, static_cast<unsigned>(driftSample.mode), driftSample.counts.gaps);
+	}
 	const ULONGLONG cadenceLogTick = GetTickCount64();
 	if (cadenceCaptureActive &&
 		cadenceLogTick - m_lastCadenceIntervalLogTick >= (DebugLog::IsEnhancedLoggingEnabled() ? 10000 : 60000))
