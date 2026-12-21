@@ -658,6 +658,13 @@ refresh puts the sample inside the normal band. The controller still
 requires fresh confirmations, a prepared cut and post-step verification.
 A telemetry gap by itself never requests a correction.
 
+The first Clock drift value compares recent measured capture-to-screen
+delay with the initial measured median for this output. The UI samples
+distinct independent flips over roughly one second. Proven one-to-one
+viewport updates preserve the origin. A queue step flushes smoothing
+immediately. The correction row separately uses the current controller
+target and raw delay. No filtered value enters the playback controller.
+
 The OSD drop/repeat estimate describes how long the clocks would take to
 drift apart by one frame. For matched progressive VP playback in Independent
 Flip, the UI estimates drift from at least 40 observations of capture-to-screen

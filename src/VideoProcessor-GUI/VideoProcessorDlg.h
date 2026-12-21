@@ -939,6 +939,7 @@ protected:
 	InputLocked m_cadenceInputLocked = InputLocked::UNKNOWN;
 	CadenceIntervalEstimate m_cadenceIntervalEstimate;
 	OsdDisplayRate m_osdDisplayRate;
+	OsdClockOffset m_osdClockOffset;
 	FullscreenFlipRecovery m_fullscreenFlipRecovery;
 	FullscreenEdgeWatch m_fullscreenEdgeWatch;
 	FullscreenEdgeWatch::Progress m_fullscreenEdgeProgress;

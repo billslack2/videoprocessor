@@ -2,6 +2,7 @@
 #include "PlaybackCounters.h"
 #include "PresentationRates.h"
 #include <deque>
+#include <algorithm>
 
 // UI clocks may survive a framing publication only if both endpoints
 // prove the same uninterrupted one-to-one display cadence. No permission
@@ -26,6 +27,62 @@ inline bool ProvenViewportContinuity(const ObservedVideoDelayV1& prior,
     return elapsed<=3 && b.displayed-a.displayed==frames && b.intervals-a.intervals==frames &&
         std::abs(elapsed*next.hz-double(frames))<0.20 && std::abs(present-elapsed)*next.hz<1.0;
 }
+
+// Measured capture-to-screen offset for the OSD only. The scene controller
+// can relearn its target during a profile publication. Keep a separate
+// origin for this output, using only independent-flip measurements.
+class OsdClockOffset
+{
+    struct Point { int64_t screen; double ms; };
+    std::deque<Point> points;
+    ObservedVideoDelayV1 last{};
+    double origin = 0;
+public:
+    void Reset() { points.clear(); last={}; origin=0; }
+    double OriginMs() const { return origin; }
+
+    bool Observe(const ObservedVideoDelayV1& s, double& offset)
+    {
+        if (!s.counts.fresh && !s.counts.error) return false;
+        if (s.counts.error || s.counts.cutoff<=0 || s.screen<=s.counts.cutoff ||
+            !s.generation || !s.epoch || !s.chain || !s.monitor || !s.source ||
+            s.frequency<=0 || !(s.hz>=10 && s.hz<=500)) {
+            Reset();
+            return false;
+        }
+        if (last.screen && (s.generation!=last.generation || s.epoch!=last.epoch ||
+            s.chain!=last.chain || s.monitor!=last.monitor || s.frequency!=last.frequency ||
+            s.counts.cutoff!=last.counts.cutoff || !PresentationConfig::MatchedSourceRate(s.hz,last.hz) ||
+            s.source<last.source || s.screen<last.screen ||
+            ((s.viewport!=last.viewport || s.revision!=last.revision) &&
+                !ProvenViewportContinuity(last,s)))) Reset();
+        if (s.mode!=3 || !(s.totalMs>0 && s.totalMs<2000)) {
+            points.clear();
+            return false;
+        }
+        const bool duplicate = last.screen && s.screen==last.screen && s.source==last.source;
+        if (duplicate && points.empty()) return false;
+        // Never smooth a queue step into a series of fractional frames.
+        if (last.screen && (s.screen-last.screen>last.frequency ||
+            !DisplayEventsUnchanged(last.counts,s.counts) || last.counts.dxgiHeld!=s.counts.dxgiHeld ||
+            std::abs(s.totalMs-last.totalMs)>500.0/s.hz)) points.clear();
+        last=s;
+        while (!points.empty() && double(s.screen-points.front().screen)/s.frequency>1.25)
+            points.pop_front();
+        if (points.empty() || (!duplicate && double(s.screen-points.back().screen)/s.frequency>=0.1))
+            points.push_back({s.screen,s.totalMs});
+        if (!origin && (points.size()<2 || double(s.screen-points.front().screen)/s.frequency<0.75))
+            return false;
+        double sorted[16]; // At most 13 distinct points in 1.25 seconds.
+        size_t n=0;
+        for (const auto& p:points) sorted[n++]=p.ms;
+        std::sort(sorted,sorted+n);
+        const double median=(sorted[(n-1)/2]+sorted[n/2])*0.5;
+        if (!origin) origin=median;
+        offset=median-origin;
+        return true;
+    }
+};
 
 // UI timer only. Fit physical refresh cycles against PresentMon ScreenTime.
 // A held frame spans extra cycles. Repeated content still scans out, while

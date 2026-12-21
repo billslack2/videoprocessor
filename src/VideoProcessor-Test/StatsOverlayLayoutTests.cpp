@@ -1975,6 +1975,29 @@ public:
         Assert::IsTrue(correction == L"Off");
     }
 
+    TEST_METHOD(ClockOffsetDoesNotFollowRelearnedSceneReference)
+    {
+        auto s=Example(true);
+        s.sceneDetectMode=L"Correction";
+        s.sceneTimingRatesCompatible=true;
+        s.sceneTimingStatus=L"Ready";
+        s.displayCounters.fresh=true; s.displayCounters.cutoff=11;
+        ObservedPresentationV2 sample{};
+        sample.mode=3; sample.counts=s.displayCounters; sample.hz=60;
+        sample.totalMs=156.592;
+        const double measured=0.184;
+        CString drift, correction;
+        for(double target : {0.0,156.598,139.925}) {
+            sample.referenceMs=target;
+            s.SetObservedPresentation(sample,0,0,false,&measured);
+            s.FormatClockRows(drift,correction);
+            Assert::IsTrue(drift.Find(L"+0.18 ms")==0);
+            if(!target) Assert::IsTrue(correction==L"Measuring");
+            else if(target>150) Assert::IsTrue(correction.Find(L"nearest threshold")>=0);
+            else Assert::IsTrue(correction==L"1 frame late   Confirming");
+        }
+    }
+
     TEST_METHOD(CorrectionUsesSignedDistanceAndRequiresActualDueEvidenceForCutStatus)
     {
         auto s=Example(true);

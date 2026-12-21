@@ -17358,6 +17358,13 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 	if (!measureDisplayRate || resetCounters ||
 		m_osdPlaybackSession.CurrentPhase() != OsdPlaybackSession::Phase::Counting)
 		m_osdDisplayRate.Reset();
+	if (!cadenceCaptureActive || resetCounters ||
+		m_osdPlaybackSession.CurrentPhase() != OsdPlaybackSession::Phase::Counting ||
+		m_cpuUsageRendererGeneration != m_transitionGeneration)
+		m_osdClockOffset.Reset();
+	double measuredOffsetMs = 0;
+	const bool haveMeasuredOffset = observedDisplay &&
+		m_osdClockOffset.Observe(driftSample, measuredOffsetMs);
 	const double presentMonHz = measureDisplayRate && observedDisplay ?
 		m_osdDisplayRate.Observe(driftSample) : 0.0;
 	const double fallbackHz = OsdTimingPolicy::WarmingEnabled ?
@@ -17422,6 +17429,9 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 		cadenceLogTick - m_lastCadenceIntervalLogTick >= (DebugLog::IsEnhancedLoggingEnabled() ? 10000 : 60000))
 	{
 		m_lastCadenceIntervalLogTick = cadenceLogTick;
+		if (haveMeasuredOffset)
+			DebugLog::Log("OSD measured offset: origin_ms=%.4f offset_ms=%.4f sample_ms=%.4f correction_target_ms=%.4f",
+				m_osdClockOffset.OriginMs(), measuredOffsetMs, driftSample.totalMs, driftSample.referenceMs);
 		if (measureDisplayRate)
 			DebugLog::Log("OSD display rate: source=%s hz=%.9f dxgi_hz=%.9f",
 				presentMonHz > 0.0 ? "presentmon" : "dxgi", osdDisplayHz, fallbackHz);
@@ -17724,7 +17734,8 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
             const bool haveEstimate = trendEligible && !estimate.HoldingMeasurements() &&
                 (estimate.UsingTrend() || estimate.EvidenceSeconds() >= DisplayDelayTrend::ProjectionSeconds);
             stats.SetObservedPresentation(driftSample, estimate.ProjectionHz(),
-                haveEstimate ? estimate.EstimatedDifferenceHz() : 0.0, !estimate.UsingTrend());
+                haveEstimate ? estimate.EstimatedDifferenceHz() : 0.0, !estimate.UsingTrend(),
+                haveMeasuredOffset ? &measuredOffsetMs : nullptr);
             if (haveEstimate && estimate.UsingTrend())
                 stats.driftEvidenceSeconds = estimate.TrendSeconds();
         }

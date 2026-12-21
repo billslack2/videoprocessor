@@ -130,15 +130,18 @@ struct StatsData : OsdCounters
     // Display-only. Never infer phase from a queue estimate or a reference
     // that predates the current observer cutoff.
     double observedHz = 0, observedDriftMs = 0, projectedDifferenceHz = 0;
+    double correctionOffsetMs = 0;
+    bool haveCorrectionTarget = false;
     double estimatedDriftHz = 0, driftEvidenceSeconds = 0;
     bool driftFromRates = false;
     void SetObservedPresentation(const ObservedPresentationV2& sample, double projectionHz,
-        double estimateHz=0, bool fromRates=false)
+        double estimateHz=0, bool fromRates=false, const double* measuredOffsetMs=nullptr)
     {
         SetObservedPresentMode(sample);
         estimatedDriftHz = 0;
         driftFromRates = false;
-        observedHz = observedDriftMs = projectedDifferenceHz = 0;
+        haveCorrectionTarget = false;
+        observedHz = observedDriftMs = correctionOffsetMs = projectedDifferenceHz = 0;
         if (!observedPresentMode || !DisplayEventsUnchanged(sample.counts, displayCounters) ||
             !(sample.totalMs > 0 && sample.totalMs < 2000)) return;
         if (sample.presentMs > 0 && sample.presentMs <= sample.totalMs) {
@@ -149,9 +152,11 @@ struct StatsData : OsdCounters
         }
         if (observedPresentMode != 3 || !(sample.hz >= 10 && sample.hz <= 500)) return;
         projectedDifferenceHz = projectionHz;
-        if (!(sample.referenceMs > 0 && sample.referenceMs < 2000)) return;
+        haveCorrectionTarget = sample.referenceMs > 0 && sample.referenceMs < 2000;
+        if (!haveCorrectionTarget && !measuredOffsetMs) return;
         observedHz = sample.hz;
-        observedDriftMs = sample.totalMs - sample.referenceMs;
+        if (haveCorrectionTarget) correctionOffsetMs = sample.totalMs - sample.referenceMs;
+        observedDriftMs = measuredOffsetMs ? *measuredOffsetMs : correctionOffsetMs;
         estimatedDriftHz = estimateHz;
         driftFromRates = fromRates;
     }

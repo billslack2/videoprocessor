@@ -208,6 +208,48 @@ namespace Tests
             }
         }
 
+        TEST_METHOD(MeasuredClockOffsetKeepsOriginAcrossNlsAndRejectsStaleOutput)
+        {
+            OsdClockOffset clock;
+            double ms=0;
+            auto point=[](int i) {
+                auto s=Observation(0,0);
+                s.screen+=i*s.frequency/5;
+                s.counts.lastPresent=s.screen-480000;
+                s.source+=12*i; s.counts.intervals+=12*i; s.counts.displayed+=12*i;
+                s.totalMs=i<6 ? 156.427 : 156.611;
+                if(i>=15) { ++s.viewport; ++s.revision; }
+                return s;
+            };
+            for(int i=0;i<=20;++i) {
+                auto s=point(i);
+                if(i==12) s.totalMs+=1.25;
+                Assert::IsTrue(clock.Observe(s,ms)==(i>=4));
+                if(i>=10) Assert::AreEqual(0.184,ms,1e-8);
+            }
+            auto duplicate=point(20);
+            Assert::IsTrue(clock.Observe(duplicate,ms));
+            Assert::AreEqual(0.184,ms,1e-8);
+            auto stale=point(21); stale.counts.fresh=false;
+            Assert::IsFalse(clock.Observe(stale,ms));
+            auto step=point(22); step.totalMs+=1000.0/60;
+            Assert::IsTrue(clock.Observe(step,ms));
+            Assert::AreEqual(0.184+1000.0/60,ms,1e-8);
+            for(int fault=0;fault<7;++fault) {
+                auto copy=clock;
+                auto s=point(23);
+                if(fault==0) ++s.generation;
+                if(fault==1) ++s.epoch;
+                if(fault==2) ++s.monitor;
+                if(fault==3) ++s.chain;
+                if(fault==4) ++s.counts.cutoff;
+                if(fault==5) { ++s.revision; ++s.viewport; ++s.counts.gaps; }
+                if(fault==6) s.hz=24;
+                Assert::IsFalse(copy.Observe(s,ms));
+                Assert::AreEqual(0.0,copy.OriginMs());
+            }
+        }
+
         TEST_METHOD(BriefCompositionAndSceneStepPreserveOnlyMeasuredSegments)
         {
             constexpr double drift=0.00002;

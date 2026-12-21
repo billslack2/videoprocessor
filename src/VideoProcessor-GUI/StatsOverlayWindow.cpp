@@ -655,12 +655,12 @@ void StatsData::FormatClockRows(CString& drift, CString& correction) const
         }
     }
     if (!enabled) { correction = L"Off"; return; }
-    if (!havePhase || !sceneTimingRatesCompatible || sceneTimingStatus == L"Checking") {
+    if (!havePhase || !haveCorrectionTarget || !sceneTimingRatesCompatible || sceneTimingStatus == L"Checking") {
         correction = !sceneTimingStatus.IsEmpty() && sceneTimingStatus != L"Ready" &&
             sceneTimingStatus != L"Awaiting cut" ? sceneTimingStatus : CString(L"Measuring");
         return;
     }
-    const double phase = observedDriftMs * observedHz / 1000.0;
+    const double phase = correctionOffsetMs * observedHz / 1000.0;
     const double magnitude = std::abs(phase);
     const double threshold = PresentationConfig::SceneCorrectionFrames;
     if (magnitude >= threshold) {
