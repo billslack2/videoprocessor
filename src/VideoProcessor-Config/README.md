@@ -16,18 +16,34 @@ Under **Startup selections**, choose **Remember last selection** or **Use group
 default** independently for each group. Groups without a preference inherit
 the general persistence setting.
 
-For tone mapping, select a profile under **VP Renderer → Tone Mapping** and enable
-**Use rule**. **Insert state condition** lists the states and values defined in
-your config. VP evaluates the profile rule at startup and when a referenced
-selection changes.
+### Insert Variable
 
-In the **Actions** tab, choose **Any active profile changed** or specific
-events, then enter a condition. **Insert state condition** inserts a comparison
-using the selected value's ID. For example:
+Open **Insert Variable** beside a condition, a command line, or an enabled
+profile or shader rule. Ctrl+Space opens the same picker from the editor.
+Choose a category or search names, descriptions and variable syntax. Click
+a variable or press Enter to insert it at the cursor. Esc closes the picker.
+
+Select **Compare...** to build a comparison and preview the exact expression.
+For short lists, choose a value directly. For example, the **Low** option for
+Lamp inserts the configured ID even if you rename its label.
 
 ```text
-${state.lamp_level} == "low" && ${state.cinema_filter} == "on" && ${screen_config} == "Scope"
+${state.lamp} == "low" && ${screen_config} == "Scope"
 ```
+
+**VP Renderer → Tone Mapping** accepts user states and other profile selections
+as well as source variables. Other profile and shader rules use the source
+variable set. Under **Actions**, only variables supported by every selected
+event are offered, including startup when enabled. For example, select only
+**Video delay measured** for `${video_delay_ms}`. For **Source picture aspect
+changed**, compare the current and previous active picture ratios.
+
+```text
+${source_aspect} >= 2.30 && ${previous.source_aspect} < 2.30
+```
+
+For **Run command**, enter an executable path first. The picker inserts only
+variables in the arguments. It never runs the command.
 
 Choose **Activate profiles** and add a row for each target. Select **Also
 evaluate at startup** to evaluate the action once after VP restores its

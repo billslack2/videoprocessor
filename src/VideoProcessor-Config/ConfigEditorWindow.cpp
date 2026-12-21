@@ -485,7 +485,8 @@ QLineEdit* readOnlyValue(const QString& text)
     return edit;
 }
 
-QWidget* fieldWithHelp(const QString& labelText, QWidget* field, const QString& help)
+QWidget* fieldWithHelp(const QString& labelText, QWidget* field, const QString& help,
+    QPushButton* accessory = nullptr)
 {
     auto* widget = new QWidget;
     auto* layout = new QVBoxLayout(widget);
@@ -495,7 +496,15 @@ QWidget* fieldWithHelp(const QString& labelText, QWidget* field, const QString& 
     label->setBuddy(field);
     if (field->accessibleName().isEmpty()) field->setAccessibleName(labelText);
     if (!help.isEmpty()) field->setAccessibleDescription(help);
-    layout->addWidget(label);
+    if (accessory)
+    {
+        auto* heading = new QHBoxLayout;
+        label->setWordWrap(true);
+        heading->addWidget(label, 1);
+        heading->addWidget(accessory);
+        layout->addLayout(heading);
+    }
+    else layout->addWidget(label);
     layout->addWidget(field);
     if (!help.isEmpty()) layout->addWidget(helpLabel(help));
     return widget;
@@ -5259,21 +5268,15 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
     detailLayout->addWidget(useRule);
     auto* rule = new QPlainTextEdit;
     rule->setObjectName(controlName(sectionPrefix, QStringLiteral("when")));
-    rule->setPlaceholderText(QStringLiteral("${key} == \"F2\""));
     rule->setMaximumBlockCount(3);
     rule->setMinimumHeight(72);
     rule->setMaximumHeight(96);
-    auto* ruleField = fieldWithHelp(QStringLiteral("When should VP use this profile?"), rule,
-        sectionPrefix == QStringLiteral("vprenderer")
-            ? tr("VP checks this rule at startup and when its inputs change. Combine state values and screen selections with && (and) or || (or).")
-            : QStringLiteral("Optional source-condition rule. Example: ${renderer} ~= \"VP Renderer\" && ${source_rate} <= 30. ~= matches a literal substring (case-insensitive for renderer names). Use one non-empty quoted string with a text variable, not a number, Boolean, or ${key}. Parentheses group conditions; ! negates, then && binds before ||. Active profiles can still be selected manually when their rule is false."));
-    if (sectionPrefix == QStringLiteral("vprenderer"))
-    {
-        rule->setPlaceholderText(QStringLiteral("${state.lamp} == \"low\" && ${screen_config} == \"Scope\""));
-        auto* button = createStateConditionButton(rule);
-        ruleField->layout()->addWidget(button);
-        ruleField->layout()->setAlignment(button, Qt::AlignLeft);
-    }
+    const bool renderingRule = sectionPrefix == QStringLiteral("vprenderer");
+    rule->setPlaceholderText(renderingRule ? tr("Choose a state, profile or source variable")
+        : tr("Enter a rule or insert a variable"));
+    auto* ruleField = fieldWithHelp(tr("When should VP use this profile?"), rule,
+        tr("Combine conditions with && (and) or || (or). Shortcuts still work independently."),
+        createVariableButton(rule, renderingRule));
     detailLayout->addWidget(ruleField);
 
     auto* profileFields = new QWidget;
@@ -9433,9 +9436,9 @@ QWidget* ConfigEditorWindow::createNlsShadersPage()
     rule->setMinimumHeight(72);
     rule->setMaximumHeight(96);
     rule->setMaximumBlockCount(3);
-    rule->setPlaceholderText(QStringLiteral("${eotf} == \"HDR\""));
-    auto* ruleField = fieldWithHelp(QStringLiteral("Rule"), rule,
-        QStringLiteral("Optional source-condition rule. Shortcut and rule are alternatives; either may select this profile."));
+    rule->setPlaceholderText(tr("Enter a rule or insert a variable"));
+    auto* ruleField = fieldWithHelp(tr("Rule"), rule,
+        tr("Either the shortcut or the rule can select this profile."), createVariableButton(rule));
     detailsLayout->addWidget(ruleField);
 
     auto* normalFields = new QWidget;
@@ -9868,9 +9871,9 @@ QWidget* ConfigEditorWindow::createStandardShadersPage()
     rule->setMinimumHeight(72);
     rule->setMaximumHeight(96);
     rule->setMaximumBlockCount(3);
-    rule->setPlaceholderText(QStringLiteral("${eotf} == \"HDR\""));
-    auto* ruleField = fieldWithHelp(QStringLiteral("Rule"), rule,
-        QStringLiteral("Optional source-condition rule. Shortcut and rule are alternatives; either may select this profile."));
+    rule->setPlaceholderText(tr("Enter a rule or insert a variable"));
+    auto* ruleField = fieldWithHelp(tr("Rule"), rule,
+        tr("Either the shortcut or the rule can select this profile."), createVariableButton(rule));
     detailsLayout->addWidget(ruleField);
 
     auto* label = new QLineEdit;
@@ -10120,33 +10123,6 @@ QWidget* ConfigEditorWindow::createStandardShadersPage()
         QStringLiteral("Configure standard shader profiles separately from NLS. Multiple standard shaders profile can be active."), splitter);
 }
 
-QPushButton* ConfigEditorWindow::createStateConditionButton(QPlainTextEdit* rule)
-{
-    auto* insertCondition = new QPushButton;
-    insertCondition->setText(tr("Insert state condition"));
-    auto* conditionMenu = new QMenu(insertCondition);
-    insertCondition->setMenu(conditionMenu);
-    connect(conditionMenu, &QMenu::aboutToShow, conditionMenu, [this, conditionMenu, rule]
-    {
-        conditionMenu->clear();
-        for (const auto& group : profileChoiceGroups())
-        {
-            if (!group.id.startsWith("state.")) continue;
-            auto* values = conditionMenu->addMenu(group.label);
-            for (const auto& choice : group.choices)
-            {
-                const QString expression = QStringLiteral("${%1} == \"%2\"").arg(group.id, choice.first);
-                values->addAction(choice.second, rule, [rule, expression]
-                {
-                    rule->insertPlainText(expression);
-                    rule->setFocus();
-                });
-            }
-        }
-        if (conditionMenu->isEmpty()) conditionMenu->addAction(tr("Add a user-defined state on the State tab"))->setEnabled(false);
-    });
-    return insertCondition;
-}
 
 QWidget* ConfigEditorWindow::createActionsPage()
 {
@@ -10311,19 +10287,9 @@ QWidget* ConfigEditorWindow::createActionsPage()
     rule->setMinimumHeight(72);
     rule->setMaximumHeight(96);
     rule->setMaximumBlockCount(3);
-    rule->setPlaceholderText(QStringLiteral("${eotf} == \"PQ\""));
-    detailLayout->addWidget(fieldWithHelp(QStringLiteral("Only run when (optional)"), rule,
-        QStringLiteral("Leave blank to run for every selected event, or add a condition such as ${eotf} == \"PQ\". For a wide movie, try ${source_aspect} >= 2.30. For Screen Config actions, use its visible name: ${screen_config} == \"Scope\".")));
-
-    auto* insertRow = new QHBoxLayout;
-    insertRow->addWidget(createStateConditionButton(rule));
-    auto* insertAspect = new QPushButton(tr("Insert picture aspect"));
-    insertAspect->setObjectName("config.actions.insertAspect");
-    auto* aspectMenu = new QMenu(insertAspect);
-    insertAspect->setMenu(aspectMenu);
-    insertRow->addWidget(insertAspect);
-    insertRow->addStretch();
-    detailLayout->addLayout(insertRow);
+    rule->setPlaceholderText(tr("Leave blank to run on every selected event"));
+    detailLayout->addWidget(fieldWithHelp(tr("Only run when (optional)"), rule, {},
+        createVariableButton(rule, false, events, startup)));
 
     auto* actionType = new QComboBox;
     actionType->setObjectName("config.actions.type");
@@ -10333,27 +10299,10 @@ QWidget* ConfigEditorWindow::createActionsPage()
     auto* targets = new ActionProfileTargets([this]{ return profileChoiceGroups(); });
     auto* command = new QLineEdit;
     command->setObjectName(QStringLiteral("config.actions.run"));
-    for (const auto& token : { QStringLiteral("${source_aspect}"), QStringLiteral("${previous.source_aspect}") })
-    {
-        aspectMenu->addAction(tr("Condition: %1").arg(token), rule, [rule, token]
-        {
-            rule->insertPlainText(token);
-            rule->setFocus();
-        });
-        auto* argument = aspectMenu->addAction(tr("Command argument: %1").arg(token), command, [command, token]
-        {
-            command->insert(token);
-            command->setFocus();
-        });
-        connect(aspectMenu, &QMenu::aboutToShow, argument, [argument, actionType]
-        {
-            argument->setVisible(actionType->currentIndex() == 0);
-        });
-        aspectMenu->addSeparator();
-    }
     command->setPlaceholderText(QStringLiteral("C:\\Tools\\action.cmd argument"));
     auto* commandField = fieldWithHelp(tr("Command line"), command,
-        tr("Begin with an .exe, .bat, or .cmd path. Arguments may use supported variables."));
+        tr("Start with an .exe, .bat or .cmd path. Variables go in the arguments."),
+        createVariableButton(command, false, events, startup));
     detailLayout->addWidget(commandField);
     detailLayout->addWidget(targets);
     detailLayout->addStretch();

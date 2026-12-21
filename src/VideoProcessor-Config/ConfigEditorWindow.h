@@ -118,7 +118,8 @@ private:
     QWidget* createStatePage();
     bool remembersSelection(const QString& group) const;
     QList<ProfileChoiceGroup> profileChoiceGroups() const;
-    QPushButton* createStateConditionButton(QPlainTextEdit* rule);
+    QPushButton* createVariableButton(QWidget* editor, bool toneMapping = false,
+        QListWidget* events = nullptr, QCheckBox* startup = nullptr);
     int statePageIndex_ = -1;
     QWidget* createShortcutsSetupPage();
     QWidget* createShortcutsPage();
