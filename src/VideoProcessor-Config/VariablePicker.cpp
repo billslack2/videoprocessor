@@ -11,6 +11,7 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QPlainTextEdit>
+#include <QPainter>
 #include <QScreen>
 #include <QShortcut>
 #include <QTextCursor>
@@ -447,28 +448,108 @@ private:
     QPushButton* apply_;
     int comparing_ = -1;
 };
+constexpr int triggerWidth = 44;
+constexpr int inset = 4;
+constexpr int reservedWidth = triggerWidth + 2 * inset;
+
+class RuleEditor final : public QPlainTextEdit
+{
+public:
+    RuleEditor()
+    {
+        setMinimumHeight(72);
+        setMaximumHeight(96);
+        setMaximumBlockCount(3);
+        // Keep wrapped text and the caret in the viewport. The native scroll
+        // bar occupies its own space outside this margin.
+        setViewportMargins(0, 0, reservedWidth, 0);
+    }
+};
+
+class VariableTrigger final : public QPushButton
+{
+public:
+    explicit VariableTrigger(QWidget* editor)
+        : QPushButton(QStringLiteral("${}"), editor)
+    {
+        setObjectName(editor->objectName() + ".insertVariable");
+        setAccessibleName(tr("Insert Variable"));
+        setToolTip(tr("Insert Variable (Ctrl+Space)"));
+        setCursor(Qt::PointingHandCursor);
+        setAutoDefault(false);
+        setProperty("variableTrigger", true);
+        setStyleSheet(R"(
+            QPushButton[variableTrigger="true"] {
+                min-height: 0; padding: 0 14px 0 3px; font-size: 14px; font-weight: 600;
+                background: transparent; color: #8ecffc;
+                border: 1px solid transparent; border-radius: 4px;
+            }
+            QPushButton[variableTrigger="true"]:hover { color: #def4ff; background: #203f57; }
+            QPushButton[variableTrigger="true"]:focus { border-color: #58a8d9; }
+            QPushButton[variableTrigger="true"]:pressed { background: #204661; }
+            QPushButton[variableTrigger="true"]:disabled { color: #768da0; }
+        )");
+        setFixedSize(triggerWidth, 24);
+        if (auto* line = qobject_cast<QLineEdit*>(editor))
+        {
+            auto margins = line->textMargins();
+            margins.setRight(margins.right() + reservedWidth);
+            line->setTextMargins(margins);
+            line->installEventFilter(this);
+            place(line);
+        }
+        else
+        {
+            auto* viewport = static_cast<QPlainTextEdit*>(editor)->viewport();
+            viewport->installEventFilter(this);
+            place(viewport);
+        }
+    }
+
+private:
+    void place(QWidget* watched)
+    {
+        if (watched == parentWidget())
+            move(watched->width() - width() - inset, (watched->height() - height()) / 2);
+        else
+            move(watched->geometry().right() + 1 + inset, inset);
+    }
+
+    bool eventFilter(QObject* watched, QEvent* event) override
+    {
+        if (event->type() == QEvent::Resize || event->type() == QEvent::Move ||
+            event->type() == QEvent::Show)
+            place(static_cast<QWidget*>(watched));
+        return QPushButton::eventFilter(watched, event);
+    }
+
+    void paintEvent(QPaintEvent* event) override
+    {
+        QPushButton::paintEvent(event);
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(QPen(palette().buttonText().color(), 1.4, Qt::SolidLine,
+            Qt::RoundCap, Qt::RoundJoin));
+        painter.translate(width() - 9, height() / 2);
+        const QPointF points[] = {{-3.5, -1.5}, {0, 2}, {3.5, -1.5}};
+        painter.drawPolyline(points, 3);
+    }
+};
 }
 
-QPushButton* ConfigEditorWindow::createVariableButton(QWidget* editor, bool toneMapping,
+QPlainTextEdit* ConfigEditorWindow::createRuleEditor(const QString& name, bool toneMapping,
     QListWidget* events, QCheckBox* startup)
 {
-    auto* button = new QPushButton(tr("Insert Variable"));
-    button->setObjectName(editor->objectName() + ".insertVariable");
-    button->setToolTip(tr("Insert a variable at the cursor (Ctrl+Space)"));
-    // Keep the field label compact without restyling controls inside the popup.
-    button->setProperty("variableTrigger", true);
-    button->setCursor(Qt::PointingHandCursor);
-    button->setStyleSheet(R"(
-        QPushButton[variableTrigger="true"] {
-            min-height: 22px; padding: 0 6px; font-size: 12px;
-            background: transparent; color: #83c5ed;
-            border: 1px solid transparent; border-radius: 4px;
-        }
-        QPushButton[variableTrigger="true"]:hover { color: #cbeaff; background: #19354a; }
-        QPushButton[variableTrigger="true"]:focus { border-color: #58a8d9; }
-        QPushButton[variableTrigger="true"]:pressed { background: #204661; }
-        QPushButton[variableTrigger="true"]:disabled { color: #768da0; }
-    )");
+    auto* rule = new RuleEditor;
+    rule->setObjectName(name);
+    attachVariableButton(rule, toneMapping, events, startup);
+    return rule;
+}
+
+void ConfigEditorWindow::attachVariableButton(QWidget* editor, bool toneMapping,
+    QListWidget* events, QCheckBox* startup)
+{
+    auto* button = new VariableTrigger(editor);
     auto* command = qobject_cast<QLineEdit*>(editor);
     if (command)
     {
@@ -477,7 +558,7 @@ QPushButton* ConfigEditorWindow::createVariableButton(QWidget* editor, bool tone
             const bool valid = RendererProfileConfig::ParseTargetActionRun(
                 command->text().toStdString(),path,args);
             button->setEnabled(valid);
-            button->setToolTip(valid ? tr("Insert a command argument (Ctrl+Space)") :
+            button->setToolTip(valid ? tr("Insert Variable (Ctrl+Space)") :
                 tr("Enter the executable path first."));
         };
         connect(command,&QLineEdit::textChanged,button,refresh);
@@ -534,5 +615,4 @@ QPushButton* ConfigEditorWindow::createVariableButton(QWidget* editor, bool tone
                 labels("vprenderer.viewport"),labels("vprenderer.zoom")),command!=nullptr,insert);
         picker->show();
     });
-    return button;
 }

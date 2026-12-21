@@ -18,7 +18,7 @@ the general persistence setting.
 
 ### Insert Variable
 
-Open **Insert Variable** beside a condition, a command line, or an enabled
+Open **Insert Variable** with the `${}` arrow inside a condition, command line, or enabled
 profile or shader rule. Ctrl+Space opens the same picker from the editor.
 Choose a category or search names, descriptions and variable syntax. Click
 a variable or press Enter to insert it at the cursor. Esc closes the picker.

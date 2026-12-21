@@ -5259,7 +5259,8 @@ QDialog* openVariablePicker(ConfigEditorWindow& window, const QString& field)
 {
     QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
     auto* button = requireControl<QPushButton>(window, field + ".insertVariable");
-    require(button->isEnabled() && button->text() == "Insert Variable",
+    require(button->isEnabled() && button->text() == "${}" &&
+        button->accessibleName() == "Insert Variable" && button->toolTip().contains("Ctrl+Space"),
         "Missing or disabled Insert Variable button");
     button->click();
     QCoreApplication::processEvents();
@@ -5319,7 +5320,8 @@ void testVariablePicker()
     for (auto* field : window.findChildren<QPlainTextEdit*>())
     {
         if (!field->objectName().endsWith(".when")) continue;
-        requireControl<QPushButton>(window,field->objectName()+".insertVariable");
+        auto* inlineButton = requireControl<QPushButton>(*field,field->objectName()+".insertVariable");
+        require(inlineButton->parentWidget()==field, "Each rule must own its inline trigger");
         ++editors;
     }
     require(editors>=13, "Missing profile, shader or action editor");
@@ -5349,7 +5351,44 @@ void testVariablePicker()
     QCoreApplication::processEvents();
     auto* field = requireControl<QPlainTextEdit>(window,"config.actions.when");
     auto* trigger = requireControl<QPushButton>(window,"config.actions.when.insertVariable");
-    if (!images.isEmpty()) trigger->parentWidget()->grab().save(images+"/condition-field.png");
+    auto* run = requireControl<QLineEdit>(window,"config.actions.run");
+    auto* argument = requireControl<QPushButton>(*run,"config.actions.run.insertVariable");
+    const auto checkPlacement = [&] {
+        QCoreApplication::processEvents();
+        require(field->rect().contains(trigger->geometry()) &&
+            field->viewport()->geometry().right() < trigger->x(),
+            "Inline control overlaps rule text or lies outside the editor");
+        auto* scroll = field->verticalScrollBar();
+        if (scroll->isVisible())
+            require(trigger->geometry().right() < scroll->mapTo(field,QPoint()).x(),
+                "Inline control covers the scrollbar");
+        require(run->rect().contains(argument->geometry()) &&
+            run->width()-run->textMargins().right() <= argument->x(),
+            "Command argument button overlaps command text");
+    };
+    checkPlacement();
+    if (!images.isEmpty())
+    {
+        field->grab().save(images+"/condition-field.png");
+        run->grab().save(images+"/command-field.png");
+    }
+    const auto program = run->text();
+    window.resize(800,640);
+    field->setPlainText(QString("${source_rate} >= 24 && ").repeated(28)+"${width} >= 1920");
+    run->setText(program + QString(" --ratio ${source_aspect}").repeated(10));
+    run->end(false);
+    field->moveCursor(QTextCursor::End);
+    checkPlacement();
+    require(field->verticalScrollBar()->maximum()>0, "Wrapped rule must exercise scrolling");
+    if (!images.isEmpty())
+    {
+        field->grab().save(images+"/wrapped-rule.png");
+        run->grab().save(images+"/long-command.png");
+    }
+    field->clear();
+    run->setText(program);
+    window.resize(1080,760);
+    checkPlacement();
     p = openVariablePicker(window,field->objectName());
     require(offers(p,"video_delay_ms") && !offers(p,"actual_refresh") && !offers(p,"key")
         && offers(p,"previous.state.lamp") && !offers(p,"previous.event"),

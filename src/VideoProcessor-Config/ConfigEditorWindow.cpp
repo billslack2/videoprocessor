@@ -485,8 +485,7 @@ QLineEdit* readOnlyValue(const QString& text)
     return edit;
 }
 
-QWidget* fieldWithHelp(const QString& labelText, QWidget* field, const QString& help,
-    QPushButton* accessory = nullptr)
+QWidget* fieldWithHelp(const QString& labelText, QWidget* field, const QString& help)
 {
     auto* widget = new QWidget;
     auto* layout = new QVBoxLayout(widget);
@@ -496,15 +495,7 @@ QWidget* fieldWithHelp(const QString& labelText, QWidget* field, const QString& 
     label->setBuddy(field);
     if (field->accessibleName().isEmpty()) field->setAccessibleName(labelText);
     if (!help.isEmpty()) field->setAccessibleDescription(help);
-    if (accessory)
-    {
-        auto* heading = new QHBoxLayout;
-        label->setWordWrap(true);
-        heading->addWidget(label, 1);
-        heading->addWidget(accessory);
-        layout->addLayout(heading);
-    }
-    else layout->addWidget(label);
+    layout->addWidget(label);
     layout->addWidget(field);
     if (!help.isEmpty()) layout->addWidget(helpLabel(help));
     return widget;
@@ -5266,17 +5257,12 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
     auto* useRule = new QCheckBox(QStringLiteral("Use rule"));
     useRule->setObjectName(controlName(sectionPrefix, QStringLiteral("use_rule")));
     detailLayout->addWidget(useRule);
-    auto* rule = new QPlainTextEdit;
-    rule->setObjectName(controlName(sectionPrefix, QStringLiteral("when")));
-    rule->setMaximumBlockCount(3);
-    rule->setMinimumHeight(72);
-    rule->setMaximumHeight(96);
     const bool renderingRule = sectionPrefix == QStringLiteral("vprenderer");
+    auto* rule = createRuleEditor(controlName(sectionPrefix, QStringLiteral("when")), renderingRule);
     rule->setPlaceholderText(renderingRule ? tr("Choose a state, profile or source variable")
         : tr("Enter a rule or insert a variable"));
     auto* ruleField = fieldWithHelp(tr("When should VP use this profile?"), rule,
-        tr("Combine conditions with && (and) or || (or). Shortcuts still work independently."),
-        createVariableButton(rule, renderingRule));
+        tr("Combine conditions with && (and) or || (or). Shortcuts still work independently."));
     detailLayout->addWidget(ruleField);
 
     auto* profileFields = new QWidget;
@@ -9431,14 +9417,10 @@ QWidget* ConfigEditorWindow::createNlsShadersPage()
     auto* useRule = new QCheckBox(QStringLiteral("Select automatically with a rule"));
     useRule->setObjectName(QStringLiteral("config.shader.nls.use_rule"));
     detailsLayout->addWidget(useRule);
-    auto* rule = new QPlainTextEdit;
-    rule->setObjectName(QStringLiteral("config.shader.nls.when"));
-    rule->setMinimumHeight(72);
-    rule->setMaximumHeight(96);
-    rule->setMaximumBlockCount(3);
+    auto* rule = createRuleEditor(QStringLiteral("config.shader.nls.when"));
     rule->setPlaceholderText(tr("Enter a rule or insert a variable"));
     auto* ruleField = fieldWithHelp(tr("Rule"), rule,
-        tr("Either the shortcut or the rule can select this profile."), createVariableButton(rule));
+        tr("Either the shortcut or the rule can select this profile."));
     detailsLayout->addWidget(ruleField);
 
     auto* normalFields = new QWidget;
@@ -9866,14 +9848,10 @@ QWidget* ConfigEditorWindow::createStandardShadersPage()
     auto* useRule = new QCheckBox(QStringLiteral("Select automatically with a rule"));
     useRule->setObjectName(QStringLiteral("config.shader.standard.use_rule"));
     detailsLayout->addWidget(useRule);
-    auto* rule = new QPlainTextEdit;
-    rule->setObjectName(QStringLiteral("config.shader.standard.when"));
-    rule->setMinimumHeight(72);
-    rule->setMaximumHeight(96);
-    rule->setMaximumBlockCount(3);
+    auto* rule = createRuleEditor(QStringLiteral("config.shader.standard.when"));
     rule->setPlaceholderText(tr("Enter a rule or insert a variable"));
     auto* ruleField = fieldWithHelp(tr("Rule"), rule,
-        tr("Either the shortcut or the rule can select this profile."), createVariableButton(rule));
+        tr("Either the shortcut or the rule can select this profile."));
     detailsLayout->addWidget(ruleField);
 
     auto* label = new QLineEdit;
@@ -10282,14 +10260,9 @@ QWidget* ConfigEditorWindow::createActionsPage()
     startup->setObjectName("config.actions.evaluate_at_startup");
     detailLayout->addWidget(startup);
 
-    auto* rule = new QPlainTextEdit;
-    rule->setObjectName(QStringLiteral("config.actions.when"));
-    rule->setMinimumHeight(72);
-    rule->setMaximumHeight(96);
-    rule->setMaximumBlockCount(3);
+    auto* rule = createRuleEditor(QStringLiteral("config.actions.when"), false, events, startup);
     rule->setPlaceholderText(tr("Leave blank to run on every selected event"));
-    detailLayout->addWidget(fieldWithHelp(tr("Only run when (optional)"), rule, {},
-        createVariableButton(rule, false, events, startup)));
+    detailLayout->addWidget(fieldWithHelp(tr("Only run when (optional)"), rule, {}));
 
     auto* actionType = new QComboBox;
     actionType->setObjectName("config.actions.type");
@@ -10300,9 +10273,9 @@ QWidget* ConfigEditorWindow::createActionsPage()
     auto* command = new QLineEdit;
     command->setObjectName(QStringLiteral("config.actions.run"));
     command->setPlaceholderText(QStringLiteral("C:\\Tools\\action.cmd argument"));
+    attachVariableButton(command, false, events, startup);
     auto* commandField = fieldWithHelp(tr("Command line"), command,
-        tr("Start with an .exe, .bat or .cmd path. Variables go in the arguments."),
-        createVariableButton(command, false, events, startup));
+        tr("Start with an .exe, .bat or .cmd path. Variables go in the arguments."));
     detailLayout->addWidget(commandField);
     detailLayout->addWidget(targets);
     detailLayout->addStretch();
