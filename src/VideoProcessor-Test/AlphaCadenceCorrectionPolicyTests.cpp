@@ -1325,6 +1325,38 @@ public:
         f.Hold(600,133,true);
         Assert::IsFalse(f.policy.PreparingDrop());
     }
+    TEST_METHOD(ShortDirectOutputAfterModeSwitchNeedsOneFreshPreparedRepeat) {
+        for (int fault=0;fault<7;++fault) {
+            Feed f; f.ctx.monitor=11; f.ctx.format=2; f.ctx.allowLearning=false;
+            f.i.queueDepth=f.i.desiredQueueDepth=6;
+            f.s.frame.leadMs=22.637;
+            f.s.frame.earlyReserve=6;
+            f.s.frame.phaseSince=f.s.frame.earlySince=f.ctx.now;
+            switch(fault) {
+            case 1: f.ctx.startupActive=true; break;
+            case 2: ++f.s.frame.earlyReserve; break;
+            case 3: --f.i.queueDepth; break;
+            case 4: f.s.frame.earlySince=0; break;
+            case 5: f.s.frame.leadMs=38; break;
+            case 6: f.ctx.lateRefillSince=1; break;
+            }
+            f.Hold(175,129.007,true);
+            Assert::AreEqual(0.0,f.policy.Baseline());
+            f.Hold(45,129.007);
+            if (fault) {Assert::AreEqual(0.0,f.policy.Baseline()); continue;}
+            Assert::AreEqual(145.690,f.policy.Baseline(),0.002);
+            f.ctx.repeatPrepared=false;
+            f.Hold(1,129.007,true);
+            f.ctx.repeatPrepared=true;
+            f.Hold(5,129.007);
+            Assert::IsTrue(f.Step(129.007,true).action==AlphaCadenceAction::Repeat && f.Recheck());
+            f.Hold(6,129.007);
+            f.s.frame.leadMs+=16.683;
+            Assert::IsTrue(f.Step(145.690).lastVerificationSucceeded);
+            f.Hold(360,145.690,true);
+        }
+    }
+
     TEST_METHOD(ObserverOnlyGapRearmsBothDirectionsAfterFreshDirectProgress) {
         for (int direction : {-1,1}) for (int fault=0;fault<=6;++fault) {
             Feed f; f.ctx.monitor=11; f.ctx.format=2; f.Learn();

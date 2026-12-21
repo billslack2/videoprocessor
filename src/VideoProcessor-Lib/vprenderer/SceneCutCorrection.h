@@ -324,6 +324,21 @@ public:
                     return d;
                 }
             }
+            // A new output has no inherited latency target. A directly
+            // proven short reserve can establish the adjacent normal edge
+            // only after startup has finished. Spend no cut on this sample.
+            if (!ctx.allowLearning && !ctx.startupActive && !ctx.settledLate &&
+                !ctx.lateRefillSince && !natural && fresh && !locked && ctx.now>=quietUntil &&
+                monitor && format && f.mode==3 && f.earlyReserve==reserve && i.queueDepth==reserve &&
+                f.phaseSince>0 && f.earlySince>=f.phaseSince && f.earlySince>c.cutoff &&
+                f.screen-(std::max)(streamAt,f.earlySince)>=3*s.frequency &&
+                f.Recent(ctx.now,s.frequency/2) && f.leadMs>=MinimumDropLead(period) &&
+                f.leadMs<=1.95*period && f.totalMs>=(reserve+1.5)*period &&
+                f.totalMs<=(reserve+2.25)*period) {
+                base=f.totalMs+period;
+                learn=streak=0;
+                return d;
+            }
             if (!ctx.allowLearning) {
                 // Submission jitter can move the Present-to-screen lead just
                 // below the startup band even at constant capture-to-screen

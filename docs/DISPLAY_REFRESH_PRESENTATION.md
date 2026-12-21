@@ -650,6 +650,14 @@ also clears the votes. A real resync, rate change, new output or unexplained
 source gap starts a new measurement. If Windows already restored the delay,
 VP leaves the next cut alone.
 
+After an output reset at matched 60/59.94 Hz, a full capture queue can
+still reach scanout one refresh early. Once startup finishes, three
+seconds of consecutive independent flips with matching capture, dequeue
+and scanout timestamps can establish an adjacent target if adding one
+refresh puts the sample inside the normal band. The controller still
+requires fresh confirmations, a prepared cut and post-step verification.
+A telemetry gap by itself never requests a correction.
+
 The OSD drop/repeat estimate describes how long the clocks would take to
 drift apart by one frame. For matched progressive VP playback in Independent
 Flip, the UI estimates drift from at least 40 observations of capture-to-screen

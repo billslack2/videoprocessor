@@ -1082,6 +1082,34 @@ public:
         }
     }
 
+    TEST_METHOD(OutputChangeShortLeadRequiresPairedFullFifoAndDirectProgress)
+    {
+        for (int fault=0;fault<=7;++fault) {
+            Meter meter;
+            for (int n=0;n<220;++n) {
+                const int64_t screen=1000000+n*16683;
+                auto i=Frame(screen-22637);
+                i.hz=59.941; i.source=69791+n; i.settledReserve=6;
+                i.clock={1,i.start-20,1000000,i.start-20,i.start-20};
+                i.capture=screen-129007; i.callback=screen-125007; i.dequeue=i.callback+100350;
+                auto e=Present(i.start,screen); e.mode=3;
+                switch(fault) {
+                case 1: i.callback=0; break;
+                case 2: i.dequeue-=16683; break;
+                case 3: i.capture-=16683; break;
+                case 4: i.settledReserve=0; break;
+                case 5: e.mode=4; break;
+                case 6: if(n==217) ++i.revision; break;
+                case 7: i.repeat=true; break;
+                }
+                meter.SubmitIntent(i); meter.ObserveEvent(e); meter.Drain(1000000);
+            }
+            const auto f=meter.LatestDelay();
+            Assert::IsTrue((f.earlyReserve==6 && f.earlySince>0 &&
+                f.screen-f.earlySince>=3000000)==(fault==0));
+        }
+    }
+
     TEST_METHOD(FilmWarmupKeepsFullReserveWhenDrawShortensPresentationLead)
     {
         for (int kind=0;kind<=9;++kind) {

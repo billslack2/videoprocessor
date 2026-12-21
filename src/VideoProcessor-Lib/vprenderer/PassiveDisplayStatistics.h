@@ -53,6 +53,10 @@ struct DisplayDelay
     size_t surplusReserve = 0;
     double surplusCallbackMs = 0, surplusDequeueMs = 0;
 
+    // Scene-only evidence. Never label a short queue as settled.
+    int64_t earlySince = 0;
+    size_t earlyReserve = 0;
+
     // A sample belongs to exactly one output lifetime. Callers additionally
     // decide which modes, source range and age are appropriate for their use.
     bool MatchesOutput(uint64_t sourceGeneration, uint64_t outputEpoch,
@@ -454,6 +458,20 @@ class Meter
         const double callbackAge = matched ? (next.screen-i.callback)*i.hz/frequency : 0;
         const double transfer = next.totalMs/period-callbackAge;
         const double queued = matched ? (i.dequeue-i.callback)*i.hz/frequency-i.settledReserve : 0;
+        // After a live output change, a full capture FIFO can arrive one
+        // scanout too early. Require all three timestamps on this source
+        // and prove exactly one later refresh lands in the normal band.
+        if (matched && !film && next.phaseSince && !next.heldAt &&
+            transfer>=0 && transfer<=0.35 && std::abs(queued)<0.125 &&
+            age>=1.5 && age<=2.25 && lead>=1.25 && lead<=1.95 &&
+            callbackAge-i.settledReserve>=1.25 &&
+            RefillPhase::Outside(callbackAge*period,(queued+i.settledReserve)*period,i.settledReserve,i.hz) &&
+            !RefillPhase::Outside((callbackAge+1)*period,(queued+i.settledReserve)*period,i.settledReserve,i.hz)) {
+            next.earlyReserve=i.settledReserve;
+            next.earlySince=prior.earlySince && prior.earlyReserve==next.earlyReserve &&
+                next.phaseSince==prior.phaseSince && std::abs(next.totalMs-prior.totalMs)<0.05*period
+                ? prior.earlySince : next.screen;
+        }
         // A late slot changes both the draw and the apparent Present lead.
         // Do not lose the paired evidence in gaps between the legacy bands.
         const bool lateSlot = matched && callbackAge-i.settledReserve>3.0 &&
@@ -598,16 +616,15 @@ class Meter
         if (switched) flipChange = at;
         else if (!continuous || mode != e.mode) flipChange = 0;
         auto next = MeasureDelay(i, at, frequency, e.mode);
+        const bool paired = continuous && screen && next.screen && delay.screen == screen &&
+            e.mode == 3 && mode == 3 && !i.repeat && !previous.repeat && previous.source &&
+            i.source == previous.source+1;
+        if (paired && std::abs((at-screen)*i.hz/frequency-1.0) <= 0.04)
+            next.phaseSince = delay.phaseSince ? delay.phaseSince : screen;
         if (i.settledReserve && continuous && !switched)
             TrackReserve(next, delay, i, frequency);
-        if (continuous && screen && next.screen && delay.screen == screen &&
-            e.mode == 3 && mode == 3 && !i.repeat && !previous.repeat && previous.source &&
-            i.source == previous.source+1) {
-            if (std::abs((at-screen)*i.hz/frequency-1.0) <= 0.04)
-                next.phaseSince = delay.phaseSince ? delay.phaseSince : screen;
-            if (i.screenSourceId!=UINT32_MAX && i.screenSourceId==e.screenSourceId)
-                TrackHold(next, delay, i, frequency);
-        }
+        if (paired && i.screenSourceId!=UINT32_MAX && i.screenSourceId==e.screenSourceId)
+            TrackHold(next, delay, i, frequency);
         if (i.startupReserve && next.phaseSince && !switched && i.perRefresh &&
             i.screenSourceId != UINT32_MAX && i.screenSourceId == e.screenSourceId &&
             i.callback > 0 && i.callback < i.dequeue && i.dequeue <= i.start) {
