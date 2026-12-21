@@ -759,6 +759,38 @@ additional short recovery check remains limited to ten seconds.
 This estimate neither schedules corrections nor predicts the next cut.
 It cannot measure the projector's internal latency.
 
+### Phase forecasts (observation only)
+
+The observer compares elapsed DeckLink input time and elapsed scanout time
+for the same continuous, one-to-one independent flips. Two-second block
+means at least 15 seconds apart reduce timestamp jitter. Capture and screen
+rates and the measured change in delay must agree. No frame scheduling,
+controller vote, OSD, or queue setting reads a prediction.
+
+Each VP phase forecast freezes two deadlines in QPC ticks. Half a refresh
+is the break-even point for correcting the residual delay by one frame.
+The gate is the configured scene correction threshold. Neither predicts
+the existence of a cut. The forecast is issued using observer time, with
+at least two seconds to the predicted midpoint. Extrapolation stops at
+five minutes to the midpoint. An already displayed event in an ETW batch
+cannot validate a forecast. Input phase is capture-to-screen modulo the
+measured refresh period. Packet and submission leads describe the last
+matched frame, not the panel's physical illumination.
+
+Join VP phase result to its forecast by id. Positive error means late.
+For planned actions compare gate_error_s, for unexpected single steps
+compare half_error_s. Report direction separately and include wrong
+directions and expired forecasts as misses. crossing_error_s is the first
+observed crossing relative to the predicted gate, valid only with
+gate_seen=1. An actual step can precede that crossing. The first outcome
+consumes the prediction, even if it missed. No step within 60 seconds
+after the gate expires it. Count unforecast events, compound disruptions,
+cancelled windows and pending forecasts separately. Zero timing fields
+with no corresponding observation are unavailable. Discarded presents
+alone cannot prove a displayed skip. A gap, target change or loss of
+matched independent flip invalidates the observation. A new prediction
+requires fresh evidence without changing the playback trend.
+
 ### Fullscreen presentation
 
 Windows selects the actual flip mode. Under **Display**, each output display

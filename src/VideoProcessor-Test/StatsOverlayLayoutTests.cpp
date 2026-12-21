@@ -9,6 +9,7 @@
 #include <vprenderer/DisplayQueueWait.h>
 #include <vprenderer/PassiveDisplayStatistics.h>
 #include <vprenderer/DisplayIncidentHistory.h>
+#include <vprenderer/PhaseForecast.h>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 namespace Tests
@@ -411,6 +412,104 @@ public:
         e.threadId = 45; e.address = 123; e.start = start + 2; e.screen = screen;
         e.mode = 5; e.disposition = screen ? 1 : 2;
         return e;
+    }
+
+    using Predictor=PassiveDisplayStatistics::PhaseForecast;
+    using Kind=Predictor::Kind;
+    struct PhaseRun {
+        Predictor predictor;
+        DisplayCountersV2 counts{};
+        uint64_t source=100;
+        int64_t screen=2000000, capture=1850000;
+        int delta=-3; // 50 Hz output, input period 20.003 ms
+        Predictor::Report Push(int advance=1,int cycles=1,bool planned=false,
+            int lag=200000,int fault=0) {
+            auto prior=source;
+            source+=advance;
+            screen+=cycles*20000;
+            capture+=advance*(20000-delta);
+            auto i=Frame(screen-40000);
+            i.source=source; i.hz=50; i.trackSources=true;
+            i.capture=capture; i.repeat=advance==0;
+            i.plannedRepeat=planned && i.repeat;
+            i.timing.plannedDrop=planned && advance==2 ? prior+1 : 0;
+            i.timing.referenceMs=150;
+            i.clock={1,i.start-50,1000000,i.start-50,i.start-50};
+            auto e=Present(i.start,screen);
+            e.mode=3; e.packetEnd=i.start+1000;
+            auto delay=PassiveDisplayStatistics::MeasureDelay(i,screen,1000000,3);
+            if(fault==1) ++counts.gaps;
+            if(fault==2) ++i.outputEpoch;
+            if(fault==3) e.disposition=2;
+            if(fault==4) ++counts.cutoff;
+            if(fault==5) i.timing.referenceMs+=1;
+            if(fault==6) e.mode=5;
+            if(fault==7) i.trackSources=false;
+            if(fault==8) delay={};
+            if(fault==9) prior=0;
+            return predictor.Observe(i,e,1000000,counts,cycles,prior,delay,screen+lag);
+        }
+        Predictor::Report Start() {
+            for(int n=0;n<1050;++n) {
+                const auto r=Push();
+                if (r.kind!=Kind::None) return r;
+            }
+            return {};
+        }
+    };
+
+    TEST_METHOD(PhaseForecastPinsBothDirectionsAndScoresTheFirstActualStep)
+    {
+        for(int sign : {-1,1}) {
+            PhaseRun run;
+            run.delta=sign*3;
+            auto f=run.Start();
+            Assert::IsTrue(f.kind==Kind::Forecast && f.direction==sign &&
+                f.issued>f.id && f.half>f.issued && f.gate>f.half);
+            Assert::IsTrue(std::abs(f.slope-sign*0.15)<0.0001 &&
+                std::abs(f.half-68666667)<100 && std::abs(f.gate-88666667)<100);
+            while(run.screen<90000000) Assert::IsTrue(run.Push().kind==Kind::None);
+            auto result=run.Push(sign+1,1,true);
+            Assert::IsTrue(result.kind==Kind::Outcome && result.planned &&
+                result.id==f.id && result.observed==sign && result.gate==f.gate &&
+                result.crossed>=result.gate && result.crossed-result.gate<20001);
+            auto another=run.Push(1,2);
+            Assert::IsTrue(another.kind==Kind::Outcome && !another.id && !another.planned);
+        }
+    }
+    TEST_METHOD(PhaseForecastCountsHoldsWrongDirectionsCompoundAndExpiredPredictions)
+    {
+        for(int n=0;n<4;++n) {
+            PhaseRun run;
+            auto f=run.Start();
+            Assert::IsTrue(f.kind==Kind::Forecast);
+            if(n==3) {
+                Predictor::Report r;
+                while(run.screen<=f.gate+60000000) r=run.Push();
+                Assert::IsTrue(r.kind==Kind::Expired && r.id==f.id);
+                continue;
+            }
+            for(int k=0;k<50;++k) run.Push();
+            auto r=n==0 ? run.Push(1,2) : n==1 ? run.Push(2) : run.Push(3,2);
+            Assert::IsTrue(r.kind==Kind::Outcome && r.id==f.id && !r.planned &&
+                r.observed==(n==0 ? -1 : n==1 ? 1 : 0));
+        }
+    }
+    TEST_METHOD(PhaseForecastRejectsCoverageLossClockChangesAndRetrospectiveMatches)
+    {
+        for(int fault=0;fault<=9;++fault) {
+            PhaseRun run;
+            const auto f=run.Start();
+            const auto r=fault ? run.Push(1,1,false,200000,fault) : run.Push(1,2);
+            Assert::IsTrue(r.kind==Kind::Cancel && r.id && r.id==f.id);
+            Assert::IsTrue(!run.Push(1,2).id);
+        }
+        PhaseRun equal;
+        equal.delta=0;
+        Assert::IsTrue(equal.Start().kind==Kind::None);
+        PhaseRun delayed;
+        for(int n=0;n<1200;++n)
+            Assert::IsTrue(delayed.Push(1,1,false,2000000).kind==Kind::None);
     }
 
     using History=PassiveDisplayStatistics::DisplayIncidentHistory;

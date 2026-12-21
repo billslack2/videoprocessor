@@ -1,6 +1,7 @@
 #include <pch.h>
 #include "PassiveDisplayObserver.h"
 #include "DisplayIncidentHistory.h"
+#include "PhaseForecast.h"
 #include <pdh.h>
 #include <pdhmsg.h>
 #include <map>
@@ -139,11 +140,46 @@ private:
     }
 };
 
-class IncidentLog final : public PassiveDisplayStatistics::DisplayIncidentHistory::Sink {
+class IncidentLog final : public PassiveDisplayStatistics::DisplayIncidentHistory::Sink, public PassiveDisplayStatistics::MatchListener {
     using History=PassiveDisplayStatistics::DisplayIncidentHistory;
 public:
     PlaybackLoad load;
     History events{*this};
+    PassiveDisplayStatistics::PhaseForecast predictor;
+    void Matched(const PassiveDisplayStatistics::OutputIntent& i, const PassiveDisplayProtocol::Message& e,
+        int64_t hz, const DisplayCountersV2& counts, uint32_t cycles, uint64_t prior,
+        const PassiveDisplayStatistics::DisplayDelay& delay) noexcept override {
+        using Kind=PassiveDisplayStatistics::PhaseForecast::Kind;
+        const auto now=ObserverQpc();
+        const auto r=predictor.Observe(i,e,hz,counts,cycles,prior,delay,now);
+        events.Matched(i,e,hz,counts,cycles,prior,delay);
+        if (r.kind==Kind::None || !DebugLog::IsLoggingRequested()) return;
+        const auto name=[](int sign) { return sign>0 ? "drop" : sign<0 ? "repeat" : "none"; };
+        const auto seconds=[hz](int64_t a,int64_t b) {
+            return hz>0 && a && b ? static_cast<double>(a-b)/hz : 0.;
+        };
+        if (r.kind==Kind::Forecast) {
+            DebugLog::Log("VP phase forecast: id=%lld source=%llu generation=%llu epoch=%llu observe_only=1"
+                " direction=%s issued_qpc=%lld half_qpc=%lld gate_qpc=%lld qpc_hz=%lld half_s=%.3f gate_s=%.3f"
+                " evidence_s=%.3f capture_hz=%.8f display_hz=%.8f drift_ms_s=%.6f target_ms=%.3f"
+                " phase_ms=%.3f capture_to_refresh_ms=%.3f submit_lead_ms=%.3f packet_lead_ms=%.3f fifo=%u slots=%u",
+                r.id,i.source,i.generation,i.outputEpoch,name(r.direction),r.issued,r.half,r.gate,hz,
+                seconds(r.half,now),seconds(r.gate,now),r.evidence,r.captureHz,r.displayHz,r.slope,r.targetMs,
+                r.phaseMs,r.inputPhaseMs,r.submitLeadMs,r.packetLeadMs,r.depth,r.slots);
+            return;
+        }
+        const bool scored=r.kind==Kind::Outcome && r.id && r.observed;
+        const auto status=r.kind==Kind::Cancel ? "cancelled" : r.kind==Kind::Expired ? "expired" :
+            !r.observed ? "compound" : !scored ? "unforecast" :
+            r.direction!=r.observed ? "wrong_direction" : "matched";
+        DebugLog::Log("VP phase result: id=%lld source=%llu status=%s reason=%s predicted=%s actual=%s"
+            " planned=%d prior=%llu refreshes=%u screen_qpc=%lld scored=%d lead_s=%.3f half_error_s=%.3f"
+            " gate_error_s=%.3f gate_seen=%d crossing_error_s=%.3f phase_after_ms=%.3f fifo=%u slots=%u",
+            r.id,i.source,status,r.reason,name(r.direction),name(r.observed),int(r.planned),prior,cycles,
+            r.actual,int(scored),seconds(r.actual,r.issued),seconds(r.actual,r.half),seconds(r.actual,r.gate),
+            int(r.crossed!=0),seconds(r.crossed,r.gate),delay.totalMs-i.timing.referenceMs,i.timing.depth,i.timing.slots);
+    }
+
     void Write(const History::Incident& event, const History::Frame& f, int relative) noexcept override {
         if (!DebugLog::IsLoggingRequested()) return;
         const auto& i=f.intent;
@@ -529,7 +565,7 @@ void PassiveDisplayObserver::Start() {
     state->stop.Close();
     state->stop.value=CreateEventW(nullptr,TRUE,FALSE,nullptr);
     if(!state->stop.value) { state->error=GetLastError(); state->Publish(false); return; }
-    state->meter.Listen(&state->incidents.events);
+    state->meter.Listen(&state->incidents);
     try { state->worker=std::thread([this]{state->Run();}); }
     catch (...) { state->error=ERROR_NOT_ENOUGH_MEMORY; state->Publish(false); return; }
     try { state->sampler=std::thread([this]{
