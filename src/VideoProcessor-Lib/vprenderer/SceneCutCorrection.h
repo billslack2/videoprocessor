@@ -1,7 +1,7 @@
 #pragma once
 
 #include "AlphaCadenceCorrectionPolicy.h"
-#include "PassiveDisplayStatistics.h"
+#include "PhaseForecast.h"
 #include <PresentationRates.h>
 #include <algorithm>
 #include <cmath>
@@ -15,6 +15,7 @@ public:
         PassiveDisplayStatistics::DisplayDelay frame{};
         DisplayCountersV1 counts{};
         int64_t frequency = 0;
+        PassiveDisplayStatistics::PhaseWindow window{};
     };
     struct Context {
         uint64_t generation, revision, viewport;
@@ -54,7 +55,7 @@ public:
     // still authorize a correction. No additional timer or display wait.
     bool PreparingDrop() const {
         return !locked && pending==AlphaCadenceAction::None &&
-            candidate==AlphaCadenceAction::Drop && streak>=2;
+            (preparingEarlyDrop || (candidate==AlphaCadenceAction::Drop && streak>=2));
     }
     bool RepeatQueued() const { return pending == AlphaCadenceAction::Repeat; }
     bool Recheck(const Sample& s, int64_t now, double captureHz, double displayHz) {
@@ -77,7 +78,12 @@ public:
             f.MatchesOutput(actedGeneration, actedEpoch, revision, viewport, chain) &&
             ValidDelay(f);
         const double residual = (base - f.totalMs) * static_cast<int>(pending);
-        if (eligible && WithinCorrectionRange(residual / actedPeriod, f, s.frequency) &&
+        // Do not let an early proposal outlive its evidence, even if the
+        // replacement publication looks like a valid correction by itself.
+        const bool sameForecast = !actedWindow || (s.window.id==actedWindow &&
+            InWindow(s, now, actedPeriod) && f.screen>=s.window.entry);
+        if (eligible && sameForecast &&
+            WithinCorrectionRange(residual / actedPeriod, f, s.frequency, actedWindow!=0) &&
             (std::abs(actedPhase)<=3.5 || std::abs(residual / actedPeriod - std::abs(actedPhase)) <= 0.25) &&
             (pending != AlphaCadenceAction::Drop || f.leadMs >= MinimumDropLead(actedPeriod))) {
             adjustment={static_cast<int>(pending),SceneAdjustment::Checking,actedSource};
@@ -119,6 +125,7 @@ public:
     AlphaCadenceCorrectionDecision Evaluate(const AlphaCadenceCorrectionInput& i,
         const Sample& s, const Context& ctx)
     {
+        preparingEarlyDrop=false;
         AlphaCadenceCorrectionDecision d;
         d.timingStatus = AlphaCadenceTimingStatus::Incompatible;
         auto& diag = d.diagnostic;
@@ -500,15 +507,34 @@ public:
             }
         }
         const double drift = std::abs(phase);
-        if (locked || ctx.now < quietUntil || !WithinCorrectionRange(drift, f, s.frequency) || natural ||
-            (f.progress.tracked && !f.progress.paired)) {
+        if (locked || ctx.now < quietUntil || natural || (f.progress.tracked && !f.progress.paired)) {
+            streak = 0;
+            return d;
+        }
+
+        // The forecast may widen the set of usable cuts only on this
+        // continuous, directly measured output. The normal path remains
+        // available independently for real steps and missing predictions.
+        const bool forecast = !ctx.startupActive && drift<PresentationConfig::SceneCorrectionFrames &&
+            InWindow(s,ctx.now,period);
+        const bool early = forecast && f.screen>=s.window.entry;
+        // Use the existing bounded successor upload path up to a second
+        // before entry. Repeats already use the current source's planes.
+        preparingEarlyDrop = forecast && phase>0 && s.window.entry-f.screen<=s.frequency;
+        if (!WithinCorrectionRange(drift, f, s.frequency, early)) {
             streak = 0;
             return d;
         }
         const auto direction = phase > 0 ? AlphaCadenceAction::Drop : AlphaCadenceAction::Repeat;
+        // All early votes must refer to one prediction. At the ordinary
+        // threshold, retain votes only if their evidence still agrees.
+        if (streak && ((early && votingWindow!=s.window.id) ||
+            (votingWindow && (s.window.id!=votingWindow || !InWindow(s,ctx.now,period)))))
+            streak=0;
         if (fresh) {
             if (direction != candidate || ((drift>3.5 || lastDrift>3.5) && std::abs(drift-lastDrift)>0.25))
                 streak = 0;
+            votingWindow=early ? s.window.id : 0;
             lastDrift = drift;
             candidate = direction;
             if (streak < 3) ++streak;
@@ -545,6 +571,8 @@ public:
         d.verificationPending = true;
         d.timingStatus = AlphaCadenceTimingStatus::Verifying;
         d.blockReason = AlphaCadenceBlockReason::None;
+        actedWindow=early ? s.window.id : 0;
+        preparingEarlyDrop=false;
         actedAt = ctx.now;
         actedPhase = phase;
         actedGeneration = f.generation;
@@ -560,6 +588,7 @@ public:
     }
 private:
     void PauseForEvidence() {
+        preparingEarlyDrop=false;
         gapStart = 0;
         stableStart = 0;
         if (pending != AlphaCadenceAction::None) Reject();
@@ -569,12 +598,25 @@ private:
     static bool ValidDelay(const PassiveDisplayStatistics::DisplayDelay& f) {
         return f.totalMs > 0 && f.totalMs < 500 && f.leadMs >= 0;
     }
+    bool InWindow(const Sample& s, int64_t now, double period) const {
+        const auto& w=s.window;
+        const auto& f=s.frame;
+        // A prediction can never authorize a step from nominal rates or
+        // wall time alone. Compare at the matched screen time, not ETW arrival.
+        return w.id>0 && w.entry>w.id && w.screen==f.screen && f.screen>=w.id &&
+            f.mode==3 && f.progress.tracked && f.progress.paired &&
+            s.frequency>0 && f.Recent(now,s.frequency/2) && period>0 &&
+            std::abs(w.targetMs-base)<=0.01 &&
+            std::abs(w.projectedFrames-(f.totalMs-base)/period)<=0.02;
+    }
     // Recheck passes a signed residual, so a reversal must fail here.
     // Larger shifts need a whole-refresh step on a directly timed output.
     // Never plan a batch. Each next step is measured again after verification.
     bool WithinCorrectionRange(double frames, const PassiveDisplayStatistics::DisplayDelay& f,
-        int64_t frequency) const {
-        if (!(frames>=PresentationConfig::SceneCorrectionFrames)) return false;
+        int64_t frequency, bool early) const {
+        const double threshold=early ? PassiveDisplayStatistics::PhaseWindow::EntryFrames :
+            PresentationConfig::SceneCorrectionFrames;
+        if (!(frames>=threshold)) return false;
         if (frames<=3.5) return true;
         if (!monitor || !format || f.mode!=3 || frequency<=0 || f.swapEnd<=0 ||
             f.screen<=f.swapEnd || f.totalMs<=f.leadMs || std::abs(frames-std::round(frames))>0.25)
@@ -589,6 +631,8 @@ private:
     uint64_t queueGeneration = 0, epoch = 0, format = 0, recoveryFloor = 0;
     uintptr_t monitor = 0;
     uint64_t actedGeneration = 0, actedEpoch = 0;
+    bool preparingEarlyDrop=false;
+    int64_t votingWindow=0, actedWindow=0;
     int64_t actedFrequency = 0;
     double actedPeriod = 0;
     uint64_t lastObserved = 0, actedSource = 0;

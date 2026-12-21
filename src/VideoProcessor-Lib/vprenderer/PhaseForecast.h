@@ -1,9 +1,16 @@
 #pragma once
 #include "PassiveDisplayStatistics.h"
 
-// Observer worker only. The renderer has no access to this state.
+// Only the observer owns the estimator. Publish a read-only window with
+// exactly the matched sample it describes. No rendering deadlines here.
 // A forecast belongs to the next matched step, never to a later, better fit.
 namespace PassiveDisplayStatistics {
+struct PhaseWindow {
+    static constexpr double EntryFrames=0.525;
+    int64_t id=0, screen=0, entry=0;
+    double targetMs=0, projectedFrames=0;
+};
+
 class PhaseForecast {
 public:
     enum class Kind { None, Forecast, Outcome, Cancel, Expired };
@@ -11,12 +18,23 @@ public:
         Kind kind=Kind::None;
         const char* reason="";
         int64_t id=0, issued=0, half=0, gate=0, actual=0, crossed=0;
+        int64_t entry=0, entered=0;
         int direction=0, observed=0; // +1 drop, -1 repeat
         bool planned=false;
         double periodMs=0, captureHz=0, displayHz=0, slope=0, evidence=0;
         double phaseMs=0, targetMs=0, inputPhaseMs=0, submitLeadMs=0, packetLeadMs=-1;
         uint32_t depth=0, slots=0;
     };
+
+    PhaseWindow Window(const DisplayDelay& d, const DisplayCountersV2& c, int64_t hz) const noexcept {
+        if (!pending.id || hz<=0 || hz!=frequency || last!=d.screen || last<pending.issued ||
+            !d.progress.paired || !d.progress.tracked || source!=d.source ||
+            !c.fresh || c.error || c.cutoff!=cutoff || c.gaps!=gaps || d.mode!=3 ||
+            d.generation!=generation || d.epoch!=epoch || d.chain!=chain) return {};
+        const double elapsed=static_cast<double>(last-pending.issued)/hz;
+        const double projected=(pending.phaseMs+pending.slope*elapsed)/pending.periodMs;
+        return {pending.id,last,pending.entry,pending.targetMs,projected};
+    }
 
     Report Observe(const OutputIntent& i, const PassiveDisplayProtocol::Message& e,
         int64_t hz, const DisplayCountersV2& counts, uint32_t cycles, uint64_t prior,
@@ -64,6 +82,8 @@ public:
         }
         last=at; lastCapture=i.capture; source=i.source;
         if (pending.id) {
+            if (!pending.entered && pending.direction*phase>=pending.periodMs*PhaseWindow::EntryFrames)
+                pending.entered=at;
             if (!pending.crossed && pending.direction*phase>=
                 pending.periodMs*PresentationConfig::SceneCorrectionFrames)
                 pending.crossed=at;
@@ -106,6 +126,8 @@ public:
         pending.reason="phase";
         pending.id=at; pending.issued=now;
         pending.half=now+static_cast<int64_t>(half*hz);
+        const double entry=(direction*PhaseWindow::EntryFrames*period-projected)/slope;
+        pending.entry=now+static_cast<int64_t>(entry*hz);
         pending.gate=now+static_cast<int64_t>(gate*hz);
         pending.direction=direction; pending.periodMs=period;
         pending.captureHz=inputHz; pending.displayHz=screenHz;

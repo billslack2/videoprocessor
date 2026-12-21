@@ -458,6 +458,38 @@ public:
         }
     };
 
+    TEST_METHOD(PhaseWindowPublicationRequiresTheExactFreshMatchedScreenAndCutoff)
+    {
+        for(int sign : {-1,1}) {
+            PhaseRun run;
+            run.delta=sign*3;
+            const auto f=run.Start();
+            Assert::IsTrue(f.entry>f.half && f.entry<f.gate);
+            while(run.screen<f.entry+100000) run.Push();
+            PassiveDisplayStatistics::DisplayDelay d{};
+            d.screen=run.screen; d.source=run.source; d.chain=123;
+            d.generation=1; d.epoch=2; d.mode=3;
+            d.progress.tracked=d.progress.paired=true;
+            auto c=run.counts;
+            c.fresh=true;
+            const auto w=run.predictor.Window(d,c,1000000);
+            Assert::IsTrue(w.id==f.id && w.screen==run.screen && w.entry==f.entry &&
+                std::abs(w.projectedFrames-sign*0.526)<0.001);
+            ++c.gaps;
+            Assert::IsTrue(!run.predictor.Window(d,c,1000000).id);
+            --c.gaps;
+            ++c.cutoff;
+            Assert::IsTrue(!run.predictor.Window(d,c,1000000).id);
+            --c.cutoff;
+            ++d.screen;
+            Assert::IsTrue(!run.predictor.Window(d,c,1000000).id);
+            --d.screen;
+            const auto r=run.Push(1,2);
+            Assert::IsTrue(r.entered>=f.entry && r.entered-f.entry<20001);
+            Assert::IsTrue(!run.predictor.Window(d,c,1000000).id);
+        }
+    }
+
     TEST_METHOD(PhaseForecastPinsBothDirectionsAndScoresTheFirstActualStep)
     {
         for(int sign : {-1,1}) {

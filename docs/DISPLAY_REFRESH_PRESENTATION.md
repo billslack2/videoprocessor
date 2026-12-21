@@ -707,7 +707,7 @@ scanout, present times and source counts prove continuous progress.
 The new viewport starts a separate delay segment. Its processing cost
 cannot change the slope attributed to earlier measurements.
 
-Scene correction works independently of the forecast. After an isolated
+Scene correction is independent of the OSD estimate. After an isolated
 observation gap, the next cut can qualify once direct one-to-one display
 progress has been reestablished for a second and three fresh samples
 confirm the delay error. Missing observations cannot authorize a step.
@@ -759,27 +759,40 @@ additional short recovery check remains limited to ten seconds.
 This estimate neither schedules corrections nor predicts the next cut.
 It cannot measure the projector's internal latency.
 
-### Phase forecasts (observation only)
+### Forecast-assisted scene correction trial
 
 The observer compares elapsed DeckLink input time and elapsed scanout time
 for the same continuous, one-to-one independent flips. Two-second block
 means at least 15 seconds apart reduce timestamp jitter. Capture and screen
-rates and the measured change in delay must agree. No frame scheduling,
-controller vote, OSD, or queue setting reads a prediction.
+rates and the measured change in delay must agree. The observer publishes
+a prediction with the exact scanout sample. A missing or cancelled forecast
+leaves the ordinary 0.65-frame correction path available.
 
-Each VP phase forecast freezes two deadlines in QPC ticks. Half a refresh
-is the break-even point for correcting the residual delay by one frame.
-The gate is the configured scene correction threshold. Neither predicts
-the existence of a cut. The forecast is issued using observer time, with
+Each VP phase forecast records three QPC times. Half a refresh is the
+break-even point for correcting the residual delay by one frame. Entry
+at 0.525 frames includes a margin above half. The original 0.65-frame
+gate stays in the log for comparison. None predicts the existence of a cut. The forecast is issued using observer time, with
 at least two seconds to the predicted midpoint. Extrapolation stops at
 five minutes to the midpoint. An already displayed event in an ETW batch
 cannot validate a forecast. Input phase is capture-to-screen modulo the
 measured refresh period. Packet and submission leads describe the last
 matched frame, not the panel's physical illumination.
 
-Join VP phase result to its forecast by id. Positive error means late.
-For planned actions compare gate_error_s, for unexpected single steps
-compare half_error_s. Report direction separately and include wrong
+During the last second before entry, a predicted drop can start preparing
+a successor through the existing bounded upload path. A repeat uses the
+current source planes. Early eligibility requires three fresh measurements
+at or beyond entry, matching the forecast within 0.02 frames, on a single
+continuous independent-flip output. A new confirmed cut, display credit,
+prepared pixels, reserve checks and a final measurement check still apply.
+An intervening step invalidates the forecast. No timer forces a correction.
+
+Join VP phase cut and VP phase result to their forecast by id. A cut row
+is a proposal. Require the matching VP scene verification to confirm it.
+Positive error means late. With entry_seen=1, entry_error_s measures the
+observed crossing against the predicted entry and entry_to_step_s shows
+the wait until the actual step. A negative gate_error_s indicates an
+outcome before the predicted original threshold. For unexpected single
+steps compare half_error_s. Report direction separately and include wrong
 directions and expired forecasts as misses. crossing_error_s is the first
 observed crossing relative to the predicted gate, valid only with
 gate_seen=1. An actual step can precede that crossing. The first outcome

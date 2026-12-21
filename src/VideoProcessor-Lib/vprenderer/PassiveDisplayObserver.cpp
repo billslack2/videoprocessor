@@ -159,12 +159,12 @@ public:
             return hz>0 && a && b ? static_cast<double>(a-b)/hz : 0.;
         };
         if (r.kind==Kind::Forecast) {
-            DebugLog::Log("VP phase forecast: id=%lld source=%llu generation=%llu epoch=%llu observe_only=1"
+            DebugLog::Log("VP phase forecast: id=%lld source=%llu generation=%llu epoch=%llu early_window=1"
                 " direction=%s issued_qpc=%lld half_qpc=%lld gate_qpc=%lld qpc_hz=%lld half_s=%.3f gate_s=%.3f"
-                " evidence_s=%.3f capture_hz=%.8f display_hz=%.8f drift_ms_s=%.6f target_ms=%.3f"
+                " entry_qpc=%lld entry_s=%.3f evidence_s=%.3f capture_hz=%.8f display_hz=%.8f drift_ms_s=%.6f target_ms=%.3f"
                 " phase_ms=%.3f capture_to_refresh_ms=%.3f submit_lead_ms=%.3f packet_lead_ms=%.3f fifo=%u slots=%u",
                 r.id,i.source,i.generation,i.outputEpoch,name(r.direction),r.issued,r.half,r.gate,hz,
-                seconds(r.half,now),seconds(r.gate,now),r.evidence,r.captureHz,r.displayHz,r.slope,r.targetMs,
+                seconds(r.half,now),seconds(r.gate,now),r.entry,seconds(r.entry,now),r.evidence,r.captureHz,r.displayHz,r.slope,r.targetMs,
                 r.phaseMs,r.inputPhaseMs,r.submitLeadMs,r.packetLeadMs,r.depth,r.slots);
             return;
         }
@@ -174,10 +174,12 @@ public:
             r.direction!=r.observed ? "wrong_direction" : "matched";
         DebugLog::Log("VP phase result: id=%lld source=%llu status=%s reason=%s predicted=%s actual=%s"
             " planned=%d prior=%llu refreshes=%u screen_qpc=%lld scored=%d lead_s=%.3f half_error_s=%.3f"
-            " gate_error_s=%.3f gate_seen=%d crossing_error_s=%.3f phase_after_ms=%.3f fifo=%u slots=%u",
+            " gate_error_s=%.3f gate_seen=%d crossing_error_s=%.3f phase_after_ms=%.3f fifo=%u slots=%u"
+            " entry_seen=%d entry_error_s=%.3f entry_to_step_s=%.3f",
             r.id,i.source,status,r.reason,name(r.direction),name(r.observed),int(r.planned),prior,cycles,
             r.actual,int(scored),seconds(r.actual,r.issued),seconds(r.actual,r.half),seconds(r.actual,r.gate),
-            int(r.crossed!=0),seconds(r.crossed,r.gate),delay.totalMs-i.timing.referenceMs,i.timing.depth,i.timing.slots);
+            int(r.crossed!=0),seconds(r.crossed,r.gate),delay.totalMs-i.timing.referenceMs,i.timing.depth,i.timing.slots,
+            int(r.entered!=0),seconds(r.entered,r.entry),seconds(r.actual,r.entered));
     }
 
     void Write(const History::Incident& event, const History::Frame& f, int relative) noexcept override {
@@ -284,6 +286,7 @@ struct PassiveDisplayObserver::State {
     mutable std::mutex publicationMutex;
     DisplayCountersV2 publication;
     PresentationHeadroomV4 publishedHeadroom{};
+    PassiveDisplayStatistics::PhaseWindow publishedWindow{};
     int64_t publishedFrequency = 0;
     PassiveDisplayStatistics::DisplayDelay publishedDelay{}, loggedDelay{};
     int64_t frequency = 0;
@@ -324,6 +327,7 @@ struct PassiveDisplayObserver::State {
             loggedDelay = delay;
         }
         std::lock_guard<std::mutex> lock(publicationMutex);
+        publishedWindow = incidents.predictor.Window(delay,next,frequency);
         publication = next;
         publishedHeadroom = headroom;
         publishedDelay = delay;
@@ -587,7 +591,8 @@ PassiveDisplayStatistics::DisplayDelay PassiveDisplayObserver::LatestDelay() con
 }
 // No wait and no I/O from startup recovery or scene correction. On contention the current source advances.
 bool PassiveDisplayObserver::TrySample(PassiveDisplayStatistics::DisplayDelay& frame,
-    DisplayCountersV1& counts, int64_t& hz) const {
+    DisplayCountersV1& counts, int64_t& hz, PassiveDisplayStatistics::PhaseWindow* window) const {
+    if (window) *window={};
     if (!state || !state->accepting.load(std::memory_order_acquire)) return false;
     std::unique_lock<std::mutex> guard(state->publicationMutex, std::try_to_lock);
     if (!guard.owns_lock() || !state->publication.fresh ||
@@ -595,6 +600,7 @@ bool PassiveDisplayObserver::TrySample(PassiveDisplayStatistics::DisplayDelay& f
     counts = state->publication;
     frame = state->publishedDelay;
     hz = state->publishedFrequency;
+    if (window) *window=state->publishedWindow;
     return true;
 }
 void PassiveDisplayObserver::SetPreviewSuspended(bool suspended) noexcept {

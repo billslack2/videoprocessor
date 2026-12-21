@@ -611,11 +611,16 @@ TEST_CLASS(SceneCutCorrectionTests)
             i.displayRateHz=59.94098; i.captureRateHz=59.94108;
             i.sourceSequence=500;
         }
+        void Forecast(double phase) {
+            s.frame.progress.tracked=s.frame.progress.paired=true;
+            s.window={10000,0,ctx.now-200000,116,phase};
+        }
         AlphaCadenceCorrectionDecision Step(double ms,bool cut=false,bool sample=true) {
             ++i.sourceSequence; ++i.lastPresentId;
             ctx.now+=frameTicks;
             if(sample) {
                 s.frame.source=i.sourceSequence-6; s.frame.screen=ctx.now-60000;
+                if (s.window.id) s.window.screen=s.frame.screen;
                 s.frame.totalMs=ms;
                 ++s.counts.displayed;
                 ++s.counts.intervals;
@@ -633,6 +638,115 @@ TEST_CLASS(SceneCutCorrectionTests)
         }
     };
 public:
+    TEST_METHOD(PhaseWindowRequiresThreeFreshMeasurementsAndOneNewCutInBothDirections)
+    {
+        for (const double hz : {59.95055,24000.0/1001}) for(int sign : {-1,1}) {
+            Feed f;
+            f.SetRate(hz);
+            f.Learn();
+            const double period=1000/hz;
+            const double age=116+sign*0.56*period;
+            const auto action=sign>0 ? AlphaCadenceAction::Drop : AlphaCadenceAction::Repeat;
+            f.Forecast(sign*0.56);
+            Assert::IsTrue(f.Step(age,true).action==AlphaCadenceAction::None);
+            Assert::IsTrue(f.Step(age,true,false).action==AlphaCadenceAction::None);
+            Assert::IsTrue(f.Step(age,true).action==AlphaCadenceAction::None);
+            Assert::IsTrue(f.Step(age).due);
+            const auto decision=f.Step(age,true);
+            Assert::IsTrue(decision.action==action && f.Recheck());
+            // No second action while the first one is still travelling.
+            const auto requested=f.i.sourceSequence;
+            f.s.window={};
+            f.Hold(6,age,true);
+            auto& p=f.s.frame.progress;
+            p.serial=1; p.screen=f.s.frame.screen+f.frameTicks; p.refreshes=1;
+            p.plannedRepeat=sign<0;
+            p.priorSource=sign>0 ? requested-1 : requested;
+            p.source=sign>0 ? requested+1 : requested;
+            Assert::IsTrue(f.Step(age-sign*period,true).lastVerificationSucceeded);
+            f.Hold(340,age-sign*period,true);
+            Assert::IsTrue(f.policy.Baseline()==116);
+        }
+    }
+    TEST_METHOD(PhaseWindowPreparesButDoesNotSpendTheHalfFrameOrAnUnreadyCut)
+    {
+        for(int sign : {-1,1}) {
+            Feed f;
+            f.Learn();
+            const double period=1000/f.i.displayRateHz;
+            f.Forecast(sign*0.52);
+            f.s.window.entry=f.ctx.now+600000;
+            f.Hold(4,116+sign*0.52*period,true);
+            Assert::IsTrue(f.policy.PreparingDrop()==(sign>0));
+            f.s.window.entry=f.ctx.now-100000;
+            f.s.window.projectedFrames=sign*0.53;
+            f.Hold(6,116+sign*0.52*period,true); // forecast alone is insufficient
+            f.s.window.projectedFrames=sign*0.56;
+            const double age=116+sign*0.56*period;
+            f.Hold(3,age);
+            f.ctx.dropPrepared=f.ctx.repeatPrepared=false;
+            const auto missed=f.Step(age,true);
+            Assert::IsTrue(missed.action==AlphaCadenceAction::None &&
+                missed.blockReason==AlphaCadenceBlockReason::SceneUploadMissed);
+            f.ctx.dropPrepared=f.ctx.repeatPrepared=true;
+            f.ctx.spaceForRepeat=false;
+            f.s.frame.leadMs=period;
+            f.Hold(2,age,true);
+            f.ctx.spaceForRepeat=true;
+            f.s.frame.leadMs=2*period;
+            f.Hold(2,age);
+            Assert::IsTrue(static_cast<int>(f.Step(age,true).action)==-sign && f.Recheck());
+        }
+    }
+    TEST_METHOD(PhaseWindowFallsBackAtOrdinaryThresholdWithoutReusingVotes)
+    {
+        for(int fault=0;fault<8;++fault) {
+            Feed f;
+            f.Learn();
+            const double period=1000/f.i.displayRateHz;
+            const double age=116-0.57*period;
+            f.Forecast(-0.57);
+            f.Hold(2,age);
+            if(fault==0) f.s.window={};
+            if(fault==1) f.s.window.targetMs+=0.1;
+            if(fault==2) f.s.window.projectedFrames=0.57;
+            if(fault==3) f.s.window.projectedFrames=-0.60;
+            if(fault==4) f.s.window.entry=f.ctx.now+1000000;
+            if(fault==5) f.ctx.startupActive=true;
+            if(fault==6) f.s.frame.progress.paired=false;
+            if(fault==7) ++f.s.window.id;
+            Assert::IsTrue(f.Step(age,true).action==AlphaCadenceAction::None);
+            f.s.frame.progress.paired=true;
+            f.s.window={};
+            f.ctx.startupActive=false;
+            f.Hold(5,age,true);
+            f.Hold(3,116-0.66*period);
+            Assert::IsTrue(f.Step(116-0.66*period,true).action==AlphaCadenceAction::Repeat && f.Recheck());
+        }
+    }
+    TEST_METHOD(PhaseWindowCancelsOnRecoveredDelayLostEvidenceOrNaturalStepBeforeSubmission)
+    {
+        for(int sign : {-1,1}) for(int fault=0;fault<8;++fault) {
+            Feed f;
+            f.Learn();
+            f.Forecast(sign*0.53);
+            const double period=1000/f.i.displayRateHz;
+            const double age=116+sign*0.53*period;
+            f.Hold(4,age);
+            Assert::IsTrue(static_cast<int>(f.Step(age,true).action)==-sign);
+            if(fault==0) f.s.window={};
+            if(fault==1) ++f.s.window.id;
+            if(fault==2) ++f.s.frame.progress.serial;
+            if(fault==3) ++f.s.counts.held;
+            if(fault==4) f.s.frame.totalMs=116+sign*0.52*period;
+            if(fault==5) ++f.s.window.screen;
+            if(fault==6) f.s.window.projectedFrames*=-1;
+            if(fault==7) ++f.s.counts.gaps;
+            Assert::IsFalse(f.Recheck());
+            Assert::IsFalse(f.policy.RepeatQueued());
+            f.Hold(6,age,true);
+        }
+    }
     TEST_METHOD(DeferredStartupAdvanceSeedsOnlyTheSameMeasuredEpisode)
     {
         using Check=StartupFlipRecovery::SettledQueue;

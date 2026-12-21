@@ -15321,7 +15321,7 @@ struct LibplaceboVideoRenderer::Impl
             // catches up on the render path and there is no frame timer.
             SceneCutCorrection::Sample observation{};
             if (correctionInput.enabled)
-                displayObserver.TrySample(observation.frame, observation.counts, observation.frequency);
+                displayObserver.TrySample(observation.frame, observation.counts, observation.frequency, &observation.window);
             const bool wasReacquiring = sceneCut.Reacquiring();
             const double priorBase = sceneCut.Baseline();
             const bool credit = flipQueue.HasCredit() && !flipQueue.Bypassed();
@@ -15379,7 +15379,7 @@ struct LibplaceboVideoRenderer::Impl
             }
             if (correctionDecision.action == AlphaCadenceAction::Drop) {
                 SceneCutCorrection::Sample latest{};
-                displayObserver.TrySample(latest.frame,latest.counts,latest.frequency);
+                displayObserver.TrySample(latest.frame,latest.counts,latest.frequency,&latest.window);
                 if (!sceneCut.Recheck(latest, PerformanceCounterNow(), captureRateHz,
                     renderLoadDisplayRefreshHz.load(std::memory_order_acquire))) {
                     correctionDecision = {};
@@ -15390,6 +15390,14 @@ struct LibplaceboVideoRenderer::Impl
                 dropTraceGeneration=frameGeneration;
                 dropTraceSource=sourceSequence;
             }
+            if (correctionDecision.action!=AlphaCadenceAction::None &&
+                std::abs(correctionDecision.phaseFrames)<PresentationConfig::SceneCorrectionFrames)
+                DebugLog::Log("VP phase cut: id=%lld source=%llu scene=%llu action=%d phase=%.5f predicted=%.5f"
+                    " since_entry_ms=%.3f depth=%zu reserve=%zu drop_ready=%d repeat_ready=%d",
+                    observation.window.id,sourceSequence,sceneResult.eventId,static_cast<int>(correctionDecision.action),
+                    correctionDecision.phaseFrames,observation.window.projectedFrames,
+                    (observation.frame.screen-observation.window.entry)*1000.0/observation.frequency,
+                    queueDepthAfterDequeue,desiredQueueDepth,int(dropPrepared),int(repeatPrepared));
             if (sceneDetectionEnabled && sourceSequence % 300 == 0)
                 DebugLog::Log("VP cut evidence: source=%llu enabled=%d live=%d depth=%zu reserve=%zu oldest_ms=%.3f capture_hz=%.6f target_hz=%.6f observed=%llu fresh=%d ready=%d space=%d credit=%d learn=%u base_ms=%.3f age_ms=%.3f evidence_age_ms=%.3f confirmations=%u settle_reserve=%d",
                     sourceSequence, int(correctionInput.enabled), int(correctionInput.presentationEvidence == AlphaPresentationEvidence::Stable),
@@ -29120,7 +29128,7 @@ void LibplaceboVideoRenderer::RenderLoop()
                 const auto action = repeatToCheck;
                 repeatToCheck = 0;
                 SceneCutCorrection::Sample latest{};
-                output.displayObserver.TrySample(latest.frame,latest.counts,latest.frequency);
+                output.displayObserver.TrySample(latest.frame,latest.counts,latest.frequency,&latest.window);
                 if (action != output.cadencePendingActionId || !output.sceneCut.RepeatQueued() ||
                     !output.sceneCut.Recheck(latest, PerformanceCounterNow(),
                         m_measuredFrameRate.load(std::memory_order_relaxed),
