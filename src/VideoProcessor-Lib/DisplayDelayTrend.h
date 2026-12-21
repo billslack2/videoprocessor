@@ -22,6 +22,11 @@ private:
     double differenceHz = 0;
     bool qualified = false, paused = false;
     unsigned confirmations = 0;
+    // Keep the last trusted endpoint fixed throughout a short interruption.
+    // A probe never contributes a point or advances the timeout.
+    bool recovering = false;
+    ObservedVideoDelayV1 probe{};
+    int64_t probeStart = 0;
     double slope = 0; // ms/s, from the last fit, never from a queue step
 
     // A missing interval can break the observer's per-refresh accounting
@@ -115,6 +120,53 @@ private:
             std::abs(change - slope * seconds) < 50.0 / s.hz;
     }
 
+    bool CanPause(const ObservedVideoDelayV1& s) const
+    {
+        return !points.empty() && !confirmations && SameOutput(s) &&
+            last.counts.lastPresent > 0 && s.counts.firstPresent == last.counts.firstPresent &&
+            s.counts.gaps >= last.counts.gaps && s.counts.held >= last.counts.held &&
+            s.counts.repeated >= last.counts.repeated && s.counts.discarded >= last.counts.discarded &&
+            s.counts.dxgiHeld >= last.counts.dxgiHeld &&
+            double(s.screen-last.screen)/s.frequency <= 10.0;
+    }
+
+    // A compositor excursion or a planned correction can break the mapping
+    // of submissions to sources. Prove both endpoint clocks independently
+    // and start a new intercept. Never infer outcomes inside the break.
+    bool Reacquired(const ObservedVideoDelayV1& s, double captureHz)
+    {
+        paused = recovering = true;
+        const auto agrees = [&](const ObservedVideoDelayV1& a, bool across) {
+            if (s.source<=a.source || s.screen<=a.screen ||
+                s.counts.lastPresent<=a.counts.lastPresent || s.counts.displayed<=a.counts.displayed)
+                return false;
+            const double sources=double(s.source-a.source);
+            const double seconds=double(s.screen-a.screen)/s.frequency;
+            const double capture=seconds-(s.totalMs-a.totalMs)/1000.0;
+            const double present=double(s.counts.lastPresent-a.counts.lastPresent)/s.frequency;
+            const double offset=seconds*s.hz-sources;
+            if (std::abs(capture*captureHz-sources)>=0.20 ||
+                std::abs(offset-std::round(offset))>=0.20 ||
+                std::abs(offset)>(across ? 2.20 : 0.20) ||
+                std::abs(present-capture)*s.hz>=1.0) return false;
+            if (across) return true;
+            return seconds<=2 && DisplayEventsUnchanged(a.counts,s.counts) &&
+                a.counts.dxgiHeld==s.counts.dxgiHeld &&
+                s.counts.displayed-a.counts.displayed==s.source-a.source &&
+                s.counts.intervals>=a.counts.intervals &&
+                s.counts.intervals-a.counts.intervals==s.source-a.source &&
+                std::abs(s.totalMs-a.totalMs)<50.0/s.hz;
+        };
+        if (s.mode!=3 || !agrees(last,true)) { probeStart=0; return false; }
+        if (probeStart && s.screen==probe.screen && s.source==probe.source) return false;
+        if (!probeStart || !agrees(probe,false)) probeStart=s.screen;
+        probe=s;
+        if (s.screen-probeStart < 3*s.frequency) return false;
+        recovering=false;
+        probeStart=0;
+        return true;
+    }
+
     void Fit(double captureHz)
     {
         qualified = false;
@@ -168,7 +220,7 @@ private:
         qualified = true;
     }
 public:
-    void Reset() { points.clear(); last = {}; qualified = paused = false; confirmations = 0; }
+    void Reset() { points.clear(); last = {}; qualified = paused = recovering = false; confirmations = 0; probeStart = 0; }
     // Missing data cannot vote. Keep the last fit for validation only.
     void Miss() { paused = true; }
     double Seconds() const {
@@ -189,10 +241,15 @@ public:
         if (!s.counts.fresh && !s.counts.error) { Miss(); return; }
         if (s.counts.error || !s.counts.intervals || !s.counts.displayed ||
             s.counts.cutoff <= 0 || s.frequency <= 0 || s.screen <= s.counts.cutoff ||
-            !s.source || !s.generation || !s.epoch || !s.chain || !s.monitor || s.mode != 3 ||
+            !s.source || !s.generation || !s.epoch || !s.chain || !s.monitor ||
             !(s.totalMs > 0 && s.totalMs < 2000) ||
             !PresentationConfig::MatchedCaptureRate(captureHz, s.hz)) {
             Reset();
+            return;
+        }
+        if (s.mode!=3) {
+            if (CanPause(s)) { recovering=paused=true; probeStart=0; }
+            else Reset();
             return;
         }
         // A loss notification may precede the next measured source. Do not
@@ -211,16 +268,20 @@ public:
         const bool view = !points.empty() && !confirmations &&
             ProvenViewportContinuity(last,s) && std::abs(s.totalMs-last.totalMs)<50.0/s.hz;
         bool resumed = false;
-        if (!points.empty() && !view && !Continuous(s)) {
-            resumed = ClockAgrees(s, captureHz, true);
-            if (!resumed) Reset();
+        bool rejoined = false;
+        if (recovering || (!points.empty() && !view && !Continuous(s))) {
+            resumed = !recovering && ClockAgrees(s, captureHz, true);
+            if (!resumed && CanPause(s)) {
+                if (!Reacquired(s,captureHz)) return;
+                rejoined = true;
+            } else if (!resumed) Reset();
         }
         if (!points.empty() && (s.source == last.source || s.screen == last.screen)) return;
         if (confirmations && !ClockAgrees(s, captureHz, false)) Reset();
         last = s;
         // UI redraws must not give a burst of observations extra weight.
-        if (!view && !resumed && !points.empty() && double(s.screen - points.back().screen) / s.frequency < 0.5) return;
-        points.push_back({s.screen, s.totalMs, resumed || view});
+        if (!view && !resumed && !rejoined && !points.empty() && double(s.screen - points.back().screen) / s.frequency < 0.5) return;
+        points.push_back({s.screen, s.totalMs, resumed || view || rejoined});
         // Bound retention in wall time, but never count the outage as evidence.
         while (double(s.screen - points.front().screen) / s.frequency > WindowSeconds) points.pop_front();
         paused = false;

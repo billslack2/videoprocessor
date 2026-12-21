@@ -208,6 +208,51 @@ namespace Tests
             }
         }
 
+        TEST_METHOD(BriefCompositionAndSceneStepPreserveOnlyMeasuredSegments)
+        {
+            constexpr double drift=0.00002;
+            DisplayDelayTrend baseline;
+            for (int sec=0;sec<=410;++sec) baseline.Observe(EpsonPoint(sec,drift),59.941);
+            const double before=baseline.Seconds();
+            for(int fault=0;fault<=7;++fault) {
+                auto trend=baseline;
+                for(int sec=411;sec<=420;++sec) {
+                    auto s=EpsonPoint(sec,drift);
+                    if(sec<=412) s.mode=4;
+                    s.counts.gaps=3; s.counts.intervals-=7;
+                    s.screen+=std::llround(s.frequency/s.hz);
+                    s.totalMs+=1000.0/s.hz;
+                    if(fault==1) ++s.epoch;
+                    if(fault==2) ++s.monitor;
+                    if(fault==3) ++s.source;
+                    if(fault==4) s.counts.lastPresent-=s.frequency/10;
+                    if(fault==5) s.totalMs+=6;
+                    if(fault==6) s.mode=4;
+                    if(fault==7) ++s.generation;
+                    trend.Observe(s,59.941);
+                    if(sec<=415 && !fault) {
+                        Assert::IsFalse(trend.Ready());
+                        Assert::AreEqual(before,trend.Seconds());
+                    }
+                }
+                Assert::IsTrue(trend.Ready()==!fault);
+                if(fault) {
+                    trend.Observe(EpsonPoint(422,drift),59.941);
+                    Assert::IsTrue(trend.Seconds()<15);
+                } else {
+                    Assert::AreEqual(drift,trend.DifferenceHz(),1e-9);
+                    const auto retained=trend.Seconds();
+                    for(int sec=421;sec<=430;++sec) {
+                        auto s=EpsonPoint(sec,drift);
+                        s.counts.gaps=3; s.counts.intervals-=8; --s.counts.displayed;
+                        trend.Observe(s,59.941);
+                    }
+                    Assert::IsTrue(trend.Ready() && trend.Seconds()>retained);
+                    Assert::AreEqual(drift,trend.DifferenceHz(),1e-9);
+                }
+            }
+        }
+
         TEST_METHOD(WholeScanoutStepsKeepOnlyVerifiedClockHistory)
         {
             for (int step : {-2,-1,1,2,3}) for(int fault=0;fault<4;++fault) {

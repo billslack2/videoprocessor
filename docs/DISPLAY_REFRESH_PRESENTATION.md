@@ -700,6 +700,12 @@ submission clocks. A new segment excludes that offset and requires two
 fresh confirmations. Coverage remains partial. If no latency target was
 learned, a full FIFO with three seconds of paired late timing at 60 Hz
 can independently qualify for a one-frame drop at a prepared cut.
+For a brief presentation interruption or a scene correction on the same
+output, the OSD can park the old fit for up to ten seconds of scanout.
+Rejoining requires agreement of the capture, submission and scanout clocks
+within two whole refreshes and three seconds of fresh one-to-one direct
+progress. Neither the interruption nor those checks add measured seconds.
+Output identity changes and longer breaks still discard the history.
 This estimate neither schedules corrections nor predicts the next cut.
 It cannot measure the projector's internal latency.
 
