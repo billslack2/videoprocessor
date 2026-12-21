@@ -147,6 +147,7 @@ public:
             QLabel[secondary="true"] { color:#b1c9dd; font-size:12px; }
             QComboBox:editable { padding-right:6px; }
             QComboBox:editable::drop-down { width:0; border:0; }
+            QComboBox:editable::down-arrow { image:none; width:0; height:0; }
             QLabel[token="true"] { color:#86e4d4; font-family:Consolas; }
             QPushButton { padding:3px 9px; min-height:21px; }
             QPushButton#insertComparison { background:#76c7fc; color:#0b2335; font-weight:600; }
@@ -201,9 +202,11 @@ public:
         preview_->setTextFormat(Qt::PlainText);
         preview_->setProperty("token",true);
         preview_->setWordWrap(true);
+        preview_->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
         cmp->addWidget(preview_,1);
         op_ = new QComboBox;
         op_->setObjectName("variableOperator");
+        op_->setFixedWidth(100);
         op_->setAccessibleName(tr("Comparison operator"));
         cmp->addWidget(op_);
         value_ = new QComboBox;
@@ -383,6 +386,7 @@ private:
             value_->lineEdit()->selectAll();
         }
         comparison_->show();
+        apply_->setDefault(true);
         updatePreview();
         value_->setFocus();
     }
