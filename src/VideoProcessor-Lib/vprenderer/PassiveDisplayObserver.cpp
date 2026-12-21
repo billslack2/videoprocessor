@@ -4,7 +4,7 @@
 #include <pdh.h>
 #include <pdhmsg.h>
 #include <map>
-#include <string_view>
+#include <cwchar>
 #pragma comment(lib,"pdh.lib")
 #include "PassiveDisplayProtocol.h"
 #include "DisplayObserverRetry.h"
@@ -121,17 +121,17 @@ private:
             sizeof(PDH_FMT_COUNTERVALUE_ITEM_W));
         if (PdhGetFormattedCounterArrayW(counter,format,&bytes,&count,items.data())!=ERROR_SUCCESS ||
             count>items.size()) return -1;
-        std::map<std::wstring_view,double> engines;
+        const auto compare=[](const wchar_t* a,const wchar_t* b){return std::wcscmp(a,b)<0;};
+        std::map<const wchar_t*,double,decltype(compare)> engines(compare);
         double peak=-1;
         for (DWORD k=0;k<count;++k) {
             const auto& item=items[k];
             const auto& value=item.FmtValue;
             if (!item.szName || (value.CStatus!=PDH_CSTATUS_VALID_DATA &&
                 value.CStatus!=PDH_CSTATUS_NEW_DATA) || !(value.doubleValue>=0)) continue;
-            const std::wstring_view name(item.szName);
-            const auto key=name.find(L"_luid_");
-            if (key==std::wstring_view::npos) continue;
-            auto& busy=engines[name.substr(key)];
+            const auto key=std::wcsstr(item.szName,L"_luid_");
+            if (!key) continue;
+            auto& busy=engines[key];
             busy+=value.doubleValue;
             peak=(std::max)(peak,busy);
         }
