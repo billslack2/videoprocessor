@@ -693,6 +693,13 @@ follow-up observations are required. Each segment has its own starting
 delay, so an offset across the gap cannot count as drift. The unobserved
 interval earns no time toward the countdown. A genuine reset, clock change,
 drop, repeat, queue step or failed continuity check discards the fit.
+A narrow exception applies to a reported gap of up to three seconds
+with every source accounted for, unchanged outcome counters and a one-
+or two-refresh scanout offset independently confirmed by capture and
+submission clocks. A new segment excludes that offset and requires two
+fresh confirmations. Coverage remains partial. If no latency target was
+learned, a full FIFO with three seconds of paired late timing at 60 Hz
+can independently qualify for a one-frame drop at a prepared cut.
 This estimate neither schedules corrections nor predicts the next cut.
 It cannot measure the projector's internal latency.
 

@@ -208,6 +208,26 @@ namespace Tests
             }
         }
 
+        TEST_METHOD(WholeScanoutStepsKeepOnlyVerifiedClockHistory)
+        {
+            for (int step : {-2,-1,1,2,3}) for(int fault=0;fault<4;++fault) {
+                DisplayDelayTrend trend;
+                for(int sec=0;sec<=375;++sec) trend.Observe(EpsonPoint(sec,0.00002),59.941);
+                for(int sec=376;sec<=378;++sec) {
+                    auto s=EpsonPoint(sec,0.00002);
+                    s.counts.gaps=3; s.counts.intervals-=7;
+                    s.screen+=std::llround(step*s.frequency/s.hz);
+                    s.totalMs+=step*1000.0/s.hz;
+                    if(fault==1) ++s.counts.held;
+                    if(fault==2) s.counts.lastPresent+=s.frequency/60;
+                    if(fault==3) s.totalMs+=2;
+                    trend.Observe(s,59.941);
+                    Assert::IsTrue(trend.Ready()==(sec==378 && !fault && step!=3));
+                }
+                if(trend.Ready()) Assert::AreEqual(0.00002,trend.DifferenceHz(),1e-9);
+            }
+        }
+
         TEST_METHOD(VerifiedObserverLossKeepsOnlyWithinSegmentDriftAndMeasuredSeconds)
         {
             Estimate::Contract c{};

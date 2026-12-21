@@ -1325,6 +1325,28 @@ public:
         f.Hold(600,133,true);
         Assert::IsFalse(f.policy.PreparingDrop());
     }
+    TEST_METHOD(InterruptedOutputNeedsPairedLateEvidenceBeforePreparedDrop) {
+        for (int fault=0;fault<5;++fault) {
+            Feed f; f.ctx.monitor=11; f.ctx.format=2; f.ctx.allowLearning=false;
+            f.i.queueDepth=f.i.desiredQueueDepth=f.s.frame.reserve=6;
+            f.s.frame.leadMs=56.564;
+            f.s.frame.phaseSince=f.s.frame.offTargetSince=f.ctx.now;
+            f.s.frame.callbackToScreenMs=158.637;
+            f.s.frame.callbackToDequeueMs=100.565;
+            f.s.counts.gaps=3;
+            if(fault==1) f.s.frame.callbackToScreenMs=0;
+            if(fault==2) f.s.frame.callbackToDequeueMs-=16.683;
+            if(fault==3) f.s.counts.gaps=0;
+            if(fault==4) f.ctx.startupActive=true;
+            f.Hold(175,162.560,true);
+            Assert::AreEqual(0.0,f.policy.Baseline());
+            f.Hold(45,162.560);
+            if(fault) {Assert::AreEqual(0.0,f.policy.Baseline()); continue;}
+            Assert::AreEqual(145.877,f.policy.Baseline(),0.002);
+            Assert::IsTrue(f.Step(162.560,true).action==AlphaCadenceAction::Drop && f.Recheck());
+        }
+    }
+
     TEST_METHOD(ShortDirectOutputAfterModeSwitchNeedsOneFreshPreparedRepeat) {
         for (int fault=0;fault<7;++fault) {
             Feed f; f.ctx.monitor=11; f.ctx.format=2; f.ctx.allowLearning=false;

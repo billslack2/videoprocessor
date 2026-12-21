@@ -98,6 +98,17 @@ private:
         } else if (b.gaps != a.gaps || intervals != sources || seconds > 3) return false;
         const double present = double(b.lastPresent - a.lastPresent) / s.frequency;
         const double change = s.totalMs - last.totalMs;
+        // An output stall may shift scanout by one or two whole refreshes
+        // while capture and submission both continue. Retain only the
+        // within-segment slope if all submitted sources were accounted for.
+        const double offset = (change - slope * seconds) * s.hz / 1000.0;
+        const double step = std::round(offset);
+        if (afterLoss && shown == sources && intervals < sources && seconds <= 3 &&
+            (std::abs(step)==1 || std::abs(step)==2) && std::abs(offset-step)<0.05 &&
+            std::abs(present*captureHz-double(sources))<0.20 &&
+            std::abs(seconds*s.hz-double(sources)-step)<0.20 &&
+            std::abs((seconds-change/1000.0)*captureHz-double(sources))<0.20)
+            return true;
         return std::abs(present - seconds) * s.hz < 1.0 &&
             std::abs(seconds * s.hz - double(sources)) < 0.20 &&
             std::abs((seconds - change / 1000.0) * captureHz - double(sources)) < 0.20 &&

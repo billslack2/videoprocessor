@@ -324,6 +324,25 @@ public:
                     return d;
                 }
             }
+            // A post-startup output interruption can also leave a full
+            // FIFO one edge late before a baseline was learned. Require
+            // fresh, uninterrupted paired evidence independent of the gap.
+            if (!ctx.allowLearning && !ctx.startupActive && !ctx.lateRefillSince &&
+                !natural && fresh && !locked && ctx.now>=quietUntil && c.gaps &&
+                monitor && format && f.mode==3 && i.queueDepth==reserve && f.reserve==reserve &&
+                f.phaseSince>0 && f.offTargetSince>c.cutoff && !f.heldAt &&
+                f.screen-(std::max)(streamAt,(std::max)(f.phaseSince,f.offTargetSince))>=3*s.frequency &&
+                f.Recent(ctx.now,s.frequency/2) && f.leadMs>=3.2*period && f.leadMs<=3.95*period &&
+                std::abs(f.callbackToDequeueMs/period-reserve)<0.125 && i.displayRateHz>59) {
+                const auto target=RefillPhase::Target(f.totalMs,f.callbackToScreenMs,
+                    f.callbackToDequeueMs,reserve,i.displayRateHz,ctx.expectedMs);
+                if (target.retry && std::abs(target.error-period)<=target.tolerance &&
+                    !RefillPhase::Outside(f.callbackToScreenMs-period,f.callbackToDequeueMs,reserve,i.displayRateHz)) {
+                    base=f.totalMs-period;
+                    learn=streak=0;
+                    return d;
+                }
+            }
             // A new output has no inherited latency target. A directly
             // proven short reserve can establish the adjacent normal edge
             // only after startup has finished. Spend no cut on this sample.
