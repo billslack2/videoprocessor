@@ -939,6 +939,7 @@ protected:
 	InputLocked m_cadenceInputLocked = InputLocked::UNKNOWN;
 	CadenceIntervalEstimate m_cadenceIntervalEstimate;
 	OsdDisplayRate m_osdDisplayRate;
+	OsdClockOffset m_osdClockOffset;
 	FullscreenFlipRecovery m_fullscreenFlipRecovery;
 	FullscreenEdgeWatch m_fullscreenEdgeWatch;
 	FullscreenEdgeWatch::Progress m_fullscreenEdgeProgress;
@@ -1084,6 +1085,7 @@ protected:
 	void ClearRendererCombo();
 	void UpdateStatsOverlay(bool resetCounters = false);
 	OsdCounters m_statsBaseline;
+	OsdOutputBaseline m_outputBaseline;
 	uint64_t m_lastDisplayCountLogTick = 0;
 	OutputBreakdown m_lastLoggedOutput{};
 	OsdPlaybackSession m_osdPlaybackSession;
@@ -1094,11 +1096,11 @@ protected:
 		int64_t cutoff = 0;
 		CadenceIntervalEstimate::Contract cadenceContract;
 		uint64_t modeTick = 0;
-		uint64_t clockTick = 0;
+        StatsData::TimingHistory timing;
 		uint32_t mode = 0;
-		uint64_t correctionDrops = 0;
-		uint64_t correctionRepeats = 0;
-		CString drift, correction;
+        StatsData::FrameHistory frame;
+        uint64_t generation=0, epoch=0, revision=0, viewport=0;
+        uintptr_t chain=0, monitor=0;
 	} m_lastOsdObservation;
 	SettledVideoDelay m_videoDelay;
 	void PublishSettledVideoDelay();

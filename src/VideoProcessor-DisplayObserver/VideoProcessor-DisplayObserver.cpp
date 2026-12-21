@@ -14,6 +14,9 @@
 #include <cstdlib>
 #include <cwchar>
 #include <memory>
+#if defined(VP_SCENE_CORRECTION)
+#include <mutex>
+#endif
 #include <string>
 #include <thread>
 #include <vector>
@@ -175,6 +178,75 @@ ULONG QueryLossCounters(PMTraceSession const& session, ULONG& eventsLost, ULONG&
     return status;
 }
 
+#if defined(VP_SCENE_CORRECTION)
+// Both operations can block inside ETW. Serialize them on one worker so the
+// pipe writer keeps draining presents even when a control request is slow.
+// Nothing is scheduled while a request is in flight. Never queue catch-up work.
+class SceneTraceControls
+{
+    std::mutex publication;
+    bool unread = false;
+    ULONG status = ERROR_NOT_READY, events = 0, buffers = 0;
+    ULONGLONG started = 0;
+
+public:
+    void Run(const PMTraceSession& session, HANDLE stop)
+    {
+        ULONGLONG nextQuery = 0, nextFlush = 0;
+        bool flush = true;
+        while (WaitForSingleObject(stop, 0) == WAIT_TIMEOUT)
+        {
+            const auto now = GetTickCount64();
+            if (now >= nextQuery)
+            {
+                ULONG lostEvents = 0, lostBuffers = 0;
+                const auto result = QueryLossCounters(session, lostEvents, lostBuffers);
+                nextQuery = GetTickCount64() + 1000;
+                // Counters are cumulative. Preserve an unread failure so a
+                // later successful query cannot hide a gap from the parent.
+                std::lock_guard<std::mutex> guard(publication);
+                if (!unread || status == ERROR_SUCCESS)
+                {
+                    started = now;
+                    status = result;
+                    events = lostEvents;
+                    buffers = lostBuffers;
+                    unread = true;
+                }
+                continue;
+            }
+            if (flush && now >= nextFlush)
+            {
+                QueryTraceProperties properties{};
+                properties.Wnode.BufferSize = static_cast<ULONG>(sizeof(properties));
+                properties.LoggerNameOffset = static_cast<ULONG>(offsetof(QueryTraceProperties, SessionName));
+                flush = ControlTraceW(session.mSessionHandle, nullptr,
+                    &properties, EVENT_TRACE_CONTROL_FLUSH) == ERROR_SUCCESS;
+                nextFlush = GetTickCount64() + 125;
+                continue;
+            }
+            const auto due = flush ? (std::min)(nextQuery, nextFlush) : nextQuery;
+            if (WaitForSingleObject(stop, static_cast<DWORD>(due - now)) != WAIT_TIMEOUT) break;
+        }
+    }
+
+    // A measurement is consumed exactly once. A delayed query or a blocked
+    // pipe must never turn cached success into another healthy heartbeat.
+    bool Take(ULONG& result, ULONG& lostEvents, ULONG& lostBuffers)
+    {
+        std::lock_guard<std::mutex> guard(publication);
+        if (!unread) return false;
+        unread = false;
+        result = status;
+        if (result == ERROR_SUCCESS && GetTickCount64() - started > 1000)
+            result = ERROR_NOT_READY;
+        lostEvents = events;
+        lostBuffers = buffers;
+        return true;
+    }
+};
+#endif
+
 void EmitStatus(HANDLE stopEvent, ULONG winError, int64_t eventsLost,
                 int64_t buffersLost, uint64_t completedRingOverflows)
 {
@@ -286,10 +358,16 @@ int wmain(int argc, wchar_t** argv)
         return 0;
     }
 
+#if defined(VP_SCENE_CORRECTION)
+    // The parent already requests Normal. Keep the same class for a
+    // standalone scene observer without writing diagnostics into its pipe.
+    SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
+#else
     if (!SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS))
     {
         std::fprintf(stderr, "could not lower observer process priority: %lu\n", GetLastError());
     }
+#endif
 
     HANDLE localStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (localStopEvent == nullptr)
@@ -402,10 +480,24 @@ int wmain(int argc, wchar_t** argv)
     auto stopAt = std::chrono::steady_clock::time_point::max();
     if (options.seconds != 0)
         stopAt = std::chrono::steady_clock::now() + std::chrono::seconds(options.seconds);
-    auto nextStatusAt = std::chrono::steady_clock::now();
 #if defined(VP_SCENE_CORRECTION)
-    auto nextDelivery = nextStatusAt;
-    bool requestDelivery = true;
+    SceneTraceControls controls;
+    std::thread controlThread;
+    try
+    {
+        controlThread = std::thread([&controls, &session, localStopEvent]() {
+            controls.Run(session, localStopEvent);
+        });
+    }
+    catch (...)
+    {
+        // No health source. Let the parent retry this session through
+        // its normal broken-pipe backoff and retire the trace below.
+        EmitLine(localStopEvent, "ERROR %lu\n", static_cast<ULONG>(ERROR_BROKEN_PIPE));
+        SetEvent(localStopEvent);
+    }
+#else
+    auto nextStatusAt = std::chrono::steady_clock::now();
 #endif
     ULONG queryStatus = ERROR_SUCCESS;
     ULONG eventsLost = 0;
@@ -421,36 +513,28 @@ int wmain(int argc, wchar_t** argv)
         if (now >= stopAt) break;
 
 #if defined(VP_SCENE_CORRECTION)
-        // Only deliver this observer's own buffered ETW events. The default
-        // trace timer can exceed the half-second age limit at a cut. Never
-        // call into the player, the graphics driver or a different tracing
-        // session. An unavailable request leaves ordinary monitoring intact.
-        if (requestDelivery && now >= nextDelivery)
-        {
-            QueryTraceProperties properties{};
-            properties.Wnode.BufferSize = static_cast<ULONG>(sizeof(properties));
-            properties.LoggerNameOffset = static_cast<ULONG>(offsetof(QueryTraceProperties, SessionName));
-            const ULONG result = ControlTraceW(session.mSessionHandle, nullptr,
-                &properties, EVENT_TRACE_CONTROL_FLUSH);
-            requestDelivery = result == ERROR_SUCCESS;
-            nextDelivery = std::chrono::steady_clock::now() + std::chrono::milliseconds(125);
-        }
-#endif
+        if (controls.Take(queryStatus, eventsLost, buffersLost))
+#else
         if (now >= nextStatusAt)
+#endif
         {
             // PresentData also queues OS process metadata. Never retain or
             // publish it: the parent already supplied the exact video PID.
             processes.clear();
             consumer.DequeueProcessEvents(processes);
             processes.clear();
+#if !defined(VP_SCENE_CORRECTION)
             queryStatus = QueryLossCounters(session, eventsLost, buffersLost);
+#endif
             const auto overflow = consumer.mCompletedPresentRingOverflowCount.load(
                 std::memory_order_relaxed);
             EmitStatus(localStopEvent, queryStatus,
                 queryStatus == ERROR_SUCCESS ? static_cast<int64_t>(eventsLost) : int64_t(-1),
                 queryStatus == ERROR_SUCCESS ? static_cast<int64_t>(buffersLost) : int64_t(-1),
                 overflow);
+#if !defined(VP_SCENE_CORRECTION)
             nextStatusAt = now + std::chrono::seconds(1);
+#endif
         }
 
         DWORD waitMilliseconds = 20;
@@ -483,6 +567,11 @@ int wmain(int argc, wchar_t** argv)
         }
     }
 
+#if defined(VP_SCENE_CORRECTION)
+    // No query or flush may race Stop or outlive its session.
+    SetEvent(localStopEvent);
+    if (controlThread.joinable()) controlThread.join();
+#endif
     // Stop only the session handle this helper successfully created.
     session.Stop();
     if (consumerThread.joinable()) consumerThread.join();

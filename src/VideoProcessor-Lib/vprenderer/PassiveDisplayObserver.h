@@ -1,6 +1,7 @@
 #pragma once
 #include "PassiveDisplayStatistics.h"
 #include <memory>
+namespace PassiveDisplayStatistics { struct PhaseWindow; }
 
 // All process creation, pipe I/O, event correlation and publication is performed
 // by a background worker. The render thread only copies a bounded intent.
@@ -17,7 +18,8 @@ public:
     void SetPreviewSuspended(bool suspended) noexcept;
     DisplayCountersV2 Snapshot(bool reset, PresentationHeadroomV4* headroom = nullptr) const;
     PassiveDisplayStatistics::DisplayDelay LatestDelay() const;
-    bool TrySample(PassiveDisplayStatistics::DisplayDelay&, DisplayCountersV1&, int64_t&) const;
+    bool TrySample(PassiveDisplayStatistics::DisplayDelay&, DisplayCountersV1&, int64_t&,
+        PassiveDisplayStatistics::PhaseWindow* window=nullptr, const char** failure=nullptr) const;
 private:
     struct State;
     std::unique_ptr<State> state;

@@ -8,6 +8,8 @@
 #include <numeric>
 #include <vprenderer/DisplayQueueWait.h>
 #include <vprenderer/PassiveDisplayStatistics.h>
+#include <vprenderer/DisplayIncidentHistory.h>
+#include <vprenderer/PhaseForecast.h>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 namespace Tests
@@ -107,7 +109,7 @@ public:
             const auto rows = StatsOverlayWindow::BuildStatsRows(stats);
             Assert::AreEqual(L"Fullscreen / EPSON PJ", Find(rows,L"Surface:").value.c_str());
             Assert::AreEqual(L"3840 x 2160 -> 3840x2160", Find(rows,L"Resolution:").value.c_str());
-            Assert::AreEqual(L"Measuring trend", Find(rows,L"Clock drift:").value.c_str());
+            Assert::AreEqual(L"Measuring", Find(rows,L"Clock drift:").value.c_str());
             Assert::IsTrue(scaled == std::any_of(rows.begin(), rows.end(), [](const auto& r) {
                 return r.value == L"[GPU-scaled from 2560x1440]";
             }));
@@ -189,48 +191,105 @@ public:
     {
         using Phase = OsdPlaybackSession::Phase;
         OsdPlaybackSession session;
-        Assert::IsFalse(session.Update(100, false, false, 0, false));
-        Assert::IsFalse(session.Update(9000, true, false, 1, false));
+        Assert::IsFalse(session.Update(100, false, false, 0));
+        Assert::IsFalse(session.Update(9000, true, false, 1));
         Assert::IsTrue(session.CurrentPhase() == Phase::WaitingForVideo);
-        Assert::IsFalse(session.Update(10000, true, true, 1, false));
+        Assert::IsFalse(session.Update(10000, true, true, 1));
         Assert::IsTrue(session.CurrentPhase() == Phase::WarmingUp);
-        Assert::IsFalse(session.Update(14999, true, true, 1, true));
-        Assert::IsTrue(session.Update(15000, true, true, 1, false));
+        Assert::IsFalse(session.Update(14999, true, true, 1));
+        Assert::IsTrue(session.Update(15000, true, true, 1));
         Assert::IsTrue(session.CurrentPhase() == Phase::Counting);
         Assert::AreEqual(uint64_t(0), session.ElapsedSeconds(15000));
         // A renderer hiccup with continuous capture must remain part of the session.
-        Assert::IsFalse(session.Update(18000, true, false, 1, false));
+        Assert::IsFalse(session.Update(18000, true, false, 1));
         Assert::AreEqual(uint64_t(3), session.ElapsedSeconds(18000));
-        Assert::IsTrue(session.Update(18100, true, true, 1, true));
-        Assert::AreEqual(uint64_t(0), session.ElapsedSeconds(18100));
+        Assert::IsFalse(session.Update(18100, true, true, 1));
+        Assert::AreEqual(uint64_t(3), session.ElapsedSeconds(18100));
         // Loss and relock between UI ticks, with identical input format.
-        Assert::IsFalse(session.Update(20000, true, true, 2, false));
+        Assert::IsFalse(session.Update(20000, true, true, 2));
         Assert::IsTrue(session.CurrentPhase() == Phase::WarmingUp);
         // Losing the signal during warm-up starts the entire wait again.
-        Assert::IsFalse(session.Update(24500, false, false, 2, false));
+        Assert::IsFalse(session.Update(24500, false, false, 2));
         Assert::IsTrue(session.CurrentPhase() == Phase::WaitingForVideo);
-        Assert::IsFalse(session.Update(31000, true, true, 3, false));
-        Assert::IsFalse(session.Update(35999, true, true, 3, false));
-        Assert::IsTrue(session.Update(36000, true, true, 3, false));
+        Assert::IsFalse(session.Update(31000, true, true, 3));
+        Assert::IsFalse(session.Update(35999, true, true, 3));
+        Assert::IsTrue(session.Update(36000, true, true, 3));
         session.Restart();
-        Assert::IsFalse(session.Update(40000, true, true, 3, false));
+        Assert::IsFalse(session.Update(40000, true, true, 3));
         Assert::IsTrue(session.CurrentPhase() == Phase::WarmingUp);
+    }
+
+    TEST_METHOD(ManualResetRestartsElapsedWithoutObserverOrWarmupReset)
+    {
+        OsdPlaybackSession session;
+        Assert::IsFalse(session.Update(1000,true,true,1));
+        session.ResetElapsed(5999);
+        Assert::IsTrue(session.Update(6000,true,true,1));
+        Assert::AreEqual(uint64_t(900),session.ElapsedSeconds(906250));
+        for(uint64_t tick : {906250ULL,908775ULL}) {
+            Assert::IsFalse(session.Update(tick,true,true,1));
+            session.ResetElapsed(tick);
+            Assert::IsTrue(session.CurrentPhase()==OsdPlaybackSession::Phase::Counting);
+            Assert::AreEqual(uint64_t(0),session.ElapsedSeconds(tick+999));
+            Assert::IsFalse(session.Update(tick+1000,true,true,1));
+            Assert::AreEqual(uint64_t(1),session.ElapsedSeconds(tick+1000));
+        }
+        Assert::IsFalse(session.Update(910000,true,true,2));
+        Assert::IsTrue(session.CurrentPhase()==OsdPlaybackSession::Phase::WarmingUp);
+        Assert::IsTrue(session.Update(915000,true,true,2));
+    }
+
+    TEST_METHOD(OutputBaselineZerosOnlyOutcomesAndPreservesClockObservation)
+    {
+        OsdOutputBaseline baseline;
+        auto raw=Example(true);
+        raw.rendererCapturedFrames=54000; raw.capturedDroppedFrames=7;
+        raw.queueDroppedFrames=5; raw.repeatPresents=4;
+        raw.sceneDetectCorrectionDrops=2; raw.sceneDetectCorrectionRepeats=3;
+        raw.overflowDrops=2; raw.recoveryDrops=3; raw.longSubmissions=9;
+        raw.sceneDetectDetected=51; raw.playbackSeconds=900;
+        raw.headroom.frameSamples=300;
+        auto& d=raw.displayCounters;
+        d.cutoff=123; d.displayed=53990; d.intervals=53988; d.gaps=1;
+        d.discarded=2; d.held=1; d.repeated=4; d.dxgiHeld=2;
+        d.hasPlannedRepeats=true; d.plannedRepeats=3; d.fresh=true;
+        auto shown=raw;
+        baseline.Apply(shown,shown.displayCounters,true);
+        auto zero=shown.OutputFrames();
+        Assert::IsTrue(!zero.dropped && !zero.repeated && !shown.overflowDrops && !shown.recoveryDrops);
+        Assert::IsTrue(shown.playbackSeconds==900 && shown.rendererCapturedFrames==54000 &&
+            shown.capturedDroppedFrames==7 && shown.longSubmissions==9 && shown.sceneDetectDetected==51 &&
+            shown.headroom.frameSamples==300 && shown.displayCounters.cutoff==123 &&
+            shown.displayCounters.gaps==1 && shown.displayCounters.intervals==53988);
+        raw.queueDroppedFrames+=2; ++raw.sceneDetectCorrectionDrops;
+        ++d.discarded; ++d.held; ++d.repeated; ++d.plannedRepeats;
+        shown=raw;
+        baseline.Apply(shown,shown.displayCounters,false);
+        const auto split=shown.OutputByCause();
+        Assert::IsTrue(split.plannedDrops==1 && split.unplannedDrops==2 &&
+            split.plannedRepeats==1 && split.unplannedRepeats==1);
+        shown=raw;
+        baseline.Apply(shown,shown.displayCounters,true);
+        Assert::IsTrue(!shown.OutputFrames().dropped && !shown.OutputFrames().repeated);
+        raw.queueDroppedFrames=1; raw.repeatPresents=0; d={}; d.cutoff=456; d.dxgiHeld=1;
+        baseline.Apply(raw,d,false);
+        Assert::IsTrue(raw.OutputFrames().dropped==1 && raw.OutputFrames().repeated==1);
     }
 
     TEST_METHOD(PlaybackWarmupStartsAtFinalRevealAfterDelayedOutputReset)
     {
         OsdPlaybackSession session;
-        Assert::IsFalse(session.Update(1000,true,true,4,false,true));
-        Assert::IsFalse(session.Update(7000,true,true,4,false,true));
-        Assert::IsFalse(session.Update(8000,true,true,4,false,false));
-        Assert::IsTrue(session.Update(13000,true,true,4,false,false));
-        Assert::IsFalse(session.Update(14000,true,true,4,false,true));
+        Assert::IsFalse(session.Update(1000,true,true,4,true));
+        Assert::IsFalse(session.Update(7000,true,true,4,true));
+        Assert::IsFalse(session.Update(8000,true,true,4,false));
+        Assert::IsTrue(session.Update(13000,true,true,4,false));
+        Assert::IsFalse(session.Update(14000,true,true,4,true));
         Assert::AreEqual(uint64_t(1),session.ElapsedSeconds(14000));
         session.Restart();
-        Assert::IsFalse(session.Update(15000,true,true,4,false,true));
-        Assert::IsFalse(session.Update(17000,true,true,4,false,false));
-        Assert::IsFalse(session.Update(21999,true,true,4,false,false));
-        Assert::IsTrue(session.Update(22000,true,true,4,false,false));
+        Assert::IsFalse(session.Update(15000,true,true,4,true));
+        Assert::IsFalse(session.Update(17000,true,true,4,false));
+        Assert::IsFalse(session.Update(21999,true,true,4,false));
+        Assert::IsTrue(session.Update(22000,true,true,4,false));
     }
 
     TEST_METHOD(PlaybackStatsHiddenAtWarmupBoundaryExcludeOnlyEarlierEvents)
@@ -239,12 +298,12 @@ public:
         OsdCounters baseline;
         auto raw = Example(true);
         raw.capturedDroppedFrames = 3;
-        Assert::IsFalse(session.Update(1000, true, true, 1, false));
+        Assert::IsFalse(session.Update(1000, true, true, 1));
         raw.queueDroppedFrames = 8;
-        Assert::IsTrue(session.Update(6000, true, true, 1, false));
+        Assert::IsTrue(session.Update(6000, true, true, 1));
         baseline = raw;
         raw.queueDroppedFrames += 2;
-        Assert::IsFalse(session.Update(16000, true, true, 1, false));
+        Assert::IsFalse(session.Update(16000, true, true, 1));
         auto shown = raw;
         shown.Subtract(baseline);
         Assert::AreEqual(uint64_t(2), shown.queueDroppedFrames);
@@ -355,6 +414,271 @@ public:
         return e;
     }
 
+    using Predictor=PassiveDisplayStatistics::PhaseForecast;
+    using Kind=Predictor::Kind;
+    struct PhaseRun {
+        Predictor predictor;
+        DisplayCountersV2 counts{};
+        uint64_t source=100;
+        int64_t screen=2000000, capture=1850000;
+        int delta=-3; // 50 Hz output, input period 20.003 ms
+        Predictor::Report Push(int advance=1,int cycles=1,bool planned=false,
+            int lag=200000,int fault=0) {
+            auto prior=source;
+            source+=advance;
+            screen+=cycles*20000;
+            capture+=advance*(20000-delta);
+            auto i=Frame(screen-40000);
+            i.source=source; i.hz=50; i.trackSources=true;
+            i.capture=capture; i.repeat=advance==0;
+            i.plannedRepeat=planned && i.repeat;
+            i.timing.plannedDrop=planned && advance==2 ? prior+1 : 0;
+            i.timing.referenceMs=150;
+            i.clock={1,i.start-50,1000000,i.start-50,i.start-50};
+            auto e=Present(i.start,screen);
+            e.mode=3; e.packetEnd=i.start+1000;
+            auto delay=PassiveDisplayStatistics::MeasureDelay(i,screen,1000000,3);
+            if(fault==1) ++counts.gaps;
+            if(fault==2) ++i.outputEpoch;
+            if(fault==3) e.disposition=2;
+            if(fault==4) ++counts.cutoff;
+            if(fault==5) i.timing.referenceMs+=1;
+            if(fault==6) e.mode=5;
+            if(fault==7) i.trackSources=false;
+            if(fault==8) delay={};
+            if(fault==9) prior=0;
+            if(fault==10) {
+                delay.uncertainPhase=true;
+                delay.totalMs+=delta>0 ? 1.5 : -1.5;
+            }
+            return predictor.Observe(i,e,1000000,counts,cycles,prior,delay,screen+lag);
+        }
+        Predictor::Report Start() {
+            for(int n=0;n<1050;++n) {
+                const auto r=Push();
+                if (r.kind!=Kind::None) return r;
+            }
+            return {};
+        }
+    };
+
+    TEST_METHOD(DisplacedScreenTickCannotEstablishForecastCrossing)
+    {
+        for (int sign : {-1,1}) {
+            PhaseRun run;
+            run.delta=sign*3;
+            const auto f=run.Start();
+            Assert::IsTrue(f.id && f.entry>run.screen);
+            while (run.screen<f.entry-2000000) run.Push();
+            Assert::IsTrue(run.Push(1,1,false,200000,10).kind==Kind::None);
+            run.Push();
+            const auto result=run.Push(sign>0 ? 2 : 0,1,true);
+            Assert::IsTrue(result.id==f.id && result.kind==Kind::Outcome && !result.entered);
+        }
+    }
+
+    TEST_METHOD(PhaseWindowPublicationRequiresTheExactFreshMatchedScreenAndCutoff)
+    {
+        for(int sign : {-1,1}) {
+            PhaseRun run;
+            run.delta=sign*3;
+            const auto f=run.Start();
+            Assert::IsTrue(f.entry>f.half && f.entry<f.gate);
+            while(run.screen<f.entry+100000) run.Push();
+            PassiveDisplayStatistics::DisplayDelay d{};
+            d.screen=run.screen; d.source=run.source; d.chain=123;
+            d.generation=1; d.epoch=2; d.mode=3;
+            d.progress.tracked=d.progress.paired=true;
+            auto c=run.counts;
+            c.fresh=true;
+            const auto w=run.predictor.Window(d,c,1000000);
+            Assert::IsTrue(w.id==f.id && w.screen==run.screen && w.entry==f.entry &&
+                std::abs(w.projectedFrames-sign*0.526)<0.001);
+            ++c.gaps;
+            Assert::IsTrue(!run.predictor.Window(d,c,1000000).id);
+            --c.gaps;
+            ++c.cutoff;
+            Assert::IsTrue(!run.predictor.Window(d,c,1000000).id);
+            --c.cutoff;
+            ++d.screen;
+            Assert::IsTrue(!run.predictor.Window(d,c,1000000).id);
+            --d.screen;
+            const auto r=run.Push(1,2);
+            Assert::IsTrue(r.entered>=f.entry && r.entered-f.entry<20001);
+            Assert::IsTrue(!run.predictor.Window(d,c,1000000).id);
+        }
+    }
+
+    TEST_METHOD(PhaseForecastPinsBothDirectionsAndScoresTheFirstActualStep)
+    {
+        for(int sign : {-1,1}) {
+            PhaseRun run;
+            run.delta=sign*3;
+            auto f=run.Start();
+            Assert::IsTrue(f.kind==Kind::Forecast && f.direction==sign &&
+                f.issued>f.id && f.half>f.issued && f.gate>f.half);
+            Assert::IsTrue(std::abs(f.slope-sign*0.15)<0.0001 &&
+                std::abs(f.half-68666667)<100 && std::abs(f.gate-88666667)<100);
+            while(run.screen<90000000) Assert::IsTrue(run.Push().kind==Kind::None);
+            auto result=run.Push(sign+1,1,true);
+            Assert::IsTrue(result.kind==Kind::Outcome && result.planned &&
+                result.id==f.id && result.observed==sign && result.gate==f.gate &&
+                result.crossed>=result.gate && result.crossed-result.gate<20001);
+            auto another=run.Push(1,2);
+            Assert::IsTrue(another.kind==Kind::Outcome && !another.id && !another.planned);
+        }
+    }
+    TEST_METHOD(PhaseForecastCountsHoldsWrongDirectionsCompoundAndExpiredPredictions)
+    {
+        for(int n=0;n<4;++n) {
+            PhaseRun run;
+            auto f=run.Start();
+            Assert::IsTrue(f.kind==Kind::Forecast);
+            if(n==3) {
+                Predictor::Report r;
+                while(run.screen<=f.gate+60000000) r=run.Push();
+                Assert::IsTrue(r.kind==Kind::Expired && r.id==f.id);
+                continue;
+            }
+            for(int k=0;k<50;++k) run.Push();
+            auto r=n==0 ? run.Push(1,2) : n==1 ? run.Push(2) : run.Push(3,2);
+            Assert::IsTrue(r.kind==Kind::Outcome && r.id==f.id && !r.planned &&
+                r.observed==(n==0 ? -1 : n==1 ? 1 : 0));
+        }
+    }
+    TEST_METHOD(PhaseForecastRejectsCoverageLossClockChangesAndRetrospectiveMatches)
+    {
+        for(int fault=0;fault<=9;++fault) {
+            PhaseRun run;
+            const auto f=run.Start();
+            const auto r=fault ? run.Push(1,1,false,200000,fault) : run.Push(1,2);
+            Assert::IsTrue(r.kind==Kind::Cancel && r.id && r.id==f.id);
+            Assert::IsTrue(!run.Push(1,2).id);
+        }
+        PhaseRun equal;
+        equal.delta=0;
+        Assert::IsTrue(equal.Start().kind==Kind::None);
+        PhaseRun delayed;
+        for(int n=0;n<1200;++n)
+            Assert::IsTrue(delayed.Push(1,1,false,2000000).kind==Kind::None);
+    }
+
+    using History=PassiveDisplayStatistics::DisplayIncidentHistory;
+    struct CapturedIncident final : History::Sink {
+        History::Incident trigger{};
+        std::array<History::Frame,11> window{};
+        int rows=0, reports=0;
+        void Write(const History::Incident& event,const History::Frame& row,int relative) noexcept override {
+            if (relative>=-6 && relative<=4) window[relative+6]=row;
+            if (!relative) { trigger=event; ++reports; }
+            ++rows;
+        }
+    };
+
+    TEST_METHOD(DisplayIncidentDelayedBatchPreservesActualFramesAndIgnoresPlannedSteps)
+    {
+        CapturedIncident captured;
+        History history(captured);
+        Meter m;
+        m.Listen(&history);
+        int64_t at=1000000;
+        uint64_t source=100;
+        std::vector<PassiveDisplayProtocol::Message> events;
+        for(int n=0;n<160;++n) {
+            at+=n==126 ? 33366 : 16683;
+            auto i=Frame(at-40000);
+            i.trackSources=true; i.hz=59.941;
+            i.repeat=i.plannedRepeat=n==33;
+            if (!i.repeat) ++source;
+            if (n==52) i.timing.plannedDrop=source++;
+            i.source=source;
+            i.timing.depth=6; i.timing.presentId=n+1;
+            i.timing.referenceMs=149.133;
+            i.clock={1,i.start-20,1000000,i.start-20,i.start-20}; i.capture=at-148000;
+            auto e=Present(i.start,at);
+            e.mode=3; e.packetEnd=i.end+1000;
+            Assert::IsTrue(m.SubmitIntent(i));
+            events.push_back(e);
+        }
+        m.Drain(1000000);
+        // More than two seconds of delayed, out-of-order ETW evidence.
+        for(auto it=events.rbegin();it!=events.rend();++it) m.ObserveEvent(*it);
+        m.Drain(1000000);
+        Assert::IsTrue(captured.rows==11 && captured.reports==1);
+        const auto& incident=captured.trigger;
+        Assert::IsTrue(incident.source==227 && incident.priorSource==226 &&
+            incident.held==1 && !incident.skipped && !incident.reused && !incident.discarded);
+        for(int n=0;n<11;++n) {
+            const auto& f=captured.window[n];
+            Assert::IsTrue(f.intent.source==221+n && f.intent.timing.presentId==121+n &&
+                f.intent.timing.depth==6 && f.intent.timing.referenceMs==149.133 &&
+                f.packet==f.intent.end+1000 && f.mode==3 && f.priorMode==3);
+        }
+        Assert::IsTrue(captured.window[6].cycles==2 && captured.window[6].totalMs>0);
+        const auto totals=m.Snapshot();
+        Assert::IsTrue(totals.held==1 && totals.repeated==1 && totals.plannedRepeats==1 && !totals.gaps);
+    }
+
+    TEST_METHOD(DisplayIncidentSeparatesGapsDiscardsUnexpectedReuseAndThrottle)
+    {
+        for (int fault=0;fault<5;++fault) {
+            CapturedIncident out;
+            History history(out);
+            Meter m;
+            m.Listen(&history);
+            int64_t at=1000000;
+            auto push=[&](uint64_t source, bool repeat=false, bool discard=false, unsigned mode=3) {
+                at+=16683;
+                auto i=Frame(at-40000);
+                i.hz=59.941; i.trackSources=true; i.source=source; i.repeat=repeat;
+                auto e=Present(i.start,discard ? 0 : at);
+                e.mode=mode;
+                m.SubmitIntent(i); m.ObserveEvent(e); m.Drain(1000000);
+            };
+            push(10); push(11);
+            if (fault==0) { m.ReportGap(); push(15); Assert::IsTrue(!out.rows); continue; }
+            if (fault==1) { push(13); Assert::IsTrue(out.trigger.skipped==1); }
+            if (fault==2) { push(11,true); Assert::IsTrue(out.trigger.reused); }
+            if (fault==3) { push(12,false,true); Assert::IsTrue(out.trigger.discarded); }
+            if (fault==4) { push(14,false,false,4); Assert::IsTrue(!out.rows); continue; }
+            push(14,false,true);
+            Assert::IsTrue(out.reports==1);
+            m.ReportGap();
+            at+=6000000;
+            push(50); push(52);
+            Assert::IsTrue(out.reports==2 && out.trigger.suppressed==1 &&
+                out.trigger.gaps==1 && out.trigger.priorSource==50);
+        }
+    }
+
+    TEST_METHOD(ScanoutProgressPreservesCombinedEventsAndRejectsObserverGaps)
+    {
+        Meter m;
+        int64_t at=1000000;
+        auto push=[&](uint64_t src,int refresh,bool repeat=false) {
+            at+=16683*refresh;
+            auto i=Frame(at-40000);
+            i.hz=59.941; i.trackSources=true; i.source=src;
+            i.clock={1,i.start-20,1000000,i.start-20,i.start-20};
+            i.capture=at-148000;
+            i.repeat=i.plannedRepeat=repeat;
+            auto e=Present(i.start,at); e.mode=3;
+            m.SubmitIntent(i); m.ObserveEvent(e); m.Drain(1000000);
+        };
+        push(10,1); push(11,1); push(13,1); push(14,1);
+        auto p=m.LatestDelay().progress;
+        Assert::IsTrue(p.serial==1 && p.skipped==1 && p.Matches(-1,12));
+        push(14,1,true); push(15,1);
+        p=m.LatestDelay().progress;
+        Assert::IsTrue(p.serial==2 && p.reused==1 && p.Matches(1,14));
+        push(17,2);
+        p=m.LatestDelay().progress;
+        Assert::IsTrue(p.serial==3 && p.held==1 && p.skipped==2 && !p.Matches(-1,16));
+        m.ReportGap(); push(22,1); push(23,1);
+        p=m.LatestDelay().progress;
+        Assert::IsTrue(p.serial==3 && p.skipped==2);
+    }
+
     TEST_METHOD(ScreenClockProtocolDistinguishesZeroFromUnavailable)
     {
         using namespace PassiveDisplayProtocol;
@@ -390,6 +714,95 @@ public:
             meter.Drain(1000000);
         }
     };
+
+    struct DirectRun {
+        Meter meter;
+        int64_t at=1000000, submit=900000;
+        uint64_t source=0;
+        DirectRun() {
+            meter.RequestReset(1);
+            for (int n=0; n<8; ++n) Step(16681);
+        }
+        void Step(int64_t us, int change=0) {
+            at+=us; submit+=16681;
+            auto i=Frame(submit);
+            i.source=++source;
+            i.screenSourceId=2; i.requireSource=i.trackSources=true;
+            i.clock={1,submit-20,1000000,submit-20,submit-20}; i.capture=submit-50000;
+            auto e=Present(submit,at);
+            e.mode=3; e.screenSourceId=2;
+            switch (change) {
+            case 1: e.screenSourceId=1; break;
+            case 2: ++i.source; break;
+            case 3: i.repeat=i.plannedRepeat=true; --i.source; break;
+            case 4: e.disposition=2; e.screen=0; break;
+            case 5: ++i.outputEpoch; break;
+            case 6: ++i.viewport; break;
+            case 7: e.mode=4; break;
+            case 8: i.hz=60.5; break;
+            case 9: e.flags=1; break;
+            case 10: i.trackSources=false; break;
+            case 11: ++i.revision; break;
+            case 12: i.requireSource=false; break;
+            case 13: ++i.generation; break;
+            }
+            Assert::IsTrue(meter.SubmitIntent(i));
+            if (change!=14) meter.ObserveEvent(e);
+            meter.Drain(1000000);
+        }
+    };
+
+    TEST_METHOD(ScreenClockConfirmsOnlyCompensatingDirectPairsAndKeepsMeasuredTime)
+    {
+        for (int first : {17848,18015,15927}) {
+            DirectRun r;
+            const auto initial=r.meter.Snapshot();
+            const auto since=r.meter.LatestDelay().phaseSince;
+            Assert::IsTrue(since>0);
+            r.Step(first);
+            Assert::IsTrue(!r.meter.LatestDelay().screen && !r.meter.RejectedClock().count);
+            r.Step(33361-first);
+            const auto after=r.meter.Snapshot();
+            const auto d=r.meter.LatestDelay();
+            Assert::IsTrue(after.displayed==initial.displayed+2 && after.intervals==initial.intervals+2);
+            Assert::IsTrue(!after.held && !after.gaps && !r.meter.RejectedClock().count);
+            Assert::IsTrue(r.meter.RecoveredClock().count==1 && d.phaseSince==since &&
+                d.screen==r.at && d.source==r.source && d.progress.paired && !d.progress.serial);
+            r.Step(33300);
+            Assert::IsTrue(r.meter.Snapshot().held==1 && r.meter.LatestDelay().progress.held==1);
+        }
+    }
+    TEST_METHOD(ScreenClockCannotBridgeAnAmbiguousOrInterruptedSpan)
+    {
+        for (int change=1; change<=14; ++change) {
+            DirectRun r;
+            r.Step(18015);
+            r.Step(15346,change);
+            if (change==14) for (int n=0; n<18; ++n) r.Step(16681);
+            Assert::IsTrue(!r.meter.RecoveredClock().count && r.meter.RejectedClock().count>0);
+            if (change==4) Assert::IsTrue(r.meter.Snapshot().discarded==1);
+            if (change==3) Assert::IsTrue(r.meter.Snapshot().plannedRepeats==1);
+        }
+        for (int second : {18015,16681,16100,14600,33361,0}) {
+            DirectRun r;
+            r.Step(18015); r.Step(second);
+            Assert::IsTrue(!r.meter.RecoveredClock().count && r.meter.Snapshot().gaps>0);
+        }
+    }
+    TEST_METHOD(ScreenClockDoesNotRepairAlternationLossOrReset)
+    {
+        for (int mode=0; mode<4; ++mode) {
+            DirectRun r;
+            r.Step(mode==3 ? 19000 : 18015);
+            if (mode==0) { r.Step(15346); r.Step(18015); }
+            if (mode==1) r.meter.ReportGap();
+            if (mode==2) r.meter.RequestReset(r.submit+10);
+            r.Step(mode==3 ? 14361 : 15346);
+            Assert::IsTrue(r.meter.RecoveredClock().count==(mode==0 ? 1u : 0u));
+            Assert::IsTrue(!r.meter.LatestDelay().screen);
+            if (mode!=2) Assert::IsTrue(r.meter.Snapshot().gaps>0);
+        }
+    }
 
     TEST_METHOD(ScreenClockRejectsForeignEventsEvenAtIdenticalRates)
     {
@@ -770,6 +1183,57 @@ public:
         Assert::IsTrue(m.Headroom().frameSamples==0);
     }
 
+    TEST_METHOD(FrameHistoryMarksMissingAndPartialSamplesWithoutChangingLiveCounters)
+    {
+        auto s=Example(true);
+        StatsData::FrameHistory saved;
+        s.displayCounters.fresh=true;
+        s.displayCounters.cutoff=10;
+        s.displayCounters.lastPresent=600;
+        s.headroom.frameSamples=300;
+        s.headroom.average.usedMs=8.185;
+        s.headroom.peak.usedMs=9.558;
+        s.UpdateFrameHistory(saved,1000,59.941);
+        Assert::IsTrue(saved.tick==1000 && s.frameHistoryText.IsEmpty());
+        s.UpdateFrameHistory(saved,2000,59.941);
+        Assert::IsTrue(saved.tick==1000); // redraw cannot renew a measurement
+        s.displayCounters.fresh=false;
+        s.displayCounters.error=WAIT_TIMEOUT;
+        s.headroom={};
+        s.UpdateFrameHistory(saved,13000,0);
+        Assert::IsTrue(s.frameHistoryText.Find(L"12 s ago")==0 && s.frameHistoryText.Find(L"9.56 ms")>0);
+        Assert::IsTrue(!s.headroom.frameSamples && !s.displayCounters.fresh && s.displayCounters.error==WAIT_TIMEOUT);
+        Graphics g;
+        const auto rows=StatsOverlayLayout::Arrange(g.dc,StatsOverlayWindow::BuildStatsRows(s));
+        Assert::IsTrue(Find(rows,L"Frame (5s):").value==s.frameHistoryText.GetString());
+        const int width=StatsOverlayLayout::Width-StatsOverlayLayout::Padding-StatsOverlayLayout::ValueX(g.dc);
+        const auto& value=Find(rows,L"Frame (5s):").value;
+        Assert::IsTrue(StatsOverlayLayout::FitText(g.dc,value,width)==value);
+        s.displayCounters.fresh=true;
+        s.displayCounters.error=0;
+        s.displayCounters.lastPresent=1200;
+        s.headroom.frameSamples=4;
+        s.UpdateFrameHistory(saved,14000,59.941);
+        Assert::IsTrue(s.frameHistoryText.Find(L"13 s ago")==0 && saved.present==600);
+        s.UpdateFrameHistory(saved,17000,59.941);
+        Assert::IsTrue(s.frameHistoryText.Find(L"Partial")==0);
+        s.headroom.frameSamples=300;
+        s.headroom.peak.usedMs=4.25;
+        s.UpdateFrameHistory(saved,18000,59.941);
+        Assert::IsTrue(saved.peak==4.25 && s.frameHistoryText.IsEmpty());
+        s.headroom={};
+        auto prior=saved;
+        ++s.displayCounters.cutoff;
+        s.UpdateFrameHistory(prior,18500,59.941);
+        Assert::IsTrue(!prior.present && s.frameHistoryText.IsEmpty());
+        --s.displayCounters.cutoff;
+        s.UpdateFrameHistory(saved,19000,24);
+        Assert::IsTrue(!saved.present && s.frameHistoryText.IsEmpty());
+        s.displayCounters.cutoff=0;
+        s.UpdateFrameHistory(saved,20000,0);
+        Assert::IsTrue(!saved.present && s.frameHistoryText.IsEmpty());
+    }
+
     TEST_METHOD(FrameKeepsFiveSecondCompletionAndMaxWithoutSubmitOrHeadroomRows)
     {
         auto s=Example(true);
@@ -1028,6 +1492,34 @@ public:
             const auto d=meter.LatestDelay();
             Assert::IsTrue(d.needsReprime == (kind==0 || kind==1 || kind==9));
             Assert::IsTrue(d.stableSince && (d.screen-d.stableSince>=1000000)==(kind!=10));
+        }
+    }
+
+    TEST_METHOD(OutputChangeShortLeadRequiresPairedFullFifoAndDirectProgress)
+    {
+        for (int fault=0;fault<=7;++fault) {
+            Meter meter;
+            for (int n=0;n<220;++n) {
+                const int64_t screen=1000000+n*16683;
+                auto i=Frame(screen-22637);
+                i.hz=59.941; i.source=69791+n; i.settledReserve=6;
+                i.clock={1,i.start-20,1000000,i.start-20,i.start-20};
+                i.capture=screen-129007; i.callback=screen-125007; i.dequeue=i.callback+100350;
+                auto e=Present(i.start,screen); e.mode=3;
+                switch(fault) {
+                case 1: i.callback=0; break;
+                case 2: i.dequeue-=16683; break;
+                case 3: i.capture-=16683; break;
+                case 4: i.settledReserve=0; break;
+                case 5: e.mode=4; break;
+                case 6: if(n==217) ++i.revision; break;
+                case 7: i.repeat=true; break;
+                }
+                meter.SubmitIntent(i); meter.ObserveEvent(e); meter.Drain(1000000);
+            }
+            const auto f=meter.LatestDelay();
+            Assert::IsTrue((f.earlyReserve==6 && f.earlySince>0 &&
+                f.screen-f.earlySince>=3000000)==(fault==0));
         }
     }
 
@@ -1845,7 +2337,7 @@ public:
             VerifyNative(s);
         }
     }
-    TEST_METHOD(EpsonTimingFitsFiveNativeLinesAndUsesTheObservedDelayPair)
+    TEST_METHOD(EpsonTimingFitsNativeLinesAndUsesTheObservedDelayPair)
     {
         auto s = Example(true);
         s.sceneDetectMode=L"Correction";
@@ -1864,7 +2356,7 @@ public:
         const int available=StatsOverlayLayout::Width-StatsOverlayLayout::Padding-StatsOverlayLayout::ValueX(g.dc);
         const auto* first=&Find(layout,L"Presentation:");
         const auto* end=&Find(layout,L"Stats elapsed:");
-        Assert::IsTrue(end-first==5);
+        Assert::IsTrue(end-first==7);
         for (auto* row=first;row!=end;++row) {
             Assert::IsFalse(row->wrap);
             Assert::IsTrue(StatsOverlayLayout::FitText(g.dc,row->value,available)==row->value);
@@ -1872,8 +2364,13 @@ public:
         Assert::IsTrue(first[0].value==L"Independent Flip    Queue 3/8");
         Assert::IsTrue(first[1].value==L"264 ms   Renderer 138 ms   Present 126 ms");
         Assert::IsTrue(first[2].value==L"avg 8.78 ms (21%)   max 9.28 ms (22%)");
-        Assert::IsTrue(first[3].value==L"+0.81 ms   +2.6 ms/h   ~16h per frame");
-        Assert::IsTrue(first[4].value==L"Drop eligible in ~10h   26.3 ms left");
+        Assert::IsTrue(first[3].value==L"+0.81 ms   +0.02 frames");
+        Assert::IsTrue(first[4].value==L"+2.6 ms/h");
+        Assert::IsTrue(first[5].value==L"Drop every ~16h");
+        Assert::IsTrue(first[6].value==L"Drop eligible in ~10h   26.3 ms left");
+        for (const auto& row:layout)
+            Assert::IsTrue(row.label!=L"Last adjustment:" && row.label!=L"Last frame event:" &&
+                row.label!=L"Timing error:");
         VerifyNative(s);
     }
 
@@ -1896,6 +2393,67 @@ public:
         Assert::IsTrue(correction == L"Off");
     }
 
+    TEST_METHOD(LgShowsResidualAfterVerifiedStepsAndKeepsTheRateThroughRechecks)
+    {
+        StatsData::TimingHistory history;
+        auto sample=[](double error, uint64_t repeats, bool recovering) {
+            auto s=Example(true);
+            s.sceneDetectMode=L"Correction";
+            s.sceneTimingRatesCompatible=true;
+            s.sceneTimingStatus=L"Ready";
+            s.displayCounters.fresh=true; s.displayCounters.cutoff=11;
+            s.displayCounters.repeated=s.sceneDetectCorrectionRepeats=repeats;
+            s.cadenceIntervalEstimate=recovering ? L"Unavailable" : L"Repeat every 1m47s";
+            ObservedPresentationV2 o{};
+            o.mode=3; o.counts=s.displayCounters; o.hz=59.95;
+            o.referenceMs=149.133; o.totalMs=o.referenceMs+error;
+            s.SetObservedPresentation(o,0,recovering ? 0 : -0.0094);
+            s.driftEvidenceSeconds=recovering ? 0 : 302.9;
+            return s;
+        };
+        auto before=sample(-16.392,2,false);
+        before.sceneCorrectionDue=true; before.sceneCorrectionAction=1; before.sceneCorrectionBlockReason=L"scene";
+        before.UpdateTimingHistory(history,1000,false);
+        CString drift, correction;
+        before.FormatClockRows(drift,correction);
+        Assert::IsTrue(drift==L"-16.39 ms   -0.98 frames" && correction.Find(L"Waiting for scene cut")>=0);
+        auto after=sample(0.232,3,true);
+        after.adjustment={1,SceneAdjustment::Verified,20123};
+        after.UpdateTimingHistory(history,2000,true);
+        after.FormatClockRows(drift,correction);
+        Assert::IsTrue(drift==L"+0.23 ms   +0.01 frames" && correction.Find(L"Waiting")==-1);
+        Assert::IsTrue(after.DriftRateText()==before.DriftRateText());
+        auto missing=sample(0,3,true);
+        missing.displayCounters.fresh=false;
+        missing.observedPresentMode=0; missing.observedHz=0;
+        missing.sceneTimingStatus=L"Unavailable";
+        missing.sceneTimingRatesCompatible=false;
+        missing.displayRefreshRate=0; missing.displayRefreshRateStatus=L"unavailable";
+        auto held=missing;
+        held.UpdateTimingHistory(history,5500,true);
+        const auto rows=StatsOverlayWindow::BuildStatsRows(held);
+        Assert::IsTrue(Find(rows,L"Clock drift:").value==drift.GetString());
+        Assert::IsTrue(Find(rows,L"Correction:").value==correction.GetString());
+        Assert::IsTrue(Find(rows,L"Drift rate:").value==before.DriftRateText().GetString());
+        Assert::IsTrue(Find(rows,L"Frame interval:").value==L"Est. Repeat every 1m47s");
+        Assert::IsTrue(held.displayRefreshRate==after.displayRefreshRate);
+        Assert::IsTrue(!held.observedPresentMode && !held.displayCounters.fresh);
+        for(const auto& row:rows) Assert::IsTrue(row.value.find(L"Unavailable")==std::wstring::npos);
+        auto expired=missing;
+        expired.UpdateTimingHistory(history,10000,true);
+        expired.FormatClockRows(drift,correction);
+        Assert::IsTrue(drift.Find(L"Last seen:")==0 && correction==L"Unavailable");
+        Assert::IsTrue(expired.lastDriftRate.IsEmpty() && expired.displayRefreshRate==0);
+        auto drop=sample(-1.09,3,false);
+        ++drop.sceneDetectCorrectionDrops;
+        drop.UpdateTimingHistory(history,11000,false);
+        drop.FormatClockRows(drift,correction);
+        Assert::IsTrue(drift==L"-1.09 ms   -0.07 frames");
+        ++missing.displayCounters.cutoff;
+        missing.UpdateTimingHistory(history,11500,true);
+        Assert::IsTrue(missing.lastObservedDrift.IsEmpty() && missing.lastDriftRate.IsEmpty());
+    }
+
     TEST_METHOD(CorrectionUsesSignedDistanceAndRequiresActualDueEvidenceForCutStatus)
     {
         auto s=Example(true);
@@ -1911,7 +2469,16 @@ public:
             s.FormatClockRows(drift, correction);
         };
         show(2.0,0);
-        Assert::IsTrue(drift==L"+2.00 ms   Measuring trend" && correction==L"24.0 ms to nearest threshold");
+        Assert::IsTrue(drift==L"+2.00 ms   +0.05 frames" && s.DriftRateText()==L"Measuring trend" && correction==L"24.0 ms to nearest threshold");
+        s.SetObservedPresentation(sample,0,1.0/36000,true);
+        s.FormatClockRows(drift,correction);
+        Assert::IsTrue(drift==L"+2.00 ms   +0.05 frames" && s.DriftRateText()==L"+4.0 ms/h (rates)" && correction==L"24.0 ms to nearest threshold");
+        s.SetObservedPresentation(sample,0,-1.0/36000,false);
+        s.FormatClockRows(drift,correction);
+        Assert::IsTrue(drift==L"+2.00 ms   +0.05 frames" && s.DriftRateText()==L"-4.0 ms/h (estimate)" && correction==L"24.0 ms to nearest threshold");
+        s.driftEvidenceSeconds=242.0;
+        s.FormatClockRows(drift,correction);
+        Assert::IsTrue(drift==L"+2.00 ms   +0.05 frames" && s.DriftRateText()==L"-4.0 ms/h   242 s fit" && correction==L"24.0 ms to nearest threshold");
         show(2.0,-1.0/36000);
         Assert::IsTrue(correction==L"Repeat eligible in ~7h   28.0 ms left");
         show(-2.0,-1.0/36000);
@@ -1921,6 +2488,10 @@ public:
         s.sceneCorrectionDue=true; s.sceneCorrectionAction=-1; s.sceneCorrectionBlockReason=L"scene";
         show(80,0);
         Assert::IsTrue(correction==L"2 frames late   Waiting for scene cut");
+        s.sceneCorrectionBlockReason=L"upload";
+        show(80,0);
+        Assert::IsTrue(correction==L"2 frames late   Last cut missed (upload)");
+        s.sceneCorrectionBlockReason=L"scene";
         s.sceneCorrectionAction=1;
         show(-40,0);
         Assert::IsTrue(correction==L"1 frame early   Waiting for scene cut");
@@ -1929,11 +2500,11 @@ public:
         Assert::IsTrue(correction==L"1 frame early   Waiting for buffer");
         ++s.displayCounters.cutoff;
         show(-40,1.0/36000);
-        Assert::IsTrue(correction==L"Measuring" && drift==L"Measuring trend");
+        Assert::IsTrue(correction==L"Measuring" && drift==L"Measuring");
         sample.counts=s.displayCounters;
         sample.referenceMs=0;
         show(10,0);
-        Assert::IsTrue(correction==L"Measuring" && drift==L"Measuring trend");
+        Assert::IsTrue(correction==L"Measuring" && drift==L"Measuring");
         s.sceneDetectMode=L"Off";
         show(10,0);
         Assert::IsTrue(correction==L"Off");
@@ -1994,7 +2565,7 @@ public:
         Assert::IsTrue(Find(rows, L"- Display Rate:").value.find(L"quarantined") != std::wstring::npos);
         Assert::IsTrue(Find(rows, L"Delay:").value == L"Measuring");
         Assert::IsTrue(Find(rows, L"Frame (5s):").value == L"---");
-        Assert::IsTrue(Find(rows, L"Clock drift:").value == L"Measuring trend");
+        Assert::IsTrue(Find(rows, L"Clock drift:").value == L"Measuring");
         VerifyNative(stats);
     }
 };

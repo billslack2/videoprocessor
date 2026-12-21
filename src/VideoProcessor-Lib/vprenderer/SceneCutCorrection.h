@@ -1,8 +1,9 @@
 #pragma once
 
 #include "AlphaCadenceCorrectionPolicy.h"
-#include "PassiveDisplayStatistics.h"
+#include "PhaseForecast.h"
 #include <PresentationRates.h>
+#include <algorithm>
 #include <cmath>
 
 // Experimental scene correction. Owns no video or clocks. Observe the age of a displayed
@@ -14,6 +15,7 @@ public:
         PassiveDisplayStatistics::DisplayDelay frame{};
         DisplayCountersV1 counts{};
         int64_t frequency = 0;
+        PassiveDisplayStatistics::PhaseWindow window{};
     };
     struct Context {
         uint64_t generation, revision, viewport;
@@ -43,12 +45,17 @@ public:
         lastInput = retained - 1;
         recoveryFloor = retained;
     }
-    void Reject() { locked = true; pending = AlphaCadenceAction::None; }
+    void Reject() {
+        if (adjustment.state==SceneAdjustment::Checking) adjustment.state=SceneAdjustment::Unconfirmed;
+        locked = true;
+        pending = AlphaCadenceAction::None;
+    }
+    SceneAdjustment Adjustment() const { return adjustment; }
     // A scheduling hint only. The next observation and a fresh scene must
     // still authorize a correction. No additional timer or display wait.
     bool PreparingDrop() const {
         return !locked && pending==AlphaCadenceAction::None &&
-            candidate==AlphaCadenceAction::Drop && streak>=2;
+            (preparingEarlyDrop || (candidate==AlphaCadenceAction::Drop && streak>=2));
     }
     bool RepeatQueued() const { return pending == AlphaCadenceAction::Repeat; }
     bool Recheck(const Sample& s, int64_t now, double captureHz, double displayHz) {
@@ -64,15 +71,24 @@ public:
         const auto& f = s.frame;
         const bool eligible = pending != AlphaCadenceAction::None && s.frequency > 0 &&
             c.fresh && !c.error && c.cutoff == counts.cutoff &&
-            DisplayEventsUnchanged(counts, c) &&
+            DisplayEventsUnchanged(counts, c) && counts.dxgiHeld==c.dxgiHeld &&
+            (!actedTracked || (f.progress.tracked && f.progress.paired && f.progress.serial==actedSerial)) &&
             f.screen >= lastScreen && f.Recent(now, s.frequency / 2) &&
             f.source >= lastObserved && f.mode == mode &&
             f.MatchesOutput(actedGeneration, actedEpoch, revision, viewport, chain) &&
             ValidDelay(f);
         const double residual = (base - f.totalMs) * static_cast<int>(pending);
-        if (eligible && WithinCorrectionRange(residual / actedPeriod, f, s.frequency) &&
+        // Do not let an early proposal outlive its evidence, even if the
+        // replacement publication looks like a valid correction by itself.
+        const bool sameForecast = !actedWindow || (s.window.id==actedWindow &&
+            InWindow(s, now, actedPeriod) && f.screen>=s.window.entry);
+        if (eligible && sameForecast &&
+            WithinCorrectionRange(residual / actedPeriod, f, s.frequency, actedWindow!=0) &&
             (std::abs(actedPhase)<=3.5 || std::abs(residual / actedPeriod - std::abs(actedPhase)) <= 0.25) &&
-            (pending != AlphaCadenceAction::Drop || f.leadMs >= MinimumDropLead(actedPeriod))) return true;
+            (pending != AlphaCadenceAction::Drop || f.leadMs >= MinimumDropLead(actedPeriod))) {
+            adjustment={static_cast<int>(pending),SceneAdjustment::Checking,actedSource};
+            return true;
+        }
         // No submission took place. Do not lock out the session or let the
         // same cut retry. Only fresh post-event measurements can arm a new cut.
         pending = AlphaCadenceAction::None;
@@ -109,6 +125,7 @@ public:
     AlphaCadenceCorrectionDecision Evaluate(const AlphaCadenceCorrectionInput& i,
         const Sample& s, const Context& ctx)
     {
+        preparingEarlyDrop=false;
         AlphaCadenceCorrectionDecision d;
         d.timingStatus = AlphaCadenceTimingStatus::Incompatible;
         auto& diag = d.diagnostic;
@@ -143,6 +160,7 @@ public:
         if (sameStream && base && mode==3 && monitor && format && !recoveryFloor &&
             ctx.viewport>viewport && ctx.revision>revision && ctx.liveStart==liveStart) {
             revision=ctx.revision;
+            gapStart=0;
             viewportSource=i.sourceSequence;
             viewport=ctx.viewport;
             candidate=AlphaCadenceAction::None;
@@ -177,6 +195,7 @@ public:
         const auto& c = s.counts;
         if (lastScreen && s.frequency > 0 && c.cutoff == counts.cutoff &&
             (c.held != counts.held || c.discarded != counts.discarded)) {
+            gapStart = 0;
             streak = 0;
             quietUntil = ctx.now + 3 * s.frequency;
         }
@@ -236,16 +255,34 @@ public:
                 d.verificationCompleted = true;
                 d.verificationAction = pending;
                 d.lastVerificationValid = false;
+                adjustment={static_cast<int>(pending),SceneAdjustment::Unconfirmed,actedSource};
                 pending = AlphaCadenceAction::None;
                 reacquiring = true;
             }
+            // A telemetry gap alone need not cost the next cut. Preserve
+            // existing cooldowns and never accelerate an unverified step,
+            // a Windows action, a mode change or a queue recovery.
+            const bool observationOnly = base && !locked && !reacquiring && !detour &&
+                !ctx.startupActive && ctx.now >= quietUntil && pending == AlphaCadenceAction::None &&
+                mode == 3 && f.mode == 3 && monitor && format && c.gaps > counts.gaps &&
+                c.cutoff == counts.cutoff && c.held == counts.held && c.repeated == counts.repeated &&
+                c.discarded == counts.discarded && c.dxgiHeld == counts.dxgiHeld &&
+                c.displayed > counts.displayed && c.intervals > counts.intervals &&
+                f.screen > lastScreen && f.source > lastObserved && f.Recent(ctx.now,s.frequency/2);
             if (reacquiring) stableStart = 0;
             PauseForEvidence();
             detour = 0;
-            quietUntil = ctx.now + 3 * s.frequency;
+            gapStart = observationOnly ? f.screen : 0;
+            quietUntil = (std::max)(quietUntil,ctx.now + 3 * s.frequency);
         }
-        const bool natural = lastScreen && (c.held != counts.held || c.discarded != counts.discarded ||
-            c.repeated != counts.repeated);
+        // Windows holds and source skips can cancel out inside one ETW
+        // batch. They invalidate outstanding votes, not the measured target.
+        const bool changed = f.progress.tracked && f.progress.serial!=lastSerial;
+        lastSerial=f.progress.serial;
+        const bool natural = lastScreen && (changed || c.held != counts.held ||
+            c.discarded != counts.discarded || c.repeated != counts.repeated ||
+            c.dxgiHeld != counts.dxgiHeld);
+        if (c.dxgiHeld != counts.dxgiHeld) gapStart = 0;
         mode = f.mode;
         counts = c;
         if (natural) {
@@ -308,6 +345,40 @@ public:
                     }
                     return d;
                 }
+            }
+            // A post-startup output interruption can also leave a full
+            // FIFO one edge late before a baseline was learned. Require
+            // fresh, uninterrupted paired evidence independent of the gap.
+            if (!ctx.allowLearning && !ctx.startupActive && !ctx.lateRefillSince &&
+                !natural && fresh && !locked && ctx.now>=quietUntil && c.gaps &&
+                monitor && format && f.mode==3 && i.queueDepth==reserve && f.reserve==reserve &&
+                f.phaseSince>0 && f.offTargetSince>c.cutoff && !f.heldAt &&
+                f.screen-(std::max)(streamAt,(std::max)(f.phaseSince,f.offTargetSince))>=3*s.frequency &&
+                f.Recent(ctx.now,s.frequency/2) && f.leadMs>=3.2*period && f.leadMs<=3.95*period &&
+                std::abs(f.callbackToDequeueMs/period-reserve)<0.125 && i.displayRateHz>59) {
+                const auto target=RefillPhase::Target(f.totalMs,f.callbackToScreenMs,
+                    f.callbackToDequeueMs,reserve,i.displayRateHz,ctx.expectedMs);
+                if (target.retry && std::abs(target.error-period)<=target.tolerance &&
+                    !RefillPhase::Outside(f.callbackToScreenMs-period,f.callbackToDequeueMs,reserve,i.displayRateHz)) {
+                    base=f.totalMs-period;
+                    learn=streak=0;
+                    return d;
+                }
+            }
+            // A new output has no inherited latency target. A directly
+            // proven short reserve can establish the adjacent normal edge
+            // only after startup has finished. Spend no cut on this sample.
+            if (!ctx.allowLearning && !ctx.startupActive && !ctx.settledLate &&
+                !ctx.lateRefillSince && !natural && fresh && !locked && ctx.now>=quietUntil &&
+                monitor && format && f.mode==3 && f.earlyReserve==reserve && i.queueDepth==reserve &&
+                f.phaseSince>0 && f.earlySince>=f.phaseSince && f.earlySince>c.cutoff &&
+                f.screen-(std::max)(streamAt,f.earlySince)>=3*s.frequency &&
+                f.Recent(ctx.now,s.frequency/2) && f.leadMs>=MinimumDropLead(period) &&
+                f.leadMs<=1.95*period && f.totalMs>=(reserve+1.5)*period &&
+                f.totalMs<=(reserve+2.25)*period) {
+                base=f.totalMs+period;
+                learn=streak=0;
+                return d;
             }
             if (!ctx.allowLearning) {
                 // Submission jitter can move the Present-to-screen lead just
@@ -386,6 +457,22 @@ public:
             // Ignore old reports still in flight. An unverified correction
             // cannot authorize another attempt.
             if (!fresh || f.source <= actedSource || f.screen <= actedAt) return d;
+            // Prove *our* source transition, not just a compatible change
+            // in delay. A different skip, a combined hold or a second step
+            // cannot be credited to this cut. Reacquire from the residual.
+            if (actedTracked && (!f.progress.tracked || !f.progress.paired ||
+                f.progress.serial!=actedSerial+1 || f.progress.screen<=actedAt ||
+                !f.progress.Matches(static_cast<int>(pending),actedSource))) {
+                d.verificationCompleted=true;
+                d.verificationAction=pending;
+                d.lastVerificationValid=false;
+                adjustment={static_cast<int>(pending),SceneAdjustment::Unconfirmed,actedSource};
+                pending=AlphaCadenceAction::None;
+                reacquiring=true;
+                stableStart=0;
+                streak=0;
+                return d;
+            }
             const double step = phase - actedPhase;
             if (std::abs(step - static_cast<int>(pending)) > 0.30) {
                 if (ctx.now - actedAt < 3 * s.frequency) return d;
@@ -399,6 +486,8 @@ public:
                 d.lastVerificationValid = d.lastVerificationSucceeded = true;
                 rearmSpent = false;
             }
+            adjustment={static_cast<int>(pending),d.lastVerificationSucceeded ?
+                SceneAdjustment::Verified : SceneAdjustment::Unconfirmed,actedSource};
             pending = AlphaCadenceAction::None;
             streak = 0;
             return d;
@@ -406,24 +495,59 @@ public:
         // A long shot can carry the measured delay past one refresh before
         // a cut arrives in either direction. Keep the same plausibility bound
         // for both. Each step still needs its own fresh cut and verification.
+        if (gapStart) {
+            if (natural || ctx.now >= quietUntil || mode != 3 || ctx.startupActive)
+                gapStart = 0;
+            else if (fresh && f.phaseSince > 0 &&
+                f.screen-(std::max)(gapStart,f.phaseSince) >= s.frequency &&
+                f.Recent(ctx.now,s.frequency/2)) {
+                // Only direct consecutive source/scanout pairs can earn
+                // this shortcut. The normal three fresh votes still follow.
+                quietUntil = gapStart = 0;
+            }
+        }
         const double drift = std::abs(phase);
-        if (locked || ctx.now < quietUntil || !WithinCorrectionRange(drift, f, s.frequency) || natural) {
+        if (locked || ctx.now < quietUntil || natural || (f.progress.tracked && !f.progress.paired)) {
+            streak = 0;
+            return d;
+        }
+
+        // The forecast may widen the set of usable cuts only on this
+        // continuous, directly measured output. The normal path remains
+        // available independently for real steps and missing predictions.
+        const bool forecast = !ctx.startupActive && drift<PresentationConfig::SceneCorrectionFrames &&
+            InWindow(s,ctx.now,period);
+        const bool early = forecast && f.screen>=s.window.entry;
+        // Use the existing bounded successor upload path up to a second
+        // before entry. Repeats already use the current source's planes.
+        preparingEarlyDrop = forecast && phase>0 && s.window.entry-f.screen<=s.frequency;
+        if (!WithinCorrectionRange(drift, f, s.frequency, early)) {
             streak = 0;
             return d;
         }
         const auto direction = phase > 0 ? AlphaCadenceAction::Drop : AlphaCadenceAction::Repeat;
+        // All early votes must refer to one prediction. At the ordinary
+        // threshold, retain votes only if their evidence still agrees.
+        if (streak && ((early && votingWindow!=s.window.id) ||
+            (votingWindow && (s.window.id!=votingWindow || !InWindow(s,ctx.now,period)))))
+            streak=0;
         if (fresh) {
             if (direction != candidate || ((drift>3.5 || lastDrift>3.5) && std::abs(drift-lastDrift)>0.25))
                 streak = 0;
+            votingWindow=early ? s.window.id : 0;
             lastDrift = drift;
             candidate = direction;
             if (streak < 3) ++streak;
         }
+        // Remember only the explanation for this continuous run of votes.
+        // A missed boundary never authorizes a later correction.
+        if (streak < 3 || cut) missedUpload = false;
         if (streak < 3 || candidate != direction || !ctx.readyNext || c.displayed < 10 ||
             !f.Recent(ctx.now, s.frequency / 2)) return d;
         d.due = d.planned = true;
         d.predictedAction = direction;
-        d.blockReason = AlphaCadenceBlockReason::WaitingForFreshScene;
+        d.blockReason = missedUpload ? AlphaCadenceBlockReason::SceneUploadMissed :
+            AlphaCadenceBlockReason::WaitingForFreshScene;
         if (!cut) return d;
         if (direction == AlphaCadenceAction::Drop &&
             (i.queueDepth < reserve || f.leadMs < MinimumDropLead(period))) {
@@ -437,13 +561,18 @@ public:
         // A drop immediately consumes the following source on this slot.
         // A repeat needs the current planes to stay resident. A cold cut is
         // spent, but ordinary current-source rendering must still proceed.
-        if (direction==AlphaCadenceAction::Drop ? !ctx.dropPrepared : !ctx.repeatPrepared)
+        if (direction==AlphaCadenceAction::Drop ? !ctx.dropPrepared : !ctx.repeatPrepared) {
+            missedUpload = true;
+            d.blockReason = AlphaCadenceBlockReason::SceneUploadMissed;
             return d;
+        }
         d.action = pending = direction;
         diag.sceneAuthorized = true;
         d.verificationPending = true;
         d.timingStatus = AlphaCadenceTimingStatus::Verifying;
         d.blockReason = AlphaCadenceBlockReason::None;
+        actedWindow=early ? s.window.id : 0;
+        preparingEarlyDrop=false;
         actedAt = ctx.now;
         actedPhase = phase;
         actedGeneration = f.generation;
@@ -451,26 +580,43 @@ public:
         actedFrequency = s.frequency;
         actedPeriod = period;
         actedSource = i.sourceSequence;
+        actedTracked=f.progress.tracked;
+        actedSerial=f.progress.serial;
         quietUntil = ctx.now + 5 * s.frequency;
         streak = 0;
         return d;
     }
 private:
     void PauseForEvidence() {
+        preparingEarlyDrop=false;
+        gapStart = 0;
         stableStart = 0;
-        if (pending != AlphaCadenceAction::None) locked = true;
+        if (pending != AlphaCadenceAction::None) Reject();
         candidate = pending = AlphaCadenceAction::None;
         streak = learn = 0;
     }
     static bool ValidDelay(const PassiveDisplayStatistics::DisplayDelay& f) {
         return f.totalMs > 0 && f.totalMs < 500 && f.leadMs >= 0;
     }
+    bool InWindow(const Sample& s, int64_t now, double period) const {
+        const auto& w=s.window;
+        const auto& f=s.frame;
+        // A prediction can never authorize a step from nominal rates or
+        // wall time alone. Compare at the matched screen time, not ETW arrival.
+        return w.id>0 && w.entry>w.id && w.screen==f.screen && f.screen>=w.id &&
+            f.mode==3 && f.progress.tracked && f.progress.paired &&
+            s.frequency>0 && f.Recent(now,s.frequency/2) && period>0 &&
+            std::abs(w.targetMs-base)<=0.01 &&
+            std::abs(w.projectedFrames-(f.totalMs-base)/period)<=0.02;
+    }
     // Recheck passes a signed residual, so a reversal must fail here.
     // Larger shifts need a whole-refresh step on a directly timed output.
     // Never plan a batch. Each next step is measured again after verification.
     bool WithinCorrectionRange(double frames, const PassiveDisplayStatistics::DisplayDelay& f,
-        int64_t frequency) const {
-        if (!(frames>=PresentationConfig::SceneCorrectionFrames)) return false;
+        int64_t frequency, bool early) const {
+        const double threshold=early ? PassiveDisplayStatistics::PhaseWindow::EntryFrames :
+            PresentationConfig::SceneCorrectionFrames;
+        if (!(frames>=threshold)) return false;
         if (frames<=3.5) return true;
         if (!monitor || !format || f.mode!=3 || frequency<=0 || f.swapEnd<=0 ||
             f.screen<=f.swapEnd || f.totalMs<=f.leadMs || std::abs(frames-std::round(frames))>0.25)
@@ -485,20 +631,25 @@ private:
     uint64_t queueGeneration = 0, epoch = 0, format = 0, recoveryFloor = 0;
     uintptr_t monitor = 0;
     uint64_t actedGeneration = 0, actedEpoch = 0;
+    bool preparingEarlyDrop=false;
+    int64_t votingWindow=0, actedWindow=0;
     int64_t actedFrequency = 0;
     double actedPeriod = 0;
     uint64_t lastObserved = 0, actedSource = 0;
+    uint64_t lastSerial=0, actedSerial=0;
+    bool actedTracked=false;
+    SceneAdjustment adjustment{};
     uintptr_t chain = 0;
     size_t reserve = 0;
     uint32_t mode = 0, streak = 0, learn = 0;
     DisplayCountersV1 counts{};
-    int64_t lastScreen = 0, quietUntil = 0, actedAt = 0, detour = 0, liveStart = 0;
+    int64_t lastScreen = 0, gapStart = 0, quietUntil = 0, actedAt = 0, detour = 0, liveStart = 0;
     double mean = 0, base = 0, actedPhase = 0, lastDrift = 0;
     // One independent rearm per unresolved episode.
     bool reacquiring = false, rearmSpent = false;
     int64_t stableStart = 0;
     double stablePhase = 0;
-    bool locked = false, learningExtra = false;
+    bool locked = false, learningExtra = false, missedUpload = false;
     int64_t learningStart = 0, streamAt = 0;
     AlphaCadenceAction candidate = AlphaCadenceAction::None, pending = AlphaCadenceAction::None;
 };

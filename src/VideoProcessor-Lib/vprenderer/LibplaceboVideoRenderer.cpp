@@ -658,6 +658,8 @@ namespace
 			return "repeat_presentation_debt_present";
 		case AlphaCadenceBlockReason::WaitingForFreshScene:
 			return "waiting_for_fresh_scene";
+		case AlphaCadenceBlockReason::SceneUploadMissed:
+			return "scene_upload_missed";
 		case AlphaCadenceBlockReason::FallbackNotMature:
 			return "fallback_not_mature";
 		case AlphaCadenceBlockReason::DropFallbackQueueTooYoung:
@@ -4847,6 +4849,7 @@ struct LibplaceboVideoRenderer::Impl
     bool startupDelayPending = false; // protected by osdDelayMutex
     double osdReferenceMs = 0; // published with osdDelayEstimate
     int64_t osdReferenceCutoff = 0;
+    SceneAdjustment osdAdjustment{};
 	uint64_t lastFramePacingGeneration = 0;
 	int64_t lastFramePacingSubmitQpc = 0;
 	int64_t lastFramePacingCallbackQpc = 0;
@@ -5398,7 +5401,12 @@ struct LibplaceboVideoRenderer::Impl
         const int width=int(state.displayMode->FrameWidth()), height=int(state.displayMode->FrameHeight());
         const int chroma=state.dolbyVisionTunnel || AlphaUsesP210Ingress(state.videoFrameEncoding,conversion)
             ? height : (height+1)/2;
-        bool ok=transfer.Start(d3d11->device,width,height,chroma);
+#if defined(VP_SCENE_CORRECTION)
+        constexpr bool sceneSpare=true;
+#else
+        constexpr bool sceneSpare=false;
+#endif
+        bool ok=transfer.Start(d3d11->device,width,height,chroma,sceneSpare);
         for (int i=0; ok && i<2; ++i) {
             pl_d3d11_wrap_params params{};
             params.tex=transfer.Plane(i);
@@ -5418,8 +5426,8 @@ struct LibplaceboVideoRenderer::Impl
         transferFieldOrder=static_cast<int>(state.displayMode->FirstFieldOrder());
         transferInputHz=state.displayMode->RefreshRateHz();
         PublishTransferPolicy(QueueDisplayRefreshHz(),false);
-        DebugLog::Log("VP transfer worker: enabled=%d width=%d height=%d chroma=%d lead=1 settle_reserve=%d",
-            int(ok),width,height,chroma,int(settleReserve.load()));
+        DebugLog::Log("VP transfer worker: enabled=%d width=%d height=%d chroma=%d lead=1 settle_reserve=%d scene_spare=%d",
+            int(ok),width,height,chroma,int(settleReserve.load()),int(transfer.HasSpare()));
     }
 
     void ReportTransfer()
@@ -5445,22 +5453,33 @@ struct LibplaceboVideoRenderer::Impl
         }
         preparationPeak={};
         auto& s=transfer.stats;
-        if (s.stale) DebugLog::Log("VP transfer last stale: generation=%llu source=%llu offer_qpc=%lld wake_qpc=%lld ready_qpc=%lld",
-            s.staleGeneration,s.staleSequence,s.staleOffer,s.staleWake,s.staleReady);
+        D3D11PlanarStage::Warmup warm{};
+        if (transfer.TakeWarmup(warm))
+            DebugLog::Log("VP transfer warmup: mapped_mask=%u warmed_mask=%u claimed_mask=%u pair0_ms=%.3f pair1_ms=%.3f pair2_ms=%.3f spare_ms=%.3f",
+                warm.mapped,warm.warmed,warm.claimed,warm.ms[0],warm.ms[1],warm.ms[2],warm.ms[3]);
+        if (s.spareSequence)
+            DebugLog::Log("VP transfer spare peak: source=%llu use=%llu warmed=%d wake_ms=%.3f copy_ms=%.3f cpu_ms=%.3f cycles=%llu",
+                s.spareSequence,s.spareCost.use,int(s.spareCost.warmed),s.spareWakeMs,s.spareMs,s.spareCost.cpuMs,s.spareCost.cycles);
+        if (s.stale) DebugLog::Log("VP transfer last stale: generation=%llu source=%llu offer_qpc=%lld wake_qpc=%lld ready_qpc=%lld"
+            " pair=%u use=%llu warmed=%d cpu_ms=%.3f cycles=%llu",
+            s.staleGeneration,s.staleSequence,s.staleOffer,s.staleWake,s.staleReady,
+            s.staleCost.pair,s.staleCost.use,int(s.staleCost.warmed),s.staleCost.cpuMs,s.staleCost.cycles);
         if (DebugLog::IsEnhancedLoggingEnabled() || s.failures || s.stale)
             DebugLog::Log("VP transfer worker window: offered=%llu copies=%llu before_slot=%llu stale=%llu busy=%llu map_miss=%llu failures=%llu worker_peak_ms=%.3f prepare_peak_ms=%.3f"
             " busy_pairs=%llu alternate_maps=%llu retries=%llu retry_offers=%llu after_slot=%llu"
             " early_lock_miss=%llu head_pending_early=%llu head_pending_slot=%llu missing_head=%llu missing_next=%llu"
             " draw_attempts=%llu draw_offers=%llu draw_peak_ms=%.3f wake_peak_ms=%.3f offer_ready_peak_ms=%.3f ready_issue_peak_ms=%.3f"
-            " ahead_offers=%llu fallback_offers=%llu"
-            " peak_job_generation=%llu peak_job_source=%llu peak_offer_qpc=%lld peak_wake_qpc=%lld peak_ready_qpc=%lld suppressed_details=%u",
+            " ahead_offers=%llu fallback_offers=%llu spare_offers=%llu resident_retries=%llu"
+            " peak_job_generation=%llu peak_job_source=%llu peak_offer_qpc=%lld peak_wake_qpc=%lld peak_ready_qpc=%lld suppressed_details=%u"
+            " peak_pair=%u peak_use=%llu peak_warmed=%d peak_cpu_ms=%.3f peak_cycles=%llu",
             s.offered,s.copied,s.beforeSlot,s.stale,s.busy,
             s.mapMiss,s.failures,s.workerPeakMs,transferPeakMs,
             s.busyPairs,s.alternate,s.retries,s.retryOffered,s.afterSlot,
             s.lockMiss,s.headBefore,s.headAfter,s.missingHead,s.missingNext,
             s.lateAttempts,s.lateOffers,s.latePeakMs,s.wakePeakMs,s.readyPeakMs,s.waitPeakMs,
-            s.aheadOffers,s.fallbackOffers,
-            s.peakGeneration,s.peakSequence,s.peakOffer,s.peakWake,s.peakReady,suppressedDetails);
+            s.aheadOffers,s.fallbackOffers,s.spareOffers,s.residentRetries,
+            s.peakGeneration,s.peakSequence,s.peakOffer,s.peakWake,s.peakReady,suppressedDetails,
+            s.peakCost.pair,s.peakCost.use,int(s.peakCost.warmed),s.peakCost.cpuMs,s.peakCost.cycles);
         detailCount=suppressedDetails=0;
         s={};
         transferPeakMs=0;
@@ -15313,17 +15332,19 @@ struct LibplaceboVideoRenderer::Impl
             // catches up on the render path and there is no frame timer.
             SceneCutCorrection::Sample observation{};
             if (correctionInput.enabled)
-                displayObserver.TrySample(observation.frame, observation.counts, observation.frequency);
+                displayObserver.TrySample(observation.frame, observation.counts, observation.frequency, &observation.window);
             const bool wasReacquiring = sceneCut.Reacquiring();
             const double priorBase = sceneCut.Baseline();
             const bool credit = flipQueue.HasCredit() && !flipQueue.Bypassed();
             bool dropPrepared=false, repeatPrepared=false;
+            D3D11PlanarStage::Source cutCurrent{};
             if (correctionInput.safeSceneBoundary && correctionInput.enabled && credit && cutReady &&
                 !resizePending.load() && !outputRenegotiationPending.load() &&
                 stagedPlanes.textures[0] && stagedPlanes.textures[1] && convertedPayload) {
+                cutCurrent={frameGeneration,sourceSequence,convertedPayload,
+                    convertedPayload->pixels.data(),convertedPayload->pixels.size()};
                 dropPrepared=transfer.Ready(cutNext);
-                repeatPrepared=transfer.Ready({frameGeneration,sourceSequence,convertedPayload,
-                    convertedPayload->pixels.data(),convertedPayload->pixels.size()});
+                repeatPrepared=transfer.Ready(cutCurrent);
             }
             const auto sceneStartTicket = liveStartCutoff.load(std::memory_order_acquire);
             const bool settledLate = !priorBase && correctionInput.enabled && activeSettings.delay.startup &&
@@ -15352,12 +15373,24 @@ struct LibplaceboVideoRenderer::Impl
                 DebugLog::Log("VP late refill reference: source=%llu observed=%llu base_ms=%.3f age_ms=%.3f",
                     sourceSequence, observation.frame.source, sceneCut.Baseline(), observation.frame.totalMs);
             if (correctionDecision.due && correctionDecision.diagnostic.sceneEventFresh &&
-                correctionDecision.blockReason==AlphaCadenceBlockReason::WaitingForFreshScene)
-                DebugLog::Log("VP scene correction deferred: source=%llu scene=%llu action=%d reason=upload_not_ready",
-                    sourceSequence,sceneResult.eventId,static_cast<int>(correctionDecision.predictedAction));
+                correctionDecision.blockReason==AlphaCadenceBlockReason::SceneUploadMissed) {
+                const bool drop=correctionDecision.predictedAction==AlphaCadenceAction::Drop;
+                const auto& target=drop ? cutNext : cutCurrent;
+                const auto timing=transfer.Describe(target);
+                const auto& stats=transfer.stats;
+                DebugLog::Log("VP scene correction deferred: source=%llu scene=%llu action=%d reason=upload_not_ready"
+                    " target=%llu pass=%s first=%s last=%s transfer_reason=%s offer_age_ms=%.3f"
+                    " window_map_misses=%llu window_spare_offers=%llu window_resident_retries=%llu",
+                    sourceSequence,sceneResult.eventId,static_cast<int>(correctionDecision.predictedAction),
+                    drop ? cutNext.sequence : sourceSequence,timing.pass,timing.first,timing.last,
+                    !cutCurrent.owner ? "staging_unavailable" :
+                    transfer.Ready(target) ? "ready_on_recheck" : transfer.FallbackReason(target),
+                    timing.offer ? DxgiFlipQueue::Ms(PerformanceCounterNow()-timing.offer) : -1.0,
+                    stats.mapMiss,stats.spareOffers,stats.residentRetries);
+            }
             if (correctionDecision.action == AlphaCadenceAction::Drop) {
                 SceneCutCorrection::Sample latest{};
-                displayObserver.TrySample(latest.frame,latest.counts,latest.frequency);
+                displayObserver.TrySample(latest.frame,latest.counts,latest.frequency,&latest.window);
                 if (!sceneCut.Recheck(latest, PerformanceCounterNow(), captureRateHz,
                     renderLoadDisplayRefreshHz.load(std::memory_order_acquire))) {
                     correctionDecision = {};
@@ -15368,6 +15401,14 @@ struct LibplaceboVideoRenderer::Impl
                 dropTraceGeneration=frameGeneration;
                 dropTraceSource=sourceSequence;
             }
+            if (correctionDecision.action!=AlphaCadenceAction::None &&
+                std::abs(correctionDecision.phaseFrames)<PresentationConfig::SceneCorrectionFrames)
+                DebugLog::Log("VP phase cut: id=%lld source=%llu scene=%llu action=%d phase=%.5f predicted=%.5f"
+                    " since_entry_ms=%.3f depth=%zu reserve=%zu drop_ready=%d repeat_ready=%d",
+                    observation.window.id,sourceSequence,sceneResult.eventId,static_cast<int>(correctionDecision.action),
+                    correctionDecision.phaseFrames,observation.window.projectedFrames,
+                    (observation.frame.screen-observation.window.entry)*1000.0/observation.frequency,
+                    queueDepthAfterDequeue,desiredQueueDepth,int(dropPrepared),int(repeatPrepared));
             if (sceneDetectionEnabled && sourceSequence % 300 == 0)
                 DebugLog::Log("VP cut evidence: source=%llu enabled=%d live=%d depth=%zu reserve=%zu oldest_ms=%.3f capture_hz=%.6f target_hz=%.6f observed=%llu fresh=%d ready=%d space=%d credit=%d learn=%u base_ms=%.3f age_ms=%.3f evidence_age_ms=%.3f confirmations=%u settle_reserve=%d",
                     sourceSequence, int(correctionInput.enabled), int(correctionInput.presentationEvidence == AlphaPresentationEvidence::Stable),
@@ -15377,6 +15418,13 @@ struct LibplaceboVideoRenderer::Impl
                     observation.frequency > 0 && observation.frame.screen ?
                         double(dequeueQpc-observation.frame.screen)*1000.0 / observation.frequency : -1.0,
                     sceneCut.Confirmed(), int(reserveEnabled));
+            if (correctionDecision.verificationCompleted) {
+                const auto& evidence=observation.frame.progress;
+                DebugLog::Log("VP scene verification: requested=%llu previous=%llu displayed=%llu refreshes=%u serial=%llu phase_frames=%.4f valid=%d verified=%d",
+                    sceneCut.Adjustment().source,evidence.priorSource,evidence.source,evidence.refreshes,
+                    evidence.serial,correctionDecision.phaseFrames,int(correctionDecision.lastVerificationValid),
+                    int(correctionDecision.lastVerificationSucceeded));
+            }
             if (wasReacquiring != sceneCut.Reacquiring())
                 DebugLog::Log("VP scene recovery: state=%s source=%llu observed=%llu gaps=%llu base_ms=%.3f age_ms=%.3f",
                     sceneCut.Reacquiring() ? "reacquiring" : (sceneCut.Baseline() ? "settled" : "reset"),
@@ -23692,6 +23740,26 @@ releaseDriftBaseRetention =
                 std::abs(hz - observerSourceHz) <= 0.005 * hz));
         const bool matchedCapture = PresentationConfig::MatchedCaptureRate(observerSourceHz, hz);
         submittedChain = reinterpret_cast<uintptr_t>(chain);
+        PassiveDisplayStatistics::SubmissionTiming timing{};
+        timing.preparation=static_cast<float>(stages.preparation);
+        timing.render=static_cast<float>(stages.render);
+        timing.oldest=record.cadenceRepeat ? -1.0f : static_cast<float>(record.oldestQueuedAgeMs);
+        timing.depth=static_cast<uint32_t>(record.queueDepthAfterDequeue);
+        timing.presentId=record.presentId;
+        if (flipQueue.Active()) {
+            timing.slots=flipQueue.Depth();
+            timing.ready=flipQueue.ReadyAt();
+            timing.credit=static_cast<float>(flipQueue.CreditWaitMs());
+        }
+#if defined(VP_SCENE_CORRECTION)
+        const auto adjustment=sceneCut.Adjustment();
+        timing.referenceMs=sceneCut.Baseline();
+        timing.adjustment=adjustment.direction;
+        timing.state=adjustment.state;
+        timing.confirmations=static_cast<uint32_t>(sceneCut.Confirmed());
+        if (adjustment.direction<0 && adjustment.state==SceneAdjustment::Checking)
+            timing.plannedDrop=adjustment.source;
+#endif
         displayObserver.Submit({reinterpret_cast<uintptr_t>(chain), GetCurrentThreadId(),
             record.generation, displayCadenceOutputEpoch, record.presentationEpoch,
             record.submitQpc, record.swapEndQpc, hz, outputKind == SourceRepeatKind::CadenceRepeat,
@@ -23704,7 +23772,8 @@ releaseDriftBaseRetention =
             settledReserve || startupReserve ? record.callbackQpc : 0,
             settledReserve || startupReserve ? record.dequeueQpc : 0,
             screenSourceId, !SwapchainOutputProbe::HasTargetStatistics(statisticsScope),
-            matchedCapture ? startupReserve : 0});
+            matchedCapture ? startupReserve : 0,
+            matchedCapture && !record.temporalActive, timing});
         {
             // FinishPacing can move ReadyAt past the actual waitable wake.
             // Only an unmodified, successful wait can supply phase.
@@ -23741,6 +23810,7 @@ releaseDriftBaseRetention =
                 osdDelayEstimate.chain = reinterpret_cast<uintptr_t>(chain);
                 osdDelayEstimate.viewport = record.presentationEpoch;
 #if defined(VP_SCENE_CORRECTION)
+                osdAdjustment = sceneCut.Adjustment();
                 osdReferenceMs = sceneCut.ReferenceForDisplay(osdDelayEstimate.generation,
                     osdDelayEstimate.outputEpoch, osdDelayEstimate.outputRevision,
                     osdDelayEstimate.viewport, osdDelayEstimate.chain, osdDelayEstimate.monitor,
@@ -25564,6 +25634,9 @@ bool LibplaceboVideoRenderer::GetSceneTimingDueStatus(
 	case AlphaCadenceBlockReason::WaitingForFreshScene:
 		reason = TEXT("scene");
 		break;
+	case AlphaCadenceBlockReason::SceneUploadMissed:
+		reason = TEXT("upload");
+		break;
 	case AlphaCadenceBlockReason::FallbackNotMature:
 		reason = TEXT("safe point");
 		break;
@@ -26327,48 +26400,64 @@ bool LibplaceboVideoRenderer::QueryFullscreenQueue(double& totalMs, bool& reprim
 // Optional action data. Read the passive observer only after any startup attempt
 // has closed. Never substitute an OSD estimate for a measured screen timestamp.
 bool LibplaceboVideoRenderer::GetObservedVideoDelay(ObservedVideoDelayV1& delay, bool allowPendingMode,
-    ObservedPresentationV2* presentation) const
+    ObservedPresentationV2* presentation, ObservedPresentationV3* detail, const char** failure) const
 {
-    if (!m_impl) return false;
+    const auto miss=[failure](const char* why) {
+        if (failure) *failure=why;
+        return false;
+    };
+    if (!m_impl) return miss("renderer_inactive");
     AlphaOsdDelayEstimate output;
     bool pending = false;
     double reference = 0;
     int64_t referenceCutoff = 0;
     {
         std::unique_lock<std::mutex> guard(m_impl->osdDelayMutex, std::try_to_lock);
-        if (!guard) return false;
+        if (!guard) return miss("delay_snapshot_busy");
         pending = m_impl->startupDelayPending;
-        if (pending && !allowPendingMode) return false;
+        if (pending && !allowPendingMode) return miss("startup_pending");
         reference = m_impl->osdReferenceMs;
         referenceCutoff = m_impl->osdReferenceCutoff;
+        if (detail) detail->adjustment=m_impl->osdAdjustment;
         output = m_impl->osdDelayEstimate;
     }
     PassiveDisplayStatistics::DisplayDelay f{};
     DisplayCountersV1 counts{};
     int64_t frequency = 0;
-    // F12 resets observer counters without starting another startup check.
+    // Manual OSD resets leave the observer cutoff and startup ticket intact.
     // The action subscriber separately verifies its exact live-start ticket.
     const auto liveStart = m_impl->liveStartCutoff.load(std::memory_order_acquire);
-    if (!m_impl->displayObserver.TrySample(f, counts, frequency) || frequency <= 0 ||
-        !counts.cutoff || (liveStart && counts.cutoff != liveStart) ||
-        f.swapEnd < counts.cutoff || f.screen <= f.swapEnd ||
-        !f.MatchesOutput(output.generation, output.outputEpoch, output.outputRevision,
-            output.viewport, output.chain)) return false;
-    const auto now = PerformanceCounterNow();
-    if (!f.Recent(now, frequency * 3 / 4) ||
-        now > output.submission.ValidUntilQpc() || m_impl->resizePending.load() ||
-        m_impl->outputRenegotiationPending.load() ||
-        f.revision != m_impl->startupReadinessRevision.load() ||
-        output.monitor != reinterpret_cast<uintptr_t>(MonitorFromWindow(m_videoHwnd, MONITOR_DEFAULTTONULL)) ||
-        !PresentationConfig::MatchedSourceRate(output.refreshHz, m_impl->renderLoadDisplayRefreshHz.load()))
-        return false;
+    if (!m_impl->displayObserver.TrySample(f,counts,frequency,nullptr,failure)) return false;
+    if (frequency<=0) return miss("invalid_frequency");
+    if (!counts.cutoff || (liveStart && counts.cutoff!=liveStart)) return miss("live_cutoff");
+    if (!f.screen) return miss("no_measured_delay");
+    if (f.swapEnd<counts.cutoff) return miss("delay_before_cutoff");
+    if (f.screen<=f.swapEnd) return miss("screen_before_swap_end");
+    if (!f.MatchesOutput(output.generation,output.outputEpoch,output.outputRevision,
+        output.viewport,output.chain)) return miss("output_identity");
+    const auto now=PerformanceCounterNow();
+    if (!f.Recent(now,frequency*3/4)) return miss("screen_age");
+    if (now>output.submission.ValidUntilQpc()) return miss("submission_expired");
+    if (m_impl->resizePending.load()) return miss("resize_pending");
+    if (m_impl->outputRenegotiationPending.load()) return miss("output_renegotiation");
+    if (f.revision!=m_impl->startupReadinessRevision.load()) return miss("output_revision");
+    if (output.monitor!=reinterpret_cast<uintptr_t>(MonitorFromWindow(m_videoHwnd,MONITOR_DEFAULTTONULL)))
+        return miss("monitor_changed");
+    if (!PresentationConfig::MatchedSourceRate(output.refreshHz,m_impl->renderLoadDisplayRefreshHz.load()))
+        return miss("refresh_rate_changed");
     {
         std::unique_lock<std::mutex> guard(m_queueMutex, std::try_to_lock);
-        if (!guard || m_stopRequested || f.generation != m_queueGeneration) return false;
+        if (!guard) return miss("queue_busy");
+        if (m_stopRequested) return miss("stop_requested");
+        if (f.generation!=m_queueGeneration) return miss("queue_generation");
     }
     delay = {counts, f.generation, f.epoch, f.revision, f.viewport, f.source,
         f.chain, output.monitor, frequency, f.screen, f.mode, output.refreshHz, pending ? 0.0 : f.totalMs};
     if (presentation) {
+        if (detail) {
+            detail->progress=f.progress;
+            if (pending || counts.cutoff!=referenceCutoff) detail->adjustment={};
+        }
         presentation->presentMs = pending ? 0.0 : f.leadMs;
         presentation->referenceMs = !pending && f.mode == 3 && counts.cutoff == referenceCutoff ? reference : 0.0;
     }
@@ -28665,7 +28754,12 @@ bool LibplaceboVideoRenderer::WaitForRenderedHandoff(std::unique_lock<std::mutex
 bool LibplaceboVideoRenderer::WaitForDisplaySlot(
     std::unique_lock<std::mutex>& renderGuard, uint64_t sourceGeneration, CaptureHandoff* handoff, TransferSnapshot* retry)
 {
-    DxgiFlipQueue::Lease recoveredSlot;
+    DxgiFlipQueue::Lease recoveredSlot, upload;
+#if defined(VP_SCENE_CORRECTION)
+    if (retry && m_sceneDetectionEnabled.load(std::memory_order_acquire) &&
+        m_impl->sceneCut.PreparingDrop() && PlanarTransferEligible())
+        upload=m_impl->transfer.WatchPending();
+#endif
     for (;;)
     {
         {
@@ -28679,20 +28773,22 @@ bool LibplaceboVideoRenderer::WaitForDisplaySlot(
         {
             queue.BeginWait();
             renderGuard.unlock();
-            const DWORD result = DxgiFlipQueue::Wait(pending, 4);
+            const DWORD result = DxgiFlipQueue::Wait(pending, 4, upload);
             renderGuard.lock();
-            if (!sourceGeneration && queue.ReconcileLateCredit(pending,result)) {
+            const bool workerReady = result==WAIT_OBJECT_0+1;
+            if (workerReady) upload.reset();
+            if (!workerReady && !sourceGeneration && queue.ReconcileLateCredit(pending,result)) {
                 recoveredSlot = pending;
                 DebugLog::Log("VP flip slot: serial=%llu event=late_signal_accounted",
                     m_impl->renderLoadSubmissionSerial);
                 continue;
             }
-            queue.Complete(pending, result);
+            if (!workerReady) queue.Complete(pending, result);
 #if defined(VP_SCENE_CORRECTION)
-            // A normal worker offer at slot acquisition is too late for a
-            // drop. Reuse an existing wait timeout only when a drop is near.
-            // Refresh the head under the queue lock, then issue outside it.
-            if (result==WAIT_TIMEOUT && retry && !queue.Bypassed() && queue.Same(pending) &&
+            // A slot-time offer may be too late for a drop. Use a worker
+            // notification or an existing timeout, without restarting the
+            // credit watchdog. Refresh the head before touching the GPU.
+            if ((workerReady || result==WAIT_TIMEOUT) && retry && !queue.Bypassed() && queue.Same(pending) &&
                 m_sceneDetectionEnabled.load(std::memory_order_acquire) &&
                 m_impl->sceneCut.PreparingDrop() && PlanarTransferEligible()) {
                 TransferSnapshot ahead{};
@@ -28700,7 +28796,7 @@ bool LibplaceboVideoRenderer::WaitForDisplaySlot(
                     std::unique_lock<std::mutex> guard(m_queueMutex,std::try_to_lock);
                     if (guard) SnapshotPlanarTransferLocked(ahead);
                 }
-                m_impl->transfer.AdvanceWhileWaiting(ahead.head,ahead.next);
+                if (m_impl->transfer.AdvanceWhileWaiting(ahead.head,ahead.next)) upload.reset();
             }
 #endif
             // Recheck shutdown, generation, and replacement even on success.
@@ -29054,7 +29150,7 @@ void LibplaceboVideoRenderer::RenderLoop()
                 const auto action = repeatToCheck;
                 repeatToCheck = 0;
                 SceneCutCorrection::Sample latest{};
-                output.displayObserver.TrySample(latest.frame,latest.counts,latest.frequency);
+                output.displayObserver.TrySample(latest.frame,latest.counts,latest.frequency,&latest.window);
                 if (action != output.cadencePendingActionId || !output.sceneCut.RepeatQueued() ||
                     !output.sceneCut.Recheck(latest, PerformanceCounterNow(),
                         m_measuredFrameRate.load(std::memory_order_relaxed),

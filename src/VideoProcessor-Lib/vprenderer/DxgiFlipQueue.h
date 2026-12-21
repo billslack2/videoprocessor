@@ -123,8 +123,14 @@ public:
 
     // Called with the render lock released for the normal path. A stale signal
     // cannot admit work against a newly created chain.
-    static DWORD Wait(const Lease& lease, DWORD timeout)
+    static DWORD Wait(const Lease& lease, DWORD timeout, const Lease& upload = {})
     {
+        // DXGI wins simultaneous signals. The second event is only an
+        // opportunity to stage a source and cannot grant display credit.
+        if (upload) {
+            const HANDLE signals[]={lease->handle,upload->handle};
+            return WaitForMultipleObjects(2,signals,FALSE,timeout);
+        }
         return WaitForSingleObjectEx(lease->handle, timeout, FALSE);
     }
     void BeginWait() { if (!waitStart) waitStart = Now(); }

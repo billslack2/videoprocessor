@@ -15190,6 +15190,19 @@ void CVideoProcessorDlg::OnWindowPosChanged(WINDOWPOS* position)
 }
 
 
+// Preview suspension and renderer changes can start recovery outside the
+// sample update below. Log them at the actual transition, once per pause.
+static void PauseOsdTrend(CadenceIntervalEstimate& estimate, const char* reason)
+{
+	const bool before=estimate.RecoveringTrend();
+	estimate.PauseRenderer(reason);
+	if (!before && estimate.RecoveringTrend()) {
+		const auto& last=estimate.LastObservation();
+		DebugLog::Log("OSD trend recovery: state=paused retained_s=%.3f source=%llu mode=%u gaps=%llu reason=%s",
+			estimate.TrendSeconds(),last.source,static_cast<unsigned>(last.mode),last.counts.gaps,reason);
+	}
+}
+
 void CVideoProcessorDlg::UpdateEmbeddedPreview(bool restorePlacement)
 {
 	const HWND preview = m_windowedVideoWindow.GetSafeHwnd();
@@ -15211,7 +15224,7 @@ void CVideoProcessorDlg::UpdateEmbeddedPreview(bool restorePlacement)
 	{
 		m_osdPlaybackSession.Restart();
 		m_videoDelay.Arm(0);
-		m_cadenceIntervalEstimate.Reset();
+		PauseOsdTrend(m_cadenceIntervalEstimate,"preview_suspension_changed");
 	}
 }
 
@@ -17310,6 +17323,7 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 	// treat the theoretical capture fallback as measured drift evidence.
 	CadenceIntervalEstimate::Contract cadenceContract;
 	cadenceContract.monitor = monitorDeviceName;
+	cadenceContract.signalGeneration = m_captureDevice ? m_captureDevice->InputSignalGeneration() : 0;
 	cadenceContract.captureNominalHz = nominalInputRefreshRate;
 	cadenceContract.displayNominalHz = activeTargetRefreshRate;
 	cadenceContract.overrideHz = displayRefreshRateOverridden ?
@@ -17335,7 +17349,7 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 		(!hasMeasuredCaptureRate || cadenceDisplayRate <= 0.0);
 	// One read of the observer's nonblocking snapshot. This UI-only trend
 	// does not select images, alter the scene target or schedule delay actions.
-	ObservedPresentationV2 driftSample{};
+	ObservedPresentationV3 driftSample{};
 	const auto* driftRenderer = dynamic_cast<const LibplaceboPluginVideoRenderer*>(m_videoRenderer.get());
 	// Check window stacking independently of OSD visibility, measured
 	// clock availability and drift overrides. Never run this on a preview.
@@ -17349,15 +17363,20 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 	const bool showPresentMode = m_statsOverlayRequestedVisible && cadenceCaptureActive;
 	const bool measureDisplayRate = driftRenderer && cadenceCaptureActive && cadenceContract.rateSource == 3;
 	const bool observedDisplay = driftRenderer && (fullscreenPlayback || measureDisplayRate || showPresentMode) &&
-		!resetCounters && m_osdPlaybackSession.CurrentPhase() == OsdPlaybackSession::Phase::Counting &&
+		m_osdPlaybackSession.CurrentPhase() == OsdPlaybackSession::Phase::Counting &&
 		driftRenderer->GetObservedPresentation(driftSample);
 	// Use only for the Display Rate row. Keep renderer timing, D/R and
 	// planned corrections independent of this measurement. A missed
 	// nonblocking read falls back immediately, preserving history only
 	// if the next publication can prove continuity.
-	if (!measureDisplayRate || resetCounters ||
+	if (!measureDisplayRate ||
 		m_osdPlaybackSession.CurrentPhase() != OsdPlaybackSession::Phase::Counting)
 		m_osdDisplayRate.Reset();
+	if (m_cadenceInputLocked == InputLocked::NO)
+		m_osdClockOffset.Reset();
+	double measuredOffsetMs = 0;
+	const bool haveMeasuredOffset = observedDisplay &&
+		m_osdClockOffset.Observe(driftSample, measuredOffsetMs, cadenceContract.signalGeneration, driftSample.progress);
 	const double presentMonHz = measureDisplayRate && observedDisplay ?
 		m_osdDisplayRate.Observe(driftSample) : 0.0;
 	const double fallbackHz = OsdTimingPolicy::WarmingEnabled ?
@@ -17368,7 +17387,7 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 	const bool watchOutput = FullscreenEdgeWatch::Eligible(fullscreenPlayback,
 		m_fullscreenFlipRecovery.Preferred(), m_fullscreenMonitorName.GetString(),
 		activeTargetRefreshRate > 0.0 ? m_osdTargetName.monitorFriendlyDeviceName : nullptr,
-		fullscreenPlayback && !resetCounters && m_captureDevice && driftRenderer->HasPresentedLiveFrame());
+		fullscreenPlayback && m_captureDevice && driftRenderer->HasPresentedLiveFrame());
 	const uint64_t frames = watchOutput ? m_captureDevice->VideoFrameCapturedCount() : 0;
 	const bool advanced = m_fullscreenEdgeProgress.Advanced(frames);
 	if (!watchOutput) {
@@ -17407,14 +17426,68 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 	// During startup the renderer can already see composition, but its
 	// delay may still change. Never use a mode-only report as drift evidence.
 	const bool observedDrift = observedDisplay && trendEligible && driftSample.totalMs > 0;
-	m_cadenceIntervalEstimate.Update(GetTickCount64(),
-		hasMeasuredCaptureRate && cadenceCaptureActive ? measuredCaptureRate : 0.0,
-		cadenceDisplayRate, cadenceContract, cadenceWaitingForRates, observedDrift ? &driftSample : nullptr);
+	const bool wasRecoveringTrend = m_cadenceIntervalEstimate.RecoveringTrend();
+	const auto priorTrend = m_cadenceIntervalEstimate.LastObservation();
+	const auto priorMisses = m_cadenceIntervalEstimate.MissedReads();
+	const auto priorReason = m_cadenceIntervalEstimate.PauseReason();
+	const double spanMs = observedDrift && priorTrend.screen && priorTrend.frequency>0 &&
+		priorTrend.frequency==driftSample.frequency ?
+		(driftSample.screen-priorTrend.screen)*1000.0/priorTrend.frequency : -1.0;
+	if (observedDrift && m_osdClockOffset.StepChanged()) {
+		// Do not fit a clock slope across a source or refresh step, even
+		// if the net timing change in this UI interval was zero.
+		const auto& p=driftSample.progress;
+		const auto& adjustment=driftSample.adjustment;
+		const bool plannedDrop=adjustment.direction<0 && p.Matches(-1,adjustment.source);
+		const char* reason=plannedDrop ? "planned_drop" : p.plannedRepeat ? "planned_repeat" :
+			p.refreshes>1 ? "held_refresh" :
+			p.source==p.priorSource ? "source_reuse" :
+			p.source>p.priorSource+1 ? "source_skip" : "scanout_step";
+		m_cadenceIntervalEstimate.PauseRenderer(reason);
+		DebugLog::Log("OSD scanout event: serial=%llu from=%llu to=%llu refreshes=%u skipped=%llu reused=%llu held=%llu accounted_ms=%.4f retained_s=%.3f",
+			p.serial,p.priorSource,p.source,p.refreshes,p.skipped,p.reused,p.held,
+			m_osdClockOffset.AccountedMs(),m_cadenceIntervalEstimate.TrendSeconds());
+	}
+	if (!cadenceCaptureActive && cadenceContract.signalGeneration && m_cadenceInputLocked == InputLocked::YES)
+		m_cadenceIntervalEstimate.PauseRenderer("capture_inactive");
+	else
+		m_cadenceIntervalEstimate.Update(GetTickCount64(),
+			hasMeasuredCaptureRate && cadenceCaptureActive ? measuredCaptureRate : 0.0,
+			cadenceDisplayRate, cadenceContract, cadenceWaitingForRates, observedDrift ? &driftSample : nullptr);
+	if (wasRecoveringTrend != m_cadenceIntervalEstimate.RecoveringTrend()) {
+		const double retained = m_cadenceIntervalEstimate.TrendSeconds();
+		const bool paused=m_cadenceIntervalEstimate.RecoveringTrend();
+		DebugLog::Log("OSD trend recovery: state=%s retained_s=%.3f source=%llu mode=%u gaps=%llu"
+			" reason=%s prior_source=%llu span_ms=%.3f missed_reads=%u prior_gaps=%llu"
+			" shown=%llu prior_shown=%llu intervals=%llu prior_intervals=%llu delay_ms=%.4f prior_delay_ms=%.4f error=%u",
+			paused ? "paused" : retained > 0 ? "resumed" : "reset",
+			retained, driftSample.source, static_cast<unsigned>(driftSample.mode), driftSample.counts.gaps,
+			paused ? m_cadenceIntervalEstimate.PauseReason() : priorReason,
+			priorTrend.source,spanMs,priorMisses,priorTrend.counts.gaps,
+			driftSample.counts.displayed,priorTrend.counts.displayed,driftSample.counts.intervals,
+			priorTrend.counts.intervals,driftSample.totalMs,priorTrend.totalMs,driftSample.counts.error);
+	} else if (!wasRecoveringTrend && priorMisses && !m_cadenceIntervalEstimate.MissedReads() &&
+		observedDrift && m_cadenceIntervalEstimate.TrendSeconds()>0 &&
+		m_cadenceIntervalEstimate.LastObservation().source==driftSample.source &&
+		driftSample.source>priorTrend.source && driftSample.screen>priorTrend.screen &&
+		priorTrend.counts.cutoff==driftSample.counts.cutoff && priorTrend.counts.gaps==driftSample.counts.gaps) {
+		DebugLog::Log("OSD trend read: result=continued missed_reads=%u prior_source=%llu source=%llu span_ms=%.3f gaps=%llu retained_s=%.3f",
+			priorMisses,priorTrend.source,driftSample.source,spanMs,driftSample.counts.gaps,m_cadenceIntervalEstimate.TrendSeconds());
+	} else if (!priorMisses && m_cadenceIntervalEstimate.MissedReads()) {
+		DebugLog::Log("OSD trend read: result=missed reason=%s prior_source=%llu",
+			cadenceWaitingForRates ? "rates_pending" : !cadenceCaptureActive ? "capture_inactive" :
+			!observedDisplay ? "presentation_unavailable" : !trendEligible ? "ineligible" :
+			!driftSample.counts.fresh ? "stale" : !(driftSample.totalMs>0) ? "delay_unavailable" : "loss_notification",
+			priorTrend.source);
+	}
 	const ULONGLONG cadenceLogTick = GetTickCount64();
 	if (cadenceCaptureActive &&
 		cadenceLogTick - m_lastCadenceIntervalLogTick >= (DebugLog::IsEnhancedLoggingEnabled() ? 10000 : 60000))
 	{
 		m_lastCadenceIntervalLogTick = cadenceLogTick;
+		if (haveMeasuredOffset)
+			DebugLog::Log("OSD measured offset: origin_ms=%.4f offset_ms=%.4f sample_ms=%.4f correction_target_ms=%.4f",
+				m_osdClockOffset.OriginMs(), measuredOffsetMs, driftSample.totalMs, driftSample.referenceMs);
 		if (measureDisplayRate)
 			DebugLog::Log("OSD display rate: source=%s hz=%.9f dxgi_hz=%.9f",
 				presentMonHz > 0.0 ? "presentmon" : "dxgi", osdDisplayHz, fallbackHz);
@@ -17444,7 +17517,7 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 		m_transitionGeneration != m_cpuUsageRendererGeneration)
 	{
 		m_processCpuUsage.Reset();
-		m_cadenceIntervalEstimate.Reset();
+		PauseOsdTrend(m_cadenceIntervalEstimate,"renderer_transition");
 		m_aspectRatioOsd.Reset();
 		m_cpuUsageRenderer = statsRenderer;
 		m_cpuUsageRendererGeneration = m_transitionGeneration;
@@ -17489,9 +17562,9 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 		m_videoRenderer->HasPresentedLiveFrame();
 	const bool finishingWarmup = m_osdPlaybackSession.CurrentPhase() == OsdPlaybackSession::Phase::WarmingUp;
 	const bool snapshotBaseline = m_osdPlaybackSession.Update(statsTick, cadenceCaptureActive, presentedLiveFrame,
-		m_captureDevice ? m_captureDevice->InputSignalGeneration() : 0, resetCounters,
+		m_captureDevice ? m_captureDevice->InputSignalGeneration() : 0,
         !m_activeRendererIsDirectShow && m_rendererFirstFrameRevealPendingGeneration != 0);
-	if (!nativeOverlay && !nativeSweepBanner && !snapshotBaseline)
+	if (!nativeOverlay && !nativeSweepBanner && !snapshotBaseline && !resetCounters)
 		return;
 
 	StatsData stats;
@@ -17710,7 +17783,21 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
             libplaceboRenderer->GetDisplayCounters(stats.displayCounters, snapshotBaseline,
                 snapshotBaseline && finishingWarmup, &stats.headroom);
         if (observedDisplay && !snapshotBaseline && presentedLiveFrame)
-            stats.SetObservedPresentation(driftSample, m_cadenceIntervalEstimate.ProjectionHz());
+        {
+            // A qualified short fit or a full measured-rate window can
+            // describe drift. Only a mature fit can forecast threshold crossing.
+            const auto& estimate = m_cadenceIntervalEstimate;
+            const bool haveEstimate = trendEligible && !estimate.HoldingMeasurements() &&
+                (estimate.UsingTrend() || estimate.EvidenceSeconds() >= DisplayDelayTrend::ProjectionSeconds);
+            stats.SetObservedPresentation(driftSample, estimate.ProjectionHz(),
+                haveEstimate ? estimate.EstimatedDifferenceHz() : 0.0, !estimate.UsingTrend());
+            if (stats.observedPresentMode==3 && !stats.displayCounters.error &&
+                DisplayEventsUnchanged(driftSample.counts,stats.displayCounters)) {
+                stats.adjustment=driftSample.adjustment;
+            }
+            if (haveEstimate && estimate.UsingTrend())
+                stats.driftEvidenceSeconds = estimate.TrendSeconds();
+        }
         if (snapshotBaseline)
             m_videoDelay.Arm(finishingWarmup && stats.hasPlaybackCounters &&
                 m_profileRuntime.HasActionForEvent("renderer.delay_ready") ? stats.displayCounters.cutoff : 0);
@@ -17902,25 +17989,29 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 	if (snapshotBaseline)
 	{
 		m_statsBaseline = stats;
-		DebugLog::Log("OSD playback statistics reset: capture_missed=%llu renderer_dropped=%llu overflow=%llu recovery=%llu submit_gaps=%llu two_refresh=%llu repeats=%llu reason=%s",
+		m_outputBaseline = {};
+		DebugLog::Log("OSD playback statistics reset: capture_missed=%llu renderer_dropped=%llu overflow=%llu recovery=%llu submit_gaps=%llu two_refresh=%llu repeats=%llu reason=live-warmup-complete",
 			stats.capturedDroppedFrames, stats.queueDroppedFrames, stats.overflowDrops,
-			stats.recoveryDrops, stats.longSubmissions, stats.twoRefresh, stats.repeatPresents,
-			resetCounters ? "manual" : "live-warmup-complete");
+			stats.recoveryDrops, stats.longSubmissions, stats.twoRefresh, stats.repeatPresents);
 	}
 	// Preserve raw data for monitoring and diagnostics, including while hidden.
 	StatsData displayed = stats;
 	displayed.playbackPhase = m_osdPlaybackSession.CurrentPhase();
 	if (displayed.playbackPhase == OsdPlaybackSession::Phase::Counting)
 		displayed.Subtract(m_statsBaseline);
+	const bool resetOutput = resetCounters && !snapshotBaseline &&
+		displayed.playbackPhase == OsdPlaybackSession::Phase::Counting;
+	if (resetOutput)
+		m_osdPlaybackSession.ResetElapsed(statsTick);
 	displayed.playbackSeconds = m_osdPlaybackSession.ElapsedSeconds(statsTick);
 
     // Keep the last valid strings for display only. The live observation
     // and the correction state retain their original validity and values.
     auto& lastObservation = m_lastOsdObservation;
-    constexpr uint64_t observationHoldMs = 3000;
+    constexpr uint64_t observationHoldMs = StatsData::BriefGapMs;
     const bool observationContextValid = displayed.isAlphaRenderer && presentedLiveFrame &&
         displayed.playbackPhase == OsdPlaybackSession::Phase::Counting &&
-        !snapshotBaseline && !resetCounters && displayed.displayCounters.cutoff;
+        !snapshotBaseline && displayed.displayCounters.cutoff;
     if (!observationContextValid || lastObservation.window != displayWindow ||
         lastObservation.rendererGeneration != m_transitionGeneration ||
         lastObservation.cutoff != displayed.displayCounters.cutoff ||
@@ -17931,8 +18022,17 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
         const auto mode = displayed.observedPresentMode;
         if (mode)
         {
-            if (mode != lastObservation.mode)
+            if (mode != lastObservation.mode || lastObservation.generation != driftSample.generation ||
+                lastObservation.epoch != driftSample.epoch || lastObservation.revision != driftSample.revision ||
+                lastObservation.viewport != driftSample.viewport || lastObservation.chain != driftSample.chain ||
+                lastObservation.monitor != driftSample.monitor)
                 lastObservation = {};
+            lastObservation.generation = driftSample.generation;
+            lastObservation.epoch = driftSample.epoch;
+            lastObservation.revision = driftSample.revision;
+            lastObservation.viewport = driftSample.viewport;
+            lastObservation.chain = driftSample.chain;
+            lastObservation.monitor = driftSample.monitor;
             lastObservation.window = displayWindow;
             lastObservation.rendererGeneration = m_transitionGeneration;
             lastObservation.cutoff = displayed.displayCounters.cutoff;
@@ -17943,35 +18043,28 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
         else if (lastObservation.mode && statsTick - lastObservation.modeTick <= observationHoldMs)
             displayed.lastObservedPresentMode = lastObservation.mode;
 
-        if (displayed.sceneDetectMode != L"Correction" ||
-            !lastObservation.mode || lastObservation.mode != 3 ||
-            lastObservation.correctionDrops != displayed.sceneDetectCorrectionDrops ||
-            lastObservation.correctionRepeats != displayed.sceneDetectCorrectionRepeats)
-        {
-            lastObservation.correction.Empty();
-            lastObservation.correctionDrops = displayed.sceneDetectCorrectionDrops;
-            lastObservation.correctionRepeats = displayed.sceneDetectCorrectionRepeats;
-        }
-        if (mode == 3 && displayed.observedHz > 0 && displayed.sceneTimingRatesCompatible &&
-            displayed.sceneTimingStatus != L"Checking" && displayed.sceneDetectMode == L"Correction")
-        {
-            displayed.FormatClockRows(lastObservation.drift, lastObservation.correction);
-            lastObservation.clockTick = statsTick;
-        }
-        else if (displayed.observedHz == 0 && !lastObservation.correction.IsEmpty() &&
-            statsTick - lastObservation.clockTick <= 10000)
-        {
-            displayed.lastObservedDrift = lastObservation.drift;
-            displayed.lastObservedCorrection = lastObservation.correction;
-        }
+        if (lastObservation.mode)
+            displayed.UpdateFrameHistory(lastObservation.frame,statsTick,mode ? driftSample.hz : 0);
+
+        if (lastObservation.mode == 3)
+            displayed.UpdateTimingHistory(lastObservation.timing,statsTick,
+                m_cadenceIntervalEstimate.RecoveringTrend() || m_cadenceIntervalEstimate.HoldingMeasurements());
     }
+    // Keep the clock, last-observation cache and correction decisions on
+    // session counts. Only the final displayed outcome rows are relative.
+    if (resetOutput)
+        DebugLog::Log("OSD output counters reset: reason=manual cutoff=%lld elapsed_s=%llu trend_s=%.3f origin_ms=%.4f",
+            displayed.displayCounters.cutoff, displayed.playbackSeconds,
+            m_cadenceIntervalEstimate.TrendSeconds(), m_osdClockOffset.OriginMs());
+    if (displayed.playbackPhase == OsdPlaybackSession::Phase::Counting)
+        m_outputBaseline.Apply(displayed, displayed.displayCounters, resetOutput);
     const auto split = displayed.OutputByCause();
     const bool outputChanged = split.plannedDrops != m_lastLoggedOutput.plannedDrops ||
         split.unplannedDrops != m_lastLoggedOutput.unplannedDrops ||
         split.plannedRepeats != m_lastLoggedOutput.plannedRepeats ||
         split.unplannedRepeats != m_lastLoggedOutput.unplannedRepeats;
     if (displayed.hasPlaybackCounters && displayed.playbackPhase == OsdPlaybackSession::Phase::Counting &&
-        (snapshotBaseline || outputChanged || !m_lastDisplayCountLogTick ||
+        (snapshotBaseline || resetOutput || outputChanged || !m_lastDisplayCountLogTick ||
             statsTick - m_lastDisplayCountLogTick >= (DebugLog::IsEnhancedLoggingEnabled() ? 5000 : 60000)))
     {
         m_lastDisplayCountLogTick = statsTick;

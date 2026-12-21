@@ -124,7 +124,7 @@ public:
 	// False when the plugin lacks it or has not rendered a frame yet.
 	bool GetPlaybackCounters(PlaybackCountersV1& counts) const;
 	bool GetObservedVideoDelay(ObservedVideoDelayV1& delay) const;
-	bool GetObservedPresentation(ObservedPresentationV2& sample) const;
+	bool GetObservedPresentation(ObservedPresentationV3& sample) const;
 	bool QueryFullscreenQueue(double& totalMs, bool& reprime) const;
 	bool GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart = false,
         PresentationHeadroomV4* headroom = nullptr) const;
@@ -135,6 +135,7 @@ private:
 	bool (__cdecl *m_getEstimatedDelay)(const IVideoRenderer*, double*, double*) = nullptr;
 	bool (__cdecl *m_getPlaybackCounters)(const IVideoRenderer*, PlaybackCountersV1*) = nullptr;
 	bool (__cdecl *m_queryFullscreenQueue)(const IVideoRenderer*, double*, bool*) = nullptr;
+	bool (__cdecl *m_getObservedPresentationV3)(const IVideoRenderer*, ObservedPresentationV3*) = nullptr;
 	bool (__cdecl *m_getObservedPresentationV2)(const IVideoRenderer*, ObservedPresentationV2*) = nullptr;
 	bool (__cdecl *m_getObservedPresentation)(const IVideoRenderer*, ObservedVideoDelayV1*) = nullptr;
 	bool (__cdecl *m_getObservedDelay)(const IVideoRenderer*, ObservedVideoDelayV1*) = nullptr;

@@ -53,6 +53,12 @@ struct DisplayDelay
     size_t surplusReserve = 0;
     double surplusCallbackMs = 0, surplusDequeueMs = 0;
 
+    // Scene-only evidence. Never label a short queue as settled.
+    int64_t earlySince = 0;
+    size_t earlyReserve = 0;
+    ScanoutProgress progress{};
+    bool uncertainPhase=false; // first timestamp of a confirmed two-refresh span
+
     // A sample belongs to exactly one output lifetime. Callers additionally
     // decide which modes, source range and age are appropriate for their use.
     bool MatchesOutput(uint64_t sourceGeneration, uint64_t outputEpoch,
@@ -66,6 +72,18 @@ struct DisplayDelay
     {
         return screen > 0 && screen <= now && now - screen <= maxAge;
     }
+};
+
+// Numeric metadata travels with the existing intent until ETW matches it.
+// No device queries or incident formatting on the presentation thread.
+struct SubmissionTiming {
+    uint64_t plannedDrop=0;
+    double referenceMs=0;
+    int64_t ready=0;
+    float preparation=-1, render=-1, credit=-1, oldest=-1;
+    uint32_t depth=0, slots=0, presentId=0;
+    int adjustment=0;
+    uint32_t state=0, confirmations=0;
 };
 
 struct OutputIntent
@@ -90,6 +108,8 @@ struct OutputIntent
     uint32_t screenSourceId = UINT32_MAX;
     bool requireSource = false; // shared or unresolved display path
     size_t startupReserve = 0; // only full or overfull, matched, source-driven film
+    bool trackSources = false; // one progressive source per refresh only
+    SubmissionTiming timing{};
 };
 
 struct ClockRejection
@@ -97,7 +117,7 @@ struct ClockRejection
     uint64_t count = 0, generation = 0, source = 0;
     uint32_t expected = UINT32_MAX, received = UINT32_MAX;
     const char* reason = "";
-    double intervalMs = 0, hz = 0;
+    double intervalMs = 0, hz = 0, followingMs = -1;
 };
 
 inline DisplayDelay MeasureDelay(const OutputIntent& i, int64_t screen, int64_t hz, uint32_t mode)
@@ -308,6 +328,15 @@ public:
     }
 };
 
+// Non-owning observer-thread tap. A gap never implies an omitted source.
+struct MatchListener {
+    virtual void Matched(const OutputIntent&, const PassiveDisplayProtocol::Message&,
+        int64_t frequency, const DisplayCountersV2&, uint32_t cycles,
+        uint64_t pairedSource, const DisplayDelay&) noexcept = 0;
+protected:
+    ~MatchListener() = default;
+};
+
 // One render producer and one observer worker. A full queue loses evidence,
 // never video. The UI publishes only a reset boundary, never a ring index.
 class Meter
@@ -334,6 +363,7 @@ class Meter
     int64_t screen = 0, latestMatched = 0, flipChange = 0;
     DisplayCountersV2 totals{};
     DisplayDelay delay{};
+    ScanoutProgress progress{};
     FlipHistory flipHistory;
     HeadroomWindow headroom;
 
@@ -343,10 +373,17 @@ class Meter
             i.start <= static_cast<int64_t>(e.start) && static_cast<int64_t>(e.start) <= i.end;
     }
 
+    MatchListener* listener=nullptr;
     ClockRejection rejected{};
+    struct Recovery {
+        uint64_t count=0, generation=0, source=0;
+        double firstMs=0, secondMs=0;
+    } recovered{};
+    bool checking=false, justRecovered=false;
     int64_t candidate = 0;
     unsigned cleanIntervals = 0;
     void Boundary() {
+        checking=justRecovered=false;
         screen = flipChange = candidate = 0;
         cleanIntervals = 0;
         delay = {};
@@ -357,12 +394,19 @@ class Meter
     // Submit sequence and swapchain establish which frame this was, not
     // which display supplied its timestamp. Do this before publishing any
     // timing, including transient flip history and recovery evidence.
-    bool AcceptClock(const OutputIntent& i, const Event& e, int64_t frequency, bool sameDisplay)
+    bool AcceptClock(const OutputIntent& i, const Event& e, int64_t frequency, bool sameDisplay, bool confirmed)
     {
         const auto at = static_cast<int64_t>(e.screen);
         const auto reject = [&](const char* why, double interval = 0.0) {
             rejected = {rejected.count + 1, i.generation, i.source, i.screenSourceId,
                 e.screenSourceId, why, interval, i.hz};
+            // Keep the adjacent observation for diagnosis even if it
+            // failed the identity or timing checks. Never extrapolate it.
+            if (size>1 && frequency>0) {
+                const auto& following=pending[(head+1)%Capacity].event;
+                if (following.start && following.disposition==1 && following.screen>e.screen)
+                    rejected.followingMs=(following.screen-e.screen)*1000./frequency;
+            }
             Gap();
             flipHistory = {};
             return false;
@@ -391,7 +435,7 @@ class Meter
             const double periods = (at - candidate) * i.hz / frequency;
             const double nearest = std::round(periods);
             if (nearest < 1 || at - candidate > frequency / 4 ||
-                std::abs(periods - nearest) > 0.04)
+                (!confirmed && std::abs(periods - nearest) > 0.04))
                 return reject("off_cadence", (at - candidate) * 1000.0 / frequency);
             if (cleanIntervals < 3) ++cleanIntervals;
         }
@@ -454,6 +498,20 @@ class Meter
         const double callbackAge = matched ? (next.screen-i.callback)*i.hz/frequency : 0;
         const double transfer = next.totalMs/period-callbackAge;
         const double queued = matched ? (i.dequeue-i.callback)*i.hz/frequency-i.settledReserve : 0;
+        // After a live output change, a full capture FIFO can arrive one
+        // scanout too early. Require all three timestamps on this source
+        // and prove exactly one later refresh lands in the normal band.
+        if (matched && !film && next.phaseSince && !next.heldAt &&
+            transfer>=0 && transfer<=0.35 && std::abs(queued)<0.125 &&
+            age>=1.5 && age<=2.25 && lead>=1.25 && lead<=1.95 &&
+            callbackAge-i.settledReserve>=1.25 &&
+            RefillPhase::Outside(callbackAge*period,(queued+i.settledReserve)*period,i.settledReserve,i.hz) &&
+            !RefillPhase::Outside((callbackAge+1)*period,(queued+i.settledReserve)*period,i.settledReserve,i.hz)) {
+            next.earlyReserve=i.settledReserve;
+            next.earlySince=prior.earlySince && prior.earlyReserve==next.earlyReserve &&
+                next.phaseSince==prior.phaseSince && std::abs(next.totalMs-prior.totalMs)<0.05*period
+                ? prior.earlySince : next.screen;
+        }
         // A late slot changes both the draw and the apparent Present lead.
         // Do not lose the paired evidence in gaps between the legacy bands.
         const bool lateSlot = matched && callbackAge-i.settledReserve>3.0 &&
@@ -524,7 +582,43 @@ class Meter
         }
     }
 
-    void Observe(const OutputIntent& i, const Event& e, int64_t frequency)
+    // An isolated displacement of one ETW timestamp creates two opposite
+    // errors. Validate both adjacent events in source order before accepting
+    // either. Never infer a missing event or retime a measured screen tick.
+    static bool DirectStep(const OutputIntent& prior, const Slot& slot) {
+        const auto& i=slot.intent;
+        const auto& e=slot.event;
+        return e.start && !e.flags && e.mode==3 && e.disposition==1 && e.screen>=e.start &&
+            prior.source && i.source && i.source==prior.source+1 && i.start>prior.end &&
+            prior.trackSources && i.trackSources && prior.perRefresh && i.perRefresh &&
+            !prior.repeat && !i.repeat && !i.plannedRepeat && !i.timing.plannedDrop &&
+            i.swapchain==prior.swapchain && i.threadId==prior.threadId &&
+            i.generation==prior.generation && i.outputEpoch==prior.outputEpoch &&
+            i.viewport==prior.viewport && i.revision==prior.revision &&
+            prior.requireSource && i.requireSource && i.screenSourceId!=UINT32_MAX &&
+            i.screenSourceId==prior.screenSourceId && i.screenSourceId==e.screenSourceId &&
+            i.hz>=10 && i.hz<=500 && std::abs(i.hz-prior.hz)<=i.hz*0.0005;
+    }
+    bool Suspect(const Slot& a, int64_t frequency) const {
+        if (frequency<=0 || justRecovered || mode!=3 || cleanIntervals!=3 ||
+            !screen || candidate!=screen || delay.screen!=screen || !progress.paired ||
+            !DirectStep(previous,a)) return false;
+        const auto at=static_cast<int64_t>(a.event.screen);
+        if (at<=screen) return false;
+        const double error=std::abs((at-screen)*a.intent.hz/frequency-1.);
+        return error>0.04 && error<=0.09;
+    }
+    bool Compensates(const Slot& a, const Slot& b, int64_t frequency) const {
+        if (!DirectStep(a.intent,b)) return false;
+        const auto mid=static_cast<int64_t>(a.event.screen), end=static_cast<int64_t>(b.event.screen);
+        if (end<=mid) return false;
+        const auto scale=a.intent.hz/frequency;
+        const double first=(mid-screen)*scale-1., second=(end-mid)*scale-1.;
+        return first*second<0 && std::abs(second)<=0.09 && std::abs(first+second)<=0.02;
+    }
+
+    enum class Span { Ordinary, Middle, End };
+    void Observe(const OutputIntent& i, const Event& e, int64_t frequency, Span span=Span::Ordinary)
     {
         if (e.flags || !e.mode || (e.disposition != 1 && e.disposition != 2) ||
             (e.disposition == 1 && (!e.screen || e.screen < e.start))) {
@@ -538,6 +632,7 @@ class Meter
             flipChange = 0;
             headroom.Clear();
             ++totals.discarded;
+            if (listener) listener->Matched(i,e,frequency,totals,0,0,delay);
             return; // The last displayed image can still be on screen.
         }
         ++totals.displayed;
@@ -550,7 +645,8 @@ class Meter
             i.threadId == previous.threadId && i.generation == previous.generation &&
             i.outputEpoch == previous.outputEpoch && i.screenSourceId == previous.screenSourceId &&
             i.requireSource == previous.requireSource;
-        if (!AcceptClock(i, e, frequency, sameDisplay)) return;
+        const bool confirmed=span!=Span::Ordinary;
+        if (!AcceptClock(i, e, frequency, sameDisplay, confirmed)) return;
         const bool sameOutput = sameDisplay && i.viewport == previous.viewport;
         const bool sameStream = screen && sameOutput && i.revision == previous.revision && at > screen &&
             // The measured rate can move slightly between publications.
@@ -574,16 +670,18 @@ class Meter
             previous.perRefresh && i.perRefresh && frequency>0 &&
             PresentationConfig::MatchedSourceRate(previous.hz,i.hz);
         if (screen && ((!sameOutput && !viewChange) || mode != e.mode)) Gap();
+        uint32_t cycles=0;
         if (screen && previous.perRefresh && i.perRefresh && frequency > 0) {
             const double periods = (at - screen) * i.hz / frequency;
             const double nearest = std::round(periods);
             // Neither wall-clock submit gaps nor the clock-drift estimate
             // establish scanout. Reject a discontinuity or ambiguous phase.
             if (at > screen && at - screen <= frequency / 4 && nearest >= 1 &&
-                nearest <= 128 && std::abs(periods - nearest) <= 0.04 &&
+                nearest <= 128 && (confirmed || std::abs(periods - nearest) <= 0.04) &&
                 std::abs(i.hz - previous.hz) <= i.hz * 0.005) {
                 ++totals.intervals;
-                totals.held += static_cast<uint64_t>(nearest) - 1;
+                cycles=static_cast<uint32_t>(nearest);
+                totals.held += cycles - 1;
             } else Gap();
         } else if (screen && (!previous.perRefresh || !i.perRefresh)) {
             if (copyWork) ++totals.gaps; // still no cadence evidence across unmatched rates
@@ -598,16 +696,40 @@ class Meter
         if (switched) flipChange = at;
         else if (!continuous || mode != e.mode) flipChange = 0;
         auto next = MeasureDelay(i, at, frequency, e.mode);
+        // Only a consecutive, matched, direct pair proves a source step.
+        // Never infer a skip from missing ETW data or an elapsed CPU timer.
+        progress.tracked=i.trackSources;
+        progress.paired=i.trackSources && previous.trackSources && continuous &&
+            cycles && mode==3 && e.mode==3 && previous.source && i.source>=previous.source &&
+            PresentationConfig::MatchedSourceRate(previous.hz,i.hz) &&
+            (!i.repeat || i.source==previous.source);
+        if (progress.paired) {
+            const auto advance=i.source-previous.source;
+            if (advance!=1 || cycles!=1) {
+                ++progress.serial;
+                progress.skipped+=advance>1 ? advance-1 : 0;
+                progress.reused+=advance==0 ? 1 : 0;
+                progress.held+=cycles-1;
+                progress.priorSource=previous.source;
+                progress.source=i.source;
+                progress.refreshes=cycles;
+                progress.screen=at;
+                progress.plannedRepeat=i.repeat && i.plannedRepeat;
+            }
+        }
+        next.uncertainPhase=span==Span::Middle;
+        if (next.screen) next.progress=progress;
+        if (listener) listener->Matched(i,e,frequency,totals,cycles,
+            progress.paired ? previous.source : 0,next);
+        const bool paired = continuous && screen && next.screen && delay.screen == screen &&
+            e.mode == 3 && mode == 3 && !i.repeat && !previous.repeat && previous.source &&
+            i.source == previous.source+1;
+        if (paired && (confirmed || std::abs((at-screen)*i.hz/frequency-1.0) <= 0.04))
+            next.phaseSince = delay.phaseSince ? delay.phaseSince : screen;
         if (i.settledReserve && continuous && !switched)
             TrackReserve(next, delay, i, frequency);
-        if (continuous && screen && next.screen && delay.screen == screen &&
-            e.mode == 3 && mode == 3 && !i.repeat && !previous.repeat && previous.source &&
-            i.source == previous.source+1) {
-            if (std::abs((at-screen)*i.hz/frequency-1.0) <= 0.04)
-                next.phaseSince = delay.phaseSince ? delay.phaseSince : screen;
-            if (i.screenSourceId!=UINT32_MAX && i.screenSourceId==e.screenSourceId)
-                TrackHold(next, delay, i, frequency);
-        }
+        if (paired && i.screenSourceId!=UINT32_MAX && i.screenSourceId==e.screenSourceId)
+            TrackHold(next, delay, i, frequency);
         if (i.startupReserve && next.phaseSince && !switched && i.perRefresh &&
             i.screenSourceId != UINT32_MAX && i.screenSourceId == e.screenSourceId &&
             i.callback > 0 && i.callback < i.dequeue && i.dequeue <= i.start) {
@@ -647,11 +769,13 @@ class Meter
         latestMatched = 0;
         totals = {};
         totals.cutoff = floor;
+        progress = {};
         flipHistory={};
         Boundary();
     }
 
 public:
+    void Listen(MatchListener* sink) noexcept { listener=sink; }
     bool SubmitIntent(const OutputIntent& i) noexcept
     {
         const auto n = write.load(std::memory_order_relaxed);
@@ -674,7 +798,8 @@ public:
     }
     PresentationHeadroomV4 Headroom() const { return headroom.Snapshot(); }
     double LastDisplayWaitMs() const { return headroom.LastDisplayWaitMs(); }
-    DisplayDelay LatestDelay() const { return delay; }
+    DisplayDelay LatestDelay() const { return checking ? DisplayDelay{} : delay; }
+    const auto& RecoveredClock() const { return recovered; }
     const ClockRejection& RejectedClock() const { return rejected; }
     void ReportGap()
     {
@@ -731,7 +856,29 @@ public:
         read.store(n, std::memory_order_release);
         while (size) {
             const auto& slot = pending[head];
-            if (slot.event.start) Observe(slot.intent, slot.event, frequency);
+            if (slot.event.start) {
+                checking=false;
+                if (Suspect(slot,frequency)) {
+                    const auto& next=pending[(head+1)%Capacity];
+                    if (size<2 || !next.event.start) {
+                        if (size<2 || latestMatched-next.intent.end<=frequency/4) {
+                            checking=true;
+                            break; // observer metadata only, bounded by the normal ETW loss policy
+                        }
+                    } else if (Compensates(slot,next,frequency)) {
+                        const auto mid=static_cast<int64_t>(slot.event.screen);
+                        recovered={recovered.count+1,slot.intent.generation,slot.intent.source,
+                            (mid-screen)*1000./frequency,(static_cast<int64_t>(next.event.screen)-mid)*1000./frequency};
+                        Observe(slot.intent,slot.event,frequency,Span::Middle);
+                        Observe(next.intent,next.event,frequency,Span::End);
+                        justRecovered=true;
+                        Pop(); Pop();
+                        continue;
+                    }
+                }
+                justRecovered=false;
+                Observe(slot.intent, slot.event, frequency);
+            }
             // Windows delivers ETW in batches, sometimes over two seconds
             // late. Advance only on matched video event time, never because
             // the wall clock advanced while waiting for a batch. With no

@@ -22,10 +22,11 @@ public:
         double displayNominalHz = 0.0;
         double overrideHz = 0.0;
         int rateSource = 0;
+        uint64_t signalGeneration = 0; // advances even on same-format HDMI reacquisition
 
         bool operator==(const Contract& other) const
         {
-            return monitor == other.monitor &&
+            return signalGeneration == other.signalGeneration && monitor == other.monitor &&
                 captureNominalHz == other.captureNominalHz &&
                 displayNominalHz == other.displayNominalHz &&
                 overrideHz == other.overrideHz && rateSource == other.rateSource;
@@ -57,6 +58,15 @@ public:
         m_initialDifferenceHz = 0.0;
     }
 
+    // No contribution from renderer downtime. The next Update still
+    // validates the complete physical contract, including the input signal.
+    void PauseRenderer(const char* reason="renderer_transition")
+    {
+        if (!m_started || !m_contract.signalGeneration) { Reset(); return; }
+        m_ratesPaused = true;
+        m_trend.PauseRenderer(reason);
+    }
+
     void Update(uint64_t nowMs, double captureHz, double displayHz,
         const Contract& contract, bool waitingForRates = false,
         const ObservedVideoDelayV1* observed = nullptr)
@@ -68,9 +78,11 @@ public:
         if (!std::isfinite(captureHz) || !std::isfinite(displayHz) ||
             captureHz <= 0.0 || displayHz <= 0.0)
         {
-            m_trend.Reset();
             if (waitingForRates && m_started)
             {
+                // Same active input and output. Require a fresh, validated
+                // endpoint before using any retained observations.
+                m_trend.Miss();
                 m_ratesPaused = true;
                 return; // Display the established estimate; add no synthetic evidence.
             }
@@ -82,7 +94,8 @@ public:
         // always wins. A missed UI read falls back immediately and never votes.
         if (observed && contract.rateSource == 3 && contract.overrideHz == 0.0 &&
             PresentationConfig::SameCaptureMode(captureHz, displayHz, observed->hz))
-            m_trend.Observe(*observed, captureHz);
+            m_trend.Observe(*observed, captureHz, contract.signalGeneration &&
+                !contract.monitor.empty() && contract.captureNominalHz>0 && contract.displayNominalHz>0);
         else if (!observed && contract.rateSource == 3 && contract.overrideHz == 0.0 &&
             PresentationConfig::MatchedCaptureRate(captureHz, displayHz))
             m_trend.Miss();
@@ -108,7 +121,7 @@ public:
         m_samples.push_back({m_lastMs, nowMs, captureHz - displayHz});
         m_lastMs = nowMs;
         // Keep the ten-minute rate fallback independent of the longer
-        // uninterrupted display-delay fit. Overrides and madVR use three.
+        // segmented display-delay fit. Overrides and madVR use three.
         const uint64_t windowMs = contract.rateSource == 3 && contract.overrideHz == 0.0
             ? 600000 : 180000;
         const uint64_t cutoff = nowMs > windowMs ? nowMs - windowMs : 0;
@@ -128,6 +141,10 @@ public:
 
     bool HoldingMeasurements() const { return m_ratesPaused; }
 
+    bool RecoveringTrend() const { return m_trend.Recovering(); }
+    unsigned MissedReads() const { return m_trend.MissedReads(); }
+    const char* PauseReason() const { return m_trend.PauseReason(); }
+    const ObservedVideoDelayV1& LastObservation() const { return m_trend.Last(); }
     bool UsingTrend() const { return m_trend.Ready(); }
     double TrendSeconds() const { return m_trend.Seconds(); }
     double EstimatedDifferenceHz() const {
@@ -137,7 +154,8 @@ public:
     // Never turn a rates-only fallback or a short regression into a countdown.
     // Allow one UI observation interval at the edge of ten minutes.
     double ProjectionHz() const {
-        return UsingTrend() && TrendSeconds() >= 599.0 ? m_trend.DifferenceHz() : 0.0;
+        return UsingTrend() && TrendSeconds() >= DisplayDelayTrend::ProjectionSeconds
+            ? m_trend.DifferenceHz() : 0.0;
     }
 
     double MeanDifferenceHz() const

@@ -19,6 +19,9 @@ class D3D11PlanarStage {
     struct Pair {
         Texture plane[2];
         D3D11_MAPPED_SUBRESOURCE mapped[2]{};
+        bool preMapped=false; // renderer only, transferred to the first job
+        bool warming=false;   // worker only after Start
+        uint64_t uses=0;
     };
     enum class State { Idle, Writing, Ready };
 public:
@@ -37,7 +40,7 @@ public:
     // another mapping failure must not be hidden by rotating the pool.
     static constexpr size_t PoolSize=3;
     template<typename TryPair>
-    static HRESULT MapAvailable(size_t& cursor, TryPair tryPair) {
+    static HRESULT MapAvailable(size_t& cursor, TryPair tryPair, bool haveSpare=false) {
         for (size_t offset=0; offset<PoolSize; ++offset) {
             const size_t index=(cursor+offset)%PoolSize;
             const HRESULT hr=tryPair(index);
@@ -45,14 +48,40 @@ public:
             if (SUCCEEDED(hr)) cursor=(index+1)%PoolSize;
             return hr;
         }
-        return DXGI_ERROR_WAS_STILL_DRAWING;
+        // Leave the normal rotation unchanged. Only try the spare when
+        // every ordinary pair is still in use by an earlier GPU copy.
+        return haveSpare ? tryPair(PoolSize) : DXGI_ERROR_WAS_STILL_DRAWING;
+    }
+    struct CopyCost {
+        unsigned pair=0;
+        uint64_t use=0, cycles=0;
+        double cpuMs=-1;
+        bool warmed=false;
+    };
+    struct Warmup {
+        unsigned mapped=0, warmed=0, claimed=0;
+        double ms[PoolSize+1]{};
+    };
+    // Read only after publication. The worker never modifies the report again.
+    bool WarmupResult(Warmup& result) const {
+        if (!warmDone.load(std::memory_order_acquire)) return false;
+        result=warm;
+        return true;
+    }
+    bool TakeWarmup(Warmup& result) {
+        if (warmReported || !WarmupResult(result)) return false;
+        warmReported=true;
+        return true;
     }
     struct Counters {
+        CopyCost peakCost{}, staleCost{}, spareCost{};
+        uint64_t spareSequence=0;
+        double spareMs=0, spareWakeMs=0;
         uint64_t offered=0, copied=0, stale=0, busy=0, mapMiss=0, failures=0;
         uint64_t busyPairs=0, alternate=0, retries=0, retryOffered=0, beforeSlot=0, afterSlot=0;
         uint64_t lockMiss=0, headBefore=0, headAfter=0, missingHead=0, missingNext=0;
         uint64_t lateAttempts=0, lateOffers=0;
-        uint64_t aheadOffers=0, fallbackOffers=0;
+        uint64_t aheadOffers=0, fallbackOffers=0, spareOffers=0, residentRetries=0;
         uint64_t peakGeneration=0, peakSequence=0;
         int64_t peakOffer=0, peakWake=0, peakReady=0;
         uint64_t staleGeneration=0, staleSequence=0;
@@ -65,6 +94,7 @@ public:
         const char* first="none";
         const char* last="none";
         const char* pass="none";
+        CopyCost cost{};
     };
 
     // A retry belongs to one render-loop iteration. Never keep a successor
@@ -86,7 +116,7 @@ public:
     D3D11PlanarStage& operator=(const D3D11PlanarStage&) = delete;
     ~D3D11PlanarStage() { Stop(); }
 
-    bool Start(ID3D11Device* device, int width, int height, int chromaHeight) {
+    bool Start(ID3D11Device* device, int width, int height, int chromaHeight, bool sceneSpare=false) {
         if (!device || context || width <= 0 || width % 2 || height <= 0 ||
             width > 4096 || height > 2160 ||
             (chromaHeight != height && chromaHeight != (height+1)/2)) return false;
@@ -95,8 +125,9 @@ public:
         rowBytes = static_cast<unsigned>(width)*2;
         rows[0] = height;
         rows[1] = chromaHeight;
+        D3D11_TEXTURE2D_DESC staging[2]{};
         for (int i=0; i<2; ++i) {
-            D3D11_TEXTURE2D_DESC desc{};
+            auto& desc=staging[i];
             desc.Width = i ? width/2 : width;
             desc.Height = rows[i];
             desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
@@ -109,16 +140,44 @@ public:
             desc.Usage = D3D11_USAGE_STAGING;
             desc.BindFlags = 0;
             desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-            for (auto& pair : pool) {
-                if (FAILED(device->CreateTexture2D(&desc,nullptr,pair.plane[i].GetAddressOf()))) {
+            for (size_t index=0; index<PoolSize; ++index) {
+                if (FAILED(device->CreateTexture2D(&desc,nullptr,pool[index].plane[i].GetAddressOf()))) {
                     Stop(); return false;
+                }
+            }
+        }
+        // Allocate optional upload space last so it cannot crowd out either
+        // destination or any of the three normal staging pairs.
+        if (sceneSpare) {
+            for (int i=0; i<2; ++i) {
+                if (FAILED(device->CreateTexture2D(&staging[i],nullptr,pool.back().plane[i].GetAddressOf()))) {
+                    for (auto& plane : pool.back().plane) plane.Reset();
+                    break;
                 }
             }
         }
         wake = CreateEventW(nullptr,FALSE,FALSE,nullptr);
         if (!wake) { Stop(); return false; }
         quitting.store(false);
-        try { worker = std::thread(&D3D11PlanarStage::Run,this); }
+        try {
+            if (sceneSpare) {
+                completion=std::make_shared<DxgiFlipQueue::Signal>();
+                completion->handle=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+                if (!completion->handle) completion.reset();
+            }
+            // New resources only. Mapping stays on the context owner. A
+            // declined pre-map simply takes the usual path on first offer.
+            if (sceneSpare) {
+                for (size_t k=0; k<pool.size(); ++k) {
+                    auto& pair=pool[k];
+                    if (!pair.plane[1] || FAILED(MapPair(pair))) continue;
+                    pair.preMapped=pair.warming=true;
+                    warm.mapped|=1u<<k;
+                }
+            }
+            warmEnabled=sceneSpare;
+            worker = std::thread(&D3D11PlanarStage::Run,this);
+        }
         catch (...) { Stop(); return false; }
         return true;
     }
@@ -129,17 +188,25 @@ public:
             SetEvent(wake);
             worker.join();
         }
+        completion.reset();
         if (wake) { CloseHandle(wake); wake=nullptr; }
         if (mapped) Unmap();
         state.store(State::Idle);
         pending={}; resident={}; parked=nullptr; prepared={}; preparedJob={};
         declined={}; cursor=0; stats={}; job={}; issued={};
-        for (auto& p : pool) for (auto& t : p.plane) t.Reset();
+        for (auto& p : pool) {
+            if (p.preMapped) for (auto& plane : p.plane) context->Unmap(plane.Get(),0);
+            p=Pair{};
+        }
+        warmDone.store(false);
+        warmEnabled=warmReported=false;
+        warm={}; warmRow=0; warmPlane=0; warmIndex=0;
         for (auto& t : output) t.Reset();
         context.Reset();
     }
 
     bool Active() const { return wake != nullptr; }
+    bool HasSpare() const { return pool.back().plane[1].Get()!=nullptr; }
     bool Matches(int w, int h, int ch) const {
         return Active() && w==static_cast<int>(rowBytes/2) && h==rows[0] && ch==rows[1];
     }
@@ -177,12 +244,31 @@ public:
         return result==OfferResult::Busy;
     }
 
+    // Render thread, once before releasing the lock for a DXGI wait. Clear
+    // an old notification first, then cover a publish racing that reset.
+    // The lease outlives a stage reset while the render lock is released.
+    DxgiFlipQueue::Lease WatchPending() const {
+        if (!completion || !pending.owner) return {};
+        ResetEvent(completion->handle);
+        if (state.load(std::memory_order_acquire)==State::Ready) SetEvent(completion->handle);
+        return completion;
+    }
+
     // Only while already waiting for DXGI. The normal slot retry still runs
     // on a miss. Never replace a different worker job or cross a source gap.
     bool AdvanceWhileWaiting(const Source& head, const Source& next) {
         if (!head.owner || !next.owner || !next.sequence || next.generation!=head.generation ||
-            next.sequence!=head.sequence+1 || !pending.Same(head) || !Issue(head)) return false;
-        ++stats.beforeSlot;
+            next.sequence!=head.sequence+1 || parked) return false;
+        if (Resident(head)) {
+            // Issuing the head can succeed before any pair is free for the
+            // successor. Retry on the existing wake, without issuing twice
+            // or letting TryOffer retire a different completed job.
+            if (pending.owner || state.load(std::memory_order_acquire)!=State::Idle) return false;
+            ++stats.residentRetries;
+        } else {
+            if (!pending.Same(head) || !Issue(head)) return false;
+            ++stats.beforeSlot;
+        }
         if (TryOffer(next,"ahead")!=OfferResult::Submitted) return false;
         ++stats.aheadOffers;
         return true;
@@ -261,6 +347,10 @@ private:
     OfferResult TryOffer(const Source& next, const char* pass) {
         if (!Active() || !next.owner || !next.pixels || !next.generation || !next.sequence ||
             next.bytes < size_t(rowBytes)*(rows[0]+rows[1]) || Resident(next)) return OfferResult::Rejected;
+        // A hard map failure also ends the remaining wait, slot and draw
+        // attempts for this exact payload. A busy GPU is retryable.
+        const auto* miss=FindMiss(next);
+        if (miss && miss->mapFailed) return OfferResult::Rejected;
         const auto s=state.load(std::memory_order_acquire);
         if (s==State::Writing) {
             ++stats.busy;
@@ -274,6 +364,7 @@ private:
             stats.staleOffer=job.offer;
             stats.staleWake=job.wake;
             stats.staleReady=job.ready;
+            stats.staleCost=job.cost;
             Unmap();
             pending={};
             ++stats.stale;
@@ -283,20 +374,19 @@ private:
         const HRESULT result=MapAvailable(cursor,[&](size_t index) {
             auto& pair=pool[index];
             if (&pair==parked) return DXGI_ERROR_WAS_STILL_DRAWING;
-            for (int i=0; i<2; ++i) {
-                const HRESULT hr=context->Map(pair.plane[i].Get(),0,D3D11_MAP_WRITE,
-                    D3D11_MAP_FLAG_DO_NOT_WAIT,&pair.mapped[i]);
-                if (FAILED(hr) || !pair.mapped[i].pData || pair.mapped[i].RowPitch<rowBytes) {
-                    if (SUCCEEDED(hr)) context->Unmap(pair.plane[i].Get(),0);
-                    if (i) context->Unmap(pair.plane[0].Get(),0);
+            if (!pair.preMapped) {
+                const HRESULT hr=MapPair(pair);
+                if (FAILED(hr)) {
                     if (hr==DXGI_ERROR_WAS_STILL_DRAWING) ++stats.busyPairs;
-                    return FAILED(hr) ? hr : E_FAIL;
+                    return hr;
                 }
             }
+            pair.preMapped=false;
             mapped=&pair;
-            if (index!=first) ++stats.alternate;
+            if (index==PoolSize) ++stats.spareOffers;
+            else if (index!=first) ++stats.alternate;
             return S_OK;
-        });
+        },HasSpare());
         if (FAILED(result)) {
             if (result==DXGI_ERROR_WAS_STILL_DRAWING) {
                 ++stats.mapMiss;
@@ -304,13 +394,13 @@ private:
                 return OfferResult::Busy;
             } else {
                 ++stats.failures;
-                Decline(next,"map_error");
+                Decline(next,"map_error",true);
             }
             return OfferResult::Rejected;
         }
         pending=next;
         job={};
-        if (const auto* m=FindMiss(next)) { job.first=m->first; job.last=m->last; }
+        if (miss) { job.first=miss->first; job.last=miss->last; }
         job.pass=pass;
         job.offer=DxgiFlipQueue::Now();
         state.store(State::Writing,std::memory_order_release);
@@ -355,6 +445,12 @@ private:
             const double wakeMs=DxgiFlipQueue::Ms(job.wake-job.offer);
             const double copyMs=DxgiFlipQueue::Ms(job.ready-job.wake);
             const double totalMs=DxgiFlipQueue::Ms(job.ready-job.offer);
+            if (job.cost.pair==PoolSize && (!stats.spareSequence || copyMs>stats.spareMs)) {
+                stats.spareCost=job.cost;
+                stats.spareSequence=pending.sequence;
+                stats.spareMs=copyMs;
+                stats.spareWakeMs=wakeMs;
+            }
             if (wakeMs>stats.wakePeakMs) stats.wakePeakMs=wakeMs;
             if (copyMs>stats.workerPeakMs) stats.workerPeakMs=copyMs;
             if (totalMs>stats.readyPeakMs) {
@@ -364,16 +460,87 @@ private:
                 stats.peakOffer=job.offer;
                 stats.peakWake=job.wake;
                 stats.peakReady=job.ready;
+                stats.peakCost=job.cost;
             }
         }
         mapped=nullptr;
     }
 
+    HRESULT MapPair(Pair& pair) {
+        for (int i=0; i<2; ++i) {
+            const HRESULT hr=context->Map(pair.plane[i].Get(),0,D3D11_MAP_WRITE,
+                D3D11_MAP_FLAG_DO_NOT_WAIT,&pair.mapped[i]);
+            if (FAILED(hr) || !pair.mapped[i].pData || pair.mapped[i].RowPitch<rowBytes) {
+                if (SUCCEEDED(hr)) context->Unmap(pair.plane[i].Get(),0);
+                if (i) context->Unmap(pair.plane[0].Get(),0);
+                return FAILED(hr) ? hr : E_FAIL;
+            }
+        }
+        return S_OK;
+    }
+
+    Warmup warm{};
+    std::atomic<bool> warmDone{false};
+    bool warmEnabled=false, warmReported=false;
+    size_t warmIndex=0;
+    int warmPlane=0, warmRow=0;
+
+    // Same writer as real copies. Touch the rarely used spare first. Yield
+    // between small chunks and permanently retire a pair on its first job,
+    // even when that job interrupts a partial warmup. Never map or issue here.
+    void WarmIdle() {
+        while (warmIndex<pool.size()) {
+            const auto k=(warmIndex+PoolSize)%pool.size();
+            auto& pair=pool[k];
+            if (pair.warming) {
+                const auto begin=DxgiFlipQueue::Now();
+                const auto& dest=pair.mapped[warmPlane];
+                const int chunk=static_cast<int>(65536/rowBytes);
+                const int end=(std::min)(rows[warmPlane],warmRow+chunk);
+                for (; warmRow<end; ++warmRow)
+                    std::memset(static_cast<uint8_t*>(dest.pData)+size_t(warmRow)*dest.RowPitch,0,rowBytes);
+                if (end==rows[warmPlane]) {
+                    warmRow=0;
+                    if (++warmPlane==2) {
+                        std::atomic_thread_fence(std::memory_order_seq_cst);
+                        pair.warming=false;
+                        warm.warmed|=1u<<k;
+                    }
+                }
+                warm.ms[k]+=DxgiFlipQueue::Ms(DxgiFlipQueue::Now()-begin);
+            }
+            if (!pair.warming) { ++warmIndex; warmPlane=warmRow=0; }
+            if (quitting.load() || state.load(std::memory_order_acquire)==State::Writing) return;
+        }
+        warmDone.store(true,std::memory_order_release);
+    }
+
+    static uint64_t ThreadCpu() {
+        FILETIME creation,exit,kernel,user;
+        if (!GetThreadTimes(GetCurrentThread(),&creation,&exit,&kernel,&user)) return UINT64_MAX;
+        const auto ticks=[](FILETIME t) { return (uint64_t(t.dwHighDateTime)<<32)|t.dwLowDateTime; };
+        return ticks(kernel)+ticks(user);
+    }
+
     void Run() {
-        while (WaitForSingleObject(wake,INFINITE)==WAIT_OBJECT_0) {
+        for (;;) {
+            if (warmEnabled && !warmDone.load() && !quitting.load() &&
+                state.load(std::memory_order_acquire)!=State::Writing) WarmIdle();
+            if (WaitForSingleObject(wake,INFINITE)!=WAIT_OBJECT_0) return;
             if (quitting.load()) return;
             if (state.load(std::memory_order_acquire)!=State::Writing) continue;
             job.wake=DxgiFlipQueue::Now();
+            auto& cost=job.cost;
+            cost.pair=static_cast<unsigned>(mapped-pool.data());
+            cost.use=++mapped->uses;
+            cost.warmed=(warm.warmed & (1u<<cost.pair))!=0;
+            if (mapped->warming) {
+                mapped->warming=false;
+                warm.claimed|=1u<<cost.pair;
+            }
+            ULONG64 cycles=0, endCycles=0;
+            const auto cpu=ThreadCpu();
+            const bool measured=QueryThreadCycleTime(GetCurrentThread(),&cycles)!=FALSE;
             const uint8_t* src=pending.pixels;
             for (int i=0; i<2; ++i) {
                 const auto& dest=mapped->mapped[i];
@@ -392,35 +559,45 @@ private:
             }
             // Publish writes to mapping memory before another thread unmaps it.
             std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (measured && QueryThreadCycleTime(GetCurrentThread(),&endCycles))
+                cost.cycles=endCycles-cycles;
+            const auto endCpu=ThreadCpu();
+            if (endCpu!=UINT64_MAX && endCpu>=cpu) cost.cpuMs=(endCpu-cpu)/10000.0;
             job.ready=DxgiFlipQueue::Now();
             state.store(State::Ready,std::memory_order_release);
+            if (completion) SetEvent(completion->handle);
         }
     }
 
-    // Keep only diagnostic identity for the current and successor offers.
-    // Never retain a converted buffer to explain a missed upload.
+    // Track refusals without retaining the current or successor payload.
     struct Miss {
         uint64_t generation=0, sequence=0;
         std::weak_ptr<const void> owner;
         const char* first=nullptr;
         const char* last=nullptr;
+        const uint8_t* pixels=nullptr;
+        size_t bytes=0;
+        bool mapFailed=false;
     };
     std::array<Miss,2> declined{};
-    void Decline(const Source& src, const char* reason) {
+    void Decline(const Source& src, const char* reason, bool mapFailed=false) {
         auto& miss=declined[src.sequence%declined.size()];
-        if (FindMiss(src)) miss.last=reason;
-        else miss={src.generation,src.sequence,src.owner,reason,reason};
+        if (!FindMiss(src)) miss={src.generation,src.sequence,src.owner,reason,reason,src.pixels,src.bytes};
+        if (!miss.mapFailed) {
+            miss.last=reason;
+            miss.mapFailed=mapFailed;
+        }
     }
     const Miss* FindMiss(const Source& src) const {
         const auto& miss=declined[src.sequence%declined.size()];
         return miss.last && miss.generation==src.generation && miss.sequence==src.sequence &&
-            miss.owner.lock()==src.owner ? &miss : nullptr;
+            miss.pixels==src.pixels && miss.bytes==src.bytes && miss.owner.lock()==src.owner ? &miss : nullptr;
     }
     const char* Declined(const Source& src) const {
         const auto* m=FindMiss(src);
         return m ? m->last : "unoffered";
     }
-    std::array<Pair,PoolSize> pool{};
+    std::array<Pair,PoolSize+1> pool{};
     size_t cursor=0;
     Texture output[2];
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
@@ -433,6 +610,7 @@ private:
     Source pending{}, resident{};
     std::thread worker;
     HANDLE wake=nullptr;
+    DxgiFlipQueue::Lease completion;
     std::atomic<State> state{State::Idle};
     std::atomic<bool> quitting{false};
     Timing job{}, issued{};

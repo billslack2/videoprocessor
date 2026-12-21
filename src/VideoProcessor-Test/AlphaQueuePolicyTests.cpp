@@ -518,6 +518,59 @@ namespace Tests
             Assert::IsTrue(stage.stats.offered==0 && stage.stats.retries==2);
         }
 
+        TEST_METHOD(PlanarWarmupTouchesSpareAndPreservesFirstPayloadAcrossRestart)
+        {
+            using Stage=D3D11PlanarStage;
+            Microsoft::WRL::ComPtr<ID3D11Device> device;
+            Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+            Assert::IsTrue(SUCCEEDED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,
+                nullptr,0,D3D11_SDK_VERSION,device.GetAddressOf(),nullptr,context.GetAddressOf())));
+            Stage stage;
+            for (int run=0; run<3; ++run) {
+                const int h=run==0 ? 8 : 512;
+                const int ch=run==0 ? h : h/2;
+                Assert::IsTrue(stage.Start(device.Get(),510,h,ch,true));
+                if (run==2) { stage.Stop(); continue; }
+                const auto data=std::make_shared<std::vector<uint8_t>>(1020*(h+ch),0xab);
+                const Stage::Source head{2,1,data,data->data(),data->size()};
+                const Stage::Source next{2,2,data,data->data(),data->size()};
+                Stage::Warmup report{};
+                const auto deadline=GetTickCount64()+3000;
+                const auto wait=[&]() {
+                    while (!stage.WarmupResult(report)) {
+                        Assert::IsTrue(GetTickCount64()<deadline); Sleep(1);
+                    }
+                    Assert::IsTrue(report.mapped==15 && (report.warmed|report.claimed)==15 &&
+                        !(report.warmed&report.claimed) && (report.warmed&8));
+                };
+                if (!run) wait();
+                Assert::IsFalse(stage.Advance(head,next,false));
+                while (!stage.Issue(next)) { Assert::IsTrue(GetTickCount64()<deadline); Sleep(1); }
+                wait();
+                const auto job=stage.Describe(next);
+                Assert::IsTrue(job.cost.pair==0 && job.cost.use==1 && job.cost.cpuMs>=0 &&
+                    job.cost.warmed==bool(report.warmed&1));
+                Assert::IsTrue(stage.TakeWarmup(report) && !stage.TakeWarmup(report));
+                for (int plane=0; plane<2; ++plane) {
+                    D3D11_TEXTURE2D_DESC desc{};
+                    stage.Plane(plane)->GetDesc(&desc);
+                    desc.Usage=D3D11_USAGE_STAGING; desc.BindFlags=0; desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+                    Microsoft::WRL::ComPtr<ID3D11Texture2D> read;
+                    Assert::IsTrue(SUCCEEDED(device->CreateTexture2D(&desc,nullptr,read.GetAddressOf())));
+                    context->CopyResource(read.Get(),stage.Plane(plane));
+                    D3D11_MAPPED_SUBRESOURCE bytes{};
+                    Assert::IsTrue(SUCCEEDED(context->Map(read.Get(),0,D3D11_MAP_READ,0,&bytes)));
+                    bool ok=true;
+                    for (unsigned y=0; y<desc.Height; ++y)
+                        ok &= std::memcmp(static_cast<const uint8_t*>(bytes.pData)+y*bytes.RowPitch,data->data(),1020)==0;
+                    context->Unmap(read.Get(),0);
+                    Assert::IsTrue(ok);
+                }
+                stage.Stop();
+                Assert::IsFalse(stage.WarmupResult(report));
+            }
+        }
+
         TEST_METHOD(PlanarWorkerIssuesExactSourceAndHandsOffOnceWithOrderedTiming)
         {
             using Stage=D3D11PlanarStage;
@@ -617,6 +670,66 @@ namespace Tests
                     stage.stats.copied==3 && !stage.stats.stale);
                 stage.Stop();
                 Assert::IsFalse(stage.Ready(following));
+            }
+        }
+
+        TEST_METHOD(SceneDropRetriesResidentHeadDuringExistingSlotWait)
+        {
+            using Stage=D3D11PlanarStage;
+            Microsoft::WRL::ComPtr<ID3D11Device> device;
+            Assert::IsTrue(SUCCEEDED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,
+                nullptr,0,D3D11_SDK_VERSION,device.GetAddressOf(),nullptr,nullptr)));
+            for (int chroma:{4,8}) {
+                Stage stage;
+                Assert::IsTrue(stage.Start(device.Get(),16,8,chroma,true) && stage.HasSpare());
+                const auto make=[](uint64_t seq) {
+                    auto data=std::make_shared<std::array<uint8_t,512>>();
+                    data->fill(static_cast<uint8_t>(seq));
+                    return Stage::Source{2,seq,data,data->data(),data->size()};
+                };
+                const auto wait=[&](const Stage::Source& src) {
+                    const auto deadline=GetTickCount64()+2000;
+                    while (!stage.Ready(src)) {
+                        Assert::IsTrue(GetTickCount64()<deadline);
+                        Sleep(1);
+                    }
+                };
+                const auto head=make(87374), next=make(87375), after=make(87376);
+                Assert::IsFalse(bool(stage.WatchPending()));
+                stage.Advance(make(87373),head,false);
+                auto slot=std::make_shared<DxgiFlipQueue::Signal>();
+                slot->handle=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+                Assert::IsTrue(slot->handle!=nullptr);
+                const auto completion=stage.WatchPending();
+                Assert::IsTrue(bool(completion));
+                Assert::IsTrue(DxgiFlipQueue::Wait(slot,2000,completion)==WAIT_OBJECT_0+1);
+                Assert::IsTrue(stage.Ready(head) && DxgiFlipQueue::Wait(slot,0)==WAIT_TIMEOUT);
+                // Already published, with both signals ready. DXGI wins.
+                SetEvent(slot->handle);
+                Assert::IsTrue(DxgiFlipQueue::Wait(slot,0,stage.WatchPending())==WAIT_OBJECT_0);
+                // Same state as a busy pool after a successful head issue.
+                Assert::IsTrue(stage.Issue(head));
+                auto reset=next; ++reset.generation;
+                Assert::IsFalse(stage.AdvanceWhileWaiting(head,reset));
+                Assert::IsFalse(stage.AdvanceWhileWaiting(head,after));
+                Assert::IsFalse(stage.AdvanceWhileWaiting(make(87374),next));
+                Assert::IsTrue(stage.AdvanceWhileWaiting(head,next));
+                Assert::IsFalse(stage.AdvanceWhileWaiting(head,next));
+                wait(next);
+                Assert::IsFalse(stage.AdvanceWhileWaiting(head,make(87375)));
+                Assert::IsTrue(stage.Resident(head) && stage.Ready(next));
+                Assert::IsTrue(stage.stats.residentRetries==1 && stage.stats.copied==1 &&
+                    stage.stats.offered==2 && !stage.stats.stale);
+                Assert::IsTrue(stage.PrepareCut(next,after));
+                wait(after);
+                Assert::IsFalse(stage.AdvanceWhileWaiting(head,next));
+                Assert::IsTrue(stage.Issue(next) && stage.Issue(after));
+                Assert::IsTrue(stage.stats.copied==3 && !stage.stats.stale);
+                stage.Stop();
+                Assert::IsFalse(stage.HasSpare());
+                Assert::IsTrue(WaitForSingleObject(completion->handle,0)!=WAIT_FAILED);
+                Assert::IsTrue(stage.Start(device.Get(),16,8,chroma) && !stage.HasSpare());
+                Assert::IsFalse(bool(stage.WatchPending()));
             }
         }
 
@@ -760,6 +873,24 @@ namespace Tests
                 return i==1 ? S_OK : E_FAIL;
             });
             Assert::IsTrue(hr==S_OK && cursor==2);
+        }
+
+        TEST_METHOD(SceneUploadUsesSpareOnlyAfterThreeBusyPairs)
+        {
+            using Stage=D3D11PlanarStage;
+            size_t cursor=1, probes=0;
+            const auto busy=[&](size_t i) {
+                ++probes;
+                return i==Stage::PoolSize ? S_OK : DXGI_ERROR_WAS_STILL_DRAWING;
+            };
+            Assert::IsTrue(Stage::MapAvailable(cursor,busy)==DXGI_ERROR_WAS_STILL_DRAWING && probes==3);
+            probes=0;
+            Assert::IsTrue(Stage::MapAvailable(cursor,busy,true)==S_OK && probes==4 && cursor==1);
+            probes=0;
+            auto hr=Stage::MapAvailable(cursor,[&](size_t) { ++probes; return E_FAIL; },true);
+            Assert::IsTrue(hr==E_FAIL && probes==1 && cursor==1);
+            hr=Stage::MapAvailable(cursor,[&](size_t) { ++probes; return S_OK; },true);
+            Assert::IsTrue(hr==S_OK && probes==2 && cursor==2);
         }
 
         TEST_METHOD(PlanarMapStopsImmediatelyOnDeviceFailure)

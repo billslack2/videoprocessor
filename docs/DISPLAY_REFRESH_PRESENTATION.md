@@ -283,12 +283,28 @@ The renderer snapshots the first two available converted source references
 without waiting for the queue mutex. It can issue a ready copy for the head
 before waiting for DXGI capacity, then offer the successor to one worker.
 The worker only copies CPU bytes to memory already mapped by the renderer.
-Three reusable staging pairs allow previous GPU transfers to finish. Only
-one worker job and one pair of destination textures exist. At 3840x2160 P210
-the four pairs hold about 127 MiB before driver padding. They add no source
-queue entries. The renderer retains the immediate context and uses a
+Three reusable staging pairs allow previous GPU transfers to finish. The
+scene renderer also tries to allocate a spare pair at startup. At 3840x2160
+P210 the three pairs and the destination textures use about 127 MiB before
+driver padding. The optional spare costs another 32 MiB. Both paths keep
+one worker job, one destination and the same number of queued sources.
+The renderer retains the immediate context and uses a
 nonblocking map. On a miss the existing upload still uses the exact current
 payload. No previous frame is held for the worker.
+
+At scene renderer startup the context owner tries to map each new staging
+pair once without waiting. The same upload worker writes the spare first,
+then the normal pairs, yielding to a real job between chunks of at most
+64 KiB. A real job takes permanent ownership of its pair from warmup. The
+first upload overwrites both planes before either is issued. The warmup
+never submits work to the GPU.
+
+`VP transfer warmup` reports mapped, fully warmed and early-claimed masks
+(bits 0 through 2 are regular pairs, bit 3 is the spare). A missing map
+uses the original path. The last stale copy and peak offer-to-ready job
+report pair index, use number, warmup status, worker thread CPU time and
+cycle count. Thread accounting can be coarse. Compare the QPC wake and
+copy durations separately. A small CPU time alone cannot prove preemption.
 
 `VP transfer worker window` reports offers, copies before slot admission, busy
 or stale jobs, map misses, failures and peak costs. Only `VP async flip window`
@@ -299,8 +315,9 @@ coincidences on those submissions. `long_submits`, skipped sources, repeated
 sources and Windows display intervals answer separate questions. Use settled
 windows for playback comparisons and inspect startup separately.
 
-Each offer checks up to three staging pairs. Only a GPU-busy result permits
-trying another pair. If the pool or worker is busy, or conversion is still
+Each offer checks the three regular pairs before using the spare. Only
+a busy or reserved pair permits trying another pair. A mapping error ends
+the attempt. If the pool or worker is busy, or conversion is still
 pending, the render thread can try once more after its normal DXGI wait.
 It takes a fresh snapshot and protects a job for the current source while
 checking the successor. Neither pass can wait for the worker or introduce
@@ -377,6 +394,12 @@ seconds of matched presentations. Each total includes the submission work
 below and any time still needed for that frame's GPU presentation packet
 to complete. Work completed during submission is counted once. The time
 waiting in the display queue after completion is excluded.
+
+If observation stops, the OSD can show the previous complete window with
+its age for up to 15 seconds on the same output. A few new measurements
+cannot replace that window. Once it expires, a shorter reading is marked
+"Partial". The observer still clears invalid measurements immediately.
+Historical values are never used for presentation or correction.
 
 **Headroom (5s)** shows the average and smallest remaining time over those
 same frames. Each sample uses its own render budget minus its total.
@@ -618,8 +641,20 @@ Reports for the previous viewport cannot authorize a new action.
 
 When the delay indicates a likely drop, the upload worker can prepare
 the following source while the current frame draws. The completed next
-source stays in the existing staging pool until needed. No capture slot
-is added. A missed upload spends that cut and playback continues.
+source stays in the staging pool until needed. While waiting for DXGI,
+VP can also wake when the worker finishes the current source. That signal
+allows another upload attempt without granting a presentation slot. DXGI
+takes priority when both signals are ready. If the current source was
+already issued but the successor could not be mapped, the renderer can
+retry on existing DXGI wait timeouts with the exact same current source
+and its immediate successor. It never waits for an upload or replaces an
+outstanding job on these retries. No capture slot or timer is added.
+
+A missed upload spends that cut and playback continues. The OSD shows
+"Last cut missed (upload)" while the same correction remains due. A new
+cut is required. The deferred correction log identifies the target source,
+offer pass, offer age and any worker or mapping refusal. The transfer
+window reports spare uses and retries with an already resident source.
 
 If VP retires a contiguous range of queued sources during a brief disruption,
 scene correction keeps the original delay target on the same input and output.
@@ -629,18 +664,186 @@ also clears the votes. A real resync, rate change, new output or unexplained
 source gap starts a new measurement. If Windows already restored the delay,
 VP leaves the next cut alone.
 
+After an output reset at matched 60/59.94 Hz, a full capture queue can
+still reach scanout one refresh early. Once startup finishes, three
+seconds of consecutive independent flips with matching capture, dequeue
+and scanout timestamps can establish an adjacent target if adding one
+refresh puts the sample inside the normal band. The controller still
+requires fresh confirmations, a prepared cut and post-step verification.
+A telemetry gap by itself never requests a correction.
+
+Clock drift shows current capture-to-screen delay minus the active correction
+target in milliseconds and frames. Positive means late. A repeat or drop
+changes the displayed error by its measured effect, leaving any residual
+visible. The historical rate in ms/h and the predicted frame interval
+remain separate. The cumulative clock offset is diagnostic log data only.
+
+For up to six seconds the OSD can reuse the last valid estimate for the
+same signal and output during revalidation. New measured errors take effect
+immediately. An observed step invalidates the old correction message.
+These display values cannot vote for, verify or schedule a correction.
+
+Matched progressive Independent Flip compares consecutive displayed
+source identities with elapsed refreshes. A held refresh and a skipped
+source can cancel in timing. The same event never increments the planned
+and unplanned rows twice. Verification requires both the intended source
+skip or reuse and the corresponding change in measured delay. Ambiguous
+observations require a fresh measurement of outstanding error.
+
+Standard logging includes a VP display incident when an observed hold,
+discard, unplanned reuse or matched source skip occurs. The observer
+matches submissions before inspecting them, so a delayed batch can
+still identify the actual affected frame. A planned step alone does
+not trigger an incident. The log includes at most six matched frames
+before and four after, with the affected frame at relative zero.
+An observer gap or output change truncates the surrounding context.
+One report per five seconds of submission time is allowed. Further
+triggers are counted in the next report. The log is diagnostic only.
+The output counters remain the authority for totals.
+
+Use id (submission QPC) to group rows. Screen and packet timestamps
+refer to observed presentation and GPU packet completion. Missing
+timestamps are zero and missing durations or load samples are -1.
+phase_valid qualifies delay minus target. CPU and busiest GPU engine
+percentages are periodic system samples, not per-frame timings. The
+foreground sample indicates whether VP owned focus and how recently
+the foreground window changed. These correlations cannot identify
+which application caused an interruption. No images, foreground
+window names or other applications' process IDs are recorded here.
+
 The OSD drop/repeat estimate describes how long the clocks would take to
 drift apart by one frame. For matched progressive VP playback in Independent
 Flip, the UI estimates drift from at least 40 observations of capture-to-screen
-delay spanning at least 60 seconds. It gradually uses up to ten minutes of
-continuous history to smooth small timing fluctuations. Rising delay suggests
-a drop and falling delay suggests a repeat. While the trend is uncertain or
-missing, VP uses up to ten minutes of measured rates. The rate history
-survives a flip-mode change on the same output. Overrides and madVR keep
-their three-minute rate window.
-A drop, repeat, queue step, mode change or break in observation continuity
-starts a new window. This estimate neither schedules corrections nor predicts
-the time of the next cut. It cannot measure the projector's internal latency.
+delay spanning at least 60 seconds. The drift rate row shows the duration
+of the measured fit while it grows. A viewport change on the same output
+can retain the previous fit and measured refresh rate when capture,
+scanout, present times and source counts prove continuous progress.
+The new viewport starts a separate delay segment. Its processing cost
+cannot change the slope attributed to earlier measurements.
+
+Scene correction is independent of the OSD estimate. After an isolated
+observation gap, the next cut can qualify once direct one-to-one display
+progress has been reestablished for a second and three fresh samples
+confirm the delay error. Missing observations cannot authorize a step.
+An outstanding correction, mode change, Windows intervention or existing
+cooldown keeps the original safeguards.
+
+The fallback marked "rates" uses a full ten-minute window of
+measured rates. Neither can start the countdown. The countdown requires
+ten minutes of qualified display timing, allowing one UI sampling interval
+at the boundary. VP retains up to 30 minutes of observations. Overrides
+and madVR keep their three-minute rate window.
+
+The scene observer runs at normal process priority. One worker serializes
+ETW queries and flushes so a slow request cannot hold the event writer.
+The writer sends each health measurement once. Missing health and stale
+timestamps still block live decisions.
+
+On a locked shared-display clock, one independent-flip interval more
+than 4% and at most 9% off a single refresh can await the next matched
+observation in the existing ETW ring. Both steps must advance by exactly
+one source on the same verified output, with opposite timing errors of
+at most 9% each and a combined error within 2% of one refresh. A second
+consecutive pair cannot qualify. No candidate delay is published while
+waiting. A confirmed span keeps both measured timestamps and excludes
+the displaced middle tick from forecast fits and threshold crossings.
+`VP screen clock recovered` records both intervals. An unconfirmed pair
+uses the ordinary rejection path. Loss, resets, source changes and real
+multi-refresh holds are never repaired this way.
+
+A missed OSD read adds no measurement. When the next UI sample spans
+more than two seconds on a validated signal, the trend can continue if
+the same output reports every source, display and interval in order.
+Capture, present and screen time must agree. The existing ten-second
+continuity limit still applies. No synthetic samples are inserted.
+The decision affects only the OSD fit. A confirmed frame correction
+continues to start a separate delay segment.
+
+`OSD presentation read` identifies failed nonblocking snapshot checks.
+`OSD trend read` distinguishes a missed poll from a verified continuation.
+`OSD trend recovery` records the first failed check or explicit pause,
+the preceding source, measured span, missed reads and retained history.
+A resume carries the original reason. A nonzero pause count by itself
+does not establish loss of PresentMon events.
+
+A reported observer gap pauses the display fit. After a gap of at most
+30 seconds, VP checks the source advance against capture and screen time,
+the present timestamps, output identity, counters and delay. Two clean
+follow-up observations are required. Each segment has its own starting
+delay, so an offset across the gap cannot count as drift. The unobserved
+interval earns no time toward the countdown. HDMI reacquisition or a
+physical display clock change starts a new measurement.
+
+F12 and the `reset_stats` action restart Stats elapsed and zero the
+displayed output drops and repeats, including planned, unplanned and drop
+detail counts. The command uses the latest published totals. It preserves
+capture counts, scene detections, the observer cutoff, five-second samples, clock
+offset, drift history and scene correction state.
+A narrow exception applies to a reported gap of up to three seconds
+with every source accounted for, unchanged outcome counters and a one-
+or two-refresh scanout offset independently confirmed by capture and
+submission clocks. A new segment excludes that offset and requires two
+fresh confirmations. Coverage remains partial. If no latency target was
+learned, a full FIFO with three seconds of paired late timing at 60 Hz
+can independently qualify for a one-frame drop at a prepared cut.
+
+When the HDMI signal generation, nominal modes, monitor and QPC frequency
+are known and unchanged, the OSD retains measured segments inside its
+30-minute window across longer interruptions, renderer rebuilds, profile
+changes and scene corrections. It validates three seconds of fresh direct
+one-to-one capture, submission and scanout progression within the new
+segment when the old and new counters cannot be connected. Neither the
+gap nor this validation contributes measured seconds. The measured offset
+still shows a queue step. No correction votes or old frame identities pass
+between renderer instances. Without confirmed signal identity, the
+additional short recovery check remains limited to ten seconds.
+This estimate neither schedules corrections nor predicts the next cut.
+It cannot measure the projector's internal latency.
+
+### Forecast-assisted scene correction trial
+
+The observer compares elapsed DeckLink input time and elapsed scanout time
+for the same continuous, one-to-one independent flips. Two-second block
+means at least 15 seconds apart reduce timestamp jitter. Capture and screen
+rates and the measured change in delay must agree. The observer publishes
+a prediction with the exact scanout sample. A missing or cancelled forecast
+leaves the ordinary 0.65-frame correction path available.
+
+Each VP phase forecast records three QPC times. Half a refresh is the
+break-even point for correcting the residual delay by one frame. Entry
+at 0.525 frames includes a margin above half. The original 0.65-frame
+gate stays in the log for comparison. None predicts the existence of a cut. The forecast is issued using observer time, with
+at least two seconds to the predicted midpoint. Extrapolation stops at
+five minutes to the midpoint. An already displayed event in an ETW batch
+cannot validate a forecast. Input phase is capture-to-screen modulo the
+measured refresh period. Packet and submission leads describe the last
+matched frame, not the panel's physical illumination.
+
+During the last second before entry, a predicted drop can start preparing
+a successor through the existing bounded upload path. A repeat uses the
+current source planes. Early eligibility requires three fresh measurements
+at or beyond entry, matching the forecast within 0.02 frames, on a single
+continuous independent-flip output. A new confirmed cut, display credit,
+prepared pixels, reserve checks and a final measurement check still apply.
+An intervening step invalidates the forecast. No timer forces a correction.
+
+Join VP phase cut and VP phase result to their forecast by id. A cut row
+is a proposal. Require the matching VP scene verification to confirm it.
+Positive error means late. With entry_seen=1, entry_error_s measures the
+observed crossing against the predicted entry and entry_to_step_s shows
+the wait until the actual step. A negative gate_error_s indicates an
+outcome before the predicted original threshold. For unexpected single
+steps compare half_error_s. Report direction separately and include wrong
+directions and expired forecasts as misses. crossing_error_s is the first
+observed crossing relative to the predicted gate, valid only with
+gate_seen=1. An actual step can precede that crossing. The first outcome
+consumes the prediction, even if it missed. No step within 60 seconds
+after the gate expires it. Count unforecast events, compound disruptions,
+cancelled windows and pending forecasts separately. Zero timing fields
+with no corresponding observation are unavailable. Discarded presents
+alone cannot prove a displayed skip. A gap, target change or loss of
+matched independent flip invalidates the observation. A new prediction
+requires fresh evidence without changing the playback trend.
 
 ### Fullscreen presentation
 

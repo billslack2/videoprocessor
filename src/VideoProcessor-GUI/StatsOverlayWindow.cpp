@@ -593,6 +593,125 @@ static CString ApproximateInterval(double seconds)
     return value;
 }
 
+void StatsData::UpdateFrameHistory(FrameHistory& saved, uint64_t now, double hz)
+{
+    frameHistoryText.Empty();
+    if (playbackPhase != OsdPlaybackSession::Phase::Counting || !displayCounters.cutoff) {
+        saved = {};
+        return;
+    }
+    if (saved.cutoff != displayCounters.cutoff || now < saved.tick ||
+        (hz > 0 && saved.hz > 0 && !PresentationConfig::MatchedSourceRate(saved.hz,hz)) ||
+        (displayCounters.lastPresent && displayCounters.lastPresent < saved.present))
+        saved = {};
+
+    const bool live = displayCounters.fresh && !displayCounters.error && headroom.frameSamples;
+    const double rate = hz > 0 ? hz : saved.hz;
+    // Allow endpoint rounding. A handful of new samples after a gap
+    // must not overwrite the previous complete five-second measurement.
+    if (live && rate >= 10 && rate <= 500 && headroom.frameSamples + 2 >= 5*rate) {
+        if (displayCounters.lastPresent > saved.present)
+            saved = {now,displayCounters.lastPresent,displayCounters.cutoff,rate,headroom.average.usedMs,headroom.peak.usedMs};
+        return;
+    }
+    if (saved.present && now-saved.tick <= ObservationHistoryMs)
+        frameHistoryText.Format(L"%.0f s ago   avg %.2f ms   max %.2f ms",
+            (now-saved.tick)/1000.0,saved.average,saved.peak);
+    else if (live && rate >= 10 && rate <= 500)
+        frameHistoryText.Format(L"Partial   avg %.2f ms   max %.2f ms",headroom.average.usedMs,headroom.peak.usedMs);
+}
+
+CString StatsData::DriftRateText() const
+{
+    if (!lastDriftRate.IsEmpty()) return lastDriftRate;
+    const bool projected=std::isfinite(projectedDifferenceHz) && projectedDifferenceHz!=0;
+    const double rate=projected ? projectedDifferenceHz : estimatedDriftHz;
+    if (observedHz<=0 || !std::isfinite(rate) || !rate) return L"Measuring trend";
+    CString text;
+    text.Format(L"%+.1f ms/h",3600000.0*rate/observedHz);
+    if (!driftFromRates && driftEvidenceSeconds>=60)
+        text.AppendFormat(L"   %.0f s fit",driftEvidenceSeconds);
+    else if (!projected)
+        text+=driftFromRates ? L" (rates)" : L" (estimate)";
+    return text;
+}
+
+void StatsData::UpdateTimingHistory(TimingHistory& saved, uint64_t now, bool recovering)
+{
+    // The caller scopes this cache to the current HDMI signal, monitor,
+    // renderer and swap chain. A held reading never extends its own lifetime.
+    if (playbackPhase!=OsdPlaybackSession::Phase::Counting || !displayCounters.cutoff ||
+        displayCounters.error || (observedPresentMode && observedPresentMode!=3) ||
+        sceneDetectMode.CompareNoCase(L"Correction")!=0) {
+        saved={};
+        return;
+    }
+    if (saved.cutoff!=displayCounters.cutoff) {
+        saved={};
+        saved.cutoff=displayCounters.cutoff;
+    }
+    const auto recent=[now](uint64_t tick) { return tick && now>=tick && now-tick<=BriefGapMs; };
+    const bool direct=observedPresentMode==3 && displayCounters.fresh && observedHz>0;
+    if (displayRefreshRate>0 && displayRefreshRateStatus.IsEmpty()) {
+        saved.displayHz=displayRefreshRate;
+        saved.displayTick=now;
+    } else if (recent(saved.displayTick) && (displayRefreshRateStatus.IsEmpty() ||
+        displayRefreshRateStatus.CompareNoCase(L"Unavailable")==0)) {
+        displayRefreshRate=saved.displayHz;
+        displayRefreshRateStatus.Empty();
+    }
+
+    // Preserve the slope through a short revalidation, while still applying
+    // current phase measurements and freshly verified whole-frame steps.
+    if (direct && !recovering && !cadenceIntervalEstimate.IsEmpty() &&
+        cadenceIntervalEstimate!=L"Unavailable") {
+        saved.rateTick=now;
+        saved.interval=cadenceIntervalEstimate;
+        saved.rate=DriftRateText();
+        saved.estimate=estimatedDriftHz;
+        saved.projection=projectedDifferenceHz;
+        saved.seconds=driftEvidenceSeconds;
+        saved.fromRates=driftFromRates;
+    } else if (recent(saved.rateTick)) {
+        cadenceIntervalEstimate=saved.interval;
+        lastDriftRate=saved.rate;
+        estimatedDriftHz=saved.estimate;
+        projectedDifferenceHz=saved.projection;
+        driftEvidenceSeconds=saved.seconds;
+        driftFromRates=saved.fromRates;
+    }
+
+    // An outstanding cut request expires on any observed step, even if
+    // the clock fit is still valid. Never repeat the pre-step timing error.
+    if (saved.drops!=sceneDetectCorrectionDrops || saved.repeats!=sceneDetectCorrectionRepeats ||
+        saved.counts.held!=displayCounters.held || saved.counts.dxgiHeld!=displayCounters.dxgiHeld ||
+        saved.counts.repeated!=displayCounters.repeated || saved.counts.discarded!=displayCounters.discarded ||
+        adjustment.state==SceneAdjustment::Checking || sceneTimingStatus==L"Checking") {
+        saved.phaseTick=saved.clockTick=0;
+        saved.correction.Empty();
+        saved.drift.Empty();
+    }
+    saved.drops=sceneDetectCorrectionDrops;
+    saved.repeats=sceneDetectCorrectionRepeats;
+    saved.counts=displayCounters;
+    if (direct && sceneTimingStatus!=L"Checking" && adjustment.state!=SceneAdjustment::Checking) {
+        CString correction;
+        FormatClockRows(saved.drift,correction);
+        saved.clockTick=now;
+        if (haveCorrectionTarget && sceneTimingRatesCompatible) {
+            saved.phaseTick=now;
+            saved.correction=correction;
+            return;
+        }
+    } else if (saved.clockTick && now>=saved.clockTick && now-saved.clockTick<=ObservationHistoryMs)
+        lastObservedDrift=saved.drift;
+    briefClockGap=recent(saved.clockTick) || recent(saved.rateTick);
+    if (recent(saved.phaseTick))
+        lastObservedCorrection=saved.correction;
+    else if (!direct && recent(saved.rateTick) && sceneTimingStatus==L"Unavailable")
+        lastObservedCorrection=L"Checking";
+}
+
 void StatsData::FormatClockRows(CString& drift, CString& correction) const
 {
     const bool enabled = sceneDetectMode.CompareNoCase(L"Correction") == 0;
@@ -600,29 +719,26 @@ void StatsData::FormatClockRows(CString& drift, CString& correction) const
         observedPresentMode == 3 && displayCounters.fresh && !displayCounters.error;
     const bool havePhase = measured && enabled && observedHz > 0;
     const bool trend = measured && std::isfinite(projectedDifferenceHz) && projectedDifferenceHz != 0;
-    drift = L"Measuring trend";
-    if (!havePhase && enabled && !lastObservedCorrection.IsEmpty())
-    {
-        drift = L"Last seen: " + lastObservedDrift;
-        correction = L"Last seen: " + lastObservedCorrection;
+    drift = L"Measuring";
+    if (!havePhase && enabled && !lastObservedDrift.IsEmpty())
+        drift = briefClockGap ? lastObservedDrift : L"Last seen: " + lastObservedDrift;
+    if (havePhase)
+        drift.Format(L"%+.2f ms   %+.2f frames",correctionOffsetMs,correctionOffsetMs*observedHz/1000.0);
+    if (!enabled) { correction = L"Off"; return; }
+    if (adjustment.state==SceneAdjustment::Checking || sceneTimingStatus==L"Checking") {
+        correction=L"Checking";
         return;
     }
-    if (havePhase) drift.Format(L"%+.2f ms   Measuring trend", observedDriftMs);
-    if (trend) {
-        const CString interval = ApproximateInterval(1.0 / std::abs(projectedDifferenceHz));
-        drift.Format(L"%s per frame", interval.GetString());
-        if (havePhase) {
-            const double perHour = 3600000.0 * projectedDifferenceHz / observedHz;
-            drift.Format(L"%+.2f ms   %+.1f ms/h   %s per frame", observedDriftMs, perHour, interval.GetString());
-        }
+    if (!lastObservedCorrection.IsEmpty()) {
+        correction = briefClockGap ? lastObservedCorrection : L"Last seen: " + lastObservedCorrection;
+        return;
     }
-    if (!enabled) { correction = L"Off"; return; }
-    if (!havePhase || !sceneTimingRatesCompatible || sceneTimingStatus == L"Checking") {
+    if (!havePhase || !haveCorrectionTarget || !sceneTimingRatesCompatible) {
         correction = !sceneTimingStatus.IsEmpty() && sceneTimingStatus != L"Ready" &&
             sceneTimingStatus != L"Awaiting cut" ? sceneTimingStatus : CString(L"Measuring");
         return;
     }
-    const double phase = observedDriftMs * observedHz / 1000.0;
+    const double phase = correctionOffsetMs * observedHz / 1000.0;
     const double magnitude = std::abs(phase);
     const double threshold = PresentationConfig::SceneCorrectionFrames;
     if (magnitude >= threshold) {
@@ -630,6 +746,7 @@ void StatsData::FormatClockRows(CString& drift, CString& correction) const
         const auto frames = static_cast<int>(std::round(magnitude));
         const wchar_t* state = !due ? L"Confirming" :
             sceneCorrectionBlockReason == L"scene" ? L"Waiting for scene cut" :
+            sceneCorrectionBlockReason == L"upload" ? L"Last cut missed (upload)" :
             sceneCorrectionBlockReason == L"buffer" ? L"Waiting for buffer" : L"Waiting for timing";
         correction.Format(L"%d frame%s %s   %s", frames, frames == 1 ? L"" : L"s",
             phase > 0 ? L"late" : L"early", state);
@@ -791,7 +908,9 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
         const auto& h = stats.headroom;
         const bool counting = stats.playbackPhase == OsdPlaybackSession::Phase::Counting;
         CString frame(counting ? L"---" : L"warming...");
-        if (counting && stats.displayCounters.fresh && !stats.displayCounters.error && h.frameSamples)
+        if (counting && !stats.frameHistoryText.IsEmpty())
+            frame = stats.frameHistoryText;
+        else if (counting && stats.displayCounters.fresh && !stats.displayCounters.error && h.frameSamples)
             frame = format(L"avg %.2f ms (%.0f%%)   max %.2f ms (%.0f%%)",
                 h.average.usedMs, h.average.usedPercent, h.peak.usedMs, h.peak.usedPercent);
         add(L"Frame (5s):", frame, false);
@@ -799,6 +918,17 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
         CString drift, correction;
         stats.FormatClockRows(drift, correction);
         add(L"Clock drift:", drift, false);
+        add(L"Drift rate:", stats.DriftRateText(), false);
+        const bool direct=counting && stats.observedPresentMode==3 && stats.observedHz>0 &&
+            stats.displayCounters.fresh && !stats.displayCounters.error;
+        const auto interval=stats.projectedDifferenceHz;
+        CString cadence=present(stats.cadenceIntervalEstimate,L"Measuring");
+        if ((direct || !stats.lastDriftRate.IsEmpty()) && std::isfinite(interval) && interval!=0)
+            cadence.Format(L"%s every %s",interval>0 ? L"Drop" : L"Repeat",
+                ApproximateInterval(1.0/std::abs(interval)).GetString());
+        else if (cadence.Find(L"Drop")==0 || cadence.Find(L"Repeat")==0)
+            cadence=L"Est. " + cadence;
+        add(L"Frame interval:", cadence, false);
         add(L"Correction:", correction, false);
     }
     else
@@ -893,8 +1023,7 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
     else sceneStatus = stats.sceneTimingRatesCompatible ? L"Ready" : L"Unavailable";
     if (stats.isAlphaRenderer) {
         if (sceneEnabled)
-            add(L"Scene detection:", formatCounter(L"%llu detected   %s", stats.sceneDetectDetected,
-                sceneStatus.GetString()), false);
+            add(L"Scene detection:", formatCounter(L"%llu detected", stats.sceneDetectDetected), false);
     } else {
         add(L"- Status:", sceneStatus);
         if (sceneEnabled)

@@ -47,6 +47,40 @@ struct OsdCounters : PlaybackCountersV1
     }
 };
 
+// The manual counter baseline applies only to the displayed output rows.
+// The session handles elapsed time independently of the observer cutoff.
+class OsdOutputBaseline
+{
+    OsdCounters vp{};
+    DisplayCountersV2 output{};
+
+    static void Relative(uint64_t& value, uint64_t& start)
+    {
+        if (value < start) start = 0;
+        value -= start;
+    }
+public:
+    void Apply(OsdCounters& shown, DisplayCountersV2& d, bool reset)
+    {
+        if (reset) {
+            vp = shown;
+            output = d;
+        }
+        Relative(shown.queueDroppedFrames, vp.queueDroppedFrames);
+        Relative(shown.repeatPresents, vp.repeatPresents);
+        Relative(shown.sceneDetectCorrectionDrops, vp.sceneDetectCorrectionDrops);
+        Relative(shown.sceneDetectCorrectionRepeats, vp.sceneDetectCorrectionRepeats);
+        Relative(shown.overflowDrops, vp.overflowDrops);
+        Relative(shown.recoveryDrops, vp.recoveryDrops);
+        if (d.cutoff != output.cutoff) return;
+        Relative(d.discarded, output.discarded);
+        Relative(d.repeated, output.repeated);
+        Relative(d.plannedRepeats, output.plannedRepeats);
+        Relative(d.held, output.held);
+        Relative(d.dxgiHeld, output.dxgiHeld);
+    }
+};
+
 class OsdPlaybackSession
 {
 public:
@@ -59,7 +93,7 @@ public:
     // UI thread, including the ordinary one-second update while the OSD is hidden.
     // True requests a snapshot of all raw counters for the new display baseline.
     bool Update(uint64_t now, bool inputActive, bool presentedLiveFrame,
-        uint64_t signalGeneration, bool manualReset, bool awaitingReveal = false)
+        uint64_t signalGeneration, bool awaitingReveal = false)
     {
         if (!inputActive || signalGeneration != m_signalGeneration)
             Restart();
@@ -79,11 +113,18 @@ public:
         }
         if (m_phase == Phase::WarmingUp && now - m_started < WarmupSeconds * 1000)
             return false;
-        if (m_phase == Phase::Counting && !manualReset)
+        if (m_phase == Phase::Counting)
             return false;
         m_phase = Phase::Counting;
         m_started = now;
         return true;
+    }
+
+    // A manual reset must never request a new observer snapshot or
+    // shorten the warmup after HDMI reacquisition.
+    void ResetElapsed(uint64_t now)
+    {
+        if (m_phase == Phase::Counting) m_started = now;
     }
 
     Phase CurrentPhase() const { return m_phase; }
@@ -102,10 +143,36 @@ struct StatsData : OsdCounters
 {
     bool hasPlaybackCounters = false;
     DisplayCountersV2 displayCounters;
+    SceneAdjustment adjustment{};
+    // UI samples only. Never change observer validity or the scheduler's inputs.
+    static constexpr uint64_t BriefGapMs = 6000;
+    struct TimingHistory {
+        int64_t cutoff=0;
+        uint64_t rateTick=0, clockTick=0, phaseTick=0, displayTick=0;
+        double estimate=0, projection=0, seconds=0, displayHz=0;
+        bool fromRates=false;
+        CString interval, drift, correction, rate;
+        DisplayCountersV2 counts{};
+        uint64_t drops=0, repeats=0;
+    };
+    void UpdateTimingHistory(TimingHistory& saved, uint64_t now, bool recovering);
+    CString DriftRateText() const;
+    CString lastDriftRate;
+    bool briefClockGap=false;
     PresentationHeadroomV4 headroom;
     uint32_t observedPresentMode = 0;
     uint32_t lastObservedPresentMode = 0;
     CString lastObservedDrift, lastObservedCorrection;
+    // A display-only copy of a completed five-second window. Keep the
+    // actual V7 headroom, display counters and playback decisions untouched.
+    static constexpr uint64_t ObservationHistoryMs = 15000;
+    struct FrameHistory {
+        uint64_t tick=0;
+        int64_t present=0, cutoff=0;
+        double hz=0, average=0, peak=0;
+    };
+    CString frameHistoryText;
+    void UpdateFrameHistory(FrameHistory& saved, uint64_t now, double hz);
     static const wchar_t* PresentModeName(uint32_t mode);
     const wchar_t* ObservedPresentName() const;
     void FormatClockRows(CString& drift, CString& correction) const;
@@ -119,11 +186,19 @@ struct StatsData : OsdCounters
     }
     // Display-only. Never infer phase from a queue estimate or a reference
     // that predates the current observer cutoff.
-    double observedHz = 0, observedDriftMs = 0, projectedDifferenceHz = 0;
-    void SetObservedPresentation(const ObservedPresentationV2& sample, double projectionHz)
+    double observedHz = 0, projectedDifferenceHz = 0;
+    double correctionOffsetMs = 0;
+    bool haveCorrectionTarget = false;
+    double estimatedDriftHz = 0, driftEvidenceSeconds = 0;
+    bool driftFromRates = false;
+    void SetObservedPresentation(const ObservedPresentationV2& sample, double projectionHz,
+        double estimateHz=0, bool fromRates=false)
     {
         SetObservedPresentMode(sample);
-        observedHz = observedDriftMs = projectedDifferenceHz = 0;
+        estimatedDriftHz = 0;
+        driftFromRates = false;
+        haveCorrectionTarget = false;
+        observedHz = correctionOffsetMs = projectedDifferenceHz = 0;
         if (!observedPresentMode || !DisplayEventsUnchanged(sample.counts, displayCounters) ||
             !(sample.totalMs > 0 && sample.totalMs < 2000)) return;
         if (sample.presentMs > 0 && sample.presentMs <= sample.totalMs) {
@@ -134,9 +209,14 @@ struct StatsData : OsdCounters
         }
         if (observedPresentMode != 3 || !(sample.hz >= 10 && sample.hz <= 500)) return;
         projectedDifferenceHz = projectionHz;
-        if (!(sample.referenceMs > 0 && sample.referenceMs < 2000)) return;
+        haveCorrectionTarget = sample.referenceMs > 0 && sample.referenceMs < 2000;
+        if (!haveCorrectionTarget) return;
         observedHz = sample.hz;
-        observedDriftMs = sample.totalMs - sample.referenceMs;
+        // Positive is late. Display the residual actually measured after
+        // each correction, including any fractional overshoot.
+        correctionOffsetMs = sample.totalMs - sample.referenceMs;
+        estimatedDriftHz = estimateHz;
+        driftFromRates = fromRates;
     }
     OutputBreakdown OutputByCause() const {
         return SplitOutput(queueDroppedFrames, repeatPresents, sceneDetectCorrectionDrops,
