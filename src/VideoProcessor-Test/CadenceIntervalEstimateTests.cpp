@@ -208,6 +208,64 @@ namespace Tests
             }
         }
 
+        TEST_METHOD(PhysicalClockSurvivesProfileOutageAndSceneCorrections)
+        {
+            Estimate::Contract c{};
+            c.monitor=L"Epson"; c.rateSource=3; c.signalGeneration=7;
+            c.captureNominalHz=c.displayNominalHz=59.941;
+            constexpr double diff=0.000020;
+            Estimate baseline;
+            OsdClockOffset offset;
+            double ms=0;
+            for(int sec=0;sec<=1050;++sec) {
+                auto s=EpsonPoint(sec,diff);
+                if(sec>=410) {++s.viewport; ++s.revision;}
+                baseline.Update(sec*1000,s.hz,s.hz,c,false,&s);
+                offset.Observe(s,ms,c.signalGeneration);
+            }
+            const double before=baseline.TrendSeconds();
+            Assert::IsTrue(before>1048 && baseline.UsingTrend());
+            const double origin=offset.OriginMs();
+            for(int fault=0;fault<=6;++fault) {
+                auto e=baseline; auto measured=offset; auto contract=c;
+                for(int sec=1051;sec<1160;++sec) e.Update(sec*1000,59.941,59.941,c);
+                if(fault!=1) e.PauseRenderer();
+                if(fault==2) ++contract.signalGeneration;
+                if(fault==3) contract.monitor=L"Other";
+                if(fault==4) contract.displayNominalHz=60;
+                for(int sec=1160;sec<=1185;++sec) {
+                    auto s=EpsonPoint(sec,diff);
+                    s.counts.gaps=4533;
+                    if(fault!=1) {
+                        ++s.epoch; ++s.chain; ++s.counts.cutoff; s.source-=60000;
+                    }
+                    if(fault==5) ++s.monitor;
+                    if(fault==6) ++s.frequency;
+                    // Late after the interruption, then drop and repeat on
+                    // distinct cuts. Preserve the slope, expose the steps.
+                    if(sec<1170 || sec>=1178) s.totalMs+=1000/s.hz;
+                    if(sec>=1170) ++s.source;
+                    if(sec>=1178) {--s.source; ++s.counts.repeated;}
+                    e.Update(sec*1000,s.hz,s.hz,contract,false,&s);
+                    const bool fresh=measured.Observe(s,ms,contract.signalGeneration);
+                    if(fault<2) {
+                        Assert::IsTrue(fresh);
+                        Assert::AreEqual(origin,measured.OriginMs());
+                        Assert::IsTrue((ms>16)==(sec<1170 || sec>=1178));
+                        if(sec<1163) {
+                            Assert::IsFalse(e.UsingTrend());
+                            Assert::AreEqual(before,e.TrendSeconds());
+                        }
+                        if(sec==1169 || sec==1177 || sec==1185)
+                            Assert::AreEqual(diff,e.ProjectionHz(),1e-9);
+                    } else if(sec==1160 && (fault==2 || fault>=5))
+                        Assert::IsFalse(fresh);
+                }
+                if(fault<2) Assert::IsTrue(e.TrendSeconds()>before && e.TrendSeconds()<before+20);
+                else Assert::IsTrue(e.TrendSeconds()<30 && !e.UsingTrend());
+            }
+        }
+
         TEST_METHOD(MeasuredClockOffsetKeepsOriginAcrossNlsAndRejectsStaleOutput)
         {
             OsdClockOffset clock;

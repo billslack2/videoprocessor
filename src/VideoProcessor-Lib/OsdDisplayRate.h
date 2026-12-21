@@ -37,25 +37,32 @@ class OsdClockOffset
     std::deque<Point> points;
     ObservedVideoDelayV1 last{};
     double origin = 0;
+    uint64_t signal = 0;
 public:
     void Reset() { points.clear(); last={}; origin=0; }
     double OriginMs() const { return origin; }
 
-    bool Observe(const ObservedVideoDelayV1& s, double& offset)
+    bool Observe(const ObservedVideoDelayV1& s, double& offset, uint64_t inputSignal=0)
     {
-        if (!s.counts.fresh && !s.counts.error) return false;
-        if (s.counts.error || s.counts.cutoff<=0 || s.screen<=s.counts.cutoff ||
+        if (signal!=inputSignal) Reset();
+        signal=inputSignal;
+        if (!s.counts.fresh || s.counts.error) { points.clear(); return false; }
+        if (s.counts.cutoff<=0 || s.screen<=s.counts.cutoff ||
             !s.generation || !s.epoch || !s.chain || !s.monitor || !s.source ||
             s.frequency<=0 || !(s.hz>=10 && s.hz<=500)) {
             Reset();
             return false;
         }
+        if (last.screen && (s.monitor!=last.monitor || s.frequency!=last.frequency ||
+            !PresentationConfig::MatchedSourceRate(s.hz,last.hz) || s.screen<last.screen))
+            Reset();
         if (last.screen && (s.generation!=last.generation || s.epoch!=last.epoch ||
-            s.chain!=last.chain || s.monitor!=last.monitor || s.frequency!=last.frequency ||
-            s.counts.cutoff!=last.counts.cutoff || !PresentationConfig::MatchedSourceRate(s.hz,last.hz) ||
-            s.source<last.source || s.screen<last.screen ||
+            s.chain!=last.chain || s.counts.cutoff!=last.counts.cutoff || s.source<last.source ||
             ((s.viewport!=last.viewport || s.revision!=last.revision) &&
-                !ProvenViewportContinuity(last,s)))) Reset();
+                !ProvenViewportContinuity(last,s)))) {
+            if (!inputSignal) Reset();
+            else { points.clear(); last={}; }
+        }
         if (s.mode!=3 || !(s.totalMs>0 && s.totalMs<2000)) {
             points.clear();
             return false;

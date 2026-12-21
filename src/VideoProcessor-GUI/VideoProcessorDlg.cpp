@@ -15211,7 +15211,7 @@ void CVideoProcessorDlg::UpdateEmbeddedPreview(bool restorePlacement)
 	{
 		m_osdPlaybackSession.Restart();
 		m_videoDelay.Arm(0);
-		m_cadenceIntervalEstimate.Reset();
+		m_cadenceIntervalEstimate.PauseRenderer();
 	}
 }
 
@@ -17310,6 +17310,7 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 	// treat the theoretical capture fallback as measured drift evidence.
 	CadenceIntervalEstimate::Contract cadenceContract;
 	cadenceContract.monitor = monitorDeviceName;
+	cadenceContract.signalGeneration = m_captureDevice ? m_captureDevice->InputSignalGeneration() : 0;
 	cadenceContract.captureNominalHz = nominalInputRefreshRate;
 	cadenceContract.displayNominalHz = activeTargetRefreshRate;
 	cadenceContract.overrideHz = displayRefreshRateOverridden ?
@@ -17358,13 +17359,13 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 	if (!measureDisplayRate || resetCounters ||
 		m_osdPlaybackSession.CurrentPhase() != OsdPlaybackSession::Phase::Counting)
 		m_osdDisplayRate.Reset();
-	if (!cadenceCaptureActive || resetCounters ||
-		m_osdPlaybackSession.CurrentPhase() != OsdPlaybackSession::Phase::Counting ||
-		m_cpuUsageRendererGeneration != m_transitionGeneration)
+	if (resetCounters || m_cadenceInputLocked == InputLocked::NO)
 		m_osdClockOffset.Reset();
+	if (resetCounters)
+		m_cadenceIntervalEstimate.Reset();
 	double measuredOffsetMs = 0;
 	const bool haveMeasuredOffset = observedDisplay &&
-		m_osdClockOffset.Observe(driftSample, measuredOffsetMs);
+		m_osdClockOffset.Observe(driftSample, measuredOffsetMs, cadenceContract.signalGeneration);
 	const double presentMonHz = measureDisplayRate && observedDisplay ?
 		m_osdDisplayRate.Observe(driftSample) : 0.0;
 	const double fallbackHz = OsdTimingPolicy::WarmingEnabled ?
@@ -17415,9 +17416,12 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 	// delay may still change. Never use a mode-only report as drift evidence.
 	const bool observedDrift = observedDisplay && trendEligible && driftSample.totalMs > 0;
 	const bool wasRecoveringTrend = m_cadenceIntervalEstimate.RecoveringTrend();
-	m_cadenceIntervalEstimate.Update(GetTickCount64(),
-		hasMeasuredCaptureRate && cadenceCaptureActive ? measuredCaptureRate : 0.0,
-		cadenceDisplayRate, cadenceContract, cadenceWaitingForRates, observedDrift ? &driftSample : nullptr);
+	if (!cadenceCaptureActive && cadenceContract.signalGeneration && m_cadenceInputLocked == InputLocked::YES)
+		m_cadenceIntervalEstimate.PauseRenderer();
+	else
+		m_cadenceIntervalEstimate.Update(GetTickCount64(),
+			hasMeasuredCaptureRate && cadenceCaptureActive ? measuredCaptureRate : 0.0,
+			cadenceDisplayRate, cadenceContract, cadenceWaitingForRates, observedDrift ? &driftSample : nullptr);
 	if (wasRecoveringTrend != m_cadenceIntervalEstimate.RecoveringTrend()) {
 		const double retained = m_cadenceIntervalEstimate.TrendSeconds();
 		DebugLog::Log("OSD trend recovery: state=%s retained_s=%.3f source=%llu mode=%u gaps=%llu",
@@ -17461,7 +17465,7 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 		m_transitionGeneration != m_cpuUsageRendererGeneration)
 	{
 		m_processCpuUsage.Reset();
-		m_cadenceIntervalEstimate.Reset();
+		m_cadenceIntervalEstimate.PauseRenderer();
 		m_aspectRatioOsd.Reset();
 		m_cpuUsageRenderer = statsRenderer;
 		m_cpuUsageRendererGeneration = m_transitionGeneration;

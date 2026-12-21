@@ -22,10 +22,11 @@ public:
         double displayNominalHz = 0.0;
         double overrideHz = 0.0;
         int rateSource = 0;
+        uint64_t signalGeneration = 0; // advances even on same-format HDMI reacquisition
 
         bool operator==(const Contract& other) const
         {
-            return monitor == other.monitor &&
+            return signalGeneration == other.signalGeneration && monitor == other.monitor &&
                 captureNominalHz == other.captureNominalHz &&
                 displayNominalHz == other.displayNominalHz &&
                 overrideHz == other.overrideHz && rateSource == other.rateSource;
@@ -57,6 +58,15 @@ public:
         m_initialDifferenceHz = 0.0;
     }
 
+    // No contribution from renderer downtime. The next Update still
+    // validates the complete physical contract, including the input signal.
+    void PauseRenderer()
+    {
+        if (!m_started || !m_contract.signalGeneration) { Reset(); return; }
+        m_ratesPaused = true;
+        m_trend.PauseRenderer();
+    }
+
     void Update(uint64_t nowMs, double captureHz, double displayHz,
         const Contract& contract, bool waitingForRates = false,
         const ObservedVideoDelayV1* observed = nullptr)
@@ -84,7 +94,8 @@ public:
         // always wins. A missed UI read falls back immediately and never votes.
         if (observed && contract.rateSource == 3 && contract.overrideHz == 0.0 &&
             PresentationConfig::SameCaptureMode(captureHz, displayHz, observed->hz))
-            m_trend.Observe(*observed, captureHz);
+            m_trend.Observe(*observed, captureHz, contract.signalGeneration &&
+                !contract.monitor.empty() && contract.captureNominalHz>0 && contract.displayNominalHz>0);
         else if (!observed && contract.rateSource == 3 && contract.overrideHz == 0.0 &&
             PresentationConfig::MatchedCaptureRate(captureHz, displayHz))
             m_trend.Miss();

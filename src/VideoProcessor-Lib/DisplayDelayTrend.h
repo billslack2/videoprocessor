@@ -133,7 +133,7 @@ private:
     // A compositor excursion or a planned correction can break the mapping
     // of submissions to sources. Prove both endpoint clocks independently
     // and start a new intercept. Never infer outcomes inside the break.
-    bool Reacquired(const ObservedVideoDelayV1& s, double captureHz)
+    bool Reacquired(const ObservedVideoDelayV1& s, double captureHz, bool sameClocks)
     {
         paused = recovering = true;
         const auto agrees = [&](const ObservedVideoDelayV1& a, bool across) {
@@ -157,7 +157,16 @@ private:
                 s.counts.intervals-a.counts.intervals==s.source-a.source &&
                 std::abs(s.totalMs-a.totalMs)<50.0/s.hz;
         };
-        if (s.mode!=3 || !agrees(last,true)) { probeStart=0; return false; }
+        // After a long outage, a confirmed physical signal can survive a new
+        // swap chain or source numbering. Only compare *new* adjacent samples.
+        // Never connect delay or source counters across that boundary.
+        if (s.mode!=3 || (!sameClocks && !agrees(last,true)) || s.counts.lastPresent<=0) {
+            probeStart=0;
+            return false;
+        }
+        if (probeStart && (probe.generation!=s.generation || probe.epoch!=s.epoch ||
+            probe.chain!=s.chain || probe.viewport!=s.viewport || probe.revision!=s.revision ||
+            probe.counts.cutoff!=s.counts.cutoff)) probeStart=0;
         if (probeStart && s.screen==probe.screen && s.source==probe.source) return false;
         if (!probeStart || !agrees(probe,false)) probeStart=s.screen;
         probe=s;
@@ -235,11 +244,32 @@ public:
     bool Recovering() const { return recovering; }
     bool Ready() const { return qualified && !paused && !confirmations; }
     double DifferenceHz() const { return Ready() ? differenceHz : 0.0; }
-    void Observe(const ObservedVideoDelayV1& s, double captureHz)
+    void PauseRenderer()
+    {
+        if (points.empty()) return;
+        paused=recovering=true;
+        probeStart=0;
+        confirmations=0;
+    }
+    void Observe(const ObservedVideoDelayV1& s, double captureHz, bool validatedSignal=false)
     {
         // A stale publication casts no vote. A fresh endpoint must still
         // prove continuity with the last good one before resuming.
         if (!s.counts.fresh && !s.counts.error) { Miss(); return; }
+        // The caller has already checked the HDMI signal, monitor name,
+        // nominal capture/display modes and rate source. Also require the
+        // actual output monitor, QPC clock and refresh family to agree.
+        const bool sameClocks=validatedSignal && !points.empty() &&
+            last.monitor==s.monitor && last.frequency==s.frequency &&
+            PresentationConfig::MatchedSourceRate(last.hz,s.hz) &&
+            PresentationConfig::MatchedCaptureRate(captureHz,s.hz) &&
+            s.screen>=last.screen && double(s.screen-last.screen)/s.frequency<WindowSeconds;
+        if (sameClocks && (s.counts.error || !s.counts.intervals || !s.counts.displayed ||
+            s.mode!=3 || !s.source || !s.generation || !s.epoch || !s.chain ||
+            s.counts.cutoff<=0 || s.screen<=s.counts.cutoff || !(s.totalMs>0 && s.totalMs<2000))) {
+            PauseRenderer();
+            return;
+        }
         if (s.counts.error || !s.counts.intervals || !s.counts.displayed ||
             s.counts.cutoff <= 0 || s.frequency <= 0 || s.screen <= s.counts.cutoff ||
             !s.source || !s.generation || !s.epoch || !s.chain || !s.monitor ||
@@ -270,14 +300,18 @@ public:
             ProvenViewportContinuity(last,s) && std::abs(s.totalMs-last.totalMs)<50.0/s.hz;
         bool resumed = false;
         bool rejoined = false;
+        if (sameClocks && !recovering && ((paused && s.screen-last.screen>2*s.frequency) ||
+            (confirmations && s.screen>last.screen && !ClockAgrees(s,captureHz,false))))
+            PauseRenderer();
         if (recovering || (!points.empty() && !view && !Continuous(s))) {
             resumed = !recovering && ClockAgrees(s, captureHz, true);
-            if (!resumed && CanPause(s)) {
-                if (!Reacquired(s,captureHz)) return;
+            if (!resumed && (sameClocks || CanPause(s))) {
+                if (!Reacquired(s,captureHz,sameClocks)) return;
+                confirmations = 0;
                 rejoined = true;
             } else if (!resumed) Reset();
         }
-        if (!points.empty() && (s.source == last.source || s.screen == last.screen)) return;
+        if (!points.empty() && ((!rejoined && s.source == last.source) || s.screen == last.screen)) return;
         if (confirmations && !ClockAgrees(s, captureHz, false)) Reset();
         last = s;
         // UI redraws must not give a burst of observations extra weight.

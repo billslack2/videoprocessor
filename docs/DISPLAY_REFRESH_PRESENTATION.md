@@ -698,8 +698,8 @@ A reported observer gap pauses the display fit. After a gap of at most
 the present timestamps, output identity, counters and delay. Two clean
 follow-up observations are required. Each segment has its own starting
 delay, so an offset across the gap cannot count as drift. The unobserved
-interval earns no time toward the countdown. A genuine reset, clock change,
-drop, repeat, queue step or failed continuity check discards the fit.
+interval earns no time toward the countdown. A manual reset, HDMI
+reacquisition or physical display clock change starts a new measurement.
 A narrow exception applies to a reported gap of up to three seconds
 with every source accounted for, unchanged outcome counters and a one-
 or two-refresh scanout offset independently confirmed by capture and
@@ -707,12 +707,17 @@ submission clocks. A new segment excludes that offset and requires two
 fresh confirmations. Coverage remains partial. If no latency target was
 learned, a full FIFO with three seconds of paired late timing at 60 Hz
 can independently qualify for a one-frame drop at a prepared cut.
-For a brief presentation interruption or a scene correction on the same
-output, the OSD can park the old fit for up to ten seconds of scanout.
-Rejoining requires agreement of the capture, submission and scanout clocks
-within two whole refreshes and three seconds of fresh one-to-one direct
-progress. Neither the interruption nor those checks add measured seconds.
-Output identity changes and longer breaks still discard the history.
+
+When the HDMI signal generation, nominal modes, monitor and QPC frequency
+are known and unchanged, the OSD retains measured segments inside its
+30-minute window across longer interruptions, renderer rebuilds, profile
+changes and scene corrections. It validates three seconds of fresh direct
+one-to-one capture, submission and scanout progression within the new
+segment when the old and new counters cannot be connected. Neither the
+gap nor this validation contributes measured seconds. The measured offset
+still shows a queue step. No correction votes or old frame identities pass
+between renderer instances. Without confirmed signal identity, the
+additional short recovery check remains limited to ten seconds.
 This estimate neither schedules corrections nor predicts the next cut.
 It cannot measure the projector's internal latency.
 
