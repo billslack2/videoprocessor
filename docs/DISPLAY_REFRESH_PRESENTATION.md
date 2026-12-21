@@ -751,6 +751,21 @@ the displaced middle tick from forecast fits and threshold crossings.
 uses the ordinary rejection path. Loss, resets, source changes and real
 multi-refresh holds are never repaired this way.
 
+A missed OSD read adds no measurement. When the next UI sample spans
+more than two seconds on a validated signal, the trend can continue if
+the same output reports every source, display and interval in order.
+Capture, present and screen time must agree. The existing ten-second
+continuity limit still applies. No synthetic samples are inserted.
+The decision affects only the OSD fit. A confirmed frame correction
+continues to start a separate delay segment.
+
+`OSD presentation read` identifies failed nonblocking snapshot checks.
+`OSD trend read` distinguishes a missed poll from a verified continuation.
+`OSD trend recovery` records the first failed check or explicit pause,
+the preceding source, measured span, missed reads and retained history.
+A resume carries the original reason. A nonzero pause count by itself
+does not establish loss of PresentMon events.
+
 A reported observer gap pauses the display fit. After a gap of at most
 30 seconds, VP checks the source advance against capture and screen time,
 the present timestamps, output identity, counters and delay. Two clean

@@ -26400,18 +26400,22 @@ bool LibplaceboVideoRenderer::QueryFullscreenQueue(double& totalMs, bool& reprim
 // Optional action data. Read the passive observer only after any startup attempt
 // has closed. Never substitute an OSD estimate for a measured screen timestamp.
 bool LibplaceboVideoRenderer::GetObservedVideoDelay(ObservedVideoDelayV1& delay, bool allowPendingMode,
-    ObservedPresentationV2* presentation, ObservedPresentationV3* detail) const
+    ObservedPresentationV2* presentation, ObservedPresentationV3* detail, const char** failure) const
 {
-    if (!m_impl) return false;
+    const auto miss=[failure](const char* why) {
+        if (failure) *failure=why;
+        return false;
+    };
+    if (!m_impl) return miss("renderer_inactive");
     AlphaOsdDelayEstimate output;
     bool pending = false;
     double reference = 0;
     int64_t referenceCutoff = 0;
     {
         std::unique_lock<std::mutex> guard(m_impl->osdDelayMutex, std::try_to_lock);
-        if (!guard) return false;
+        if (!guard) return miss("delay_snapshot_busy");
         pending = m_impl->startupDelayPending;
-        if (pending && !allowPendingMode) return false;
+        if (pending && !allowPendingMode) return miss("startup_pending");
         reference = m_impl->osdReferenceMs;
         referenceCutoff = m_impl->osdReferenceCutoff;
         if (detail) detail->adjustment=m_impl->osdAdjustment;
@@ -26423,22 +26427,29 @@ bool LibplaceboVideoRenderer::GetObservedVideoDelay(ObservedVideoDelayV1& delay,
     // Manual OSD resets leave the observer cutoff and startup ticket intact.
     // The action subscriber separately verifies its exact live-start ticket.
     const auto liveStart = m_impl->liveStartCutoff.load(std::memory_order_acquire);
-    if (!m_impl->displayObserver.TrySample(f, counts, frequency) || frequency <= 0 ||
-        !counts.cutoff || (liveStart && counts.cutoff != liveStart) ||
-        f.swapEnd < counts.cutoff || f.screen <= f.swapEnd ||
-        !f.MatchesOutput(output.generation, output.outputEpoch, output.outputRevision,
-            output.viewport, output.chain)) return false;
-    const auto now = PerformanceCounterNow();
-    if (!f.Recent(now, frequency * 3 / 4) ||
-        now > output.submission.ValidUntilQpc() || m_impl->resizePending.load() ||
-        m_impl->outputRenegotiationPending.load() ||
-        f.revision != m_impl->startupReadinessRevision.load() ||
-        output.monitor != reinterpret_cast<uintptr_t>(MonitorFromWindow(m_videoHwnd, MONITOR_DEFAULTTONULL)) ||
-        !PresentationConfig::MatchedSourceRate(output.refreshHz, m_impl->renderLoadDisplayRefreshHz.load()))
-        return false;
+    if (!m_impl->displayObserver.TrySample(f,counts,frequency,nullptr,failure)) return false;
+    if (frequency<=0) return miss("invalid_frequency");
+    if (!counts.cutoff || (liveStart && counts.cutoff!=liveStart)) return miss("live_cutoff");
+    if (!f.screen) return miss("no_measured_delay");
+    if (f.swapEnd<counts.cutoff) return miss("delay_before_cutoff");
+    if (f.screen<=f.swapEnd) return miss("screen_before_swap_end");
+    if (!f.MatchesOutput(output.generation,output.outputEpoch,output.outputRevision,
+        output.viewport,output.chain)) return miss("output_identity");
+    const auto now=PerformanceCounterNow();
+    if (!f.Recent(now,frequency*3/4)) return miss("screen_age");
+    if (now>output.submission.ValidUntilQpc()) return miss("submission_expired");
+    if (m_impl->resizePending.load()) return miss("resize_pending");
+    if (m_impl->outputRenegotiationPending.load()) return miss("output_renegotiation");
+    if (f.revision!=m_impl->startupReadinessRevision.load()) return miss("output_revision");
+    if (output.monitor!=reinterpret_cast<uintptr_t>(MonitorFromWindow(m_videoHwnd,MONITOR_DEFAULTTONULL)))
+        return miss("monitor_changed");
+    if (!PresentationConfig::MatchedSourceRate(output.refreshHz,m_impl->renderLoadDisplayRefreshHz.load()))
+        return miss("refresh_rate_changed");
     {
         std::unique_lock<std::mutex> guard(m_queueMutex, std::try_to_lock);
-        if (!guard || m_stopRequested || f.generation != m_queueGeneration) return false;
+        if (!guard) return miss("queue_busy");
+        if (m_stopRequested) return miss("stop_requested");
+        if (f.generation!=m_queueGeneration) return miss("queue_generation");
     }
     delay = {counts, f.generation, f.epoch, f.revision, f.viewport, f.source,
         f.chain, output.monitor, frequency, f.screen, f.mode, output.refreshHz, pending ? 0.0 : f.totalMs};

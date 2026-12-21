@@ -597,12 +597,18 @@ PassiveDisplayStatistics::DisplayDelay PassiveDisplayObserver::LatestDelay() con
 }
 // No wait and no I/O from startup recovery or scene correction. On contention the current source advances.
 bool PassiveDisplayObserver::TrySample(PassiveDisplayStatistics::DisplayDelay& frame,
-    DisplayCountersV1& counts, int64_t& hz, PassiveDisplayStatistics::PhaseWindow* window) const {
+    DisplayCountersV1& counts, int64_t& hz, PassiveDisplayStatistics::PhaseWindow* window,
+    const char** failure) const {
+    const auto miss=[failure](const char* why) {
+        if (failure) *failure=why;
+        return false;
+    };
     if (window) *window={};
-    if (!state || !state->accepting.load(std::memory_order_acquire)) return false;
+    if (!state || !state->accepting.load(std::memory_order_acquire)) return miss("observer_inactive");
     std::unique_lock<std::mutex> guard(state->publicationMutex, std::try_to_lock);
-    if (!guard.owns_lock() || !state->publication.fresh ||
-        state->publication.cutoff != state->meter.Cutoff()) return false;
+    if (!guard.owns_lock()) return miss("publication_busy");
+    if (!state->publication.fresh) return miss(state->publication.error ? "observer_error" : "observer_stale");
+    if (state->publication.cutoff != state->meter.Cutoff()) return miss("publication_cutoff");
     counts = state->publication;
     frame = state->publishedDelay;
     hz = state->publishedFrequency;

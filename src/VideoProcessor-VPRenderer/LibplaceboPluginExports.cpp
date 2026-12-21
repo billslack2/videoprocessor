@@ -103,8 +103,18 @@ VideoProcessorQueryFullscreenQueueV1(const IVideoRenderer* renderer, double* tot
 extern "C" __declspec(dllexport) bool __cdecl
 VideoProcessorGetObservedPresentationV3(const IVideoRenderer* renderer, ObservedPresentationV3* sample)
 {
-    return renderer && sample &&
-        static_cast<const LibplaceboVideoRenderer*>(renderer)->GetObservedVideoDelay(*sample, true, sample, sample);
+    if (!renderer || !sample) return false;
+    // The UI polls this export. Log after the nonblocking read has released
+    // its locks. Scene decisions and startup never log on a failed poll.
+    const char* failure=nullptr;
+    const bool ok=static_cast<const LibplaceboVideoRenderer*>(renderer)->GetObservedVideoDelay(
+        *sample,true,sample,sample,&failure);
+    // A sustained unavailable state should log once, not once per UI poll.
+    static thread_local const char* previousFailure=nullptr;
+    if (!ok && failure!=previousFailure)
+        DebugLog::Log("OSD presentation read: result=missed reason=%s",failure);
+    previousFailure=ok ? nullptr : failure;
+    return ok;
 }
 
 extern "C" __declspec(dllexport) bool __cdecl

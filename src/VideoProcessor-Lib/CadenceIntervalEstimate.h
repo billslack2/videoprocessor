@@ -60,11 +60,11 @@ public:
 
     // No contribution from renderer downtime. The next Update still
     // validates the complete physical contract, including the input signal.
-    void PauseRenderer()
+    void PauseRenderer(const char* reason="renderer_transition")
     {
         if (!m_started || !m_contract.signalGeneration) { Reset(); return; }
         m_ratesPaused = true;
-        m_trend.PauseRenderer();
+        m_trend.PauseRenderer(reason);
     }
 
     void Update(uint64_t nowMs, double captureHz, double displayHz,
@@ -142,6 +142,9 @@ public:
     bool HoldingMeasurements() const { return m_ratesPaused; }
 
     bool RecoveringTrend() const { return m_trend.Recovering(); }
+    unsigned MissedReads() const { return m_trend.MissedReads(); }
+    const char* PauseReason() const { return m_trend.PauseReason(); }
+    const ObservedVideoDelayV1& LastObservation() const { return m_trend.Last(); }
     bool UsingTrend() const { return m_trend.Ready(); }
     double TrendSeconds() const { return m_trend.Seconds(); }
     double EstimatedDifferenceHz() const {

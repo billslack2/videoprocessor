@@ -29,54 +29,73 @@ private:
     int64_t probeStart = 0;
     double slope = 0; // ms/s, from the last fit, never from a queue step
 
-    // A missing interval can break the observer's per-refresh accounting
-    // without changing either clock. Only the OSD fit may bridge that hole.
-    // Continuous also checks identity, one source per display and elapsed time.
-    bool SameCadence(const ObservedVideoDelayV1& s) const
-    {
-        const auto& a = last.counts;
-        const auto& b = s.counts;
-        if (b.dxgiHeld != a.dxgiHeld) return false;
-        const auto elapsed = s.screen - last.screen;
-        const bool shortRead = double(elapsed) / s.frequency <= 3;
-        if (shortRead && DisplayEventsUnchanged(a, b)) return true;
-        if (b.gaps < a.gaps || b.held != a.held || b.repeated != a.repeated ||
-            b.discarded != a.discarded || b.intervals <= a.intervals) return false;
+    const char* pauseReason = "none";
+    unsigned missedReads = 0;
 
-        const auto frames = b.displayed - a.displayed;
-        const auto intervals = b.intervals - a.intervals;
-        if (intervals > frames || intervals <= frames / 2) return false;
-        // A longer observer stall, or a gap without missing intervals,
-        // also needs advancing present timestamps at the same cadence.
-        if (!shortRead || intervals == frames) {
-            if (a.lastPresent <= 0 || b.lastPresent <= a.lastPresent ||
-                std::abs(double(b.lastPresent - a.lastPresent) - elapsed) * s.hz >= s.frequency)
-                return false;
+    // Report the first failed invariant. These names identify the exact
+    // check used for the decision, including changes with zero ETW loss.
+    const char* OutputIssue(const ObservedVideoDelayV1& s) const
+    {
+        if (last.counts.cutoff != s.counts.cutoff) return "counter_cutoff";
+        if (last.generation != s.generation) return "generation";
+        if (last.epoch != s.epoch) return "output_epoch";
+        if (last.viewport != s.viewport) return "viewport";
+        if (last.revision != s.revision) return "output_revision";
+        if (last.chain != s.chain) return "swapchain";
+        if (last.monitor != s.monitor) return "monitor";
+        if (last.frequency != s.frequency) return "qpc_frequency";
+        if (!PresentationConfig::MatchedSourceRate(last.hz,s.hz)) return "refresh_rate";
+        if (s.counts.intervals < last.counts.intervals) return "interval_counter_regressed";
+        if (s.counts.displayed < last.counts.displayed) return "display_counter_regressed";
+        if (s.source < last.source) return "source_regressed";
+        if (s.screen < last.screen) return "screen_regressed";
+        return nullptr;
+    }
+
+    bool SameOutput(const ObservedVideoDelayV1& s) const { return !OutputIssue(s); }
+
+    const char* ContinuityIssue(const ObservedVideoDelayV1& s, double captureHz, bool verifyRead) const
+    {
+        if (const auto issue=OutputIssue(s)) return issue;
+        const auto& a=last.counts;
+        const auto& b=s.counts;
+        if (b.held!=a.held) return "held_refresh";
+        if (b.repeated!=a.repeated) return "repeated_present";
+        if (b.discarded!=a.discarded) return "discarded_present";
+        if (b.dxgiHeld!=a.dxgiHeld) return "dxgi_hold";
+        const auto frames=b.displayed-a.displayed;
+        if (s.source-last.source!=frames) return "source_display_mismatch";
+        if ((frames==0)!=(s.screen==last.screen)) return "screen_progress";
+        const double seconds=double(s.screen-last.screen)/s.frequency;
+        if (seconds>10) return "sample_span";
+        const double change=s.totalMs-last.totalMs;
+        if (!(std::abs(change)<200.0/s.hz)) return "delay_step";
+        const auto intervals=b.intervals-a.intervals;
+
+        // A skipped UI poll is independent of the worker's event stream.
+        // Beyond two seconds, require full accounting on both clocks before
+        // appending the real endpoint. No interpolation or timer-based credit.
+        if (verifyRead) {
+            if (b.gaps!=a.gaps) return "observer_gap";
+            if (intervals!=frames) return "interval_count";
+            if (b.dxgiIntervals<a.dxgiIntervals) return "dxgi_counter_regressed";
+            if (a.firstPresent<=0 || b.firstPresent!=a.firstPresent) return "present_origin";
+            if (!(std::abs((seconds-change/1000.0)*captureHz-double(frames))<0.20))
+                return "capture_elapsed";
+        } else if (seconds<=3 && DisplayEventsUnchanged(a,b)) return nullptr;
+
+        // Existing observer-gap and longer-span validation. An actual
+        // observer loss must still go through the original loss policy.
+        if (b.gaps<a.gaps) return "gap_counter_regressed";
+        if (intervals>frames || intervals<=frames/2) return "interval_coverage";
+        if (seconds>3 || intervals==frames) {
+            if (a.lastPresent<=0 || b.lastPresent<=a.lastPresent) return "present_progress";
+            if (std::abs(double(b.lastPresent-a.lastPresent)/s.frequency-seconds)*s.hz>=1.0)
+                return "present_elapsed";
         }
-        // Require independent agreement from elapsed scanout time and
-        // capture-to-screen delay. Never interpolate missing timestamps.
-        const double periods = double(s.screen - last.screen) * s.hz / s.frequency;
-        return std::abs(periods - double(frames)) < 0.20 &&
-            std::abs(s.totalMs - last.totalMs) < 50.0 / s.hz;
-    }
-
-    bool SameOutput(const ObservedVideoDelayV1& s) const
-    {
-        return last.counts.cutoff == s.counts.cutoff && last.generation == s.generation &&
-            last.epoch == s.epoch && last.revision == s.revision && last.viewport == s.viewport &&
-            last.chain == s.chain && last.monitor == s.monitor && last.frequency == s.frequency &&
-            PresentationConfig::MatchedSourceRate(last.hz, s.hz) &&
-            s.counts.intervals >= last.counts.intervals &&
-            s.counts.displayed >= last.counts.displayed && s.source >= last.source &&
-            s.screen >= last.screen;
-    }
-
-    bool Continuous(const ObservedVideoDelayV1& s) const
-    {
-        return SameOutput(s) && s.source - last.source == s.counts.displayed - last.counts.displayed &&
-            ((s.source == last.source) == (s.screen == last.screen)) &&
-            double(s.screen - last.screen) / s.frequency <= 10 &&
-            std::abs(s.totalMs - last.totalMs) < 200.0 / s.hz && SameCadence(s);
+        if (!(std::abs(seconds*s.hz-double(frames))<0.20)) return "screen_elapsed";
+        if (!(std::abs(change)<50.0/s.hz)) return "delay_change";
+        return nullptr;
     }
 
     // A loss of events is not proof of uninterrupted playback. Only reuse
@@ -229,9 +248,18 @@ private:
         qualified = true;
     }
 public:
-    void Reset() { points.clear(); last = {}; qualified = paused = recovering = false; confirmations = 0; probeStart = 0; }
+    void Reset() {
+        points.clear(); last={}; qualified=paused=recovering=false;
+        confirmations=missedReads=0; probeStart=0; pauseReason="none";
+    }
     // Missing data cannot vote. Keep the last fit for validation only.
-    void Miss() { paused = true; }
+    void Miss() {
+        if (!points.empty() && !recovering) ++missedReads;
+        paused=true;
+    }
+    unsigned MissedReads() const { return missedReads; }
+    const char* PauseReason() const { return pauseReason; }
+    const ObservedVideoDelayV1& Last() const { return last; }
     double Seconds() const {
         if (points.empty()) return 0;
         int64_t ticks = 0, previous = points.front().screen;
@@ -244,9 +272,11 @@ public:
     bool Recovering() const { return recovering; }
     bool Ready() const { return qualified && !paused && !confirmations; }
     double DifferenceHz() const { return Ready() ? differenceHz : 0.0; }
-    void PauseRenderer()
+    void PauseRenderer(const char* reason="renderer_transition")
     {
         if (points.empty()) return;
+        if (!recovering) pauseReason=reason;
+        missedReads=0;
         paused=recovering=true;
         probeStart=0;
         confirmations=0;
@@ -264,22 +294,26 @@ public:
             PresentationConfig::MatchedSourceRate(last.hz,s.hz) &&
             PresentationConfig::MatchedCaptureRate(captureHz,s.hz) &&
             s.screen>=last.screen && double(s.screen-last.screen)/s.frequency<WindowSeconds;
-        if (sameClocks && (s.counts.error || !s.counts.intervals || !s.counts.displayed ||
-            s.mode!=3 || !s.source || !s.generation || !s.epoch || !s.chain ||
-            s.counts.cutoff<=0 || s.screen<=s.counts.cutoff || !(s.totalMs>0 && s.totalMs<2000))) {
-            PauseRenderer();
+        const char* invalid =
+            s.counts.error ? "observer_error" :
+            !s.counts.intervals ? "no_intervals" :
+            !s.counts.displayed ? "no_displayed_frames" :
+            !s.source ? "no_source" : !s.generation ? "no_generation" :
+            !s.epoch ? "no_epoch" : !s.chain ? "no_swapchain" :
+            s.counts.cutoff<=0 ? "no_cutoff" :
+            s.screen<=s.counts.cutoff ? "before_cutoff" :
+            !(s.totalMs>0 && s.totalMs<2000) ? "invalid_delay" : nullptr;
+        if (sameClocks && (invalid || s.mode!=3)) {
+            PauseRenderer(invalid ? invalid : "present_mode");
             return;
         }
-        if (s.counts.error || !s.counts.intervals || !s.counts.displayed ||
-            s.counts.cutoff <= 0 || s.frequency <= 0 || s.screen <= s.counts.cutoff ||
-            !s.source || !s.generation || !s.epoch || !s.chain || !s.monitor ||
-            !(s.totalMs > 0 && s.totalMs < 2000) ||
+        if (invalid || s.frequency<=0 || !s.monitor ||
             !PresentationConfig::MatchedCaptureRate(captureHz, s.hz)) {
             Reset();
             return;
         }
         if (s.mode!=3) {
-            if (CanPause(s)) { recovering=paused=true; probeStart=0; }
+            if (CanPause(s)) PauseRenderer("present_mode");
             else Reset();
             return;
         }
@@ -300,12 +334,17 @@ public:
             ProvenViewportContinuity(last,s) && std::abs(s.totalMs-last.totalMs)<50.0/s.hz;
         bool resumed = false;
         bool rejoined = false;
-        if (sameClocks && !recovering && ((paused && s.screen-last.screen>2*s.frequency) ||
-            (confirmations && s.screen>last.screen && !ClockAgrees(s,captureHz,false))))
-            PauseRenderer();
-        if (recovering || (!points.empty() && !view && !Continuous(s))) {
-            resumed = !recovering && ClockAgrees(s, captureHz, true);
+        const bool verifyRead=sameClocks && !recovering && paused && s.screen-last.screen>2*s.frequency;
+        if (sameClocks && !recovering && confirmations && s.screen>last.screen &&
+            !ClockAgrees(s,captureHz,false))
+            PauseRenderer("loss_followup");
+        const auto issue=(!points.empty() && !recovering && (!view || verifyRead)) ?
+            ContinuityIssue(s,captureHz,verifyRead) : nullptr;
+        if (recovering || issue) {
+            resumed = !recovering && !verifyRead && ClockAgrees(s, captureHz, true);
             if (!resumed && (sameClocks || CanPause(s))) {
+                if (!recovering) pauseReason=issue;
+                missedReads=0;
                 if (!Reacquired(s,captureHz,sameClocks)) return;
                 confirmations = 0;
                 rejoined = true;
@@ -320,6 +359,7 @@ public:
         // Bound retention in wall time, but never count the outage as evidence.
         while (double(s.screen - points.front().screen) / s.frequency > WindowSeconds) points.pop_front();
         paused = false;
+        missedReads=0;
         if (resumed) confirmations = 2;
         else if (confirmations) --confirmations;
         Fit(captureHz);

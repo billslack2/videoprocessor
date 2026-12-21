@@ -648,6 +648,118 @@ namespace Tests
                 Assert::AreEqual(L"Drop every 16m40s",e.Text().c_str());
             }
         }
+        static ObservedVideoDelayV1 LgSample(uint64_t n)
+        {
+            constexpr double display=59.9506, capture=59.94102;
+            auto s=Observation(0,0,display);
+            s.screen+=std::llround(double(n)*s.frequency/display);
+            s.counts.firstPresent=100;
+            s.counts.lastPresent=s.screen-400000;
+            s.source=600+n;
+            s.counts.displayed=s.source;
+            s.counts.intervals=s.source-1;
+            s.totalMs=180.0+1000.0*n*(1.0/display-1.0/capture);
+            return s;
+        }
+        static Estimate::Contract LgContract()
+        {
+            Estimate::Contract c{};
+            c.monitor=L"LG"; c.signalGeneration=1; c.rateSource=3;
+            c.captureNominalHz=59.94102; c.displayNominalHz=59.9506;
+            return c;
+        }
+        static Estimate LgHistory(int seconds)
+        {
+            Estimate e;
+            const auto c=LgContract();
+            for (int n=0;n<=seconds;++n) {
+                const auto s=LgSample(n*60);
+                e.Update(n*1000,59.94102,s.hz,c,false,&s);
+            }
+            return e;
+        }
+        TEST_METHOD(TrendReadContinuesAfterOneMissAcross120And121Refreshes)
+        {
+            const auto c=LgContract();
+            for (int sec : {50,90,620}) {
+                const auto base=LgHistory(sec);
+                for (int frames : {120,121,180}) {
+                    auto e=base;
+                    const auto before=e.TrendSeconds();
+                    const auto prior=LgSample(sec*60);
+                    e.Update((sec+1)*1000,59.94102,prior.hz,c);
+                    Assert::IsTrue(e.MissedReads()==1 && !e.RecoveringTrend() && !e.UsingTrend());
+                    Assert::AreEqual(before,e.TrendSeconds());
+                    // A duplicate sample on redraw contributes no evidence.
+                    e.Update((sec+1)*1000+10,59.94102,prior.hz,c,false,&prior);
+                    Assert::IsTrue(e.MissedReads()==1 && !e.UsingTrend());
+                    auto next=LgSample(sec*60+frames);
+                    e.Update((sec+2)*1000,59.94102,next.hz,c,false,&next);
+                    Assert::IsTrue(!e.RecoveringTrend() && !e.MissedReads());
+                    Assert::IsTrue(e.UsingTrend()==(sec>=60));
+                    Assert::AreEqual(before+double(next.screen-prior.screen)/next.frequency,e.TrendSeconds(),1e-8);
+                    if (sec>=60) Assert::AreEqual(59.94102-59.9506,e.EstimatedDifferenceHz(),1e-7);
+                    if (sec>=620) Assert::IsTrue(e.ProjectionHz()<0);
+                }
+            }
+        }
+
+        TEST_METHOD(TrendReadRequiresMatchingClocksCountersAndIdentityAndReportsReason)
+        {
+            const auto base=LgHistory(90);
+            const auto c=LgContract();
+            for (int fault=0;fault<19;++fault) {
+                auto e=base;
+                auto s=LgSample(5400+121);
+                e.Update(91000,59.94102,s.hz,c);
+                const char* reason=nullptr;
+                switch(fault) {
+                case 0: ++s.counts.held; reason="held_refresh"; break;
+                case 1: ++s.counts.repeated; reason="repeated_present"; break;
+                case 2: ++s.counts.discarded; reason="discarded_present"; break;
+                case 3: ++s.counts.gaps; reason="observer_gap"; break;
+                case 4: --s.counts.intervals; reason="interval_count"; break;
+                case 5: ++s.source; reason="source_display_mismatch"; break;
+                case 6: ++s.counts.dxgiHeld; reason="dxgi_hold"; break;
+                case 7: ++s.counts.firstPresent; reason="present_origin"; break;
+                case 8: s.counts.lastPresent=0; reason="present_progress"; break;
+                case 9: s.counts.lastPresent+=s.frequency/20; reason="present_elapsed"; break;
+                case 10: ++s.revision; reason="output_revision"; break;
+                case 11: ++s.epoch; reason="output_epoch"; break;
+                case 12: s.mode=4; reason="present_mode"; break;
+                case 13: s.totalMs+=1.8; reason="delay_change"; break;
+                case 14: s.screen+=s.frequency/60; reason="capture_elapsed"; break;
+                case 15: s=LgSample(6001); reason="sample_span"; break;
+                case 16: ++s.counts.cutoff; reason="counter_cutoff"; break;
+                case 17: ++s.counts.error; reason="observer_error"; break;
+                case 18: s.screen+=36000; s.counts.lastPresent+=36000;
+                         s.totalMs+=0.6; reason="screen_elapsed"; break;
+                }
+                e.Update(92000,59.94102,s.hz,c,false,&s);
+                Assert::IsTrue(e.RecoveringTrend() && !e.UsingTrend());
+                Assert::AreEqual(reason,e.PauseReason());
+                Assert::AreEqual(base.TrendSeconds(),e.TrendSeconds());
+            }
+        }
+        TEST_METHOD(TrendReadKeepsScenePauseAndItsReasonUntilRevalidated)
+        {
+            auto e=LgHistory(90);
+            const auto c=LgContract();
+            const auto before=e.TrendSeconds();
+            e.Update(91000,59.94102,59.9506,c);
+            e.PauseRenderer("planned_repeat");
+            for (int n=0;n<=3;++n) {
+                auto s=LgSample(5521+60*n);
+                ++s.counts.repeated; ++s.counts.intervals; ++s.counts.displayed;
+                s.screen+=166804; s.counts.lastPresent+=166804; s.totalMs+=16.6804;
+                e.Update((92+n)*1000,59.94102,s.hz,c,false,&s);
+                Assert::IsTrue(e.RecoveringTrend()==(n<3));
+                Assert::AreEqual("planned_repeat",e.PauseReason());
+                Assert::AreEqual(before,e.TrendSeconds());
+            }
+            Assert::IsTrue(!e.MissedReads() && e.UsingTrend());
+        }
+
         TEST_METHOD(MissedReadCanResumeOnlyWithContinuousFreshEvidence)
         {
             Estimate::Contract c{};

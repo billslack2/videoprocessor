@@ -15190,6 +15190,19 @@ void CVideoProcessorDlg::OnWindowPosChanged(WINDOWPOS* position)
 }
 
 
+// Preview suspension and renderer changes can start recovery outside the
+// sample update below. Log them at the actual transition, once per pause.
+static void PauseOsdTrend(CadenceIntervalEstimate& estimate, const char* reason)
+{
+	const bool before=estimate.RecoveringTrend();
+	estimate.PauseRenderer(reason);
+	if (!before && estimate.RecoveringTrend()) {
+		const auto& last=estimate.LastObservation();
+		DebugLog::Log("OSD trend recovery: state=paused retained_s=%.3f source=%llu mode=%u gaps=%llu reason=%s",
+			estimate.TrendSeconds(),last.source,static_cast<unsigned>(last.mode),last.counts.gaps,reason);
+	}
+}
+
 void CVideoProcessorDlg::UpdateEmbeddedPreview(bool restorePlacement)
 {
 	const HWND preview = m_windowedVideoWindow.GetSafeHwnd();
@@ -15211,7 +15224,7 @@ void CVideoProcessorDlg::UpdateEmbeddedPreview(bool restorePlacement)
 	{
 		m_osdPlaybackSession.Restart();
 		m_videoDelay.Arm(0);
-		m_cadenceIntervalEstimate.PauseRenderer();
+		PauseOsdTrend(m_cadenceIntervalEstimate,"preview_suspension_changed");
 	}
 }
 
@@ -17414,26 +17427,58 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 	// delay may still change. Never use a mode-only report as drift evidence.
 	const bool observedDrift = observedDisplay && trendEligible && driftSample.totalMs > 0;
 	const bool wasRecoveringTrend = m_cadenceIntervalEstimate.RecoveringTrend();
+	const auto priorTrend = m_cadenceIntervalEstimate.LastObservation();
+	const auto priorMisses = m_cadenceIntervalEstimate.MissedReads();
+	const auto priorReason = m_cadenceIntervalEstimate.PauseReason();
+	const double spanMs = observedDrift && priorTrend.screen && priorTrend.frequency>0 &&
+		priorTrend.frequency==driftSample.frequency ?
+		(driftSample.screen-priorTrend.screen)*1000.0/priorTrend.frequency : -1.0;
 	if (observedDrift && m_osdClockOffset.StepChanged()) {
 		// Do not fit a clock slope across a source or refresh step, even
 		// if the net timing change in this UI interval was zero.
-		m_cadenceIntervalEstimate.PauseRenderer();
 		const auto& p=driftSample.progress;
+		const auto& adjustment=driftSample.adjustment;
+		const bool plannedDrop=adjustment.direction<0 && p.Matches(-1,adjustment.source);
+		const char* reason=plannedDrop ? "planned_drop" : p.plannedRepeat ? "planned_repeat" :
+			p.refreshes>1 ? "held_refresh" :
+			p.source==p.priorSource ? "source_reuse" :
+			p.source>p.priorSource+1 ? "source_skip" : "scanout_step";
+		m_cadenceIntervalEstimate.PauseRenderer(reason);
 		DebugLog::Log("OSD scanout event: serial=%llu from=%llu to=%llu refreshes=%u skipped=%llu reused=%llu held=%llu accounted_ms=%.4f retained_s=%.3f",
 			p.serial,p.priorSource,p.source,p.refreshes,p.skipped,p.reused,p.held,
 			m_osdClockOffset.AccountedMs(),m_cadenceIntervalEstimate.TrendSeconds());
 	}
 	if (!cadenceCaptureActive && cadenceContract.signalGeneration && m_cadenceInputLocked == InputLocked::YES)
-		m_cadenceIntervalEstimate.PauseRenderer();
+		m_cadenceIntervalEstimate.PauseRenderer("capture_inactive");
 	else
 		m_cadenceIntervalEstimate.Update(GetTickCount64(),
 			hasMeasuredCaptureRate && cadenceCaptureActive ? measuredCaptureRate : 0.0,
 			cadenceDisplayRate, cadenceContract, cadenceWaitingForRates, observedDrift ? &driftSample : nullptr);
 	if (wasRecoveringTrend != m_cadenceIntervalEstimate.RecoveringTrend()) {
 		const double retained = m_cadenceIntervalEstimate.TrendSeconds();
-		DebugLog::Log("OSD trend recovery: state=%s retained_s=%.3f source=%llu mode=%u gaps=%llu",
-			m_cadenceIntervalEstimate.RecoveringTrend() ? "paused" : retained > 0 ? "resumed" : "reset",
-			retained, driftSample.source, static_cast<unsigned>(driftSample.mode), driftSample.counts.gaps);
+		const bool paused=m_cadenceIntervalEstimate.RecoveringTrend();
+		DebugLog::Log("OSD trend recovery: state=%s retained_s=%.3f source=%llu mode=%u gaps=%llu"
+			" reason=%s prior_source=%llu span_ms=%.3f missed_reads=%u prior_gaps=%llu"
+			" shown=%llu prior_shown=%llu intervals=%llu prior_intervals=%llu delay_ms=%.4f prior_delay_ms=%.4f error=%u",
+			paused ? "paused" : retained > 0 ? "resumed" : "reset",
+			retained, driftSample.source, static_cast<unsigned>(driftSample.mode), driftSample.counts.gaps,
+			paused ? m_cadenceIntervalEstimate.PauseReason() : priorReason,
+			priorTrend.source,spanMs,priorMisses,priorTrend.counts.gaps,
+			driftSample.counts.displayed,priorTrend.counts.displayed,driftSample.counts.intervals,
+			priorTrend.counts.intervals,driftSample.totalMs,priorTrend.totalMs,driftSample.counts.error);
+	} else if (!wasRecoveringTrend && priorMisses && !m_cadenceIntervalEstimate.MissedReads() &&
+		observedDrift && m_cadenceIntervalEstimate.TrendSeconds()>0 &&
+		m_cadenceIntervalEstimate.LastObservation().source==driftSample.source &&
+		driftSample.source>priorTrend.source && driftSample.screen>priorTrend.screen &&
+		priorTrend.counts.cutoff==driftSample.counts.cutoff && priorTrend.counts.gaps==driftSample.counts.gaps) {
+		DebugLog::Log("OSD trend read: result=continued missed_reads=%u prior_source=%llu source=%llu span_ms=%.3f gaps=%llu retained_s=%.3f",
+			priorMisses,priorTrend.source,driftSample.source,spanMs,driftSample.counts.gaps,m_cadenceIntervalEstimate.TrendSeconds());
+	} else if (!priorMisses && m_cadenceIntervalEstimate.MissedReads()) {
+		DebugLog::Log("OSD trend read: result=missed reason=%s prior_source=%llu",
+			cadenceWaitingForRates ? "rates_pending" : !cadenceCaptureActive ? "capture_inactive" :
+			!observedDisplay ? "presentation_unavailable" : !trendEligible ? "ineligible" :
+			!driftSample.counts.fresh ? "stale" : !(driftSample.totalMs>0) ? "delay_unavailable" : "loss_notification",
+			priorTrend.source);
 	}
 	const ULONGLONG cadenceLogTick = GetTickCount64();
 	if (cadenceCaptureActive &&
@@ -17472,7 +17517,7 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 		m_transitionGeneration != m_cpuUsageRendererGeneration)
 	{
 		m_processCpuUsage.Reset();
-		m_cadenceIntervalEstimate.PauseRenderer();
+		PauseOsdTrend(m_cadenceIntervalEstimate,"renderer_transition");
 		m_aspectRatioOsd.Reset();
 		m_cpuUsageRenderer = statsRenderer;
 		m_cpuUsageRendererGeneration = m_transitionGeneration;
