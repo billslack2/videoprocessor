@@ -217,7 +217,27 @@ public:
         Assert::IsTrue(session.CurrentPhase() == Phase::WarmingUp);
     }
 
-    TEST_METHOD(ManualResetOnlyZerosOutputOutcomesAndPreservesClockObservation)
+    TEST_METHOD(ManualResetRestartsElapsedWithoutObserverOrWarmupReset)
+    {
+        OsdPlaybackSession session;
+        Assert::IsFalse(session.Update(1000,true,true,1));
+        session.ResetElapsed(5999);
+        Assert::IsTrue(session.Update(6000,true,true,1));
+        Assert::AreEqual(uint64_t(900),session.ElapsedSeconds(906250));
+        for(uint64_t tick : {906250ULL,908775ULL}) {
+            Assert::IsFalse(session.Update(tick,true,true,1));
+            session.ResetElapsed(tick);
+            Assert::IsTrue(session.CurrentPhase()==OsdPlaybackSession::Phase::Counting);
+            Assert::AreEqual(uint64_t(0),session.ElapsedSeconds(tick+999));
+            Assert::IsFalse(session.Update(tick+1000,true,true,1));
+            Assert::AreEqual(uint64_t(1),session.ElapsedSeconds(tick+1000));
+        }
+        Assert::IsFalse(session.Update(910000,true,true,2));
+        Assert::IsTrue(session.CurrentPhase()==OsdPlaybackSession::Phase::WarmingUp);
+        Assert::IsTrue(session.Update(915000,true,true,2));
+    }
+
+    TEST_METHOD(OutputBaselineZerosOnlyOutcomesAndPreservesClockObservation)
     {
         OsdOutputBaseline baseline;
         auto raw=Example(true);

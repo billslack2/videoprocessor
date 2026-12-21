@@ -701,10 +701,10 @@ delay, so an offset across the gap cannot count as drift. The unobserved
 interval earns no time toward the countdown. HDMI reacquisition or a
 physical display clock change starts a new measurement.
 
-F12 and the `reset_stats` action zero the displayed output drops and
-repeats, including planned, unplanned and drop detail counts. The command
-uses the latest published totals. It preserves capture counts, elapsed
-time, scene detections, the observer cutoff, five-second samples, clock
+F12 and the `reset_stats` action restart Stats elapsed and zero the
+displayed output drops and repeats, including planned, unplanned and drop
+detail counts. The command uses the latest published totals. It preserves
+capture counts, scene detections, the observer cutoff, five-second samples, clock
 offset, drift history and scene correction state.
 A narrow exception applies to a reported gap of up to three seconds
 with every source accounted for, unchanged outcome counters and a one-

@@ -47,8 +47,8 @@ struct OsdCounters : PlaybackCountersV1
     }
 };
 
-// Manual Reset Stats only changes the output rows on the UI copy.
-// Leave the renderer, observer cutoff, playback timer and clock inputs alone.
+// The manual counter baseline applies only to the displayed output rows.
+// The session handles elapsed time independently of the observer cutoff.
 class OsdOutputBaseline
 {
     OsdCounters vp{};
@@ -118,6 +118,13 @@ public:
         m_phase = Phase::Counting;
         m_started = now;
         return true;
+    }
+
+    // A manual reset must never request a new observer snapshot or
+    // shorten the warmup after HDMI reacquisition.
+    void ResetElapsed(uint64_t now)
+    {
+        if (m_phase == Phase::Counting) m_started = now;
     }
 
     Phase CurrentPhase() const { return m_phase; }

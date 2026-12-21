@@ -17942,6 +17942,10 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 	displayed.playbackPhase = m_osdPlaybackSession.CurrentPhase();
 	if (displayed.playbackPhase == OsdPlaybackSession::Phase::Counting)
 		displayed.Subtract(m_statsBaseline);
+	const bool resetOutput = resetCounters && !snapshotBaseline &&
+		displayed.playbackPhase == OsdPlaybackSession::Phase::Counting;
+	if (resetOutput)
+		m_osdPlaybackSession.ResetElapsed(statsTick);
 	displayed.playbackSeconds = m_osdPlaybackSession.ElapsedSeconds(statsTick);
 
     // Keep the last valid strings for display only. The live observation
@@ -18009,8 +18013,6 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
     }
     // Keep the clock, last-observation cache and correction decisions on
     // session counts. Only the final displayed outcome rows are relative.
-    const bool resetOutput = resetCounters && !snapshotBaseline &&
-        displayed.playbackPhase == OsdPlaybackSession::Phase::Counting;
     if (resetOutput)
         DebugLog::Log("OSD output counters reset: reason=manual cutoff=%lld elapsed_s=%llu trend_s=%.3f origin_ms=%.4f",
             displayed.displayCounters.cutoff, displayed.playbackSeconds,
