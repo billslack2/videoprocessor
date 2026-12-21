@@ -26370,7 +26370,7 @@ bool LibplaceboVideoRenderer::GetObservedVideoDelay(ObservedVideoDelayV1& delay,
     PassiveDisplayStatistics::DisplayDelay f{};
     DisplayCountersV1 counts{};
     int64_t frequency = 0;
-    // F12 resets observer counters without starting another startup check.
+    // Manual OSD resets leave the observer cutoff and startup ticket intact.
     // The action subscriber separately verifies its exact live-start ticket.
     const auto liveStart = m_impl->liveStartCutoff.load(std::memory_order_acquire);
     if (!m_impl->displayObserver.TrySample(f, counts, frequency) || frequency <= 0 ||

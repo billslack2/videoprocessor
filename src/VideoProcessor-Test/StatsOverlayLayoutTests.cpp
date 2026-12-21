@@ -189,48 +189,85 @@ public:
     {
         using Phase = OsdPlaybackSession::Phase;
         OsdPlaybackSession session;
-        Assert::IsFalse(session.Update(100, false, false, 0, false));
-        Assert::IsFalse(session.Update(9000, true, false, 1, false));
+        Assert::IsFalse(session.Update(100, false, false, 0));
+        Assert::IsFalse(session.Update(9000, true, false, 1));
         Assert::IsTrue(session.CurrentPhase() == Phase::WaitingForVideo);
-        Assert::IsFalse(session.Update(10000, true, true, 1, false));
+        Assert::IsFalse(session.Update(10000, true, true, 1));
         Assert::IsTrue(session.CurrentPhase() == Phase::WarmingUp);
-        Assert::IsFalse(session.Update(14999, true, true, 1, true));
-        Assert::IsTrue(session.Update(15000, true, true, 1, false));
+        Assert::IsFalse(session.Update(14999, true, true, 1));
+        Assert::IsTrue(session.Update(15000, true, true, 1));
         Assert::IsTrue(session.CurrentPhase() == Phase::Counting);
         Assert::AreEqual(uint64_t(0), session.ElapsedSeconds(15000));
         // A renderer hiccup with continuous capture must remain part of the session.
-        Assert::IsFalse(session.Update(18000, true, false, 1, false));
+        Assert::IsFalse(session.Update(18000, true, false, 1));
         Assert::AreEqual(uint64_t(3), session.ElapsedSeconds(18000));
-        Assert::IsTrue(session.Update(18100, true, true, 1, true));
-        Assert::AreEqual(uint64_t(0), session.ElapsedSeconds(18100));
+        Assert::IsFalse(session.Update(18100, true, true, 1));
+        Assert::AreEqual(uint64_t(3), session.ElapsedSeconds(18100));
         // Loss and relock between UI ticks, with identical input format.
-        Assert::IsFalse(session.Update(20000, true, true, 2, false));
+        Assert::IsFalse(session.Update(20000, true, true, 2));
         Assert::IsTrue(session.CurrentPhase() == Phase::WarmingUp);
         // Losing the signal during warm-up starts the entire wait again.
-        Assert::IsFalse(session.Update(24500, false, false, 2, false));
+        Assert::IsFalse(session.Update(24500, false, false, 2));
         Assert::IsTrue(session.CurrentPhase() == Phase::WaitingForVideo);
-        Assert::IsFalse(session.Update(31000, true, true, 3, false));
-        Assert::IsFalse(session.Update(35999, true, true, 3, false));
-        Assert::IsTrue(session.Update(36000, true, true, 3, false));
+        Assert::IsFalse(session.Update(31000, true, true, 3));
+        Assert::IsFalse(session.Update(35999, true, true, 3));
+        Assert::IsTrue(session.Update(36000, true, true, 3));
         session.Restart();
-        Assert::IsFalse(session.Update(40000, true, true, 3, false));
+        Assert::IsFalse(session.Update(40000, true, true, 3));
         Assert::IsTrue(session.CurrentPhase() == Phase::WarmingUp);
+    }
+
+    TEST_METHOD(ManualResetOnlyZerosOutputOutcomesAndPreservesClockObservation)
+    {
+        OsdOutputBaseline baseline;
+        auto raw=Example(true);
+        raw.rendererCapturedFrames=54000; raw.capturedDroppedFrames=7;
+        raw.queueDroppedFrames=5; raw.repeatPresents=4;
+        raw.sceneDetectCorrectionDrops=2; raw.sceneDetectCorrectionRepeats=3;
+        raw.overflowDrops=2; raw.recoveryDrops=3; raw.longSubmissions=9;
+        raw.sceneDetectDetected=51; raw.playbackSeconds=900;
+        raw.headroom.frameSamples=300;
+        auto& d=raw.displayCounters;
+        d.cutoff=123; d.displayed=53990; d.intervals=53988; d.gaps=1;
+        d.discarded=2; d.held=1; d.repeated=4; d.dxgiHeld=2;
+        d.hasPlannedRepeats=true; d.plannedRepeats=3; d.fresh=true;
+        auto shown=raw;
+        baseline.Apply(shown,shown.displayCounters,true);
+        auto zero=shown.OutputFrames();
+        Assert::IsTrue(!zero.dropped && !zero.repeated && !shown.overflowDrops && !shown.recoveryDrops);
+        Assert::IsTrue(shown.playbackSeconds==900 && shown.rendererCapturedFrames==54000 &&
+            shown.capturedDroppedFrames==7 && shown.longSubmissions==9 && shown.sceneDetectDetected==51 &&
+            shown.headroom.frameSamples==300 && shown.displayCounters.cutoff==123 &&
+            shown.displayCounters.gaps==1 && shown.displayCounters.intervals==53988);
+        raw.queueDroppedFrames+=2; ++raw.sceneDetectCorrectionDrops;
+        ++d.discarded; ++d.held; ++d.repeated; ++d.plannedRepeats;
+        shown=raw;
+        baseline.Apply(shown,shown.displayCounters,false);
+        const auto split=shown.OutputByCause();
+        Assert::IsTrue(split.plannedDrops==1 && split.unplannedDrops==2 &&
+            split.plannedRepeats==1 && split.unplannedRepeats==1);
+        shown=raw;
+        baseline.Apply(shown,shown.displayCounters,true);
+        Assert::IsTrue(!shown.OutputFrames().dropped && !shown.OutputFrames().repeated);
+        raw.queueDroppedFrames=1; raw.repeatPresents=0; d={}; d.cutoff=456; d.dxgiHeld=1;
+        baseline.Apply(raw,d,false);
+        Assert::IsTrue(raw.OutputFrames().dropped==1 && raw.OutputFrames().repeated==1);
     }
 
     TEST_METHOD(PlaybackWarmupStartsAtFinalRevealAfterDelayedOutputReset)
     {
         OsdPlaybackSession session;
-        Assert::IsFalse(session.Update(1000,true,true,4,false,true));
-        Assert::IsFalse(session.Update(7000,true,true,4,false,true));
-        Assert::IsFalse(session.Update(8000,true,true,4,false,false));
-        Assert::IsTrue(session.Update(13000,true,true,4,false,false));
-        Assert::IsFalse(session.Update(14000,true,true,4,false,true));
+        Assert::IsFalse(session.Update(1000,true,true,4,true));
+        Assert::IsFalse(session.Update(7000,true,true,4,true));
+        Assert::IsFalse(session.Update(8000,true,true,4,false));
+        Assert::IsTrue(session.Update(13000,true,true,4,false));
+        Assert::IsFalse(session.Update(14000,true,true,4,true));
         Assert::AreEqual(uint64_t(1),session.ElapsedSeconds(14000));
         session.Restart();
-        Assert::IsFalse(session.Update(15000,true,true,4,false,true));
-        Assert::IsFalse(session.Update(17000,true,true,4,false,false));
-        Assert::IsFalse(session.Update(21999,true,true,4,false,false));
-        Assert::IsTrue(session.Update(22000,true,true,4,false,false));
+        Assert::IsFalse(session.Update(15000,true,true,4,true));
+        Assert::IsFalse(session.Update(17000,true,true,4,false));
+        Assert::IsFalse(session.Update(21999,true,true,4,false));
+        Assert::IsTrue(session.Update(22000,true,true,4,false));
     }
 
     TEST_METHOD(PlaybackStatsHiddenAtWarmupBoundaryExcludeOnlyEarlierEvents)
@@ -239,12 +276,12 @@ public:
         OsdCounters baseline;
         auto raw = Example(true);
         raw.capturedDroppedFrames = 3;
-        Assert::IsFalse(session.Update(1000, true, true, 1, false));
+        Assert::IsFalse(session.Update(1000, true, true, 1));
         raw.queueDroppedFrames = 8;
-        Assert::IsTrue(session.Update(6000, true, true, 1, false));
+        Assert::IsTrue(session.Update(6000, true, true, 1));
         baseline = raw;
         raw.queueDroppedFrames += 2;
-        Assert::IsFalse(session.Update(16000, true, true, 1, false));
+        Assert::IsFalse(session.Update(16000, true, true, 1));
         auto shown = raw;
         shown.Subtract(baseline);
         Assert::AreEqual(uint64_t(2), shown.queueDroppedFrames);

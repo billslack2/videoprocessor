@@ -47,6 +47,40 @@ struct OsdCounters : PlaybackCountersV1
     }
 };
 
+// Manual Reset Stats only changes the output rows on the UI copy.
+// Leave the renderer, observer cutoff, playback timer and clock inputs alone.
+class OsdOutputBaseline
+{
+    OsdCounters vp{};
+    DisplayCountersV2 output{};
+
+    static void Relative(uint64_t& value, uint64_t& start)
+    {
+        if (value < start) start = 0;
+        value -= start;
+    }
+public:
+    void Apply(OsdCounters& shown, DisplayCountersV2& d, bool reset)
+    {
+        if (reset) {
+            vp = shown;
+            output = d;
+        }
+        Relative(shown.queueDroppedFrames, vp.queueDroppedFrames);
+        Relative(shown.repeatPresents, vp.repeatPresents);
+        Relative(shown.sceneDetectCorrectionDrops, vp.sceneDetectCorrectionDrops);
+        Relative(shown.sceneDetectCorrectionRepeats, vp.sceneDetectCorrectionRepeats);
+        Relative(shown.overflowDrops, vp.overflowDrops);
+        Relative(shown.recoveryDrops, vp.recoveryDrops);
+        if (d.cutoff != output.cutoff) return;
+        Relative(d.discarded, output.discarded);
+        Relative(d.repeated, output.repeated);
+        Relative(d.plannedRepeats, output.plannedRepeats);
+        Relative(d.held, output.held);
+        Relative(d.dxgiHeld, output.dxgiHeld);
+    }
+};
+
 class OsdPlaybackSession
 {
 public:
@@ -59,7 +93,7 @@ public:
     // UI thread, including the ordinary one-second update while the OSD is hidden.
     // True requests a snapshot of all raw counters for the new display baseline.
     bool Update(uint64_t now, bool inputActive, bool presentedLiveFrame,
-        uint64_t signalGeneration, bool manualReset, bool awaitingReveal = false)
+        uint64_t signalGeneration, bool awaitingReveal = false)
     {
         if (!inputActive || signalGeneration != m_signalGeneration)
             Restart();
@@ -79,7 +113,7 @@ public:
         }
         if (m_phase == Phase::WarmingUp && now - m_started < WarmupSeconds * 1000)
             return false;
-        if (m_phase == Phase::Counting && !manualReset)
+        if (m_phase == Phase::Counting)
             return false;
         m_phase = Phase::Counting;
         m_started = now;

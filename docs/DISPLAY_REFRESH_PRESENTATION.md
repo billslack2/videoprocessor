@@ -698,8 +698,14 @@ A reported observer gap pauses the display fit. After a gap of at most
 the present timestamps, output identity, counters and delay. Two clean
 follow-up observations are required. Each segment has its own starting
 delay, so an offset across the gap cannot count as drift. The unobserved
-interval earns no time toward the countdown. A manual reset, HDMI
-reacquisition or physical display clock change starts a new measurement.
+interval earns no time toward the countdown. HDMI reacquisition or a
+physical display clock change starts a new measurement.
+
+F12 and the `reset_stats` action zero the displayed output drops and
+repeats, including planned, unplanned and drop detail counts. The command
+uses the latest published totals. It preserves capture counts, elapsed
+time, scene detections, the observer cutoff, five-second samples, clock
+offset, drift history and scene correction state.
 A narrow exception applies to a reported gap of up to three seconds
 with every source accounted for, unchanged outcome counters and a one-
 or two-refresh scanout offset independently confirmed by capture and

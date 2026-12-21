@@ -17350,19 +17350,17 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 	const bool showPresentMode = m_statsOverlayRequestedVisible && cadenceCaptureActive;
 	const bool measureDisplayRate = driftRenderer && cadenceCaptureActive && cadenceContract.rateSource == 3;
 	const bool observedDisplay = driftRenderer && (fullscreenPlayback || measureDisplayRate || showPresentMode) &&
-		!resetCounters && m_osdPlaybackSession.CurrentPhase() == OsdPlaybackSession::Phase::Counting &&
+		m_osdPlaybackSession.CurrentPhase() == OsdPlaybackSession::Phase::Counting &&
 		driftRenderer->GetObservedPresentation(driftSample);
 	// Use only for the Display Rate row. Keep renderer timing, D/R and
 	// planned corrections independent of this measurement. A missed
 	// nonblocking read falls back immediately, preserving history only
 	// if the next publication can prove continuity.
-	if (!measureDisplayRate || resetCounters ||
+	if (!measureDisplayRate ||
 		m_osdPlaybackSession.CurrentPhase() != OsdPlaybackSession::Phase::Counting)
 		m_osdDisplayRate.Reset();
-	if (resetCounters || m_cadenceInputLocked == InputLocked::NO)
+	if (m_cadenceInputLocked == InputLocked::NO)
 		m_osdClockOffset.Reset();
-	if (resetCounters)
-		m_cadenceIntervalEstimate.Reset();
 	double measuredOffsetMs = 0;
 	const bool haveMeasuredOffset = observedDisplay &&
 		m_osdClockOffset.Observe(driftSample, measuredOffsetMs, cadenceContract.signalGeneration);
@@ -17376,7 +17374,7 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 	const bool watchOutput = FullscreenEdgeWatch::Eligible(fullscreenPlayback,
 		m_fullscreenFlipRecovery.Preferred(), m_fullscreenMonitorName.GetString(),
 		activeTargetRefreshRate > 0.0 ? m_osdTargetName.monitorFriendlyDeviceName : nullptr,
-		fullscreenPlayback && !resetCounters && m_captureDevice && driftRenderer->HasPresentedLiveFrame());
+		fullscreenPlayback && m_captureDevice && driftRenderer->HasPresentedLiveFrame());
 	const uint64_t frames = watchOutput ? m_captureDevice->VideoFrameCapturedCount() : 0;
 	const bool advanced = m_fullscreenEdgeProgress.Advanced(frames);
 	if (!watchOutput) {
@@ -17510,9 +17508,9 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 		m_videoRenderer->HasPresentedLiveFrame();
 	const bool finishingWarmup = m_osdPlaybackSession.CurrentPhase() == OsdPlaybackSession::Phase::WarmingUp;
 	const bool snapshotBaseline = m_osdPlaybackSession.Update(statsTick, cadenceCaptureActive, presentedLiveFrame,
-		m_captureDevice ? m_captureDevice->InputSignalGeneration() : 0, resetCounters,
+		m_captureDevice ? m_captureDevice->InputSignalGeneration() : 0,
         !m_activeRendererIsDirectShow && m_rendererFirstFrameRevealPendingGeneration != 0);
-	if (!nativeOverlay && !nativeSweepBanner && !snapshotBaseline)
+	if (!nativeOverlay && !nativeSweepBanner && !snapshotBaseline && !resetCounters)
 		return;
 
 	StatsData stats;
@@ -17934,10 +17932,10 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 	if (snapshotBaseline)
 	{
 		m_statsBaseline = stats;
-		DebugLog::Log("OSD playback statistics reset: capture_missed=%llu renderer_dropped=%llu overflow=%llu recovery=%llu submit_gaps=%llu two_refresh=%llu repeats=%llu reason=%s",
+		m_outputBaseline = {};
+		DebugLog::Log("OSD playback statistics reset: capture_missed=%llu renderer_dropped=%llu overflow=%llu recovery=%llu submit_gaps=%llu two_refresh=%llu repeats=%llu reason=live-warmup-complete",
 			stats.capturedDroppedFrames, stats.queueDroppedFrames, stats.overflowDrops,
-			stats.recoveryDrops, stats.longSubmissions, stats.twoRefresh, stats.repeatPresents,
-			resetCounters ? "manual" : "live-warmup-complete");
+			stats.recoveryDrops, stats.longSubmissions, stats.twoRefresh, stats.repeatPresents);
 	}
 	// Preserve raw data for monitoring and diagnostics, including while hidden.
 	StatsData displayed = stats;
@@ -17952,7 +17950,7 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
     constexpr uint64_t observationHoldMs = 3000;
     const bool observationContextValid = displayed.isAlphaRenderer && presentedLiveFrame &&
         displayed.playbackPhase == OsdPlaybackSession::Phase::Counting &&
-        !snapshotBaseline && !resetCounters && displayed.displayCounters.cutoff;
+        !snapshotBaseline && displayed.displayCounters.cutoff;
     if (!observationContextValid || lastObservation.window != displayWindow ||
         lastObservation.rendererGeneration != m_transitionGeneration ||
         lastObservation.cutoff != displayed.displayCounters.cutoff ||
@@ -18009,13 +18007,23 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
             displayed.lastObservedCorrection = lastObservation.correction;
         }
     }
+    // Keep the clock, last-observation cache and correction decisions on
+    // session counts. Only the final displayed outcome rows are relative.
+    const bool resetOutput = resetCounters && !snapshotBaseline &&
+        displayed.playbackPhase == OsdPlaybackSession::Phase::Counting;
+    if (resetOutput)
+        DebugLog::Log("OSD output counters reset: reason=manual cutoff=%lld elapsed_s=%llu trend_s=%.3f origin_ms=%.4f",
+            displayed.displayCounters.cutoff, displayed.playbackSeconds,
+            m_cadenceIntervalEstimate.TrendSeconds(), m_osdClockOffset.OriginMs());
+    if (displayed.playbackPhase == OsdPlaybackSession::Phase::Counting)
+        m_outputBaseline.Apply(displayed, displayed.displayCounters, resetOutput);
     const auto split = displayed.OutputByCause();
     const bool outputChanged = split.plannedDrops != m_lastLoggedOutput.plannedDrops ||
         split.unplannedDrops != m_lastLoggedOutput.unplannedDrops ||
         split.plannedRepeats != m_lastLoggedOutput.plannedRepeats ||
         split.unplannedRepeats != m_lastLoggedOutput.unplannedRepeats;
     if (displayed.hasPlaybackCounters && displayed.playbackPhase == OsdPlaybackSession::Phase::Counting &&
-        (snapshotBaseline || outputChanged || !m_lastDisplayCountLogTick ||
+        (snapshotBaseline || resetOutput || outputChanged || !m_lastDisplayCountLogTick ||
             statsTick - m_lastDisplayCountLogTick >= (DebugLog::IsEnhancedLoggingEnabled() ? 5000 : 60000)))
     {
         m_lastDisplayCountLogTick = statsTick;
