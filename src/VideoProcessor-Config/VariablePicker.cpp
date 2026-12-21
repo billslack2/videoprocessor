@@ -455,10 +455,20 @@ QPushButton* ConfigEditorWindow::createVariableButton(QWidget* editor, bool tone
     auto* button = new QPushButton(tr("Insert Variable"));
     button->setObjectName(editor->objectName() + ".insertVariable");
     button->setToolTip(tr("Insert a variable at the cursor (Ctrl+Space)"));
-    button->setStyleSheet("QPushButton { background:#193650; border:1px solid #447c9e; "
-        "color:#d4edff; padding:4px 12px; border-radius:5px; }"
-        "QPushButton:hover, QPushButton:focus { background:#20496b; border-color:#67b9f0; }"
-        "QPushButton:disabled { color:#879bae; background:#152434; border-color:#31475a; }");
+    // Keep the field label compact without restyling controls inside the popup.
+    button->setProperty("variableTrigger", true);
+    button->setCursor(Qt::PointingHandCursor);
+    button->setStyleSheet(R"(
+        QPushButton[variableTrigger="true"] {
+            min-height: 22px; padding: 0 6px; font-size: 12px;
+            background: transparent; color: #83c5ed;
+            border: 1px solid transparent; border-radius: 4px;
+        }
+        QPushButton[variableTrigger="true"]:hover { color: #cbeaff; background: #19354a; }
+        QPushButton[variableTrigger="true"]:focus { border-color: #58a8d9; }
+        QPushButton[variableTrigger="true"]:pressed { background: #204661; }
+        QPushButton[variableTrigger="true"]:disabled { color: #768da0; }
+    )");
     auto* command = qobject_cast<QLineEdit*>(editor);
     if (command)
     {

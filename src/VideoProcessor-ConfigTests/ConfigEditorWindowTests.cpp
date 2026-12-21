@@ -5348,6 +5348,8 @@ void testVariablePicker()
     window.selectPage(7);
     QCoreApplication::processEvents();
     auto* field = requireControl<QPlainTextEdit>(window,"config.actions.when");
+    auto* trigger = requireControl<QPushButton>(window,"config.actions.when.insertVariable");
+    if (!images.isEmpty()) trigger->parentWidget()->grab().save(images+"/condition-field.png");
     p = openVariablePicker(window,field->objectName());
     require(offers(p,"video_delay_ms") && !offers(p,"actual_refresh") && !offers(p,"key")
         && offers(p,"previous.state.lamp") && !offers(p,"previous.event"),
