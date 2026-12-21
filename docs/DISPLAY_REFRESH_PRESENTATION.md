@@ -292,6 +292,20 @@ The renderer retains the immediate context and uses a
 nonblocking map. On a miss the existing upload still uses the exact current
 payload. No previous frame is held for the worker.
 
+At scene renderer startup the context owner tries to map each new staging
+pair once without waiting. The same upload worker writes the spare first,
+then the normal pairs, yielding to a real job between chunks of at most
+64 KiB. A real job takes permanent ownership of its pair from warmup. The
+first upload overwrites both planes before either is issued. The warmup
+never submits work to the GPU.
+
+`VP transfer warmup` reports mapped, fully warmed and early-claimed masks
+(bits 0 through 2 are regular pairs, bit 3 is the spare). A missing map
+uses the original path. The last stale copy and peak offer-to-ready job
+report pair index, use number, warmup status, worker thread CPU time and
+cycle count. Thread accounting can be coarse. Compare the QPC wake and
+copy durations separately. A small CPU time alone cannot prove preemption.
+
 `VP transfer worker window` reports offers, copies before slot admission, busy
 or stale jobs, map misses, failures and peak costs. Only `VP async flip window`
 counts successful submissions. `transfer_fallbacks` counts eligible direct
@@ -724,6 +738,18 @@ The scene observer runs at normal process priority. One worker serializes
 ETW queries and flushes so a slow request cannot hold the event writer.
 The writer sends each health measurement once. Missing health and stale
 timestamps still block live decisions.
+
+On a locked shared-display clock, one independent-flip interval more
+than 4% and at most 9% off a single refresh can await the next matched
+observation in the existing ETW ring. Both steps must advance by exactly
+one source on the same verified output, with opposite timing errors of
+at most 9% each and a combined error within 2% of one refresh. A second
+consecutive pair cannot qualify. No candidate delay is published while
+waiting. A confirmed span keeps both measured timestamps and excludes
+the displaced middle tick from forecast fits and threshold crossings.
+`VP screen clock recovered` records both intervals. An unconfirmed pair
+uses the ordinary rejection path. Loss, resets, source changes and real
+multi-refresh holds are never repaired this way.
 
 A reported observer gap pauses the display fit. After a gap of at most
 30 seconds, VP checks the source advance against capture and screen time,

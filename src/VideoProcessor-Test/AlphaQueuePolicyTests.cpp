@@ -518,6 +518,59 @@ namespace Tests
             Assert::IsTrue(stage.stats.offered==0 && stage.stats.retries==2);
         }
 
+        TEST_METHOD(PlanarWarmupTouchesSpareAndPreservesFirstPayloadAcrossRestart)
+        {
+            using Stage=D3D11PlanarStage;
+            Microsoft::WRL::ComPtr<ID3D11Device> device;
+            Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+            Assert::IsTrue(SUCCEEDED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,
+                nullptr,0,D3D11_SDK_VERSION,device.GetAddressOf(),nullptr,context.GetAddressOf())));
+            Stage stage;
+            for (int run=0; run<3; ++run) {
+                const int h=run==0 ? 8 : 512;
+                const int ch=run==0 ? h : h/2;
+                Assert::IsTrue(stage.Start(device.Get(),510,h,ch,true));
+                if (run==2) { stage.Stop(); continue; }
+                const auto data=std::make_shared<std::vector<uint8_t>>(1020*(h+ch),0xab);
+                const Stage::Source head{2,1,data,data->data(),data->size()};
+                const Stage::Source next{2,2,data,data->data(),data->size()};
+                Stage::Warmup report{};
+                const auto deadline=GetTickCount64()+3000;
+                const auto wait=[&]() {
+                    while (!stage.WarmupResult(report)) {
+                        Assert::IsTrue(GetTickCount64()<deadline); Sleep(1);
+                    }
+                    Assert::IsTrue(report.mapped==15 && (report.warmed|report.claimed)==15 &&
+                        !(report.warmed&report.claimed) && (report.warmed&8));
+                };
+                if (!run) wait();
+                Assert::IsFalse(stage.Advance(head,next,false));
+                while (!stage.Issue(next)) { Assert::IsTrue(GetTickCount64()<deadline); Sleep(1); }
+                wait();
+                const auto job=stage.Describe(next);
+                Assert::IsTrue(job.cost.pair==0 && job.cost.use==1 && job.cost.cpuMs>=0 &&
+                    job.cost.warmed==bool(report.warmed&1));
+                Assert::IsTrue(stage.TakeWarmup(report) && !stage.TakeWarmup(report));
+                for (int plane=0; plane<2; ++plane) {
+                    D3D11_TEXTURE2D_DESC desc{};
+                    stage.Plane(plane)->GetDesc(&desc);
+                    desc.Usage=D3D11_USAGE_STAGING; desc.BindFlags=0; desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+                    Microsoft::WRL::ComPtr<ID3D11Texture2D> read;
+                    Assert::IsTrue(SUCCEEDED(device->CreateTexture2D(&desc,nullptr,read.GetAddressOf())));
+                    context->CopyResource(read.Get(),stage.Plane(plane));
+                    D3D11_MAPPED_SUBRESOURCE bytes{};
+                    Assert::IsTrue(SUCCEEDED(context->Map(read.Get(),0,D3D11_MAP_READ,0,&bytes)));
+                    bool ok=true;
+                    for (unsigned y=0; y<desc.Height; ++y)
+                        ok &= std::memcmp(static_cast<const uint8_t*>(bytes.pData)+y*bytes.RowPitch,data->data(),1020)==0;
+                    context->Unmap(read.Get(),0);
+                    Assert::IsTrue(ok);
+                }
+                stage.Stop();
+                Assert::IsFalse(stage.WarmupResult(report));
+            }
+        }
+
         TEST_METHOD(PlanarWorkerIssuesExactSourceAndHandsOffOnceWithOrderedTiming)
         {
             using Stage=D3D11PlanarStage;

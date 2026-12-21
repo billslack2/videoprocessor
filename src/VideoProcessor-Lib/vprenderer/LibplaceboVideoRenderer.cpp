@@ -5453,22 +5453,33 @@ struct LibplaceboVideoRenderer::Impl
         }
         preparationPeak={};
         auto& s=transfer.stats;
-        if (s.stale) DebugLog::Log("VP transfer last stale: generation=%llu source=%llu offer_qpc=%lld wake_qpc=%lld ready_qpc=%lld",
-            s.staleGeneration,s.staleSequence,s.staleOffer,s.staleWake,s.staleReady);
+        D3D11PlanarStage::Warmup warm{};
+        if (transfer.TakeWarmup(warm))
+            DebugLog::Log("VP transfer warmup: mapped_mask=%u warmed_mask=%u claimed_mask=%u pair0_ms=%.3f pair1_ms=%.3f pair2_ms=%.3f spare_ms=%.3f",
+                warm.mapped,warm.warmed,warm.claimed,warm.ms[0],warm.ms[1],warm.ms[2],warm.ms[3]);
+        if (s.spareSequence)
+            DebugLog::Log("VP transfer spare peak: source=%llu use=%llu warmed=%d wake_ms=%.3f copy_ms=%.3f cpu_ms=%.3f cycles=%llu",
+                s.spareSequence,s.spareCost.use,int(s.spareCost.warmed),s.spareWakeMs,s.spareMs,s.spareCost.cpuMs,s.spareCost.cycles);
+        if (s.stale) DebugLog::Log("VP transfer last stale: generation=%llu source=%llu offer_qpc=%lld wake_qpc=%lld ready_qpc=%lld"
+            " pair=%u use=%llu warmed=%d cpu_ms=%.3f cycles=%llu",
+            s.staleGeneration,s.staleSequence,s.staleOffer,s.staleWake,s.staleReady,
+            s.staleCost.pair,s.staleCost.use,int(s.staleCost.warmed),s.staleCost.cpuMs,s.staleCost.cycles);
         if (DebugLog::IsEnhancedLoggingEnabled() || s.failures || s.stale)
             DebugLog::Log("VP transfer worker window: offered=%llu copies=%llu before_slot=%llu stale=%llu busy=%llu map_miss=%llu failures=%llu worker_peak_ms=%.3f prepare_peak_ms=%.3f"
             " busy_pairs=%llu alternate_maps=%llu retries=%llu retry_offers=%llu after_slot=%llu"
             " early_lock_miss=%llu head_pending_early=%llu head_pending_slot=%llu missing_head=%llu missing_next=%llu"
             " draw_attempts=%llu draw_offers=%llu draw_peak_ms=%.3f wake_peak_ms=%.3f offer_ready_peak_ms=%.3f ready_issue_peak_ms=%.3f"
             " ahead_offers=%llu fallback_offers=%llu spare_offers=%llu resident_retries=%llu"
-            " peak_job_generation=%llu peak_job_source=%llu peak_offer_qpc=%lld peak_wake_qpc=%lld peak_ready_qpc=%lld suppressed_details=%u",
+            " peak_job_generation=%llu peak_job_source=%llu peak_offer_qpc=%lld peak_wake_qpc=%lld peak_ready_qpc=%lld suppressed_details=%u"
+            " peak_pair=%u peak_use=%llu peak_warmed=%d peak_cpu_ms=%.3f peak_cycles=%llu",
             s.offered,s.copied,s.beforeSlot,s.stale,s.busy,
             s.mapMiss,s.failures,s.workerPeakMs,transferPeakMs,
             s.busyPairs,s.alternate,s.retries,s.retryOffered,s.afterSlot,
             s.lockMiss,s.headBefore,s.headAfter,s.missingHead,s.missingNext,
             s.lateAttempts,s.lateOffers,s.latePeakMs,s.wakePeakMs,s.readyPeakMs,s.waitPeakMs,
             s.aheadOffers,s.fallbackOffers,s.spareOffers,s.residentRetries,
-            s.peakGeneration,s.peakSequence,s.peakOffer,s.peakWake,s.peakReady,suppressedDetails);
+            s.peakGeneration,s.peakSequence,s.peakOffer,s.peakWake,s.peakReady,suppressedDetails,
+            s.peakCost.pair,s.peakCost.use,int(s.peakCost.warmed),s.peakCost.cpuMs,s.peakCost.cycles);
         detailCount=suppressedDetails=0;
         s={};
         transferPeakMs=0;

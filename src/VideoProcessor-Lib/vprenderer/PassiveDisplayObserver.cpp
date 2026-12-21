@@ -292,7 +292,7 @@ struct PassiveDisplayObserver::State {
     int64_t frequency = 0;
     uint64_t lastStatusTick = 0;
     DisplayObserverRetry retry;
-    uint64_t lastClockLog = 0, lastRejected = 0;
+    uint64_t lastClockLog = 0, lastRejected = 0, lastRecovery = 0;
     uint64_t eventsLost = 0, buffersLost = 0, overflows = 0;
     uint32_t error = ERROR_NOT_READY;
     bool hello = false, haveHealth = false;
@@ -302,11 +302,17 @@ struct PassiveDisplayObserver::State {
         const auto now = GetTickCount64();
         next.fresh = running && hello && haveHealth && !error && lastStatusTick &&
             now >= lastStatusTick && now - lastStatusTick <= 2000;
+        const auto& recovery=meter.RecoveredClock();
+        if (lastRecovery!=recovery.count) {
+            DebugLog::Log("VP screen clock recovered: count=%llu generation=%llu source=%llu first_ms=%.3f second_ms=%.3f",
+                recovery.count,recovery.generation,recovery.source,recovery.firstMs,recovery.secondMs);
+            lastRecovery=recovery.count;
+        }
         const auto& rejected = meter.RejectedClock();
         if (rejected.count != lastRejected && (!lastClockLog || now - lastClockLog >= 1000)) {
-            DebugLog::Log("VP screen clock rejected: count=%llu generation=%llu source=%llu expected=%u received=%u reason=%s interval_ms=%.3f target_hz=%.6f",
+            DebugLog::Log("VP screen clock rejected: count=%llu generation=%llu source=%llu expected=%u received=%u reason=%s interval_ms=%.3f target_hz=%.6f following_ms=%.3f",
                 rejected.count, rejected.generation, rejected.source, rejected.expected, rejected.received,
-                rejected.reason, rejected.intervalMs, rejected.hz);
+                rejected.reason, rejected.intervalMs, rejected.hz, rejected.followingMs);
             lastClockLog = now;
             lastRejected = rejected.count;
         }

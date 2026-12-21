@@ -81,6 +81,9 @@ public:
             target=i.timing.referenceMs;
         }
         last=at; lastCapture=i.capture; source=i.source;
+        // Keep continuity, but do not use a displaced middle tick to
+        // certify a crossing or bias a clock fit.
+        if (d.uncertainPhase) return {};
         if (pending.id) {
             if (!pending.entered && pending.direction*phase>=pending.periodMs*PhaseWindow::EntryFrames)
                 pending.entered=at;

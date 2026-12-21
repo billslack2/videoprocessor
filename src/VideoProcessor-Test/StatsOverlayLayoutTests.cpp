@@ -447,6 +447,10 @@ public:
             if(fault==7) i.trackSources=false;
             if(fault==8) delay={};
             if(fault==9) prior=0;
+            if(fault==10) {
+                delay.uncertainPhase=true;
+                delay.totalMs+=delta>0 ? 1.5 : -1.5;
+            }
             return predictor.Observe(i,e,1000000,counts,cycles,prior,delay,screen+lag);
         }
         Predictor::Report Start() {
@@ -457,6 +461,21 @@ public:
             return {};
         }
     };
+
+    TEST_METHOD(DisplacedScreenTickCannotEstablishForecastCrossing)
+    {
+        for (int sign : {-1,1}) {
+            PhaseRun run;
+            run.delta=sign*3;
+            const auto f=run.Start();
+            Assert::IsTrue(f.id && f.entry>run.screen);
+            while (run.screen<f.entry-2000000) run.Push();
+            Assert::IsTrue(run.Push(1,1,false,200000,10).kind==Kind::None);
+            run.Push();
+            const auto result=run.Push(sign>0 ? 2 : 0,1,true);
+            Assert::IsTrue(result.id==f.id && result.kind==Kind::Outcome && !result.entered);
+        }
+    }
 
     TEST_METHOD(PhaseWindowPublicationRequiresTheExactFreshMatchedScreenAndCutoff)
     {
@@ -695,6 +714,95 @@ public:
             meter.Drain(1000000);
         }
     };
+
+    struct DirectRun {
+        Meter meter;
+        int64_t at=1000000, submit=900000;
+        uint64_t source=0;
+        DirectRun() {
+            meter.RequestReset(1);
+            for (int n=0; n<8; ++n) Step(16681);
+        }
+        void Step(int64_t us, int change=0) {
+            at+=us; submit+=16681;
+            auto i=Frame(submit);
+            i.source=++source;
+            i.screenSourceId=2; i.requireSource=i.trackSources=true;
+            i.clock={1,submit-20,1000000,submit-20,submit-20}; i.capture=submit-50000;
+            auto e=Present(submit,at);
+            e.mode=3; e.screenSourceId=2;
+            switch (change) {
+            case 1: e.screenSourceId=1; break;
+            case 2: ++i.source; break;
+            case 3: i.repeat=i.plannedRepeat=true; --i.source; break;
+            case 4: e.disposition=2; e.screen=0; break;
+            case 5: ++i.outputEpoch; break;
+            case 6: ++i.viewport; break;
+            case 7: e.mode=4; break;
+            case 8: i.hz=60.5; break;
+            case 9: e.flags=1; break;
+            case 10: i.trackSources=false; break;
+            case 11: ++i.revision; break;
+            case 12: i.requireSource=false; break;
+            case 13: ++i.generation; break;
+            }
+            Assert::IsTrue(meter.SubmitIntent(i));
+            if (change!=14) meter.ObserveEvent(e);
+            meter.Drain(1000000);
+        }
+    };
+
+    TEST_METHOD(ScreenClockConfirmsOnlyCompensatingDirectPairsAndKeepsMeasuredTime)
+    {
+        for (int first : {17848,18015,15927}) {
+            DirectRun r;
+            const auto initial=r.meter.Snapshot();
+            const auto since=r.meter.LatestDelay().phaseSince;
+            Assert::IsTrue(since>0);
+            r.Step(first);
+            Assert::IsTrue(!r.meter.LatestDelay().screen && !r.meter.RejectedClock().count);
+            r.Step(33361-first);
+            const auto after=r.meter.Snapshot();
+            const auto d=r.meter.LatestDelay();
+            Assert::IsTrue(after.displayed==initial.displayed+2 && after.intervals==initial.intervals+2);
+            Assert::IsTrue(!after.held && !after.gaps && !r.meter.RejectedClock().count);
+            Assert::IsTrue(r.meter.RecoveredClock().count==1 && d.phaseSince==since &&
+                d.screen==r.at && d.source==r.source && d.progress.paired && !d.progress.serial);
+            r.Step(33300);
+            Assert::IsTrue(r.meter.Snapshot().held==1 && r.meter.LatestDelay().progress.held==1);
+        }
+    }
+    TEST_METHOD(ScreenClockCannotBridgeAnAmbiguousOrInterruptedSpan)
+    {
+        for (int change=1; change<=14; ++change) {
+            DirectRun r;
+            r.Step(18015);
+            r.Step(15346,change);
+            if (change==14) for (int n=0; n<18; ++n) r.Step(16681);
+            Assert::IsTrue(!r.meter.RecoveredClock().count && r.meter.RejectedClock().count>0);
+            if (change==4) Assert::IsTrue(r.meter.Snapshot().discarded==1);
+            if (change==3) Assert::IsTrue(r.meter.Snapshot().plannedRepeats==1);
+        }
+        for (int second : {18015,16681,16100,14600,33361,0}) {
+            DirectRun r;
+            r.Step(18015); r.Step(second);
+            Assert::IsTrue(!r.meter.RecoveredClock().count && r.meter.Snapshot().gaps>0);
+        }
+    }
+    TEST_METHOD(ScreenClockDoesNotRepairAlternationLossOrReset)
+    {
+        for (int mode=0; mode<4; ++mode) {
+            DirectRun r;
+            r.Step(mode==3 ? 19000 : 18015);
+            if (mode==0) { r.Step(15346); r.Step(18015); }
+            if (mode==1) r.meter.ReportGap();
+            if (mode==2) r.meter.RequestReset(r.submit+10);
+            r.Step(mode==3 ? 14361 : 15346);
+            Assert::IsTrue(r.meter.RecoveredClock().count==(mode==0 ? 1u : 0u));
+            Assert::IsTrue(!r.meter.LatestDelay().screen);
+            if (mode!=2) Assert::IsTrue(r.meter.Snapshot().gaps>0);
+        }
+    }
 
     TEST_METHOD(ScreenClockRejectsForeignEventsEvenAtIdenticalRates)
     {

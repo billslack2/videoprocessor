@@ -19,6 +19,9 @@ class D3D11PlanarStage {
     struct Pair {
         Texture plane[2];
         D3D11_MAPPED_SUBRESOURCE mapped[2]{};
+        bool preMapped=false; // renderer only, transferred to the first job
+        bool warming=false;   // worker only after Start
+        uint64_t uses=0;
     };
     enum class State { Idle, Writing, Ready };
 public:
@@ -49,7 +52,31 @@ public:
         // every ordinary pair is still in use by an earlier GPU copy.
         return haveSpare ? tryPair(PoolSize) : DXGI_ERROR_WAS_STILL_DRAWING;
     }
+    struct CopyCost {
+        unsigned pair=0;
+        uint64_t use=0, cycles=0;
+        double cpuMs=-1;
+        bool warmed=false;
+    };
+    struct Warmup {
+        unsigned mapped=0, warmed=0, claimed=0;
+        double ms[PoolSize+1]{};
+    };
+    // Read only after publication. The worker never modifies the report again.
+    bool WarmupResult(Warmup& result) const {
+        if (!warmDone.load(std::memory_order_acquire)) return false;
+        result=warm;
+        return true;
+    }
+    bool TakeWarmup(Warmup& result) {
+        if (warmReported || !WarmupResult(result)) return false;
+        warmReported=true;
+        return true;
+    }
     struct Counters {
+        CopyCost peakCost{}, staleCost{}, spareCost{};
+        uint64_t spareSequence=0;
+        double spareMs=0, spareWakeMs=0;
         uint64_t offered=0, copied=0, stale=0, busy=0, mapMiss=0, failures=0;
         uint64_t busyPairs=0, alternate=0, retries=0, retryOffered=0, beforeSlot=0, afterSlot=0;
         uint64_t lockMiss=0, headBefore=0, headAfter=0, missingHead=0, missingNext=0;
@@ -67,6 +94,7 @@ public:
         const char* first="none";
         const char* last="none";
         const char* pass="none";
+        CopyCost cost{};
     };
 
     // A retry belongs to one render-loop iteration. Never keep a successor
@@ -137,6 +165,17 @@ public:
                 completion->handle=CreateEventW(nullptr,FALSE,FALSE,nullptr);
                 if (!completion->handle) completion.reset();
             }
+            // New resources only. Mapping stays on the context owner. A
+            // declined pre-map simply takes the usual path on first offer.
+            if (sceneSpare) {
+                for (size_t k=0; k<pool.size(); ++k) {
+                    auto& pair=pool[k];
+                    if (!pair.plane[1] || FAILED(MapPair(pair))) continue;
+                    pair.preMapped=pair.warming=true;
+                    warm.mapped|=1u<<k;
+                }
+            }
+            warmEnabled=sceneSpare;
             worker = std::thread(&D3D11PlanarStage::Run,this);
         }
         catch (...) { Stop(); return false; }
@@ -155,7 +194,13 @@ public:
         state.store(State::Idle);
         pending={}; resident={}; parked=nullptr; prepared={}; preparedJob={};
         declined={}; cursor=0; stats={}; job={}; issued={};
-        for (auto& p : pool) for (auto& t : p.plane) t.Reset();
+        for (auto& p : pool) {
+            if (p.preMapped) for (auto& plane : p.plane) context->Unmap(plane.Get(),0);
+            p=Pair{};
+        }
+        warmDone.store(false);
+        warmEnabled=warmReported=false;
+        warm={}; warmRow=0; warmPlane=0; warmIndex=0;
         for (auto& t : output) t.Reset();
         context.Reset();
     }
@@ -319,6 +364,7 @@ private:
             stats.staleOffer=job.offer;
             stats.staleWake=job.wake;
             stats.staleReady=job.ready;
+            stats.staleCost=job.cost;
             Unmap();
             pending={};
             ++stats.stale;
@@ -328,16 +374,14 @@ private:
         const HRESULT result=MapAvailable(cursor,[&](size_t index) {
             auto& pair=pool[index];
             if (&pair==parked) return DXGI_ERROR_WAS_STILL_DRAWING;
-            for (int i=0; i<2; ++i) {
-                const HRESULT hr=context->Map(pair.plane[i].Get(),0,D3D11_MAP_WRITE,
-                    D3D11_MAP_FLAG_DO_NOT_WAIT,&pair.mapped[i]);
-                if (FAILED(hr) || !pair.mapped[i].pData || pair.mapped[i].RowPitch<rowBytes) {
-                    if (SUCCEEDED(hr)) context->Unmap(pair.plane[i].Get(),0);
-                    if (i) context->Unmap(pair.plane[0].Get(),0);
+            if (!pair.preMapped) {
+                const HRESULT hr=MapPair(pair);
+                if (FAILED(hr)) {
                     if (hr==DXGI_ERROR_WAS_STILL_DRAWING) ++stats.busyPairs;
-                    return FAILED(hr) ? hr : E_FAIL;
+                    return hr;
                 }
             }
+            pair.preMapped=false;
             mapped=&pair;
             if (index==PoolSize) ++stats.spareOffers;
             else if (index!=first) ++stats.alternate;
@@ -401,6 +445,12 @@ private:
             const double wakeMs=DxgiFlipQueue::Ms(job.wake-job.offer);
             const double copyMs=DxgiFlipQueue::Ms(job.ready-job.wake);
             const double totalMs=DxgiFlipQueue::Ms(job.ready-job.offer);
+            if (job.cost.pair==PoolSize && (!stats.spareSequence || copyMs>stats.spareMs)) {
+                stats.spareCost=job.cost;
+                stats.spareSequence=pending.sequence;
+                stats.spareMs=copyMs;
+                stats.spareWakeMs=wakeMs;
+            }
             if (wakeMs>stats.wakePeakMs) stats.wakePeakMs=wakeMs;
             if (copyMs>stats.workerPeakMs) stats.workerPeakMs=copyMs;
             if (totalMs>stats.readyPeakMs) {
@@ -410,16 +460,87 @@ private:
                 stats.peakOffer=job.offer;
                 stats.peakWake=job.wake;
                 stats.peakReady=job.ready;
+                stats.peakCost=job.cost;
             }
         }
         mapped=nullptr;
     }
 
+    HRESULT MapPair(Pair& pair) {
+        for (int i=0; i<2; ++i) {
+            const HRESULT hr=context->Map(pair.plane[i].Get(),0,D3D11_MAP_WRITE,
+                D3D11_MAP_FLAG_DO_NOT_WAIT,&pair.mapped[i]);
+            if (FAILED(hr) || !pair.mapped[i].pData || pair.mapped[i].RowPitch<rowBytes) {
+                if (SUCCEEDED(hr)) context->Unmap(pair.plane[i].Get(),0);
+                if (i) context->Unmap(pair.plane[0].Get(),0);
+                return FAILED(hr) ? hr : E_FAIL;
+            }
+        }
+        return S_OK;
+    }
+
+    Warmup warm{};
+    std::atomic<bool> warmDone{false};
+    bool warmEnabled=false, warmReported=false;
+    size_t warmIndex=0;
+    int warmPlane=0, warmRow=0;
+
+    // Same writer as real copies. Touch the rarely used spare first. Yield
+    // between small chunks and permanently retire a pair on its first job,
+    // even when that job interrupts a partial warmup. Never map or issue here.
+    void WarmIdle() {
+        while (warmIndex<pool.size()) {
+            const auto k=(warmIndex+PoolSize)%pool.size();
+            auto& pair=pool[k];
+            if (pair.warming) {
+                const auto begin=DxgiFlipQueue::Now();
+                const auto& dest=pair.mapped[warmPlane];
+                const int chunk=static_cast<int>(65536/rowBytes);
+                const int end=(std::min)(rows[warmPlane],warmRow+chunk);
+                for (; warmRow<end; ++warmRow)
+                    std::memset(static_cast<uint8_t*>(dest.pData)+size_t(warmRow)*dest.RowPitch,0,rowBytes);
+                if (end==rows[warmPlane]) {
+                    warmRow=0;
+                    if (++warmPlane==2) {
+                        std::atomic_thread_fence(std::memory_order_seq_cst);
+                        pair.warming=false;
+                        warm.warmed|=1u<<k;
+                    }
+                }
+                warm.ms[k]+=DxgiFlipQueue::Ms(DxgiFlipQueue::Now()-begin);
+            }
+            if (!pair.warming) { ++warmIndex; warmPlane=warmRow=0; }
+            if (quitting.load() || state.load(std::memory_order_acquire)==State::Writing) return;
+        }
+        warmDone.store(true,std::memory_order_release);
+    }
+
+    static uint64_t ThreadCpu() {
+        FILETIME creation,exit,kernel,user;
+        if (!GetThreadTimes(GetCurrentThread(),&creation,&exit,&kernel,&user)) return UINT64_MAX;
+        const auto ticks=[](FILETIME t) { return (uint64_t(t.dwHighDateTime)<<32)|t.dwLowDateTime; };
+        return ticks(kernel)+ticks(user);
+    }
+
     void Run() {
-        while (WaitForSingleObject(wake,INFINITE)==WAIT_OBJECT_0) {
+        for (;;) {
+            if (warmEnabled && !warmDone.load() && !quitting.load() &&
+                state.load(std::memory_order_acquire)!=State::Writing) WarmIdle();
+            if (WaitForSingleObject(wake,INFINITE)!=WAIT_OBJECT_0) return;
             if (quitting.load()) return;
             if (state.load(std::memory_order_acquire)!=State::Writing) continue;
             job.wake=DxgiFlipQueue::Now();
+            auto& cost=job.cost;
+            cost.pair=static_cast<unsigned>(mapped-pool.data());
+            cost.use=++mapped->uses;
+            cost.warmed=(warm.warmed & (1u<<cost.pair))!=0;
+            if (mapped->warming) {
+                mapped->warming=false;
+                warm.claimed|=1u<<cost.pair;
+            }
+            ULONG64 cycles=0, endCycles=0;
+            const auto cpu=ThreadCpu();
+            const bool measured=QueryThreadCycleTime(GetCurrentThread(),&cycles)!=FALSE;
             const uint8_t* src=pending.pixels;
             for (int i=0; i<2; ++i) {
                 const auto& dest=mapped->mapped[i];
@@ -438,6 +559,10 @@ private:
             }
             // Publish writes to mapping memory before another thread unmaps it.
             std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (measured && QueryThreadCycleTime(GetCurrentThread(),&endCycles))
+                cost.cycles=endCycles-cycles;
+            const auto endCpu=ThreadCpu();
+            if (endCpu!=UINT64_MAX && endCpu>=cpu) cost.cpuMs=(endCpu-cpu)/10000.0;
             job.ready=DxgiFlipQueue::Now();
             state.store(State::Ready,std::memory_order_release);
             if (completion) SetEvent(completion->handle);
