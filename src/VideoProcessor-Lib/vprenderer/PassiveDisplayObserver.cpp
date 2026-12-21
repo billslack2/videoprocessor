@@ -1,5 +1,11 @@
 #include <pch.h>
 #include "PassiveDisplayObserver.h"
+#include "DisplayIncidentHistory.h"
+#include <pdh.h>
+#include <pdhmsg.h>
+#include <map>
+#include <string_view>
+#pragma comment(lib,"pdh.lib")
 #include "PassiveDisplayProtocol.h"
 #include "DisplayObserverRetry.h"
 #include <algorithm>
@@ -24,6 +30,157 @@ struct OwnedHandle {
     void Close() { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value); value = nullptr; }
 };
 int64_t ObserverQpc() { LARGE_INTEGER v{}; QueryPerformanceCounter(&v); return v.QuadPart; }
+// One low-priority sampler per active observer. No PDH calls, foreground
+// queries, waits, or log formatting on the capture/present path.
+class PlaybackLoad {
+public:
+    struct Sample {
+        int64_t at=0, loadAt=0, changed=0;
+        double cpu=-1, gpu=-1;
+        int foreground=-1; // 1 VP, 0 other, -1 unknown. Never save a title or PID.
+    };
+    Sample At(int64_t at,int64_t frequency) {
+        Sample result{};
+        std::unique_lock<std::mutex> lock(mutex,std::try_to_lock);
+        if (lock.owns_lock()) {
+            for (const auto& s:history)
+                if (s.at>result.at && s.at<=at && at-s.at<=frequency) result=s;
+        }
+        return result;
+    }
+
+    void Run(HANDLE stop, const std::atomic<bool>& active) noexcept {
+        SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_LOWEST);
+        PDH_HQUERY query=nullptr;
+        PDH_HCOUNTER counter=nullptr;
+        Sample current{};
+        HWND prior=nullptr;
+        uint64_t next=0, idle=0, total=0;
+        size_t pos=0;
+        bool tried=false,reported=false;
+        while (WaitForSingleObject(stop,100)==WAIT_TIMEOUT) {
+            if (!active.load(std::memory_order_acquire) || !DebugLog::IsLoggingRequested()) {
+                current={}; prior=nullptr; next=idle=total=0;
+                if (query) { PdhCloseQuery(query); query=nullptr; counter=nullptr; }
+                tried=false;
+                continue;
+            }
+            const auto now=GetTickCount64();
+            if (now>=next) {
+                next=now+1000;
+                current.cpu=current.gpu=-1;
+                FILETIME id{}, kernel{}, user{};
+                const auto ticks=[](FILETIME t) { return uint64_t(t.dwHighDateTime)<<32 | t.dwLowDateTime; };
+                if (GetSystemTimes(&id,&kernel,&user)) {
+                    const auto t=ticks(kernel)+ticks(user), freeTime=ticks(id);
+                    if (total && t>total && freeTime>=idle && freeTime-idle<=t-total)
+                        current.cpu=100.0*(1.0-double(freeTime-idle)/(t-total));
+                    total=t; idle=freeTime;
+                }
+                if (!tried) {
+                    tried=true;
+                    if (PdhOpenQueryW(nullptr,0,&query)==ERROR_SUCCESS &&
+                        PdhAddEnglishCounterW(query,L"\\GPU Engine(*)\\Utilization Percentage",0,&counter)!=ERROR_SUCCESS)
+                        counter=nullptr;
+                }
+                if (counter && PdhCollectQueryData(query)==ERROR_SUCCESS) {
+                    try { current.gpu=BusiestEngine(counter); }
+                    catch (...) { counter=nullptr; }
+                }
+                current.loadAt=ObserverQpc();
+                if (!reported && current.cpu>=0) {
+                    DebugLog::Log("VP display incident monitor: history_before=6 history_after=4 throttle_ms=5000"
+                        " cpu_pct=%.1f busiest_gpu_engine_pct=%.1f foreground_sample_ms=100 metadata_only=1",
+                        current.cpu,current.gpu);
+                    reported=true;
+                }
+            }
+            const auto window=GetForegroundWindow();
+            DWORD process=0;
+            if (window) GetWindowThreadProcessId(window,&process);
+            current.at=ObserverQpc();
+            current.foreground=process ? int(process==GetCurrentProcessId()) : -1;
+            if (prior && prior!=window) current.changed=current.at;
+            prior=window;
+            std::lock_guard<std::mutex> lock(mutex);
+            history[pos++%history.size()]=current;
+        }
+        if (query) PdhCloseQuery(query);
+    }
+private:
+    std::mutex mutex;
+    std::array<Sample,100> history{};
+    // Windows exposes engine usage per process. Aggregate by adapter,
+    // physical GPU and engine, then take the busiest engine across the system.
+    static double BusiestEngine(PDH_HCOUNTER counter) {
+        DWORD bytes=0,count=0;
+        constexpr DWORD format=PDH_FMT_DOUBLE|PDH_FMT_NOCAP100;
+        if (PdhGetFormattedCounterArrayW(counter,format,&bytes,&count,nullptr)!=PDH_MORE_DATA ||
+            !bytes || bytes>1024*1024) return -1;
+        std::vector<PDH_FMT_COUNTERVALUE_ITEM_W> items((bytes+sizeof(PDH_FMT_COUNTERVALUE_ITEM_W)-1)/
+            sizeof(PDH_FMT_COUNTERVALUE_ITEM_W));
+        if (PdhGetFormattedCounterArrayW(counter,format,&bytes,&count,items.data())!=ERROR_SUCCESS ||
+            count>items.size()) return -1;
+        std::map<std::wstring_view,double> engines;
+        double peak=-1;
+        for (DWORD k=0;k<count;++k) {
+            const auto& item=items[k];
+            const auto& value=item.FmtValue;
+            if (!item.szName || (value.CStatus!=PDH_CSTATUS_VALID_DATA &&
+                value.CStatus!=PDH_CSTATUS_NEW_DATA) || !(value.doubleValue>=0)) continue;
+            const std::wstring_view name(item.szName);
+            const auto key=name.find(L"_luid_");
+            if (key==std::wstring_view::npos) continue;
+            auto& busy=engines[name.substr(key)];
+            busy+=value.doubleValue;
+            peak=(std::max)(peak,busy);
+        }
+        return (std::min)(100.0,peak);
+    }
+};
+
+class IncidentLog final : public PassiveDisplayStatistics::DisplayIncidentHistory::Sink {
+    using History=PassiveDisplayStatistics::DisplayIncidentHistory;
+public:
+    PlaybackLoad load;
+    History events{*this};
+    void Write(const History::Incident& event, const History::Frame& f, int relative) noexcept override {
+        if (!DebugLog::IsLoggingRequested()) return;
+        const auto& i=f.intent;
+        const auto& t=i.timing;
+        const auto hz=event.frequency;
+        const auto ms=[hz](int64_t end,int64_t begin) {
+            return begin>0 && end>=begin ? (end-begin)*1000.0/hz : -1.0;
+        };
+        const auto at=f.screen ? f.screen : i.start;
+        const auto system=load.At(at,hz);
+        if (!relative) {
+            DebugLog::Log("VP display incident: id=%lld generation=%llu epoch=%llu source=%llu previous=%llu"
+                " held=%u skipped=%llu reused=%d discarded=%d observer_gaps=%llu suppressed=%llu"
+                " qpc_hz=%lld display_hz=%.6f observer_age_ms=%.3f coverage=matched",
+                event.start,i.generation,i.outputEpoch,event.source,event.priorSource,
+                event.held,event.skipped,int(event.reused),int(event.discarded),event.gaps,event.suppressed,
+                hz,i.hz,ms(ObserverQpc(),at));
+        }
+        DebugLog::Log("VP display incident frame: id=%lld relative=%d source=%llu present_id=%u"
+            " mode=%u previous_mode=%u refreshes=%u discarded=%d repeat=%d planned_repeat=%d planned_drop_source=%llu"
+            " submit_qpc=%lld swap_end_qpc=%lld packet_end_qpc=%lld screen_qpc=%lld"
+            " submit_gap_ms=%.3f screen_gap_ms=%.3f swap_ms=%.3f present_lead_ms=%.3f packet_lead_ms=%.3f"
+            " prep_ms=%.3f render_ms=%.3f slot_work_ms=%.3f credit_ms=%.3f ready_to_submit_ms=%.3f"
+            " fifo=%u slots=%u oldest_ms=%.3f delay_ms=%.3f target_ms=%.3f phase_valid=%d phase_ms=%.3f"
+            " adjustment=%d state=%u confirmations=%u cpu_pct=%.1f busiest_gpu_engine_pct=%.1f"
+            " load_age_ms=%.1f vp_foreground=%d focus_sample_age_ms=%.1f focus_change_age_ms=%.1f",
+            event.start,relative,i.source,t.presentId,f.mode,f.priorMode,f.cycles,int(f.discarded),
+            int(i.repeat),int(i.plannedRepeat),t.plannedDrop,i.start,i.end,f.packet,f.screen,
+            ms(i.start,f.previousSubmit),ms(f.screen,f.previousScreen),ms(i.end,i.start),
+            ms(f.screen,i.end),ms(f.screen,f.packet),t.preparation,t.render,i.slotWorkMs,t.credit,ms(i.start,t.ready),
+            t.depth,t.slots,t.oldest,f.totalMs,t.referenceMs,int(f.totalMs>0 && t.referenceMs>0),
+            f.totalMs>0 && t.referenceMs>0 ? f.totalMs-t.referenceMs : 0.0,
+            t.adjustment,t.state,t.confirmations,system.cpu,system.gpu,ms(at,system.loadAt),
+            system.foreground,ms(at,system.at),ms(at,system.changed));
+    }
+};
+
 // The address belongs to the actual host/DLL containing this observer. Never
 // search PATH/current-directory for a helper or inherit a command interpreter.
 std::wstring ObserverExecutable() {
@@ -78,6 +235,8 @@ struct ChildShutdown {
 
 struct PassiveDisplayObserver::State {
     PassiveDisplayStatistics::Meter meter;
+    IncidentLog incidents;
+    std::thread sampler;
     OwnedHandle stop;
     std::thread worker;
     std::atomic<bool> accepting{false};
@@ -360,6 +519,7 @@ PassiveDisplayObserver::~PassiveDisplayObserver() {
     if(!state) return;
     if(state->stop.value) SetEvent(state->stop.value);
     if(state->worker.joinable()) state->worker.join();
+    if(state->sampler.joinable()) state->sampler.join();
 }
 void PassiveDisplayObserver::Start() {
     if(!state) return;
@@ -369,8 +529,13 @@ void PassiveDisplayObserver::Start() {
     state->stop.Close();
     state->stop.value=CreateEventW(nullptr,TRUE,FALSE,nullptr);
     if(!state->stop.value) { state->error=GetLastError(); state->Publish(false); return; }
+    state->meter.Listen(&state->incidents.events);
     try { state->worker=std::thread([this]{state->Run();}); }
-    catch (...) { state->error=ERROR_NOT_ENOUGH_MEMORY; state->Publish(false); }
+    catch (...) { state->error=ERROR_NOT_ENOUGH_MEMORY; state->Publish(false); return; }
+    try { state->sampler=std::thread([this]{
+        state->incidents.load.Run(state->stop.value,state->accepting);
+    }); }
+    catch (...) { /* Timing remains available without system load samples. */ }
 }
 void PassiveDisplayObserver::Submit(const PassiveDisplayStatistics::OutputIntent& intent) noexcept {
     if(!state || !state->accepting.load(std::memory_order_acquire)) return;

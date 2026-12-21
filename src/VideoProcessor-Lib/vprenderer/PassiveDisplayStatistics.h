@@ -73,6 +73,18 @@ struct DisplayDelay
     }
 };
 
+// Numeric metadata travels with the existing intent until ETW matches it.
+// No device queries or incident formatting on the presentation thread.
+struct SubmissionTiming {
+    uint64_t plannedDrop=0;
+    double referenceMs=0;
+    int64_t ready=0;
+    float preparation=-1, render=-1, credit=-1, oldest=-1;
+    uint32_t depth=0, slots=0, presentId=0;
+    int adjustment=0;
+    uint32_t state=0, confirmations=0;
+};
+
 struct OutputIntent
 {
     uintptr_t swapchain;
@@ -96,6 +108,7 @@ struct OutputIntent
     bool requireSource = false; // shared or unresolved display path
     size_t startupReserve = 0; // only full or overfull, matched, source-driven film
     bool trackSources = false; // one progressive source per refresh only
+    SubmissionTiming timing{};
 };
 
 struct ClockRejection
@@ -314,6 +327,15 @@ public:
     }
 };
 
+// Non-owning observer-thread tap. A gap never implies an omitted source.
+struct MatchListener {
+    virtual void Matched(const OutputIntent&, const PassiveDisplayProtocol::Message&,
+        int64_t frequency, const DisplayCountersV2&, uint32_t cycles,
+        uint64_t pairedSource, const DisplayDelay&) noexcept = 0;
+protected:
+    ~MatchListener() = default;
+};
+
 // One render producer and one observer worker. A full queue loses evidence,
 // never video. The UI publishes only a reset boundary, never a ring index.
 class Meter
@@ -350,6 +372,7 @@ class Meter
             i.start <= static_cast<int64_t>(e.start) && static_cast<int64_t>(e.start) <= i.end;
     }
 
+    MatchListener* listener=nullptr;
     ClockRejection rejected{};
     int64_t candidate = 0;
     unsigned cleanIntervals = 0;
@@ -559,6 +582,7 @@ class Meter
             flipChange = 0;
             headroom.Clear();
             ++totals.discarded;
+            if (listener) listener->Matched(i,e,frequency,totals,0,0,delay);
             return; // The last displayed image can still be on screen.
         }
         ++totals.displayed;
@@ -643,6 +667,8 @@ class Meter
             }
         }
         if (next.screen) next.progress=progress;
+        if (listener) listener->Matched(i,e,frequency,totals,cycles,
+            progress.paired ? previous.source : 0,next);
         const bool paired = continuous && screen && next.screen && delay.screen == screen &&
             e.mode == 3 && mode == 3 && !i.repeat && !previous.repeat && previous.source &&
             i.source == previous.source+1;
@@ -697,6 +723,7 @@ class Meter
     }
 
 public:
+    void Listen(MatchListener* sink) noexcept { listener=sink; }
     bool SubmitIntent(const OutputIntent& i) noexcept
     {
         const auto n = write.load(std::memory_order_relaxed);

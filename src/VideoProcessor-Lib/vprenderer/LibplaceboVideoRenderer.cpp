@@ -23721,6 +23721,26 @@ releaseDriftBaseRetention =
                 std::abs(hz - observerSourceHz) <= 0.005 * hz));
         const bool matchedCapture = PresentationConfig::MatchedCaptureRate(observerSourceHz, hz);
         submittedChain = reinterpret_cast<uintptr_t>(chain);
+        PassiveDisplayStatistics::SubmissionTiming timing{};
+        timing.preparation=static_cast<float>(stages.preparation);
+        timing.render=static_cast<float>(stages.render);
+        timing.oldest=record.cadenceRepeat ? -1.0f : static_cast<float>(record.oldestQueuedAgeMs);
+        timing.depth=static_cast<uint32_t>(record.queueDepthAfterDequeue);
+        timing.presentId=record.presentId;
+        if (flipQueue.Active()) {
+            timing.slots=flipQueue.Depth();
+            timing.ready=flipQueue.ReadyAt();
+            timing.credit=static_cast<float>(flipQueue.CreditWaitMs());
+        }
+#if defined(VP_SCENE_CORRECTION)
+        const auto adjustment=sceneCut.Adjustment();
+        timing.referenceMs=sceneCut.Baseline();
+        timing.adjustment=adjustment.direction;
+        timing.state=adjustment.state;
+        timing.confirmations=static_cast<uint32_t>(sceneCut.Confirmed());
+        if (adjustment.direction<0 && adjustment.state==SceneAdjustment::Checking)
+            timing.plannedDrop=adjustment.source;
+#endif
         displayObserver.Submit({reinterpret_cast<uintptr_t>(chain), GetCurrentThreadId(),
             record.generation, displayCadenceOutputEpoch, record.presentationEpoch,
             record.submitQpc, record.swapEndQpc, hz, outputKind == SourceRepeatKind::CadenceRepeat,
@@ -23734,7 +23754,7 @@ releaseDriftBaseRetention =
             settledReserve || startupReserve ? record.dequeueQpc : 0,
             screenSourceId, !SwapchainOutputProbe::HasTargetStatistics(statisticsScope),
             matchedCapture ? startupReserve : 0,
-            matchedCapture && !record.temporalActive});
+            matchedCapture && !record.temporalActive, timing});
         {
             // FinishPacing can move ReadyAt past the actual waitable wake.
             // Only an unmodified, successful wait can supply phase.

@@ -8,6 +8,7 @@
 #include <numeric>
 #include <vprenderer/DisplayQueueWait.h>
 #include <vprenderer/PassiveDisplayStatistics.h>
+#include <vprenderer/DisplayIncidentHistory.h>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 namespace Tests
@@ -410,6 +411,94 @@ public:
         e.threadId = 45; e.address = 123; e.start = start + 2; e.screen = screen;
         e.mode = 5; e.disposition = screen ? 1 : 2;
         return e;
+    }
+
+    using History=PassiveDisplayStatistics::DisplayIncidentHistory;
+    struct CapturedIncident final : History::Sink {
+        History::Incident trigger{};
+        std::array<History::Frame,11> window{};
+        int rows=0, reports=0;
+        void Write(const History::Incident& event,const History::Frame& row,int relative) noexcept override {
+            if (relative>=-6 && relative<=4) window[relative+6]=row;
+            if (!relative) { trigger=event; ++reports; }
+            ++rows;
+        }
+    };
+
+    TEST_METHOD(DisplayIncidentDelayedBatchPreservesActualFramesAndIgnoresPlannedSteps)
+    {
+        CapturedIncident captured;
+        History history(captured);
+        Meter m;
+        m.Listen(&history);
+        int64_t at=1000000;
+        uint64_t source=100;
+        std::vector<PassiveDisplayProtocol::Message> events;
+        for(int n=0;n<160;++n) {
+            at+=n==126 ? 33366 : 16683;
+            auto i=Frame(at-40000);
+            i.trackSources=true; i.hz=59.941;
+            i.repeat=i.plannedRepeat=n==33;
+            if (!i.repeat) ++source;
+            if (n==52) i.timing.plannedDrop=source++;
+            i.source=source;
+            i.timing.depth=6; i.timing.presentId=n+1;
+            i.timing.referenceMs=149.133;
+            i.clock={1,i.start-20,1000000,i.start-20,i.start-20}; i.capture=at-148000;
+            auto e=Present(i.start,at);
+            e.mode=3; e.packetEnd=i.end+1000;
+            Assert::IsTrue(m.SubmitIntent(i));
+            events.push_back(e);
+        }
+        m.Drain(1000000);
+        // More than two seconds of delayed, out-of-order ETW evidence.
+        for(auto it=events.rbegin();it!=events.rend();++it) m.ObserveEvent(*it);
+        m.Drain(1000000);
+        Assert::IsTrue(captured.rows==11 && captured.reports==1);
+        const auto& incident=captured.trigger;
+        Assert::IsTrue(incident.source==227 && incident.priorSource==226 &&
+            incident.held==1 && !incident.skipped && !incident.reused && !incident.discarded);
+        for(int n=0;n<11;++n) {
+            const auto& f=captured.window[n];
+            Assert::IsTrue(f.intent.source==221+n && f.intent.timing.presentId==121+n &&
+                f.intent.timing.depth==6 && f.intent.timing.referenceMs==149.133 &&
+                f.packet==f.intent.end+1000 && f.mode==3 && f.priorMode==3);
+        }
+        Assert::IsTrue(captured.window[6].cycles==2 && captured.window[6].totalMs>0);
+        const auto totals=m.Snapshot();
+        Assert::IsTrue(totals.held==1 && totals.repeated==1 && totals.plannedRepeats==1 && !totals.gaps);
+    }
+
+    TEST_METHOD(DisplayIncidentSeparatesGapsDiscardsUnexpectedReuseAndThrottle)
+    {
+        for (int fault=0;fault<5;++fault) {
+            CapturedIncident out;
+            History history(out);
+            Meter m;
+            m.Listen(&history);
+            int64_t at=1000000;
+            auto push=[&](uint64_t source, bool repeat=false, bool discard=false, unsigned mode=3) {
+                at+=16683;
+                auto i=Frame(at-40000);
+                i.hz=59.941; i.trackSources=true; i.source=source; i.repeat=repeat;
+                auto e=Present(i.start,discard ? 0 : at);
+                e.mode=mode;
+                m.SubmitIntent(i); m.ObserveEvent(e); m.Drain(1000000);
+            };
+            push(10); push(11);
+            if (fault==0) { m.ReportGap(); push(15); Assert::IsTrue(!out.rows); continue; }
+            if (fault==1) { push(13); Assert::IsTrue(out.trigger.skipped==1); }
+            if (fault==2) { push(11,true); Assert::IsTrue(out.trigger.reused); }
+            if (fault==3) { push(12,false,true); Assert::IsTrue(out.trigger.discarded); }
+            if (fault==4) { push(14,false,false,4); Assert::IsTrue(!out.rows); continue; }
+            push(14,false,true);
+            Assert::IsTrue(out.reports==1);
+            m.ReportGap();
+            at+=6000000;
+            push(50); push(52);
+            Assert::IsTrue(out.reports==2 && out.trigger.suppressed==1 &&
+                out.trigger.gaps==1 && out.trigger.priorSource==50);
+        }
     }
 
     TEST_METHOD(ScanoutProgressPreservesCombinedEventsAndRejectsObserverGaps)

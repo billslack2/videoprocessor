@@ -676,6 +676,27 @@ and unplanned rows twice. Verification requires both the intended source
 skip or reuse and the corresponding change in measured delay. Ambiguous
 observations require a fresh measurement of outstanding error.
 
+Standard logging includes a VP display incident when an observed hold,
+discard, unplanned reuse or matched source skip occurs. The observer
+matches submissions before inspecting them, so a delayed batch can
+still identify the actual affected frame. A planned step alone does
+not trigger an incident. The log includes at most six matched frames
+before and four after, with the affected frame at relative zero.
+An observer gap or output change truncates the surrounding context.
+One report per five seconds of submission time is allowed. Further
+triggers are counted in the next report. The log is diagnostic only.
+The output counters remain the authority for totals.
+
+Use id (submission QPC) to group rows. Screen and packet timestamps
+refer to observed presentation and GPU packet completion. Missing
+timestamps are zero and missing durations or load samples are -1.
+phase_valid qualifies delay minus target. CPU and busiest GPU engine
+percentages are periodic system samples, not per-frame timings. The
+foreground sample indicates whether VP owned focus and how recently
+the foreground window changed. These correlations cannot identify
+which application caused an interruption. No images, foreground
+window names or other applications' process IDs are recorded here.
+
 The OSD drop/repeat estimate describes how long the clocks would take to
 drift apart by one frame. For matched progressive VP playback in Independent
 Flip, the UI estimates drift from at least 40 observations of capture-to-screen
