@@ -1557,6 +1557,28 @@ namespace Tests
 			}
 		}
 
+		TEST_METHOD(SettledAdvanceUsesPreparedHeadAndSuccessorWithAnUnconvertedArrival)
+		{
+			using namespace AlphaQueuePolicy;
+			for (size_t reserve : {3u, 4u, 6u, 9u}) {
+				for (size_t queued : {reserve, reserve+1}) {
+					const auto window = ConversionPreparationDepth(queued, reserve, true);
+					Assert::IsTrue(SettledAdvanceReady(queued, reserve,
+						[](size_t) { return true; }, [=](size_t n) { return n < window; }));
+					for (size_t missing=0; missing<queued; ++missing) {
+						Assert::IsTrue(SettledAdvanceReady(queued, reserve,
+							[](size_t) { return true; }, [=](size_t n) { return n!=missing; }) == (missing>=3));
+						Assert::IsFalse(SettledAdvanceReady(queued, reserve,
+							[=](size_t n) { return n!=missing; }, [](size_t) { return true; }));
+					}
+				}
+			}
+			const auto valid=[](size_t) { return true; };
+			Assert::IsFalse(SettledAdvanceReady(2,2,valid,valid));
+			Assert::IsFalse(SettledAdvanceReady(5,6,valid,valid));
+			Assert::IsFalse(SettledAdvanceReady(8,6,valid,valid));
+		}
+
 		TEST_METHOD(PlanarConversionPreparesTheNextHandoffOnlyFromAvailableFrames)
 		{
 			using namespace AlphaQueuePolicy;

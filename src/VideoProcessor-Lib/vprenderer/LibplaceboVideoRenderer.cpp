@@ -30541,15 +30541,16 @@ void LibplaceboVideoRenderer::RenderLoop()
                             } else if (settledCheck && slots==3 && !m_impl->flipQueue.Bypassed()) {
                                 // Drop before preview or rendering costs accrue. Keep all
                                 // existing presentation credits. Refill from live input.
-                                bool ready=true;
-                                for (size_t n=0;n<queueBefore;++n) {
-                                    const auto& q=m_frameQueue[n];
-                                    ready=ready && q.generation==frameGeneration &&
-                                        q.sourceSequence==sourceSequence+1+n && !q.cadenceRepeat &&
-                                        q.frame.InputSignalGeneration()==frame.InputSignalGeneration() &&
-                                        !q.frame.IsSourceDiscontinuity() && !q.conversionFailed && q.converted &&
-                                        q.activePictureIdentity.sourceFormatGeneration==activePictureIdentity.sourceFormatGeneration;
-                                }
+                                const bool ready=AlphaQueuePolicy::SettledAdvanceReady(queueBefore,recoveryTarget,
+                                    [&](size_t n) {
+                                        const auto& q=m_frameQueue[n];
+                                        return q.generation==frameGeneration &&
+                                            q.sourceSequence==sourceSequence+1+n && !q.cadenceRepeat &&
+                                            q.frame.InputSignalGeneration()==frame.InputSignalGeneration() &&
+                                            !q.frame.IsSourceDiscontinuity() && !q.conversionFailed &&
+                                            q.activePictureIdentity.sourceFormatGeneration==activePictureIdentity.sourceFormatGeneration;
+                                    },
+                                    [&](size_t n) { return m_frameQueue[n].converted!=nullptr; });
                                 if (ready) {
                                     retire=1;
                                     settledExcess=true;
