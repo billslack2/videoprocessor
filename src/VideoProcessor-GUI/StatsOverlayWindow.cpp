@@ -636,9 +636,13 @@ void StatsData::FormatClockRows(CString& drift, CString& correction) const
         return;
     }
     if (havePhase && !trend) {
-        if (std::isfinite(estimatedDriftHz) && estimatedDriftHz != 0)
+        if (std::isfinite(estimatedDriftHz) && estimatedDriftHz != 0) {
+            CString basis = driftFromRates ? L"rates" : L"estimate";
+            if (!driftFromRates && driftEvidenceSeconds >= 60)
+                basis.Format(L"%.0f s fit",driftEvidenceSeconds);
             drift.Format(L"%+.2f ms   %+.1f ms/h (%s)",observedDriftMs,
-                3600000.0 * estimatedDriftHz / observedHz, driftFromRates ? L"rates" : L"estimate");
+                3600000.0 * estimatedDriftHz / observedHz, basis.GetString());
+        }
         else
             drift.Format(L"%+.2f ms   Measuring trend", observedDriftMs);
     }

@@ -1325,6 +1325,34 @@ public:
         f.Hold(600,133,true);
         Assert::IsFalse(f.policy.PreparingDrop());
     }
+    TEST_METHOD(ObserverOnlyGapRearmsBothDirectionsAfterFreshDirectProgress) {
+        for (int direction : {-1,1}) for (int fault=0;fault<=6;++fault) {
+            Feed f; f.ctx.monitor=11; f.ctx.format=2; f.Learn();
+            const double age=116-direction*16.68;
+            f.Hold(6,age);
+            f.s.counts.fresh=false;
+            f.Hold(12,age,true);
+            f.s.counts.fresh=true;
+            ++f.s.counts.gaps;
+            if (fault==1) ++f.s.counts.held;
+            if (fault==2) ++f.s.counts.discarded;
+            if (fault==3) ++f.s.counts.repeated;
+            if (fault==4) f.ctx.startupActive=true;
+            f.Hold(1,age,true);
+            if (fault!=5) f.s.frame.phaseSince=f.s.frame.screen;
+            f.Hold(45,age,true);
+            if (fault==6) f.s.frame.phaseSince=f.s.frame.screen;
+            f.Hold(25,age);
+            const auto d=f.Step(age,true);
+            if (fault) Assert::IsTrue(d.action==AlphaCadenceAction::None);
+            else {
+                Assert::IsTrue(int(d.action)==direction && d.diagnostic.sceneAuthorized && f.Recheck());
+                f.Hold(6,age);
+                Assert::IsTrue(f.Step(116).lastVerificationSucceeded);
+            }
+        }
+    }
+
     TEST_METHOD(InterruptedSceneStepNeedsNewIndependentEvidenceAndNewCut) {
         for (const bool drop : {false,true}) {
             Feed f; f.Learn();

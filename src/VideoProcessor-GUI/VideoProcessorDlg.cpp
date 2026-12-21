@@ -17718,6 +17718,8 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
                 (estimate.UsingTrend() || estimate.EvidenceSeconds() >= DisplayDelayTrend::ProjectionSeconds);
             stats.SetObservedPresentation(driftSample, estimate.ProjectionHz(),
                 haveEstimate ? estimate.EstimatedDifferenceHz() : 0.0, !estimate.UsingTrend());
+            if (haveEstimate && estimate.UsingTrend())
+                stats.driftEvidenceSeconds = estimate.TrendSeconds();
         }
         if (snapshotBaseline)
             m_videoDelay.Arm(finishingWarmup && stats.hasPlaybackCounters &&

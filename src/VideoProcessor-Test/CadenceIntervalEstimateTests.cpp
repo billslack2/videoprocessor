@@ -163,6 +163,51 @@ namespace Tests
             return s;
         }
 
+        TEST_METHOD(ClockHistorySurvivesOnlyProvenFramingChanges)
+        {
+            Estimate::Contract c{}; c.rateSource=3;
+            constexpr double diff=1.0/45000;
+            Estimate baseline;
+            OsdDisplayRate rate;
+            for(int sec=0;sec<=540;++sec) {
+                auto s=EpsonPoint(sec,diff);
+                baseline.Update(sec*1000,s.hz,s.hz,c,false,&s);
+                rate.Observe(s);
+            }
+            for (int fault=0;fault<=13;++fault) {
+                auto e=baseline;
+                auto hz=rate;
+                auto s=EpsonPoint(541,diff);
+                ++s.viewport; s.revision+=2;
+                switch(fault) {
+                case 1: ++s.epoch; break;
+                case 2: ++s.generation; break;
+                case 3: ++s.counts.gaps; break;
+                case 4: ++s.source; break;
+                case 5: s.mode=4; break;
+                case 6: ++s.counts.held; break;
+                case 7: ++s.counts.repeated; break;
+                case 8: ++s.counts.discarded; break;
+                case 9: ++s.monitor; break;
+                case 10: ++s.counts.cutoff; break;
+                case 11: ++s.chain; break;
+                case 12: s.screen+=s.frequency/60; break;
+                case 13: s.totalMs+=16.68; break;
+                }
+                e.Update(541000,s.hz,s.hz,c,false,&s);
+                Assert::IsTrue((hz.Observe(s)>0)==(!fault || fault==13));
+                Assert::IsTrue((e.TrendSeconds()>539)==!fault);
+                if (fault) continue;
+                for(int sec=542;sec<=603;++sec) {
+                    s=EpsonPoint(sec,diff);
+                    ++s.viewport; s.revision+=2;
+                    s.totalMs+=0.1;
+                    e.Update(sec*1000,s.hz,s.hz,c,false,&s);
+                }
+                Assert::AreEqual(diff,e.ProjectionHz(),1e-7);
+            }
+        }
+
         TEST_METHOD(VerifiedObserverLossKeepsOnlyWithinSegmentDriftAndMeasuredSeconds)
         {
             Estimate::Contract c{};

@@ -3,6 +3,30 @@
 #include "PresentationRates.h"
 #include <deque>
 
+// UI clocks may survive a framing publication only if both endpoints
+// prove the same uninterrupted one-to-one display cadence. No permission
+// to reuse a layout, a correction vote or an unobserved present.
+inline bool ProvenViewportContinuity(const ObservedVideoDelayV1& prior,
+    const ObservedVideoDelayV1& next)
+{
+    const auto& a=prior.counts;
+    const auto& b=next.counts;
+    if (prior.mode!=3 || next.mode!=3 || prior.generation!=next.generation ||
+        prior.epoch!=next.epoch || prior.chain!=next.chain || prior.monitor!=next.monitor ||
+        prior.frequency!=next.frequency || next.frequency<=0 ||
+        next.viewport<=prior.viewport || next.revision<=prior.revision ||
+        !PresentationConfig::MatchedSourceRate(prior.hz,next.hz) ||
+        a.cutoff!=b.cutoff || !DisplayEventsUnchanged(a,b) || a.dxgiHeld!=b.dxgiHeld ||
+        !prior.source || next.source<=prior.source || next.screen<=prior.screen ||
+        a.lastPresent<=0 || b.lastPresent<=a.lastPresent ||
+        b.intervals<=a.intervals || b.displayed<=a.displayed) return false;
+    const auto frames=next.source-prior.source;
+    const double elapsed=double(next.screen-prior.screen)/next.frequency;
+    const double present=double(b.lastPresent-a.lastPresent)/next.frequency;
+    return elapsed<=3 && b.displayed-a.displayed==frames && b.intervals-a.intervals==frames &&
+        std::abs(elapsed*next.hz-double(frames))<0.20 && std::abs(present-elapsed)*next.hz<1.0;
+}
+
 // UI timer only. Fit physical refresh cycles against PresentMon ScreenTime.
 // A held frame spans extra cycles. Repeated content still scans out, while
 // discarded presents never reach the screen. Submission times are irrelevant.
@@ -15,6 +39,7 @@ class OsdDisplayRate
 
     bool Continuous(const ObservedVideoDelayV1& s) const
     {
+        if (ProvenViewportContinuity(last,s)) return true;
         const auto& a = last.counts;
         const auto& b = s.counts;
         return last.generation == s.generation && last.epoch == s.epoch &&

@@ -1969,6 +1969,9 @@ public:
         s.SetObservedPresentation(sample,0,-1.0/36000,false);
         s.FormatClockRows(drift,correction);
         Assert::IsTrue(drift==L"+2.00 ms   -4.0 ms/h (estimate)" && correction==L"24.0 ms to nearest threshold");
+        s.driftEvidenceSeconds=242.0;
+        s.FormatClockRows(drift,correction);
+        Assert::IsTrue(drift==L"+2.00 ms   -4.0 ms/h (242 s fit)" && correction==L"24.0 ms to nearest threshold");
         show(2.0,-1.0/36000);
         Assert::IsTrue(correction==L"Repeat eligible in ~7h   28.0 ms left");
         show(-2.0,-1.0/36000);

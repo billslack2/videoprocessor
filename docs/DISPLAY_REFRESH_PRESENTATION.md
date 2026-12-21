@@ -653,8 +653,21 @@ VP leaves the next cut alone.
 The OSD drop/repeat estimate describes how long the clocks would take to
 drift apart by one frame. For matched progressive VP playback in Independent
 Flip, the UI estimates drift from at least 40 observations of capture-to-screen
-delay spanning at least 60 seconds. A short, qualified fit is marked
-"estimate". The fallback marked "rates" uses a full ten-minute window of
+delay spanning at least 60 seconds. The clock row shows the duration
+of the measured fit while it grows. A viewport change on the same output
+can retain the previous fit and measured refresh rate when capture,
+scanout, present times and source counts prove continuous progress.
+The new viewport starts a separate delay segment. Its processing cost
+cannot change the slope attributed to earlier measurements.
+
+Scene correction works independently of the forecast. After an isolated
+observation gap, the next cut can qualify once direct one-to-one display
+progress has been reestablished for a second and three fresh samples
+confirm the delay error. Missing observations cannot authorize a step.
+An outstanding correction, mode change, Windows intervention or existing
+cooldown keeps the original safeguards.
+
+The fallback marked "rates" uses a full ten-minute window of
 measured rates. Neither can start the countdown. The countdown requires
 ten minutes of qualified display timing, allowing one UI sampling interval
 at the boundary. VP retains up to 30 minutes of observations. Overrides

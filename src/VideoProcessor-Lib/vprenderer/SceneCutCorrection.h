@@ -3,6 +3,7 @@
 #include "AlphaCadenceCorrectionPolicy.h"
 #include "PassiveDisplayStatistics.h"
 #include <PresentationRates.h>
+#include <algorithm>
 #include <cmath>
 
 // Experimental scene correction. Owns no video or clocks. Observe the age of a displayed
@@ -143,6 +144,7 @@ public:
         if (sameStream && base && mode==3 && monitor && format && !recoveryFloor &&
             ctx.viewport>viewport && ctx.revision>revision && ctx.liveStart==liveStart) {
             revision=ctx.revision;
+            gapStart=0;
             viewportSource=i.sourceSequence;
             viewport=ctx.viewport;
             candidate=AlphaCadenceAction::None;
@@ -177,6 +179,7 @@ public:
         const auto& c = s.counts;
         if (lastScreen && s.frequency > 0 && c.cutoff == counts.cutoff &&
             (c.held != counts.held || c.discarded != counts.discarded)) {
+            gapStart = 0;
             streak = 0;
             quietUntil = ctx.now + 3 * s.frequency;
         }
@@ -239,13 +242,25 @@ public:
                 pending = AlphaCadenceAction::None;
                 reacquiring = true;
             }
+            // A telemetry gap alone need not cost the next cut. Preserve
+            // existing cooldowns and never accelerate an unverified step,
+            // a Windows action, a mode change or a queue recovery.
+            const bool observationOnly = base && !locked && !reacquiring && !detour &&
+                !ctx.startupActive && ctx.now >= quietUntil && pending == AlphaCadenceAction::None &&
+                mode == 3 && f.mode == 3 && monitor && format && c.gaps > counts.gaps &&
+                c.cutoff == counts.cutoff && c.held == counts.held && c.repeated == counts.repeated &&
+                c.discarded == counts.discarded && c.dxgiHeld == counts.dxgiHeld &&
+                c.displayed > counts.displayed && c.intervals > counts.intervals &&
+                f.screen > lastScreen && f.source > lastObserved && f.Recent(ctx.now,s.frequency/2);
             if (reacquiring) stableStart = 0;
             PauseForEvidence();
             detour = 0;
-            quietUntil = ctx.now + 3 * s.frequency;
+            gapStart = observationOnly ? f.screen : 0;
+            quietUntil = (std::max)(quietUntil,ctx.now + 3 * s.frequency);
         }
         const bool natural = lastScreen && (c.held != counts.held || c.discarded != counts.discarded ||
             c.repeated != counts.repeated);
+        if (c.dxgiHeld != counts.dxgiHeld) gapStart = 0;
         mode = f.mode;
         counts = c;
         if (natural) {
@@ -406,6 +421,17 @@ public:
         // A long shot can carry the measured delay past one refresh before
         // a cut arrives in either direction. Keep the same plausibility bound
         // for both. Each step still needs its own fresh cut and verification.
+        if (gapStart) {
+            if (natural || ctx.now >= quietUntil || mode != 3 || ctx.startupActive)
+                gapStart = 0;
+            else if (fresh && f.phaseSince > 0 &&
+                f.screen-(std::max)(gapStart,f.phaseSince) >= s.frequency &&
+                f.Recent(ctx.now,s.frequency/2)) {
+                // Only direct consecutive source/scanout pairs can earn
+                // this shortcut. The normal three fresh votes still follow.
+                quietUntil = gapStart = 0;
+            }
+        }
         const double drift = std::abs(phase);
         if (locked || ctx.now < quietUntil || !WithinCorrectionRange(drift, f, s.frequency) || natural) {
             streak = 0;
@@ -464,6 +490,7 @@ public:
     }
 private:
     void PauseForEvidence() {
+        gapStart = 0;
         stableStart = 0;
         if (pending != AlphaCadenceAction::None) locked = true;
         candidate = pending = AlphaCadenceAction::None;
@@ -499,7 +526,7 @@ private:
     size_t reserve = 0;
     uint32_t mode = 0, streak = 0, learn = 0;
     DisplayCountersV1 counts{};
-    int64_t lastScreen = 0, quietUntil = 0, actedAt = 0, detour = 0, liveStart = 0;
+    int64_t lastScreen = 0, gapStart = 0, quietUntil = 0, actedAt = 0, detour = 0, liveStart = 0;
     double mean = 0, base = 0, actedPhase = 0, lastDrift = 0;
     // One independent rearm per unresolved episode.
     bool reacquiring = false, rearmSpent = false;

@@ -130,7 +130,7 @@ struct StatsData : OsdCounters
     // Display-only. Never infer phase from a queue estimate or a reference
     // that predates the current observer cutoff.
     double observedHz = 0, observedDriftMs = 0, projectedDifferenceHz = 0;
-    double estimatedDriftHz = 0;
+    double estimatedDriftHz = 0, driftEvidenceSeconds = 0;
     bool driftFromRates = false;
     void SetObservedPresentation(const ObservedPresentationV2& sample, double projectionHz,
         double estimateHz=0, bool fromRates=false)

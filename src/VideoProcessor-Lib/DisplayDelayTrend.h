@@ -1,6 +1,6 @@
 #pragma once
 
-#include "PlaybackCounters.h"
+#include "OsdDisplayRate.h"
 #include "PresentationRates.h"
 #include <cmath>
 #include <deque>
@@ -194,8 +194,13 @@ public:
             Miss();
             return;
         }
+        // Only the display clock spans a view change. Start a separate
+        // delay segment so a small change in processing cost cannot look
+        // like drift. Retain even a still-growing measurement window.
+        const bool view = !points.empty() && !confirmations &&
+            ProvenViewportContinuity(last,s) && std::abs(s.totalMs-last.totalMs)<50.0/s.hz;
         bool resumed = false;
-        if (!points.empty() && !Continuous(s)) {
+        if (!points.empty() && !view && !Continuous(s)) {
             resumed = ClockAgrees(s, captureHz, true);
             if (!resumed) Reset();
         }
@@ -203,8 +208,8 @@ public:
         if (confirmations && !ClockAgrees(s, captureHz, false)) Reset();
         last = s;
         // UI redraws must not give a burst of observations extra weight.
-        if (!resumed && !points.empty() && double(s.screen - points.back().screen) / s.frequency < 0.5) return;
-        points.push_back({s.screen, s.totalMs, resumed});
+        if (!view && !resumed && !points.empty() && double(s.screen - points.back().screen) / s.frequency < 0.5) return;
+        points.push_back({s.screen, s.totalMs, resumed || view});
         // Bound retention in wall time, but never count the outage as evidence.
         while (double(s.screen - points.front().screen) / s.frequency > WindowSeconds) points.pop_front();
         paused = false;
