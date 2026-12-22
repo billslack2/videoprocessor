@@ -22,6 +22,9 @@ Open **Insert Variable** with the `${}` arrow inside a condition, command line, 
 profile or shader rule. Ctrl+Space opens the same picker from the editor.
 Choose a category or search names, descriptions and variable syntax. Click
 a variable or press Enter to insert it at the cursor. Esc closes the picker.
+Insertion separates adjoining words, preserves existing whitespace and leaves
+a space at the end for continued typing. Grouping parentheses, quoted command
+arguments and options such as `--ratio=${source_aspect}` stay together.
 
 Select **Compare...** to build a comparison and preview the exact expression.
 For short lists, choose a value directly. For example, the **Low** option for

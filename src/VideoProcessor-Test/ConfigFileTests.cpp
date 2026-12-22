@@ -126,6 +126,35 @@ namespace VideoProcessorTest
             Assert::AreEqual(2.35, std::stod(args.substr(args.find(' '))), 1e-12);
         }
 
+        TEST_METHOD(SourceAspectChangeLaunchesCommandWithBothRatios)
+        {
+            CachedConfigTestFile fixture, output;
+            // Launch uses the config directory. Only pass the generated leaf to cmd.
+            const auto leaf = output.path.substr(output.path.find_last_of("\\/") + 1);
+            std::ofstream(fixture.path) <<
+                "[general]\npersist_profile_selection: false\n"
+                "[actions.wide]\non: source.aspect.changed\n"
+                "when: ${source_aspect} >= 2.30 && ${previous.source_aspect} < 2.30\n"
+                "run: C:\\Windows\\System32\\cmd.exe /d /c echo ${source_aspect} ${previous.source_aspect} > " << leaf << "\n";
+            ConfigFile config;
+            Assert::IsTrue(config.Load(fixture.path));
+            UnifiedProfileRuntime::Runtime runtime;
+            std::string error;
+            Assert::IsTrue(runtime.Initialize(config, {}, error));
+            std::vector<UnifiedProfileRuntime::ActionInvocation> actions;
+            Assert::IsTrue(runtime.ObserveSourceAspect({1,1,1.78,true}, actions, error));
+            Assert::IsTrue(actions.empty());
+            Assert::IsTrue(runtime.ObserveSourceAspect({1,2,2.39,true}, actions, error));
+            Assert::AreEqual(size_t(1), actions.size());
+            Assert::IsTrue(runtime.IsCurrentActionInvocation(actions.front()));
+            EventActionLauncher::Launch(actions.front().action, fixture.path, true);
+            double current = 0, previous = 0;
+            std::ifstream result(output.path);
+            Assert::IsTrue(bool(result >> current >> previous));
+            Assert::AreEqual(2.39, current, 1e-12);
+            Assert::AreEqual(1.78, previous, 1e-12);
+        }
+
         TEST_METHOD(SourceAspectActionsUseOnlyChangedNativePublications)
         {
             CachedConfigTestFile fixture;
