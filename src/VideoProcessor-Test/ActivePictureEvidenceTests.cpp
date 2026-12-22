@@ -635,6 +635,39 @@ namespace VideoProcessorTest
 	TEST_CLASS(ActivePictureEvidenceTests)
 	{
 	public:
+        TEST_METHOD(VerticalEndpointProofRejectsResidualSeamsUnderTexturedOverlays)
+        {
+            for (bool full : {false,true}) {
+                P010Frame frame(640,360,0,full);
+                for (int x=0; x<640; ++x)
+                    for (int y=0; y<360; ++y)
+                        WriteCode(frame.bytes.data()+y*frame.pitch+x*2,240+(x%320));
+                auto source=full ? frame.P210Source() : frame.P010Source();
+                source.range=full ? AnalysisLumaRange::Full : AnalysisLumaRange::Limited;
+                const int black=full ? 0 : 64;
+                auto result=ExperimentalAspect::Measure(640,360,black,
+                    [&](int x,int y,ExperimentalAspect::Pixel& v) {
+                        AnalysisLumaSample sample;
+                        if (!source.Sample(x,y,sample)) return false;
+                        v={sample.luma,sample.chromaU,sample.chromaV};
+                        return true;
+                    },[]{return true;},24000);
+                ActivePictureBounds raw{2,0,638,360,640,360,636./360};
+                Assert::IsTrue(ExperimentalAspect::ContinuousOuterRows(source,result,raw,nullptr));
+                for (int row : {0,1,2,6,14,36,64,295,323,353,358,359}) {
+                    for (int x=0; x<640; ++x)
+                        WriteCode(frame.bytes.data()+row*frame.pitch+x*2,black+8);
+                    Assert::IsFalse(ExperimentalAspect::ContinuousOuterRows(source,result,raw,nullptr));
+                    for (int x=0; x<640; ++x)
+                        WriteCode(frame.bytes.data()+row*frame.pitch+x*2,240+(x%320));
+                }
+                AnalysisEvaluationBudget expired([](void*){return true;},nullptr);
+                Assert::IsFalse(ExperimentalAspect::ContinuousOuterRows(source,result,raw,&expired));
+                result.structuredRows[1]=false;
+                Assert::IsFalse(ExperimentalAspect::ContinuousOuterRows(source,result,raw,nullptr));
+            }
+        }
+
         static AlphaSourceCrop::TransitionAdmissionInput SideContinuation(bool left, int kind, int inset=68)
         {
             // A lower image crosses just one side of a previously centred picture.

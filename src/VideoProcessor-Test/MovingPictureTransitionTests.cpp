@@ -129,6 +129,52 @@ namespace Tests
     TEST_CLASS(MovingPictureTransitionTests)
     {
     public:
+        TEST_METHOD(MovingEndpointCanRetireOnlyTheExactProvenMatte)
+        {
+            MotionSequence s;
+            s.Ramp(128);
+            Assert::IsTrue(s.motion.active);
+            auto& input = s.input;
+            input.sourceIdentity = s.identity;
+            input.sourceSequence = s.identity.acceptedSequence;
+            auto& ev = input.evidence;
+            ev = {};
+            ev.available = true;
+            ev.classification = ActivePictureClassification::PROVISIONAL;
+            ev.trustedBounds = {0,0,3840,2160,3840,2160,3840./2160};
+            ev.proposedBounds = input.outwardCandidate = {2,0,3838,2160,3840,2160,3836./2160};
+            const auto current = ObserveMovingPictureTransition(s.motion, s.identity, input);
+            auto ad = EvaluateTransitionAdmission(input);
+            ConstrainMovingPictureTransition(current, ad);
+            auto offer = [&](bool interrupted=false) {
+                return TryWithdrawMovingMatte(s.motion, current, input, interrupted, ad);
+            };
+            Assert::IsFalse(offer()); // first rounded proposal, black outer rows
+            ev.structuredVerticalExtent = true;
+            Assert::IsFalse(offer(true));
+            ++input.sourceIdentity.analysisDomainKey;
+            Assert::IsFalse(offer());
+            --input.sourceIdentity.analysisDomainKey;
+            --s.motion.identity.sourceFrameNumber;
+            Assert::IsFalse(offer());
+            ++s.motion.identity.sourceFrameNumber;
+            ev.proposedBounds.bottom -= 2;
+            Assert::IsFalse(offer());
+            ev.proposedBounds.bottom += 2;
+            ev.proposedBounds.left = 16;
+            Assert::IsFalse(offer());
+            ev.proposedBounds.left = 2;
+            Assert::IsTrue(ad.observation.disprovedMatteSequence == 0);
+            Assert::IsTrue(offer());
+            Assert::IsTrue(ad.observation.transitionDeferred);
+            Assert::IsTrue(ad.observation.classification == ActivePictureClassification::PROVISIONAL);
+            ActivePictureTransitionModel model;
+            for (uint64_t frame=1; frame<9; ++frame)
+                model.Observe({input.trustedGeometry,frame,true,ActivePictureClassification::BAR_CROP_TRUSTED,24});
+            const auto decision = model.Observe(ad.observation);
+            Assert::IsTrue(decision.withdrewInvalidMatte && !decision.publish && !decision.stable);
+        }
+
         TEST_METHOD(CurrentNativeSubtitleBarsAcquireGradualHoldBeforeIntermediatePublication)
         {
             for(bool p210:{false,true}) {

@@ -13439,6 +13439,11 @@ struct LibplaceboVideoRenderer::Impl
                     localBoundaryPolicyGeneration, localBoundaryContinuityGeneration,
                     activeSettings.subtitleScriptHint);
             AlphaSourceCrop::ConstrainMovingPictureTransition(movingPictureTransition, admission);
+            const bool movingMatteDisproved = wasMovingPicture && !nearBlackAcquisitionBlocked &&
+                nlsGeometryOrigin == ActivePictureAuthorityOrigin::NATIVE &&
+                sparseNativeEvidence.structuredVerticalExtent &&
+                AlphaSourceCrop::TryWithdrawMovingMatte(motionBeforeObservation, movingPictureTransition,
+                    admissionInput, cadenceRepeat || sourceDiscontinuity, admission);
             const bool nativePictureOnset = AlphaSourceCrop::HasCurrentMovingPictureOnset(
                 movingPictureTransition, analysisSource.generation, frameNumber);
             // A complete native queue window may expose motion immediately after
@@ -13672,7 +13677,7 @@ struct LibplaceboVideoRenderer::Impl
             auto fallbackObservation = observation;
             if (fullWindow && bufferedExpansionReady && !applyScheduledDecision)
                 fallbackObservation = AlphaSourceCrop::EvaluateTransitionAdmission(admissionInput).observation;
-            if (guardedCurrent.candidateAvailable && !applyGuardedReturn && !currentSpatialReady)
+            if (guardedCurrent.candidateAvailable && !applyGuardedReturn && !currentSpatialReady && !movingMatteDisproved)
             {
                 // A rejected queued certificate must not become ordinary live
                 // confirmation credit for the same inferred crop.
@@ -13712,6 +13717,8 @@ struct LibplaceboVideoRenderer::Impl
                 !sceneHold.cropActive && !sceneHold.nlsActive && !admission.observation.transitionDeferred)
                 nlsTransition.RecordIndependentNativeGeometry(
                     MakeActivePictureObservation(sparseNativeEvidence, frameNumber, framesPerSecond));
+            if (movingMatteDisproved && transition.withdrewInvalidMatte)
+                movingPictureTransition = {};
             AlphaSourceCrop::CompleteMovingPictureTransition(movingPictureTransition,
                 admissionInput, transition);
 			const bool previousPictureHandoff = pictureTransitionHandoff.active;

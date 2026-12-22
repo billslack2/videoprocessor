@@ -1485,6 +1485,85 @@ static bool SideStripContainsRelativePicture(SampleContext& samples, bool right,
 }
 
 
+// Bounded check of bilateral side pairs. A false result supplies no evidence.
+static bool CrossingGraphic(SampleContext& samples, int left, int right)
+{
+    const auto& s = samples.source;
+    const int inset = std::max(2, s.width/256);
+    if (std::min(left, s.width-right) < 32 || right-left <= 2*inset) return false;
+    auto component = [](const AnalysisLumaSample& p,int k) {
+        return ((k&1) ? -1:1) * (int(k<2?p.chromaU:p.chromaV)-512);
+    };
+    // Same strong chroma polarity on both faces. Stop early for normal picture.
+    int votes[4]{};
+    for (int i=0;i<12;i++){
+        AnalysisLumaSample a,b;
+        int y=(2*i+1)*s.height/24;
+        if (!samples.Sample(left+inset,y,a)||!samples.Sample(right-inset-1,y,b)) return false;
+        int best=0;
+        for(int k=0;k<4;k++){
+            votes[k]+=std::min(component(a,k),component(b,k))>=64;
+            best=std::max(best,votes[k]);
+        }
+        if(best+11-i<7)return false;
+    }
+    const int k=int(std::max_element(votes,votes+4)-votes);
+    // Allow different layers to obscure part of the faces, but insist
+    // on evidence in both excluded strips. Never treat a lone tint as picture.
+    const int black=s.range==AnalysisLumaRange::Limited?64:0;
+    struct Band {int quiet=0, tint=0, color=0, neutral=0, colorRows=0, lumaRows=0, depth=0, lumaDepth=0, neighbors=0;};
+    Band bands[2];
+    for(int side=0;side<2;side++){
+        int width=side?s.width-right:left;
+        auto& b=bands[side];
+        unsigned previous=0;
+        for(int i=0;i<16;i++){
+            const int y=(2*i+1)*s.height/32;
+            int pigment=0,light=0;
+            unsigned row=0;
+            int lo=1024,hi=-1024,dark=1024,bright=-1024;
+            for(int j=0;j<8;j++){
+                int x=width*(2*j+1)/16;
+                AnalysisLumaSample p;
+                if(!samples.Sample(side?s.width-1-x:x,y,p))return false;
+                int level=int(p.luma)-black;
+                int c=component(p,k);
+                b.tint+=std::max(std::abs(int(p.chromaU)-512),std::abs(int(p.chromaV)-512))>=2;
+                b.quiet+=level<2 && c<2;
+                pigment+=c>=2 && c>level;
+                if(level>=2 && std::abs(c)<2){
+                    ++light;
+                    unsigned bit=1u<<j;
+                    b.neighbors+=bool(previous & bit)+bool((row<<1)&bit);
+                    row|=bit;
+                }
+                dark=std::min(dark,level);bright=std::max(bright,level);
+                lo=std::min(lo,c);hi=std::max(hi,c);
+            }
+            previous=row;
+            b.color+=pigment;b.neutral+=light;
+            b.colorRows+=pigment>=2;
+            b.lumaRows+=light>=2;
+            b.depth+=hi-lo>=2;
+            b.lumaDepth+=bright-dark>=2;
+        }
+        if(b.quiet<32 || b.tint<6)return false;
+    }
+    // A common veil or mirrored tint may affect both margins. Compare
+    // their distributions without assuming which side is brighter.
+    if (std::abs(bands[0].quiet-bands[1].quiet)+
+        std::abs(bands[0].color-bands[1].color) < 8) return false;
+    for(int i=0;i<2;i++){
+        const auto& color=bands[i];
+        const auto& light=bands[1-i];
+        if(color.depth>=2 && color.color>=6 && color.colorRows>=2 &&
+           light.lumaDepth && light.neutral>=6 && light.lumaRows>=2 &&
+           2*light.neighbors>=light.neutral)
+            return true;
+    }
+    return false;
+}
+
 // A repeated inset can look like two opposing mattes while a panel scrolls.
 // Check inside the candidate, where a real side pair should describe the same
 // picture. A dark gap alone (e.g. a night scene) supplies no veto.
@@ -1554,8 +1633,11 @@ void CheckSidePairComposition(const AnalysisLumaSource& source, ActivePictureEvi
         relativePicture = SideStripContainsRelativePicture(samples, false, base.left, ratioSupport) ||
             SideStripContainsRelativePicture(samples, true, source.width - base.right, ratioSupport);
     }
+    const bool graphic = !samples.sampleFailed && !separatedPanels && !relativePicture &&
+        CrossingGraphic(samples, base.left, base.right);
     evidence.lumaSamples += samples.lumaSamples;
-    if (!samples.sampleFailed && !separatedPanels && !relativePicture) return;
+    evidence.chromaSamples += samples.chromaSamples;
+    if (!samples.sampleFailed && !separatedPanels && !relativePicture && !graphic) return;
 
     // Withdraw only this nomination. A layout is neither a measured aspect
     // nor positive evidence of picture at the four raster edges.
@@ -1569,6 +1651,7 @@ void CheckSidePairComposition(const AnalysisLumaSource& source, ActivePictureEvi
     evidence.strongCurrentBarMeasurement = false;
     evidence.left.trusted = evidence.right.trusted = false;
     evidence.reason = samples.sampleFailed ? "side composition inspection incomplete" :
+        graphic ? "multi-channel exterior conflict" :
         relativePicture ? "gray picture in proposed side strip differs from its outer matte" :
         "separated picture regions have different side boundaries";
 }

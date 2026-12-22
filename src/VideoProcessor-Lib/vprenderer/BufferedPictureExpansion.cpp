@@ -619,6 +619,58 @@ namespace AlphaSourceCrop
         return result;
     }
 
+    bool TryWithdrawMovingMatte(const MovingPictureTransitionState& previous,
+        const MovingPictureTransitionState& current, const TransitionAdmissionInput& input,
+        bool sourceInterrupted, TransitionAdmissionDecision& admission)
+    {
+        const auto& evidence = input.evidence;
+        if (sourceInterrupted || !previous.active || !current.active ||
+            !admission.observation.available || !evidence.available || !evidence.structuredVerticalExtent ||
+            evidence.classification != ActivePictureClassification::PROVISIONAL ||
+            evidence.authorityOrigin != ActivePictureAuthorityOrigin::NATIVE ||
+            input.retention.EffectiveArNearBlack() || !admission.observation.transitionDeferred ||
+            admission.observation.frameNumber != input.sourceSequence)
+            return false;
+        const auto& id = input.sourceIdentity;
+        const auto& prior = previous.identity;
+        if (!SameContext(prior, id) || !SameAnalysisFrameIdentity(current.identity, id) ||
+            !id.transportGeneration || id.transportGeneration != input.sourceGeneration ||
+            input.trustedGeneration != input.sourceGeneration || !input.trustedGeometryAvailable ||
+            !input.compatiblePresentation ||
+            !id.acceptedSequence || id.acceptedSequence != input.sourceSequence ||
+            id.acceptedSequence != prior.acceptedSequence + 1 ||
+            !id.sourceFrameNumber || id.sourceFrameNumber != prior.sourceFrameNumber + 1 ||
+            id.captureTimestamp <= prior.captureTimestamp)
+            return false;
+
+        // A gap may retain the presentation, but cannot prove travel. Require
+        // the established pair and its last measured position near both edges.
+        const auto& base = current.base;
+        const auto& last = previous.last;
+        const auto& raw = evidence.proposedBounds;
+        const int w = base.rasterWidth, h = base.rasterHeight;
+        const int nearEdge = (std::max)(4, h / 100);
+        if (!SameBounds(base, previous.base) ||
+            !SameBounds(base, input.presentationBeforeObservation) ||
+            !SameBounds(base, input.trustedGeometry) ||
+            base.trustedBarAxes != ActivePictureBounds::BarAxes::TOP_BOTTOM ||
+            base.left != 0 || base.right != w ||
+            // ContinuousOuterRows verifies up to a quarter-raster per edge.
+            base.top > h/4 || h-base.bottom > h/4 ||
+            !ValidVerticalBarPicture(last) ||
+            last.rasterWidth != w || last.rasterHeight != h ||
+            last.top <= 0 || last.top > nearEdge || last.top >= base.top ||
+            last.bottom >= h || h-last.bottom > nearEdge || last.bottom <= base.bottom ||
+            raw.rasterWidth != w || raw.rasterHeight != h || raw.top != 0 || raw.bottom != h ||
+            raw.left < 0 || raw.left > 2 || raw.right < w-2 || raw.right > w)
+            return false;
+        // Keep the observation provisional and deferred. Only the native
+        // transition model can withdraw this exact base, subject to its 5% rule.
+        admission.observation.disprovedMatteSequence = input.sourceSequence;
+        admission.observation.disprovedMatteBase = base;
+        return true;
+    }
+
     void CompleteMovingPictureTransition(MovingPictureTransitionState& state,
         const TransitionAdmissionInput& current,
         const ActivePictureTransitionDecision& transition)
