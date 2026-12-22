@@ -1560,6 +1560,17 @@ namespace RendererProfileConfig
 			(name != "profile.display" && DisplayRuleExpression::IsProfileVariable(name, "profile."));
 	}
 
+	inline const std::set<std::string>& ProfileSourceVariables()
+	{
+		static const std::set<std::string> expressionVariables = {
+			"eotf", "transfer", "colorspace", "primaries", "format",
+			"hdr_metadata", "interlaced", "scan", "source_rate", "cadence",
+			"width", "height", "resolution", "renderer", "actual_refresh",
+			"key"
+		};
+		return expressionVariables;
+	}
+
 	inline bool CompileProfileRule(Profile& profile, const std::set<std::string>& sourceVariables,
 		const std::string& section, std::string& error)
 	{
@@ -1688,12 +1699,7 @@ namespace RendererProfileConfig
 				return false;
 			}
 
-		const std::set<std::string> expressionVariables = {
-			"eotf", "transfer", "colorspace", "primaries", "format",
-			"hdr_metadata", "interlaced", "scan", "source_rate", "cadence",
-			"width", "height", "resolution", "renderer", "actual_refresh",
-			"key"
-		};
+		const auto& expressionVariables = ProfileSourceVariables();
 
 		for (const auto& spec : ProfileGroups::Definitions())
 		{
@@ -2538,11 +2544,7 @@ namespace RendererProfileConfig
                             *values, settingKey, value.second);
 					}
 				}
-				if (!CompileProfileRule(profile,
-					{ "eotf", "transfer", "colorspace", "primaries", "format",
-					  "hdr_metadata", "interlaced", "scan", "source_rate",
-					  "cadence", "width", "height", "resolution", "renderer",
-					  "actual_refresh", "key" }, profileSection, error))
+				if (!CompileProfileRule(profile, ProfileSourceVariables(), profileSection, error))
 					return false;
 				model.profiles.emplace(groupName + "." + profileName, std::move(profile));
 			}

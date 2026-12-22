@@ -5255,6 +5255,186 @@ void testRenderingProfileRulesShownOnEachProfile()
     }
 }
 
+QDialog* openVariablePicker(ConfigEditorWindow& window, const QString& field)
+{
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    auto* button = requireControl<QPushButton>(window, field + ".insertVariable");
+    require(button->isEnabled() && button->text() == "${}" &&
+        button->accessibleName() == "Insert Variable" && button->toolTip().contains("Ctrl+Space"),
+        "Missing or disabled Insert Variable button");
+    button->click();
+    QCoreApplication::processEvents();
+    auto* picker = requireControl<QDialog>(*button, "config.variablePicker");
+    require(picker->isVisible(), "Picker must open");
+    return picker;
+}
+
+bool offers(QDialog* picker, const QString& key)
+{
+    auto* items = requireControl<QListWidget>(*picker, "variableResults");
+    for (int i = 0; i < items->count(); ++i)
+        if (!items->item(i)->isHidden() && items->item(i)->data(Qt::UserRole).toString() == key)
+            return true;
+    return false;
+}
+
+void testVariablePicker()
+{
+    QTemporaryDir directory;
+    const QString path = directory.filePath("VideoProcessor.cfg");
+    QFile file(path);
+    require(file.open(QIODevice::WriteOnly), "Cannot create picker fixture");
+    file.write("[state.lamp]\nlabel: Lamp\ndefault: low\n[state.lamp.low]\nlabel: Dim\n"
+        "[state.lamp.high]\nlabel: Bright\n[vprenderer.night]\nwhen: ${state.lamp} == \"high\"\n"
+        "[vprenderer.viewport.theater]\nlabel: Scope - Bottom\n"
+        "[queue.film]\nwhen: ${source_rate} <= 30\n"
+        "[actions.delay]\non: renderer.delay_ready\nrun: C:\\Tools\\set.cmd\n");
+    file.close();
+    ConfigEditorWindow window(path,0,true);
+    window.resize(1080,760);
+    window.show();
+    window.selectPage(2);
+    QCoreApplication::processEvents();
+    const QString images = qEnvironmentVariable("VP_VARIABLE_SCREENSHOTS");
+    auto* tone = requireControl<QPlainTextEdit>(window,"config.vprenderer.when");
+    tone->selectAll();
+    auto* p = openVariablePicker(window,tone->objectName());
+    require(offers(p,"state.lamp") && offers(p,"screen_config") && !offers(p,"profile.display")
+        && !offers(p,"previous.state.lamp") && !offers(p,"source_aspect"),
+        "Tone Mapping must only offer contextual rendering variables");
+    auto* groups = requireControl<QListWidget>(*p,"variableGroups");
+    const auto states = groups->findItems("States", Qt::MatchExactly);
+    require(states.size()==1, "Missing state category");
+    groups->setCurrentItem(states.front());
+    require(!offers(p,"width") && offers(p,"state.lamp"), "State category leaked source fields");
+    if (!images.isEmpty()) p->grab().save(images+"/states.png");
+    requireControl<QPushButton>(*p,"variableQuick.state.lamp.low")->click();
+    require(tone->toPlainText()=="${state.lamp} == \"low\"", "State shortcut must replace selection using value ID");
+
+    tone->selectAll();
+    p = openVariablePicker(window,tone->objectName());
+    requireControl<QPushButton>(*p,"variableQuick.screen_config.Scope - Bottom")->click();
+    require(tone->toPlainText()=="${screen_config} == \"Scope - Bottom\"",
+        "Screen quick choice must use the saved label rather than the section ID");
+    int editors=0;
+    for (auto* field : window.findChildren<QPlainTextEdit*>())
+    {
+        if (!field->objectName().endsWith(".when")) continue;
+        auto* inlineButton = requireControl<QPushButton>(*field,field->objectName()+".insertVariable");
+        require(inlineButton->parentWidget()==field, "Each rule must own its inline trigger");
+        ++editors;
+    }
+    require(editors>=13, "Missing profile, shader or action editor");
+    window.selectPage(1);
+    QCoreApplication::processEvents();
+    p = openVariablePicker(window,"config.queue.when");
+    require(offers(p,"key") && offers(p,"actual_refresh") && offers(p,"renderer")
+        && !offers(p,"state.lamp") && !offers(p,"screen_config") && !offers(p,"event"),
+        "Ordinary rule must only show profile source variables");
+    auto* list = requireControl<QListWidget>(*p,"variableResults");
+    auto* queueRule = requireControl<QPlainTextEdit>(window,"config.queue.when");
+    const auto key = list->currentItem()->data(Qt::UserRole).toString();
+    auto* card = list->itemWidget(list->currentItem());
+    auto* caption = card->findChild<QLabel*>();
+    require(caption!=nullptr,"Picker row label missing");
+    const QPoint local = caption->rect().center();
+    const QPoint global = caption->mapToGlobal(local);
+    QMouseEvent press(QEvent::MouseButtonPress,QPointF(local),QPointF(global),
+        Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(caption,&press);
+    QMouseEvent release(QEvent::MouseButtonRelease,QPointF(local),QPointF(global),
+        Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(caption,&release);
+    require(queueRule->toPlainText().contains("${"+key+"}") && !p->isVisible(),
+        "Clicking the row label must insert the selected token");
+    window.selectPage(7);
+    QCoreApplication::processEvents();
+    auto* field = requireControl<QPlainTextEdit>(window,"config.actions.when");
+    auto* trigger = requireControl<QPushButton>(window,"config.actions.when.insertVariable");
+    auto* run = requireControl<QLineEdit>(window,"config.actions.run");
+    auto* argument = requireControl<QPushButton>(*run,"config.actions.run.insertVariable");
+    const auto checkPlacement = [&] {
+        QCoreApplication::processEvents();
+        require(field->rect().contains(trigger->geometry()) &&
+            field->viewport()->geometry().right() < trigger->x(),
+            "Inline control overlaps rule text or lies outside the editor");
+        auto* scroll = field->verticalScrollBar();
+        if (scroll->isVisible())
+            require(trigger->geometry().right() < scroll->mapTo(field,QPoint()).x(),
+                "Inline control covers the scrollbar");
+        require(run->rect().contains(argument->geometry()) &&
+            run->width()-run->textMargins().right() <= argument->x(),
+            "Command argument button overlaps command text");
+    };
+    checkPlacement();
+    if (!images.isEmpty())
+    {
+        field->grab().save(images+"/condition-field.png");
+        run->grab().save(images+"/command-field.png");
+    }
+    const auto program = run->text();
+    window.resize(800,640);
+    field->setPlainText(QString("${source_rate} >= 24 && ").repeated(28)+"${width} >= 1920");
+    run->setText(program + QString(" --ratio ${source_aspect}").repeated(10));
+    run->end(false);
+    field->moveCursor(QTextCursor::End);
+    checkPlacement();
+    require(field->verticalScrollBar()->maximum()>0, "Wrapped rule must exercise scrolling");
+    if (!images.isEmpty())
+    {
+        field->grab().save(images+"/wrapped-rule.png");
+        run->grab().save(images+"/long-command.png");
+    }
+    field->clear();
+    run->setText(program);
+    window.resize(1080,760);
+    checkPlacement();
+    p = openVariablePicker(window,field->objectName());
+    require(offers(p,"video_delay_ms") && !offers(p,"actual_refresh") && !offers(p,"key")
+        && offers(p,"previous.state.lamp") && !offers(p,"previous.event"),
+        "Action event eligibility differs from runtime");
+    if (!images.isEmpty()) p->grab().save(images+"/actions.png");
+    auto* search = requireControl<QLineEdit>(*p,"variableSearch");
+    search->setText("excluding bars");
+    require(offers(p,"source_aspect") && !offers(p,"previous.source_aspect"),
+        "Search must match the short description");
+    search->clear();
+    requireControl<QPushButton>(*p,"variableCompare.source_aspect")->click();
+    auto* value = requireControl<QComboBox>(*p,"variableValue");
+    auto* apply = requireControl<QPushButton>(*p,"insertComparison");
+    value->setEditText("2.30 || true");
+    require(!apply->isEnabled(),"A numeric value must be a single number");
+    value->setEditText("2.30");
+    if (!images.isEmpty()) p->grab().save(images+"/comparison.png");
+    apply->click();
+    require(field->toPlainText()=="${source_aspect} >= 2.30","Numeric comparison missing");
+    auto* startup = requireControl<QCheckBox>(window,"config.actions.evaluate_at_startup");
+    startup->setChecked(true);
+    p=openVariablePicker(window,"config.actions.run");
+    require(!offers(p,"video_delay_ms") && !p->findChild<QPushButton*>("variableCompare.source_aspect"),
+        "Arguments must respect startup and only offer raw tokens");
+    p->reject();
+    startup->setChecked(false);
+    auto* events=requireControl<QListWidget>(window,"config.actions.on");
+    for (int i=0; i<events->count(); ++i)
+        events->item(i)->setCheckState(events->item(i)->data(Qt::UserRole).toString()=="refresh.applied" ?
+            Qt::Checked : Qt::Unchecked);
+    auto* command=requireControl<QLineEdit>(window,"config.actions.run");
+    command->selectAll();
+    p=openVariablePicker(window,command->objectName());
+    require(offers(p,"actual_refresh") && offers(p,"requested_refresh") && offers(p,"previous_refresh")
+        && !offers(p,"video_delay_ms"),"Refresh-specific arguments missing");
+    search=requireControl<QLineEdit>(*p,"variableSearch");
+    search->setText("requested_refresh");
+    QKeyEvent enter(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+    QApplication::sendEvent(search,&enter);
+    require(command->text()=="C:\\Tools\\set.cmd ${requested_refresh}","Program path overwritten");
+    command->setText("C:\\Tools\\");
+    require(!requireControl<QPushButton>(window,"config.actions.run.insertVariable")->isEnabled(),
+        "Cannot insert arguments before an executable is present");
+}
+
+
 void testSourceAspectActionRoundTrip()
 {
     QTemporaryDir directory;
@@ -5282,24 +5462,27 @@ void testSourceAspectActionRoundTrip()
         for (int i = 0; i < events->count(); ++i)
             events->item(i)->setCheckState(Qt::Unchecked);
         aspectEvent(window)->setCheckState(Qt::Checked);
-        auto* menu = requireControl<QPushButton>(window, "config.actions.insertAspect")->menu();
-        const auto insert = [menu](const QString& text)
+        const auto insert = [&window](const QString& target, const QString& key)
         {
-            for (auto* action : menu->actions())
-                if (action->text() == text) { action->trigger(); return; }
-            throw std::runtime_error("Missing picture aspect variable");
+            auto* picker = openVariablePicker(window, target);
+            auto* search = requireControl<QLineEdit>(*picker,"variableSearch");
+            search->setText(key);
+            require(offers(picker,key),"Missing picture aspect variable");
+            QKeyEvent enter(QEvent::KeyPress,Qt::Key_Return,Qt::NoModifier);
+            QApplication::sendEvent(search,&enter);
         };
+
         auto* rule = requireControl<QPlainTextEdit>(window, "config.actions.when");
-        insert("Condition: ${source_aspect}");
+        insert("config.actions.when","source_aspect");
         rule->insertPlainText(" >= 2.30 && ");
-        insert("Condition: ${previous.source_aspect}");
+        insert("config.actions.when","previous.source_aspect");
         rule->insertPlainText(" < 2.30");
         auto* run = requireControl<QLineEdit>(window, "config.actions.run");
         run->end(false);
         run->insert(" ");
-        insert("Command argument: ${source_aspect}");
+        insert("config.actions.run","source_aspect");
         run->insert(" ");
-        insert("Command argument: ${previous.source_aspect}");
+        insert("config.actions.run","previous.source_aspect");
         save(window);
     }
     ConfigEditorWindow reopened(path, 0, true);
@@ -9383,6 +9566,7 @@ int main(int argc, char** argv)
     failures += run("native display policy round trip", testNativeDisplayPolicyRoundTrip);
     failures += run("display refresh presentation defaults and round trip", testDisplayRefreshPresentationDefaultAndRoundTrip);
     failures += run("Rendering profiles show individual State rules", testRenderingProfileRulesShownOnEachProfile);
+    failures += run("Variable picker", testVariablePicker);
     failures += run("Source aspect action round trip", testSourceAspectActionRoundTrip);
     failures += run("Actions State editing round trip", testActionsStateEditingRoundTrip);
     failures += run("new action starts unconfigured", testNewActionStartsUnconfigured);

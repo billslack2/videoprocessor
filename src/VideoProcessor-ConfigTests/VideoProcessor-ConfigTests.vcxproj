@@ -57,6 +57,7 @@ copy /Y "$(QtRoot)\plugins\platforms\qoffscreen.dll" "$(TargetDir)platforms\qoff
       <AdditionalOptions>/bigobj %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <ClCompile Include="..\VideoProcessor-Config\ConfigEditorState.cpp" />
+    <ClCompile Include="..\VideoProcessor-Config\VariablePicker.cpp" />
     <ClCompile Include="..\VideoProcessor-Config\VpTheme.cpp" />
     <ClCompile Include="..\VideoProcessor-ConfigCore\ConfigEditorCore.cpp" />
     <ClCompile Include="..\VideoProcessor-ConfigCore\ConfigurationRpcClient.cpp" />
