@@ -5309,12 +5309,12 @@ void testVariablePicker()
     require(!offers(p,"width") && offers(p,"state.lamp"), "State category leaked source fields");
     if (!images.isEmpty()) p->grab().save(images+"/states.png");
     requireControl<QPushButton>(*p,"variableQuick.state.lamp.low")->click();
-    require(tone->toPlainText()=="${state.lamp} == \"low\"", "State shortcut must replace selection using value ID");
+    require(tone->toPlainText()=="${state.lamp} == \"low\" ", "State shortcut must replace selection using value ID");
 
     tone->selectAll();
     p = openVariablePicker(window,tone->objectName());
     requireControl<QPushButton>(*p,"variableQuick.screen_config.Scope - Bottom")->click();
-    require(tone->toPlainText()=="${screen_config} == \"Scope - Bottom\"",
+    require(tone->toPlainText()=="${screen_config} == \"Scope - Bottom\" ",
         "Screen quick choice must use the saved label rather than the section ID");
     int editors=0;
     for (auto* field : window.findChildren<QPlainTextEdit*>())
@@ -5407,7 +5407,7 @@ void testVariablePicker()
     value->setEditText("2.30");
     if (!images.isEmpty()) p->grab().save(images+"/comparison.png");
     apply->click();
-    require(field->toPlainText()=="${source_aspect} >= 2.30","Numeric comparison missing");
+    require(field->toPlainText()=="${source_aspect} >= 2.30 ","Numeric comparison missing");
     auto* startup = requireControl<QCheckBox>(window,"config.actions.evaluate_at_startup");
     startup->setChecked(true);
     p=openVariablePicker(window,"config.actions.run");
@@ -5428,7 +5428,7 @@ void testVariablePicker()
     search->setText("requested_refresh");
     QKeyEvent enter(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
     QApplication::sendEvent(search,&enter);
-    require(command->text()=="C:\\Tools\\set.cmd ${requested_refresh}","Program path overwritten");
+    require(command->text()=="C:\\Tools\\set.cmd ${requested_refresh} ","Program path overwritten");
     command->setText("C:\\Tools\\");
     require(!requireControl<QPushButton>(window,"config.actions.run.insertVariable")->isEnabled(),
         "Cannot insert arguments before an executable is present");
@@ -5473,16 +5473,48 @@ void testSourceAspectActionRoundTrip()
         };
 
         auto* rule = requireControl<QPlainTextEdit>(window, "config.actions.when");
-        insert("config.actions.when","source_aspect");
-        rule->insertPlainText(" >= 2.30 && ");
+        const auto insertRatio = [&] { insert("config.actions.when","source_aspect"); };
+        rule->setPlainText("leftOLDright");
+        auto cursor = rule->textCursor();
+        cursor.setPosition(7);
+        cursor.setPosition(4,QTextCursor::KeepAnchor);
+        rule->setTextCursor(cursor);
+        insertRatio();
+        require(rule->toPlainText()=="left ${source_aspect} right","Missing separators around selection");
+        rule->undo();
+        require(rule->toPlainText()=="leftOLDright","Insertion must undo in one step");
+        rule->setPlainText("(\n\n\n\tOLD )");
+        rule->find("OLD");
+        insertRatio();
+        require(rule->toPlainText()=="(\n\n\n\t${source_aspect} )","Existing whitespace changed");
+        rule->setPlainText("(OLD)");
+        rule->find("OLD");
+        insertRatio();
+        require(rule->toPlainText()=="(${source_aspect})","Grouping changed");
+        rule->clear();
+        insertRatio();
+        rule->insertPlainText(">= 2.30 &&");
         insert("config.actions.when","previous.source_aspect");
-        rule->insertPlainText(" < 2.30");
+        rule->insertPlainText("< 2.30");
+        require(rule->toPlainText()==condition,"Expected ready-to-type expression separators");
         auto* run = requireControl<QLineEdit>(window, "config.actions.run");
-        run->end(false);
-        run->insert(" ");
+        const QString program = run->text();
+        run->setText(program+" --ar=OLD \"OLD\"");
+        run->setSelection(program.size()+6,3);
         insert("config.actions.run","source_aspect");
-        run->insert(" ");
+        run->setSelection(run->text().lastIndexOf("OLD"),3);
         insert("config.actions.run","previous.source_aspect");
+        require(run->text()==program+" --ar=${source_aspect} \"${previous.source_aspect}\"",
+            "Picker broke a named or quoted argument");
+        run->setText(program+" leftRIGHT");
+        run->setCursorPosition(program.size()+5);
+        insert("config.actions.run","source_aspect");
+        require(run->text()==program+" left ${source_aspect} RIGHT","Joined command arguments");
+        run->setText(program);
+        run->end(false);
+        insert("config.actions.run","source_aspect");
+        insert("config.actions.run","previous.source_aspect");
+        require(run->text()==command+" ","Repeated insertion must add exactly one separator");
         save(window);
     }
     ConfigEditorWindow reopened(path, 0, true);

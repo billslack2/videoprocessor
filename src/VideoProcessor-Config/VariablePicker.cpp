@@ -21,6 +21,20 @@ namespace
 using Type = DisplayRuleExpression::ValueType;
 using Choices = QList<QPair<QString, QString>>;
 
+// Work against the original selection so replacing text and adding its
+// separators is a single undo operation in both kinds of editor.
+QString spacedInsertion(const QString& line, int first, int last, QString text, bool command)
+{
+    // Keep grouped expressions, quoted arguments, paths and --key=value intact.
+    const QString left = command ? QStringLiteral("(\"'=:/\\") : QStringLiteral("(");
+    const QString right = command ? QStringLiteral(")\"',/\\") : QStringLiteral(")");
+    if (first > 0 && !line.at(first-1).isSpace() && !left.contains(line.at(first-1)))
+        text.prepend(' ');
+    if (last == line.size() || (!line.at(last).isSpace() && !right.contains(line.at(last))))
+        text.append(' ');
+    return text;
+}
+
 struct Variable
 {
     QString group, key, name, description;
@@ -459,7 +473,7 @@ public:
     {
         setMinimumHeight(72);
         setMaximumHeight(96);
-        setMaximumBlockCount(3);
+        // Limit visible height only. A block limit disables undo and truncates pasted rules.
         // Keep wrapped text and the caret in the viewport. The native scroll
         // bar occupies its own space outside this margin.
         setViewportMargins(0, 0, reservedWidth, 0);
@@ -581,18 +595,20 @@ void ConfigEditorWindow::attachVariableButton(QWidget* editor, bool toneMapping,
                 while (end < line.size() && line.at(end).isSpace()) ++end;
                 while (end < line.size() && !line.at(end).isSpace()) ++end;
                 // Never replace the executable, even when the user selected the entire line.
-                if (start <= end)
-                {
-                    command->end(false);
-                    if (!line.back().isSpace()) text.prepend(' ');
-                }
-                else command->setSelection(start,length);
-                command->insert(text);
+                const int first = start <= end ? int(line.size()) : start;
+                const int count = start <= end ? 0 : length;
+                command->setSelection(first,count);
+                command->insert(spacedInsertion(line,first,first+count,text,true));
             }
             else
             {
-                rule->setTextCursor(cursor);
-                rule->insertPlainText(text);
+                auto edit = cursor;
+                const auto insertion = spacedInsertion(rule->toPlainText(),
+                    edit.selectionStart(),edit.selectionEnd(),text,false);
+                edit.beginEditBlock();
+                edit.insertText(insertion);
+                edit.endEditBlock();
+                rule->setTextCursor(edit);
             }
             editor->setFocus();
         };
