@@ -16,6 +16,13 @@ namespace PresentationConfig
         return std::isfinite(sourceHz) && sourceHz > 0.0 && std::isfinite(displayHz) &&
             std::abs(displayHz - sourceHz) <= sourceHz * maxRelativeError;
     }
+    // Include the 59.951 Hz desktop in the 60000/1001 family. This is
+    // only a rate classification, never an assertion about observed holds.
+    inline bool FilmTo60(double input, double output)
+    {
+        return (MatchedSourceRate(24000./1001,input) || MatchedSourceRate(24.,input)) &&
+               (MatchedSourceRate(60000./1001,output) || MatchedSourceRate(60.,output));
+    }
     inline bool MatchedCaptureRate(double captureHz, double displayHz)
     {
         return captureHz >= 10.0 && captureHz <= 240.0 &&

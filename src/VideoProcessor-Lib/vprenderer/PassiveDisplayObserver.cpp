@@ -291,6 +291,7 @@ struct PassiveDisplayObserver::State {
     mutable std::mutex publicationMutex;
     DisplayCountersV2 publication;
     PresentationHeadroomV5 publishedHeadroom{};
+    DisplayCadenceV1 publishedCadence{};
     PassiveDisplayStatistics::PhaseWindow publishedWindow{};
     int64_t publishedFrequency = 0;
     PassiveDisplayStatistics::DisplayDelay publishedDelay{}, loggedDelay{}, publishedMotionFirst{};
@@ -323,6 +324,7 @@ struct PassiveDisplayObserver::State {
         }
         auto delay = meter.LatestDelay();
         const auto headroom = meter.Headroom();
+        const auto cadence = meter.Cadence();
         const auto current = ObserverQpc();
         if (!next.fresh || frequency <= 0 || current < delay.screen ||
             current - delay.screen > 3 * frequency) delay = {};
@@ -341,6 +343,7 @@ struct PassiveDisplayObserver::State {
         publishedWindow = incidents.predictor.Window(delay,next,frequency);
         publication = next;
         publishedHeadroom = headroom;
+        publishedCadence = cadence;
         publishedDelay = delay;
         if (incidents.watchMotion) {
             if (incidents.motionFirst.Matches(delay)) publishedMotionFirst=incidents.motionFirst.Get();
@@ -635,8 +638,10 @@ void PassiveDisplayObserver::SetPreviewSuspended(bool suspended) noexcept {
 }
 // UI only. This mutex protects a short snapshot copy and never touches
 // the render producer. The cutoff makes delayed pre-reset events harmless.
-DisplayCountersV2 PassiveDisplayObserver::Snapshot(bool reset, PresentationHeadroomV5* headroom) const {
+DisplayCountersV2 PassiveDisplayObserver::Snapshot(bool reset, PresentationHeadroomV5* headroom,
+    DisplayCadenceV1* cadence) const {
     if (headroom) *headroom = {};
+    if (cadence) *cadence = {};
     if (!state) return {};
     if (reset) state->meter.RequestReset(ObserverQpc());
     const auto floor = state->meter.Cutoff();
@@ -654,6 +659,10 @@ DisplayCountersV2 PassiveDisplayObserver::Snapshot(bool reset, PresentationHeadr
         // Mark stale asynchronously without retiring pending submissions.
         if (age < 0 || age > 3 * hz.QuadPart) result.fresh = false;
         else if (headroom) *headroom = state->publishedHeadroom;
+    }
+    if (cadence && state->publication.cutoff == floor) {
+        *cadence = state->publishedCadence;
+        if (!result.fresh) cadence->ClearCurrent();
     }
     return result;
 }

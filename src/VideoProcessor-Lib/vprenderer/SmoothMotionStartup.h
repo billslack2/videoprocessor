@@ -70,10 +70,7 @@ public:
         unsigned buffered=2;
     };
     static bool Rates(double input, double output) {
-        using PresentationConfig::MatchedSourceRate;
-        // Windows reports 59.951 on the desktop used for the 59.94 trial.
-        return (MatchedSourceRate(24000./1001,input) || MatchedSourceRate(24.,input)) &&
-               (MatchedSourceRate(60000./1001,output) || MatchedSourceRate(60.,output));
+        return PresentationConfig::FilmTo60(input, output);
     }
     static double History(int64_t incoming,int64_t selected,int64_t ticks) {
         return ticks>0 && selected>=0 && incoming>selected ?

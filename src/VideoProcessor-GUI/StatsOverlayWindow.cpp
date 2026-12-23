@@ -566,6 +566,27 @@ const wchar_t* StatsData::ObservedPresentName() const
     return PresentModeName(observedPresentMode);
 }
 
+CString StatsData::CadenceText() const
+{
+    if (headroom.smoothMotion) return L"Smooth Motion";
+    if (!hasPlaybackCounters) return {};
+    if (PresentationConfig::MatchedCaptureRate(refreshRate, displayRefreshRate)) return L"1:1";
+    if (!PresentationConfig::FilmTo60(refreshRate, displayRefreshRate)) return {};
+
+    // The rates predict the pattern. Only consecutive screen timestamps
+    // establish extra refreshes. Never treat a missing observer as a zero.
+    if (playbackPhase != OsdPlaybackSession::Phase::Counting)
+        return L"3:2 expected   Measuring...";
+    const auto& film = filmCadence;
+    if (!displayCounters.fresh || displayCounters.error || !film.eligible || !film.intervals ||
+        !PresentationConfig::MatchedSourceRate(film.sourceHz, refreshRate) ||
+        !PresentationConfig::MatchedSourceRate(film.displayHz, displayRefreshRate))
+        return L"3:2 expected   Extra refreshes N/A";
+    CString text;
+    text.Format(L"3:2 expected   %llu extra refresh%s", film.extraRefreshes, film.extraRefreshes == 1 ? L"" : L"es");
+    return text;
+}
+
 const wchar_t* StatsData::PresentModeName(uint32_t mode)
 {
     switch (mode) {
@@ -935,7 +956,12 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
                 ApproximateInterval(1.0/std::abs(interval)).GetString());
         else if (cadence.Find(L"Drop")==0 || cadence.Find(L"Repeat")==0)
             cadence=L"Est. " + cadence;
-        add(L"Frame interval:", cadence, false);
+        const auto pattern = stats.CadenceText();
+        if (!pattern.IsEmpty()) add(L"Cadence:", pattern, false);
+        // At 24 -> 60 the rate difference describes intentional conversion.
+        // "Repeat every <1s" would imply an impending clock correction.
+        if (pattern.IsEmpty() || !PresentationConfig::FilmTo60(stats.refreshRate, stats.displayRefreshRate))
+            add(L"Frame interval:", cadence, false);
         add(L"Correction:", correction, false);
     }
     else

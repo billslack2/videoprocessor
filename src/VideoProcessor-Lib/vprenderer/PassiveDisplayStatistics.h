@@ -115,6 +115,7 @@ struct OutputIntent
     uint64_t motionInput = 0;
     double motionSourceHz = 0;
     bool firstMotionDraw = false;
+    double cadenceHz = 0; // input rate for source-paced, non-temporal output
 };
 
 struct ClockRejection
@@ -421,6 +422,8 @@ class Meter
     uint32_t mode = 0;
     int64_t screen = 0, latestMatched = 0, flipChange = 0;
     DisplayCountersV2 totals{};
+    DisplayCadenceV1 cadence{};
+    bool cadenceAnchor = false;
     DisplayDelay delay{};
     ScanoutProgress progress{};
     FlipHistory flipHistory;
@@ -442,6 +445,8 @@ class Meter
     int64_t candidate = 0;
     unsigned cleanIntervals = 0;
     void Boundary() {
+        cadenceAnchor = false;
+        cadence.ClearCurrent();
         checking=justRecovered=false;
         screen = flipChange = candidate = 0;
         cleanIntervals = 0;
@@ -676,6 +681,18 @@ class Meter
         return first*second<0 && std::abs(second)<=0.09 && std::abs(first+second)<=0.02;
     }
 
+    // The compositor can also supply the final screen timestamp of a copy.
+    // Require the same identified output at both ends. Submission times and
+    // queue delays cannot distinguish a long scanout from a late callback.
+    static bool FilmPicture(const OutputIntent& i, const Event& e)
+    {
+        return !i.perRefresh && !i.repeat && !i.plannedRepeat && !i.timing.plannedDrop &&
+            i.source && i.generation && i.screenSourceId != UINT32_MAX &&
+            i.screenSourceId == e.screenSourceId &&
+            (e.mode == 1 || e.mode == 3 || e.mode == 4 || e.mode == 8 || ComposedCopy(e.mode)) &&
+            PresentationConfig::FilmTo60(i.cadenceHz, i.hz);
+    }
+
     enum class Span { Ordinary, Middle, End };
     void Observe(const OutputIntent& i, const Event& e, int64_t frequency, Span span=Span::Ordinary)
     {
@@ -687,6 +704,8 @@ class Meter
         if (!totals.firstPresent) totals.firstPresent = e.start;
         totals.lastPresent = e.start;
         if (e.disposition == 2) {
+            cadenceAnchor = false;
+            cadence.ClearCurrent();
             delay = {};
             flipChange = 0;
             headroom.Clear();
@@ -711,6 +730,18 @@ class Meter
             // The measured rate can move slightly between publications.
             PresentationConfig::MatchedSourceRate(previous.hz, i.hz) &&
             frequency > 0 && at - screen <= frequency / 4;
+        // Preserve the single-refresh observer's gap semantics. Derive the
+        // independent film span before Gap() invalidates its previous screen.
+        const bool film = FilmPicture(i, e);
+        unsigned filmCycles = 0;
+        if (film && cadenceAnchor && sameStream && mode == e.mode &&
+            i.source == previous.source + 1 &&
+            PresentationConfig::MatchedSourceRate(previous.cadenceHz, i.cadenceHz)) {
+            const double periods = (at - screen) * i.hz / frequency;
+            const double nearest = std::round(periods);
+            if (nearest >= 1 && std::abs(periods - nearest) <= 0.04)
+                filmCycles = static_cast<unsigned>(nearest);
+        }
         const bool continuous = sameStream && i.perRefresh && previous.perRefresh;
         // Per-draw work remains measurable for 24p in a 60 Hz desktop window.
         // It supplies no evidence about flip transitions or held refreshes.
@@ -808,6 +839,18 @@ class Meter
         else flipHistory={};
         delay = next;
         if (delay.screen) delay.flipChange = flipChange;
+        cadenceAnchor = film;
+        if (film) {
+            cadence.sourceHz = i.cadenceHz;
+            cadence.displayHz = i.hz;
+            cadence.eligible = filmCycles != 0;
+            if (filmCycles) {
+                ++cadence.intervals;
+                // The 2/3 phase is unknown and may slip with clock offset.
+                // Only the portion past three refreshes is provably extra.
+                if (filmCycles > 3) cadence.extraRefreshes += filmCycles - 3;
+            }
+        } else cadence.ClearCurrent();
         previous = i;
         screen = at;
         mode = e.mode;
@@ -828,6 +871,7 @@ class Meter
         latestMatched = 0;
         totals = {};
         totals.cutoff = floor;
+        cadence = {};
         progress = {};
         flipHistory={};
         Boundary();
@@ -855,6 +899,7 @@ public:
         result.hasPlannedRepeats = true;
         return result;
     }
+    DisplayCadenceV1 Cadence() const { return cadence; }
     PresentationHeadroomV5 Headroom() const { return headroom.Snapshot(); }
     double LastDisplayWaitMs() const { return headroom.LastDisplayWaitMs(); }
     DisplayDelay LatestDelay() const { return checking ? DisplayDelay{} : delay; }

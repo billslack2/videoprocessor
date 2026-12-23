@@ -196,10 +196,19 @@ VideoProcessorGetDisplayCountersV8(const IVideoRenderer* renderer, DisplayCounte
         static_cast<const LibplaceboVideoRenderer*>(renderer)->GetDisplayCounters(*counts, reset, liveStart, headroom);
 }
 
+extern "C" __declspec(dllexport) bool __cdecl
+VideoProcessorGetDisplayCountersV9(const IVideoRenderer* renderer, DisplayCountersV2* counts, bool reset,
+    bool liveStart, PresentationHeadroomV5* headroom, DisplayCadenceV1* cadence)
+{
+    return renderer && counts &&
+        static_cast<const LibplaceboVideoRenderer*>(renderer)->GetDisplayCounters(*counts, reset, liveStart, headroom, cadence);
+}
+
 static_assert(std::is_same_v<decltype(&VideoProcessorGetDisplayCountersV5), GetDisplayCountersV5Fn>);
 static_assert(std::is_same_v<decltype(&VideoProcessorGetDisplayCountersV6), GetDisplayCountersV6Fn>);
 static_assert(std::is_same_v<decltype(&VideoProcessorGetDisplayCountersV7), GetDisplayCountersV7Fn>);
 static_assert(std::is_same_v<decltype(&VideoProcessorGetDisplayCountersV8), GetDisplayCountersV8Fn>);
+static_assert(std::is_same_v<decltype(&VideoProcessorGetDisplayCountersV9), GetDisplayCountersV9Fn>);
 
 // Every renderer this plugin creates is a LibplaceboVideoRenderer.
 extern "C" __declspec(dllexport) bool __cdecl

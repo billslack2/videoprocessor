@@ -23904,7 +23904,8 @@ releaseDriftBaseRetention =
             matchedCapture ? startupReserve : 0,
             matchedCapture && !record.temporalActive, timing,
             osdMix ? record.sourceSequence : 0, osdMix ? sourceHz : 0,
-            osdMix && outputKind == SourceRepeatKind::NewSource});
+            osdMix && outputKind == SourceRepeatKind::NewSource,
+            !record.temporalActive && !perRefresh ? observerSourceHz : 0.0});
         {
             // FinishPacing can move ReadyAt past the actual waitable wake.
             // Only an unmodified, successful wait can supply phase.
@@ -26421,10 +26422,14 @@ bool LibplaceboVideoRenderer::GetPlaybackCounters(PlaybackCountersV1& counts) co
     return true;
 }
 
-bool LibplaceboVideoRenderer::GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart, PresentationHeadroomV5* headroom) const
+bool LibplaceboVideoRenderer::GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart,
+    PresentationHeadroomV5* headroom, DisplayCadenceV1* cadence) const
 {
     if (!m_impl) return false;
-    counts = m_impl->displayObserver.Snapshot(reset, headroom);
+    // A cadence-only caller still needs the mode of this exact publication.
+    PresentationHeadroomV5 modeSample{};
+    if (cadence && !headroom) headroom = &modeSample;
+    counts = m_impl->displayObserver.Snapshot(reset, headroom, cadence);
     if (headroom) {
         // The observer publishes asynchronously. Never relabel an old window
         // with a new mode while waiting for the first matching display event.
@@ -26432,6 +26437,7 @@ bool LibplaceboVideoRenderer::GetDisplayCounters(DisplayCountersV2& counts, bool
         if (active != headroom->smoothMotion) {
             *headroom = {};
             headroom->smoothMotion = active;
+            if (cadence) cadence->ClearCurrent();
         }
     }
     if (reset) {

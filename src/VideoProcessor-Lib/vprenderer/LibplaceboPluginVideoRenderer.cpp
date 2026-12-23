@@ -49,6 +49,7 @@ namespace
 		GetDisplayCountersV6Fn getDisplayCountersV6 = nullptr;
 		GetDisplayCountersV7Fn getDisplayCountersV7 = nullptr;
 		GetDisplayCountersV8Fn getDisplayCountersV8 = nullptr;
+		GetDisplayCountersV9Fn getDisplayCountersV9 = nullptr;
 		VideoProcessorLibplaceboGetHdrStatusFn getHdrStatus = nullptr; // optional
 	};
 
@@ -190,6 +191,8 @@ namespace
 			GetProcAddress(result.module, VP_DISPLAY_COUNTERS_V7_EXPORT));
 		result.getDisplayCountersV8 = reinterpret_cast<GetDisplayCountersV8Fn>(
 			GetProcAddress(result.module, VP_DISPLAY_COUNTERS_V8_EXPORT));
+		result.getDisplayCountersV9 = reinterpret_cast<GetDisplayCountersV9Fn>(
+			GetProcAddress(result.module, VP_DISPLAY_COUNTERS_V9_EXPORT));
 		result.getHdrStatus = reinterpret_cast<VideoProcessorLibplaceboGetHdrStatusFn>(
 			GetProcAddress(result.module, VP_LIBPLACEBO_HDR_STATUS_EXPORT));
 
@@ -304,6 +307,7 @@ LibplaceboPluginVideoRenderer::LibplaceboPluginVideoRenderer(
 	m_getDisplayCountersV6 = plugin.getDisplayCountersV6;
 	m_getDisplayCountersV7 = plugin.getDisplayCountersV7;
 	m_getDisplayCountersV8 = plugin.getDisplayCountersV8;
+	m_getDisplayCountersV9 = plugin.getDisplayCountersV9;
 	m_getHdrStatus = plugin.getHdrStatus;
     activeDiagnosticProducers.fetch_add(1, std::memory_order_relaxed);
     AnalysisDiagnosticTrace::Instance().SetProducerAvailable(true,true);
@@ -726,10 +730,14 @@ bool LibplaceboPluginVideoRenderer::GetObservedVideoDelay(ObservedVideoDelayV1& 
 	return m_getObservedDelay && m_getObservedDelay(m_renderer, &delay);
 }
 
-bool LibplaceboPluginVideoRenderer::GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart, PresentationHeadroomV5* headroom) const
+bool LibplaceboPluginVideoRenderer::GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart,
+    PresentationHeadroomV5* headroom, DisplayCadenceV1* cadence) const
 {
     counts = {};
     if (headroom) *headroom = {};
+    if (cadence) *cadence = {};
+    if (m_getDisplayCountersV9)
+        return m_getDisplayCountersV9(m_renderer, &counts, reset, liveStart, headroom, cadence);
     if (m_getDisplayCountersV8)
         return m_getDisplayCountersV8(m_renderer, &counts, reset, liveStart, headroom);
     // Older DLLs write only their base subobject. Keep the extra fields cleared.
