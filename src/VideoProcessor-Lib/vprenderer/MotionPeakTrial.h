@@ -55,7 +55,8 @@ public:
     void Reset(pl_renderer rr) {
         CancelPending(rr);
         valid=false;
-        lastOffered=0;
+        lastOffered=lastCommitted=0;
+        draw={};
     }
     void Observe(const Context& ctx,const pl_frame& src,const pl_frame& dst,bool eligible) {
         valid=false;
@@ -78,7 +79,7 @@ public:
     pl_rect2df Crop() const { return crop; }
     void Begin(pl_renderer rr,const pl_frame& source,const pl_render_params& rendering,
                uint64_t sequence,uint64_t signature) {
-        if (!signature || signature==lastOffered || !pl_color_space_is_hdr(&source.color) ||
+        if (!signature || signature<=lastCommitted || signature==lastOffered || !pl_color_space_is_hdr(&source.color) ||
             source.acquire || source.release || source.user_data) return;
         lastOffered=signature;
         auto frame=source;
@@ -96,7 +97,9 @@ public:
                      const pl_render_params& processing,uint64_t sequence,uint64_t signature) {
         if (!directPrepare || !directFinish || !signature || signature==lastOffered || !format ||
             !pl_color_space_is_hdr(&source.color) || source.acquire || source.release ||
-            source.num_overlays || source.lut || source.icc || source.user_data) return;
+            source.num_overlays || source.lut || source.icc || source.user_data ||
+            source.profile.data || source.enhancement_layer || source.film_grain.type ||
+            source.prev || source.next || source.field || pl_renderer_get_errors(rr).errors) return;
         auto input=source;
         input.crop=crop;input.rotation=rotation;
         auto dest=layout;
@@ -114,6 +117,12 @@ public:
         direct=true;
         draw.issued=directPrepare(rr,&input,&dest,&processing,signature)==1;
         if (draw.issued) ticket=signature;
+        else {
+            // The direct API predates speculative error rollback. Only enter
+            // it with a clean renderer, and clear only errors from this call.
+            const auto failed=pl_renderer_get_errors(rr);
+            if (failed.errors) pl_renderer_reset_errors(rr,&failed);
+        }
     }
     int FinishDirect(pl_renderer rr,const pl_frame& input,const pl_frame& output,
                      const pl_render_params& params,uint64_t signature) {
@@ -128,12 +137,13 @@ public:
         Counters after{};
         report(rr,&after);
         draw.used=after.used!=before.used;
+        if (draw.used) lastCommitted=ticket;
         CancelPending(rr);
     }
 private:
     Context context{};
     Counters before{};
-    uint64_t ticket=0,lastOffered=0;
+    uint64_t ticket=0,lastOffered=0,lastCommitted=0;
     bool valid=false;
     pl_frame layout{};
     pl_tex_t descriptor{},surface{};

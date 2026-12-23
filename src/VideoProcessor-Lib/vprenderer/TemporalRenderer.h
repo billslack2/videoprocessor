@@ -1135,7 +1135,12 @@ public:
         rendering.frame_mixer=mixer;
         rendering.deband_params=nullptr;
         rendering.info_callback=nullptr;rendering.info_priv=nullptr;
-        motionPeak.Begin(sourceRenderer,candidate->frame,rendering,candidate->sequence,candidate->signature);
+        // After a cue change, this floor may have been excluded as a
+        // neighbor on the previous draw. Offer it before the next packet:
+        // the first real cache miss must advance the peak history first.
+        motionPeak.Begin(sourceRenderer,floor->frame,rendering,floor->sequence,floor->signature);
+        if (!motionPeak.draw.issued && candidate!=floor)
+            motionPeak.Begin(sourceRenderer,candidate->frame,rendering,candidate->sequence,candidate->signature);
     }
     double NextScheduledPts() const { return nextOutput; }
     void CancelMotionPeak() { motionPeak.CancelPending(sourceRenderer); }

@@ -5328,6 +5328,7 @@ struct LibplaceboVideoRenderer::Impl
         return GetEnvironmentVariableA("VP_HDR_READBACK_TRACE",flag,sizeof(flag))==1 &&
             flag[0]=='1' ? 12000u : 0u;
     }();
+    unsigned drawTraceRemaining=hdrTraceRemaining;
     EarlyHdrReadback::Context HdrContext(uint64_t generation) const {
         return {generation,displayCadenceOutputEpoch,pictureProcessingEpoch,
             startupReadinessRevision.load(std::memory_order_acquire),renderViewportRequestSerial};
@@ -23130,13 +23131,14 @@ releaseDriftBaseRetention =
             const double cpuMs=CpuStamp::Sum(workCpuEnd.Since(workCpuStart),
                 repeatedTemporalOutput?0.0:preRenderTimings.activeAndLockCpuMs);
             const bool reusedOutput=repeatedTemporalOutput || cadenceRepeat;
-            if (hdrTraceRemaining) {
+            if (drawTraceRemaining) {
+                --drawTraceRemaining;
                 const auto& peak=temporalRenderer.motionPeak.draw;
-                DebugLog::Log("VP SM HDR draw: input=%llu selected=%llu output=%llu active_ms=%.6f reuse=%d source_ms=%.6f display_ms=%.6f prep_ms=%.6f map_ms=%.6f lead_ms=%.6f issued=%d used=%d packet=%llu",
+                DebugLog::Log("VP SM HDR draw: input=%llu selected=%llu output=%llu active_ms=%.6f reuse=%d source_ms=%.6f display_ms=%.6f prep_ms=%.6f map_ms=%.6f lead_ms=%.6f issued=%d used=%d packet=%llu total_active_ms=%.6f",
                     sourceSequence,record.selectedSourceSequence,renderLoadSubmissionSerial,
                     activeSubmissionMs-motionPrepMs,int(reusedOutput),captureRateHz>0?1000./captureRateHz:0.,
                     sample.expectedDisplayHz>0?1000./sample.expectedDisplayHz:0.,
-                    motionPrepMs,earlyHdr.lastMapMs,peak.lead,int(peak.issued),int(peak.used),peak.packet);
+                    motionPrepMs,earlyHdr.lastMapMs,peak.lead,int(peak.issued),int(peak.used),peak.packet,activeSubmissionMs);
             }
             processingPerformance.RecordDraw(processingContext,correlationNow,reusedOutput,activeSubmissionMs,cpuMs);
             if(!reusedOutput) {

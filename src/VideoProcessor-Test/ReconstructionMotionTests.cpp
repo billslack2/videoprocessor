@@ -342,6 +342,47 @@ TEST_CLASS(ReconstructionMotionTests) { public:
             Assert::IsTrue(g->temporal.ProcessingSnapshot().completeOutputRenders>=draws);
         }
     }
+    TEST_METHOD(UhdLinearPeakPreservesUncomposedSourceBlendAndRejectsChangedRoi) {
+        auto run=[](bool early) {
+            auto g=std::make_unique<ReconstructionMotionGpu>();
+            g->settings.mixer="linear";
+            auto& stage=g->temporal.motionPeak;
+            const auto mod=GetModuleHandleW(L"libplacebo-388.dll");
+            if (early) {
+                stage.directPrepare=reinterpret_cast<MotionPeakTrial::Direct>(GetProcAddress(mod,"pl_vp_peak_prepare_v1"));
+                stage.directFinish=reinterpret_cast<MotionPeakTrial::Direct>(GetProcAddress(mod,"pl_vp_peak_finish_v1"));
+                Assert::IsTrue(stage.directPrepare && stage.directFinish);
+            }
+            const MotionPeakTrial::Context ctx{2,1,g->processingEpoch,1,g->viewportEpoch};
+            std::vector<uint8_t> results;
+            for(uint64_t seq=2;seq<=5;++seq) {
+                NativeReconstructionPixels pixels(false,12,int(seq%3));
+                pl_tex_transfer_params upload{};upload.tex=g->inputTexture;upload.ptr=pixels.pixels.data();
+                Assert::IsTrue(pl_tex_upload(g->device->gpu,&upload));
+                g->temporal.Begin(g->settings,SourceHz,DisplayHz,false,0,2,seq,double(seq-2)/SourceHz,false,false);
+                Assert::IsTrue(g->temporal.Capture(g->device->gpu,g->input,seq));
+                g->mapped=g->input;
+                g->temporal.outputPts=seq==2?0.:(double(seq-3)+.4)/SourceHz;
+                if (seq>2 && early) {
+                    stage.draw={};
+                    g->temporal.PrepareMotionPeak(g->temporal.outputPts,ctx,g->Parameters());
+                    Assert::IsTrue(stage.draw.issued);
+                }
+                if (seq==4) g->peak.analysis_crop={0,0.125f,1,0.875f};
+                g->Draw();
+                Assert::IsTrue(g->Hdr().detectedValid);
+                Assert::IsTrue(stage.draw.used==(early && seq>2 && seq!=4));
+                const auto pos=results.size();
+                results.resize(pos+size_t(2000)*1125*4);
+                pl_tex_transfer_params read{};read.tex=g->outputTexture;read.ptr=results.data()+pos;
+                Assert::IsTrue(pl_tex_download(g->device->gpu,&read));
+                if (early) stage.Observe(ctx,g->mapped,g->output,true);
+            }
+            return results;
+        };
+        const auto ordinary=run(false);
+        Assert::IsTrue(ordinary==run(true),L"Starting peak work early must preserve exact blended output");
+    }
     TEST_METHOD(UhdLinearPeakUsesOnlyExactOwnedPacketAndRollsBackOnChange) {
         auto g=std::make_unique<ReconstructionMotionGpu>();
         g->settings.mixer="linear";
