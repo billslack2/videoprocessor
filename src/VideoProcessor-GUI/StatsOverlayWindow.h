@@ -159,12 +159,12 @@ struct StatsData : OsdCounters
     CString DriftRateText() const;
     CString lastDriftRate;
     bool briefClockGap=false;
-    PresentationHeadroomV4 headroom;
+    PresentationHeadroomV5 headroom;
     uint32_t observedPresentMode = 0;
     uint32_t lastObservedPresentMode = 0;
     CString lastObservedDrift, lastObservedCorrection;
     // A display-only copy of a completed five-second window. Keep the
-    // actual V7 headroom, display counters and playback decisions untouched.
+    // actual headroom, display counters and playback decisions untouched.
     static constexpr uint64_t ObservationHistoryMs = 15000;
     struct FrameHistory {
         uint64_t tick=0;

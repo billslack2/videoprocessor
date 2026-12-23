@@ -78,6 +78,15 @@ struct PresentationHeadroomV4 : PresentationHeadroomV3
     bool hasWorstRemaining = false;
 };
 
+// V8 keeps the original per-output measurements and adds work grouped by
+// incoming picture. Old hosts receive only their requested prefix.
+struct PresentationHeadroomV5 : PresentationHeadroomV4
+{
+    Frame sourceAverage{}, sourcePeak{};
+    uint32_t sourceSamples = 0;
+    bool smoothMotion = false;
+};
+
 // Optional observer export. No queue-derived or predicted delay values.
 struct ObservedVideoDelayV1
 {

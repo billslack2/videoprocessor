@@ -110,6 +110,11 @@ struct OutputIntent
     size_t startupReserve = 0; // only full or overfull, matched, source-driven film
     bool trackSources = false; // one progressive source per refresh only
     SubmissionTiming timing{};
+    // The selected movie picture can lag this input and change mid-batch.
+    // Only the renderer knows which draws came from the same input.
+    uint64_t motionInput = 0;
+    double motionSourceHz = 0;
+    bool firstMotionDraw = false;
 };
 
 struct ClockRejection
@@ -201,7 +206,19 @@ inline bool ComposedCopy(uint32_t mode)
 // use the previous display event as the expected refresh anchor.
 class HeadroomWindow
 {
-    struct Point { int64_t at; double submit, period, flip, sync, packetLag; };
+    struct Point {
+        int64_t at;
+        double submit, period, flip, sync, packetLag;
+        double sourceMs = 0, sourcePeriod = 0;
+    };
+    // One open batch, owned by the observer. A boundary clears partial input.
+    struct Batch {
+        uint64_t input = 0;
+        size_t index = 0;
+        double period = 0, work = 0, tail = 0;
+    } batch;
+    double motionHz = 0;
+    int64_t modeStart = 0;
     std::array<Point, 5120> points{}; // 10 s at the maximum supported 500 Hz
     size_t first = 0, count = 0;
     int64_t ticksPerSecond = 0;
@@ -212,6 +229,9 @@ class HeadroomWindow
 public:
     void Clear() {
         first = count = 0;
+        motionHz = 0;
+        modeStart = 0;
+        batch = {};
         for (auto& t : recent) t=0;
         lastWait=0;
     }
@@ -274,20 +294,50 @@ public:
             first = (first + 1) % points.size();
             --count;
         }
-        points[(first + count) % points.size()] = {at, submit, period, flip, lastWait, tail};
+        const double inputHz = i.motionInput && i.motionSourceHz >= 1 && i.motionSourceHz <= 500
+            ? i.motionSourceHz : 0;
+        // Split the five-second display window on activation, bypass or rate
+        // change without disturbing the legacy ten-second minima.
+        if (!modeStart || (motionHz > 0) != (inputHz > 0) ||
+            (inputHz && !PresentationConfig::MatchedSourceRate(motionHz, inputHz))) {
+            modeStart = at;
+            motionHz = inputHz;
+            batch = {};
+        }
+
+        const size_t index = (first + count) % points.size();
+        if (inputHz && !i.repeat) {
+            if (i.firstMotionDraw) {
+                // The next input closes a two- or three-draw batch (or any
+                // other ratio). Charge submission work once per draw. Earlier
+                // packet tails can overlap later draws; count only the last.
+                if (batch.input && i.motionInput > batch.input) {
+                    auto& start = points[batch.index];
+                    start.sourceMs = batch.work + batch.tail;
+                    start.sourcePeriod = batch.period;
+                }
+                batch = {i.motionInput, index, 1000.0 / inputHz};
+            }
+            if (batch.input == i.motionInput) {
+                batch.work += submit;
+                batch.tail = tail;
+            } else batch = {}; // joined mid-picture or missed the first draw
+        } else batch = {};
+        points[index] = {at, submit, period, flip, lastWait, tail};
         ++count;
     }
 
     // Snapshot only on observer publication, never on the render thread.
-    PresentationHeadroomV4 Snapshot() const
+    PresentationHeadroomV5 Snapshot() const
     {
-        PresentationHeadroomV4 result{};
+        PresentationHeadroomV5 result{};
+        result.smoothMotion = motionHz > 0;
         if (!count) return result;
         const auto newest = points[(first + count - 1) % points.size()].at;
-        const auto add = [&](PresentationHeadroomV2::Frame& average,
-                             PresentationHeadroomV2::Frame& peak, double used, double period) {
+        const auto add = [](PresentationHeadroomV2::Frame& average,
+                             PresentationHeadroomV2::Frame& peak, double used, double period, uint32_t samples) {
             const double percent = 100.0 * used / period;
-            if (!result.frameSamples || used > peak.usedMs)
+            if (!samples || used > peak.usedMs)
                 peak = {used, percent, period - used};
             average.usedMs += used;
             average.usedPercent += percent;
@@ -303,14 +353,18 @@ public:
                 if (!n || p.flip < result.flipMs) result.flipMs = p.flip;
                 ++result.samples;
             }
-            if ((newest - p.at) / ticksPerSecond >= 5) continue;
+            if (p.at < modeStart || (newest - p.at) / ticksPerSecond >= 5) continue;
+            if (result.smoothMotion && p.sourcePeriod > 0) {
+                add(result.sourceAverage, result.sourcePeak, p.sourceMs, p.sourcePeriod, result.sourceSamples);
+                ++result.sourceSamples;
+            }
 
             // Keep cost, utilization and signed margin paired. Never combine
             // maxima from different submissions or add time queued for display.
-            add(result.average, result.peak, throughPacket, p.period);
+            add(result.average, result.peak, throughPacket, p.period, result.frameSamples);
             if (!result.frameSamples || remaining < result.worstRemainingMs)
                 result.worstRemainingMs = remaining;
-            add(result.submitAverage, result.submitPeak, p.submit, p.period);
+            add(result.submitAverage, result.submitPeak, p.submit, p.period, result.frameSamples);
             result.displayWaitAverageMs += p.sync;
             result.packetLagAverageMs += p.packetLag;
             ++result.frameSamples;
@@ -319,6 +373,11 @@ public:
             average->usedMs /= result.frameSamples;
             average->usedPercent /= result.frameSamples;
             average->remainingMs /= result.frameSamples;
+        }
+        if (result.sourceSamples) {
+            result.sourceAverage.usedMs /= result.sourceSamples;
+            result.sourceAverage.usedPercent /= result.sourceSamples;
+            result.sourceAverage.remainingMs /= result.sourceSamples;
         }
         result.displayWaitAverageMs /= result.frameSamples;
         result.packetLagAverageMs /= result.frameSamples;
@@ -796,7 +855,7 @@ public:
         result.hasPlannedRepeats = true;
         return result;
     }
-    PresentationHeadroomV4 Headroom() const { return headroom.Snapshot(); }
+    PresentationHeadroomV5 Headroom() const { return headroom.Snapshot(); }
     double LastDisplayWaitMs() const { return headroom.LastDisplayWaitMs(); }
     DisplayDelay LatestDelay() const { return checking ? DisplayDelay{} : delay; }
     const auto& RecoveredClock() const { return recovered; }

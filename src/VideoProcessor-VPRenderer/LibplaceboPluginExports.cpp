@@ -1,4 +1,5 @@
 #include <pch.h>
+#include <type_traits>
 
 #include <ConfigFile.h>
 #include "version.h"
@@ -152,37 +153,53 @@ VideoProcessorGetPlaybackCountersV1(const IVideoRenderer* renderer, PlaybackCoun
         static_cast<const LibplaceboVideoRenderer*>(renderer)->GetPlaybackCounters(*counts);
 }
 
+// Legacy callers allocate exactly their declared type. Copy only its base
+// subobject, and only after the full snapshot succeeded.
+template<class Headroom>
+static bool GetDisplayCountersPrefix(const IVideoRenderer* renderer, DisplayCountersV2* counts, bool reset,
+    bool liveStart, Headroom* headroom)
+{
+    PresentationHeadroomV5 sample{};
+    if (!renderer || !counts ||
+        !static_cast<const LibplaceboVideoRenderer*>(renderer)->GetDisplayCounters(
+            *counts, reset, liveStart, headroom ? &sample : nullptr)) return false;
+    if (headroom) *headroom = static_cast<const Headroom&>(sample);
+    return true;
+}
+
 extern "C" __declspec(dllexport) bool __cdecl
 VideoProcessorGetDisplayCountersV5(const IVideoRenderer* renderer, DisplayCountersV2* counts, bool reset,
     bool liveStart, PresentationHeadroomV2* headroom)
 {
-    PresentationHeadroomV4 sample{};
-    if (!renderer || !counts ||
-        !static_cast<const LibplaceboVideoRenderer*>(renderer)->GetDisplayCounters(
-            *counts, reset, liveStart, headroom ? &sample : nullptr)) return false;
-    if (headroom) *headroom = sample;
-    return true;
+    return GetDisplayCountersPrefix(renderer, counts, reset, liveStart, headroom);
 }
 
 extern "C" __declspec(dllexport) bool __cdecl
 VideoProcessorGetDisplayCountersV6(const IVideoRenderer* renderer, DisplayCountersV2* counts, bool reset,
     bool liveStart, PresentationHeadroomV3* headroom)
 {
-    PresentationHeadroomV4 sample{};
-    if (!renderer || !counts ||
-        !static_cast<const LibplaceboVideoRenderer*>(renderer)->GetDisplayCounters(
-            *counts, reset, liveStart, headroom ? &sample : nullptr)) return false;
-    if (headroom) *headroom = sample;
-    return true;
+    return GetDisplayCountersPrefix(renderer, counts, reset, liveStart, headroom);
 }
 
 extern "C" __declspec(dllexport) bool __cdecl
 VideoProcessorGetDisplayCountersV7(const IVideoRenderer* renderer, DisplayCountersV2* counts, bool reset,
     bool liveStart, PresentationHeadroomV4* headroom)
 {
+    return GetDisplayCountersPrefix(renderer, counts, reset, liveStart, headroom);
+}
+
+extern "C" __declspec(dllexport) bool __cdecl
+VideoProcessorGetDisplayCountersV8(const IVideoRenderer* renderer, DisplayCountersV2* counts, bool reset,
+    bool liveStart, PresentationHeadroomV5* headroom)
+{
     return renderer && counts &&
         static_cast<const LibplaceboVideoRenderer*>(renderer)->GetDisplayCounters(*counts, reset, liveStart, headroom);
 }
+
+static_assert(std::is_same_v<decltype(&VideoProcessorGetDisplayCountersV5), GetDisplayCountersV5Fn>);
+static_assert(std::is_same_v<decltype(&VideoProcessorGetDisplayCountersV6), GetDisplayCountersV6Fn>);
+static_assert(std::is_same_v<decltype(&VideoProcessorGetDisplayCountersV7), GetDisplayCountersV7Fn>);
+static_assert(std::is_same_v<decltype(&VideoProcessorGetDisplayCountersV8), GetDisplayCountersV8Fn>);
 
 // Every renderer this plugin creates is a LibplaceboVideoRenderer.
 extern "C" __declspec(dllexport) bool __cdecl

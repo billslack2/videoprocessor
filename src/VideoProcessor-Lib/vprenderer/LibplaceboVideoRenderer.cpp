@@ -4890,6 +4890,7 @@ struct LibplaceboVideoRenderer::Impl
     // reset changes only the host's baseline, never these or the log windows.
     std::atomic<uint64_t> longSubmissions{0}, twoRefresh{0}, repeatPresents{0};
     PassiveDisplayObserver displayObserver;
+    std::atomic<bool> osdMotionActive{false};
     std::atomic<int64_t> liveStartCutoff{0}; // UI publishes once per completed live warm-up
     // Owned by the source queue, including while the timer releases its lock.
     RefillPhase::Clock refillClock{};
@@ -23851,6 +23852,8 @@ releaseDriftBaseRetention =
         if (adjustment.direction<0 && adjustment.state==SceneAdjustment::Checking)
             timing.plannedDrop=adjustment.source;
 #endif
+        const bool osdMix = record.temporalActive && temporalRenderer.Mixing();
+        osdMotionActive.store(osdMix, std::memory_order_relaxed);
         displayObserver.Submit({reinterpret_cast<uintptr_t>(chain), GetCurrentThreadId(),
             record.generation, displayCadenceOutputEpoch, record.presentationEpoch,
             record.submitQpc, record.swapEndQpc, hz, outputKind == SourceRepeatKind::CadenceRepeat,
@@ -23864,7 +23867,9 @@ releaseDriftBaseRetention =
             settledReserve || startupReserve ? record.dequeueQpc : 0,
             screenSourceId, !SwapchainOutputProbe::HasTargetStatistics(statisticsScope),
             matchedCapture ? startupReserve : 0,
-            matchedCapture && !record.temporalActive, timing});
+            matchedCapture && !record.temporalActive, timing,
+            osdMix ? record.sourceSequence : 0, osdMix ? sourceHz : 0,
+            osdMix && outputKind == SourceRepeatKind::NewSource});
         {
             // FinishPacing can move ReadyAt past the actual waitable wake.
             // Only an unmodified, successful wait can supply phase.
@@ -26381,10 +26386,19 @@ bool LibplaceboVideoRenderer::GetPlaybackCounters(PlaybackCountersV1& counts) co
     return true;
 }
 
-bool LibplaceboVideoRenderer::GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart, PresentationHeadroomV4* headroom) const
+bool LibplaceboVideoRenderer::GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart, PresentationHeadroomV5* headroom) const
 {
     if (!m_impl) return false;
     counts = m_impl->displayObserver.Snapshot(reset, headroom);
+    if (headroom) {
+        // The observer publishes asynchronously. Never relabel an old window
+        // with a new mode while waiting for the first matching display event.
+        const bool active = m_impl->osdMotionActive.load(std::memory_order_relaxed);
+        if (active != headroom->smoothMotion) {
+            *headroom = {};
+            headroom->smoothMotion = active;
+        }
+    }
     if (reset) {
         m_impl->liveStartCutoff.store(liveStart ? counts.cutoff : 0, std::memory_order_release);
         if (m_impl->trialMotionStartup) {

@@ -6,6 +6,7 @@
 #include <vprenderer/StatsOverlayFrames.h>
 #include <thread>
 #include <numeric>
+#include <memory>
 #include <vprenderer/DisplayQueueWait.h>
 #include <vprenderer/PassiveDisplayStatistics.h>
 #include <vprenderer/DisplayIncidentHistory.h>
@@ -1232,6 +1233,96 @@ public:
         s.displayCounters.cutoff=0;
         s.UpdateFrameHistory(saved,20000,0);
         Assert::IsTrue(!saved.present && s.frameHistoryText.IsEmpty());
+    }
+
+    TEST_METHOD(SmoothMotionCostsUseCompleteInputsAndIndividualOutputs)
+    {
+        auto w=std::make_unique<PassiveDisplayStatistics::HeadroomWindow>();
+        int64_t clock=100000;
+        const auto push=[&](uint64_t input, bool first, double work, int tail, double hz=24.0) {
+            clock+=16667;
+            auto i=Frame(clock-9000);
+            i.hz=60; i.slotWorkMs=work; i.drawWorkMs=work;
+            i.motionInput=input; i.motionSourceHz=hz; i.firstMotionDraw=first;
+            // Selected picture and input packet are deliberately different.
+            i.source=uint64_t(clock);
+            auto e=Present(i.start,clock); e.mode=3; e.packetEnd=i.end+tail;
+            w->Record(i,e,clock-16667,1000000);
+        };
+        push(10,false,1,0); // observer joined mid-picture
+        push(11,true,12,2000);
+        push(11,false,1,1000);
+        Assert::IsTrue(w->Snapshot().smoothMotion && !w->Snapshot().sourceSamples);
+        push(12,true,17,1000);
+        push(12,false,1,2000);
+        push(12,false,1,1000);
+        push(13,true,2,0);
+        const auto h=w->Snapshot();
+        Assert::IsTrue(h.sourceSamples==2 && h.frameSamples==7);
+        // The two input batches cost 14 and 20. Overlapping packet tails
+        // must not be added again to the input's work.
+        Assert::AreEqual(17.0,h.sourceAverage.usedMs,0.00001);
+        Assert::AreEqual(40.8,h.sourceAverage.usedPercent,0.00001);
+        Assert::AreEqual(20.0,h.sourcePeak.usedMs,0.00001);
+        Assert::AreEqual(48.0,h.sourcePeak.usedPercent,0.00001);
+        Assert::AreEqual(42.0/7,h.average.usedMs,0.00001);
+        Assert::AreEqual(18.0,h.peak.usedMs,0.00001);
+        Assert::AreEqual(108.0,h.peak.usedPercent,0.00001);
+        push(14,true,4,0,25);
+        Assert::IsTrue(!w->Snapshot().sourceSamples && w->Snapshot().frameSamples==1);
+        push(15,true,5,0,25);
+        Assert::AreEqual(10.0,w->Snapshot().sourcePeak.usedPercent,0.00001);
+        push(0,false,3,0,0);
+        Assert::IsTrue(!w->Snapshot().smoothMotion && w->Snapshot().frameSamples==1);
+        Assert::IsTrue(w->Snapshot().samples==10 && !w->Snapshot().sourceSamples);
+        push(16,true,9,0);
+        Assert::IsTrue(!w->Snapshot().sourceSamples && w->Snapshot().frameSamples==1);
+        w->Clear();
+        push(16,false,1,0);
+        push(17,true,13,0);
+        Assert::IsTrue(!w->Snapshot().sourceSamples);
+        for (int j=18;j<=319;++j) push(j,true,1,0);
+        const auto rolling=w->Snapshot();
+        Assert::IsTrue(rolling.frameSamples==300 && rolling.sourceSamples==299);
+        Assert::AreEqual(1.0,rolling.sourcePeak.usedMs,0.00001);
+    }
+
+    TEST_METHOD(SmoothMotionShowsTwoIndependentRowsOnlyWhileMixing)
+    {
+        auto s=Example(true);
+        Graphics g;
+        const auto rows=[&] { return StatsOverlayLayout::Arrange(g.dc,StatsOverlayWindow::BuildStatsRows(s)); };
+        s.displayCounters.fresh=true;
+        s.headroom.smoothMotion=true;
+        s.headroom.frameSamples=300;
+        s.headroom.average={8.59,51.5,8.09};
+        s.headroom.peak={18.69,112.04,-2.01};
+        s.frameHistoryText=L"stale";
+        Assert::IsTrue(Find(rows(),L"Source (5s):").value==L"---");
+        s.headroom.sourceSamples=119;
+        s.headroom.sourceAverage={14.5,34.8,27.17};
+        s.headroom.sourcePeak={23.5,56.4,18.17};
+        for (bool windowed : {false,true}) {
+            if (windowed) s.surfaceMode=L"Windowed / LG HDR QHD";
+            const auto list=rows();
+            for (const auto& row:list) Assert::IsFalse(row.label==L"Frame (5s):");
+            const auto& source=Find(list,L"Source (5s):");
+            const auto& output=Find(list,L"Output (5s):");
+            Assert::IsTrue(source.value==L"avg 14.50 ms (35%)   max 23.50 ms (56%)" && !source.wrap);
+            Assert::IsTrue(output.value==L"avg 8.59 ms (52%)   max 18.69 ms (112%)" && !output.wrap);
+            VerifyNative(s);
+        }
+        StatsData::FrameHistory saved{1,2,3,60,9,20};
+        s.displayCounters.cutoff=3;
+        s.UpdateFrameHistory(saved,1000,60);
+        Assert::IsTrue(!saved.present && s.frameHistoryText.IsEmpty());
+        s.displayCounters.fresh=false;
+        Assert::IsTrue(Find(rows(),L"Output (5s):").value==L"---" && Find(rows(),L"Source (5s):").value==L"---");
+        s.playbackPhase=OsdPlaybackSession::Phase::WarmingUp;
+        Assert::IsTrue(Find(rows(),L"Output (5s):").value==L"warming..." && Find(rows(),L"Source (5s):").value==L"warming...");
+        s.headroom={};
+        for (const auto& r:rows()) Assert::IsFalse(r.label==L"Source (5s):" || r.label==L"Output (5s):");
+        Assert::IsTrue(Find(rows(),L"Frame (5s):").value==L"warming...");
     }
 
     TEST_METHOD(FrameKeepsFiveSecondCompletionAndMaxWithoutSubmitOrHeadroomRows)

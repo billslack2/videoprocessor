@@ -596,7 +596,8 @@ static CString ApproximateInterval(double seconds)
 void StatsData::UpdateFrameHistory(FrameHistory& saved, uint64_t now, double hz)
 {
     frameHistoryText.Empty();
-    if (playbackPhase != OsdPlaybackSession::Phase::Counting || !displayCounters.cutoff) {
+    // A saved single-rate window cannot describe a mixed stream or vice versa.
+    if (headroom.smoothMotion || playbackPhase != OsdPlaybackSession::Phase::Counting || !displayCounters.cutoff) {
         saved = {};
         return;
     }
@@ -907,13 +908,19 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
 
         const auto& h = stats.headroom;
         const bool counting = stats.playbackPhase == OsdPlaybackSession::Phase::Counting;
-        CString frame(counting ? L"---" : L"warming...");
-        if (counting && !stats.frameHistoryText.IsEmpty())
-            frame = stats.frameHistoryText;
-        else if (counting && stats.displayCounters.fresh && !stats.displayCounters.error && h.frameSamples)
-            frame = format(L"avg %.2f ms (%.0f%%)   max %.2f ms (%.0f%%)",
-                h.average.usedMs, h.average.usedPercent, h.peak.usedMs, h.peak.usedPercent);
-        add(L"Frame (5s):", frame, false);
+        const auto cost = [&](const auto& avg, const auto& peak, uint32_t samples) -> CString {
+            if (!counting) return L"warming...";
+            if (!stats.displayCounters.fresh || stats.displayCounters.error || !samples) return L"---";
+            return format(L"avg %.2f ms (%.0f%%)   max %.2f ms (%.0f%%)",
+                avg.usedMs, avg.usedPercent, peak.usedMs, peak.usedPercent);
+        };
+        if (h.smoothMotion) {
+            add(L"Source (5s):", cost(h.sourceAverage, h.sourcePeak, h.sourceSamples), false);
+            add(L"Output (5s):", cost(h.average, h.peak, h.frameSamples), false);
+        } else {
+            add(L"Frame (5s):", counting && !stats.frameHistoryText.IsEmpty()
+                ? stats.frameHistoryText : cost(h.average, h.peak, h.frameSamples), false);
+        }
 
         CString drift, correction;
         stats.FormatClockRows(drift, correction);
