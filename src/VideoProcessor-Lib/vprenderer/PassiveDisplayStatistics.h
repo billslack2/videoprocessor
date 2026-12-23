@@ -110,6 +110,12 @@ struct OutputIntent
     size_t startupReserve = 0; // only full or overfull, matched, source-driven film
     bool trackSources = false; // one progressive source per refresh only
     SubmissionTiming timing{};
+    // The selected movie picture can lag this input and change mid-batch.
+    // Only the renderer knows which draws came from the same input.
+    uint64_t motionInput = 0;
+    double motionSourceHz = 0;
+    bool firstMotionDraw = false;
+    double cadenceHz = 0; // input rate for source-paced, non-temporal output
 };
 
 struct ClockRejection
@@ -201,7 +207,19 @@ inline bool ComposedCopy(uint32_t mode)
 // use the previous display event as the expected refresh anchor.
 class HeadroomWindow
 {
-    struct Point { int64_t at; double submit, period, flip, sync, packetLag; };
+    struct Point {
+        int64_t at;
+        double submit, period, flip, sync, packetLag;
+        double sourceMs = 0, sourcePeriod = 0;
+    };
+    // One open batch, owned by the observer. A boundary clears partial input.
+    struct Batch {
+        uint64_t input = 0;
+        size_t index = 0;
+        double period = 0, work = 0, tail = 0;
+    } batch;
+    double motionHz = 0;
+    int64_t modeStart = 0;
     std::array<Point, 5120> points{}; // 10 s at the maximum supported 500 Hz
     size_t first = 0, count = 0;
     int64_t ticksPerSecond = 0;
@@ -212,6 +230,9 @@ class HeadroomWindow
 public:
     void Clear() {
         first = count = 0;
+        motionHz = 0;
+        modeStart = 0;
+        batch = {};
         for (auto& t : recent) t=0;
         lastWait=0;
     }
@@ -274,20 +295,50 @@ public:
             first = (first + 1) % points.size();
             --count;
         }
-        points[(first + count) % points.size()] = {at, submit, period, flip, lastWait, tail};
+        const double inputHz = i.motionInput && i.motionSourceHz >= 1 && i.motionSourceHz <= 500
+            ? i.motionSourceHz : 0;
+        // Split the five-second display window on activation, bypass or rate
+        // change without disturbing the legacy ten-second minima.
+        if (!modeStart || (motionHz > 0) != (inputHz > 0) ||
+            (inputHz && !PresentationConfig::MatchedSourceRate(motionHz, inputHz))) {
+            modeStart = at;
+            motionHz = inputHz;
+            batch = {};
+        }
+
+        const size_t index = (first + count) % points.size();
+        if (inputHz && !i.repeat) {
+            if (i.firstMotionDraw) {
+                // The next input closes a two- or three-draw batch (or any
+                // other ratio). Charge submission work once per draw. Earlier
+                // packet tails can overlap later draws; count only the last.
+                if (batch.input && i.motionInput > batch.input) {
+                    auto& start = points[batch.index];
+                    start.sourceMs = batch.work + batch.tail;
+                    start.sourcePeriod = batch.period;
+                }
+                batch = {i.motionInput, index, 1000.0 / inputHz};
+            }
+            if (batch.input == i.motionInput) {
+                batch.work += submit;
+                batch.tail = tail;
+            } else batch = {}; // joined mid-picture or missed the first draw
+        } else batch = {};
+        points[index] = {at, submit, period, flip, lastWait, tail};
         ++count;
     }
 
     // Snapshot only on observer publication, never on the render thread.
-    PresentationHeadroomV4 Snapshot() const
+    PresentationHeadroomV5 Snapshot() const
     {
-        PresentationHeadroomV4 result{};
+        PresentationHeadroomV5 result{};
+        result.smoothMotion = motionHz > 0;
         if (!count) return result;
         const auto newest = points[(first + count - 1) % points.size()].at;
-        const auto add = [&](PresentationHeadroomV2::Frame& average,
-                             PresentationHeadroomV2::Frame& peak, double used, double period) {
+        const auto add = [](PresentationHeadroomV2::Frame& average,
+                             PresentationHeadroomV2::Frame& peak, double used, double period, uint32_t samples) {
             const double percent = 100.0 * used / period;
-            if (!result.frameSamples || used > peak.usedMs)
+            if (!samples || used > peak.usedMs)
                 peak = {used, percent, period - used};
             average.usedMs += used;
             average.usedPercent += percent;
@@ -303,14 +354,18 @@ public:
                 if (!n || p.flip < result.flipMs) result.flipMs = p.flip;
                 ++result.samples;
             }
-            if ((newest - p.at) / ticksPerSecond >= 5) continue;
+            if (p.at < modeStart || (newest - p.at) / ticksPerSecond >= 5) continue;
+            if (result.smoothMotion && p.sourcePeriod > 0) {
+                add(result.sourceAverage, result.sourcePeak, p.sourceMs, p.sourcePeriod, result.sourceSamples);
+                ++result.sourceSamples;
+            }
 
             // Keep cost, utilization and signed margin paired. Never combine
             // maxima from different submissions or add time queued for display.
-            add(result.average, result.peak, throughPacket, p.period);
+            add(result.average, result.peak, throughPacket, p.period, result.frameSamples);
             if (!result.frameSamples || remaining < result.worstRemainingMs)
                 result.worstRemainingMs = remaining;
-            add(result.submitAverage, result.submitPeak, p.submit, p.period);
+            add(result.submitAverage, result.submitPeak, p.submit, p.period, result.frameSamples);
             result.displayWaitAverageMs += p.sync;
             result.packetLagAverageMs += p.packetLag;
             ++result.frameSamples;
@@ -319,6 +374,11 @@ public:
             average->usedMs /= result.frameSamples;
             average->usedPercent /= result.frameSamples;
             average->remainingMs /= result.frameSamples;
+        }
+        if (result.sourceSamples) {
+            result.sourceAverage.usedMs /= result.sourceSamples;
+            result.sourceAverage.usedPercent /= result.sourceSamples;
+            result.sourceAverage.remainingMs /= result.sourceSamples;
         }
         result.displayWaitAverageMs /= result.frameSamples;
         result.packetLagAverageMs /= result.frameSamples;
@@ -362,6 +422,8 @@ class Meter
     uint32_t mode = 0;
     int64_t screen = 0, latestMatched = 0, flipChange = 0;
     DisplayCountersV2 totals{};
+    DisplayCadenceV1 cadence{};
+    bool cadenceAnchor = false;
     DisplayDelay delay{};
     ScanoutProgress progress{};
     FlipHistory flipHistory;
@@ -383,6 +445,8 @@ class Meter
     int64_t candidate = 0;
     unsigned cleanIntervals = 0;
     void Boundary() {
+        cadenceAnchor = false;
+        cadence.ClearCurrent();
         checking=justRecovered=false;
         screen = flipChange = candidate = 0;
         cleanIntervals = 0;
@@ -617,6 +681,18 @@ class Meter
         return first*second<0 && std::abs(second)<=0.09 && std::abs(first+second)<=0.02;
     }
 
+    // The compositor can also supply the final screen timestamp of a copy.
+    // Require the same identified output at both ends. Submission times and
+    // queue delays cannot distinguish a long scanout from a late callback.
+    static bool FilmPicture(const OutputIntent& i, const Event& e)
+    {
+        return !i.perRefresh && !i.repeat && !i.plannedRepeat && !i.timing.plannedDrop &&
+            i.source && i.generation && i.screenSourceId != UINT32_MAX &&
+            i.screenSourceId == e.screenSourceId &&
+            (e.mode == 1 || e.mode == 3 || e.mode == 4 || e.mode == 8 || ComposedCopy(e.mode)) &&
+            PresentationConfig::FilmTo60(i.cadenceHz, i.hz);
+    }
+
     enum class Span { Ordinary, Middle, End };
     void Observe(const OutputIntent& i, const Event& e, int64_t frequency, Span span=Span::Ordinary)
     {
@@ -628,6 +704,8 @@ class Meter
         if (!totals.firstPresent) totals.firstPresent = e.start;
         totals.lastPresent = e.start;
         if (e.disposition == 2) {
+            cadenceAnchor = false;
+            cadence.ClearCurrent();
             delay = {};
             flipChange = 0;
             headroom.Clear();
@@ -652,6 +730,18 @@ class Meter
             // The measured rate can move slightly between publications.
             PresentationConfig::MatchedSourceRate(previous.hz, i.hz) &&
             frequency > 0 && at - screen <= frequency / 4;
+        // Preserve the single-refresh observer's gap semantics. Derive the
+        // independent film span before Gap() invalidates its previous screen.
+        const bool film = FilmPicture(i, e);
+        unsigned filmCycles = 0;
+        if (film && cadenceAnchor && sameStream && mode == e.mode &&
+            i.source == previous.source + 1 &&
+            PresentationConfig::MatchedSourceRate(previous.cadenceHz, i.cadenceHz)) {
+            const double periods = (at - screen) * i.hz / frequency;
+            const double nearest = std::round(periods);
+            if (nearest >= 1 && std::abs(periods - nearest) <= 0.04)
+                filmCycles = static_cast<unsigned>(nearest);
+        }
         const bool continuous = sameStream && i.perRefresh && previous.perRefresh;
         // Per-draw work remains measurable for 24p in a 60 Hz desktop window.
         // It supplies no evidence about flip transitions or held refreshes.
@@ -749,6 +839,18 @@ class Meter
         else flipHistory={};
         delay = next;
         if (delay.screen) delay.flipChange = flipChange;
+        cadenceAnchor = film;
+        if (film) {
+            cadence.sourceHz = i.cadenceHz;
+            cadence.displayHz = i.hz;
+            cadence.eligible = filmCycles != 0;
+            if (filmCycles) {
+                ++cadence.intervals;
+                // The 2/3 phase is unknown and may slip with clock offset.
+                // Only the portion past three refreshes is provably extra.
+                if (filmCycles > 3) cadence.extraRefreshes += filmCycles - 3;
+            }
+        } else cadence.ClearCurrent();
         previous = i;
         screen = at;
         mode = e.mode;
@@ -769,6 +871,7 @@ class Meter
         latestMatched = 0;
         totals = {};
         totals.cutoff = floor;
+        cadence = {};
         progress = {};
         flipHistory={};
         Boundary();
@@ -796,7 +899,8 @@ public:
         result.hasPlannedRepeats = true;
         return result;
     }
-    PresentationHeadroomV4 Headroom() const { return headroom.Snapshot(); }
+    DisplayCadenceV1 Cadence() const { return cadence; }
+    PresentationHeadroomV5 Headroom() const { return headroom.Snapshot(); }
     double LastDisplayWaitMs() const { return headroom.LastDisplayWaitMs(); }
     DisplayDelay LatestDelay() const { return checking ? DisplayDelay{} : delay; }
     const auto& RecoveredClock() const { return recovered; }

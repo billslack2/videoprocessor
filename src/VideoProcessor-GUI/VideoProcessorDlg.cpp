@@ -17781,7 +17781,7 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 		stats.hasPlaybackCounters = libplaceboRenderer && libplaceboRenderer->GetPlaybackCounters(stats);
         if (stats.hasPlaybackCounters)
             libplaceboRenderer->GetDisplayCounters(stats.displayCounters, snapshotBaseline,
-                snapshotBaseline && finishingWarmup, &stats.headroom);
+                snapshotBaseline && finishingWarmup, &stats.headroom, &stats.filmCadence);
         if (observedDisplay && !snapshotBaseline && presentedLiveFrame)
         {
             // A qualified short fit or a full measured-rate window can
@@ -18057,27 +18057,31 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
             displayed.displayCounters.cutoff, displayed.playbackSeconds,
             m_cadenceIntervalEstimate.TrendSeconds(), m_osdClockOffset.OriginMs());
     if (displayed.playbackPhase == OsdPlaybackSession::Phase::Counting)
-        m_outputBaseline.Apply(displayed, displayed.displayCounters, resetOutput);
+        m_outputBaseline.Apply(displayed, displayed.displayCounters, resetOutput, &displayed.filmCadence);
     const auto split = displayed.OutputByCause();
     const bool outputChanged = split.plannedDrops != m_lastLoggedOutput.plannedDrops ||
         split.unplannedDrops != m_lastLoggedOutput.unplannedDrops ||
         split.plannedRepeats != m_lastLoggedOutput.plannedRepeats ||
-        split.unplannedRepeats != m_lastLoggedOutput.unplannedRepeats;
+        split.unplannedRepeats != m_lastLoggedOutput.unplannedRepeats ||
+        displayed.filmCadence.extraRefreshes != m_lastLoggedExtraRefreshes;
     if (displayed.hasPlaybackCounters && displayed.playbackPhase == OsdPlaybackSession::Phase::Counting &&
         (snapshotBaseline || resetOutput || outputChanged || !m_lastDisplayCountLogTick ||
             statsTick - m_lastDisplayCountLogTick >= (DebugLog::IsEnhancedLoggingEnabled() ? 5000 : 60000)))
     {
         m_lastDisplayCountLogTick = statsTick;
         m_lastLoggedOutput = split;
+        m_lastLoggedExtraRefreshes = displayed.filmCadence.extraRefreshes;
         const auto output = displayed.OutputFrames();
         const auto& d = displayed.displayCounters;
-        DebugLog::Log("OSD output counts: cutoff=%lld first_qpc=%lld last_qpc=%lld shown=%llu discarded=%llu held=%llu repeated_presents=%llu intervals=%llu gaps=%llu fresh=%d error=%u dxgi_held=%llu vp_drops=%llu vp_repeats=%llu dropped=%llu repeated=%llu coverage=%s planned_drops=%llu planned_repeats=%llu unplanned_drops=%llu unplanned_repeats=%llu",
+        DebugLog::Log("OSD output counts: cutoff=%lld first_qpc=%lld last_qpc=%lld shown=%llu discarded=%llu held=%llu repeated_presents=%llu intervals=%llu gaps=%llu fresh=%d error=%u dxgi_held=%llu vp_drops=%llu vp_repeats=%llu dropped=%llu repeated=%llu coverage=%s planned_drops=%llu planned_repeats=%llu unplanned_drops=%llu unplanned_repeats=%llu film_intervals=%llu extra_refreshes=%llu film_valid=%d",
             d.cutoff, d.firstPresent, d.lastPresent, d.displayed, d.discarded, d.held, d.repeated,
             d.intervals, d.gaps, int(d.fresh), d.error, d.dxgiHeld, displayed.queueDroppedFrames,
             displayed.repeatPresents, output.dropped, output.repeated,
             output.coverage == OutputTotals::Coverage::Observed ? "observed" :
             output.coverage == OutputTotals::Coverage::Partial ? "partial" : "vp",
-            split.plannedDrops, split.plannedRepeats, split.unplannedDrops, split.unplannedRepeats);
+            split.plannedDrops, split.plannedRepeats, split.unplannedDrops, split.unplannedRepeats,
+            displayed.filmCadence.intervals, displayed.filmCadence.extraRefreshes,
+            int(displayed.HasFilmIntervals()));
     }
 	m_statsOverlay->UpdateStats(displayed);
 	if (nativeOverlay)
@@ -18121,9 +18125,10 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 							displayed.renderLoadGpuFrames, displayed.renderLoadFrames, displayed.renderLoadFramePeriodMs);
 					}
 				}
+				const auto pattern = displayed.CadenceText();
 				DebugLog::Log("OSD submitted: surface='%S' monitor=%S cadence='%S' frame_samples=%u avg_ms=%.3f avg_pct=%.2f avg_left_ms=%.3f max_ms=%.3f max_pct=%.2f max_left_ms=%.3f observed_mode=%u present='%S' cost_basis=%s sync_wait_avg_ms=%.3f packet_lag_avg_ms=%.3f render_avg_ms=%.3f render_max_ms=%.3f headroom_avg_ms=%.3f headroom_worst_ms=%.3f worst_available=%d",
 					displayed.surfaceMode.GetString(), monitorDeviceName.c_str(),
-					displayed.cadenceIntervalEstimate.GetString(), displayed.headroom.frameSamples,
+					(pattern.IsEmpty() ? displayed.cadenceIntervalEstimate : pattern).GetString(), displayed.headroom.frameSamples,
 					displayed.headroom.OsdAverage().usedMs, displayed.headroom.OsdAverage().usedPercent,
 					displayed.headroom.OsdAverage().remainingMs, displayed.headroom.OsdPeak().usedMs,
 					displayed.headroom.OsdPeak().usedPercent, displayed.headroom.OsdPeak().remainingMs,

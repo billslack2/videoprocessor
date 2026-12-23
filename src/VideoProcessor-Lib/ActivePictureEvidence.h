@@ -153,6 +153,9 @@ struct ActivePictureEvidence
 	RememberedEdgeReturnProof rememberedEdgeReturnProof;
     // Current completed experimental measurement; copied only with exact-source evidence.
     bool strongCurrentBarMeasurement = false;
+    // Both outer rows contain distributed, inward-correlated native picture.
+    // Negative evidence against retained bars only. No horizontal extent claim.
+    bool structuredVerticalExtent = false;
     // Presentation-only uncertainty envelope, bound to this unchanged physical
     // measurement. Never copied into transition observations or crop certificates.
     bool subtitlePresentationGuardAvailable = false;

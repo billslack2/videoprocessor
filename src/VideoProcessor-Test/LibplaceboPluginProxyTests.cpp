@@ -79,6 +79,26 @@ namespace VideoProcessorTest
             Assert::IsTrue(PluginPath(L"C:\\VP", true) == L"C:\\VP\\vprenderer-beta\\VideoProcessorVPRendererScene.dll");
             Assert::AreEqual(L"libplacebo-388.dll", PrivateDependencies()[3]);
         }
+        template<class Headroom, class GetCounters>
+        static void CheckDisplayCounterExport(HMODULE plugin, const IVideoRenderer* renderer, const char* name)
+        {
+            const auto get = reinterpret_cast<GetCounters>(GetProcAddress(plugin, name));
+            Assert::IsTrue(get != nullptr);
+            struct Guarded {
+                Headroom sample{};
+                uint64_t guard = UINT64_MAX;
+                PresentationHeadroomV5 padding{};
+            } buffer;
+            DisplayCountersV2 counts{};
+            buffer.sample.frameSamples = UINT32_MAX;
+            Assert::IsFalse(get(nullptr, &counts, false, false, &buffer.sample));
+            Assert::IsTrue(buffer.sample.frameSamples == UINT32_MAX);
+            Assert::IsTrue(get(renderer, &counts, false, false, &buffer.sample));
+            Assert::IsTrue(buffer.sample.frameSamples != UINT32_MAX);
+            Assert::IsTrue(buffer.guard == UINT64_MAX, L"Renderer overran the caller's headroom layout");
+            Assert::IsTrue(get(renderer, &counts, false, false, nullptr));
+        }
+
 		TEST_METHOD(AspectOsdMapsEveryNamedFormat)
 		{
 			struct Expected { double value; const wchar_t* ratio; const wchar_t* name; };
@@ -304,6 +324,28 @@ namespace VideoProcessorTest
 				Assert::IsTrue(callback.state == RENDERSTATE_RENDERING, L"Renderer did not initialize; see vp0188-renderer-integration.log");
 			};
 			startRenderer();
+            CheckDisplayCounterExport<PresentationHeadroomV2, GetDisplayCountersV5Fn>(plugin, cleanup.renderer, VP_DISPLAY_COUNTERS_V5_EXPORT);
+            CheckDisplayCounterExport<PresentationHeadroomV3, GetDisplayCountersV6Fn>(plugin, cleanup.renderer, VP_DISPLAY_COUNTERS_V6_EXPORT);
+            CheckDisplayCounterExport<PresentationHeadroomV4, GetDisplayCountersV7Fn>(plugin, cleanup.renderer, VP_DISPLAY_COUNTERS_V7_EXPORT);
+            CheckDisplayCounterExport<PresentationHeadroomV5, GetDisplayCountersV8Fn>(plugin, cleanup.renderer, VP_DISPLAY_COUNTERS_V8_EXPORT);
+            const auto getV9 = reinterpret_cast<GetDisplayCountersV9Fn>(
+                GetProcAddress(plugin, VP_DISPLAY_COUNTERS_V9_EXPORT));
+            Assert::IsTrue(getV9 != nullptr);
+            struct GuardedCadence {
+                DisplayCadenceV1 film{24,60,99,9,true};
+                uint64_t guard = UINT64_MAX;
+            } cadence;
+            DisplayCountersV2 displayed{};
+            PresentationHeadroomV5 work{};
+            Assert::IsFalse(getV9(nullptr, &displayed, false, false, &work, &cadence.film));
+            Assert::IsTrue(cadence.film.extraRefreshes == 9);
+            // No video has been submitted. This must invalidate even a previously
+            // non-empty reading, including for callers requesting only cadence.
+            Assert::IsTrue(getV9(cleanup.renderer, &displayed, false, false, nullptr, &cadence.film));
+            Assert::IsTrue(!cadence.film.eligible && !cadence.film.intervals && !cadence.film.extraRefreshes);
+            Assert::IsTrue(getV9(cleanup.renderer, &displayed, true, false, &work, &cadence.film));
+            Assert::IsTrue(cadence.guard == UINT64_MAX && !cadence.film.eligible);
+            Assert::IsTrue(getV9(cleanup.renderer, &displayed, false, false, &work, nullptr));
 			Assert::AreEqual(4,snapshotDeviceDepth.load(),L"Initial Queue depth was not applied to the D3D device");
 			UnifiedProfileRuntime::SelectionResult queue;
 			Assert::IsTrue(runtime.SelectKey("F1",{},queue,error));

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <SubtitleCutPaste.h>
+#include <SubtitlePreviewMode.h>
 #include <vprenderer/SourcePreparationReceipt.h>
 #include <vprenderer/SubtitleAspectRetention.h>
 #include <cmath>
@@ -84,7 +85,7 @@ Evidence Build(const SubtitleBoxPreview& preview,const SubtitleBoxResult& accept
     const auto& id=context.identity;
     const auto& current=preview.current;
     const auto& raw=current.text;
-    if(!preparationComplete || !preview.available || !context.policyGeneration ||
+    if(!preview.available || !context.policyGeneration ||
         !context.continuityGeneration || !id.transportGeneration || !id.acceptedSequence ||
         !id.sourceFormatGeneration || !id.analysisDomainKey || !id.rendererGeneration ||
         id.viewportGeneration!=context.viewportEpoch || context.discontinuity ||
@@ -99,11 +100,21 @@ Evidence Build(const SubtitleBoxPreview& preview,const SubtitleBoxResult& accept
         return {};
 
     if(!composed) {
-        if(absenceConfirmed && ConfirmedSubtitleAbsentForPresentation(current,accepted,id))
+        // A full-height scan can finish independently of subtitle preparation.
+        // Never promote this result into a successful preparation or absence.
+        const auto& native=current.nativeMix;
+        if(context.subtitleMode==static_cast<int>(SubtitlePreviewMode::GeneratedGrayBackground) &&
+            !absenceConfirmed && !accepted.detected && !accepted.held && !accepted.confirmationPending &&
+            !accepted.workLimit && !accepted.lineCount && !placement.valid &&
+            native.policy==context.policyGeneration && native.continuity==context.continuityGeneration &&
+            SameAnalysisFrameIdentity(native.identity,id) && SubtitleNativeMix::Eligible(current))
+            return {native.strokes?Status::NativeText:Status::MixClear,0,native.strokes,0,
+                Detail::ContextFingerprint(context)};
+        if(preparationComplete && absenceConfirmed && ConfirmedSubtitleAbsentForPresentation(current,accepted,id))
             return {Status::ConfirmedAbsent,0,0,0,Detail::ContextFingerprint(context)};
         return {};
     }
-    if(absenceConfirmed || !placement.valid || placement.pendingGlyphsOnly ||
+    if(!preparationComplete || absenceConfirmed || !placement.valid || placement.pendingGlyphsOnly ||
         !placement.source.Valid() || !placement.destination.Valid() ||
         !std::isfinite(placement.glyphScale) || placement.glyphScale<=0.0f ||
         !std::isfinite(placement.glyphTranslateX) || !std::isfinite(placement.glyphTranslateY) ||

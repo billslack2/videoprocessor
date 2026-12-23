@@ -1,5 +1,8 @@
 #pragma once
 #include <MotionConfig.h>
+#include <vprenderer/MotionPeakPreparation.h>
+#include <ColorSpace.h>
+#include <EOTF.h>
 #include <PresentationRates.h>
 #include <vprenderer/FrameHdrStatus.h>
 #include <vprenderer/OutputDeadlineTrace.h>
@@ -23,7 +26,9 @@ public:
     // This is source-bound proof supplied after capture. Unknown is not
     // evidence of either an absent cue or a compatible neighbor.
     struct CueMixEvidence {
-        enum class Status { Unknown, ConfirmedAbsent, Present };
+        // MixClear and NativeText describe unmodified full-height pixels.
+        // Neither is subtitle absence, cleaning or crop authority.
+        enum class Status { Unknown, ConfirmedAbsent, Present, MixClear, NativeText };
         Status status=Status::Unknown;
         uint64_t cue=0,glyphFingerprint=0,placementFingerprint=0,contextFingerprint=0;
     };
@@ -138,6 +143,8 @@ private:
     const char* subtitleFallbackReason="not-selected";
     bool initialized=false,interlaced=false,topFirst=true,mixing=false,composition=false,nativeMode=false;
     bool lastSourceDiscontinuity=false;
+    EOTF inputEotf=EOTF::UNKNOWN;
+    ColorSpace inputColor=ColorSpace::UNKNOWN;
     bool cueBoundaryEnabled=true;
     const char* cueBoundaryDecision="no-neighbor";
     int delay=0;
@@ -145,6 +152,7 @@ private:
     const pl_filter_config* mixer=nullptr;
     pl_deinterlace_params deinterlace{};
 public:
+    MotionPeakPreparation motionPeak;
     struct ProcessingStatistics {
         uint64_t sourceRenders=0,sourceReuses=0,outputRenders=0;
         uint64_t sourceRendererCreations=0,sourceRendererHistoryFlushes=0;
@@ -163,6 +171,7 @@ private:
     RendererHdrStatus lastHdrStatus{};
     bool lastHdrStatusAvailable=false;
     void ResetHistory(bool keepProcessingRenderer) {
+        motionPeak.Reset(sourceRenderer);
         lastHdrStatusAvailable=false;lastHdrStatus={};
         cueBoundaryDecision=cueBoundaryEnabled?"no-neighbor":"off";
         submittedOutputAvailable=false;subtitleFallbackSequence=0;subtitleFallbackReason="history-reset";history.clear();
@@ -277,9 +286,10 @@ public:
             !packet.completeComposition||!packet.signature||packet.cueMixEvidenceAnnotated)return false;
         using Status=CueMixEvidence::Status;
         if(evidence.status!=Status::Unknown && evidence.status!=Status::ConfirmedAbsent &&
-            evidence.status!=Status::Present)return false;
-        if((evidence.status==Status::Present && !packet.hasSubtitle) ||
-            (evidence.status==Status::ConfirmedAbsent && packet.hasSubtitle))return false;
+            evidence.status!=Status::Present && evidence.status!=Status::MixClear &&
+            evidence.status!=Status::NativeText)return false;
+        if(evidence.status!=Status::Unknown && (evidence.status==Status::Present)!=packet.hasSubtitle)
+            return false;
         packet.cueMixEvidence=evidence;
         packet.cueMixEvidenceAnnotated=true;
         return true;
@@ -320,6 +330,9 @@ public:
     void Bypass(const std::string& reason){Clear();mixing=false;interlaced=false;skipOutput=false;status=reason;}
     bool Active() const{return mixing||interlaced;}
     bool Mixing() const{return mixing;}
+    bool ProgressiveMix() const{return mixing && !interlaced;}
+    EOTF InputEotf() const {return inputEotf;}
+    ColorSpace InputColor() const {return inputColor;}
     static bool WillDeinterlace(const MotionConfig::Settings& requested,
         bool inputInterlaced,int inputOrder) {
         const bool knownOrder=requested.fieldOrder!="auto"||inputOrder!=0;
@@ -387,7 +400,8 @@ public:
     double DelayMs() const{return Active()?delay*sourceDuration*1000.0:0;}
     void Begin(const MotionConfig::Settings& requested,double sourceHz,double displayHz,
         bool inputInterlaced,int inputOrder,uint64_t epoch,uint64_t sequence,double pts,bool discontinuity,
-        bool sourceSubtitleComposition=false,bool cadenceRepeat=false) {
+        bool sourceSubtitleComposition=false,bool cadenceRepeat=false,
+        EOTF eotf=EOTF::UNKNOWN,ColorSpace color=ColorSpace::UNKNOWN) {
         outputs.clear();skipOutput=false;currentPts=pts;subtitleFallbackSequence=0;
         if(!std::isfinite(sourceHz)||sourceHz<=0||!std::isfinite(pts)) {
             Bypass("Motion: source cadence unavailable");outputs.push_back(pts);outputPts=pts;return;
@@ -398,7 +412,11 @@ public:
         const bool newInterlaced=WillDeinterlace(requested,inputInterlaced,inputOrder);
         const double nominalHz=sourceHz*(newInterlaced&&requested.cadence=="field"?2.0:1.0);
         const bool newMix=WillMix(requested,sourceHz,displayHz,inputInterlaced,inputOrder);
-        const bool changed=settings.Fingerprint()!=requested.Fingerprint()||generation!=epoch||
+        // Compare successive input packets, independently of what has made
+        // it through the display queue. A new transfer or set of primaries
+        // invalidates history once, before scheduling any of its draws.
+        const bool changed=inputEotf!=eotf || inputColor!=color ||
+            settings.Fingerprint()!=requested.Fingerprint()||generation!=epoch||
             interlaced!=newInterlaced||mixing!=newMix||composition!=sourceSubtitleComposition||(newInterlaced&&topFirst!=newTopFirst)||
             (sourceDuration>0&&std::abs(1.0/sourceDuration-sourceHz)>(std::max)(0.05,sourceHz*0.001))||
             (std::abs(measuredDisplayHz-displayHz)>(std::max)(0.1,displayHz*0.001));
@@ -416,6 +434,7 @@ public:
             if(forwardGap)ResetHistoryAfterSourceGap();
             else Clear();
         }
+        inputEotf=eotf;inputColor=color;
         settings=requested;generation=epoch;interlaced=newInterlaced;mixing=newMix;composition=sourceSubtitleComposition;
         topFirst=newTopFirst;measuredDisplayHz=displayHz;
         sourceDuration=1.0/sourceHz;
@@ -465,7 +484,10 @@ public:
         // and draws share the same ordered GPU queue, so reuse cannot overwrite
         // pixels before their earlier render command consumes them.
         std::unique_ptr<Stored> stored;
-        if(history.size()==8){stored=std::move(history.front());history.pop_front();}
+        if(history.size()==8){
+            motionPeak.Retire(sourceRenderer,history.front()->signature);
+            stored=std::move(history.front());history.pop_front();
+        }
         else stored=std::make_unique<Stored>();
         stored->gpu=device;stored->pts=currentPts;stored->sequence=sequence;
         stored->nativePrepare={};stored->hasSubtitle=false;stored->hdrSourceAvailable=false;
@@ -644,6 +666,7 @@ public:
         pl_tex_blit(device,&copy);
         replacement->completeComposition=true;replacement->hasSubtitle=true;
         replacement->signature=nextSignature++;
+        motionPeak.Retire(sourceRenderer,prior.signature);
         history.back()=std::move(replacement);
         subtitleFallbackSequence=0;subtitleFallbackReason="current-cue-recovered";
         if(revised)*revised=true;
@@ -976,6 +999,7 @@ public:
         ProcessingRenderer(renderer);
         if(!sourceRenderer)return false;
         if(sourceRendererCompleteMode) {
+            motionPeak.Reset(sourceRenderer);
             if(trace)trace->rendererFlushReasons|=DeadlineDispatchTrace::FlushExitCompleteMode;
             pl_renderer_flush_cache(sourceRenderer);
             pl_renderer_reset_errors(sourceRenderer,nullptr);
@@ -983,6 +1007,7 @@ public:
             sourceRendererCompleteMode=false;
         }
         if(sourceRendererEpoch!=epoch) {
+            motionPeak.Reset(sourceRenderer);
             pl_renderer_reset_errors(sourceRenderer,nullptr);
             sourceRendererEpoch=epoch;
         }
@@ -1004,7 +1029,8 @@ public:
         const int priorTraceField=trace?trace->currentField:DeadlineDispatchTrace::UnknownField;
         if(trace) {trace->currentSource=packet.sequence;trace->currentSignature=packet.signature;
             trace->currentInputSignature=inputSignature;trace->currentField=interlaced?fieldIndex:DeadlineDispatchTrace::ProgressiveField;}
-        const bool sourceRendered=pl_render_image(sourceRenderer,&input,&destination,&processing);
+        const int early=motionPeak.FinishDirect(sourceRenderer,input,destination,processing,inputSignature);
+        const bool sourceRendered=early ? early>0 : pl_render_image(sourceRenderer,&input,&destination,&processing);
         if(trace) {trace->currentSource=priorTraceSource;trace->currentSignature=priorTraceSignature;
             trace->currentInputSignature=priorTraceInputSignature;trace->currentField=priorTraceField;}
         if(!sourceRendered)return false;
@@ -1040,21 +1066,84 @@ public:
         receipt.valid=true;
     }
     enum class CueMixRelation { Compatible, Unknown, Changed, Context };
+    static bool ValidCueMixEvidence(const CueMixEvidence& e) {
+        using Status=CueMixEvidence::Status;
+        if(!e.contextFingerprint)return false;
+        switch(e.status) {
+        case Status::Present: return e.cue && e.glyphFingerprint && e.placementFingerprint;
+        case Status::NativeText: return !e.cue && e.glyphFingerprint && !e.placementFingerprint;
+        case Status::MixClear:
+        case Status::ConfirmedAbsent: return !e.cue && !e.glyphFingerprint && !e.placementFingerprint;
+        default: return false;
+        }
+    }
     static CueMixRelation CompareCueMixEvidence(const CueMixEvidence& a,const CueMixEvidence& b) {
         using Status=CueMixEvidence::Status;
-        const auto known=[](Status s){return s==Status::Present||s==Status::ConfirmedAbsent;};
-        if(!known(a.status)||!known(b.status)||!a.contextFingerprint||!b.contextFingerprint)
-            return CueMixRelation::Unknown;
+        if(!ValidCueMixEvidence(a)||!ValidCueMixEvidence(b))return CueMixRelation::Unknown;
         if(a.contextFingerprint!=b.contextFingerprint)return CueMixRelation::Context;
-        if((a.status==Status::Present && (!a.cue||!a.glyphFingerprint||!a.placementFingerprint)) ||
-            (b.status==Status::Present && (!b.cue||!b.glyphFingerprint||!b.placementFingerprint)))
-            return CueMixRelation::Unknown;
         if(a.status!=b.status)return CueMixRelation::Changed;
         if(a.status==Status::ConfirmedAbsent)return CueMixRelation::Compatible;
         if(a.cue!=b.cue||a.glyphFingerprint!=b.glyphFingerprint||
             a.placementFingerprint!=b.placementFingerprint)return CueMixRelation::Changed;
         return CueMixRelation::Compatible;
     }
+    // Predict one already-owned packet. This never changes outputPts, the
+    // mixer list, draw clock, cache or cue admission of the actual draw.
+    void PrepareMotionPeak(double pts,const MotionPeakPreparation::Context& ctx,
+                           const pl_render_params& params) {
+        if (!motionPeak.Ready(ctx) || !ProgressiveMix() || !sourceRenderer || nativeMode ||
+            sourceRendererCompleteMode!=composition || sourceRendererEpoch!=ctx.processing ||
+            settings.mixer!="linear" || subtitleFallbackSequence || !params.peak_detect_params ||
+            params.peak_detect_params->allow_delayed || params.num_hooks || params.lut ||
+            !mixer || !(sourceDuration>0)) return;
+        const Stored *floor=nullptr,*neighbor=nullptr;
+        for (const auto& packet:history) {
+            if (packet->pts<=pts+1e-8) floor=packet.get();
+            else { neighbor=packet.get();break; }
+        }
+        if (!floor) return;
+        if (!composition) {
+            // ProcessSource enumerates the complete linear support including
+            // endpoints. Only the very first uncached entry can take a ticket.
+            const auto* candidate=floor;
+            if (candidate->processed[0].valid) {
+                if (!neighbor || neighbor->processed[0].valid ||
+                    (neighbor->pts-pts)/sourceDuration>1.000001 ||
+                    !CompatiblePresentation(*floor,*neighbor,motionPeak.Crop())) return;
+                candidate=neighbor;
+            }
+            auto processing=params;
+            processing.frame_mixer=nullptr;
+            processing.deinterlace_params=nullptr;
+            processing.dither_params=nullptr;processing.error_diffusion=nullptr;
+            processing.blend_params=nullptr;
+            processing.info_callback=nullptr;processing.info_priv=nullptr;
+            const auto fmt=pl_find_fmt(gpu,PL_FMT_FLOAT,4,16,0,
+                static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE|PL_FMT_CAP_RENDERABLE|PL_FMT_CAP_BLITTABLE));
+            motionPeak.BeginDirect(sourceRenderer,candidate->frame,fmt,processing,candidate->sequence,candidate->signature);
+            return;
+        }
+        if (!floor->completeComposition) return;
+        const Stored* candidate=floor;
+        if (neighbor && neighbor->completeComposition &&
+            MotionPeakPreparation::NewNeighbor((neighbor->pts-pts)/sourceDuration,
+                CompatiblePresentation(*floor,*neighbor,motionPeak.Crop()),
+                !cueBoundaryEnabled || CompareCueMixEvidence(floor->cueMixEvidence,
+                    neighbor->cueMixEvidence)==CueMixRelation::Compatible))
+            candidate=neighbor;
+        auto rendering=params;
+        rendering.frame_mixer=mixer;
+        rendering.deband_params=nullptr;
+        rendering.info_callback=nullptr;rendering.info_priv=nullptr;
+        // After a cue change, this floor may have been excluded as a
+        // neighbor on the previous draw. Offer it before the next packet:
+        // the first real cache miss must advance the peak history first.
+        motionPeak.Begin(sourceRenderer,floor->frame,rendering,floor->sequence,floor->signature);
+        if (!motionPeak.draw.issued && candidate!=floor)
+            motionPeak.Begin(sourceRenderer,candidate->frame,rendering,candidate->sequence,candidate->signature);
+    }
+    double NextScheduledPts() const { return nextOutput; }
+    void CancelMotionPeak() { motionPeak.CancelPending(sourceRenderer); }
     bool RenderCompleteComposition(const pl_frame& source,const pl_frame& target,
         pl_render_params& params,uint64_t epoch,
         const PresentationGeometry* selectedOutputGeometry=nullptr,DeadlineDispatchTrace* trace=nullptr) {
@@ -1152,6 +1241,7 @@ public:
         // source gaps discard peak/mix history. Ordinary crop/target changes
         // are checked by the library's frame cache, without resetting peaks.
         if(!sourceRendererCompleteMode || sourceRendererEpoch!=epoch) {
+            motionPeak.Reset(sourceRenderer);
             if(trace) {
                 if(!sourceRendererCompleteMode)trace->rendererFlushReasons|=DeadlineDispatchTrace::FlushEnterCompleteMode;
                 if(sourceRendererEpoch!=epoch)trace->rendererFlushReasons|=DeadlineDispatchTrace::FlushProcessingEpoch;
@@ -1177,6 +1267,7 @@ public:
         if(trace) {trace->currentSource=0;trace->currentSignature=0;trace->currentInputSignature=0;
             trace->currentField=DeadlineDispatchTrace::UnknownField;}
         const bool mixRendered=pl_render_image_mix(sourceRenderer,&mix,&target,&rendering);
+        motionPeak.Finished(sourceRenderer);
         if(trace) {trace->currentSource=priorTraceSource;trace->currentSignature=priorTraceSignature;
             trace->currentInputSignature=priorTraceInputSignature;trace->currentField=priorTraceField;}
         if(!mixRendered)return false;

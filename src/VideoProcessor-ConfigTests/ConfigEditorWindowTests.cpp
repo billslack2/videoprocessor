@@ -3439,9 +3439,16 @@ void testSceneDetectionDefaultsOffAndHidesManualOverrides()
     auto* enabled = requireControl<QCheckBox>(reopened, QStringLiteral("config.general.scene_detect"));
     require(enabled->isChecked() && enabled->toolTip().contains(QStringLiteral("experimental")),
         "The existing checkbox should identify and reload experimental scene correction");
-    require(enabled->toolTip().contains(QStringLiteral("matching input and display rates")) &&
-        enabled->toolTip().contains(QStringLiteral("Smooth Motion off")),
+    const auto help = enabled->toolTip();
+    require(help.contains(QStringLiteral("matching input and display rates")) &&
+        help.contains(QStringLiteral("Smooth Motion off or bypassed")) &&
+        help.contains(QStringLiteral("presentation queue depth 3")),
         "Scene correction should explain matched playback at any supported rate");
+    require(help.contains(QStringLiteral("linear Smooth Motion")) &&
+        help.contains(QStringLiteral("23.976/24 fps to 59.94/60 Hz")) &&
+        help.contains(QStringLiteral("Independent Flip")) &&
+        help.contains(QStringLiteral("one generated refresh")),
+        "Scene correction should distinguish Smooth Motion hold recovery from dropping a source frame");
     enabled->setChecked(false);
     save(reopened);
     require(readBytes(path).contains("scene_detect: false"), "Disabling scene correction was not persisted");

@@ -6,6 +6,7 @@
 #include <vprenderer/StatsOverlayFrames.h>
 #include <thread>
 #include <numeric>
+#include <memory>
 #include <vprenderer/DisplayQueueWait.h>
 #include <vprenderer/PassiveDisplayStatistics.h>
 #include <vprenderer/DisplayIncidentHistory.h>
@@ -368,6 +369,11 @@ public:
                         label == L"Output frames:" || label == L"Drop detail:" || label == L"Submit gaps:" ||
                         label == L"Planned:" || label == L"Unplanned:" || label == L"- Detected:" ||
                         label == L"Scene detection:";
+                    if (label == L"Cadence:") {
+                        Assert::IsTrue(rows[i].value == L"3:2 expected   Measuring...");
+                        Assert::IsTrue(counting[i].value == L"3:2 expected   Extra refreshes N/A");
+                        continue;
+                    }
                     if (label == L"Frame (5s):") {
                         Assert::IsTrue(rows[i].value == L"warming...");
                         continue;
@@ -1121,6 +1127,208 @@ public:
         }
     }
 
+    // 60 kHz synthetic QPC gives exactly 1000 ticks per refresh at 60 Hz.
+    // Submit at a constant cadence so only the observed screen time varies.
+    static Intent FilmIntent(int n, double hz=60)
+    {
+        auto i = Frame(1000 + 2500*n);
+        i.source = 100 + n;
+        i.hz = hz;
+        i.cadenceHz = 24;
+        i.perRefresh = false;
+        i.screenSourceId = 0;
+        return i;
+    }
+    static PassiveDisplayProtocol::Message FilmScreen(const Intent& i, int64_t at, unsigned mode=3)
+    {
+        auto e = Present(i.start, at);
+        e.screenSourceId = i.screenSourceId;
+        e.mode = mode;
+        return e;
+    }
+    static void ObserveFilm(Meter& m, const Intent& i, const PassiveDisplayProtocol::Message& e)
+    {
+        Assert::IsTrue(m.SubmitIntent(i));
+        m.ObserveEvent(e);
+        m.Drain(60000);
+    }
+
+    TEST_METHOD(FilmCadenceCountsOnlyRefreshesBeyondThreeWithoutChangingCorrectionInputs)
+    {
+        for (auto mode : {3u, 4u, 5u, 6u, 8u}) {
+            Meter m;
+            int n=0, tick=15000;
+            for (int span : {0,2,3,3,2,2,3,4,2,5}) {
+                auto i=FilmIntent(n);
+                tick+=span*1000;
+                ObserveFilm(m,i,FilmScreen(i,tick,mode));
+                const auto c=m.Cadence();
+                Assert::IsTrue(c.eligible==(n>0) && c.intervals==n);
+                Assert::IsTrue(c.extraRefreshes==(n<7 ? 0 : n<9 ? 1 : 3));
+                ++n;
+            }
+            auto d=m.Snapshot();
+            Assert::IsTrue(d.displayed==10 && d.gaps==9 && !d.intervals && !d.held &&
+                !d.repeated && !d.dxgiHeld && !d.discarded);
+        }
+    }
+
+    TEST_METHOD(FilmCadenceAllowsPhaseSlipsAcrossLongNoisyFractionalRuns)
+    {
+        for (double hz : {59.951,60000./1001,60.}) {
+            for (double input : {24.,24000./1001}) {
+                Meter m;
+                int64_t prior=0;
+                int expected=0;
+                for (int n=0; n<=4800; ++n) {
+                    auto i=FilmIntent(n,hz);
+                    i.cadenceHz=input;
+                    i.start=1000+std::llround(n*60000./input);
+                    i.end=i.start+5;
+                    // Perfect display quantization, then force two late flips.
+                    const auto cycle=static_cast<int64_t>(std::floor(n*hz/input)) +
+                        (n>=1621 ? 2 : 0) + (n>=3719 ? 3 : 0);
+                    if (cycle-prior>3) expected+=static_cast<int>(cycle-prior-3);
+                    prior=cycle;
+                    const auto tick=15000+std::llround(cycle*60000./hz)+(n%3-1)*8;
+                    ObserveFilm(m,i,FilmScreen(i,tick,5));
+                    Assert::IsTrue(m.Cadence().extraRefreshes==static_cast<uint64_t>(expected));
+                }
+                Assert::IsTrue(m.Cadence().intervals==4800 && expected>=3);
+            }
+        }
+    }
+
+    TEST_METHOD(FilmCadenceRejectsMissingAmbiguousOrCrossContextEvidence)
+    {
+        for (int fault=0; fault<21; ++fault) {
+            Meter m;
+            auto a=FilmIntent(0), b=FilmIntent(1);
+            auto x=FilmScreen(a,5000), y=FilmScreen(b,9000);
+            switch (fault) {
+            case 0: b.generation++; break;
+            case 1: b.outputEpoch++; break;
+            case 2: b.revision++; break;
+            case 3: b.viewport++; break;
+            case 4: b.source++; break;
+            case 5: b.repeat=true; break;
+            case 6: a.plannedRepeat=true; break;
+            case 7: b.timing.plannedDrop=101; break;
+            case 8: b.perRefresh=true; break;
+            case 9: a.cadenceHz=25; break;
+            case 10: b.cadenceHz=24000./1001; break;
+            case 11: b.hz=59.94; break;
+            case 12: y.screenSourceId=1; break;
+            case 13: x.screenSourceId=UINT32_MAX; break;
+            case 14: y.mode=5; break;
+            case 15: y.screen+=100; break;
+            case 16: y.screen=21000; break;
+            case 17: y.flags=1; break;
+            case 18: y.disposition=2; break;
+            case 19: b.source=a.source; break;
+            case 20: b.cadenceHz=0; break;
+            }
+            ObserveFilm(m,a,x);
+            ObserveFilm(m,b,y);
+            auto c=m.Cadence();
+            Assert::IsTrue(!c.eligible && !c.intervals && !c.extraRefreshes);
+        }
+    }
+
+    TEST_METHOD(FilmCadenceSurvivesBatchesAndFractionalRatesButDoesNotBridgeLoss)
+    {
+        for (double hz : {59.951,60000./1001,60.}) {
+            Meter m;
+            auto a=FilmIntent(0,hz), b=FilmIntent(1,hz), c=FilmIntent(2,hz);
+            a.cadenceHz=b.cadenceHz=c.cadenceHz=24000./1001;
+            Assert::IsTrue(m.SubmitIntent(a) && m.SubmitIntent(b));
+            m.ObserveEvent(FilmScreen(b,9004));
+            m.ObserveEvent(FilmScreen(a,5000));
+            m.Drain(60000);
+            Assert::IsTrue(m.Cadence().eligible && m.Cadence().extraRefreshes==1);
+            m.ReportGap();
+            ObserveFilm(m,c,FilmScreen(c,13008));
+            Assert::IsTrue(!m.Cadence().eligible && m.Cadence().intervals==1);
+            m.RequestReset(c.end+1);
+            m.Drain(60000);
+            Assert::IsTrue(!m.Cadence().intervals && !m.Cadence().extraRefreshes);
+        }
+    }
+
+    TEST_METHOD(FilmCadenceDoesNotCountAcrossDiscardOrSmoothMotionToggle)
+    {
+        Meter m;
+        for (int n=0;n<7;++n) {
+            auto i=FilmIntent(n);
+            auto e=FilmScreen(i,6000+4000*n);
+            if (n==1) e.disposition=2;
+            if (n==2) --i.source;
+            if (n==3 || n==4) {
+                i.perRefresh=true;
+                i.cadenceHz=0;
+                i.motionInput=i.source;
+                i.motionSourceHz=24;
+            }
+            ObserveFilm(m,i,e);
+            Assert::IsTrue(m.Cadence().extraRefreshes==(n==6 ? 1 : 0));
+        }
+        Assert::IsTrue(m.Cadence().intervals==1 && m.Snapshot().held==3);
+    }
+
+    TEST_METHOD(CadenceRowSeparatesExpectedPatternExtraRefreshesAndMissingEvidence)
+    {
+        auto s=Example(true);
+        s.hasPlaybackCounters=true;
+        s.refreshRate=24;
+        s.displayRefreshRate=59.951;
+        s.displayCounters.cutoff=100;
+        s.displayCounters.fresh=true;
+        s.cadenceIntervalEstimate=L"Repeat every <1s";
+        Assert::IsTrue(s.CadenceText().Find(L"N/A")>0);
+        s.filmCadence={24,59.951,12,0,true};
+        auto rows=StatsOverlayWindow::BuildStatsRows(s);
+        Assert::IsTrue(Find(rows,L"Cadence:").value==L"3:2 expected   0 extra refreshes");
+        for (auto& row:rows) Assert::IsFalse(row.label==L"Frame interval:");
+        s.filmCadence.extraRefreshes=1;
+        Assert::IsTrue(s.CadenceText()==L"3:2 expected   1 extra refresh");
+        Assert::IsTrue(s.OutputByCause().unplannedRepeats==0);
+        VerifyNative(s);
+        s.displayCounters.fresh=false;
+        Assert::IsTrue(s.CadenceText().Find(L"N/A")>0);
+        s.displayCounters.fresh=true;
+        s.displayCounters.error=1;
+        Assert::IsTrue(s.CadenceText().Find(L"N/A")>0);
+        s.displayCounters.error=0;
+        s.headroom.smoothMotion=true;
+        Assert::IsTrue(s.CadenceText()==L"Smooth Motion");
+        s.headroom.smoothMotion=false;
+        s.displayRefreshRate=24;
+        Assert::IsTrue(s.CadenceText()==L"1:1");
+        Assert::IsTrue(Find(StatsOverlayWindow::BuildStatsRows(s),L"Frame interval:").value.size()>0);
+        s.displayRefreshRate=60;
+        Assert::IsTrue(s.CadenceText().Find(L"N/A")>0);
+        s.playbackPhase=OsdPlaybackSession::Phase::WarmingUp;
+        Assert::IsTrue(s.CadenceText().Find(L"Measuring")>0);
+    }
+
+    TEST_METHOD(CadenceManualResetIsRelativeAndNewSessionClearsTheBaseline)
+    {
+        OsdOutputBaseline baseline;
+        OsdCounters vp{};
+        DisplayCountersV2 d{};
+        d.cutoff=100;
+        DisplayCadenceV1 film{24,60,100,5,true};
+        baseline.Apply(vp,d,true,&film);
+        Assert::IsTrue(!film.intervals && !film.extraRefreshes);
+        film={24,60,106,7,true};
+        baseline.Apply(vp,d,false,&film);
+        Assert::IsTrue(film.intervals==6 && film.extraRefreshes==2);
+        d.cutoff=200;
+        film={24,60,102,6,true};
+        baseline.Apply(vp,d,false,&film);
+        Assert::IsTrue(film.intervals==102 && film.extraRefreshes==6);
+    }
+
     TEST_METHOD(WindowedFilmUsesDrawBudgetAndPreservesUnmatchedCadenceCounters)
     {
         Meter m;
@@ -1232,6 +1440,96 @@ public:
         s.displayCounters.cutoff=0;
         s.UpdateFrameHistory(saved,20000,0);
         Assert::IsTrue(!saved.present && s.frameHistoryText.IsEmpty());
+    }
+
+    TEST_METHOD(SmoothMotionCostsUseCompleteInputsAndIndividualOutputs)
+    {
+        auto w=std::make_unique<PassiveDisplayStatistics::HeadroomWindow>();
+        int64_t clock=100000;
+        const auto push=[&](uint64_t input, bool first, double work, int tail, double hz=24.0) {
+            clock+=16667;
+            auto i=Frame(clock-9000);
+            i.hz=60; i.slotWorkMs=work; i.drawWorkMs=work;
+            i.motionInput=input; i.motionSourceHz=hz; i.firstMotionDraw=first;
+            // Selected picture and input packet are deliberately different.
+            i.source=uint64_t(clock);
+            auto e=Present(i.start,clock); e.mode=3; e.packetEnd=i.end+tail;
+            w->Record(i,e,clock-16667,1000000);
+        };
+        push(10,false,1,0); // observer joined mid-picture
+        push(11,true,12,2000);
+        push(11,false,1,1000);
+        Assert::IsTrue(w->Snapshot().smoothMotion && !w->Snapshot().sourceSamples);
+        push(12,true,17,1000);
+        push(12,false,1,2000);
+        push(12,false,1,1000);
+        push(13,true,2,0);
+        const auto h=w->Snapshot();
+        Assert::IsTrue(h.sourceSamples==2 && h.frameSamples==7);
+        // The two input batches cost 14 and 20. Overlapping packet tails
+        // must not be added again to the input's work.
+        Assert::AreEqual(17.0,h.sourceAverage.usedMs,0.00001);
+        Assert::AreEqual(40.8,h.sourceAverage.usedPercent,0.00001);
+        Assert::AreEqual(20.0,h.sourcePeak.usedMs,0.00001);
+        Assert::AreEqual(48.0,h.sourcePeak.usedPercent,0.00001);
+        Assert::AreEqual(42.0/7,h.average.usedMs,0.00001);
+        Assert::AreEqual(18.0,h.peak.usedMs,0.00001);
+        Assert::AreEqual(108.0,h.peak.usedPercent,0.00001);
+        push(14,true,4,0,25);
+        Assert::IsTrue(!w->Snapshot().sourceSamples && w->Snapshot().frameSamples==1);
+        push(15,true,5,0,25);
+        Assert::AreEqual(10.0,w->Snapshot().sourcePeak.usedPercent,0.00001);
+        push(0,false,3,0,0);
+        Assert::IsTrue(!w->Snapshot().smoothMotion && w->Snapshot().frameSamples==1);
+        Assert::IsTrue(w->Snapshot().samples==10 && !w->Snapshot().sourceSamples);
+        push(16,true,9,0);
+        Assert::IsTrue(!w->Snapshot().sourceSamples && w->Snapshot().frameSamples==1);
+        w->Clear();
+        push(16,false,1,0);
+        push(17,true,13,0);
+        Assert::IsTrue(!w->Snapshot().sourceSamples);
+        for (int j=18;j<=319;++j) push(j,true,1,0);
+        const auto rolling=w->Snapshot();
+        Assert::IsTrue(rolling.frameSamples==300 && rolling.sourceSamples==299);
+        Assert::AreEqual(1.0,rolling.sourcePeak.usedMs,0.00001);
+    }
+
+    TEST_METHOD(SmoothMotionShowsTwoIndependentRowsOnlyWhileMixing)
+    {
+        auto s=Example(true);
+        Graphics g;
+        const auto rows=[&] { return StatsOverlayLayout::Arrange(g.dc,StatsOverlayWindow::BuildStatsRows(s)); };
+        s.displayCounters.fresh=true;
+        s.headroom.smoothMotion=true;
+        s.headroom.frameSamples=300;
+        s.headroom.average={8.59,51.5,8.09};
+        s.headroom.peak={18.69,112.04,-2.01};
+        s.frameHistoryText=L"stale";
+        Assert::IsTrue(Find(rows(),L"Source (5s):").value==L"---");
+        s.headroom.sourceSamples=119;
+        s.headroom.sourceAverage={14.5,34.8,27.17};
+        s.headroom.sourcePeak={23.5,56.4,18.17};
+        for (bool windowed : {false,true}) {
+            if (windowed) s.surfaceMode=L"Windowed / LG HDR QHD";
+            const auto list=rows();
+            for (const auto& row:list) Assert::IsFalse(row.label==L"Frame (5s):");
+            const auto& source=Find(list,L"Source (5s):");
+            const auto& output=Find(list,L"Output (5s):");
+            Assert::IsTrue(source.value==L"avg 14.50 ms (35%)   max 23.50 ms (56%)" && !source.wrap);
+            Assert::IsTrue(output.value==L"avg 8.59 ms (52%)   max 18.69 ms (112%)" && !output.wrap);
+            VerifyNative(s);
+        }
+        StatsData::FrameHistory saved{1,2,3,60,9,20};
+        s.displayCounters.cutoff=3;
+        s.UpdateFrameHistory(saved,1000,60);
+        Assert::IsTrue(!saved.present && s.frameHistoryText.IsEmpty());
+        s.displayCounters.fresh=false;
+        Assert::IsTrue(Find(rows(),L"Output (5s):").value==L"---" && Find(rows(),L"Source (5s):").value==L"---");
+        s.playbackPhase=OsdPlaybackSession::Phase::WarmingUp;
+        Assert::IsTrue(Find(rows(),L"Output (5s):").value==L"warming..." && Find(rows(),L"Source (5s):").value==L"warming...");
+        s.headroom={};
+        for (const auto& r:rows()) Assert::IsFalse(r.label==L"Source (5s):" || r.label==L"Output (5s):");
+        Assert::IsTrue(Find(rows(),L"Frame (5s):").value==L"warming...");
     }
 
     TEST_METHOD(FrameKeepsFiveSecondCompletionAndMaxWithoutSubmitOrHeadroomRows)

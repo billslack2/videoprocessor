@@ -38,6 +38,22 @@ struct DisplayCountersV2 : DisplayCountersV1
     bool hasPlannedRepeats = false;
 };
 
+// Optional V9 output. Cadence observations share the display cutoff but
+// are separate from playback correction and single-refresh hold counters.
+struct DisplayCadenceV1
+{
+    double sourceHz = 0, displayHz = 0;
+    uint64_t intervals = 0, extraRefreshes = 0;
+    bool eligible = false;
+
+    // Keep session totals available for the OSD's manual reset baseline.
+    void ClearCurrent()
+    {
+        sourceHz = displayHz = 0;
+        eligible = false;
+    }
+};
+
 // Ten-second minima may come from different presentations.
 struct PresentationHeadroomV1
 {
@@ -76,6 +92,15 @@ struct PresentationHeadroomV4 : PresentationHeadroomV3
 {
     double worstRemainingMs = 0;
     bool hasWorstRemaining = false;
+};
+
+// V8 keeps the original per-output measurements and adds work grouped by
+// incoming picture. Old hosts receive only their requested prefix.
+struct PresentationHeadroomV5 : PresentationHeadroomV4
+{
+    Frame sourceAverage{}, sourcePeak{};
+    uint32_t sourceSamples = 0;
+    bool smoothMotion = false;
 };
 
 // Optional observer export. No queue-derived or predicted delay values.

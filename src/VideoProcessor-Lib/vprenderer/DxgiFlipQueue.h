@@ -170,6 +170,16 @@ public:
         return Same(lease) && !reserved && lateCredit.Consume(result);
     }
 
+    // Only after a proven timeout surplus and a normal third-slot wait.
+    // The following source must acquire its own slot in the ordinary way.
+    bool RetireReservedMotionCredit()
+    {
+        if (!HasCredit() || TimedOut() || lateCredit.owed || lateCredit.recovering) return false;
+        reserved=false;
+        eligible.store(false,std::memory_order_release);
+        return true;
+    }
+
     // Reserve an already free slot for the next FIFO head. Unlike a
     // retired spare this credit is carried through the normal Present.
     // A failed poll must leave the watchdog and any late signal intact.

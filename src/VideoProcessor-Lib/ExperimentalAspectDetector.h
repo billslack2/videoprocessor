@@ -39,6 +39,7 @@ struct Result {
     // unsupported edge remains unknown, never a fabricated picture certificate.
     bool nativePerimeterMeasured=false;
     bool fullExtentQualified=false, pictureEdgeSupported[4]{};
+    bool structuredRows[2]{};
     double unpairedBoundarySupport[4]{}, fullExtentScore=0;
     // Axis indices follow the directional scans (horizontal X, vertical Y).
     bool opposingMatteQualified[2]{}, exteriorPictureConflict[2]{};
@@ -836,6 +837,22 @@ Result Measure(int width,int height,int nominalBlack,Read read,Allow allow,
                 return true;
             };
             bool coherent=structuredChannel(&Pixel::luma);
+            // Reuse the worker's three measured strips. A graphic confined to
+            // one corner, a raised matte or a few subtitle strokes cannot
+            // establish picture across the row. Never use the chroma-only
+            // or solid-field shortcuts for a moving vertical endpoint.
+            if (alongRow && coherent && !competingMatteBoundary[side]) {
+                bool broad = true;
+                for (int q=0; q<4 && broad; ++q) {
+                    int supported=0;
+                    for (int lane=q*12; lane<(q+1)*12; ++lane)
+                        if (strips[0][lane].luma>nominalBlack+16 &&
+                            strips[1][lane].luma>nominalBlack+16 &&
+                            strips[2][lane].luma>nominalBlack+16) ++supported;
+                    broad = supported>=9;
+                }
+                out.structuredRows[side/2]=broad;
+            }
             if(PixelReader<Read>::hasChroma)
                 coherent=coherent || structuredChannel(&Pixel::u) || structuredChannel(&Pixel::v);
             // A color conflict inside a proposed matte only vetoes that crop.

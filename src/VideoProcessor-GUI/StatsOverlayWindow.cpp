@@ -566,6 +566,35 @@ const wchar_t* StatsData::ObservedPresentName() const
     return PresentModeName(observedPresentMode);
 }
 
+bool StatsData::HasFilmIntervals() const
+{
+    return hasPlaybackCounters && !headroom.smoothMotion &&
+        playbackPhase == OsdPlaybackSession::Phase::Counting &&
+        displayCounters.fresh && !displayCounters.error && filmCadence.eligible && filmCadence.intervals &&
+        PresentationConfig::FilmTo60(refreshRate, displayRefreshRate) &&
+        PresentationConfig::MatchedSourceRate(filmCadence.sourceHz, refreshRate) &&
+        PresentationConfig::MatchedSourceRate(filmCadence.displayHz, displayRefreshRate);
+}
+
+CString StatsData::CadenceText() const
+{
+    if (headroom.smoothMotion) return L"Smooth Motion";
+    if (!hasPlaybackCounters) return {};
+    if (PresentationConfig::MatchedCaptureRate(refreshRate, displayRefreshRate)) return L"1:1";
+    if (!PresentationConfig::FilmTo60(refreshRate, displayRefreshRate)) return {};
+
+    // The rates predict the pattern. Only consecutive screen timestamps
+    // establish extra refreshes. Never treat a missing observer as a zero.
+    if (playbackPhase != OsdPlaybackSession::Phase::Counting)
+        return L"3:2 expected   Measuring...";
+    const auto& film = filmCadence;
+    if (!HasFilmIntervals())
+        return L"3:2 expected   Extra refreshes N/A";
+    CString text;
+    text.Format(L"3:2 expected   %llu extra refresh%s", film.extraRefreshes, film.extraRefreshes == 1 ? L"" : L"es");
+    return text;
+}
+
 const wchar_t* StatsData::PresentModeName(uint32_t mode)
 {
     switch (mode) {
@@ -596,7 +625,8 @@ static CString ApproximateInterval(double seconds)
 void StatsData::UpdateFrameHistory(FrameHistory& saved, uint64_t now, double hz)
 {
     frameHistoryText.Empty();
-    if (playbackPhase != OsdPlaybackSession::Phase::Counting || !displayCounters.cutoff) {
+    // A saved single-rate window cannot describe a mixed stream or vice versa.
+    if (headroom.smoothMotion || playbackPhase != OsdPlaybackSession::Phase::Counting || !displayCounters.cutoff) {
         saved = {};
         return;
     }
@@ -907,13 +937,19 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
 
         const auto& h = stats.headroom;
         const bool counting = stats.playbackPhase == OsdPlaybackSession::Phase::Counting;
-        CString frame(counting ? L"---" : L"warming...");
-        if (counting && !stats.frameHistoryText.IsEmpty())
-            frame = stats.frameHistoryText;
-        else if (counting && stats.displayCounters.fresh && !stats.displayCounters.error && h.frameSamples)
-            frame = format(L"avg %.2f ms (%.0f%%)   max %.2f ms (%.0f%%)",
-                h.average.usedMs, h.average.usedPercent, h.peak.usedMs, h.peak.usedPercent);
-        add(L"Frame (5s):", frame, false);
+        const auto cost = [&](const auto& avg, const auto& peak, uint32_t samples) -> CString {
+            if (!counting) return L"warming...";
+            if (!stats.displayCounters.fresh || stats.displayCounters.error || !samples) return L"---";
+            return format(L"avg %.2f ms (%.0f%%)   max %.2f ms (%.0f%%)",
+                avg.usedMs, avg.usedPercent, peak.usedMs, peak.usedPercent);
+        };
+        if (h.smoothMotion) {
+            add(L"Source (5s):", cost(h.sourceAverage, h.sourcePeak, h.sourceSamples), false);
+            add(L"Output (5s):", cost(h.average, h.peak, h.frameSamples), false);
+        } else {
+            add(L"Frame (5s):", counting && !stats.frameHistoryText.IsEmpty()
+                ? stats.frameHistoryText : cost(h.average, h.peak, h.frameSamples), false);
+        }
 
         CString drift, correction;
         stats.FormatClockRows(drift, correction);
@@ -928,7 +964,12 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
                 ApproximateInterval(1.0/std::abs(interval)).GetString());
         else if (cadence.Find(L"Drop")==0 || cadence.Find(L"Repeat")==0)
             cadence=L"Est. " + cadence;
-        add(L"Frame interval:", cadence, false);
+        const auto pattern = stats.CadenceText();
+        if (!pattern.IsEmpty()) add(L"Cadence:", pattern, false);
+        // At 24 -> 60 the rate difference describes intentional conversion.
+        // "Repeat every <1s" would imply an impending clock correction.
+        if (pattern.IsEmpty() || !PresentationConfig::FilmTo60(stats.refreshRate, stats.displayRefreshRate))
+            add(L"Frame interval:", cadence, false);
         add(L"Correction:", correction, false);
     }
     else

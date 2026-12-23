@@ -3,6 +3,7 @@
 #include <vprenderer/TemporalCueEvidence.h>
 #include <vprenderer/TemporalRenderer.h>
 #include <limits>
+#include <SubtitleMeasurementWorker.h>
 #include <memory>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -172,6 +173,76 @@ public:
         source.complete=true;
         source.placement.glyphScale=std::numeric_limits<float>::quiet_NaN();
         Assert::IsTrue(source.Build().status==Status::Unknown);
+    }
+
+    TEST_METHOD(FullHeightWorkerProtectsNativeTextWithoutGrantingAbsence) {
+        constexpr int width=3840,height=2160;
+        std::vector<uint16_t> image(size_t(width)*height*2,512<<6);
+        AnalysisLumaSource pixels{reinterpret_cast<const uint8_t*>(image.data()),image.size()*2,
+            width,height,width*2,width*2,AnalysisLumaFormat::P210,VideoFrameEncoding::V210,ColorSpace::BT_2020,3};
+        auto worker=std::make_unique<SubtitleMeasurementSampler>();
+        auto input=std::make_unique<Source>();
+        auto& context=input->context;
+        input->composed=false;input->complete=false;input->placement={};input->accepted={};
+        auto scan=[&](int offset,int caption,bool request=true) {
+            std::fill_n(image.begin(),width*height,uint16_t(174<<6));
+            for(int y=0;y<height;++y)
+                std::fill_n(image.begin()+y*width+offset,48,uint16_t(512<<6));
+            if(caption==4 || caption==5) {
+                // A broad dash at moderate PQ contrast. A moving highlight
+                // happens to match the ink at just one distant sample.
+                for(int y=1831;y<1847;++y)
+                    std::fill_n(image.begin()+y*width+1500,48,uint16_t(420<<6));
+                if(caption==5)image[1624*width+1520]=420<<6;
+            } else if(caption) {
+                // Antialiased, midtone HDR strokes. Vary the number of
+                // strokes and the line, keeping the background moving.
+                const int top=caption==3?155:1831;
+                const int levels[]={92,206,315,376,315,206,92};
+                for(int y=top;y<top+84;++y)for(int i=0;i<(caption==2?12:8);++i)
+                    for(int x=0;x<28;++x)
+                        image[y*width+1500+i*48+x]=uint16_t(levels[x/4]<<6);
+            }
+            ++context.identity.acceptedSequence;++context.identity.sourceFrameNumber;
+            context.identity.captureTimestamp+=41708;
+            SubtitleBoxObservation key;
+            key.identity=context.identity;key.width=width;key.height=height;
+            key.policyGeneration=context.policyGeneration;key.continuityGeneration=context.continuityGeneration;
+            key.sharedPicture.required=true;key.sharedPicture.identity=key.identity;
+            key.measureNativeMix=request;
+            const auto observed=worker->MeasureForPresentation(pixels,key,{},24,{},false,[](const auto&){});
+            SubtitleBoxLookahead::ResolveInto(input->preview,&observed,1,key.policyGeneration,key.continuityGeneration);
+            Assert::IsFalse(ConfirmedSubtitleAbsentForPresentation(observed,input->accepted,key.identity));
+            return input->Build();
+        };
+        const auto clear=scan(120,0),clear2=scan(240,0);
+        Assert::IsTrue(clear.status==Status::MixClear && clear2.status==Status::MixClear);
+        Assert::IsTrue(TemporalRenderer::CompareCueMixEvidence(clear,clear2)==Relation::Compatible);
+        const auto text=scan(300,1),same=scan(500,1);
+        Assert::IsTrue(text.status==Status::NativeText && same.status==Status::NativeText);
+        Assert::IsTrue(TemporalRenderer::CompareCueMixEvidence(text,same)==Relation::Compatible);
+        for(const auto& other : {clear,scan(510,2),scan(520,3),scan(600,0)})
+            Assert::IsTrue(TemporalRenderer::CompareCueMixEvidence(text,other)==Relation::Changed);
+        const auto dash=scan(610,4),sameDash=scan(620,5);
+        Assert::IsTrue(dash.status==Status::NativeText);
+        Assert::IsTrue(TemporalRenderer::CompareCueMixEvidence(dash,clear)==Relation::Changed);
+        Assert::IsTrue(TemporalRenderer::CompareCueMixEvidence(dash,sameDash)==Relation::Compatible);
+        auto& o=input->preview.current;
+        o.analysisRefresh=true;Assert::IsTrue(input->Build().status==Status::Unknown);o.analysisRefresh=false;
+        o.text.workLimit=true;Assert::IsTrue(input->Build().status==Status::Unknown);o.text.workLimit=false;
+        o.pendingRefresh=true;Assert::IsTrue(input->Build().status==Status::Unknown);o.pendingRefresh=false;
+        ++o.nativeMix.policy;Assert::IsTrue(input->Build().status==Status::Unknown);--o.nativeMix.policy;
+        ++o.nativeMix.continuity;Assert::IsTrue(input->Build().status==Status::Unknown);--o.nativeMix.continuity;
+        o.barAuthority=true;Assert::IsTrue(input->Build().status==Status::Unknown);o.barAuthority=false;
+        o.discontinuity=true;Assert::IsTrue(input->Build().status==Status::Unknown);o.discontinuity=false;
+        input->accepted.confirmationPending=true;
+        Assert::IsTrue(input->Build().status==Status::Unknown);
+        input->accepted.confirmationPending=false;
+        ++o.nativeMix.identity.captureTimestamp;
+        Assert::IsTrue(input->Build().status==Status::Unknown);
+        Assert::IsTrue(scan(640,0,false).status==Status::Unknown);
+        pixels.generation=999;
+        Assert::IsTrue(scan(700,0).status==Status::Unknown);
     }
 
     TEST_METHOD(AbsenceRequiresExactCompletedEmptyScanAndUncomposedPixels) {

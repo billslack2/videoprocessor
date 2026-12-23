@@ -53,6 +53,7 @@ class OsdOutputBaseline
 {
     OsdCounters vp{};
     DisplayCountersV2 output{};
+    DisplayCadenceV1 film{};
 
     static void Relative(uint64_t& value, uint64_t& start)
     {
@@ -60,11 +61,12 @@ class OsdOutputBaseline
         value -= start;
     }
 public:
-    void Apply(OsdCounters& shown, DisplayCountersV2& d, bool reset)
+    void Apply(OsdCounters& shown, DisplayCountersV2& d, bool reset, DisplayCadenceV1* cadence = nullptr)
     {
         if (reset) {
             vp = shown;
             output = d;
+            film = cadence ? *cadence : DisplayCadenceV1{};
         }
         Relative(shown.queueDroppedFrames, vp.queueDroppedFrames);
         Relative(shown.repeatPresents, vp.repeatPresents);
@@ -78,6 +80,10 @@ public:
         Relative(d.plannedRepeats, output.plannedRepeats);
         Relative(d.held, output.held);
         Relative(d.dxgiHeld, output.dxgiHeld);
+        if (cadence) {
+            Relative(cadence->intervals, film.intervals);
+            Relative(cadence->extraRefreshes, film.extraRefreshes);
+        }
     }
 };
 
@@ -143,6 +149,9 @@ struct StatsData : OsdCounters
 {
     bool hasPlaybackCounters = false;
     DisplayCountersV2 displayCounters;
+    DisplayCadenceV1 filmCadence{};
+    bool HasFilmIntervals() const;
+    CString CadenceText() const;
     SceneAdjustment adjustment{};
     // UI samples only. Never change observer validity or the scheduler's inputs.
     static constexpr uint64_t BriefGapMs = 6000;
@@ -159,12 +168,12 @@ struct StatsData : OsdCounters
     CString DriftRateText() const;
     CString lastDriftRate;
     bool briefClockGap=false;
-    PresentationHeadroomV4 headroom;
+    PresentationHeadroomV5 headroom;
     uint32_t observedPresentMode = 0;
     uint32_t lastObservedPresentMode = 0;
     CString lastObservedDrift, lastObservedCorrection;
     // A display-only copy of a completed five-second window. Keep the
-    // actual V7 headroom, display counters and playback decisions untouched.
+    // actual headroom, display counters and playback decisions untouched.
     static constexpr uint64_t ObservationHistoryMs = 15000;
     struct FrameHistory {
         uint64_t tick=0;

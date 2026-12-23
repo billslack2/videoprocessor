@@ -1,5 +1,6 @@
 #include <pch.h>
 #include "PassiveDisplayObserver.h"
+#include "SmoothMotionStartup.h"
 #include "DisplayIncidentHistory.h"
 #include "PhaseForecast.h"
 #include <pdh.h>
@@ -146,9 +147,12 @@ public:
     PlaybackLoad load;
     History events{*this};
     PassiveDisplayStatistics::PhaseForecast predictor;
+    SmoothMotionStartup::FirstDisplay motionFirst;
     void Matched(const PassiveDisplayStatistics::OutputIntent& i, const PassiveDisplayProtocol::Message& e,
         int64_t hz, const DisplayCountersV2& counts, uint32_t cycles, uint64_t prior,
         const PassiveDisplayStatistics::DisplayDelay& delay) noexcept override {
+        if (!i.trackSources && i.perRefresh)
+            motionFirst.Record(delay,i.plannedRepeat || i.repeat,cycles);
         using Kind=PassiveDisplayStatistics::PhaseForecast::Kind;
         const auto now=ObserverQpc();
         const auto r=predictor.Observe(i,e,hz,counts,cycles,prior,delay,now);
@@ -285,10 +289,11 @@ struct PassiveDisplayObserver::State {
     std::atomic<uint32_t> targetThread{0};
     mutable std::mutex publicationMutex;
     DisplayCountersV2 publication;
-    PresentationHeadroomV4 publishedHeadroom{};
+    PresentationHeadroomV5 publishedHeadroom{};
+    DisplayCadenceV1 publishedCadence{};
     PassiveDisplayStatistics::PhaseWindow publishedWindow{};
     int64_t publishedFrequency = 0;
-    PassiveDisplayStatistics::DisplayDelay publishedDelay{}, loggedDelay{};
+    PassiveDisplayStatistics::DisplayDelay publishedDelay{}, loggedDelay{}, publishedMotionFirst{};
     int64_t frequency = 0;
     uint64_t lastStatusTick = 0;
     DisplayObserverRetry retry;
@@ -318,6 +323,7 @@ struct PassiveDisplayObserver::State {
         }
         auto delay = meter.LatestDelay();
         const auto headroom = meter.Headroom();
+        const auto cadence = meter.Cadence();
         const auto current = ObserverQpc();
         if (!next.fresh || frequency <= 0 || current < delay.screen ||
             current - delay.screen > 3 * frequency) delay = {};
@@ -336,7 +342,10 @@ struct PassiveDisplayObserver::State {
         publishedWindow = incidents.predictor.Window(delay,next,frequency);
         publication = next;
         publishedHeadroom = headroom;
+        publishedCadence = cadence;
         publishedDelay = delay;
+        if (incidents.motionFirst.Matches(delay)) publishedMotionFirst=incidents.motionFirst.Get();
+        else publishedMotionFirst.screen=0;
         publishedFrequency = frequency;
     }
 
@@ -598,7 +607,7 @@ PassiveDisplayStatistics::DisplayDelay PassiveDisplayObserver::LatestDelay() con
 // No wait and no I/O from startup recovery or scene correction. On contention the current source advances.
 bool PassiveDisplayObserver::TrySample(PassiveDisplayStatistics::DisplayDelay& frame,
     DisplayCountersV1& counts, int64_t& hz, PassiveDisplayStatistics::PhaseWindow* window,
-    const char** failure) const {
+    const char** failure,bool firstMotion) const {
     const auto miss=[failure](const char* why) {
         if (failure) *failure=why;
         return false;
@@ -610,7 +619,8 @@ bool PassiveDisplayObserver::TrySample(PassiveDisplayStatistics::DisplayDelay& f
     if (!state->publication.fresh) return miss(state->publication.error ? "observer_error" : "observer_stale");
     if (state->publication.cutoff != state->meter.Cutoff()) return miss("publication_cutoff");
     counts = state->publication;
-    frame = state->publishedDelay;
+    if (firstMotion && !state->publishedMotionFirst.screen) return miss("no_first_motion_display");
+    frame = firstMotion ? state->publishedMotionFirst : state->publishedDelay;
     hz = state->publishedFrequency;
     if (window) *window=state->publishedWindow;
     return true;
@@ -624,8 +634,10 @@ void PassiveDisplayObserver::SetPreviewSuspended(bool suspended) noexcept {
 }
 // UI only. This mutex protects a short snapshot copy and never touches
 // the render producer. The cutoff makes delayed pre-reset events harmless.
-DisplayCountersV2 PassiveDisplayObserver::Snapshot(bool reset, PresentationHeadroomV4* headroom) const {
+DisplayCountersV2 PassiveDisplayObserver::Snapshot(bool reset, PresentationHeadroomV5* headroom,
+    DisplayCadenceV1* cadence) const {
     if (headroom) *headroom = {};
+    if (cadence) *cadence = {};
     if (!state) return {};
     if (reset) state->meter.RequestReset(ObserverQpc());
     const auto floor = state->meter.Cutoff();
@@ -643,6 +655,10 @@ DisplayCountersV2 PassiveDisplayObserver::Snapshot(bool reset, PresentationHeadr
         // Mark stale asynchronously without retiring pending submissions.
         if (age < 0 || age > 3 * hz.QuadPart) result.fresh = false;
         else if (headroom) *headroom = state->publishedHeadroom;
+    }
+    if (cadence && state->publication.cutoff == floor) {
+        *cadence = state->publishedCadence;
+        if (!result.fresh) cadence->ClearCurrent();
     }
     return result;
 }

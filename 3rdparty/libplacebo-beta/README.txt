@@ -3,19 +3,45 @@ Branch: codex/vp-master-beta
 Base commit: a89f8241bfd6c5f5affaa9c3ce39fa2b1767b8c7
 Upstream: a83aaeb4e60fdd7ed01619885f4f42bb0ef34eaa (API 387)
 API: 388; fix version: 0; PE architecture: x86-64
-Source state: base commit with source/early-peak.patch and source/split-readback.patch
-applied in order. The complete source ZIP includes both changes and the
-historical translated ROI copy. Patches are against normalized LF sources.
+The complete source ZIP includes the pinned submodules, the translated
+subtitle ROI copy from the base commit and the following patches in order.
+  1. early-peak.patch
+  2. split-readback.patch
+  3. mix-peak-v1.patch
+Build directly from the ZIP. Do not apply the patches again.
+
+The last patch is a byte-preserving delta from the previous bundled ZIP.
+Apply it only to a clean extraction of that earlier archive with line
+endings preserved, including CRLF on removed src/tests/d3d11.c lines.
+Previous ZIP SHA256: 5c67e880386aa4aeecaac44c43a5698622e94e14bc7533e311e0af59a1316b07
+mix-peak-v1.patch SHA256: 4b54fbadbb1f727d97442a678094d0b5fdcb7dceab0f8a691b433e82349f0d67
 Runtime pl_version(): v7.388.0
 DLL: libplacebo-388.dll
-DLL SHA256: 7b9b99c579a9d7ce2f2a9917a9d88a93653cf06c2e0244d92daddf3083028f90
+DLL SHA256: 9759f7795d95b3374d5d7419d9ba3bc81ab293c9e009cdd239370a591168b161
 Source archive: libplacebo-7.388.0-vp-source.zip
-Source archive SHA256: 5c67e880386aa4aeecaac44c43a5698622e94e14bc7533e311e0af59a1316b07
-Build: MSYS2 mingw64 GCC 16.1.0; Meson 1.11.2; Ninja 1.13.2; x64 Release -O3.
+Source archive SHA256: 74b24af1636790843738f47abc04ef094b2cebed30a476d822731708b9a297f9
+Build: MSYS2 mingw64 GCC 16.1.0, Meson 1.11.2, Ninja 1.13.2, x64 Release -O3.
 D3D11, shaderc, lcms2 and libdovi enabled; Vulkan/OpenGL and glslang disabled.
 Dependencies: shaderc 2026.2.1; SPIRV-Cross 0.68.0; lcms2 2.19; libdovi 3.4.0.
-All 15 native library suites passed, including D3D11 hardware/WARP, ROI copy,
-analysis crop, timers, early histogram copy and gamut restoration.
+
+Run these commands in an MSYS2 MINGW64 shell at the extracted source root.
+  meson setup build --buildtype=release --default-library=shared --wrap-mode=nodownload \
+    -Dd3d11=enabled -Dshaderc=enabled -Dglslang=disabled -Dlcms=enabled \
+    -Ddovi=enabled -Dlibdovi=enabled -Dtests=true -Ddemos=false \
+    -Dvulkan=disabled -Dopengl=disabled
+  meson compile -C build
+  meson test -C build --print-errorlogs
+
+The normal VP build copies bin/libplacebo-388.dll with its dependencies.
+The hash above identifies the supplied DLL. PE link timestamps can change
+the hash on a local rebuild.
+
+All 15 native library suites passed for this DLL. The D3D11 tests cover
+11 additional mix cases on each of an NVIDIA GeForce RTX 3080 and the
+Microsoft Basic Render Driver. They compare synthetic PQ output pixels
+and HDR metadata to an unprepared mix and exercise invalidation, cache
+hits, cancellation and teardown. They do not measure HDMI playback.
+
 D3D11 now submits the single-use peak histogram copy at the first successful
 detector dispatch. Scaling and contrast recovery can overlap readback. Mapping
 still uses this frame's histogram and can wait for its completion. Delayed mode,
@@ -27,6 +53,19 @@ the tone mapping boundary. The owner guarantees immutable queued pixels
 and changes the ticket on source or processing epoch changes. A mismatch,
 normal draw, flush, reset or shutdown discards pending work. The commit
 uses the actual target and overlays. No previous-frame detector fallback.
+
+Smooth Motion can prepare the first uncached contributor to a frame mix
+before the draw via three private exports resolved by name.
+  pl_vp_mix_peak_prepare_v1
+  pl_vp_mix_peak_cancel_v1
+  pl_vp_mix_peak_stats_v1
+The renderer serializes calls, keeps source pixels and metadata immutable
+and cancels pending work before releasing resources. A changed signature,
+source, target description or render parameters invalidates the prepared
+pass. A cache hit or unavailable preparation uses the ordinary draw path.
+The DLL retains all 542 previous exports and the same imported DLLs.
+No public headers or import libraries changed.
+
 All eight transitive runtime DLLs remain byte-identical to stable.
 Pinned submodules:
 74d8a6cb930c68ef617b202c3ff3c59d919e086b 3rdparty/Vulkan-Headers (v1.4.345)

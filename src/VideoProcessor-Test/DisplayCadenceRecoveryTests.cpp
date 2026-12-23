@@ -4,6 +4,7 @@
 #include <cmath>
 #include <string>
 #include <vprenderer/DisplayCadenceHealth.h>
+#include <vprenderer/MotionPeakPreparation.h>
 #include <vprenderer/DisplayCadenceRecovery.h>
 #include <vprenderer/DisplayVsyncClock.h>
 
@@ -1511,6 +1512,555 @@ namespace Tests
                 if (kind==12) a.counts.cutoff++;
                 Assert::IsFalse(a.Take(kind!=13));
                 Assert::IsFalse(a.policy.Pending());
+            }
+        }
+    };
+}
+
+#include <vprenderer/SmoothMotionStartup.h>
+
+namespace Tests
+{
+    TEST_CLASS(SmoothMotionStartupTests) {
+        using Policy=SmoothMotionStartup;
+        using Result=Policy::Result;
+        struct Feed {
+            Policy policy;
+            int64_t ticket=1000000;
+            Policy::Submission s{{7,2,11,4,123,321,4},600,1000000,1000000,24,59.951,4,3,true};
+            Policy::Receipt receipt{};
+            Policy::Delay f{};
+            DisplayCountersV1 counts{};
+            unsigned verified=0;
+            bool ongoing=true;
+            Feed() {
+                counts.cutoff=ticket;
+                counts.fresh=true;
+                counts.intervals=counts.displayed=200;
+            }
+            Result Step(double excess=41.667,double lead=35,int fault=0) {
+                const double p=1000./s.captureHz;
+                const auto prior=receipt;
+                const double backlog=3*p+excess;
+                s.now+=std::llround(1000*p);
+                ++s.source;
+                s.depth=excess>p*.85 ? 4:3;
+                receipt={s.source-2,s.now,s.now-10000-std::llround(1000*backlog),
+                    s.now-10000,2*p,s.depth};
+                if(fault==1) receipt.historyMs=0;
+                if(fault==2) ++receipt.selected;
+                if(fault==3) receipt.depth=s.depth=3;
+                f.generation=s.output.generation;
+                f.epoch=s.output.epoch;
+                f.viewport=s.output.viewport;
+                f.revision=s.output.revision;
+                f.chain=s.output.chain;
+                f.source=prior.selected;
+                f.swapEnd=prior.swapEnd;
+                f.screen=prior.swapEnd+std::llround(lead*1000);
+                f.mode=3;
+                f.leadMs=lead;
+                f.totalMs=prior.historyMs+6+(f.screen-prior.callback)/1000.;
+                ++counts.displayed;
+                ++counts.intervals;
+                if(fault==4) ++f.swapEnd; // same picture, another draw
+                if(fault==5) f.mode=4;
+                if(fault==6) f.totalMs+=30;
+                if(fault==7) ++counts.gaps;
+                if(fault==8) ++counts.held;
+                if(fault==9) ++counts.discarded;
+                if(fault==10) ++f.viewport;
+                if(fault==11) counts.fresh=false;
+                if(fault==12) f.uncertainPhase=true;
+                if(fault==13) ++counts.cutoff;
+                if(fault==14) ++f.epoch;
+                if(fault==15) s.eligible=false;
+                if(fault==16) ++f.generation;
+                if(fault==17) ++counts.repeated;
+                if(fault==18) f.screen=s.now-400000;
+                const auto r=policy.Observe(ticket,s,receipt,f,counts,counts.cutoff,ongoing);
+                if(r==Result::Verified) ++verified;
+                return r;
+            }
+            bool Trim(size_t draws=3,size_t submitted=2,bool same=true,bool ready=true) {
+                return policy.Advance(ticket,s.output,s.source,s.now+12000,draws,submitted,same,ready,counts.cutoff);
+            }
+            bool Late(int n=90) {
+                for(int j=0;j<n;++j) if(Step()==Result::Candidate) return true;
+                return false;
+            }
+        };
+    public:
+        TEST_METHOD(EarlyHistogramNeedsPacedLinearSlackAndAdmissibleNextPicture) {
+            Assert::IsTrue(MotionPeakPreparation::Window(true,true,2000000));
+            Assert::IsFalse(MotionPeakPreparation::Window(false,true,20000000));
+            Assert::IsFalse(MotionPeakPreparation::Window(true,false,20000000));
+            Assert::IsFalse(MotionPeakPreparation::Window(true,true,1999999));
+            Assert::IsFalse(MotionPeakPreparation::Window(true,true,-10000));
+            Assert::IsTrue(MotionPeakPreparation::NewNeighbor(0.6,true,true));
+            Assert::IsFalse(MotionPeakPreparation::NewNeighbor(0.6,false,true));
+            Assert::IsFalse(MotionPeakPreparation::NewNeighbor(0.6,true,false));
+            Assert::IsFalse(MotionPeakPreparation::NewNeighbor(1.,true,true));
+            Assert::IsFalse(MotionPeakPreparation::NewNeighbor(0.,true,true));
+        }
+        TEST_METHOD(EarlyHistogramIsUnavailableOnStandardLibraryAndInvalidatedPerContext) {
+            MotionPeakPreparation stage;
+            Assert::IsFalse(stage.Enabled());
+            MotionPeakPreparation::Context c{1,2,3,4,5};
+            pl_tex_t tex{};pl_frame frame{};
+            frame.num_planes=1;frame.planes[0].texture=&tex;
+            stage.Observe(c,frame,frame,true);
+            Assert::IsTrue(stage.Ready(c));
+            Assert::IsFalse(stage.Ready({2,2,3,4,5}));
+            Assert::IsFalse(stage.Ready({1,3,3,4,5}));
+            Assert::IsFalse(stage.Ready({1,2,4,4,5}));
+            Assert::IsFalse(stage.Ready({1,2,3,5,5}));
+            Assert::IsFalse(stage.Ready({1,2,3,4,6}));
+            stage.Reset(nullptr);
+            Assert::IsFalse(stage.Ready(c));
+            stage.Observe(c,frame,frame,false);
+            Assert::IsFalse(stage.Ready(c));
+        }
+        TEST_METHOD(MixedDrawClockUsesOnlySuccessfulSubmissionsAndBoundsCatchup) {
+            Policy::DrawClock clock;
+            const int64_t t=1000000000, d=16666667;
+            clock.Begin(true,7,3,60.);
+            Assert::IsTrue(clock.Due()==0);
+            clock.Submitted(t);
+            Assert::IsTrue(clock.Due()==t+d);
+            clock.Submitted(t+d+500000);
+            Assert::IsTrue(clock.Due()==t+2*d);
+            // No third tick for an intentionally retired insert.
+            clock.Begin(true,7,3,60.);
+            Assert::IsTrue(clock.Due()==t+2*d);
+            clock.Submitted(t+6*d);
+            Assert::IsTrue(clock.Due()==t+7*d-d/3);
+            // One slow draw cannot permanently push the cadence later.
+            for(int i=0;i<16;++i)clock.Submitted(clock.Due());
+            Assert::IsTrue(clock.Due()==t+19*d);
+            Assert::IsTrue(clock.Due(true)==t+19*d-d/3);
+            clock.Begin(false,7,3,60.);
+            clock.Submitted(t+9*d);
+            Assert::IsTrue(clock.Due()==0);
+            clock.Begin(true,7,3,59.94);
+            clock.Submitted(t);
+            clock.Begin(true,7,4,59.94);
+            Assert::IsTrue(clock.Due()==0);
+            clock.Submitted(t);
+            clock.Begin(true,8,4,59.94);
+            Assert::IsTrue(clock.Due()==0);
+            clock.Submitted(t);
+            clock.Begin(true,8,4,24.);
+            Assert::IsTrue(clock.Due()==0);
+        }
+        TEST_METHOD(OnlyProgressiveFilmConversionRatesCanQualify) {
+            for(double i:{23.976,24.,25.,29.97,50.,59.94,60.})
+                for(double o:{23.976,24.,48.,50.,59.94,59.951,60.,72.,120.}) {
+                    Feed a;
+                    a.s.captureHz=i; a.s.displayHz=o;
+                    bool expected=i<=24 && o>=59.94 && o<=60;
+                    Assert::IsTrue(Policy::Rates(i,o)==expected);
+                    Assert::IsTrue(a.Late()==expected);
+                }
+            Assert::IsTrue(std::abs(Policy::History(208333,125000,1000000)-83.333)<.001);
+            Assert::IsTrue(Policy::History(0,-1,1000000)==0);
+        }
+        TEST_METHOD(AdvanceKeepsEverySourceAndChecksMeasuredGainBeforeAnotherStep) {
+            for(double hz:{23.976,24.}) {
+                Feed a;
+                a.s.captureHz=hz;
+                unsigned draws=0, trims=0;
+                for(int n=0;n<420;++n) {
+                    double excess=1000./hz-trims*1000./a.s.displayHz;
+                    auto state=a.Step(excess);
+                    const size_t planned=(n%2)?3:2;
+                    if(state==Result::Candidate && planned==3) {
+                        Assert::IsTrue(a.policy.Steps()==a.verified);
+                        Assert::IsTrue(a.Trim());
+                        Assert::IsFalse(a.Trim());
+                        ++trims;
+                        draws+=2;
+                    } else draws+=unsigned(planned);
+                }
+                Assert::IsTrue(a.verified==2 && draws==1048);
+                Assert::IsTrue(a.policy.TotalMs()<a.policy.TargetMs()+1000/a.s.displayHz);
+                Assert::IsTrue(a.s.source==1020);
+            }
+        }
+        TEST_METHOD(HealthyFilmAndSlowDesktopPresentationNeverSpendARefresh) {
+            for(double lead:{18.36,27.36,34.92,80.55,98.06}) {
+                Feed a;
+                for(int j=0;j<220;++j) Assert::IsFalse(a.Step(0,lead)==Result::Candidate);
+            }
+            for(int k=1;k<=18;++k) {
+                Feed a;
+                for(int j=0;j<160;++j) Assert::IsFalse(a.Step(41.667,35,k)==Result::Candidate);
+            }
+            Feed noisy;
+            for(int j=0;j<220;++j)
+                Assert::IsFalse(noisy.Step((j%20)?41.667:0)==Result::Candidate);
+        }
+        TEST_METHOD(OnlyThirdDrawOfSamePictureWithReadySuccessorMayAdvance) {
+            Feed a;
+            Assert::IsTrue(a.Late());
+            Assert::IsFalse(a.Trim(2));
+            Assert::IsFalse(a.Trim(3,1));
+            Assert::IsFalse(a.Trim(3,2,false));
+            Assert::IsFalse(a.Trim(3,2,true,false));
+            ++a.s.output.epoch;
+            Assert::IsFalse(a.Trim());
+            Assert::IsTrue(a.Step()==Result::Expired);
+            Assert::IsFalse(a.Late(20));
+            Assert::IsTrue(a.Late());
+        }
+        TEST_METHOD(ObserverRetainsOnlyTheFirstDisplayOfTheSamePicture) {
+            Feed a;
+            a.Step(); a.Step();
+            Policy::FirstDisplay first;
+            first.Record(a.f,false,1);
+            auto later=a.f;
+            later.screen+=16680;
+            later.swapEnd+=12000;
+            first.Record(later,true,1);
+            Assert::IsTrue(first.Matches(later) && first.Get().swapEnd==a.f.swapEnd);
+            ++later.source;
+            first.Record(later,true,1);
+            Assert::IsFalse(first.Matches(later));
+            first.Record(later,false,1);
+            ++later.viewport;
+            Assert::IsFalse(first.Matches(later));
+            first.Record(later,false,2);
+            Assert::IsFalse(first.Matches(later));
+            first.Record(later,false,1);
+            later.mode=4;
+            first.Record(later,true,1);
+            Assert::IsFalse(first.Matches(later));
+        }
+        TEST_METHOD(ViewportChangeReacquiresWithoutNewBudgetOrEvidenceCarry) {
+            Feed a;
+            Assert::IsTrue(a.Late());
+            ++a.s.output.viewport;
+            Assert::IsFalse(a.Trim());
+            Assert::IsFalse(a.Late(20));
+            Assert::IsTrue(a.Late() && a.Trim());
+            ++a.s.output.revision;
+            Assert::IsTrue(a.Step()==Result::Unverified);
+            Assert::IsFalse(a.Late());
+        }
+        TEST_METHOD(DepthJitterRequiresSustainedAgeAndFrequentExtraStock) {
+            for(int every:{2,4}) {
+                Feed a;
+                bool requested=false;
+                for(int k=0;k<100;++k) {
+                    const bool extra=(k%every)==0;
+                    auto result=a.Step(extra?43.:39.,35,extra?0:3);
+                    requested|=result==Result::Candidate;
+                }
+                Assert::IsTrue(requested==(every==2));
+            }
+        }
+        TEST_METHOD(LateActivationOffAndReactivationRequireFreshEvidence) {
+            Feed a;
+            for(int n=0;n<760;++n) Assert::IsFalse(a.Step(0)==Result::Candidate);
+            Assert::IsTrue(a.Late() && a.policy.Selected(a.s.source-2));
+            Assert::IsTrue(a.policy.Stop());
+            Assert::IsFalse(a.Trim());
+            Assert::IsFalse(a.policy.Stop());
+            a.s.now+=90000000;
+            Assert::IsFalse(a.Late(20));
+            Assert::IsTrue(a.Late() && a.Trim());
+            Assert::IsTrue(a.policy.Stop());
+            Assert::IsFalse(a.Late(20));
+            Assert::IsTrue(a.Late() && a.Trim());
+        }
+        TEST_METHOD(StatisticsResetInvalidatesPendingWithoutGivingAnotherAttempt) {
+            Feed a;
+            Assert::IsTrue(a.Late());
+            a.counts.cutoff=a.s.now;
+            Assert::IsFalse(a.Trim());
+            Assert::IsFalse(a.Late(20));
+            Assert::IsTrue(a.Late() && a.Trim());
+            a.counts.cutoff=a.s.now;
+            Assert::IsFalse(a.Late(600));
+            Assert::IsTrue(a.policy.Steps()==1);
+        }
+        TEST_METHOD(NewIncidentRequiresSustainedNormalPlayback) {
+            Feed a;
+            Assert::IsTrue(a.Late() && a.Trim());
+            Assert::IsFalse(a.Late(320));
+            for(int j=0;j<48;++j) a.Step(0);
+            Assert::IsFalse(a.Late(320));
+            for(int j=0;j<110;++j) a.Step(0);
+            Assert::IsTrue(a.policy.Steps()==0);
+            Assert::IsFalse(a.Late(20));
+            Assert::IsTrue(a.Late() && a.Trim());
+        }
+        TEST_METHOD(FullCadencePhaseAfterTwoStepsPermitsASeparateLaterIncident) {
+            Feed a;
+            for(int j=0;j<2;++j) {
+                bool advanced=false;
+                for(int k=0;k<150;++k) {
+                    if(a.Step(j?25.:41.667,35.)==Result::Candidate) {
+                        Assert::IsTrue(a.Trim());
+                        advanced=true;
+                        break;
+                    }
+                }
+                Assert::IsTrue(advanced);
+            }
+            for(int k=0;k<200;++k)
+                Assert::IsFalse(a.Step(k%2?19.:10.,35.)==Result::Candidate);
+            Assert::IsTrue(a.verified==2 && a.policy.Steps()==0);
+            Assert::IsTrue(a.Late() && a.Trim());
+        }
+        TEST_METHOD(StartupOnlyPreferenceUsesTimeSinceMixingStarted) {
+            Feed a;
+            a.ongoing=false;
+            a.s.now+=90000000;
+            Assert::IsTrue(a.Late());
+            a.s.now+=21000000;
+            Assert::IsFalse(a.Late());
+        }
+        TEST_METHOD(IneffectiveStepOrMissingFeedbackNeverRetries) {
+            for(bool missing:{false,true}) {
+                Feed a;
+                Assert::IsTrue(a.Late() && a.Trim());
+                bool rejected=false;
+                for(int n=0;n<500;++n) {
+                    auto r=a.Step(41.667,35,missing?11:0);
+                    rejected|=r==Result::Unverified;
+                    Assert::IsFalse(r==Result::Candidate);
+                }
+                Assert::IsTrue(rejected && a.policy.Steps()==1);
+                // A new HDMI warm-up is independent of the old ticket.
+                a.ticket=a.s.now;
+                a.counts.cutoff=a.ticket;
+                a.counts.fresh=true;
+                Assert::IsTrue(a.Late() && a.Trim());
+            }
+        }
+    };
+}
+
+#include <vprenderer/SmoothMotionCutRecovery.h>
+#include <vprenderer/TemporalRenderer.h>
+
+namespace Tests
+{
+    TEST_CLASS(SmoothMotionCutRecoveryTests) {
+        using Policy=SmoothMotionCutRecovery;
+        using Result=Policy::Result;
+
+        // LG 2026-12-23, 14:14:09. Replay the recorded swap/screen pair and
+        // timeout. Model surrounding draws at the measured rates, with a
+        // display sample every six draws and a three-to-four pending step.
+        struct Feed {
+            Policy policy;
+            Policy::Context c{{2,3,11,0,123,321,4},3,1,1529366389092,10000000,23.976475,59.950713};
+            DisplayCountersV1 counts{};
+            uint32_t next=31690;
+            bool trimmed=false, failed=false;
+            unsigned arms=0, verified=0, rejected=0;
+
+            Feed() {
+                counts.fresh=true;
+                counts.cutoff=c.cutoff;
+            }
+            static int64_t Tick(int id) {
+                return 1534721107025 + std::llround((id-31790)*10000000./59.950713);
+            }
+            Policy::Draw Draw(uint32_t id) const {
+                const bool after=trimmed && id>=32644;
+                const double pts=153485.974774+(int(id)-32637+int(after))/59.950713;
+                const auto source=uint64_t(std::floor(13440+(pts-153486.050790)*23.976475));
+                const bool extra=id>=31795 && (!after || failed);
+                auto swap=Tick(int(id)-3+int(after))+4000;
+                if(id==31790) swap=1534720610259;
+                if(id==31791) swap=1534720778671;
+                if(id==31794) swap=1534721547472; // uncredited Present after 27.028 ms
+                if(id==31795) swap=1534721551751;
+                return {source+2,source,id,id-(extra?4u:3u),swap,pts,id==31794};
+            }
+            Policy::Delay Sample(uint32_t id) const {
+                const auto d=Draw(id);
+                Policy::Delay f{};
+                f.generation=c.output.generation; f.epoch=c.output.epoch;
+                f.revision=c.output.revision; f.viewport=c.output.viewport;
+                f.chain=c.output.chain; f.mode=3; f.source=d.selected; f.swapEnd=d.swapEnd;
+                f.screen=Tick(int(id)+int(id>=31791)+int(failed && id>=32644));
+                if(id==31791) f.screen=1534721440765;
+                return f;
+            }
+            static SceneDetectorResult Cut() {
+                SceneDetectorResult s{};
+                s.eventId=38; s.generation=3; s.sourceSequence=13441; s.eventFramesBack=1;
+                s.safeBoundary=s.hardCutCandidate=s.hardCutConfirmed=true;
+                return s;
+            }
+            void Through(uint32_t end,SceneDetectorResult cut=Cut()) {
+                for(;next<=end;++next) {
+                    const auto d=Draw(next);
+                    policy.Submitted(c,d,next==32640 ? cut : SceneDetectorResult{});
+                    if(next%6 && next!=31798 && next!=31799) continue;
+                    const uint32_t id=next-8;
+                    counts.intervals=counts.displayed=id;
+                    counts.held=10+(id>=31791);
+                    counts.dxgiHeld=16+(id>=31791);
+                    const auto r=policy.Observe(d.swapEnd,Sample(id),counts);
+                    arms+=r==Result::Armed;
+                    verified+=r==Result::Verified;
+                    rejected+=r==Result::Unverified;
+                }
+            }
+            bool Ready(bool successor=true,size_t queued=3,double following=153486.092498) const {
+                return policy.CanRetire(c,Tick(32641),13442,153486.091537,following,queued,successor);
+            }
+            void Retire() {
+                Assert::IsTrue(Ready());
+                policy.Retired(Tick(32641));
+                trimmed=true;
+            }
+        };
+    public:
+        TEST_METHOD(MeasuredHoldRetiresOnlyThirdBlendOnFirstConfirmedCut) {
+            Feed f;
+            f.Through(32639);
+            Assert::IsTrue(f.arms==1 && !f.policy.AtCut(13440));
+            Assert::IsTrue(std::abs(f.policy.PhaseMs()-16.680)<.01);
+            f.Through(32641); // confirmation input selects the last pre-cut picture
+            Assert::IsTrue(f.policy.Cut()==13440 && !f.Ready());
+            f.Through(32643); // incoming 13442 has submitted two draws of 13440
+            Assert::IsTrue(f.Draw(32642).selected==13440 && f.Draw(32643).selected==13440);
+            Assert::IsFalse(f.Ready(false) || f.Ready(true,2) || f.Ready(true,3,153486.091537));
+            f.Retire();
+            Assert::IsTrue(f.policy.Verifying() && !f.Ready() && f.Draw(32644).selected==13441);
+            f.Through(32780);
+            Assert::IsTrue(f.verified==1 && !f.rejected && f.arms==1 && !f.policy.Verifying());
+        }
+        TEST_METHOD(RealFilmSchedulePreservesSourcePtsAndNormal24HzBypass) {
+            MotionConfig::Settings motion;
+            motion.smoothMotion="auto";
+            motion.mixer="linear";
+            TemporalRenderer schedule;
+            Feed f;
+            const double film=f.c.inputHz, hz=f.c.displayHz;
+            // Seed the real scheduler at the logged 13440 output, then use
+            // the source timestamps derived from the 23.976475 Hz input.
+            const double base=153486.050790;
+            schedule.Begin(motion,film,hz,false,0,2,13440,153485.974774+2/film,false);
+            schedule.Begin(motion,film,hz,false,0,2,13441,base+1/film,false);
+            Assert::IsTrue(schedule.ProgressiveMix() && schedule.outputs.size()==2);
+            schedule.Begin(motion,film,hz,false,0,2,13442,base+2/film,false);
+            Assert::IsTrue(schedule.outputs.size()==3);
+            f.Through(32643);
+            Assert::IsTrue(f.policy.CanRetire(f.c,f.Tick(32641),13442,
+                schedule.outputs.back(),base+1/film,3,true));
+            const double retained=schedule.outputs[1];
+            const double next=schedule.NextScheduledPts();
+            f.Retire();
+            schedule.Begin(motion,film,hz,false,0,2,13443,base+3/film,false);
+            Assert::IsTrue(schedule.outputs.size()==2 && schedule.outputs.front()==next &&
+                next>base+1/film && std::abs((next-retained)*hz-2)<.00001);
+            for (const auto input : {24.,24000./1001.}) {
+                for (int i=0;i<240;++i) {
+                    const double pts=base+i/input;
+                    schedule.Begin(motion,input,input,false,0,3,13444+i,pts,false);
+                    Assert::IsTrue(!schedule.Active() && schedule.outputs.size()==1 &&
+                        schedule.outputs[0]==pts && schedule.DelayMs()==0);
+                }
+            }
+        }
+        TEST_METHOD(NextSlotRequiresHeadReadinessAndRefillMargin) {
+            Feed f;
+            // Modeled 3rd credit just before input 13446, with the ready
+            // successor already in the queue. An extra capture is never awaited.
+            const int64_t now=1534863056370;
+            Assert::IsTrue(Policy::RefillInTime(f.c,3,now,now-405000,false));
+            Assert::IsTrue(Policy::RefillInTime(f.c,4,now,0,true));
+            Assert::IsFalse(Policy::RefillInTime(f.c,4,now,0,false));
+            for (int64_t age : {0,250000,520000})
+                Assert::IsFalse(Policy::RefillInTime(f.c,3,now,now-age,false));
+            Assert::IsFalse(Policy::RefillInTime(f.c,2,now,now-405000,false));
+        }
+        TEST_METHOD(MissingFeedbackCannotSpendTheSameStepAgain) {
+            Feed f;
+            f.Through(32643);
+            f.Retire();
+            const auto late=f.Tick(32641)+31000000;
+            Assert::IsTrue(f.policy.VerificationExpired(late));
+            Assert::IsTrue(f.policy.Observe(late,f.Sample(32632),f.counts)==Result::Unverified);
+            Assert::IsFalse(f.policy.Verifying() || f.Ready() || f.policy.Tracking());
+        }
+        TEST_METHOD(AnotherRefreshOfDelayFailsVerificationWithoutASecondRemoval) {
+            Feed f;
+            f.Through(32643);
+            f.Retire();
+            f.failed=true;
+            f.Through(32780);
+            Assert::IsTrue(f.rejected==1 && !f.verified && f.arms==1 && !f.Ready());
+        }
+        TEST_METHOD(MatchedPlaybackAndUnconfirmedOrStaleCutsAreIneligible) {
+            Feed direct;
+            direct.c.inputHz=direct.c.displayHz=24.;
+            direct.Through(32643);
+            Assert::IsFalse(direct.policy.Tracking() || direct.arms || direct.Ready());
+            for(int n=0;n<4;++n) {
+                Feed f;
+                auto cut=Feed::Cut();
+                if(n==0) cut.hardCutConfirmed=false;
+                if(n==1) cut.eventFramesBack=2;
+                if(n==2) ++cut.generation;
+                if(n==3) --cut.sourceSequence;
+                f.Through(32643,cut);
+                Assert::IsTrue(f.arms==1 && !f.Ready());
+            }
+        }
+        TEST_METHOD(RequireRealTimeoutAndSustainedExtraDisplayStock) {
+            for (int n=0;n<7;++n) {
+                Feed f;
+                for (uint32_t i=f.next;i<=32643;++i) {
+                    auto d=f.Draw(i);
+                    if (n==0) d.timeout=false;
+                    if (n==1 && i>=31795) d.displayed=i-3;
+                    if (n==2 && i>=31794) f.c.inputHz=f.c.displayHz;
+                    f.policy.Submitted(f.c,d,i==32640 ? f.Cut() : SceneDetectorResult{});
+                    if (i%6) continue;
+                    auto sample=f.Sample(i-8);
+                    if (n==3) sample.mode=4;
+                    if (n==4 && i-8>=31791) sample.screen=f.Tick(i-8);
+                    f.counts.intervals=f.counts.displayed=i-8;
+                    f.counts.held=10+(i-8>=31791 && n!=5);
+                    f.counts.dxgiHeld=16+(i-8>=31791 && n!=6);
+                    Assert::IsFalse(f.policy.Observe(d.swapEnd,sample,f.counts)==Result::Armed);
+                }
+                Assert::IsFalse(f.Ready());
+            }
+        }
+        TEST_METHOD(ObservationAndSourceContinuityRequiredUntilRetirement) {
+            Feed baseline;
+            baseline.Through(32643);
+            Assert::IsTrue(baseline.Ready());
+            for(int n=0;n<6;++n) {
+                auto f=baseline;
+                auto sample=f.Sample(32636);
+                if(n==0) sample.mode=4;
+                if(n==1) f.counts.fresh=false;
+                if(n==2) ++f.counts.gaps;
+                if(n==3) ++f.counts.held;
+                if(n==4) ++f.counts.dxgiHeld;
+                if(n==5) ++sample.swapEnd;
+                f.policy.Observe(f.Tick(32641),sample,f.counts);
+                Assert::IsFalse(f.Ready());
+            }
+            for(int n=0;n<4;++n) {
+                auto f=baseline;
+                auto d=f.Draw(32644);
+                if(n==0) ++f.c.format;
+                if(n==1) { d.incoming+=2; d.selected+=2; }
+                if(n==2) d.pts+=1./f.c.displayHz;
+                if(n==3) d.timeout=true;
+                f.policy.Submitted(f.c,d,{});
+                Assert::IsFalse(f.policy.AtCut(d.incoming));
             }
         }
     };

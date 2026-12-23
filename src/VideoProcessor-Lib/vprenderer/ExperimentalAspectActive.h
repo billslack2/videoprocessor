@@ -164,6 +164,42 @@ inline ActivePictureEvidence EvidenceFromMeasurement(const AnalysisLumaSource& s
     CheckSidePairComposition(source, out, budget);
     return out;
 }
+// A textured overlay can cover a thin residual matte at all three sampled
+// depths. Check each row throughout the supported retained matte for
+// a residual dark seam. Optional worker proof only, never a render-path scan.
+inline bool ContinuousOuterRows(const AnalysisLumaSource& source, const Result& result,
+    const ActivePictureBounds& raw, const AnalysisEvaluationBudget* budget)
+{
+    if (!result.structuredRows[0] || !result.structuredRows[1] ||
+        raw.top != 0 || raw.bottom != source.height || raw.left > 2 || raw.right < source.width-2 ||
+        source.height < 128 || source.height > 4320 || source.range == AnalysisLumaRange::Unknown) return false;
+    const int black = source.range == AnalysisLumaRange::Limited ? 64 : 0;
+    try {
+        for (int depth=0; depth<source.height/4; ++depth) {
+            if (depth%4==0) CheckAnalysisEvaluationBudget(budget);
+            for (int y : {depth, source.height-1-depth}) {
+                int lit=0, bright=0;
+                // Adjacent to the outer edge require broad coverage. Farther
+                // in, two bright samples suffice to rule out a continuous
+                // black seam. Visit the middle first for early termination.
+                for (int lane : {3,4,2,5,1,6,0,7}) {
+                    AnalysisLumaSample s;
+                    if (!source.Sample((2*lane+1)*source.width/16,y,s)) return false;
+                    if (s.luma>black+16) ++lit;
+                    if (s.luma>black+MaxMatteElevation) ++bright;
+                    if (depth>32 && bright>=2) break;
+                }
+                if ((depth<=32 && lit<6) || bright<2) return false;
+            }
+        }
+        CheckAnalysisEvaluationBudget(budget);
+    } catch (const AnalysisEvaluationCancelled&) {
+        // Expiry loses only this extra negative proof, never the underlying observation.
+        return false;
+    }
+    return true;
+}
+
 // An interrupted nomination leaves geometry unavailable for this source. The
 // legacy scan can misclassify lifted bars as full raster when it follows a
 // timeout. Completed ambiguity can still use its independent current pixels.
@@ -251,6 +287,8 @@ inline ActivePictureEvidence CurrentFallback(const AnalysisLumaSource& source,co
         }
     }
     if (result.complete && evidence.available) {
+        evidence.structuredVerticalExtent = evidence.classification == ActivePictureClassification::PROVISIONAL &&
+            ContinuousOuterRows(source, result, evidence.proposedBounds, budget);
         evidence.axisEvidence.pictureTopDepth=result.pictureRowDepth[0];
         evidence.axisEvidence.pictureBottomDepth=result.pictureRowDepth[1];
     }

@@ -1826,6 +1826,74 @@ TEST_CLASS(MotionRendererTests){public:
         }
         Assert::AreEqual(size_t(60),count);
     }
+    TEST_METHOD(InPlaceInputColorChangeRebuildsOnlyOnceBeforeTheNewDraws) {
+        GpuFixture g;
+        MotionConfig::Settings settings;
+        settings.smoothMotion="auto"; settings.mixer="linear"; settings.deinterlace="off";
+        uint64_t sequence=0;
+        auto segment=[&](EOTF eotf,ColorSpace space,bool white,int count) {
+            const auto first=sequence+1;
+            for(int i=0;i<count;++i) {
+                ++sequence;
+                g.temporal.Begin(settings,24,60,false,0,1,sequence,(sequence-1)/24.,
+                    false,true,false,eotf,space);
+                Assert::IsTrue(g.temporal.ProgressiveMix() && !g.temporal.outputs.empty());
+                if(!i) Assert::AreEqual(size_t(0),g.temporal.HistoryDepth());
+                g.UploadComposition(white,0);
+                Assert::IsTrue(g.temporal.CaptureCompleteComposition(g.device->gpu,g.cleanInput,sequence,false));
+                for(double pts:g.temporal.outputs) {
+                    g.temporal.outputPts=pts;
+                    if(i<2) {
+                        Assert::IsFalse(g.temporal.CompositionOutputReady());
+                        continue;
+                    }
+                    Assert::IsTrue(g.temporal.CompositionOutputReady());
+                    Assert::AreEqual(first+uint64_t(i-2),g.temporal.SelectedPacketSequence());
+                    const auto center=g.Draw();
+                    for(int c:center) Assert::IsTrue(white?c>230:c<20);
+                    g.temporal.MarkSubmitted();
+                }
+            }
+        };
+        segment(EOTF::PQ,ColorSpace::BT_2020,true,5);
+        segment(EOTF::SDR,ColorSpace::REC_709,false,7);
+        segment(EOTF::SDR,ColorSpace::BT_2020,true,4);
+        segment(EOTF::HLG,ColorSpace::BT_2020,false,1);
+        segment(EOTF::PQ,ColorSpace::BT_2020,true,5);
+    }
+    TEST_METHOD(ProgressiveMixClearsStaleBlackBarsAtOutputForEveryRefresh) {
+        GpuFixture g;
+        MotionConfig::Settings settings;
+        settings.smoothMotion="auto"; settings.mixer="linear"; settings.deinterlace="off";
+        const float poison[]={1.f,0.f,1.f};
+        for(bool complete:{false,true}) {
+            g.temporal.Clear();
+            for(uint64_t i=1;i<=6;++i) {
+                g.temporal.Begin(settings,24,60,false,0,1,i,(i-1)/24.,false,complete);
+                Assert::IsTrue(g.temporal.ProgressiveMix());
+                if(complete) {
+                    g.UploadComposition(true,0);
+                    Assert::IsTrue(g.temporal.CaptureCompleteComposition(g.device->gpu,g.cleanInput,i,false));
+                } else {
+                    g.Upload(255);
+                    Assert::IsTrue(g.temporal.Capture(g.device->gpu,g.input,i));
+                }
+                if(i<3)continue;
+                for(double pts:g.temporal.outputs) {
+                    g.temporal.outputPts=pts;
+                    g.output.crop={0,0,64,64};
+                    pl_frame_clear(g.device->gpu,&g.output,poison);
+                    if(i==4)g.output.crop={0,12,64,52};
+                    if(i==5)g.output.crop={8,0,56,64};
+                    Assert::IsTrue(LibplaceboRenderParameters::OutputPassClearsMatte(g.output,pl_render_default_params));
+                    for(int c:g.Draw())Assert::IsTrue(c>230);
+                    for(int c:g.Read(1,1))Assert::IsTrue(i==4||i==5?c<3:c>230);
+                    for(int c:g.Read(62,62))Assert::IsTrue(i==4||i==5?c<3:c>230);
+                    g.temporal.MarkSubmitted();
+                }
+            }
+        }
+    }
     TEST_METHOD(CompositionModeTransitionResetsHistoryButKeepsMotionActive){
         GpuFixture g;MotionConfig::Settings settings;settings.smoothMotion="always";
         g.Upload(50);g.temporal.Begin(settings,24,60,false,0,1,1,0,false);
@@ -2017,6 +2085,8 @@ TEST_CLASS(MotionRendererTests){public:
         Assert::IsTrue(g.temporal.CaptureCompleteComposition(g.device->gpu,g.cleanInput,1,true));
         Assert::IsFalse(g.temporal.AnnotateCueMixEvidence(2,present),L"Future evidence attached to an old packet");
         Assert::IsFalse(g.temporal.AnnotateCueMixEvidence(1,absent),L"Present cue was annotated absent");
+        Assert::IsFalse(g.temporal.AnnotateCueMixEvidence(1,{Status::MixClear,0,0,0,4}));
+        Assert::IsFalse(g.temporal.AnnotateCueMixEvidence(1,{Status::NativeText,0,1,0,4}));
         Assert::IsTrue(g.temporal.AnnotateCueMixEvidence(1,present));
         Assert::IsFalse(g.temporal.AnnotateCueMixEvidence(1,present),L"Immutable evidence was overwritten");
         g.temporal.SetCueBoundaryForTesting(true);

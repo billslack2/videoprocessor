@@ -127,7 +127,7 @@ public:
 	bool GetObservedPresentation(ObservedPresentationV3& sample) const;
 	bool QueryFullscreenQueue(double& totalMs, bool& reprime) const;
 	bool GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart = false,
-        PresentationHeadroomV4* headroom = nullptr) const;
+        PresentationHeadroomV5* headroom = nullptr, DisplayCadenceV1* cadence = nullptr) const;
 	bool GetEstimatedPresentationDelay(double& leadMs, double& totalMs) const;
 	bool GetHdrStatus(RendererHdrStatus& status) const;
 
@@ -142,6 +142,8 @@ private:
 	bool (__cdecl *m_getDisplayCountersV5)(const IVideoRenderer*, DisplayCountersV2*, bool, bool, PresentationHeadroomV2*) = nullptr;
 	bool (__cdecl *m_getDisplayCountersV6)(const IVideoRenderer*, DisplayCountersV2*, bool, bool, PresentationHeadroomV3*) = nullptr;
 	bool (__cdecl *m_getDisplayCountersV7)(const IVideoRenderer*, DisplayCountersV2*, bool, bool, PresentationHeadroomV4*) = nullptr;
+	bool (__cdecl *m_getDisplayCountersV8)(const IVideoRenderer*, DisplayCountersV2*, bool, bool, PresentationHeadroomV5*) = nullptr;
+	bool (__cdecl *m_getDisplayCountersV9)(const IVideoRenderer*, DisplayCountersV2*, bool, bool, PresentationHeadroomV5*, DisplayCadenceV1*) = nullptr;
 	bool (__cdecl *m_refreshHandoff)(IVideoRenderer*, RefreshHandoffOp, IVideoRenderer*) = nullptr;
 	bool m_scenePlugin = false;
 	IVideoRenderer* m_renderer = nullptr;

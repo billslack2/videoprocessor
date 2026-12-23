@@ -487,6 +487,9 @@ public:
             m_cueRecovery.SetInterveningReference(result);
             DEBUGLOG_ENHANCED("VP displayed subtitle recovery: generation=%llu source=%llu current_rows=%d",result.identity.transportGeneration,result.identity.acceptedSequence,result.text.lineCount);
         }
+        if(key.measureNativeMix && key.width==source.width && key.height==source.height &&
+            SameAnalysisFrameIdentity(key.identity,result.identity))
+            result.nativeMix=SubtitleNativeMix::Measure(source,result);
         m_barMissTrace.Observe(source,result);
         AttachCanonicalSubtitleContinuityInk(result,source);
         result.analysisMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();

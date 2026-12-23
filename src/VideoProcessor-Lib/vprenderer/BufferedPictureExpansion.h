@@ -111,6 +111,11 @@ namespace AlphaSourceCrop
         uint64_t policyGeneration, uint64_t continuityGeneration,
         SubtitleScriptHint scriptHint);
 
+    // Offer negative current-row evidence only while retaining an outward ramp.
+    bool TryWithdrawMovingMatte(const MovingPictureTransitionState& previous,
+        const MovingPictureTransitionState& current, const TransitionAdmissionInput& input,
+        bool sourceInterrupted, TransitionAdmissionDecision& admission);
+
     void CompleteMovingPictureTransition(MovingPictureTransitionState& state,
         const TransitionAdmissionInput& current,
         const ActivePictureTransitionDecision& transition);

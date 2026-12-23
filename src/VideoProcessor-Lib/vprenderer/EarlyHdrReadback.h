@@ -37,6 +37,7 @@ public:
             start=now;
         }
     } stats;
+    double lastMapMs=-1;
 private:
     using Operation=int (*)(pl_renderer,const pl_frame*,const pl_frame*,const pl_render_params*,uint64_t);
     using Times=int (*)(pl_gpu,int64_t*);
@@ -123,8 +124,10 @@ public:
         ++stats.draws;
         int64_t q[4]{};
         const bool mapped=times && times(gpu,q) && q[3]>=q[2];
+        lastMapMs=-1;
         if (mapped) {
             const double ms=DxgiFlipQueue::Ms(q[3]-q[2]);
+            lastMapMs=ms;
             if (accepted) {
                 ++stats.earlyMaps; stats.earlyMs+=ms; stats.earlyMax=(std::max)(stats.earlyMax,ms);
             } else {
