@@ -4903,6 +4903,7 @@ struct LibplaceboVideoRenderer::Impl
     uint64_t settledSubmission = 0;
     StartupFlipRecovery startupFlip; // render thread only
     SmoothMotionStartup motionStartup;
+    SmoothMotionStartup::DrawClock motionClock;
     bool finishMotionOff=false; // render thread only, one final linear batch
     // F12 only resets display statistics. It cannot cancel the live warm-up
     // ticket or give the current incident a fresh correction budget.
@@ -30432,10 +30433,38 @@ void LibplaceboVideoRenderer::RenderLoop()
                 size_t motionDraws=(std::max)(size_t(1),motionOutputs.size());
                 const auto batchStartSerial=m_impl->renderLoadSubmissionSerial;
                 bool advancedMotion=false;
+                const bool paceMotion=m_impl->trialMotionStartup && !m_impl->finishMotionOff &&
+                    m_impl->temporalRenderer.ProgressiveMix() && !m_embeddedPreview && !cadenceRepeat &&
+                    !frame.IsSourceDiscontinuity() && !m_impl->displayVsyncClock.Active() &&
+                    state && state->displayMode && !state->displayMode->IsInterlaced() &&
+                    m_impl->flipQueue.Active() && !m_impl->flipQueue.Bypassed() &&
+                    !m_impl->flipQueue.TimedOut() && !recoveryAlreadyPending &&
+                    SmoothMotionStartup::Rates(captureRateHz,motionDisplayHz);
+                auto& motionClock=m_impl->motionClock;
+                motionClock.Begin(paceMotion,frameGeneration,motionOutputEpoch,motionDisplayHz);
                 SourceUploadBatch sourceUploadBatch;
                 ActivePictureMeasurementCache pixelMeasurements;
                 size_t renderedMotionDraws=0;
                 for(size_t motionDraw=0;motionDraw<motionDraws;++motionDraw) {
+                    // Pace before render work and independently of DXGI credit.
+                    // The timer cannot grant a display slot. Stop immediately
+                    // on a reset and never wait on a subtitle result.
+                    const int64_t due=motionClock.Due();
+                    if (due) {
+                        while (currentMotionOutput()) {
+                            const int64_t lead=due-SteadyClockNowNs();
+                            if (lead<=0) break;
+                            renderGuard.unlock();
+                            m_impl->paceTimer.Wait((std::min)(lead,int64_t(4000000)));
+                            renderGuard.lock();
+                            std::lock_guard<std::mutex> guard(m_queueMutex);
+                            if (m_stopRequested || frameGeneration!=m_queueGeneration) {
+                                staleGeneration=true;
+                                break;
+                            }
+                        }
+                        if (staleGeneration || !currentMotionOutput()) { staleGeneration=true; break; }
+                    }
                     // Pacing releases renderMutex. Do not reuse temporal slots
                     // or source-upload state after an output/control change.
                     if (!WaitForDisplaySlot(renderGuard, frameGeneration) || !currentMotionOutput()) {
@@ -30485,6 +30514,7 @@ void LibplaceboVideoRenderer::RenderLoop()
                     return current;
                 };
                 const uint64_t beforeSubmission=m_impl->renderLoadSubmissionSerial;
+                const int64_t motionStart=paceMotion ? SteadyClockNowNs() : 0;
 				rendered = state && m_impl->RenderLocked(
 					frame,
 					state,
@@ -30527,6 +30557,12 @@ void LibplaceboVideoRenderer::RenderLoop()
                     sourceUploadBatch, pixelMeasurements, lateTransfer, handoffDeadline, waitForHandoff);
                     presentationPaused=state && m_impl->lastRenderPresentationPaused;
                     ++renderedMotionDraws;
+                    if (paceMotion) {
+                        if (rendered && m_impl->renderLoadSubmissionSerial==beforeSubmission+1)
+                            motionClock.Submitted(motionStart);
+                        else
+                            motionClock.Reset();
+                    }
                     // Only progress optional uploads AFTER handing the video to DXGI.
                     if (m_impl->renderLoadSubmissionSerial>beforeSubmission) {
                         actuallySubmitted=true;

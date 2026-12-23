@@ -8,6 +8,29 @@
 // evidence. One correction costs a generated refresh, never a captured source.
 class SmoothMotionStartup {
 public:
+    // The waitable chain can return all three credits together. Dispatching
+    // every insert at once puts their display waits ahead of the next source's
+    // HDR histogram readback. Space the start of actual draws by display time.
+    // Follow the absolute phase for small disturbances, then allow at most a
+    // half-refresh of catch-up. A missed/omitted draw never uses a clock tick.
+    class DrawClock {
+        int64_t step=0,next=0;
+        uint64_t generation=0,epoch=0;
+    public:
+        void Begin(bool enabled,uint64_t sourceGeneration,uint64_t outputEpoch,double hz) {
+            const int64_t interval=enabled && hz>=59. && hz<=61. ? std::llround(1.e9/hz) : 0;
+            if (!interval || generation!=sourceGeneration || epoch!=outputEpoch ||
+                std::abs(step-interval)>30000) next=0;
+            step=interval;
+            generation=sourceGeneration;
+            epoch=outputEpoch;
+        }
+        int64_t Due() const {return next;}
+        void Submitted(int64_t began) {
+            if (step>0) next=(next ? (std::max)(next,began-step/2) : began)+step;
+        }
+        void Reset() {next=0;}
+    };
     using Submission = StartupFlipRecovery::Submission;
     using Delay = StartupFlipRecovery::Delay;
     using Output = StartupFlipRecovery::Output;

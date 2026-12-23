@@ -1590,6 +1590,34 @@ namespace Tests
             }
         };
     public:
+        TEST_METHOD(MixedDrawClockUsesOnlySuccessfulSubmissionsAndBoundsCatchup) {
+            Policy::DrawClock clock;
+            const int64_t t=1000000000, d=16666667;
+            clock.Begin(true,7,3,60.);
+            Assert::IsTrue(clock.Due()==0);
+            clock.Submitted(t);
+            Assert::IsTrue(clock.Due()==t+d);
+            clock.Submitted(t+d+500000);
+            Assert::IsTrue(clock.Due()==t+2*d);
+            // No third tick for an intentionally retired insert.
+            clock.Begin(true,7,3,60.);
+            Assert::IsTrue(clock.Due()==t+2*d);
+            clock.Submitted(t+6*d);
+            Assert::IsTrue(clock.Due()==t+7*d-d/2);
+            clock.Begin(false,7,3,60.);
+            clock.Submitted(t+9*d);
+            Assert::IsTrue(clock.Due()==0);
+            clock.Begin(true,7,3,59.94);
+            clock.Submitted(t);
+            clock.Begin(true,7,4,59.94);
+            Assert::IsTrue(clock.Due()==0);
+            clock.Submitted(t);
+            clock.Begin(true,8,4,59.94);
+            Assert::IsTrue(clock.Due()==0);
+            clock.Submitted(t);
+            clock.Begin(true,8,4,24.);
+            Assert::IsTrue(clock.Due()==0);
+        }
         TEST_METHOD(OnlyProgressiveFilmConversionRatesCanQualify) {
             for(double i:{23.976,24.,25.,29.97,50.,59.94,60.})
                 for(double o:{23.976,24.,48.,50.,59.94,59.951,60.,72.,120.}) {
