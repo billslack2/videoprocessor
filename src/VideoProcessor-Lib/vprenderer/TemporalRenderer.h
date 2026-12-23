@@ -1,5 +1,7 @@
 #pragma once
 #include <MotionConfig.h>
+#include <ColorSpace.h>
+#include <EOTF.h>
 #include <PresentationRates.h>
 #include <vprenderer/FrameHdrStatus.h>
 #include <vprenderer/OutputDeadlineTrace.h>
@@ -140,6 +142,8 @@ private:
     const char* subtitleFallbackReason="not-selected";
     bool initialized=false,interlaced=false,topFirst=true,mixing=false,composition=false,nativeMode=false;
     bool lastSourceDiscontinuity=false;
+    EOTF inputEotf=EOTF::UNKNOWN;
+    ColorSpace inputColor=ColorSpace::UNKNOWN;
     bool cueBoundaryEnabled=true;
     const char* cueBoundaryDecision="no-neighbor";
     int delay=0;
@@ -323,6 +327,9 @@ public:
     void Bypass(const std::string& reason){Clear();mixing=false;interlaced=false;skipOutput=false;status=reason;}
     bool Active() const{return mixing||interlaced;}
     bool Mixing() const{return mixing;}
+    bool ProgressiveMix() const{return mixing && !interlaced;}
+    EOTF InputEotf() const {return inputEotf;}
+    ColorSpace InputColor() const {return inputColor;}
     static bool WillDeinterlace(const MotionConfig::Settings& requested,
         bool inputInterlaced,int inputOrder) {
         const bool knownOrder=requested.fieldOrder!="auto"||inputOrder!=0;
@@ -390,7 +397,8 @@ public:
     double DelayMs() const{return Active()?delay*sourceDuration*1000.0:0;}
     void Begin(const MotionConfig::Settings& requested,double sourceHz,double displayHz,
         bool inputInterlaced,int inputOrder,uint64_t epoch,uint64_t sequence,double pts,bool discontinuity,
-        bool sourceSubtitleComposition=false,bool cadenceRepeat=false) {
+        bool sourceSubtitleComposition=false,bool cadenceRepeat=false,
+        EOTF eotf=EOTF::UNKNOWN,ColorSpace color=ColorSpace::UNKNOWN) {
         outputs.clear();skipOutput=false;currentPts=pts;subtitleFallbackSequence=0;
         if(!std::isfinite(sourceHz)||sourceHz<=0||!std::isfinite(pts)) {
             Bypass("Motion: source cadence unavailable");outputs.push_back(pts);outputPts=pts;return;
@@ -401,7 +409,11 @@ public:
         const bool newInterlaced=WillDeinterlace(requested,inputInterlaced,inputOrder);
         const double nominalHz=sourceHz*(newInterlaced&&requested.cadence=="field"?2.0:1.0);
         const bool newMix=WillMix(requested,sourceHz,displayHz,inputInterlaced,inputOrder);
-        const bool changed=settings.Fingerprint()!=requested.Fingerprint()||generation!=epoch||
+        // Compare successive input packets, independently of what has made
+        // it through the display queue. A new transfer or set of primaries
+        // invalidates history once, before scheduling any of its draws.
+        const bool changed=inputEotf!=eotf || inputColor!=color ||
+            settings.Fingerprint()!=requested.Fingerprint()||generation!=epoch||
             interlaced!=newInterlaced||mixing!=newMix||composition!=sourceSubtitleComposition||(newInterlaced&&topFirst!=newTopFirst)||
             (sourceDuration>0&&std::abs(1.0/sourceDuration-sourceHz)>(std::max)(0.05,sourceHz*0.001))||
             (std::abs(measuredDisplayHz-displayHz)>(std::max)(0.1,displayHz*0.001));
@@ -419,6 +431,7 @@ public:
             if(forwardGap)ResetHistoryAfterSourceGap();
             else Clear();
         }
+        inputEotf=eotf;inputColor=color;
         settings=requested;generation=epoch;interlaced=newInterlaced;mixing=newMix;composition=sourceSubtitleComposition;
         topFirst=newTopFirst;measuredDisplayHz=displayHz;
         sourceDuration=1.0/sourceHz;

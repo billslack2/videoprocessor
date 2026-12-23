@@ -14718,21 +14718,6 @@ struct LibplaceboVideoRenderer::Impl
 				retention.retainNlsPresentationIntent ? 1 : 0);
 		}
 
-		if (lastRenderedEotf != EOTF::UNKNOWN &&
-			(lastRenderedEotf != state.eotf || lastRenderedColorspace != state.colorspace))
-		{
-            temporalRenderer.Clear();
-			// pl_render_image tracks source and target changes itself. Do not add a
-			// custom flush or invalidation lifecycle here: libplacebo owns its
-			// resident programs and persistent cache entries.
-			DebugLog::Log(
-				"libplacebo source metadata changed: retaining cached shader variants (%s/%s -> %s/%s)",
-				CStringA(ToString(lastRenderedEotf)).GetString(),
-				CStringA(ToString(lastRenderedColorspace)).GetString(),
-				CStringA(ToString(state.eotf)).GetString(),
-				CStringA(ToString(state.colorspace)).GetString());
-		}
-
 		const int width = static_cast<int>(state.displayMode->FrameWidth());
 		const int height = static_cast<int>(state.displayMode->FrameHeight());
 		DolbyVisionLuminanceStatus frameDvLuminance;
@@ -17858,10 +17843,11 @@ struct LibplaceboVideoRenderer::Impl
 		pl_frame_from_swapchain(&baseTarget, &swapchainFrame);
         // An early write to the backbuffer queues the display ownership
         // wait ahead of libplacebo's synchronous HDR histogram readback.
-        // Let its final output pass clear the matte on ordinary direct draws.
-        // Explicit clears for retry, failed frames and special targets remain.
+        // Direct and progressive mixed draws both end at API 388's
+        // pass_output_target. It clears uncovered pixels after the same-frame
+        // peak readback. Keep explicit clears for special targets and failure.
         const bool outputPassMatte = !vpOwnedSwapchain && flipQueue.Active() &&
-            !temporalRenderer.Active() &&
+            (!temporalRenderer.Active() || temporalRenderer.ProgressiveMix()) &&
             LibplaceboRenderParameters::OutputPassClearsMatte(baseTarget,renderParams);
         if (!outputPassMatte)
             pl_frame_clear(d3d11->gpu, &baseTarget, black);
@@ -30353,11 +30339,19 @@ void LibplaceboVideoRenderer::RenderLoop()
                     m_impl->temporalRenderer.SelectedPacketSequence()==sourceSequence-3;
                 if (m_impl->finishMotionOff && !finishLinear)
                     m_impl->activeSettings.motion.smoothMotion="off";
+                const auto inputEotf=state ? state->eotf : EOTF::UNKNOWN;
+                const auto inputColor=state ? state->colorspace : ColorSpace::UNKNOWN;
+                const auto priorEotf=m_impl->temporalRenderer.InputEotf();
+                const auto priorColor=m_impl->temporalRenderer.InputColor();
+                if (priorEotf!=EOTF::UNKNOWN && (priorEotf!=inputEotf || priorColor!=inputColor))
+                    DebugLog::Log("libplacebo source metadata changed: source=%llu (%s/%s -> %s/%s)",
+                        sourceSequence,CStringA(ToString(priorEotf)).GetString(),CStringA(ToString(priorColor)).GetString(),
+                        CStringA(ToString(inputEotf)).GetString(),CStringA(ToString(inputColor)).GetString());
                 m_impl->temporalRenderer.Begin(m_impl->activeSettings.motion,captureRateHz,motionDisplayHz,
                     state&&state->displayMode&&state->displayMode->IsInterlaced(),
                     state&&state->displayMode?static_cast<int>(state->displayMode->FirstFieldOrder()):0,
                     temporalCaptureEpoch,sourceSequence,sourcePts,frame.IsSourceDiscontinuity(),
-                    sourceSubtitleComposition,cadenceRepeat);
+                    sourceSubtitleComposition,cadenceRepeat,inputEotf,inputColor);
                 // Off normally clears both not-yet-displayed linear inputs.
                 // Use at most a normal three-draw batch to show them once in
                 // order and join current PTS. Begin invalidates stale packets
