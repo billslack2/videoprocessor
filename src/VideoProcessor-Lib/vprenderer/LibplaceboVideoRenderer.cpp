@@ -5886,6 +5886,8 @@ struct LibplaceboVideoRenderer::Impl
         peak.prepare=reinterpret_cast<MotionPeakTrial::Prepare>(GetProcAddress(handle,"pl_vp_mix_peak_prepare_v1"));
         peak.cancel=reinterpret_cast<MotionPeakTrial::Cancel>(GetProcAddress(handle,"pl_vp_mix_peak_cancel_v1"));
         peak.report=reinterpret_cast<MotionPeakTrial::Report>(GetProcAddress(handle,"pl_vp_mix_peak_stats_v1"));
+        peak.directPrepare=reinterpret_cast<MotionPeakTrial::Direct>(GetProcAddress(handle,"pl_vp_peak_prepare_v1"));
+        peak.directFinish=reinterpret_cast<MotionPeakTrial::Direct>(GetProcAddress(handle,"pl_vp_peak_finish_v1"));
         return peak.Enabled();
     }();
     MotionPeakTrial::Context MotionPeakContext(uint64_t generation) const {
@@ -21986,7 +21988,8 @@ releaseDriftBaseRetention =
             renderImage,target,renderParams);
         if (trialMotionPeak && temporalRenderer.ProgressiveMix()) {
             temporalRenderer.motionPeak.Observe(MotionPeakContext(frameGeneration),renderImage,target,
-                rendered && !hookRender.retried && temporalRenderer.CompleteCompositionSelected() &&
+                rendered && !hookRender.retried && (temporalRenderer.CompleteCompositionSelected() ||
+                    !temporalRenderer.CompositionEnabled()) &&
                 renderParams.peak_detect_params && !renderParams.num_hooks && !peakDetectionSweep);
         }
         ReportHdrReadback();
@@ -30495,20 +30498,9 @@ void LibplaceboVideoRenderer::RenderLoop()
                     // on a reset and never wait on a subtitle result.
                     const int64_t due=motionClock.Due(motionDraw==0);
                     auto& peakDraw=m_impl->temporalRenderer.motionPeak.draw;
-                    if (m_impl->trialMotionPeak) {
+                    if (m_impl->trialMotionPeak && !paceMotion) {
                         m_impl->temporalRenderer.CancelMotionPeak();
                         peakDraw={};
-                        if (due && motionDraw<motionOutputs.size() && currentMotionOutput() &&
-                            !m_impl->peakDetectionSweep && !m_impl->pendingProfileIntent.HasPending()) {
-                            const auto now=SteadyClockNowNs();
-                            if (MotionPeakTrial::Window(paceMotion,
-                                m_impl->activeSettings.motion.mixer=="linear",due-now)) {
-                                peakDraw.started=now;
-                                m_impl->temporalRenderer.PrepareMotionPeak(motionOutputs[motionDraw],
-                                    m_impl->MotionPeakContext(frameGeneration),m_impl->renderParams);
-                                peakDraw.preparation=(SteadyClockNowNs()-now)/1.e6;
-                            }
-                        }
                     }
                     if (due) {
                         while (currentMotionOutput()) {
@@ -30634,6 +30626,26 @@ void LibplaceboVideoRenderer::RenderLoop()
                         actuallySubmitted=true;
                         m_impl->statsOverlayStage.AfterPresent(m_impl->statsOverlayFrames);
                     }
+                    if (m_impl->trialMotionPeak) {
+                        // Submit first, then use the gap before the next output.
+                        // The next batch's contributing packets are already
+                        // resident in the normal two-frame linear history.
+                        peakDraw={};
+                        if (rendered && paceMotion && currentMotionOutput() &&
+                            !m_impl->peakDetectionSweep && !m_impl->pendingProfileIntent.HasPending()) {
+                            const bool across=motionDraw+1>=motionOutputs.size();
+                            const auto now=SteadyClockNowNs();
+                            if (MotionPeakTrial::Window(paceMotion,m_impl->activeSettings.motion.mixer=="linear",
+                                motionClock.Due(across)-now)) {
+                                const double pts=across ? m_impl->temporalRenderer.NextScheduledPts() :
+                                    motionOutputs[motionDraw+1];
+                                peakDraw.started=now;
+                                m_impl->temporalRenderer.PrepareMotionPeak(pts,
+                                    m_impl->MotionPeakContext(frameGeneration),m_impl->renderParams);
+                                peakDraw.preparation=(SteadyClockNowNs()-now)/1.e6;
+                            }
+                        }
+                    }
                     if(!rendered)break;
                     std::lock_guard<std::mutex> motionQueueGuard(m_queueMutex);
                     if(m_stopRequested||frameGeneration!=m_queueGeneration)break;
@@ -30665,7 +30677,11 @@ void LibplaceboVideoRenderer::RenderLoop()
                         if (advancedMotion) motionDraws=2;
                     }
                 }
-                if (m_impl->trialMotionPeak) m_impl->temporalRenderer.CancelMotionPeak();
+                if (m_impl->trialMotionPeak && (advancedMotion || staleGeneration || !rendered ||
+                    renderedMotionDraws!=motionDraws)) {
+                    m_impl->temporalRenderer.CancelMotionPeak();
+                    m_impl->temporalRenderer.motionPeak.draw={};
+                }
                 {
                     if (advancedMotion)
                         DebugLog::Log("VP motion startup: result=retired_insert source=%llu skipped_pts=%.6f steps=%u total_ms=%.3f target_ms=%.3f callback_dequeue_ms=%.3f",

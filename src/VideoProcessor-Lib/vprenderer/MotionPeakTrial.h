@@ -15,6 +15,8 @@ public:
     Prepare prepare=nullptr;
     Cancel cancel=nullptr;
     Report report=nullptr;
+    using Direct=int (*)(pl_renderer,const pl_frame*,const pl_frame*,const pl_render_params*,uint64_t);
+    Direct directPrepare=nullptr,directFinish=nullptr;
 
     struct Context {
         uint64_t generation=0,output=0,processing=0,revision=0,viewport=0;
@@ -41,7 +43,10 @@ public:
     }
     bool Enabled() const { return prepare && cancel && report; }
     void CancelPending(pl_renderer rr) {
-        if (ticket && rr) cancel(rr);
+        if (ticket && rr) {
+            if (direct) directFinish(rr,nullptr,nullptr,nullptr,0);
+            else cancel(rr);
+        }
         ticket=0;
     }
     void Retire(pl_renderer rr,uint64_t signature) {
@@ -79,9 +84,44 @@ public:
         auto frame=source;
         frame.crop=crop;frame.rotation=rotation;
         draw.packet=sequence;
+        direct=false;
         report(rr,&before);
         draw.issued=prepare(rr,&frame,&layout,&rendering,signature);
         if (draw.issued) ticket=signature;
+    }
+    // Without a composed layer the temporal renderer processes a source
+    // into an RGB float surface first. Reuse the direct API only for this
+    // inner pass. The real display-rate blend must still run afterward.
+    void BeginDirect(pl_renderer rr,const pl_frame& source,pl_fmt format,
+                     const pl_render_params& processing,uint64_t sequence,uint64_t signature) {
+        if (!directPrepare || !directFinish || !signature || signature==lastOffered || !format ||
+            !pl_color_space_is_hdr(&source.color) || source.acquire || source.release ||
+            source.num_overlays || source.lut || source.icc || source.user_data) return;
+        auto input=source;
+        input.crop=crop;input.rotation=rotation;
+        auto dest=layout;
+        surface=descriptor;
+        surface.params.format=format;
+        dest.planes[0]={};
+        dest.planes[0].texture=&surface;
+        dest.planes[0].components=4;
+        for (int c=0;c<4;++c) dest.planes[0].component_mapping[c]=c;
+        dest.repr=pl_color_repr_rgb;dest.repr.levels=PL_COLOR_LEVELS_FULL;
+        dest.repr.alpha=PL_ALPHA_NONE;dest.field=PL_FIELD_NONE;dest.first_field=PL_FIELD_NONE;
+        pl_frames_infer(rr,&input,&dest);
+        lastOffered=signature;
+        draw.packet=sequence;
+        direct=true;
+        draw.issued=directPrepare(rr,&input,&dest,&processing,signature)==1;
+        if (draw.issued) ticket=signature;
+    }
+    int FinishDirect(pl_renderer rr,const pl_frame& input,const pl_frame& output,
+                     const pl_render_params& params,uint64_t signature) {
+        if (!ticket || !direct) return 0;
+        const int status=directFinish(rr,&input,&output,&params,signature);
+        draw.used=status!=0;
+        ticket=0;
+        return status;
     }
     void Finished(pl_renderer rr) {
         if (!ticket) return;
@@ -96,7 +136,8 @@ private:
     uint64_t ticket=0,lastOffered=0;
     bool valid=false;
     pl_frame layout{};
-    pl_tex_t descriptor{};
+    pl_tex_t descriptor{},surface{};
+    bool direct=false;
     pl_rect2df crop{};
     pl_rotation rotation{};
 };

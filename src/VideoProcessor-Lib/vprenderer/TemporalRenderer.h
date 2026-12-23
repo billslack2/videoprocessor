@@ -1007,6 +1007,7 @@ public:
             sourceRendererCompleteMode=false;
         }
         if(sourceRendererEpoch!=epoch) {
+            motionPeak.Reset(sourceRenderer);
             pl_renderer_reset_errors(sourceRenderer,nullptr);
             sourceRendererEpoch=epoch;
         }
@@ -1028,7 +1029,8 @@ public:
         const int priorTraceField=trace?trace->currentField:DeadlineDispatchTrace::UnknownField;
         if(trace) {trace->currentSource=packet.sequence;trace->currentSignature=packet.signature;
             trace->currentInputSignature=inputSignature;trace->currentField=interlaced?fieldIndex:DeadlineDispatchTrace::ProgressiveField;}
-        const bool sourceRendered=pl_render_image(sourceRenderer,&input,&destination,&processing);
+        const int early=motionPeak.FinishDirect(sourceRenderer,input,destination,processing,inputSignature);
+        const bool sourceRendered=early ? early>0 : pl_render_image(sourceRenderer,&input,&destination,&processing);
         if(trace) {trace->currentSource=priorTraceSource;trace->currentSignature=priorTraceSignature;
             trace->currentInputSignature=priorTraceInputSignature;trace->currentField=priorTraceField;}
         if(!sourceRendered)return false;
@@ -1089,8 +1091,8 @@ public:
     // mixer list, draw clock, cache or cue admission of the actual draw.
     void PrepareMotionPeak(double pts,const MotionPeakTrial::Context& ctx,
                            const pl_render_params& params) {
-        if (!motionPeak.Ready(ctx) || !ProgressiveMix() || !composition || !sourceRenderer ||
-            !sourceRendererCompleteMode || sourceRendererEpoch!=ctx.processing ||
+        if (!motionPeak.Ready(ctx) || !ProgressiveMix() || !sourceRenderer || nativeMode ||
+            sourceRendererCompleteMode!=composition || sourceRendererEpoch!=ctx.processing ||
             settings.mixer!="linear" || subtitleFallbackSequence || !params.peak_detect_params ||
             params.peak_detect_params->allow_delayed || params.num_hooks || params.lut ||
             !mixer || !(sourceDuration>0)) return;
@@ -1099,7 +1101,29 @@ public:
             if (packet->pts<=pts+1e-8) floor=packet.get();
             else { neighbor=packet.get();break; }
         }
-        if (!floor || !floor->completeComposition) return;
+        if (!floor) return;
+        if (!composition) {
+            // ProcessSource enumerates the complete linear support including
+            // endpoints. Only the very first uncached entry can take a ticket.
+            const auto* candidate=floor;
+            if (candidate->processed[0].valid) {
+                if (!neighbor || neighbor->processed[0].valid ||
+                    (neighbor->pts-pts)/sourceDuration>1.000001 ||
+                    !CompatiblePresentation(*floor,*neighbor,motionPeak.Crop())) return;
+                candidate=neighbor;
+            }
+            auto processing=params;
+            processing.frame_mixer=nullptr;
+            processing.deinterlace_params=nullptr;
+            processing.dither_params=nullptr;processing.error_diffusion=nullptr;
+            processing.blend_params=nullptr;
+            processing.info_callback=nullptr;processing.info_priv=nullptr;
+            const auto fmt=pl_find_fmt(gpu,PL_FMT_FLOAT,4,16,0,
+                static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE|PL_FMT_CAP_RENDERABLE|PL_FMT_CAP_BLITTABLE));
+            motionPeak.BeginDirect(sourceRenderer,candidate->frame,fmt,processing,candidate->sequence,candidate->signature);
+            return;
+        }
+        if (!floor->completeComposition) return;
         const Stored* candidate=floor;
         if (neighbor && neighbor->completeComposition &&
             MotionPeakTrial::NewNeighbor((neighbor->pts-pts)/sourceDuration,
@@ -1113,6 +1137,7 @@ public:
         rendering.info_callback=nullptr;rendering.info_priv=nullptr;
         motionPeak.Begin(sourceRenderer,candidate->frame,rendering,candidate->sequence,candidate->signature);
     }
+    double NextScheduledPts() const { return nextOutput; }
     void CancelMotionPeak() { motionPeak.CancelPending(sourceRenderer); }
     bool RenderCompleteComposition(const pl_frame& source,const pl_frame& target,
         pl_render_params& params,uint64_t epoch,
