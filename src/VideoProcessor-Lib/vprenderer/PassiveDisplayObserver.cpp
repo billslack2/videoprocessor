@@ -1,5 +1,6 @@
 #include <pch.h>
 #include "PassiveDisplayObserver.h"
+#include "SmoothMotionStartup.h"
 #include "DisplayIncidentHistory.h"
 #include "PhaseForecast.h"
 #include <pdh.h>
@@ -146,9 +147,13 @@ public:
     PlaybackLoad load;
     History events{*this};
     PassiveDisplayStatistics::PhaseForecast predictor;
+    SmoothMotionStartup::FirstDisplay motionFirst;
+    bool watchMotion=false;
     void Matched(const PassiveDisplayStatistics::OutputIntent& i, const PassiveDisplayProtocol::Message& e,
         int64_t hz, const DisplayCountersV2& counts, uint32_t cycles, uint64_t prior,
         const PassiveDisplayStatistics::DisplayDelay& delay) noexcept override {
+        if (watchMotion && !i.trackSources && i.perRefresh)
+            motionFirst.Record(delay,i.plannedRepeat || i.repeat,cycles);
         using Kind=PassiveDisplayStatistics::PhaseForecast::Kind;
         const auto now=ObserverQpc();
         const auto r=predictor.Observe(i,e,hz,counts,cycles,prior,delay,now);
@@ -288,7 +293,7 @@ struct PassiveDisplayObserver::State {
     PresentationHeadroomV4 publishedHeadroom{};
     PassiveDisplayStatistics::PhaseWindow publishedWindow{};
     int64_t publishedFrequency = 0;
-    PassiveDisplayStatistics::DisplayDelay publishedDelay{}, loggedDelay{};
+    PassiveDisplayStatistics::DisplayDelay publishedDelay{}, loggedDelay{}, publishedMotionFirst{};
     int64_t frequency = 0;
     uint64_t lastStatusTick = 0;
     DisplayObserverRetry retry;
@@ -337,6 +342,10 @@ struct PassiveDisplayObserver::State {
         publication = next;
         publishedHeadroom = headroom;
         publishedDelay = delay;
+        if (incidents.watchMotion) {
+            if (incidents.motionFirst.Matches(delay)) publishedMotionFirst=incidents.motionFirst.Get();
+            else publishedMotionFirst.screen=0;
+        }
         publishedFrequency = frequency;
     }
 
@@ -567,7 +576,7 @@ PassiveDisplayObserver::~PassiveDisplayObserver() {
     if(state->worker.joinable()) state->worker.join();
     if(state->sampler.joinable()) state->sampler.join();
 }
-void PassiveDisplayObserver::Start() {
+void PassiveDisplayObserver::Start(bool watchMotion) {
     if(!state) return;
     if(state->worker.joinable()) return;
     wchar_t enabled[8]{};
@@ -575,6 +584,7 @@ void PassiveDisplayObserver::Start() {
     state->stop.Close();
     state->stop.value=CreateEventW(nullptr,TRUE,FALSE,nullptr);
     if(!state->stop.value) { state->error=GetLastError(); state->Publish(false); return; }
+    state->incidents.watchMotion=watchMotion;
     state->meter.Listen(&state->incidents);
     try { state->worker=std::thread([this]{state->Run();}); }
     catch (...) { state->error=ERROR_NOT_ENOUGH_MEMORY; state->Publish(false); return; }
@@ -598,7 +608,7 @@ PassiveDisplayStatistics::DisplayDelay PassiveDisplayObserver::LatestDelay() con
 // No wait and no I/O from startup recovery or scene correction. On contention the current source advances.
 bool PassiveDisplayObserver::TrySample(PassiveDisplayStatistics::DisplayDelay& frame,
     DisplayCountersV1& counts, int64_t& hz, PassiveDisplayStatistics::PhaseWindow* window,
-    const char** failure) const {
+    const char** failure,bool firstMotion) const {
     const auto miss=[failure](const char* why) {
         if (failure) *failure=why;
         return false;
@@ -610,7 +620,8 @@ bool PassiveDisplayObserver::TrySample(PassiveDisplayStatistics::DisplayDelay& f
     if (!state->publication.fresh) return miss(state->publication.error ? "observer_error" : "observer_stale");
     if (state->publication.cutoff != state->meter.Cutoff()) return miss("publication_cutoff");
     counts = state->publication;
-    frame = state->publishedDelay;
+    if (firstMotion && !state->publishedMotionFirst.screen) return miss("no_first_motion_display");
+    frame = firstMotion ? state->publishedMotionFirst : state->publishedDelay;
     hz = state->publishedFrequency;
     if (window) *window=state->publishedWindow;
     return true;

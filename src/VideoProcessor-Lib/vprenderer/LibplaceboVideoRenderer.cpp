@@ -12,6 +12,7 @@
 #include <SourceAspectPublication.h>
 #include "PassiveDisplayObserver.h"
 #include "StartupFlipRecovery.h"
+#include "SmoothMotionStartup.h"
 #include "RefillPhase.h"
 #if defined(VP_SCENE_CORRECTION)
 #include "SceneCutCorrection.h"
@@ -4901,6 +4902,14 @@ struct LibplaceboVideoRenderer::Impl
     StartupFlipRecovery::SettledQueue settledQueue;
     uint64_t settledSubmission = 0;
     StartupFlipRecovery startupFlip; // render thread only
+    SmoothMotionStartup motionStartup;
+    // F12 only resets display statistics. It cannot cancel the live warm-up
+    // ticket or give the current incident a fresh correction budget.
+    std::atomic<int64_t> motionLiveStart{0}, motionStatsCutoff{0};
+    const bool trialMotionStartup=[] {
+        char option[4]{};
+        return GetEnvironmentVariableA("VP_TRIAL_SM_STARTUP",option,sizeof(option))==1 && option[0]=='1';
+    }();
     StartupFlipRecovery::EarlyReserve earlyReserve; // render thread only
     FlipTransitionRecovery flipTransition;
     uint64_t settleSubmission = 0; // one submission serial, never a timer
@@ -9267,6 +9276,46 @@ struct LibplaceboVideoRenderer::Impl
         return raster.hasMode ? DisplayRefreshRateHz(raster.mode.refreshRate) : 0.0;
     }
 
+    // Smooth Motion intentionally does not use the matched-rate transfer
+    // reserve. Keep its observer and startup budget completely separate.
+    bool StableMotionOutput() const
+    {
+        return preparation.settleQueue && activeSettings.delay.startup && !activeSettings.delay.expectedMs &&
+            temporalRenderer.Mixing() && !temporalRenderer.SubtitleFallbackActive() &&
+            flipQueue.Active() && flipQueue.Depth()==3 && !flipQueue.Bypassed() && !flipQueue.TimedOut() &&
+            !displayVsyncClock.Active() && !displayCadenceRecovery.Fallback() && !displayCadenceRecovery.Pending() &&
+            !resizePending.load() && !outputRenegotiationPending.load() && !cadencePendingActionId &&
+            !swapchainBlit && actualOutput.safeToRender;
+    }
+
+    void ObserveMotionStartup(int64_t ticket,const AlphaPresentationRecord& r,
+        const AlphaDxgiPresentationSample& sample,size_t reserve,int64_t incoming,bool continuous)
+    {
+        using Result=SmoothMotionStartup::Result;
+        PassiveDisplayStatistics::DisplayDelay display{};
+        DisplayCountersV1 counters{};
+        int64_t frequency=0;
+        const bool sampled=displayObserver.TrySample(display,counters,frequency,nullptr,nullptr,true);
+        if (!sampled || frequency!=sample.qpcFrequency) counters.fresh=false;
+        const auto history=SmoothMotionStartup::History(incoming,r.selectedCaptureTimestamp,
+            previousCaptureClock.ticksPerSecond);
+        const bool opening=motionStartup.Opening(ticket);
+        const auto result=motionStartup.Observe(ticket,
+            {FlipOutput(reserve),r.sourceSequence,r.swapEndQpc,sample.qpcFrequency,observerSourceHz,
+                sample.expectedDisplayHz,r.queueDepthAfterDequeue,flipQueue.Depth(),continuous && StableMotionOutput()},
+            {r.selectedSourceSequence,r.swapEndQpc,r.callbackQpc,r.dequeueQpc,history,r.queueDepthAfterDequeue,
+                static_cast<unsigned>(std::lround(temporalRenderer.DelayMs()*observerSourceHz/1000.))},
+            display,counters,motionStatsCutoff.load(std::memory_order_acquire),activeSettings.delay.presentation);
+        if (opening)
+            DebugLog::Log("VP motion startup: result=watching source=%llu input_hz=%.6f output_hz=%.6f reserve=%zu delay_ms=%.3f",
+                r.sourceSequence,observerSourceHz,sample.expectedDisplayHz,reserve,history);
+        if (result==Result::Verified || result==Result::Unverified || result==Result::Expired)
+            DebugLog::Log("VP motion startup: result=%s source=%llu observed=%llu total_ms=%.3f target_ms=%.3f callback_dequeue_ms=%.3f steps=%u",
+                result==Result::Verified?"verified":
+                result==Result::Unverified?"unverified":"closed",r.sourceSequence,display.source,
+                motionStartup.TotalMs(),motionStartup.TargetMs(),motionStartup.QueueMs(),motionStartup.Steps());
+    }
+
     bool StableFlipOutput() const
     {
         return settleReserve.load(std::memory_order_acquire) && flipQueue.Depth() == 3 &&
@@ -10323,9 +10372,9 @@ struct LibplaceboVideoRenderer::Impl
 	// Any transport, device, or cache-policy difference remains a hard rebuild
 	// boundary. Refresh-rate policy is orthogonal to shader math and may change
 	// without replacing the renderer.
-	static bool LiveProfileSettingsCompatible(
+	bool LiveProfileSettingsCompatible(
 		const RendererSettings& current,
-		const RendererSettings& next)
+		const RendererSettings& next) const
 	{
 		RendererSettings currentTransport = current;
 		RendererSettings nextTransport = next;
@@ -10348,6 +10397,10 @@ struct LibplaceboVideoRenderer::Impl
 		currentTransport.upscaler = next.upscaler;
 		currentTransport.downscaler = next.downscaler;
         currentTransport.chromaUpscaler=next.chromaUpscaler;
+        // TemporalRenderer::Begin rebuilds its history at the source boundary.
+        // Mixer, field order, deinterlacing and transport changes stay gated.
+        if (trialMotionStartup)
+            currentTransport.motion.smoothMotion=next.motion.smoothMotion;
 		currentTransport.debandStrength = next.debandStrength;
 		currentTransport.deband = next.deband;
 		currentTransport.sigmoid = next.sigmoid;
@@ -22776,6 +22829,14 @@ releaseDriftBaseRetention =
             earlyReserve.Surface(FlipOutput(desiredQueueDepth),submittedWidth,submittedHeight,
                 record.swapEndQpc,sample.qpcFrequency,activeSettings.delay.presentation);
             const auto ticket = liveStartCutoff.load(std::memory_order_acquire);
+            if (trialMotionStartup && record.temporalActive && temporalRenderer.Mixing() &&
+                sourceRepeat==SourceRepeatKind::NewSource && activeSettings.delay.startup &&
+                SmoothMotionStartup::Rates(observerSourceHz,sample.expectedDisplayHz)) {
+                const auto live=motionLiveStart.load(std::memory_order_acquire);
+                if (motionStartup.Watching(live))
+                    ObserveMotionStartup(live,record,sample,desiredQueueDepth,videoFrame.GetCaptureTimingTimestamp(),
+                        !videoFrame.IsSourceDiscontinuity() && state.displayMode && !state.displayMode->IsInterlaced());
+            }
             // Retain sparse mode evidence even with a healthy reserve. A
             // batched observer can lose the edge before depth increases.
             const bool startupCheck = activeSettings.delay.startup && startupFlip.Active(ticket);
@@ -24681,7 +24742,7 @@ void LibplaceboVideoRenderer::Build()
 	// driver for seconds. Build only captures an immutable construction request;
 	// RenderLoop performs the actual initialization on its own thread.
 	m_impl.reset(new Impl());
-    m_impl->displayObserver.Start();
+    m_impl->displayObserver.Start(m_impl->trialMotionStartup);
     m_impl->barWorkerStarted = m_impl->barWorker.StartBeforePlayback();
     if (m_impl->preparation.cropHandoff)
         m_impl->cropHandoffEnabled=m_impl->cropHandoffWorker.StartBeforePlayback();
@@ -26308,7 +26369,13 @@ bool LibplaceboVideoRenderer::GetDisplayCounters(DisplayCountersV2& counts, bool
 {
     if (!m_impl) return false;
     counts = m_impl->displayObserver.Snapshot(reset, headroom);
-    if (reset) m_impl->liveStartCutoff.store(liveStart ? counts.cutoff : 0, std::memory_order_release);
+    if (reset) {
+        m_impl->liveStartCutoff.store(liveStart ? counts.cutoff : 0, std::memory_order_release);
+        if (m_impl->trialMotionStartup) {
+            m_impl->motionStatsCutoff.store(counts.cutoff,std::memory_order_release);
+            if (liveStart) m_impl->motionLiveStart.store(counts.cutoff,std::memory_order_release);
+        }
+    }
     return true;
 }
 
@@ -30255,6 +30322,11 @@ void LibplaceboVideoRenderer::RenderLoop()
                     state&&state->displayMode?static_cast<int>(state->displayMode->FirstFieldOrder()):0,
                     temporalCaptureEpoch,sourceSequence,sourcePts,frame.IsSourceDiscontinuity(),
                     sourceSubtitleComposition,cadenceRepeat);
+                if (m_impl->trialMotionStartup && (!m_impl->temporalRenderer.Mixing() ||
+                    !SmoothMotionStartup::Rates(captureRateHz,motionDisplayHz) ||
+                    !state || !state->displayMode || state->displayMode->IsInterlaced() ||
+                    !m_impl->activeSettings.delay.startup) && m_impl->motionStartup.Stop())
+                    DebugLog::Log("VP motion startup: result=disabled source=%llu",sourceSequence);
                 // Prime only when progressive Reconstruction actually mixes.
                 // Already queued sources without a scan remain single-source.
                 m_impl->measureNativeMix.store(sourceSubtitleMode==SubtitlePreviewMode::GeneratedGrayBackground &&
@@ -30314,7 +30386,9 @@ void LibplaceboVideoRenderer::RenderLoop()
                         // only a newly detected fault interrupts this batch.
                         (recoveryAlreadyPending || !m_impl->displayCadenceRecovery.Pending());
                 };
-                const size_t motionDraws=(std::max)(size_t(1),motionOutputs.size());
+                size_t motionDraws=(std::max)(size_t(1),motionOutputs.size());
+                const auto batchStartSerial=m_impl->renderLoadSubmissionSerial;
+                bool advancedMotion=false;
                 SourceUploadBatch sourceUploadBatch;
                 ActivePictureMeasurementCache pixelMeasurements;
                 size_t renderedMotionDraws=0;
@@ -30420,8 +30494,37 @@ void LibplaceboVideoRenderer::RenderLoop()
                     if(m_stopRequested||frameGeneration!=m_queueGeneration)break;
                     if (m_embeddedPreview && actuallySubmitted && !m_previewSuspended)
                         m_hasPresentedLiveFrame.store(true, std::memory_order_release);
+                    // Begin has already advanced the output clock. Leave both
+                    // movie packets and the next scheduled PTS untouched. Retire
+                    // only a third draw still inside the same selected picture.
+                    if (motionDraw==1 && motionDraws==3 && m_impl->trialMotionStartup &&
+                        m_impl->motionStartup.Pending(sourceSequence) && !m_embeddedPreview &&
+                        !m_startupPrefillPending && !m_transferStock && !cadenceRepeat &&
+                        currentMotionOutput() && m_impl->StableMotionOutput() &&
+                        m_impl->renderLoadSubmissionSerial==batchStartSerial+2 &&
+                        m_frameQueue.size()>=desiredQueueDepth && CanDequeueLocked()) {
+                        const auto& next=m_frameQueue.front();
+                        const bool ready=next.generation==frameGeneration && next.sourceSequence==sourceSequence+1 &&
+                            !next.cadenceRepeat && !next.conversionFailed && !next.frame.IsSourceDiscontinuity() &&
+                            next.frame.InputSignalGeneration()==frame.InputSignalGeneration() &&
+                            next.activePictureIdentity.sourceFormatGeneration==activePictureIdentity.sourceFormatGeneration &&
+                            (!m_impl->formatter || next.converted!=nullptr);
+                        const auto& temporal=m_impl->temporalRenderer;
+                        const auto selected=temporal.SelectedPacketSequence();
+                        const auto following=temporal.DescribePacket(selected+1);
+                        const bool same=m_impl->motionStartup.Selected(selected) && following.found &&
+                            motionOutputs[2]+1e-8<following.pts;
+                        advancedMotion=m_impl->motionStartup.Advance(m_impl->motionLiveStart.load(),
+                            m_impl->FlipOutput(PrefillTargetLocked()),sourceSequence,PerformanceCounterNow(),
+                            motionDraws,renderedMotionDraws,same,ready,m_impl->motionStatsCutoff.load());
+                        if (advancedMotion) motionDraws=2;
+                    }
                 }
                 {
+                    if (advancedMotion)
+                        DebugLog::Log("VP motion startup: result=retired_insert source=%llu skipped_pts=%.6f steps=%u total_ms=%.3f target_ms=%.3f callback_dequeue_ms=%.3f",
+                            sourceSequence,motionOutputs[2],m_impl->motionStartup.Steps(),m_impl->motionStartup.TotalMs(),
+                            m_impl->motionStartup.TargetMs(),m_impl->motionStartup.QueueMs());
                     displayedFrame = m_impl->presentationTelemetry.DisplayedFrame();
                     const auto& batch=pixelMeasurements.Snapshot();
                     auto& total=m_impl->sourceMeasurementInterval;

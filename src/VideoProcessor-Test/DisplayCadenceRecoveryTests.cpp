@@ -1515,3 +1515,248 @@ namespace Tests
         }
     };
 }
+
+#include <vprenderer/SmoothMotionStartup.h>
+
+namespace Tests
+{
+    TEST_CLASS(SmoothMotionStartupTests) {
+        using Policy=SmoothMotionStartup;
+        using Result=Policy::Result;
+        struct Feed {
+            Policy policy;
+            int64_t ticket=1000000;
+            Policy::Submission s{{7,2,11,4,123,321,4},600,1000000,1000000,24,59.951,4,3,true};
+            Policy::Receipt receipt{};
+            Policy::Delay f{};
+            DisplayCountersV1 counts{};
+            unsigned verified=0;
+            bool ongoing=true;
+            Feed() {
+                counts.cutoff=ticket;
+                counts.fresh=true;
+                counts.intervals=counts.displayed=200;
+            }
+            Result Step(double excess=41.667,double lead=35,int fault=0) {
+                const double p=1000./s.captureHz;
+                const auto prior=receipt;
+                const double backlog=3*p+excess;
+                s.now+=std::llround(1000*p);
+                ++s.source;
+                s.depth=excess>p*.85 ? 4:3;
+                receipt={s.source-2,s.now,s.now-10000-std::llround(1000*backlog),
+                    s.now-10000,2*p,s.depth};
+                if(fault==1) receipt.historyMs=0;
+                if(fault==2) ++receipt.selected;
+                if(fault==3) receipt.depth=s.depth=3;
+                f.generation=s.output.generation;
+                f.epoch=s.output.epoch;
+                f.viewport=s.output.viewport;
+                f.revision=s.output.revision;
+                f.chain=s.output.chain;
+                f.source=prior.selected;
+                f.swapEnd=prior.swapEnd;
+                f.screen=prior.swapEnd+std::llround(lead*1000);
+                f.mode=3;
+                f.leadMs=lead;
+                f.totalMs=prior.historyMs+6+(f.screen-prior.callback)/1000.;
+                ++counts.displayed;
+                ++counts.intervals;
+                if(fault==4) ++f.swapEnd; // same picture, another draw
+                if(fault==5) f.mode=4;
+                if(fault==6) f.totalMs+=30;
+                if(fault==7) ++counts.gaps;
+                if(fault==8) ++counts.held;
+                if(fault==9) ++counts.discarded;
+                if(fault==10) ++f.viewport;
+                if(fault==11) counts.fresh=false;
+                if(fault==12) f.uncertainPhase=true;
+                if(fault==13) ++counts.cutoff;
+                if(fault==14) ++f.epoch;
+                if(fault==15) s.eligible=false;
+                if(fault==16) ++f.generation;
+                if(fault==17) ++counts.repeated;
+                if(fault==18) f.screen=s.now-400000;
+                const auto r=policy.Observe(ticket,s,receipt,f,counts,counts.cutoff,ongoing);
+                if(r==Result::Verified) ++verified;
+                return r;
+            }
+            bool Trim(size_t draws=3,size_t submitted=2,bool same=true,bool ready=true) {
+                return policy.Advance(ticket,s.output,s.source,s.now+12000,draws,submitted,same,ready,counts.cutoff);
+            }
+            bool Late(int n=90) {
+                for(int j=0;j<n;++j) if(Step()==Result::Candidate) return true;
+                return false;
+            }
+        };
+    public:
+        TEST_METHOD(OnlyProgressiveFilmConversionRatesCanQualify) {
+            for(double i:{23.976,24.,25.,29.97,50.,59.94,60.})
+                for(double o:{23.976,24.,48.,50.,59.94,59.951,60.,72.,120.}) {
+                    Feed a;
+                    a.s.captureHz=i; a.s.displayHz=o;
+                    bool expected=i<=24 && o>=59.94 && o<=60;
+                    Assert::IsTrue(Policy::Rates(i,o)==expected);
+                    Assert::IsTrue(a.Late()==expected);
+                }
+            Assert::IsTrue(std::abs(Policy::History(208333,125000,1000000)-83.333)<.001);
+            Assert::IsTrue(Policy::History(0,-1,1000000)==0);
+        }
+        TEST_METHOD(AdvanceKeepsEverySourceAndChecksMeasuredGainBeforeAnotherStep) {
+            for(double hz:{23.976,24.}) {
+                Feed a;
+                a.s.captureHz=hz;
+                unsigned draws=0, trims=0;
+                for(int n=0;n<420;++n) {
+                    double excess=1000./hz-trims*1000./a.s.displayHz;
+                    auto state=a.Step(excess);
+                    const size_t planned=(n%2)?3:2;
+                    if(state==Result::Candidate && planned==3) {
+                        Assert::IsTrue(a.policy.Steps()==a.verified);
+                        Assert::IsTrue(a.Trim());
+                        Assert::IsFalse(a.Trim());
+                        ++trims;
+                        draws+=2;
+                    } else draws+=unsigned(planned);
+                }
+                Assert::IsTrue(a.verified==2 && draws==1048);
+                Assert::IsTrue(a.policy.TotalMs()<a.policy.TargetMs()+1000/a.s.displayHz);
+                Assert::IsTrue(a.s.source==1020);
+            }
+        }
+        TEST_METHOD(HealthyFilmAndSlowDesktopPresentationNeverSpendARefresh) {
+            for(double lead:{18.36,27.36,34.92,80.55,98.06}) {
+                Feed a;
+                for(int j=0;j<220;++j) Assert::IsFalse(a.Step(0,lead)==Result::Candidate);
+            }
+            for(int k=1;k<=18;++k) {
+                Feed a;
+                for(int j=0;j<160;++j) Assert::IsFalse(a.Step(41.667,35,k)==Result::Candidate);
+            }
+            Feed noisy;
+            for(int j=0;j<220;++j)
+                Assert::IsFalse(noisy.Step((j%20)?41.667:0)==Result::Candidate);
+        }
+        TEST_METHOD(OnlyThirdDrawOfSamePictureWithReadySuccessorMayAdvance) {
+            Feed a;
+            Assert::IsTrue(a.Late());
+            Assert::IsFalse(a.Trim(2));
+            Assert::IsFalse(a.Trim(3,1));
+            Assert::IsFalse(a.Trim(3,2,false));
+            Assert::IsFalse(a.Trim(3,2,true,false));
+            ++a.s.output.epoch;
+            Assert::IsFalse(a.Trim());
+            Assert::IsTrue(a.Step()==Result::Expired);
+            Assert::IsFalse(a.Late(20));
+            Assert::IsTrue(a.Late());
+        }
+        TEST_METHOD(ObserverRetainsOnlyTheFirstDisplayOfTheSamePicture) {
+            Feed a;
+            a.Step(); a.Step();
+            Policy::FirstDisplay first;
+            first.Record(a.f,false,1);
+            auto later=a.f;
+            later.screen+=16680;
+            later.swapEnd+=12000;
+            first.Record(later,true,1);
+            Assert::IsTrue(first.Matches(later) && first.Get().swapEnd==a.f.swapEnd);
+            ++later.source;
+            first.Record(later,true,1);
+            Assert::IsFalse(first.Matches(later));
+            first.Record(later,false,1);
+            ++later.viewport;
+            Assert::IsFalse(first.Matches(later));
+            first.Record(later,false,2);
+            Assert::IsFalse(first.Matches(later));
+            first.Record(later,false,1);
+            later.mode=4;
+            first.Record(later,true,1);
+            Assert::IsFalse(first.Matches(later));
+        }
+        TEST_METHOD(ViewportChangeReacquiresWithoutNewBudgetOrEvidenceCarry) {
+            Feed a;
+            Assert::IsTrue(a.Late());
+            ++a.s.output.viewport;
+            Assert::IsFalse(a.Trim());
+            Assert::IsFalse(a.Late(20));
+            Assert::IsTrue(a.Late() && a.Trim());
+            ++a.s.output.revision;
+            Assert::IsTrue(a.Step()==Result::Unverified);
+            Assert::IsFalse(a.Late());
+        }
+        TEST_METHOD(DepthJitterRequiresSustainedAgeAndFrequentExtraStock) {
+            for(int every:{2,4}) {
+                Feed a;
+                bool requested=false;
+                for(int k=0;k<100;++k) {
+                    const bool extra=(k%every)==0;
+                    auto result=a.Step(extra?43.:39.,35,extra?0:3);
+                    requested|=result==Result::Candidate;
+                }
+                Assert::IsTrue(requested==(every==2));
+            }
+        }
+        TEST_METHOD(LateActivationOffAndReactivationRequireFreshEvidence) {
+            Feed a;
+            for(int n=0;n<760;++n) Assert::IsFalse(a.Step(0)==Result::Candidate);
+            Assert::IsTrue(a.Late() && a.policy.Selected(a.s.source-2));
+            Assert::IsTrue(a.policy.Stop());
+            Assert::IsFalse(a.Trim());
+            Assert::IsFalse(a.policy.Stop());
+            a.s.now+=90000000;
+            Assert::IsFalse(a.Late(20));
+            Assert::IsTrue(a.Late() && a.Trim());
+            Assert::IsTrue(a.policy.Stop());
+            Assert::IsFalse(a.Late(20));
+            Assert::IsTrue(a.Late() && a.Trim());
+        }
+        TEST_METHOD(StatisticsResetInvalidatesPendingWithoutGivingAnotherAttempt) {
+            Feed a;
+            Assert::IsTrue(a.Late());
+            a.counts.cutoff=a.s.now;
+            Assert::IsFalse(a.Trim());
+            Assert::IsFalse(a.Late(20));
+            Assert::IsTrue(a.Late() && a.Trim());
+            a.counts.cutoff=a.s.now;
+            Assert::IsFalse(a.Late(600));
+            Assert::IsTrue(a.policy.Steps()==1);
+        }
+        TEST_METHOD(NewIncidentRequiresSustainedNormalPlayback) {
+            Feed a;
+            Assert::IsTrue(a.Late() && a.Trim());
+            Assert::IsFalse(a.Late(320));
+            for(int j=0;j<48;++j) a.Step(0);
+            Assert::IsFalse(a.Late(320));
+            for(int j=0;j<110;++j) a.Step(0);
+            Assert::IsTrue(a.policy.Steps()==0);
+            Assert::IsFalse(a.Late(20));
+            Assert::IsTrue(a.Late() && a.Trim());
+        }
+        TEST_METHOD(StartupOnlyPreferenceUsesTimeSinceMixingStarted) {
+            Feed a;
+            a.ongoing=false;
+            a.s.now+=90000000;
+            Assert::IsTrue(a.Late());
+            a.s.now+=21000000;
+            Assert::IsFalse(a.Late());
+        }
+        TEST_METHOD(IneffectiveStepOrMissingFeedbackNeverRetries) {
+            for(bool missing:{false,true}) {
+                Feed a;
+                Assert::IsTrue(a.Late() && a.Trim());
+                bool rejected=false;
+                for(int n=0;n<500;++n) {
+                    auto r=a.Step(41.667,35,missing?11:0);
+                    rejected|=r==Result::Unverified;
+                    Assert::IsFalse(r==Result::Candidate);
+                }
+                Assert::IsTrue(rejected && a.policy.Steps()==1);
+                // A new HDMI warm-up is independent of the old ticket.
+                a.ticket=a.s.now;
+                a.counts.cutoff=a.ticket;
+                a.counts.fresh=true;
+                Assert::IsTrue(a.Late() && a.Trim());
+            }
+        }
+    };
+}
