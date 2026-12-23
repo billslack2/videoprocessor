@@ -566,6 +566,16 @@ const wchar_t* StatsData::ObservedPresentName() const
     return PresentModeName(observedPresentMode);
 }
 
+bool StatsData::HasFilmIntervals() const
+{
+    return hasPlaybackCounters && !headroom.smoothMotion &&
+        playbackPhase == OsdPlaybackSession::Phase::Counting &&
+        displayCounters.fresh && !displayCounters.error && filmCadence.eligible && filmCadence.intervals &&
+        PresentationConfig::FilmTo60(refreshRate, displayRefreshRate) &&
+        PresentationConfig::MatchedSourceRate(filmCadence.sourceHz, refreshRate) &&
+        PresentationConfig::MatchedSourceRate(filmCadence.displayHz, displayRefreshRate);
+}
+
 CString StatsData::CadenceText() const
 {
     if (headroom.smoothMotion) return L"Smooth Motion";
@@ -578,9 +588,7 @@ CString StatsData::CadenceText() const
     if (playbackPhase != OsdPlaybackSession::Phase::Counting)
         return L"3:2 expected   Measuring...";
     const auto& film = filmCadence;
-    if (!displayCounters.fresh || displayCounters.error || !film.eligible || !film.intervals ||
-        !PresentationConfig::MatchedSourceRate(film.sourceHz, refreshRate) ||
-        !PresentationConfig::MatchedSourceRate(film.displayHz, displayRefreshRate))
+    if (!HasFilmIntervals())
         return L"3:2 expected   Extra refreshes N/A";
     CString text;
     text.Format(L"3:2 expected   %llu extra refresh%s", film.extraRefreshes, film.extraRefreshes == 1 ? L"" : L"es");

@@ -369,6 +369,11 @@ public:
                         label == L"Output frames:" || label == L"Drop detail:" || label == L"Submit gaps:" ||
                         label == L"Planned:" || label == L"Unplanned:" || label == L"- Detected:" ||
                         label == L"Scene detection:";
+                    if (label == L"Cadence:") {
+                        Assert::IsTrue(rows[i].value == L"3:2 expected   Measuring...");
+                        Assert::IsTrue(counting[i].value == L"3:2 expected   Extra refreshes N/A");
+                        continue;
+                    }
                     if (label == L"Frame (5s):") {
                         Assert::IsTrue(rows[i].value == L"warming...");
                         continue;
@@ -1165,6 +1170,32 @@ public:
             auto d=m.Snapshot();
             Assert::IsTrue(d.displayed==10 && d.gaps==9 && !d.intervals && !d.held &&
                 !d.repeated && !d.dxgiHeld && !d.discarded);
+        }
+    }
+
+    TEST_METHOD(FilmCadenceAllowsPhaseSlipsAcrossLongNoisyFractionalRuns)
+    {
+        for (double hz : {59.951,60000./1001,60.}) {
+            for (double input : {24.,24000./1001}) {
+                Meter m;
+                int64_t prior=0;
+                int expected=0;
+                for (int n=0; n<=4800; ++n) {
+                    auto i=FilmIntent(n,hz);
+                    i.cadenceHz=input;
+                    i.start=1000+std::llround(n*60000./input);
+                    i.end=i.start+5;
+                    // Perfect display quantization, then force two late flips.
+                    const auto cycle=static_cast<int64_t>(std::floor(n*hz/input)) +
+                        (n>=1621 ? 2 : 0) + (n>=3719 ? 3 : 0);
+                    if (cycle-prior>3) expected+=static_cast<int>(cycle-prior-3);
+                    prior=cycle;
+                    const auto tick=15000+std::llround(cycle*60000./hz)+(n%3-1)*8;
+                    ObserveFilm(m,i,FilmScreen(i,tick,5));
+                    Assert::IsTrue(m.Cadence().extraRefreshes==static_cast<uint64_t>(expected));
+                }
+                Assert::IsTrue(m.Cadence().intervals==4800 && expected>=3);
+            }
         }
     }
 

@@ -1088,6 +1088,7 @@ protected:
 	OsdOutputBaseline m_outputBaseline;
 	uint64_t m_lastDisplayCountLogTick = 0;
 	OutputBreakdown m_lastLoggedOutput{};
+	uint64_t m_lastLoggedExtraRefreshes = 0;
 	OsdPlaybackSession m_osdPlaybackSession;
 	struct
 	{

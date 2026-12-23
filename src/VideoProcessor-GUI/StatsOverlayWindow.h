@@ -150,6 +150,7 @@ struct StatsData : OsdCounters
     bool hasPlaybackCounters = false;
     DisplayCountersV2 displayCounters;
     DisplayCadenceV1 filmCadence{};
+    bool HasFilmIntervals() const;
     CString CadenceText() const;
     SceneAdjustment adjustment{};
     // UI samples only. Never change observer validity or the scheduler's inputs.
