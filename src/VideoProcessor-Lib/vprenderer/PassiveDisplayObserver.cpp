@@ -148,11 +148,10 @@ public:
     History events{*this};
     PassiveDisplayStatistics::PhaseForecast predictor;
     SmoothMotionStartup::FirstDisplay motionFirst;
-    bool watchMotion=false;
     void Matched(const PassiveDisplayStatistics::OutputIntent& i, const PassiveDisplayProtocol::Message& e,
         int64_t hz, const DisplayCountersV2& counts, uint32_t cycles, uint64_t prior,
         const PassiveDisplayStatistics::DisplayDelay& delay) noexcept override {
-        if (watchMotion && !i.trackSources && i.perRefresh)
+        if (!i.trackSources && i.perRefresh)
             motionFirst.Record(delay,i.plannedRepeat || i.repeat,cycles);
         using Kind=PassiveDisplayStatistics::PhaseForecast::Kind;
         const auto now=ObserverQpc();
@@ -345,10 +344,8 @@ struct PassiveDisplayObserver::State {
         publishedHeadroom = headroom;
         publishedCadence = cadence;
         publishedDelay = delay;
-        if (incidents.watchMotion) {
-            if (incidents.motionFirst.Matches(delay)) publishedMotionFirst=incidents.motionFirst.Get();
-            else publishedMotionFirst.screen=0;
-        }
+        if (incidents.motionFirst.Matches(delay)) publishedMotionFirst=incidents.motionFirst.Get();
+        else publishedMotionFirst.screen=0;
         publishedFrequency = frequency;
     }
 
@@ -579,7 +576,7 @@ PassiveDisplayObserver::~PassiveDisplayObserver() {
     if(state->worker.joinable()) state->worker.join();
     if(state->sampler.joinable()) state->sampler.join();
 }
-void PassiveDisplayObserver::Start(bool watchMotion) {
+void PassiveDisplayObserver::Start() {
     if(!state) return;
     if(state->worker.joinable()) return;
     wchar_t enabled[8]{};
@@ -587,7 +584,6 @@ void PassiveDisplayObserver::Start(bool watchMotion) {
     state->stop.Close();
     state->stop.value=CreateEventW(nullptr,TRUE,FALSE,nullptr);
     if(!state->stop.value) { state->error=GetLastError(); state->Publish(false); return; }
-    state->incidents.watchMotion=watchMotion;
     state->meter.Listen(&state->incidents);
     try { state->worker=std::thread([this]{state->Run();}); }
     catch (...) { state->error=ERROR_NOT_ENOUGH_MEMORY; state->Publish(false); return; }

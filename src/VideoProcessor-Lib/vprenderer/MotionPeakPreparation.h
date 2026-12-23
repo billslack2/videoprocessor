@@ -1,4 +1,5 @@
 #pragma once
+#include <Windows.h>
 #include <libplacebo/renderer.h>
 #include <cstdint>
 #include <cmath>
@@ -6,7 +7,7 @@
 // One optional ticket, belonging exclusively to the complete-packet renderer.
 // No presentation, queue, frame-selection or clock authority. The extension
 // can commit only at the regular mixer's matching first cache miss.
-class MotionPeakTrial {
+class MotionPeakPreparation {
 public:
     struct Counters { uint64_t attempts=0,ready=0,used=0,discarded=0; };
     using Prepare=bool (*)(pl_renderer,const pl_frame*,const pl_frame*,const pl_render_params*,uint64_t);
@@ -40,6 +41,18 @@ public:
         // At zero weight the mix cache will not be populated. Only the
         // actual mixer may decide whether to use an offered neighbor.
         return geometry && cue && offset>0 && offset<0.999;
+    }
+    // Bind once at renderer creation. An older API 388 runtime can still
+    // use normal synchronous rendering without speculative preparation.
+    bool BindRuntime() {
+        const auto module=GetModuleHandleW(L"libplacebo-388.dll");
+        if (!module) return false;
+        prepare=reinterpret_cast<Prepare>(GetProcAddress(module,"pl_vp_mix_peak_prepare_v1"));
+        cancel=reinterpret_cast<Cancel>(GetProcAddress(module,"pl_vp_mix_peak_cancel_v1"));
+        report=reinterpret_cast<Report>(GetProcAddress(module,"pl_vp_mix_peak_stats_v1"));
+        directPrepare=reinterpret_cast<Direct>(GetProcAddress(module,"pl_vp_peak_prepare_v1"));
+        directFinish=reinterpret_cast<Direct>(GetProcAddress(module,"pl_vp_peak_finish_v1"));
+        return Enabled();
     }
     bool Enabled() const { return prepare && cancel && report; }
     void CancelPending(pl_renderer rr) {

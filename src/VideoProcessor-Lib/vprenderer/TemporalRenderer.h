@@ -1,6 +1,6 @@
 #pragma once
 #include <MotionConfig.h>
-#include <vprenderer/MotionPeakTrial.h>
+#include <vprenderer/MotionPeakPreparation.h>
 #include <ColorSpace.h>
 #include <EOTF.h>
 #include <PresentationRates.h>
@@ -152,7 +152,7 @@ private:
     const pl_filter_config* mixer=nullptr;
     pl_deinterlace_params deinterlace{};
 public:
-    MotionPeakTrial motionPeak;
+    MotionPeakPreparation motionPeak;
     struct ProcessingStatistics {
         uint64_t sourceRenders=0,sourceReuses=0,outputRenders=0;
         uint64_t sourceRendererCreations=0,sourceRendererHistoryFlushes=0;
@@ -1089,7 +1089,7 @@ public:
     }
     // Predict one already-owned packet. This never changes outputPts, the
     // mixer list, draw clock, cache or cue admission of the actual draw.
-    void PrepareMotionPeak(double pts,const MotionPeakTrial::Context& ctx,
+    void PrepareMotionPeak(double pts,const MotionPeakPreparation::Context& ctx,
                            const pl_render_params& params) {
         if (!motionPeak.Ready(ctx) || !ProgressiveMix() || !sourceRenderer || nativeMode ||
             sourceRendererCompleteMode!=composition || sourceRendererEpoch!=ctx.processing ||
@@ -1126,7 +1126,7 @@ public:
         if (!floor->completeComposition) return;
         const Stored* candidate=floor;
         if (neighbor && neighbor->completeComposition &&
-            MotionPeakTrial::NewNeighbor((neighbor->pts-pts)/sourceDuration,
+            MotionPeakPreparation::NewNeighbor((neighbor->pts-pts)/sourceDuration,
                 CompatiblePresentation(*floor,*neighbor,motionPeak.Crop()),
                 !cueBoundaryEnabled || CompareCueMixEvidence(floor->cueMixEvidence,
                     neighbor->cueMixEvidence)==CueMixRelation::Compatible))

@@ -2,3 +2,4 @@
 *.pdf binary
 *.png binary
 3rdparty/libplacebo-beta/source/translated-roi-copy-with-regression.patch text eol=lf
+3rdparty/libplacebo-beta/source/mix-peak-v1.patch binary

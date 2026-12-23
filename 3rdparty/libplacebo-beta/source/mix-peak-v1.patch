@@ -1,0 +1,718 @@
+--- a/src/renderer.c
++++ b/src/renderer.c
+@@ -56,8 +56,23 @@
+ 
+ static void vp_discard(pl_renderer rr);
+ 
++// Private ABI: an immutable source packet is owned by the caller until the
++// next mix, cancellation or renderer reset. Actual acquire/release callbacks
++// must be observational (VP tracing). The backbuffer is never retained.
++struct vp_mix_peak_stats {
++    uint64_t attempts, ready, used, discarded;
++};
++PL_API bool pl_vp_mix_peak_prepare_v1(pl_renderer, const struct pl_frame *,
++    const struct pl_frame *, const struct pl_render_params *, uint64_t);
++PL_API void pl_vp_mix_peak_cancel_v1(pl_renderer);
++PL_API void pl_vp_mix_peak_stats_v1(pl_renderer, struct vp_mix_peak_stats *);
++
++
+ struct pl_renderer_t {
+     struct vp_pending *pending;
++    struct vp_mix_peak_stats mix_stats;
++    struct pl_hdr_metadata mix_prior;
++    bool mix_pending, mix_prior_valid;
+     pl_gpu gpu;
+     pl_dispatch dp;
+     pl_log log;
+@@ -1328,6 +1343,15 @@
+ bool pl_renderer_get_hdr_metadata(pl_renderer rr,
+                                   struct pl_hdr_metadata *metadata)
+ {
++    // A speculative histogram must not leak to the OSD or trigger a map.
++    if (rr->mix_pending) {
++        if (!rr->mix_prior_valid) return false;
++        metadata->max_pq_y = rr->mix_prior.max_pq_y;
++        metadata->avg_pq_y = rr->mix_prior.avg_pq_y;
++        metadata->scene_avg = rr->mix_prior.scene_avg;
++        memcpy(metadata->scene_max, rr->mix_prior.scene_max, sizeof(metadata->scene_max));
++        return true;
++    }
+     vp_discard(rr);
+     return pl_get_detected_hdr_metadata(rr->tone_map_state, metadata);
+ }
+@@ -3986,13 +4010,19 @@
+     return info;
+ }
+ 
++static struct pass_state *vp_mix_take(struct pass_state *inter, uint64_t sig,
++                                      uint64_t params_hash, struct vp_pending **taken);
++static void vp_release(struct vp_pending *t);
++
+ #define MAX_MIX_FRAMES 16
+ 
+ bool pl_render_image_mix(pl_renderer rr, const struct pl_frame_mix *images,
+                          const struct pl_frame *ptarget,
+                          const struct pl_render_params *params)
+ {
+-    vp_discard(rr);
++    if (!rr->mix_pending || rr->errors || !images->num_frames ||
++        !ptarget || ptarget->acquire || ptarget->release)
++        vp_discard(rr);
+     if (!images->num_frames)
+         return pl_render_image(rr, NULL, ptarget, params);
+ 
+@@ -4017,8 +4047,10 @@
+ 
+     if (rr->errors & PL_RENDER_ERR_FRAME_MIXING)
+         goto fallback;
+-    if (!pass_init(&pass, false))
++    if (!pass_init(&pass, false)) {
++        vp_discard(rr);
+         return false;
++    }
+     if (!pass.fbofmt[4])
+         goto fallback;
+ 
+@@ -4208,64 +4240,81 @@
+                 .acquired = pass.acquired,
+             };
+ 
+-            // Render a single frame up to `pass_output_target`
+-            memcpy(inter_pass.fbofmt, pass.fbofmt, sizeof(pass.fbofmt));
+-            if (!pass_init(&inter_pass, true))
+-                goto fail;
+-
+-            pass_begin_frame(&inter_pass);
+-            if (!(ok = pass_read_image(&inter_pass)))
+-                goto inter_pass_error;
+-            if (!(ok = pass_scale_main(&inter_pass)))
+-                goto inter_pass_error;
+-            pass_convert_colors(&inter_pass);
+-
+-            pl_assert(inter_pass.img.sh); // guaranteed by `pass_convert_colors`
+-            pl_shader_set_alpha(inter_pass.img.sh, &inter_pass.img.repr,
++            // The ordinary cache test above, not the speculative ticket,
++            // decides whether a frame contributes and needs source work.
++            struct vp_pending *taken = NULL;
++            struct pass_state *draw = NULL;
++            if (rr->mix_pending) {
++                // VP trace tags acquire and release around real misses only.
++                // Compare actual acquired planes before resuming anything.
++                if (!acquire_frame(&inter_pass, &inter_pass.image, &inter_pass.acquired.image)) {
++                    inter_pass.acquired.target = false;
++                    pass_uninit(&inter_pass);
++                    goto fail;
++                }
++                draw = vp_mix_take(&inter_pass, sig, par_info.hash, &taken);
++            }
++            if (!draw) {
++                draw = &inter_pass;
++                memcpy(inter_pass.fbofmt, pass.fbofmt, sizeof(pass.fbofmt));
++                if (!pass_init(&inter_pass, true))
++                    goto fail;
++                pass_begin_frame(&inter_pass);
++                if (!(ok = pass_read_image(&inter_pass)))
++                    goto inter_pass_error;
++                if (!(ok = pass_scale_main(&inter_pass)))
++                    goto inter_pass_error;
++                pass_convert_colors(&inter_pass);
++            }
++
++            pl_assert(draw->img.sh); // guaranteed by `pass_convert_colors`
++            pl_shader_set_alpha(draw->img.sh, &draw->img.repr,
+                                 PL_ALPHA_PREMULTIPLIED); // for frame mixing
+ 
+-            pl_assert(inter_pass.img.w == out_w &&
+-                      inter_pass.img.h == out_h);
++            pl_assert(draw->img.w == out_w &&
++                      draw->img.h == out_h);
+ 
+             ok = pl_dispatch_finish(rr->dp, pl_dispatch_params(
+-                .shader = &inter_pass.img.sh,
++                .shader = &draw->img.sh,
+                 .target = f->tex,
+             ));
+             if (!ok)
+                 goto inter_pass_error;
+ 
+-            float sx = out_w / pl_rect_w(inter_pass.dst_rect),
+-                  sy = out_h / pl_rect_h(inter_pass.dst_rect);
++            float sx = out_w / pl_rect_w(draw->dst_rect),
++                  sy = out_h / pl_rect_h(draw->dst_rect);
+ 
+             pl_transform2x2 shift = {
+                 .mat.m = {{ sx, 0, }, { 0, sy, }},
+                 .c = {
+-                    -sx * inter_pass.dst_rect.x0,
+-                    -sy * inter_pass.dst_rect.y0
++                    -sx * draw->dst_rect.x0,
++                    -sy * draw->dst_rect.y0
+                 },
+             };
+ 
+-            if (inter_pass.rotation % PL_ROTATION_180 == PL_ROTATION_90) {
++            if (draw->rotation % PL_ROTATION_180 == PL_ROTATION_90) {
+                 PL_SWAP(shift.mat.m[0][0], shift.mat.m[0][1]);
+                 PL_SWAP(shift.mat.m[1][0], shift.mat.m[1][1]);
+             }
+ 
+-            draw_overlays(&inter_pass, f->tex, inter_pass.img.comps, NULL,
+-                          inter_pass.image.overlays,
+-                          inter_pass.image.num_overlays,
+-                          inter_pass.img.color,
+-                          inter_pass.img.repr,
++            draw_overlays(draw, f->tex, draw->img.comps, NULL,
++                          draw->image.overlays,
++                          draw->image.num_overlays,
++                          draw->img.color,
++                          draw->img.repr,
+                           &shift);
+ 
+             f->params_hash = par_info.hash;
+             f->crop = img->crop;
+-            f->color = inter_pass.img.color;
+-            f->repr = inter_pass.img.repr;
+-            f->comps = inter_pass.img.comps;
++            f->color = draw->img.color;
++            f->repr = draw->img.repr;
++            f->comps = draw->img.comps;
+             f->profile = target->profile;
+             // fall through
+ 
+ inter_pass_error:
++            if (taken)
++                vp_release(taken);
+             inter_pass.acquired.target = false; // don't release target
+             pass_uninit(&inter_pass);
+             if (!ok)
+@@ -4299,6 +4348,8 @@
+         goto retry;
+     }
+ 
++    // A cache-only draw must discard before advancing the dispatch index.
++    if (rr->mix_pending) vp_discard(rr);
+     // Sample and mix the output color
+     pass_begin_frame(&pass);
+     pass.info.count = fidx;
+@@ -4403,6 +4454,7 @@
+     return pl_render_image(rr, refimg, ptarget, params);
+ 
+ error: // for parameter validation failures
++    vp_discard(rr);
+     return false;
+ }
+ 
+@@ -4682,7 +4734,7 @@
+ };
+ 
+ struct vp_pending {
+-    uint64_t ticket;
++    uint64_t ticket, mix_hash;
+     struct vp_key key;
+     struct pass_state pass;
+     void *checkpoint;
+@@ -4759,13 +4811,18 @@
+     if (!rr || !rr->pending) return;
+     struct vp_pending *t = rr->pending;
+     rr->pending = NULL;
++    if (rr->mix_pending) {
++        rr->mix_pending = false;
++        rr->mix_stats.discarded++;
++    }
+     pl_vp_peak_restore(rr->tone_map_state, t->checkpoint);
+     pl_vp_rewind_frame(rr->dp);
+     vp_release(t);
+ }
+ 
+-int pl_vp_peak_prepare_v1(pl_renderer rr, const struct pl_frame *src,
+-    const struct pl_frame *dst, const struct pl_render_params *params, uint64_t ticket)
++static int vp_prepare(pl_renderer rr, const struct pl_frame *src,
++    const struct pl_frame *dst, const struct pl_render_params *params,
++    uint64_t ticket, bool mix)
+ {
+     if (!rr || rr->pending || !ticket || rr->errors) return 0;
+     struct vp_pending *t = pl_zalloc(NULL, sizeof(*t));
+@@ -4774,6 +4831,10 @@
+         pl_free(t);
+         return 0;
+     }
++    // vp_peak_save already refused any pending GPU readback. This query
++    // therefore copies settled state only and cannot block on a Map.
++    if (mix)
++        rr->mix_prior_valid = pl_get_detected_hdr_metadata(rr->tone_map_state, &rr->mix_prior);
+     t->ticket = ticket;
+     struct pl_render_params fixed;
+     fix_params(&fixed, params);
+@@ -4819,7 +4880,7 @@
+     struct vp_pending *t = rr ? rr->pending : NULL;
+     if (!t) return 0;
+     struct vp_key key = {0};
+-    if (ticket != t->ticket || !vp_key_init(&key, src, dst, params) ||
++    if (rr->mix_pending || ticket != t->ticket || !vp_key_init(&key, src, dst, params) ||
+         memcmp(&key, &t->key, sizeof(key)) || !validate_structs(rr, src, dst)) {
+         vp_discard(rr);
+         return 0;
+@@ -4841,3 +4902,81 @@
+     vp_release(t);
+     return ok ? 1 : -1;
+ }
++
++int pl_vp_peak_prepare_v1(pl_renderer rr, const struct pl_frame *src,
++    const struct pl_frame *dst, const struct pl_render_params *params, uint64_t ticket)
++{
++    return vp_prepare(rr, src, dst, params, ticket, false);
++}
++
++void pl_vp_mix_peak_stats_v1(pl_renderer rr, struct vp_mix_peak_stats *stats)
++{
++    if (stats) *stats = rr ? rr->mix_stats : (struct vp_mix_peak_stats) {0};
++}
++
++void pl_vp_mix_peak_cancel_v1(pl_renderer rr)
++{
++    if (rr && rr->mix_pending) vp_discard(rr);
++}
++
++bool pl_vp_mix_peak_prepare_v1(pl_renderer rr, const struct pl_frame *src,
++    const struct pl_frame *dst, const struct pl_render_params *params, uint64_t sig)
++{
++    if (!rr) return false;
++    rr->mix_stats.attempts++;
++    if (!params || !params->frame_mixer || rr->pending || !sig || !src ||
++        src->acquire || src->release || !dst || dst->acquire || dst->release)
++        return false;
++    // A false negative here only leaves processing to the regular draw.
++    for (int i = 0; i < rr->frames.num; i++)
++        if (rr->frames.elem[i].signature == sig && rr->frames.elem[i].tex)
++            return false;
++    struct pl_render_params fixed;
++    params = fix_params(&fixed, params);
++    struct pl_frame source = *src;
++    source.user_data = NULL;
++    const enum pl_render_error before = rr->errors;
++    if (!vp_prepare(rr, &source, dst, params, sig, true)) {
++        // A speculative failure must not disable features on a real draw.
++        // No hooks are accepted here. Never clear errors during normal mix.
++        rr->errors = before;
++        return false;
++    }
++    rr->pending->mix_hash = render_params_info(params).hash;
++    rr->mix_pending = true;
++    rr->mix_stats.ready++;
++    return true;
++}
++
++static struct pass_state *vp_mix_take(struct pass_state *inter, uint64_t sig,
++                                      uint64_t params_hash, struct vp_pending **taken)
++{
++    pl_renderer rr = inter->rr;
++    struct vp_pending *t = rr->pending;
++    struct pl_frame source = inter->image;
++    source.acquire = NULL;
++    source.release = NULL;
++    source.user_data = NULL;
++    struct vp_key key = {0};
++    if (!t || t->ticket != sig || t->mix_hash != params_hash ||
++        !vp_key_init(&key, &source, &inter->target, inter->params) ||
++        memcmp(&key, &t->key, sizeof(key)) ||
++        !validate_structs(rr, &source, &inter->target)) {
++        vp_discard(rr);
++        return NULL;
++    }
++    rr->pending = NULL;
++    rr->mix_pending = false;
++    rr->mix_stats.used++;
++    *taken = t;
++    struct pass_state *pass = &t->pass;
++    pass->params = inter->params;
++    pass->target.planes[0].texture = inter->target.planes[0].texture;
++    pass->target.lut = inter->target.lut;
++    pass->info.index = 0;
++    for (int i = 0; i < t->count; i++)
++        info_callback(pass, &t->info[i]);
++    pl_dispatch_callback(rr->dp, pass, info_callback);
++    finish_colors(pass, true, pass->prelinearized, pass->feature_map);
++    return pass;
++}
+--- a/src/tests/d3d11.c
++++ b/src/tests/d3d11.c
+@@ -1,106 +1,109 @@
+-#include "gpu_tests.h"
+-#include "d3d11/gpu.h"
+-#include <dxgi1_2.h>
+-
+-#include <libplacebo/d3d11.h>
+-#include "subtitle_roi_copy.h"
+-
+-static void test_peak_staging(pl_gpu gpu)
+-{
+-    const struct pl_gpu_fns *impl = PL_PRIV(gpu);
+-    REQUIRE(impl->stage_peak);
+-    pl_buf bufs[2] = {0};
+-    for (int i = 0; i < 2; i++) {
+-        uint32_t data[4] = { 21 + i, 0, 0, 0 };
+-        bufs[i] = pl_buf_create(gpu, pl_buf_params(
+-            .size = sizeof(data), .memory_type = PL_BUF_MEM_DEVICE,
+-            .storable = true, .host_readable = true, .initial_data = data,
+-        ));
+-        REQUIRE(bufs[i]);
+-        impl->stage_peak(gpu, bufs[i]);
+-        impl->stage_peak(gpu, bufs[i]);
+-    }
+-    for (int i = 1; i >= 0; i--) {
+-        struct pl_buf_d3d11 *p = PL_PRIV(bufs[i]);
+-        REQUIRE(p->peak_staged);
+-        uint32_t result = 0;
+-        REQUIRE(pl_buf_read(gpu, bufs[i], 0, &result, sizeof(result)));
+-        REQUIRE(result == (uint32_t) (21 + i));
+-        REQUIRE(!p->peak_staged);
+-        pl_buf_destroy(gpu, &bufs[i]);
+-    }
+-}
+-
+-int main()
+-{
+-    pl_log log = pl_test_logger();
+-    if (getenv("PL_TEST_PEAK_ANALYSIS_CROP_ONLY"))
+-        pl_log_level_update(log, PL_LOG_WARN);
+-    IDXGIFactory1 *factory = NULL;
+-    IDXGIAdapter1 *adapter1 = NULL;
+-    HRESULT hr;
+-
+-    HMODULE dxgi = LoadLibraryW(L"dxgi.dll");
+-    if (!dxgi)
+-        return SKIP;
+-
+-    __typeof__(&CreateDXGIFactory1) pCreateDXGIFactory1 =
+-        (void *) GetProcAddress(dxgi, "CreateDXGIFactory1");
+-    if (!pCreateDXGIFactory1)
+-        return SKIP;
+-
+-    hr = pCreateDXGIFactory1(&IID_IDXGIFactory1, (void **) &factory);
+-    if (FAILED(hr)) {
+-        printf("Failed to create DXGI factory\n");
+-        return SKIP;
+-    }
+-
+-    // Test all attached devices
+-    for (int i = 0;; i++) {
+-        hr = IDXGIFactory1_EnumAdapters1(factory, i, &adapter1);
+-        if (hr == DXGI_ERROR_NOT_FOUND)
+-            break;
+-        if (FAILED(hr)) {
+-            printf("Failed to enumerate adapters\n");
+-            return SKIP;
+-        }
+-
+-        DXGI_ADAPTER_DESC1 desc;
+-        hr = IDXGIAdapter1_GetDesc1(adapter1, &desc);
+-        if (FAILED(hr)) {
+-            printf("Failed to enumerate adapters\n");
+-            return SKIP;
+-        }
+-        SAFE_RELEASE(adapter1);
+-
+-        const struct pl_d3d11_t *d3d11 = pl_d3d11_create(log, pl_d3d11_params(
+-            .debug = true,
+-            .adapter_luid = desc.AdapterLuid,
+-        ));
+-        REQUIRE(d3d11);
+-
+-        // Applications which own one frame-level disjoint query must be able
+-        // to suppress libplacebo's per-pass timers before renderer creation.
+-        REQUIRE(pl_d3d11_set_timer_queries_enabled(d3d11, false));
+-        REQUIRE(!pl_timer_create(d3d11->gpu));
+-        REQUIRE(pl_d3d11_set_timer_queries_enabled(d3d11, true));
+-        pl_timer timer = pl_timer_create(d3d11->gpu);
+-        REQUIRE(timer);
+-        REQUIRE(pl_d3d11_set_timer_queries_suspended(d3d11, true));
+-        REQUIRE(pl_d3d11_set_timer_queries_suspended(d3d11, false));
+-        REQUIRE(!pl_d3d11_set_timer_queries_enabled(d3d11, false));
+-        pl_timer_destroy(d3d11->gpu, &timer);
+-        REQUIRE(pl_d3d11_set_timer_queries_enabled(d3d11, false));
+-        REQUIRE(!pl_timer_create(d3d11->gpu));
+-        REQUIRE(pl_d3d11_set_timer_queries_enabled(d3d11, true));
+-
+-        test_peak_staging(d3d11->gpu);
+-        subtitle_roi_copy_tests(d3d11->gpu);
+-        if (!getenv("PL_TEST_SUBTITLE_ROI_COPY_ONLY"))
+-            gpu_shader_tests(d3d11->gpu);
+-
+-        pl_d3d11_destroy(&d3d11);
+-    }
+-
+-    SAFE_RELEASE(factory);
+-}
++#include "gpu_tests.h"
++#include "d3d11/gpu.h"
++#include <dxgi1_2.h>
++
++#include <libplacebo/d3d11.h>
++#include "subtitle_roi_copy.h"
++#include "vp_mix_peak.h"
++
++static void test_peak_staging(pl_gpu gpu)
++{
++    const struct pl_gpu_fns *impl = PL_PRIV(gpu);
++    REQUIRE(impl->stage_peak);
++    pl_buf bufs[2] = {0};
++    for (int i = 0; i < 2; i++) {
++        uint32_t data[4] = { 21 + i, 0, 0, 0 };
++        bufs[i] = pl_buf_create(gpu, pl_buf_params(
++            .size = sizeof(data), .memory_type = PL_BUF_MEM_DEVICE,
++            .storable = true, .host_readable = true, .initial_data = data,
++        ));
++        REQUIRE(bufs[i]);
++        impl->stage_peak(gpu, bufs[i]);
++        impl->stage_peak(gpu, bufs[i]);
++    }
++    for (int i = 1; i >= 0; i--) {
++        struct pl_buf_d3d11 *p = PL_PRIV(bufs[i]);
++        REQUIRE(p->peak_staged);
++        uint32_t result = 0;
++        REQUIRE(pl_buf_read(gpu, bufs[i], 0, &result, sizeof(result)));
++        REQUIRE(result == (uint32_t) (21 + i));
++        REQUIRE(!p->peak_staged);
++        pl_buf_destroy(gpu, &bufs[i]);
++    }
++}
++
++int main()
++{
++    pl_log log = pl_test_logger();
++    if (getenv("PL_TEST_PEAK_ANALYSIS_CROP_ONLY"))
++        pl_log_level_update(log, PL_LOG_WARN);
++    IDXGIFactory1 *factory = NULL;
++    IDXGIAdapter1 *adapter1 = NULL;
++    HRESULT hr;
++
++    HMODULE dxgi = LoadLibraryW(L"dxgi.dll");
++    if (!dxgi)
++        return SKIP;
++
++    __typeof__(&CreateDXGIFactory1) pCreateDXGIFactory1 =
++        (void *) GetProcAddress(dxgi, "CreateDXGIFactory1");
++    if (!pCreateDXGIFactory1)
++        return SKIP;
++
++    hr = pCreateDXGIFactory1(&IID_IDXGIFactory1, (void **) &factory);
++    if (FAILED(hr)) {
++        printf("Failed to create DXGI factory\n");
++        return SKIP;
++    }
++
++    // Test all attached devices
++    for (int i = 0;; i++) {
++        hr = IDXGIFactory1_EnumAdapters1(factory, i, &adapter1);
++        if (hr == DXGI_ERROR_NOT_FOUND)
++            break;
++        if (FAILED(hr)) {
++            printf("Failed to enumerate adapters\n");
++            return SKIP;
++        }
++
++        DXGI_ADAPTER_DESC1 desc;
++        hr = IDXGIAdapter1_GetDesc1(adapter1, &desc);
++        if (FAILED(hr)) {
++            printf("Failed to enumerate adapters\n");
++            return SKIP;
++        }
++        SAFE_RELEASE(adapter1);
++
++        const struct pl_d3d11_t *d3d11 = pl_d3d11_create(log, pl_d3d11_params(
++            .debug = true,
++            .adapter_luid = desc.AdapterLuid,
++        ));
++        REQUIRE(d3d11);
++
++        // Applications which own one frame-level disjoint query must be able
++        // to suppress libplacebo's per-pass timers before renderer creation.
++        REQUIRE(pl_d3d11_set_timer_queries_enabled(d3d11, false));
++        REQUIRE(!pl_timer_create(d3d11->gpu));
++        REQUIRE(pl_d3d11_set_timer_queries_enabled(d3d11, true));
++        pl_timer timer = pl_timer_create(d3d11->gpu);
++        REQUIRE(timer);
++        REQUIRE(pl_d3d11_set_timer_queries_suspended(d3d11, true));
++        REQUIRE(pl_d3d11_set_timer_queries_suspended(d3d11, false));
++        REQUIRE(!pl_d3d11_set_timer_queries_enabled(d3d11, false));
++        pl_timer_destroy(d3d11->gpu, &timer);
++        REQUIRE(pl_d3d11_set_timer_queries_enabled(d3d11, false));
++        REQUIRE(!pl_timer_create(d3d11->gpu));
++        REQUIRE(pl_d3d11_set_timer_queries_enabled(d3d11, true));
++
++        vp_mix_parity(d3d11->gpu);
++        if (getenv("PL_TEST_MIX_PEAK_ONLY")) { pl_d3d11_destroy(&d3d11); continue; }
++        test_peak_staging(d3d11->gpu);
++        subtitle_roi_copy_tests(d3d11->gpu);
++        if (!getenv("PL_TEST_SUBTITLE_ROI_COPY_ONLY"))
++            gpu_shader_tests(d3d11->gpu);
++
++        pl_d3d11_destroy(&d3d11);
++    }
++
++    SAFE_RELEASE(factory);
++}
+--- /dev/null
++++ b/src/tests/vp_mix_peak.h
+@@ -0,0 +1,161 @@
++#pragma once
++#include <libplacebo/renderer.h>
++
++struct vp_mix_peak_stats { uint64_t attempts, ready, used, discarded; };
++bool pl_vp_mix_peak_prepare_v1(pl_renderer, const struct pl_frame *,
++    const struct pl_frame *, const struct pl_render_params *, uint64_t);
++void pl_vp_mix_peak_cancel_v1(pl_renderer);
++void pl_vp_mix_peak_stats_v1(pl_renderer, struct vp_mix_peak_stats *);
++
++struct vp_trace { int acquire, release, calls; };
++static bool vp_track_acquire(pl_gpu gpu, struct pl_frame *frame)
++{
++    ((struct vp_trace *) frame->user_data)->acquire++;
++    return true;
++}
++static void vp_track_release(pl_gpu gpu, struct pl_frame *frame)
++{
++    ((struct vp_trace *) frame->user_data)->release++;
++}
++static void vp_track_info(void *opaque, const struct pl_render_info *info)
++{
++    ((struct vp_trace *) opaque)->calls++;
++}
++
++static void vp_mix_parity(pl_gpu gpu)
++{
++    if (!gpu->limits.max_ssbo_size) return;
++    printf("- VP mix peak pixel and history parity\n");
++    enum { W = 128, H = 80, BYTES = W * H * 4 };
++    pl_fmt fmt = pl_find_named_fmt(gpu, "rgba8");
++    REQUIRE(fmt);
++    uint8_t pixels[2][BYTES];
++    struct pl_frame frames[3] = {0}, targets[3] = {0};
++    for (int f = 0; f < 3; f++) {
++        for (int i = 0; i < W * H; i++) {
++            pixels[0][4*i] = 48 + 24*f + (i % W);
++            pixels[0][4*i+1] = 70 + 28*f;
++            pixels[0][4*i+2] = 96 + i / W;
++            pixels[0][4*i+3] = 255;
++        }
++        pl_tex in = pl_tex_create(gpu, pl_tex_params(.w = W, .h = H,
++            .format = fmt, .sampleable = true, .initial_data = pixels[0]));
++        pl_tex out = pl_tex_create(gpu, pl_tex_params(.w = W, .h = H,
++            .format = fmt, .renderable = true, .blit_dst = true, .host_readable = true));
++        REQUIRE(in && out);
++        frames[f] = (struct pl_frame) {
++            .num_planes = 1,
++            .planes[0] = {.texture = in, .components = 4, .component_mapping = {0,1,2,3}},
++            .crop = {0,0,W,H}, .color = pl_color_space_hdr10, .repr = pl_color_repr_rgb,
++        };
++        targets[f] = frames[f];
++        targets[f].planes[0].texture = out;
++        targets[f].color = pl_color_space_srgb;
++        targets[f].repr.bits = (struct pl_bit_encoding) { .sample_depth=8, .color_depth=8 };
++        targets[f].crop = (pl_rect2df) {0,4,W,H-4};
++    }
++    const struct pl_overlay overlay = {
++        .tex = frames[2].planes[0].texture,
++        .mode = PL_OVERLAY_MONOCHROME,
++        .num_parts = 1,
++        .parts = &(struct pl_overlay_part) {
++            .src = {3,3,13,13}, .dst = {5,10,15,20}, .color = {1.0,0.75,0.2,1.0}
++        },
++    };
++    targets[0].num_overlays = targets[1].num_overlays = 1;
++    targets[0].overlays = targets[1].overlays = &overlay;
++    pl_renderer control = pl_renderer_create(gpu->log, gpu);
++    pl_renderer trial = pl_renderer_create(gpu->log, gpu);
++    REQUIRE(control && trial);
++    struct pl_peak_detect_params peak = pl_peak_detect_high_quality_params;
++    peak.allow_delayed = false;
++    struct pl_color_map_params map = pl_color_map_default_params;
++    map.metadata = PL_HDR_METADATA_CIE_Y;
++    struct pl_render_params params = pl_render_default_params;
++    params.peak_detect_params = &peak;
++    params.color_map_params = &map;
++    struct pl_dither_params dither = pl_dither_default_params;
++    dither.method = PL_DITHER_ORDERED_LUT;
++    dither.temporal = true;
++    params.dither_params = &dither;
++    params.force_dither = true;
++    params.frame_mixer = &pl_filter_bilinear;
++    struct vp_trace trace = {0};
++    struct pl_render_params traced = params;
++    traced.info_callback = vp_track_info;
++    traced.info_priv = &trace;
++    struct vp_mix_peak_stats stats = {0};
++    static const struct { uint64_t a,b,p; int used; } tests[] = {
++        {1,2,1,1},  // first miss, actual target differs from the dummy
++        {1,2,3,0},  // both hits, pending must be discarded before blending
++        {2,3,3,1},  // hit then miss
++        {4,5,5,0},  // first miss is a different packet
++        {6,7,6,0},  // same signature, wrong source crop
++        {8,9,8,0},  // changed output crop
++        {10,11,10,0}, // changed peak parameters
++        {12,13,12,0}, // explicit cancel
++        {14,15,14,0}, // target transfer differs
++        {16,17,16,0}, // wrong texture for same signature
++        {18,19,18,1}, // recovery
++    };
++    for (int i=0; i < PL_ARRAY_SIZE(tests); ++i) {
++        uint64_t sigs[] = {tests[i].a, tests[i].b};
++        const struct pl_frame *sources[] = {&frames[sigs[0]%3], &frames[sigs[1]%3]};
++        struct pl_frame tagged[2] = {*sources[0], *sources[1]};
++        for (int n=0; n < 2; ++n) {
++            tagged[n].user_data = &trace;
++            tagged[n].acquire = vp_track_acquire;
++            tagged[n].release = vp_track_release;
++        }
++        const struct pl_frame *tagged_ptr[] = {&tagged[0], &tagged[1]};
++        struct pl_frame_mix mix = {.num_frames=2, .frames=sources, .signatures=sigs,
++            .timestamps=(double[]) {-0.25,0.75}, .vsync_duration=0.4};
++        struct pl_frame early = frames[tests[i].p%3], dummy = targets[2];
++        if (i == 4) early.crop.x0 += 2;
++        if (i == 5) dummy.crop.y0 += 1;
++        if (i == 8) dummy.color.transfer = PL_COLOR_TRC_GAMMA22;
++        if (i == 9) early.planes[0].texture = frames[(tests[i].p+1)%3].planes[0].texture;
++        if (i == 1)
++            REQUIRE(!pl_vp_mix_peak_prepare_v1(trial,sources[0],&dummy,&params,sigs[0]));
++        struct pl_hdr_metadata prior={0}, speculative={0};
++        bool had_peak = pl_renderer_get_hdr_metadata(trial, &prior);
++        if (i == 6) peak.percentile = 94.0f;
++        REQUIRE(pl_vp_mix_peak_prepare_v1(trial, &early, &dummy, &params, tests[i].p));
++        if (i == 6) peak.percentile = pl_peak_detect_high_quality_params.percentile;
++        REQUIRE(pl_renderer_get_hdr_metadata(trial, &speculative) == had_peak);
++        REQUIRE(!memcmp(&prior, &speculative, sizeof(prior)));
++        if (i == 7) pl_vp_mix_peak_cancel_v1(trial);
++        REQUIRE(pl_render_image_mix(control,&mix,&targets[0],&params));
++        mix.frames = tagged_ptr;
++        REQUIRE(pl_render_image_mix(trial,&mix,&targets[1],&traced));
++        REQUIRE(trace.acquire==trace.release && trace.calls > 0);
++        uint64_t prev=stats.used;
++        pl_vp_mix_peak_stats_v1(trial,&stats);
++        printf("VP mix case=%d ready=%llu used=%llu discarded=%llu\n",i,
++            (unsigned long long)stats.ready,(unsigned long long)stats.used,(unsigned long long)stats.discarded);
++        REQUIRE(stats.used == prev + tests[i].used);
++        REQUIRE(stats.ready == stats.used + stats.discarded);
++        for (int n=0; n < 2; ++n) {
++            REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
++                .tex=targets[n].planes[0].texture, .ptr=pixels[n])));
++        }
++        REQUIRE(!memcmp(pixels[0],pixels[1],BYTES));
++        struct pl_hdr_metadata a={0}, b={0};
++        REQUIRE(pl_renderer_get_hdr_metadata(control,&a));
++        REQUIRE(pl_renderer_get_hdr_metadata(trial,&b));
++        REQUIRE(!memcmp(&a,&b,sizeof(a)));
++        REQUIRE(!pl_renderer_get_errors(trial).errors);
++    }
++    REQUIRE(pl_vp_mix_peak_prepare_v1(trial,&frames[0],&targets[2],&params,21));
++    pl_renderer_flush_cache(trial);
++    pl_vp_mix_peak_stats_v1(trial,&stats);
++    REQUIRE(stats.ready == stats.used + stats.discarded);
++    REQUIRE(pl_vp_mix_peak_prepare_v1(trial,&frames[0],&targets[2],&params,24));
++    pl_renderer_destroy(&trial);
++    pl_renderer_destroy(&control);
++    for (int f=0; f < 3; f++) {
++        pl_tex_destroy(gpu,&frames[f].planes[0].texture);
++        pl_tex_destroy(gpu,&targets[f].planes[0].texture);
++    }
++    printf("VP mix native checks passed\n");
++}

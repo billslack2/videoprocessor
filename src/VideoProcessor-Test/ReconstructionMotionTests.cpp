@@ -347,13 +347,11 @@ TEST_CLASS(ReconstructionMotionTests) { public:
             auto g=std::make_unique<ReconstructionMotionGpu>();
             g->settings.mixer="linear";
             auto& stage=g->temporal.motionPeak;
-            const auto mod=GetModuleHandleW(L"libplacebo-388.dll");
             if (early) {
-                stage.directPrepare=reinterpret_cast<MotionPeakTrial::Direct>(GetProcAddress(mod,"pl_vp_peak_prepare_v1"));
-                stage.directFinish=reinterpret_cast<MotionPeakTrial::Direct>(GetProcAddress(mod,"pl_vp_peak_finish_v1"));
+                Assert::IsTrue(stage.BindRuntime());
                 Assert::IsTrue(stage.directPrepare && stage.directFinish);
             }
-            const MotionPeakTrial::Context ctx{2,1,g->processingEpoch,1,g->viewportEpoch};
+            const MotionPeakPreparation::Context ctx{2,1,g->processingEpoch,1,g->viewportEpoch};
             std::vector<uint8_t> results;
             for(uint64_t seq=2;seq<=5;++seq) {
                 NativeReconstructionPixels pixels(false,12,int(seq%3));
@@ -387,15 +385,8 @@ TEST_CLASS(ReconstructionMotionTests) { public:
         auto g=std::make_unique<ReconstructionMotionGpu>();
         g->settings.mixer="linear";
         auto& stage=g->temporal.motionPeak;
-        const auto module=GetModuleHandleW(L"libplacebo-388.dll");
-        Assert::IsTrue(module!=nullptr);
-        stage.prepare=reinterpret_cast<MotionPeakTrial::Prepare>(GetProcAddress(module,"pl_vp_mix_peak_prepare_v1"));
-        stage.cancel=reinterpret_cast<MotionPeakTrial::Cancel>(GetProcAddress(module,"pl_vp_mix_peak_cancel_v1"));
-        stage.report=reinterpret_cast<MotionPeakTrial::Report>(GetProcAddress(module,"pl_vp_mix_peak_stats_v1"));
-        char flag[4]{};
-        const bool requireTrial=GetEnvironmentVariableA("VP_TRIAL_SM_EARLY_PEAK",flag,sizeof(flag))==1 && flag[0]=='1';
-        if (requireTrial) Assert::IsTrue(stage.Enabled(),L"Trial DLL must actually be loaded");
-        const MotionPeakTrial::Context ctx{2,1,g->processingEpoch,1,g->viewportEpoch};
+        Assert::IsTrue(stage.BindRuntime(),L"The packaged API 388 runtime must support Smooth Motion peak preparation");
+        const MotionPeakPreparation::Context ctx{2,1,g->processingEpoch,1,g->viewportEpoch};
         auto capture=[&](uint64_t seq) {
             g->Capture(NativeReconstructionPixels(false,12,int(seq%3)),seq);
             TemporalRenderer::CueMixEvidence cue{};
@@ -404,11 +395,6 @@ TEST_CLASS(ReconstructionMotionTests) { public:
             Assert::IsTrue(g->temporal.AnnotateCueMixEvidence(seq,cue));
         };
         capture(2);g->Draw();Assert::IsTrue(g->Hdr().detectedValid);
-        if (!stage.Enabled()) {
-            Assert::IsFalse(requireTrial);
-            capture(3);g->Draw();Assert::IsTrue(g->Hdr().detectedValid);
-            return;
-        }
         for (uint64_t seq=3;seq<=6;++seq) {
             stage.Observe(ctx,g->mapped,g->output,true);
             capture(seq);

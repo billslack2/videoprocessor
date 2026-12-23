@@ -4,7 +4,7 @@
 #include <cmath>
 #include <string>
 #include <vprenderer/DisplayCadenceHealth.h>
-#include <vprenderer/MotionPeakTrial.h>
+#include <vprenderer/MotionPeakPreparation.h>
 #include <vprenderer/DisplayCadenceRecovery.h>
 #include <vprenderer/DisplayVsyncClock.h>
 
@@ -1592,21 +1592,21 @@ namespace Tests
         };
     public:
         TEST_METHOD(EarlyHistogramNeedsPacedLinearSlackAndAdmissibleNextPicture) {
-            Assert::IsTrue(MotionPeakTrial::Window(true,true,2000000));
-            Assert::IsFalse(MotionPeakTrial::Window(false,true,20000000));
-            Assert::IsFalse(MotionPeakTrial::Window(true,false,20000000));
-            Assert::IsFalse(MotionPeakTrial::Window(true,true,1999999));
-            Assert::IsFalse(MotionPeakTrial::Window(true,true,-10000));
-            Assert::IsTrue(MotionPeakTrial::NewNeighbor(0.6,true,true));
-            Assert::IsFalse(MotionPeakTrial::NewNeighbor(0.6,false,true));
-            Assert::IsFalse(MotionPeakTrial::NewNeighbor(0.6,true,false));
-            Assert::IsFalse(MotionPeakTrial::NewNeighbor(1.,true,true));
-            Assert::IsFalse(MotionPeakTrial::NewNeighbor(0.,true,true));
+            Assert::IsTrue(MotionPeakPreparation::Window(true,true,2000000));
+            Assert::IsFalse(MotionPeakPreparation::Window(false,true,20000000));
+            Assert::IsFalse(MotionPeakPreparation::Window(true,false,20000000));
+            Assert::IsFalse(MotionPeakPreparation::Window(true,true,1999999));
+            Assert::IsFalse(MotionPeakPreparation::Window(true,true,-10000));
+            Assert::IsTrue(MotionPeakPreparation::NewNeighbor(0.6,true,true));
+            Assert::IsFalse(MotionPeakPreparation::NewNeighbor(0.6,false,true));
+            Assert::IsFalse(MotionPeakPreparation::NewNeighbor(0.6,true,false));
+            Assert::IsFalse(MotionPeakPreparation::NewNeighbor(1.,true,true));
+            Assert::IsFalse(MotionPeakPreparation::NewNeighbor(0.,true,true));
         }
         TEST_METHOD(EarlyHistogramIsUnavailableOnStandardLibraryAndInvalidatedPerContext) {
-            MotionPeakTrial stage;
+            MotionPeakPreparation stage;
             Assert::IsFalse(stage.Enabled());
-            MotionPeakTrial::Context c{1,2,3,4,5};
+            MotionPeakPreparation::Context c{1,2,3,4,5};
             pl_tex_t tex{};pl_frame frame{};
             frame.num_planes=1;frame.planes[0].texture=&tex;
             stage.Observe(c,frame,frame,true);
