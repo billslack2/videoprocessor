@@ -4903,6 +4903,7 @@ struct LibplaceboVideoRenderer::Impl
     uint64_t settledSubmission = 0;
     StartupFlipRecovery startupFlip; // render thread only
     SmoothMotionStartup motionStartup;
+    bool finishMotionOff=false; // render thread only, one final linear batch
     // F12 only resets display statistics. It cannot cancel the live warm-up
     // ticket or give the current incident a fresh correction budget.
     std::atomic<int64_t> motionLiveStart{0}, motionStatsCutoff{0};
@@ -9312,7 +9313,7 @@ struct LibplaceboVideoRenderer::Impl
         if (result==Result::Verified || result==Result::Unverified || result==Result::Expired)
             DebugLog::Log("VP motion startup: result=%s source=%llu observed=%llu total_ms=%.3f target_ms=%.3f callback_dequeue_ms=%.3f steps=%u",
                 result==Result::Verified?"verified":
-                result==Result::Unverified?"unverified":"closed",r.sourceSequence,display.source,
+                result==Result::Unverified?"unverified":motionStartup.Closed()?"closed":"reacquiring",r.sourceSequence,display.source,
                 motionStartup.TotalMs(),motionStartup.TargetMs(),motionStartup.QueueMs(),motionStartup.Steps());
     }
 
@@ -10901,6 +10902,14 @@ struct LibplaceboVideoRenderer::Impl
 		restartFingerprint = restartSettingsFingerprint;
 	}
 
+    bool MotionSelectorOnly(const RendererSettings& current,const RendererSettings& next) const
+    {
+        if (!trialMotionStartup || current.motion.smoothMotion==next.motion.smoothMotion) return false;
+        RendererSettings candidate=current;
+        candidate.motion.smoothMotion=next.motion.smoothMotion;
+        return EffectiveSettingsFingerprint(candidate)==EffectiveSettingsFingerprint(next);
+    }
+
     bool CanPreservePictureForPresentationUpdate(const RendererSettings& settings, uint64_t requestedSerial)
     {
         // Do not classify against a snapshot superseded by a queued viewport.
@@ -10908,7 +10917,8 @@ struct LibplaceboVideoRenderer::Impl
         std::lock_guard<std::mutex> guard(publishedSettingsMutex);
         return publishedSettingsAvailable &&
             SubtitleUpdateHasCommittedContext(false, publishedViewportRequestSerial, requestedSerial) &&
-            (IsSubtitlePresentationOnlyUpdate(publishedActiveSettings, settings,
+            (MotionSelectorOnly(publishedActiveSettings, settings) ||
+             IsSubtitlePresentationOnlyUpdate(publishedActiveSettings, settings,
                 [](const RendererSettings& value) { return EffectiveSettingsFingerprint(value); }) ||
              IsPicturePlacementOnlyUpdate(publishedActiveSettings, settings,
                 [](const RendererSettings& value) { return EffectiveSettingsFingerprint(value); }));
@@ -11069,9 +11079,28 @@ struct LibplaceboVideoRenderer::Impl
 
 	void ApplyPendingProfileSettingsLocked()
 	{
+        if (finishMotionOff) {
+            activeSettings.motion.smoothMotion="off";
+            finishMotionOff=false;
+        }
 		ViewportIntentMailbox<RendererSettings>::Intent pending;
 		if (!pendingProfileIntent.Consume(pending))
 			return;
+        // Selecting motion alone changes neither the viewport nor the pixel
+        // processing policy. Preserve the accepted picture and caption state.
+        if (pending.viewportRequestSerial==renderViewportRequestSerial &&
+            MotionSelectorOnly(activeSettings,pending.settings)) {
+            finishMotionOff=pending.settings.motion.smoothMotion=="off" &&
+                activeSettings.motion.mixer=="linear" && temporalRenderer.Mixing() &&
+                SmoothMotionStartup::Rates(observerSourceHz,renderLoadDisplayRefreshHz.load());
+            if (!finishMotionOff) activeSettings.motion=pending.settings.motion;
+            displayRepeatValid=false;
+            displayVsyncClock.Reset();
+            PublishSettingsState(pending.settings);
+            DebugLog::Log("VP motion selector: mode=%s finish_linear=%d viewport=%llu",
+                pending.settings.motion.smoothMotion.c_str(),int(finishMotionOff),renderViewportRequestSerial);
+            return;
+        }
         const bool subtitleOnly = pending.viewportRequestSerial == renderViewportRequestSerial &&
             IsSubtitlePresentationOnlyUpdate(activeSettings, pending.settings,
                 [](const RendererSettings& value) { return EffectiveSettingsFingerprint(value); });
@@ -22829,7 +22858,7 @@ releaseDriftBaseRetention =
             earlyReserve.Surface(FlipOutput(desiredQueueDepth),submittedWidth,submittedHeight,
                 record.swapEndQpc,sample.qpcFrequency,activeSettings.delay.presentation);
             const auto ticket = liveStartCutoff.load(std::memory_order_acquire);
-            if (trialMotionStartup && record.temporalActive && temporalRenderer.Mixing() &&
+            if (trialMotionStartup && !finishMotionOff && record.temporalActive && temporalRenderer.Mixing() &&
                 sourceRepeat==SourceRepeatKind::NewSource && activeSettings.delay.startup &&
                 SmoothMotionStartup::Rates(observerSourceHz,sample.expectedDisplayHz)) {
                 const auto live=motionLiveStart.load(std::memory_order_acquire);
@@ -30317,12 +30346,32 @@ void LibplaceboVideoRenderer::RenderLoop()
                     sourceSubtitleMode==SubtitlePreviewMode::GeneratedGrayBackground;
                 const uint64_t temporalCaptureEpoch=frameGeneration*1315423911ULL+
                     static_cast<uint64_t>(sourceSubtitleMode)+1ULL;
+                const bool finishLinear=m_impl->finishMotionOff && !cadenceRepeat &&
+                    !frame.IsSourceDiscontinuity() && state && state->displayMode &&
+                    !state->displayMode->IsInterlaced() && sourceSequence>3 &&
+                    SmoothMotionStartup::Rates(captureRateHz,motionDisplayHz) &&
+                    m_impl->temporalRenderer.SelectedPacketSequence()==sourceSequence-3;
+                if (m_impl->finishMotionOff && !finishLinear)
+                    m_impl->activeSettings.motion.smoothMotion="off";
                 m_impl->temporalRenderer.Begin(m_impl->activeSettings.motion,captureRateHz,motionDisplayHz,
                     state&&state->displayMode&&state->displayMode->IsInterlaced(),
                     state&&state->displayMode?static_cast<int>(state->displayMode->FirstFieldOrder()):0,
                     temporalCaptureEpoch,sourceSequence,sourcePts,frame.IsSourceDiscontinuity(),
                     sourceSubtitleComposition,cadenceRepeat);
-                if (m_impl->trialMotionStartup && (!m_impl->temporalRenderer.Mixing() ||
+                // Off normally clears both not-yet-displayed linear inputs.
+                // Use at most a normal three-draw batch to show them once in
+                // order and join current PTS. Begin invalidates stale packets
+                // on a context change. Never synthesize or wait for a packet.
+                if (finishLinear && m_impl->temporalRenderer.Mixing()) {
+                    auto& temporal=m_impl->temporalRenderer;
+                    const auto a=temporal.DescribePacket(sourceSequence-2);
+                    const auto b=temporal.DescribePacket(sourceSequence-1);
+                    if (a.found && b.found && a.pts<b.pts && b.pts<sourcePts) {
+                        temporal.outputs={a.pts,b.pts,sourcePts};
+                        DebugLog::Log("VP motion selector: finish_linear first=%llu last=%llu",a.source,sourceSequence);
+                    }
+                }
+                if (m_impl->trialMotionStartup && (m_impl->finishMotionOff || !m_impl->temporalRenderer.Mixing() ||
                     !SmoothMotionStartup::Rates(captureRateHz,motionDisplayHz) ||
                     !state || !state->displayMode || state->displayMode->IsInterlaced() ||
                     !m_impl->activeSettings.delay.startup) && m_impl->motionStartup.Stop())

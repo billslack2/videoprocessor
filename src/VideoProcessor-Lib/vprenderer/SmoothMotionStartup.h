@@ -54,6 +54,7 @@ public:
         return true;
     }
     bool Opening(int64_t ticket) const { return ticket>start; }
+    bool Closed() const { return done; }
     bool Watching(int64_t ticket) const { return ticket>0 && ticket>=start && (ticket>start || !done); }
     unsigned Steps() const { return steps; }
     double TargetMs() const { return target; }
@@ -182,9 +183,11 @@ public:
         if (!verifying) {
             // Require a separate period of normal playback before allowing
             // another incident, even if feedback was lost after a trim.
-            const bool normal=steps && ongoing && r.depth+1==bound.reserve &&
-                a.depth+1==bound.reserve && std::abs(nowQueue-base)<refresh &&
-                std::abs(queue-base)<refresh && observed<=target+refresh;
+            // Include the remaining fraction of a source plus the 2/3
+            // cadence phase. Do not relax the initial excess test.
+            const bool normal=locked && ongoing && r.depth+1==bound.reserve &&
+                a.depth+1==bound.reserve && std::abs(nowQueue-base)<period*.85 &&
+                std::abs(queue-base)<period*.85 && observed<=target+2*refresh;
             if (!normal && (!high || locked)) {
                 ResetWindow();
                 return Result::Waiting;

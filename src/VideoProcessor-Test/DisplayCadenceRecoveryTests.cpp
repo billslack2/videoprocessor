@@ -1732,6 +1732,24 @@ namespace Tests
             Assert::IsFalse(a.Late(20));
             Assert::IsTrue(a.Late() && a.Trim());
         }
+        TEST_METHOD(FullCadencePhaseAfterTwoStepsPermitsASeparateLaterIncident) {
+            Feed a;
+            for(int j=0;j<2;++j) {
+                bool advanced=false;
+                for(int k=0;k<150;++k) {
+                    if(a.Step(j?25.:41.667,35.)==Result::Candidate) {
+                        Assert::IsTrue(a.Trim());
+                        advanced=true;
+                        break;
+                    }
+                }
+                Assert::IsTrue(advanced);
+            }
+            for(int k=0;k<200;++k)
+                Assert::IsFalse(a.Step(k%2?19.:10.,35.)==Result::Candidate);
+            Assert::IsTrue(a.verified==2 && a.policy.Steps()==0);
+            Assert::IsTrue(a.Late() && a.Trim());
+        }
         TEST_METHOD(StartupOnlyPreferenceUsesTimeSinceMixingStarted) {
             Feed a;
             a.ongoing=false;
