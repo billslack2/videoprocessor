@@ -13,6 +13,9 @@
 #include "PassiveDisplayObserver.h"
 #include "StartupFlipRecovery.h"
 #include "SmoothMotionStartup.h"
+#if defined(VP_SCENE_CORRECTION)
+#include "SmoothMotionCutRecovery.h"
+#endif
 #include "RefillPhase.h"
 #if defined(VP_SCENE_CORRECTION)
 #include "SceneCutCorrection.h"
@@ -4834,6 +4837,7 @@ struct LibplaceboVideoRenderer::Impl
 	SceneDetector sceneDetector;
 #if defined(VP_SCENE_CORRECTION)
     SceneCutCorrection sceneCut;
+    SmoothMotionCutRecovery motionCut;
     uint64_t dropTraceGeneration=0, dropTraceSource=0;
 #else
 	AlphaCadenceCorrectionPolicy cadenceCorrectionPolicy;
@@ -9300,6 +9304,33 @@ struct LibplaceboVideoRenderer::Impl
 
     // Smooth Motion intentionally does not use the matched-rate transfer
     // reserve. Keep its observer and startup budget completely separate.
+#if defined(VP_SCENE_CORRECTION)
+    void ResetMotionCut() {
+        if (motionCut.Verifying())
+            DebugLog::Log("VP motion cut: result=unverified reason=lost_continuity");
+        motionCut.Reset();
+    }
+
+    // Reuse the observer's last publication. A busy or stale observer cannot
+    // authorize retirement, and never blocks the movie.
+    bool CheckMotionCut(int64_t now,uint64_t source) {
+        PassiveDisplayStatistics::DisplayDelay f{};
+        DisplayCountersV1 counts{};
+        int64_t frequency=0;
+        if (!displayObserver.TrySample(f,counts,frequency) || frequency!=motionCut.Frequency()) {
+            if (motionCut.VerificationExpired(now)) ResetMotionCut();
+            return false;
+        }
+        using Result=SmoothMotionCutRecovery::Result;
+        const auto result=motionCut.Observe(now,f,counts);
+        if (result!=Result::None)
+            DebugLog::Log("VP motion cut: result=%s source=%llu observed=%llu held=%llu dxgi_held=%llu",
+                result==Result::Armed?"armed":result==Result::Verified?"verified":"unverified",
+                source,f.source,counts.held,counts.dxgiHeld);
+        return motionCut.Tracking();
+    }
+#endif
+
     bool StableMotionOutput() const
     {
         return preparation.settleQueue && activeSettings.delay.startup && !activeSettings.delay.expectedMs &&
@@ -14546,7 +14577,7 @@ struct LibplaceboVideoRenderer::Impl
 		size_t queueDepthAfterDequeue,
 		size_t desiredQueueDepth,
 #if defined(VP_SCENE_CORRECTION)
-        bool cutReady, bool cutSpace, const D3D11PlanarStage::Source& cutNext,
+        bool motionSceneEnabled, bool cutReady, bool cutSpace, const D3D11PlanarStage::Source& cutNext,
         const D3D11PlanarStage::Source& cutFollowing,
 #endif
 		double oldestQueuedAgeMs,
@@ -15013,7 +15044,11 @@ struct LibplaceboVideoRenderer::Impl
 				static_cast<size_t>(width), static_cast<size_t>(height), p010RowBytes,
 				sourceSequence, videoFrame.GetTimingTimestamp(),
 				sceneDetectorGeneration, state.displayMode->FrameDuration(),
-				sceneDetectionEnabled || automaticSourceCrop, &analysisSource });
+				sceneDetectionEnabled || automaticSourceCrop
+#if defined(VP_SCENE_CORRECTION)
+                || motionSceneEnabled
+#endif
+                , &analysisSource });
 		}
 		if (!cadenceRepeat && analysisSource.IsValid() &&
 			sceneDetectionEnabled)
@@ -22880,6 +22915,23 @@ releaseDriftBaseRetention =
                     ObserveMotionStartup(live,record,sample,desiredQueueDepth,videoFrame.GetCaptureTimingTimestamp(),
                         !videoFrame.IsSourceDiscontinuity() && state.displayMode && !state.displayMode->IsInterlaced());
             }
+#if defined(VP_SCENE_CORRECTION)
+            if (motionSceneEnabled && record.temporalActive && temporalRenderer.ProgressiveMix() &&
+                !temporalRenderer.SubtitleFallbackActive() && sample.available && !sample.disjoint &&
+                sample.syncQpc>0 && !videoFrame.IsSourceDiscontinuity() &&
+                (!flipQueue.Bypassed() || flipQueue.TimedOut()) && !cadencePendingActionId) {
+                const bool wasVerifying=motionCut.Verifying();
+                motionCut.Submitted({FlipOutput(desiredQueueDepth),sceneDetectorGeneration,
+                    activePictureIdentity.sourceFormatGeneration,motionStatsCutoff.load(),
+                    sample.qpcFrequency,observerSourceHz,sample.expectedDisplayHz},
+                    {record.sourceSequence,record.selectedSourceSequence,record.presentId,
+                     sample.presentCount,record.swapEndQpc,record.outputPts,flipQueue.TimedOut()},sceneResult);
+                if (wasVerifying && !motionCut.Verifying())
+                    DebugLog::Log("VP motion cut: result=unverified reason=changed_submission source=%llu",sourceSequence);
+                if (!repeatedTemporalOutput && motionCut.Tracking())
+                    CheckMotionCut(record.swapEndQpc,sourceSequence);
+            } else if (motionCut.Tracking()) ResetMotionCut();
+#endif
             // Retain sparse mode evidence even with a healthy reserve. A
             // batched observer can lose the edge before depth increases.
             const bool startupCheck = activeSettings.delay.startup && startupFlip.Active(ticket);
@@ -30488,6 +30540,17 @@ void LibplaceboVideoRenderer::RenderLoop()
                 size_t motionDraws=(std::max)(size_t(1),motionOutputs.size());
                 const auto batchStartSerial=m_impl->renderLoadSubmissionSerial;
                 bool advancedMotion=false;
+#if defined(VP_SCENE_CORRECTION)
+                bool retiredAtCut=false;
+                // Track the bypass itself even when pacing is disabled on the
+                // timed-out submission. All admission checks apply at the cut.
+                const bool motionSceneEnabled=m_impl->trialMotionStartup &&
+                    m_impl->temporalRenderer.ProgressiveMix() && !m_impl->finishMotionOff &&
+                    !m_embeddedPreview && !cadenceRepeat && !recoveryAlreadyPending &&
+                    m_impl->activeSettings.delay.presentation && !m_impl->activeSettings.delay.expectedMs &&
+                    m_impl->activeSettings.motion.mixer=="linear" && m_impl->flipQueue.Depth()==3 &&
+                    m_sceneDetectionEnabled.load() && SmoothMotionStartup::Rates(captureRateHz,motionDisplayHz);
+#endif
                 const bool paceMotion=m_impl->trialMotionStartup && !m_impl->finishMotionOff &&
                     m_impl->temporalRenderer.ProgressiveMix() && !m_embeddedPreview && !cadenceRepeat &&
                     !frame.IsSourceDiscontinuity() && !m_impl->displayVsyncClock.Active() &&
@@ -30530,6 +30593,49 @@ void LibplaceboVideoRenderer::RenderLoop()
                     if (!WaitForDisplaySlot(renderGuard, frameGeneration) || !currentMotionOutput()) {
                         staleGeneration = true; break;
                     }
+#if defined(VP_SCENE_CORRECTION)
+                    // Only the normal third admission can dispose of an extra
+                    // credit. Never wait for a fourth capture or poll for a slot.
+                    if (motionSceneEnabled && paceMotion && motionDraw==2 && motionDraws==3 &&
+                        renderedMotionDraws==2 && m_impl->renderLoadSubmissionSerial==batchStartSerial+2 &&
+                        m_impl->motionCut.AtCut(sourceSequence) && m_impl->StableMotionOutput() &&
+                        !m_impl->motionStartup.Pending(sourceSequence) &&
+                        !m_impl->pendingProfileIntent.HasPending() &&
+                        m_impl->CheckMotionCut(PerformanceCounterNow(),sourceSequence)) {
+                        const auto& temporal=m_impl->temporalRenderer;
+                        const auto selected=temporal.SelectedPacketSequence();
+                        const auto following=temporal.DescribePacket(selected+1);
+                        std::lock_guard<std::mutex> cutGuard(m_queueMutex);
+                        if (selected+2==sourceSequence && following.found && !m_stopRequested &&
+                            frameGeneration==m_queueGeneration && !m_startupPrefillPending &&
+                            !m_transferStock && !m_previewSuspended && !m_frameQueue.empty() &&
+                            m_sceneDetectionEnabled.load() && currentMotionOutput()) {
+                            const auto& next=m_frameQueue.front();
+                            const bool ready=next.generation==frameGeneration && next.sourceSequence==sourceSequence+1 &&
+                                !next.cadenceRepeat && !next.conversionFailed && !next.frame.IsSourceDiscontinuity() &&
+                                next.frame.InputSignalGeneration()==frame.InputSignalGeneration() &&
+                                next.activePictureIdentity.sourceFormatGeneration==activePictureIdentity.sourceFormatGeneration &&
+                                (!m_impl->formatter || next.converted!=nullptr);
+                            const auto now=PerformanceCounterNow();
+                            const SmoothMotionCutRecovery::Context context{m_impl->FlipOutput(PrefillTargetLocked()),
+                                m_sceneDetectorGeneration.load(),activePictureIdentity.sourceFormatGeneration,
+                                m_impl->motionStatsCutoff.load(),m_impl->motionCut.Frequency(),captureRateHz,motionDisplayHz};
+                            const auto& tail=m_frameQueue.back();
+                            if (tail.generation==frameGeneration && !tail.frame.IsSourceDiscontinuity() &&
+                                tail.sourceSequence==sourceSequence+m_frameQueue.size() &&
+                                SmoothMotionCutRecovery::RefillInTime(context,m_frameQueue.size(),now,
+                                    tail.callbackQpc,CanDequeueLocked()) &&
+                                m_impl->motionCut.CanRetire(context,now,sourceSequence,motionOutputs[2],
+                                    following.pts,m_frameQueue.size(),ready) &&
+                                m_impl->flipQueue.RetireReservedMotionCredit()) {
+                                m_impl->motionCut.Retired(now);
+                                retiredAtCut=true;
+                                motionDraws=2;
+                                break;
+                            }
+                        }
+                    }
+#endif
                     if(!motionOutputs.empty())m_impl->temporalRenderer.outputPts=motionOutputs[motionDraw];
                     if (effectiveRepeatCadence && m_impl->displayVsyncClock.Active() && !motionOutputs.empty()) {
                         m_impl->displayVsyncClock.SkipMissed(SteadyClockNowNs());
@@ -30600,7 +30706,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 					queueDepthAfterDequeue,
 					desiredQueueDepth,
 #if defined(VP_SCENE_CORRECTION)
-                    cutReady, cutSpace, cutNext, cutFollowing,
+                    motionSceneEnabled, cutReady, cutSpace, cutNext, cutFollowing,
 #endif
 					oldestQueuedAgeMs,
 					preRenderTimings,
@@ -30685,7 +30791,16 @@ void LibplaceboVideoRenderer::RenderLoop()
                         if (advancedMotion) motionDraws=2;
                     }
                 }
-                if (m_impl->trialMotionPeak && (advancedMotion || staleGeneration || !rendered ||
+#if defined(VP_SCENE_CORRECTION)
+                if (retiredAtCut) {
+                    DebugLog::Log("VP motion cut: result=retired_insert source=%llu selected=%llu skipped_pts=%.6f phase_ms=%.3f",
+                        sourceSequence,sourceSequence-2,motionOutputs[2],m_impl->motionCut.PhaseMs());
+                }
+                if (advancedMotion || staleGeneration || !rendered) m_impl->ResetMotionCut();
+#else
+                constexpr bool retiredAtCut=false;
+#endif
+                if (m_impl->trialMotionPeak && (advancedMotion || retiredAtCut || staleGeneration || !rendered ||
                     renderedMotionDraws!=motionDraws)) {
                     m_impl->temporalRenderer.CancelMotionPeak();
                     m_impl->temporalRenderer.motionPeak.draw={};
