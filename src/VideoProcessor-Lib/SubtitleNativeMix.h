@@ -42,8 +42,17 @@ struct SubtitleNativeMix {
         const bool planar=s.format==AnalysisLumaFormat::P010 || s.format==AnalysisLumaFormat::P210 ||
             s.format==AnalysisLumaFormat::DecodedDolbyVision422;
         std::array<AnalysisLumaSample,1024> row;
+        // Source text commonly has a repeatable foreground code, even
+        // over moving detail. Isolated edges of the picture lack that
+        // local repetition. Retain locations, never source pixels.
+        struct Cluster { unsigned last=0,run=0;uint64_t start=0; };
+        std::array<Cluster,1024> ink{};
         uint64_t signature=14695981039346656037ull;
-        unsigned pairs=0,strokesFound=0;
+        unsigned edges=0,strokesFound=0;
+        auto add=[&](uint64_t value) {
+            signature=(signature^value)*1099511628211ull;
+            ++strokesFound;
+        };
         for(int y=0;y<s.height;y+=dy) {
             const auto* data=s.data+size_t(y)*s.rowBytes;
             if(!planar && !s.SampleRow(y,0,dx,row.data(),columns))return {};
@@ -53,43 +62,66 @@ struct SubtitleNativeMix {
                 std::memcpy(&word,data+size_t(x*dx)*2,sizeof(word));
                 return word>>6;
             };
-            // Pair opposite edges across a local stroke. Permit a short
-            // antialiased ramp between dark backing and a bright core.
-            int rise=-span-1,previous=sample(0),lastDark=-4,lastLight=-4;
-            int peak=0;
-            for(int x=0;x<columns;++x) {
-                const int value=sample(x);
-                const bool dark=value<=160,light=value>=300;
-                if((light && x-lastDark<=3) || (value>=440 && value-previous>=252)) {
-                    rise=x;peak=value;lastDark=-4;
-                }
-                if(rise>=0 && x-rise<=span) {
-                    peak=(std::max)(value,peak);
-                    if((dark && x-lastLight<=3) || (previous>=440 && previous-value>=252)) {
-                        if(++pairs>4096)return {};
-                        // A broad highlight continuing unchanged far above
-                        // and below a line is picture detail, not a glyph.
-                        bool column=false;
-                        if(x-rise>columns/128) {
-                            column=true;
-                            for(int yy:{y-s.height/10,y+s.height/10}) {
-                                if(yy<0 || yy>=s.height)continue;
-                                AnalysisLumaSample probe;
-                                if(!s.Sample(((rise+x-1)/2)*dx,yy,probe))return {};
-                                if(int(probe.luma)!=peak){column=false;break;}
-                            }
-                        }
-                        if(!column) {
-                            ++strokesFound;
-                            signature^=(uint64_t(y)<<24)|(uint64_t(rise)<<12)|unsigned(x);
-                            signature*=1099511628211ull;
-                        }
-                        rise=-span-1;
-                    }
-                }
-                if(dark)lastDark=x;
-                if(light)lastLight=x;
+            // Permit an antialiased ramp up to three samples wide.
+            // Skip flat runs; do extra work only at a possible leading edge.
+            int previous=sample(0);
+            for(int x=1;x<columns;++x) {
+                const int value=sample(x),before=previous;
                 previous=value;
+                if(value<280 || (before>=280 && value-before<144))continue;
+                if(++edges>4096)return {};
+                int low=before;
+                for(int d=2;d<=3 && d<=x;++d)low=(std::min)(low,sample(x-d));
+                if(low>208 && value-low<180)continue;
+                int end=x+1,peak=value;
+                while(end<columns && end-x<=span) {
+                    const int level=sample(end);
+                    if(level<=208 || peak-level>=180)break;
+                    peak=(std::max)(peak,level);
+                    ++end;
+                }
+                if(end==columns || end-x>span || peak-low<112 || peak-sample(end)<112)continue;
+                // Across a lighter background a continuous ramp can repeat
+                // its endpoint. Require a flat ink core in that case.
+                if(low>208 && (end-x<2 || peak!=value || sample(x+1)!=peak))continue;
+                // Reject broad highlights continuing at the same level
+                // well beyond normal glyph height on both sides.
+                if(end-x>columns/128) {
+                    bool column=true;
+                    for(int yy:{y-s.height/10,y+s.height/10}) {
+                        if(yy<0 || yy>=s.height)continue;
+                        // One coincidentally equal movie pixel must not
+                        // remove a stroke from an otherwise stable cue.
+                        for(int xx:{x,(x+end-1)/2,end-1}) {
+                            AnalysisLumaSample probe;
+                            if(!s.Sample(xx*dx,yy,probe))return {};
+                            if(int(probe.luma)!=peak){column=false;break;}
+                        }
+                        if(!column)break;
+                    }
+                    if(column)continue;
+                }
+                // A flat, bright mark with matching dark flanks can be
+                // shorter than a letter (e.g. an isolated dash).
+                if(end-x>=2 && peak==value && sample(end-1)==peak &&
+                    before<=208 && sample(end)==before) {
+                    add((uint64_t(peak)<<40)|(uint64_t(y)<<24)|(uint64_t(x)<<12)|unsigned(end));
+                    continue;
+                }
+                // Require six nearby observations of a foreground level
+                // before including less certain (antialiased) strokes.
+                auto& c=ink[peak];
+                const unsigned pos=(unsigned(y)<<16)|(unsigned(x)<<6)|unsigned(end-x);
+                if(unsigned(y)-(c.last>>16)>unsigned(dy*3) ||
+                    std::abs(x-int((c.last>>6)&1023))>columns/4)c.run=0;
+                c.last=pos;
+                if(!c.run)c.start=14695981039346656037ull;
+                if(c.run<5)c.start=(c.start^pos)*1099511628211ull;
+                else {
+                    if(c.run==5)add(c.start);
+                    add((uint64_t(peak)<<32)|pos);
+                }
+                ++c.run;
             }
         }
         return {o.identity,o.policyGeneration,o.continuityGeneration,strokesFound?(signature?signature:1):0};

@@ -185,10 +185,16 @@ public:
         auto& context=input->context;
         input->composed=false;input->complete=false;input->placement={};input->accepted={};
         auto scan=[&](int offset,int caption,bool request=true) {
-            std::fill_n(image.begin(),width*height,uint16_t(132<<6));
+            std::fill_n(image.begin(),width*height,uint16_t(174<<6));
             for(int y=0;y<height;++y)
                 std::fill_n(image.begin()+y*width+offset,48,uint16_t(512<<6));
-            if(caption) {
+            if(caption==4 || caption==5) {
+                // A broad dash at moderate PQ contrast. A moving highlight
+                // happens to match the ink at just one distant sample.
+                for(int y=1831;y<1847;++y)
+                    std::fill_n(image.begin()+y*width+1500,48,uint16_t(420<<6));
+                if(caption==5)image[1624*width+1520]=420<<6;
+            } else if(caption) {
                 // Antialiased, midtone HDR strokes. Vary the number of
                 // strokes and the line, keeping the background moving.
                 const int top=caption==3?155:1831;
@@ -217,10 +223,21 @@ public:
         Assert::IsTrue(TemporalRenderer::CompareCueMixEvidence(text,same)==Relation::Compatible);
         for(const auto& other : {clear,scan(510,2),scan(520,3),scan(600,0)})
             Assert::IsTrue(TemporalRenderer::CompareCueMixEvidence(text,other)==Relation::Changed);
+        const auto dash=scan(610,4),sameDash=scan(620,5);
+        Assert::IsTrue(dash.status==Status::NativeText);
+        Assert::IsTrue(TemporalRenderer::CompareCueMixEvidence(dash,clear)==Relation::Changed);
+        Assert::IsTrue(TemporalRenderer::CompareCueMixEvidence(dash,sameDash)==Relation::Compatible);
         auto& o=input->preview.current;
         o.analysisRefresh=true;Assert::IsTrue(input->Build().status==Status::Unknown);o.analysisRefresh=false;
         o.text.workLimit=true;Assert::IsTrue(input->Build().status==Status::Unknown);o.text.workLimit=false;
         o.pendingRefresh=true;Assert::IsTrue(input->Build().status==Status::Unknown);o.pendingRefresh=false;
+        ++o.nativeMix.policy;Assert::IsTrue(input->Build().status==Status::Unknown);--o.nativeMix.policy;
+        ++o.nativeMix.continuity;Assert::IsTrue(input->Build().status==Status::Unknown);--o.nativeMix.continuity;
+        o.barAuthority=true;Assert::IsTrue(input->Build().status==Status::Unknown);o.barAuthority=false;
+        o.discontinuity=true;Assert::IsTrue(input->Build().status==Status::Unknown);o.discontinuity=false;
+        input->accepted.confirmationPending=true;
+        Assert::IsTrue(input->Build().status==Status::Unknown);
+        input->accepted.confirmationPending=false;
         ++o.nativeMix.identity.captureTimestamp;
         Assert::IsTrue(input->Build().status==Status::Unknown);
         Assert::IsTrue(scan(640,0,false).status==Status::Unknown);
