@@ -4846,10 +4846,14 @@ QWidget* ConfigEditorWindow::createStartupPage()
     auto* sceneDetection = bindCheckField(QStringLiteral("Scene detection"),
         QStringLiteral("general"), QStringLiteral("scene_detect"), false);
     sceneDetection->setToolTip(QStringLiteral(
-        "VP Renderer uses experimental scene-cut correction for progressive playback at matching input and display rates "
-        "with presentation queue depth 3 and Smooth Motion off. It can drop or repeat one frame at a cut "
-        "to correct measured video delay. Other VP modes continue without correction. "
-        "Changing this setting restarts the renderer. DirectShow uses its existing P010 timing correction."));
+        "VP Renderer offers experimental correction at confirmed cuts.\n"
+        "Requires progressive input and presentation queue depth 3.\n"
+        "At matching input and display rates with Smooth Motion off or bypassed,\n"
+        "VP can drop or repeat one frame to correct measured delay.\n"
+        "With linear Smooth Motion from 23.976/24 fps to 59.94/60 Hz, VP can\n"
+        "skip one generated refresh after a verified hold. This requires Independent Flip,\n"
+        "Expected video delay set to Auto and both Queue delay corrections enabled.\n"
+        "Changing this setting restarts the renderer. DirectShow retains P010 timing."));
     behaviorLayout->addWidget(sceneDetection);
 
     auto* source = new QWidget;
@@ -6256,7 +6260,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         presentation->setToolTip(QStringLiteral(
             "VP Renderer only. Check for excess delay after a display or flip change, preview restore "
             "or a late presentation slot. VP may skip queued frames to restore the target delay. "
-            "Scene correction and normal backlog recovery remain separate."));
+            "Leave this enabled for Smooth Motion recovery at scene cuts."));
     }
     else if (sectionPrefix == QStringLiteral("vprenderer.color"))
     {

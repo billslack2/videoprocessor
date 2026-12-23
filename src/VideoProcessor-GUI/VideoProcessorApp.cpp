@@ -329,11 +329,13 @@ Options:
       Queue high-water threshold for recovery (default: 75 percent).
 
   /scene_detect
-      VP Renderer can drop or repeat one frame at a scene change to correct
-      measured video delay. This experiment requires progressive input,
-      a matching display rate, presentation queue depth 3 and Smooth
-      Motion off. Other VP modes continue without correction. DirectShow
-      uses its P010 scene timing. The default is off.
+      Enable experimental VP Renderer correction at confirmed cuts (default
+      off). Requires progressive input and presentation queue depth 3.
+      At matching rates without mixing, VP can drop or repeat one frame to
+      correct measured delay. With linear Smooth Motion from 23.976/24 fps
+      to 59.94/60 Hz, VP can skip one generated refresh after a verified
+      hold. This requires Independent Flip, Expected video delay set to Auto
+      and both Queue delay corrections enabled. DirectShow retains P010 timing.
 
   /newlldv
       Enable the opt-in BT.2020 + SDR LLDV heuristic (requires both LLDV follow modes).
