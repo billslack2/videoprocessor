@@ -5876,6 +5876,22 @@ struct LibplaceboVideoRenderer::Impl
 	struct pl_render_params renderParams{};
     int lastOutputPassMatte = -1;
     TemporalRenderer temporalRenderer;
+    const bool trialMotionPeak=[this] {
+        char flag[4]{};
+        if (GetEnvironmentVariableA("VP_TRIAL_SM_EARLY_PEAK",flag,sizeof(flag))!=1 || flag[0]!='1')
+            return false;
+        auto handle=GetModuleHandleW(L"libplacebo-388.dll");
+        if (!handle) return false;
+        auto& peak=temporalRenderer.motionPeak;
+        peak.prepare=reinterpret_cast<MotionPeakTrial::Prepare>(GetProcAddress(handle,"pl_vp_mix_peak_prepare_v1"));
+        peak.cancel=reinterpret_cast<MotionPeakTrial::Cancel>(GetProcAddress(handle,"pl_vp_mix_peak_cancel_v1"));
+        peak.report=reinterpret_cast<MotionPeakTrial::Report>(GetProcAddress(handle,"pl_vp_mix_peak_stats_v1"));
+        return peak.Enabled();
+    }();
+    MotionPeakTrial::Context MotionPeakContext(uint64_t generation) const {
+        const auto ctx=HdrContext(generation);
+        return {ctx.generation,ctx.output,ctx.processing,ctx.revision,ctx.viewport};
+    }
     uint64_t pictureProcessingEpoch = 0;
     TemporalRenderer::ProcessingStatistics lastPictureProcessingStatistics;
     int subtitleAnalysisStride = 0;
@@ -21968,6 +21984,11 @@ releaseDriftBaseRetention =
         const bool usedEarlyHdr=earlyHdr.Committed();
         earlyHdr.Observe(d3d11->gpu,hdrContext,sourceSequence,directHdr && rendered && !hookRender.retried,
             renderImage,target,renderParams);
+        if (trialMotionPeak && temporalRenderer.ProgressiveMix()) {
+            temporalRenderer.motionPeak.Observe(MotionPeakContext(frameGeneration),renderImage,target,
+                rendered && !hookRender.retried && temporalRenderer.CompleteCompositionSelected() &&
+                renderParams.peak_detect_params && !renderParams.num_hooks && !peakDetectionSweep);
+        }
         ReportHdrReadback();
         if (hookRender.retried)
             DebugLog::Log("VP anamorphic hook recovery: schema=1 sequence=%llu generation=%llu hook=%llu errors=0x%x retry=1 rendered=%d lens=%.6f latch=until_shader_selection_change",
@@ -22836,7 +22857,8 @@ releaseDriftBaseRetention =
             // Include live analysis/upload/preparation before the GPU render call.
             // Charge preview only once when this source produces multiple outputs.
             const double beforeRenderMs=repeatedTemporalOutput?0:preRenderTimings.activeMs+preRenderTimings.renderLockWaitMs;
-            const double activeSubmissionMs=beforeRenderMs+livePreparationMs+renderMs;
+            const double motionPrepMs=trialMotionPeak ? temporalRenderer.motionPeak.draw.preparation : 0.;
+            const double activeSubmissionMs=beforeRenderMs+livePreparationMs+renderMs+motionPrepMs;
             const double scheduledOutputHz=temporalRenderer.ScheduledOutputRateHz();
             const double renderBudgetHz=OsdTimingPolicy::RenderBudgetRate(
                 captureRateHz,nominalSourceRateHz,scheduledOutputHz);
@@ -23105,6 +23127,14 @@ releaseDriftBaseRetention =
             const double cpuMs=CpuStamp::Sum(workCpuEnd.Since(workCpuStart),
                 repeatedTemporalOutput?0.0:preRenderTimings.activeAndLockCpuMs);
             const bool reusedOutput=repeatedTemporalOutput || cadenceRepeat;
+            if (hdrTraceRemaining) {
+                const auto& peak=temporalRenderer.motionPeak.draw;
+                DebugLog::Log("VP SM HDR draw: input=%llu selected=%llu output=%llu active_ms=%.6f reuse=%d source_ms=%.6f display_ms=%.6f prep_ms=%.6f map_ms=%.6f lead_ms=%.6f issued=%d used=%d packet=%llu",
+                    sourceSequence,record.selectedSourceSequence,renderLoadSubmissionSerial,
+                    activeSubmissionMs-motionPrepMs,int(reusedOutput),captureRateHz>0?1000./captureRateHz:0.,
+                    sample.expectedDisplayHz>0?1000./sample.expectedDisplayHz:0.,
+                    motionPrepMs,earlyHdr.lastMapMs,peak.lead,int(peak.issued),int(peak.used),peak.packet);
+            }
             processingPerformance.RecordDraw(processingContext,correlationNow,reusedOutput,activeSubmissionMs,cpuMs);
             if(!reusedOutput) {
                 const auto millis=[](SteadyClock::duration d){return std::chrono::duration<double,std::milli>(d).count();};
@@ -30464,6 +30494,22 @@ void LibplaceboVideoRenderer::RenderLoop()
                     // The timer cannot grant a display slot. Stop immediately
                     // on a reset and never wait on a subtitle result.
                     const int64_t due=motionClock.Due(motionDraw==0);
+                    auto& peakDraw=m_impl->temporalRenderer.motionPeak.draw;
+                    if (m_impl->trialMotionPeak) {
+                        m_impl->temporalRenderer.CancelMotionPeak();
+                        peakDraw={};
+                        if (due && motionDraw<motionOutputs.size() && currentMotionOutput() &&
+                            !m_impl->peakDetectionSweep && !m_impl->pendingProfileIntent.HasPending()) {
+                            const auto now=SteadyClockNowNs();
+                            if (MotionPeakTrial::Window(paceMotion,
+                                m_impl->activeSettings.motion.mixer=="linear",due-now)) {
+                                peakDraw.started=now;
+                                m_impl->temporalRenderer.PrepareMotionPeak(motionOutputs[motionDraw],
+                                    m_impl->MotionPeakContext(frameGeneration),m_impl->renderParams);
+                                peakDraw.preparation=(SteadyClockNowNs()-now)/1.e6;
+                            }
+                        }
+                    }
                     if (due) {
                         while (currentMotionOutput()) {
                             const int64_t lead=due-SteadyClockNowNs();
@@ -30529,6 +30575,11 @@ void LibplaceboVideoRenderer::RenderLoop()
                 };
                 const uint64_t beforeSubmission=m_impl->renderLoadSubmissionSerial;
                 const int64_t motionStart=paceMotion ? SteadyClockNowNs() : 0;
+                if (m_impl->trialMotionPeak && peakDraw.issued) {
+                    if (!m_impl->temporalRenderer.motionPeak.ReadyForDraw(m_impl->MotionPeakContext(frameGeneration)))
+                        m_impl->temporalRenderer.CancelMotionPeak();
+                    peakDraw.lead=(SteadyClockNowNs()-peakDraw.started)/1.e6;
+                }
 				rendered = state && m_impl->RenderLocked(
 					frame,
 					state,
@@ -30569,6 +30620,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 					sourceSubtitleMode,renderedMotionDraws>0,
                     subtitleBacklogRetirementOnly,backlogTemplateIdentity,
                     sourceUploadBatch, pixelMeasurements, lateTransfer, handoffDeadline, waitForHandoff);
+                    if (m_impl->trialMotionPeak) m_impl->temporalRenderer.CancelMotionPeak();
                     presentationPaused=state && m_impl->lastRenderPresentationPaused;
                     ++renderedMotionDraws;
                     if (paceMotion) {
@@ -30613,6 +30665,7 @@ void LibplaceboVideoRenderer::RenderLoop()
                         if (advancedMotion) motionDraws=2;
                     }
                 }
+                if (m_impl->trialMotionPeak) m_impl->temporalRenderer.CancelMotionPeak();
                 {
                     if (advancedMotion)
                         DebugLog::Log("VP motion startup: result=retired_insert source=%llu skipped_pts=%.6f steps=%u total_ms=%.3f target_ms=%.3f callback_dequeue_ms=%.3f",

@@ -1,5 +1,6 @@
 #pragma once
 #include <MotionConfig.h>
+#include <vprenderer/MotionPeakTrial.h>
 #include <ColorSpace.h>
 #include <EOTF.h>
 #include <PresentationRates.h>
@@ -151,6 +152,7 @@ private:
     const pl_filter_config* mixer=nullptr;
     pl_deinterlace_params deinterlace{};
 public:
+    MotionPeakTrial motionPeak;
     struct ProcessingStatistics {
         uint64_t sourceRenders=0,sourceReuses=0,outputRenders=0;
         uint64_t sourceRendererCreations=0,sourceRendererHistoryFlushes=0;
@@ -169,6 +171,7 @@ private:
     RendererHdrStatus lastHdrStatus{};
     bool lastHdrStatusAvailable=false;
     void ResetHistory(bool keepProcessingRenderer) {
+        motionPeak.Reset(sourceRenderer);
         lastHdrStatusAvailable=false;lastHdrStatus={};
         cueBoundaryDecision=cueBoundaryEnabled?"no-neighbor":"off";
         submittedOutputAvailable=false;subtitleFallbackSequence=0;subtitleFallbackReason="history-reset";history.clear();
@@ -481,7 +484,10 @@ public:
         // and draws share the same ordered GPU queue, so reuse cannot overwrite
         // pixels before their earlier render command consumes them.
         std::unique_ptr<Stored> stored;
-        if(history.size()==8){stored=std::move(history.front());history.pop_front();}
+        if(history.size()==8){
+            motionPeak.Retire(sourceRenderer,history.front()->signature);
+            stored=std::move(history.front());history.pop_front();
+        }
         else stored=std::make_unique<Stored>();
         stored->gpu=device;stored->pts=currentPts;stored->sequence=sequence;
         stored->nativePrepare={};stored->hasSubtitle=false;stored->hdrSourceAvailable=false;
@@ -660,6 +666,7 @@ public:
         pl_tex_blit(device,&copy);
         replacement->completeComposition=true;replacement->hasSubtitle=true;
         replacement->signature=nextSignature++;
+        motionPeak.Retire(sourceRenderer,prior.signature);
         history.back()=std::move(replacement);
         subtitleFallbackSequence=0;subtitleFallbackReason="current-cue-recovered";
         if(revised)*revised=true;
@@ -992,6 +999,7 @@ public:
         ProcessingRenderer(renderer);
         if(!sourceRenderer)return false;
         if(sourceRendererCompleteMode) {
+            motionPeak.Reset(sourceRenderer);
             if(trace)trace->rendererFlushReasons|=DeadlineDispatchTrace::FlushExitCompleteMode;
             pl_renderer_flush_cache(sourceRenderer);
             pl_renderer_reset_errors(sourceRenderer,nullptr);
@@ -1077,6 +1085,35 @@ public:
             a.placementFingerprint!=b.placementFingerprint)return CueMixRelation::Changed;
         return CueMixRelation::Compatible;
     }
+    // Predict one already-owned packet. This never changes outputPts, the
+    // mixer list, draw clock, cache or cue admission of the actual draw.
+    void PrepareMotionPeak(double pts,const MotionPeakTrial::Context& ctx,
+                           const pl_render_params& params) {
+        if (!motionPeak.Ready(ctx) || !ProgressiveMix() || !composition || !sourceRenderer ||
+            !sourceRendererCompleteMode || sourceRendererEpoch!=ctx.processing ||
+            settings.mixer!="linear" || subtitleFallbackSequence || !params.peak_detect_params ||
+            params.peak_detect_params->allow_delayed || params.num_hooks || params.lut ||
+            !mixer || !(sourceDuration>0)) return;
+        const Stored *floor=nullptr,*neighbor=nullptr;
+        for (const auto& packet:history) {
+            if (packet->pts<=pts+1e-8) floor=packet.get();
+            else { neighbor=packet.get();break; }
+        }
+        if (!floor || !floor->completeComposition) return;
+        const Stored* candidate=floor;
+        if (neighbor && neighbor->completeComposition &&
+            MotionPeakTrial::NewNeighbor((neighbor->pts-pts)/sourceDuration,
+                CompatiblePresentation(*floor,*neighbor,motionPeak.Crop()),
+                !cueBoundaryEnabled || CompareCueMixEvidence(floor->cueMixEvidence,
+                    neighbor->cueMixEvidence)==CueMixRelation::Compatible))
+            candidate=neighbor;
+        auto rendering=params;
+        rendering.frame_mixer=mixer;
+        rendering.deband_params=nullptr;
+        rendering.info_callback=nullptr;rendering.info_priv=nullptr;
+        motionPeak.Begin(sourceRenderer,candidate->frame,rendering,candidate->sequence,candidate->signature);
+    }
+    void CancelMotionPeak() { motionPeak.CancelPending(sourceRenderer); }
     bool RenderCompleteComposition(const pl_frame& source,const pl_frame& target,
         pl_render_params& params,uint64_t epoch,
         const PresentationGeometry* selectedOutputGeometry=nullptr,DeadlineDispatchTrace* trace=nullptr) {
@@ -1174,6 +1211,7 @@ public:
         // source gaps discard peak/mix history. Ordinary crop/target changes
         // are checked by the library's frame cache, without resetting peaks.
         if(!sourceRendererCompleteMode || sourceRendererEpoch!=epoch) {
+            motionPeak.Reset(sourceRenderer);
             if(trace) {
                 if(!sourceRendererCompleteMode)trace->rendererFlushReasons|=DeadlineDispatchTrace::FlushEnterCompleteMode;
                 if(sourceRendererEpoch!=epoch)trace->rendererFlushReasons|=DeadlineDispatchTrace::FlushProcessingEpoch;
@@ -1199,6 +1237,7 @@ public:
         if(trace) {trace->currentSource=0;trace->currentSignature=0;trace->currentInputSignature=0;
             trace->currentField=DeadlineDispatchTrace::UnknownField;}
         const bool mixRendered=pl_render_image_mix(sourceRenderer,&mix,&target,&rendering);
+        motionPeak.Finished(sourceRenderer);
         if(trace) {trace->currentSource=priorTraceSource;trace->currentSignature=priorTraceSignature;
             trace->currentInputSignature=priorTraceInputSignature;trace->currentField=priorTraceField;}
         if(!mixRendered)return false;

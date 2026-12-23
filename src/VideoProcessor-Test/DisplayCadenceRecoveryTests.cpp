@@ -4,6 +4,7 @@
 #include <cmath>
 #include <string>
 #include <vprenderer/DisplayCadenceHealth.h>
+#include <vprenderer/MotionPeakTrial.h>
 #include <vprenderer/DisplayCadenceRecovery.h>
 #include <vprenderer/DisplayVsyncClock.h>
 
@@ -1590,6 +1591,36 @@ namespace Tests
             }
         };
     public:
+        TEST_METHOD(EarlyHistogramNeedsPacedLinearSlackAndAdmissibleNextPicture) {
+            Assert::IsTrue(MotionPeakTrial::Window(true,true,2000000));
+            Assert::IsFalse(MotionPeakTrial::Window(false,true,20000000));
+            Assert::IsFalse(MotionPeakTrial::Window(true,false,20000000));
+            Assert::IsFalse(MotionPeakTrial::Window(true,true,1999999));
+            Assert::IsFalse(MotionPeakTrial::Window(true,true,-10000));
+            Assert::IsTrue(MotionPeakTrial::NewNeighbor(0.6,true,true));
+            Assert::IsFalse(MotionPeakTrial::NewNeighbor(0.6,false,true));
+            Assert::IsFalse(MotionPeakTrial::NewNeighbor(0.6,true,false));
+            Assert::IsFalse(MotionPeakTrial::NewNeighbor(1.,true,true));
+            Assert::IsFalse(MotionPeakTrial::NewNeighbor(0.,true,true));
+        }
+        TEST_METHOD(EarlyHistogramIsUnavailableOnStandardLibraryAndInvalidatedPerContext) {
+            MotionPeakTrial stage;
+            Assert::IsFalse(stage.Enabled());
+            MotionPeakTrial::Context c{1,2,3,4,5};
+            pl_tex_t tex{};pl_frame frame{};
+            frame.num_planes=1;frame.planes[0].texture=&tex;
+            stage.Observe(c,frame,frame,true);
+            Assert::IsTrue(stage.Ready(c));
+            Assert::IsFalse(stage.Ready({2,2,3,4,5}));
+            Assert::IsFalse(stage.Ready({1,3,3,4,5}));
+            Assert::IsFalse(stage.Ready({1,2,4,4,5}));
+            Assert::IsFalse(stage.Ready({1,2,3,5,5}));
+            Assert::IsFalse(stage.Ready({1,2,3,4,6}));
+            stage.Reset(nullptr);
+            Assert::IsFalse(stage.Ready(c));
+            stage.Observe(c,frame,frame,false);
+            Assert::IsFalse(stage.Ready(c));
+        }
         TEST_METHOD(MixedDrawClockUsesOnlySuccessfulSubmissionsAndBoundsCatchup) {
             Policy::DrawClock clock;
             const int64_t t=1000000000, d=16666667;

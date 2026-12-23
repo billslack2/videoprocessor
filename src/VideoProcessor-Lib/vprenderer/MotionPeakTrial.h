@@ -1,0 +1,102 @@
+#pragma once
+#include <libplacebo/renderer.h>
+#include <cstdint>
+#include <cmath>
+
+// One optional ticket, belonging exclusively to the complete-packet renderer.
+// No presentation, queue, frame-selection or clock authority. The extension
+// can commit only at the regular mixer's matching first cache miss.
+class MotionPeakTrial {
+public:
+    struct Counters { uint64_t attempts=0,ready=0,used=0,discarded=0; };
+    using Prepare=bool (*)(pl_renderer,const pl_frame*,const pl_frame*,const pl_render_params*,uint64_t);
+    using Cancel=void (*)(pl_renderer);
+    using Report=void (*)(pl_renderer,Counters*);
+    Prepare prepare=nullptr;
+    Cancel cancel=nullptr;
+    Report report=nullptr;
+
+    struct Context {
+        uint64_t generation=0,output=0,processing=0,revision=0,viewport=0;
+        bool Same(const Context& b) const {
+            return generation==b.generation && output==b.output && processing==b.processing &&
+                   revision==b.revision && viewport==b.viewport;
+        }
+    };
+    struct Draw {
+        uint64_t packet=0;
+        int64_t started=0;
+        double preparation=0,lead=0;
+        bool issued=false,used=false;
+    } draw;
+
+    static bool Window(bool paced,bool linear,int64_t remaining) {
+        // Never extend a deadline to make room for preparation.
+        return paced && linear && remaining>=2000000;
+    }
+    static bool NewNeighbor(double offset,bool geometry,bool cue) {
+        // At zero weight the mix cache will not be populated. Only the
+        // actual mixer may decide whether to use an offered neighbor.
+        return geometry && cue && offset>0 && offset<0.999;
+    }
+    bool Enabled() const { return prepare && cancel && report; }
+    void CancelPending(pl_renderer rr) {
+        if (ticket && rr) cancel(rr);
+        ticket=0;
+    }
+    void Retire(pl_renderer rr,uint64_t signature) {
+        if (signature==ticket) CancelPending(rr);
+    }
+    void Reset(pl_renderer rr) {
+        CancelPending(rr);
+        valid=false;
+        lastOffered=0;
+    }
+    void Observe(const Context& ctx,const pl_frame& src,const pl_frame& dst,bool eligible) {
+        valid=false;
+        if (!eligible || dst.num_planes!=1 || !dst.planes[0].texture || dst.profile.data ||
+            dst.icc || dst.acquire || dst.release || dst.repr.dovi || dst.lut ||
+            dst.prev || dst.next || dst.enhancement_layer || dst.film_grain.type) return;
+        // Value-only hypothesis, with no backbuffer, overlay or callback.
+        context=ctx;
+        layout=dst;
+        layout.overlays=nullptr;layout.num_overlays=0;layout.user_data=nullptr;
+        const auto& tex=dst.planes[0].texture->params;
+        descriptor.params.w=tex.w;descriptor.params.h=tex.h;
+        descriptor.params.format=tex.format;descriptor.params.renderable=true;
+        layout.planes[0].texture=&descriptor;
+        crop=src.crop;rotation=src.rotation;
+        valid=true;
+    }
+    bool ReadyForDraw(const Context& ctx) const { return ticket && valid && context.Same(ctx); }
+    bool Ready(const Context& ctx) const { return valid && context.Same(ctx) && !ticket; }
+    pl_rect2df Crop() const { return crop; }
+    void Begin(pl_renderer rr,const pl_frame& source,const pl_render_params& rendering,
+               uint64_t sequence,uint64_t signature) {
+        if (!signature || signature==lastOffered || !pl_color_space_is_hdr(&source.color) ||
+            source.acquire || source.release || source.user_data) return;
+        lastOffered=signature;
+        auto frame=source;
+        frame.crop=crop;frame.rotation=rotation;
+        draw.packet=sequence;
+        report(rr,&before);
+        draw.issued=prepare(rr,&frame,&layout,&rendering,signature);
+        if (draw.issued) ticket=signature;
+    }
+    void Finished(pl_renderer rr) {
+        if (!ticket) return;
+        Counters after{};
+        report(rr,&after);
+        draw.used=after.used!=before.used;
+        CancelPending(rr);
+    }
+private:
+    Context context{};
+    Counters before{};
+    uint64_t ticket=0,lastOffered=0;
+    bool valid=false;
+    pl_frame layout{};
+    pl_tex_t descriptor{};
+    pl_rect2df crop{};
+    pl_rotation rotation{};
+};

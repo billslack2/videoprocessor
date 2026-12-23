@@ -342,6 +342,57 @@ TEST_CLASS(ReconstructionMotionTests) { public:
             Assert::IsTrue(g->temporal.ProcessingSnapshot().completeOutputRenders>=draws);
         }
     }
+    TEST_METHOD(UhdLinearPeakUsesOnlyExactOwnedPacketAndRollsBackOnChange) {
+        auto g=std::make_unique<ReconstructionMotionGpu>();
+        g->settings.mixer="linear";
+        auto& stage=g->temporal.motionPeak;
+        const auto module=GetModuleHandleW(L"libplacebo-388.dll");
+        Assert::IsTrue(module!=nullptr);
+        stage.prepare=reinterpret_cast<MotionPeakTrial::Prepare>(GetProcAddress(module,"pl_vp_mix_peak_prepare_v1"));
+        stage.cancel=reinterpret_cast<MotionPeakTrial::Cancel>(GetProcAddress(module,"pl_vp_mix_peak_cancel_v1"));
+        stage.report=reinterpret_cast<MotionPeakTrial::Report>(GetProcAddress(module,"pl_vp_mix_peak_stats_v1"));
+        char flag[4]{};
+        const bool requireTrial=GetEnvironmentVariableA("VP_TRIAL_SM_EARLY_PEAK",flag,sizeof(flag))==1 && flag[0]=='1';
+        if (requireTrial) Assert::IsTrue(stage.Enabled(),L"Trial DLL must actually be loaded");
+        const MotionPeakTrial::Context ctx{2,1,g->processingEpoch,1,g->viewportEpoch};
+        auto capture=[&](uint64_t seq) {
+            g->Capture(NativeReconstructionPixels(false,12,int(seq%3)),seq);
+            TemporalRenderer::CueMixEvidence cue{};
+            cue.status=TemporalRenderer::CueMixEvidence::Status::ConfirmedAbsent;
+            cue.contextFingerprint=88;
+            Assert::IsTrue(g->temporal.AnnotateCueMixEvidence(seq,cue));
+        };
+        capture(2);g->Draw();Assert::IsTrue(g->Hdr().detectedValid);
+        if (!stage.Enabled()) {
+            Assert::IsFalse(requireTrial);
+            capture(3);g->Draw();Assert::IsTrue(g->Hdr().detectedValid);
+            return;
+        }
+        for (uint64_t seq=3;seq<=6;++seq) {
+            stage.Observe(ctx,g->mapped,g->output,true);
+            capture(seq);
+            g->temporal.outputPts=(double(seq-3)+0.4)/SourceHz;
+            stage.draw={};
+            g->temporal.PrepareMotionPeak(g->temporal.outputPts,ctx,g->Parameters());
+            Assert::AreEqual(seq,stage.draw.packet);
+            Assert::IsTrue(stage.draw.issued);
+            if (seq==4) g->peak.analysis_crop={0,0.125f,1,0.875f};
+            if (seq==5) g->temporal.CancelMotionPeak();
+            if (seq==6) {
+                g->temporal.ResetHistoryAfterSourceGap();
+                Assert::IsFalse(stage.ReadyForDraw(ctx));
+                Assert::AreEqual(size_t(0),g->temporal.HistoryDepth());
+                break;
+            }
+            g->Draw();
+            Assert::IsTrue(stage.draw.used==(seq==3));
+            Assert::IsTrue(g->Hdr().detectedValid && !g->peak.allow_delayed);
+            Assert::AreEqual(seq-1,g->temporal.SelectedPacketSequence());
+            g->temporal.outputPts=double(seq-2)/SourceHz;
+            g->Draw();
+            Assert::AreEqual(seq,g->temporal.SelectedPacketSequence());
+        }
+    }
     TEST_METHOD(UhdNativeCueUsesOneCompletePreparationAcrossInsertedOutputs) {
         NativeReconstructionPixels pixels;auto cue=std::make_unique<MeasuredReconstructionCue>();cue->Acquire(pixels,2);
         auto g=std::make_unique<ReconstructionMotionGpu>();const auto start=std::chrono::steady_clock::now();
