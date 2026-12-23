@@ -23,7 +23,9 @@ public:
     // This is source-bound proof supplied after capture. Unknown is not
     // evidence of either an absent cue or a compatible neighbor.
     struct CueMixEvidence {
-        enum class Status { Unknown, ConfirmedAbsent, Present };
+        // MixClear and NativeText describe unmodified full-height pixels.
+        // Neither is subtitle absence, cleaning or crop authority.
+        enum class Status { Unknown, ConfirmedAbsent, Present, MixClear, NativeText };
         Status status=Status::Unknown;
         uint64_t cue=0,glyphFingerprint=0,placementFingerprint=0,contextFingerprint=0;
     };
@@ -277,9 +279,10 @@ public:
             !packet.completeComposition||!packet.signature||packet.cueMixEvidenceAnnotated)return false;
         using Status=CueMixEvidence::Status;
         if(evidence.status!=Status::Unknown && evidence.status!=Status::ConfirmedAbsent &&
-            evidence.status!=Status::Present)return false;
-        if((evidence.status==Status::Present && !packet.hasSubtitle) ||
-            (evidence.status==Status::ConfirmedAbsent && packet.hasSubtitle))return false;
+            evidence.status!=Status::Present && evidence.status!=Status::MixClear &&
+            evidence.status!=Status::NativeText)return false;
+        if(evidence.status!=Status::Unknown && (evidence.status==Status::Present)!=packet.hasSubtitle)
+            return false;
         packet.cueMixEvidence=evidence;
         packet.cueMixEvidenceAnnotated=true;
         return true;
@@ -1040,15 +1043,21 @@ public:
         receipt.valid=true;
     }
     enum class CueMixRelation { Compatible, Unknown, Changed, Context };
+    static bool ValidCueMixEvidence(const CueMixEvidence& e) {
+        using Status=CueMixEvidence::Status;
+        if(!e.contextFingerprint)return false;
+        switch(e.status) {
+        case Status::Present: return e.cue && e.glyphFingerprint && e.placementFingerprint;
+        case Status::NativeText: return !e.cue && e.glyphFingerprint && !e.placementFingerprint;
+        case Status::MixClear:
+        case Status::ConfirmedAbsent: return !e.cue && !e.glyphFingerprint && !e.placementFingerprint;
+        default: return false;
+        }
+    }
     static CueMixRelation CompareCueMixEvidence(const CueMixEvidence& a,const CueMixEvidence& b) {
         using Status=CueMixEvidence::Status;
-        const auto known=[](Status s){return s==Status::Present||s==Status::ConfirmedAbsent;};
-        if(!known(a.status)||!known(b.status)||!a.contextFingerprint||!b.contextFingerprint)
-            return CueMixRelation::Unknown;
+        if(!ValidCueMixEvidence(a)||!ValidCueMixEvidence(b))return CueMixRelation::Unknown;
         if(a.contextFingerprint!=b.contextFingerprint)return CueMixRelation::Context;
-        if((a.status==Status::Present && (!a.cue||!a.glyphFingerprint||!a.placementFingerprint)) ||
-            (b.status==Status::Present && (!b.cue||!b.glyphFingerprint||!b.placementFingerprint)))
-            return CueMixRelation::Unknown;
         if(a.status!=b.status)return CueMixRelation::Changed;
         if(a.status==Status::ConfirmedAbsent)return CueMixRelation::Compatible;
         if(a.cue!=b.cue||a.glyphFingerprint!=b.glyphFingerprint||

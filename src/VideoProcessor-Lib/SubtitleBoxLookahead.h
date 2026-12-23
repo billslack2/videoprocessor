@@ -1,5 +1,6 @@
 #pragma once
 #include <SubtitleBoxDetector.h>
+#include <SubtitleNativeMix.h>
 #include <SubtitleCueContinuationProof.h>
 #include <ActivePictureDecisionTimeline.h>
 #include <ActivePictureEvidence.h>
@@ -127,6 +128,8 @@ struct SubtitleBoxObservation
     // Exact-source nomination only. Presentation must still match its accepted
     // cue, preceding source, current movie bounds and the live hold setting.
     std::shared_ptr<const SubtitleCueContinuation> workerContinuation;
+    bool measureNativeMix=false;
+    SubtitleNativeMix nativeMix;
     bool workerHasReference=false;
     const char* workerSeedReason="not-attempted";
     SubtitlePictureAuthority sharedPicture;

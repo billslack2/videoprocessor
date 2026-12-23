@@ -2017,6 +2017,8 @@ TEST_CLASS(MotionRendererTests){public:
         Assert::IsTrue(g.temporal.CaptureCompleteComposition(g.device->gpu,g.cleanInput,1,true));
         Assert::IsFalse(g.temporal.AnnotateCueMixEvidence(2,present),L"Future evidence attached to an old packet");
         Assert::IsFalse(g.temporal.AnnotateCueMixEvidence(1,absent),L"Present cue was annotated absent");
+        Assert::IsFalse(g.temporal.AnnotateCueMixEvidence(1,{Status::MixClear,0,0,0,4}));
+        Assert::IsFalse(g.temporal.AnnotateCueMixEvidence(1,{Status::NativeText,0,1,0,4}));
         Assert::IsTrue(g.temporal.AnnotateCueMixEvidence(1,present));
         Assert::IsFalse(g.temporal.AnnotateCueMixEvidence(1,present),L"Immutable evidence was overwritten");
         g.temporal.SetCueBoundaryForTesting(true);

@@ -5563,6 +5563,7 @@ struct LibplaceboVideoRenderer::Impl
     SmActiveWorkTrace::EmissionGate smActiveTraceEmission;
     bool smActiveTraceAnnounced=false;
     uint64_t cueEvidencePresent=0,cueEvidenceAbsent=0,cueEvidenceUnknown=0,cueEvidenceRejected=0;
+    uint64_t cueEvidenceClear=0,cueEvidenceNative=0;
     double cueEvidenceTotalMs=0,cueEvidencePeakMs=0;
     uint64_t incidentAttemptSerial=0;
     AnalysisPerformanceWindow analysisPerformance;
@@ -6318,6 +6319,7 @@ struct LibplaceboVideoRenderer::Impl
 	std::string restartSettingsFingerprint;
 	RendererSettings activeSettings;
 	SubtitlePreviewState subtitlePreviewState;
+    std::atomic_bool measureNativeMix{false};
     std::atomic<SubtitlePreviewMode> selectedSubtitleMode{SubtitlePreviewMode::None};
 	mutable std::mutex publishedSettingsMutex;
 	RendererSettings publishedActiveSettings;
@@ -9835,6 +9837,7 @@ struct LibplaceboVideoRenderer::Impl
 		activeSettings = settings;
         displayRepeatValid = false;
         displayVsyncClock.Reset();
+        measureNativeMix.store(false,std::memory_order_release);
         selectedSubtitleMode.store(settings.subtitleMode,std::memory_order_release);
         calibrationStatusAvailable = false;
 		PublishSettingsState(settings);
@@ -10640,13 +10643,14 @@ struct LibplaceboVideoRenderer::Impl
             id.rendererGeneration, id.viewportGeneration, id.analysisDomainKey, policy, continuity);
     }
 
-    static SubtitleBoxObservation SubtitleRequestKey(const VideoState& state,
+    SubtitleBoxObservation SubtitleRequestKey(const VideoState& state,
         const ActivePictureFrameIdentity& identity,bool discontinuity,uint64_t policy,
         uint64_t continuity,int nearBar,int optimizationMode,SubtitleScriptHint scriptHint,
         const SubtitlePictureAuthority& sharedPicture,const PreparedAnalysisFrame& prepared,
         const SubtitleInputCadence& cadence,const SubtitleAcquisitionWindow& acquisition)
     {
         SubtitleBoxObservation key;key.sharedPicture=sharedPicture;key.identity=identity;key.policyGeneration=policy;
+        key.measureNativeMix=measureNativeMix.load(std::memory_order_acquire);
         key.analysisStride=cadence.stride;
         key.cadenceSkipped=!cadence.FullScan(identity.acceptedSequence);
         key.identity.analysisDomainKey=prepared.domainKey;
@@ -10966,6 +10970,7 @@ struct LibplaceboVideoRenderer::Impl
         displayRepeatValid = false;
         displayVsyncClock.Reset();
         displayCadenceTransition.OutputChanged();
+        measureNativeMix.store(false,std::memory_order_release);
         selectedSubtitleMode.store(settings.subtitleMode,std::memory_order_release);
         calibrationStatusAvailable = false;
 		sdrTargetNits = settings.sdrTargetNits;
@@ -17440,6 +17445,8 @@ struct LibplaceboVideoRenderer::Impl
                 if(!temporalRenderer.AnnotateCueMixEvidence(sourceSequence,evidence))++cueEvidenceRejected;
                 else if(evidence.status==EvidenceStatus::Present)++cueEvidencePresent;
                 else if(evidence.status==EvidenceStatus::ConfirmedAbsent)++cueEvidenceAbsent;
+                else if(evidence.status==EvidenceStatus::MixClear)++cueEvidenceClear;
+                else if(evidence.status==EvidenceStatus::NativeText)++cueEvidenceNative;
                 else ++cueEvidenceUnknown;
             }
         }
@@ -23088,7 +23095,7 @@ releaseDriftBaseRetention =
                     processed.subtitleFallbackOutputs-oldProcessing.subtitleFallbackOutputs,
                     temporalRenderer.SubtitleFallbackReason(),
                     subtitlePacketCaptures,subtitlePacketReuses,subtitlePacketRevisions);
-                DEBUGLOG_ENHANCED("VP cue-boundary: mixed_draws=%llu floor_unknown=%llu floor_changed=%llu floor_context=%llu floor_no_admissible=%llu avoided_older_fallback=%llu last_decision=%s evidence_present_total=%llu evidence_absent_total=%llu evidence_unknown_total=%llu evidence_rejected_total=%llu evidence_total_ms=%.3f evidence_peak_ms=%.3f",
+                DEBUGLOG_ENHANCED("VP cue-boundary: mixed_draws=%llu floor_unknown=%llu floor_changed=%llu floor_context=%llu floor_no_admissible=%llu avoided_older_fallback=%llu last_decision=%s evidence_present_total=%llu evidence_absent_total=%llu evidence_unknown_total=%llu evidence_rejected_total=%llu evidence_total_ms=%.3f evidence_peak_ms=%.3f mix_clear_total=%llu native_strokes_total=%llu",
                     processed.cueTrialMixedOutputs-oldProcessing.cueTrialMixedOutputs,
                     processed.cueTrialFloorOnlyUnknown-oldProcessing.cueTrialFloorOnlyUnknown,
                     processed.cueTrialFloorOnlyChanged-oldProcessing.cueTrialFloorOnlyChanged,
@@ -23096,7 +23103,7 @@ releaseDriftBaseRetention =
                     processed.cueTrialFloorOnlyNoAdmissible-oldProcessing.cueTrialFloorOnlyNoAdmissible,
                     processed.cueTrialAvoidedFallback-oldProcessing.cueTrialAvoidedFallback,
                     temporalRenderer.CueBoundaryDecisionName(),cueEvidencePresent,cueEvidenceAbsent,
-                    cueEvidenceUnknown,cueEvidenceRejected,cueEvidenceTotalMs,cueEvidencePeakMs);
+                    cueEvidenceUnknown,cueEvidenceRejected,cueEvidenceTotalMs,cueEvidencePeakMs,cueEvidenceClear,cueEvidenceNative);
                 lastPictureProcessingStatistics=processed;
                 const auto worker=lookaheadMeasurementWorker.Snapshot();
                 const auto& old=previousWorkerMetrics;
@@ -30248,6 +30255,11 @@ void LibplaceboVideoRenderer::RenderLoop()
                     state&&state->displayMode?static_cast<int>(state->displayMode->FirstFieldOrder()):0,
                     temporalCaptureEpoch,sourceSequence,sourcePts,frame.IsSourceDiscontinuity(),
                     sourceSubtitleComposition,cadenceRepeat);
+                // Prime only when progressive Reconstruction actually mixes.
+                // Already queued sources without a scan remain single-source.
+                m_impl->measureNativeMix.store(sourceSubtitleMode==SubtitlePreviewMode::GeneratedGrayBackground &&
+                    m_impl->temporalRenderer.Mixing() && !m_impl->temporalRenderer.NativeCompositionRequired(),
+                    std::memory_order_release);
                 // Auto can enter or leave mixing without a profile change. Publish
                 // the current decision before scene evaluation and the next dequeue.
                 m_impl->PublishTransferPolicy(motionDisplayHz>0 ? motionDisplayHz : m_impl->QueueDisplayRefreshHz(),
