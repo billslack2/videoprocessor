@@ -11,25 +11,33 @@ public:
     // The waitable chain can return all three credits together. Dispatching
     // every insert at once puts their display waits ahead of the next source's
     // HDR histogram readback. Space the start of actual draws by display time.
-    // Follow the absolute phase for small disturbances, then allow at most a
-    // half-refresh of catch-up. A missed/omitted draw never uses a clock tick.
+    // Keep phase separate from the minimum spacing between starts. Otherwise
+    // every slow draw moves the entire timeline later, accumulating FIFO age.
+    // Allow a third of a refresh for new-source preprocessing vs cached draws.
+    // A failed or intentionally omitted draw never consumes a clock tick.
     class DrawClock {
-        int64_t step=0,next=0;
+        int64_t step=0,next=0,firstAllowed=0;
         uint64_t generation=0,epoch=0;
     public:
         void Begin(bool enabled,uint64_t sourceGeneration,uint64_t outputEpoch,double hz) {
             const int64_t interval=enabled && hz>=59. && hz<=61. ? std::llround(1.e9/hz) : 0;
             if (!interval || generation!=sourceGeneration || epoch!=outputEpoch ||
-                std::abs(step-interval)>30000) next=0;
+                std::abs(step-interval)>30000) Reset();
             step=interval;
             generation=sourceGeneration;
             epoch=outputEpoch;
         }
-        int64_t Due() const {return next;}
-        void Submitted(int64_t began) {
-            if (step>0) next=(next ? (std::max)(next,began-step/2) : began)+step;
+        int64_t Due(bool newSource=false) const {
+            if (!next) return 0;
+            return (std::max)(firstAllowed,next-(newSource ? step/3 : 0));
         }
-        void Reset() {next=0;}
+        void Submitted(int64_t began) {
+            if (!step) return;
+            if (!next || began-next>4*step) next=began;
+            next+=step;
+            firstAllowed=began+step-step/3;
+        }
+        void Reset() {next=firstAllowed=0;}
     };
     using Submission = StartupFlipRecovery::Submission;
     using Delay = StartupFlipRecovery::Delay;

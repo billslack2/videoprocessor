@@ -30449,7 +30449,7 @@ void LibplaceboVideoRenderer::RenderLoop()
                     // Pace before render work and independently of DXGI credit.
                     // The timer cannot grant a display slot. Stop immediately
                     // on a reset and never wait on a subtitle result.
-                    const int64_t due=motionClock.Due();
+                    const int64_t due=motionClock.Due(motionDraw==0);
                     if (due) {
                         while (currentMotionOutput()) {
                             const int64_t lead=due-SteadyClockNowNs();

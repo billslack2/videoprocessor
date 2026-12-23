@@ -1603,7 +1603,11 @@ namespace Tests
             clock.Begin(true,7,3,60.);
             Assert::IsTrue(clock.Due()==t+2*d);
             clock.Submitted(t+6*d);
-            Assert::IsTrue(clock.Due()==t+7*d-d/2);
+            Assert::IsTrue(clock.Due()==t+7*d-d/3);
+            // One slow draw cannot permanently push the cadence later.
+            for(int i=0;i<16;++i)clock.Submitted(clock.Due());
+            Assert::IsTrue(clock.Due()==t+19*d);
+            Assert::IsTrue(clock.Due(true)==t+19*d-d/3);
             clock.Begin(false,7,3,60.);
             clock.Submitted(t+9*d);
             Assert::IsTrue(clock.Due()==0);
