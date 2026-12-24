@@ -150,6 +150,59 @@ int DimPictureRowDepth(int width, int height, bool bottom, int depth,
     const auto varying = std::count_if(seen.begin(),seen.end(),[](unsigned n){return n > 0 && n < 4;});
     return !failed && texturedRows >= 3 && varying >= 4 ? firstDepth : 0;
 }
+// A darkened graphic can cover one entire bar and leave the opposite
+// strip showing dim picture. Look for local edges repeated on nearby rows
+// that change with depth. A logo, a lifted floor or a static gradient
+// across the strip is insufficient. Only disprove the sampled rows.
+template<class Read>
+int DistributedRowDetail(int width, int height, bool bottom, int depth,
+    int black, Read& pixel, const bool& failed) {
+    if (depth < 32 || width < 384) return 0;
+    constexpr int lanes = 96;
+    const int dx = (std::max)(1, width / 480);
+    const int dy = (std::max)(1, (std::min)(3, depth / 32));
+    int left = 0, middle = 0, right = 0, dim = 0;
+    unsigned bands = 0;
+    bool strongLeft = false, strongRight = false;
+    for (int lane = 0; lane < lanes && !failed; ++lane) {
+        if (lane == lanes/4 && (!strongLeft || left < 2)) return 0;
+        if (lane == 3*lanes/4 && middle < 3) return 0;
+        const int x = (2*lane+1)*width/(2*lanes);
+        int low = 1024, high = -1024;
+        unsigned hits = 0;
+        bool strong = false, shaded = false;
+        for (int k = 0; k < 4 && !failed; ++k) {
+            const int d = (2*k+1)*depth/8;
+            const int y = bottom ? height-1-d : d;
+            const int a = pixel(x-dx,y), b = pixel(x+dx,y);
+            low = (std::min)(low,a-b);
+            high = (std::max)(high,a-b);
+            if (std::abs(a-b) < 12 || (std::max)(a,b) < black+12) continue;
+            const int next = bottom ? y-dy : y+dy;
+            const int c = pixel(x-dx,next), e = pixel(x+dx,next);
+            const int contrast = a>b ? (std::min)(a,c)-(std::max)(b,e) :
+                                       (std::min)(b,e)-(std::max)(a,c);
+            if (contrast < 12) continue;
+            hits |= 1u << k;
+            strong |= contrast >= 48;
+            shaded |= (std::max)({a,b,c,e}) <= black+MaxMatteElevation;
+        }
+        if (!hits || high-low < 12) continue;
+        // Block noise can supply weak edges throughout an uneven matte.
+        // Require a locally repeatable high contrast on each flank too.
+        if (lane < lanes/4) { ++left; strongLeft |= strong; }
+        else if (lane >= 3*lanes/4) { ++right; strongRight |= strong; }
+        else ++middle;
+        dim += shaded;
+        bands |= hits;
+    }
+    // Bright lettering alone cannot prove the presence of dim picture.
+    if (failed || !strongRight || right < 2 || dim < 4 || left+middle+right < 12)
+        return 0;
+    const unsigned rest = bands & (bands-1);
+    if (!(rest & (rest-1))) return 0;
+    return 7*depth/8 + dy + 1;
+}
 // Aligned text and thumbnail edges can win separate scan lanes even on a
 // black background. Check the nominated seam across its full width. A weak
 // seam crossed by several widely separated current objects is not a matte.
@@ -210,16 +263,19 @@ int CrossingPictureRowDepth(int width,int height,bool bottom,const Edge& edge,
     // The outer sample is inside any retained crop at least this deep.
     return edge.depth-outerOffset+1;
 }
-// Sparse objects may invalidate a nominated line without identifying movie
-// pixels in an established matte. Test the exact retained seam independently.
-// A tall, locally solid object must cross it, and several distant objects must
-// occupy the opposing excluded strip. A caption confined to one bar cannot
-// supply both observations. An incomplete scan supplies neither.
+// Test the exact retained matte independently. If distributed picture is
+// absent, the sparse-object route still needs a tall crossing and several
+// distant objects in the opposite strip. Incomplete scans supply neither.
 template<class Read>
 int RetainedRowCrossing(int width,int height,bool bottom,const Edge& edge,int oppositeDepth,
     int black,Read& pixel,const bool& failed) {
+    if (failed || oppositeDepth<32) return 0;
+    // An overlay can obscure or cross the old seam while leaving visible
+    // picture within the exact excluded strip. Test that independently.
+    const int detail=DistributedRowDetail(width,height,bottom,edge.depth,black,pixel,failed);
+    if (failed || detail) return detail;
     const int witness=CrossingPictureRowDepth(width,height,bottom,edge,black,pixel,failed);
-    if (!witness || oppositeDepth<32) return 0;
+    if (!witness) return 0;
     constexpr int lanes=96;
     const int reach=(std::max)(4,height/75);
     if (edge.depth<=reach || edge.depth+reach>=height) return 0;
@@ -587,7 +643,7 @@ Result Measure(int width,int height,int nominalBlack,Read read,Allow allow,
     // Challenge matte-like panels with picture still visible at the raster sides.
     // Central captions may contaminate strips; distributed exterior picture at
     // the far sides contradicts crop regardless of history or ratio support.
-    bool suspectExterior[2]{};
+    bool suspectExterior[2]{}, varyingRows[2]{};
     bool exteriorConflict=false;
     bool distributedPicture[4]{};
     for(int axis=0;axis<2&&!failed;++axis)if(accepted[axis]){
@@ -680,6 +736,7 @@ Result Measure(int width,int height,int nominalBlack,Read read,Allow allow,
             if (axis == 1) {
                 int depth=varyingLanes >= 3 ?
                     DimPictureRowDepth(width,height,k!=0,edge.depth,nominalBlack,pixel,failed) : 0;
+                varyingRows[k] = varyingLanes != 0;
                 out.pictureRowDepth[k]=depth;
                 if (!depth && CrossingPictureRowDepth(width,height,k!=0,edge,nominalBlack,pixel,failed))
                     out.crossedSeamDepth[k]=edge.depth;
@@ -837,6 +894,24 @@ Result Measure(int width,int height,int nominalBlack,Read read,Allow allow,
         insetBoundaryCrossed = true;
     }
 
+    // Challenge only a surviving pair. Earlier inset checks may already
+    // have requested a separate perimeter measurement, including thin
+    // padding. Texture here is only negative evidence for this crop.
+    if (accepted[1] && !failed) {
+        for (int k = 0; k < 2 && !failed; ++k) {
+            if (!varyingRows[k]) continue;
+            const int depth=DistributedRowDetail(width,height,k!=0,out.edges[1+2*k].depth,
+                nominalBlack,pixel,failed);
+            if (!depth) continue;
+            out.pictureRowDepth[k]=depth;
+            out.onlyPictureRowConflict=true;
+            out.exteriorPictureConflict[1]=exteriorConflict=true;
+            accepted[1]=false;
+            out.acceptedPairAttempt[1]=0;
+            out.opposingMatteQualified[1]=false;
+            break;
+        }
+    }
     out.fullScore=*std::min_element(fullSupport.begin(),fullSupport.end());
     if (!failed && !accepted[0] && !accepted[1]) {
         int supportedEdges = 0;
