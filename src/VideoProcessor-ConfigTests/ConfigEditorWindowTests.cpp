@@ -8901,16 +8901,82 @@ void testNativeDisplayPolicyRoundTrip()
     file.close();
     ConfigEditorWindow window(path, 0, true);
     const char* nativeKey = "config.output_display.mode_policy.native";
+    ConfigEditorWindow fresh(dir.filePath("fresh.cfg"), 0, true);
+    require(requireControl<QAbstractButton>(fresh, nativeKey)->isChecked() &&
+        requireControl<QComboBox>(fresh, "config.output_display.fullscreen_presentation")
+            ->currentData() == "prefer_independent", "New displays must default to Automatic and Prefer Independent Flip");
     auto* nativeMode = requireControl<QAbstractButton>(window, nativeKey);
-    require(!nativeMode->isChecked(), "An existing auto profile was changed");
+    auto* advanced = requireControl<QAbstractButton>(window, "config.output_display.mode_policy.advanced");
+    auto* policy = requireControl<QComboBox>(window, "config.output_display.mode_policy");
+    auto* modes = requireControl<QListWidget>(window, "config.output_display.allowed_modes");
+    auto* flip = requireControl<QComboBox>(window, "config.output_display.fullscreen_presentation");
+    auto* every = requireControl<QCheckBox>(window, "config.general.present_every_vsync");
+    window.selectPage(22);
+    window.show();
+    QCoreApplication::processEvents();
+    require(advanced->isChecked() && policy->currentData() == "auto" && policy->isVisible() &&
+        !modes->isVisible(), "Legacy auto must keep desktop resolution under Advanced");
+    policy->setCurrentIndex(policy->findData("advanced"));
+    require(modes->isVisible() && modes->count() == 1, "Custom mode list was lost");
+    flip->setCurrentIndex(flip->findData("windows_managed"));
+    every->setChecked(true);
+    nativeMode->setChecked(true);
+    require(nativeMode->text() == "Automatic" && !policy->isVisible() && !modes->isVisible() &&
+        !flip->isVisible() && !every->isVisible(), "Automatic must hide advanced display controls");
+    advanced->setChecked(true);
+    require(policy->currentData() == "native" && flip->isVisible() && every->isVisible() &&
+        !modes->isVisible(), "Opening Advanced changed native resolution");
+    require(flip->currentData() == "windows_managed" && every->isChecked(),
+        "Automatic changed presentation preferences");
     nativeMode->setChecked(true);
     save(window);
     ConfigEditorWindow reopened(path, 0, true);
-    require(requireControl<QAbstractButton>(reopened, nativeKey)->isChecked(), "Native mode did not persist");
+    require(requireControl<QAbstractButton>(reopened, nativeKey)->isChecked(),
+        "Presentation preferences changed the reopened resolution mode");
+    requireControl<QAbstractButton>(reopened, "config.output_display.mode_policy.advanced")->setChecked(true);
+    require(requireControl<QComboBox>(reopened, "config.output_display.fullscreen_presentation")
+            ->currentData() == "windows_managed" &&
+        requireControl<QCheckBox>(reopened, "config.general.present_every_vsync")->isChecked() &&
+        requireControl<QComboBox>(reopened, "config.output_display.mode_policy")->currentData() == "native",
+        "Reopening Advanced lost the stored resolution or presentation preferences");
     require(file.open(QIODevice::ReadOnly), "Cannot read native display result");
     const auto saved = file.readAll();
     require(saved.contains("mode_policy: native") && saved.contains("monitor: EPSON PJ") &&
         saved.contains("allowed_modes: 2560x1440p75"), "Native mode changed other display settings");
+}
+
+void testDisplayProfileDefaultsAndInheritance()
+{
+    QTemporaryDir dir;
+    const QString path = dir.filePath("VideoProcessor.cfg");
+    QFile file(path);
+    require(file.open(QIODevice::WriteOnly), "Cannot write legacy Display fixture");
+    file.write("[general]\nrenderer: VP Renderer\nfullscreen_monitor_name: EPSON PJ\n");
+    file.close();
+    ConfigEditorWindow window(path, 0, true);
+    auto* list = requireControl<QListWidget>(window, "config.output_display.profiles");
+    auto* policy = requireControl<QComboBox>(window, "config.output_display.mode_policy");
+    auto* flip = requireControl<QComboBox>(window, "config.output_display.fullscreen_presentation");
+    auto* automatic = requireControl<QAbstractButton>(window, "config.output_display.mode_policy.native");
+    require(list->count() == 1 && !automatic->isChecked() && policy->currentData() == "auto",
+        "Existing settings without a Display profile must keep desktop resolution");
+    flip->setCurrentIndex(flip->findData("windows_managed"));
+    requireControl<QPushButton>(window, "config.output_display.add_profile")->click();
+    require(list->count() == 2 && automatic->isChecked() && policy->currentData() == "native" &&
+        flip->currentData() == "prefer_independent", "A new Display profile inherited legacy policies");
+    save(window);
+    ConfigEditorWindow reopened(path, 0, true);
+    list = requireControl<QListWidget>(reopened, "config.output_display.profiles");
+    policy = requireControl<QComboBox>(reopened, "config.output_display.mode_policy");
+    flip = requireControl<QComboBox>(reopened, "config.output_display.fullscreen_presentation");
+    list->setCurrentRow(0);
+    require(policy->currentData() == "auto" && flip->currentData() == "windows_managed" &&
+        requireControl<QComboBox>(reopened, "config.output_display.monitor")->currentData() == "EPSON PJ",
+        "Adding a profile changed the original resolution, monitor or flip preference");
+    list->setCurrentRow(1);
+    require(policy->currentData() == "native" && flip->currentData() == "prefer_independent" &&
+        requireControl<QComboBox>(reopened, "config.output_display.monitor")->currentData() == "EPSON PJ",
+        "The new profile lost its defaults or inherited monitor");
 }
 
 void testQueueDepthLegacyFallback()
@@ -9603,6 +9669,7 @@ int main(int argc, char** argv)
 		testGeneralInputApplyPreservesBackendOverrides);
     failures += run("DirectShow-only input persists and General can be cleared", testDirectShowOnlyInputPersistsAndGeneralCanBeCleared);
     failures += run("native display policy round trip", testNativeDisplayPolicyRoundTrip);
+    failures += run("display profile defaults and inheritance", testDisplayProfileDefaultsAndInheritance);
     failures += run("display refresh presentation defaults and round trip", testDisplayRefreshPresentationDefaultAndRoundTrip);
     failures += run("Rendering profiles show individual State rules", testRenderingProfileRulesShownOnEachProfile);
     failures += run("Variable picker", testVariablePicker);
