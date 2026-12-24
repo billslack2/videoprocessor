@@ -451,12 +451,13 @@ public:
             SubtitleLocalGlyphRepairs repairs;
             const bool softCandidate=soft && (IsolatedCurrentBackingNoise(source,result.text,*result.ink,x,y,samples,1114) ||
                 ConnectedCurrentGlyphFringe(source,result.text,*result.ink,x,y,samples,1114));
-            if(!softCandidate)repairs.dashInk=CurrentInfixDashInk(source,result.text,*result.ink,x,y,samples,3162);
+            const SubtitleBoxRect picture{0,result.pictureTop,source.width,result.pictureBottom};
+            if(!softCandidate)repairs.dashInk=CurrentInfixDashInk(source,result.text,*result.ink,x,y,samples,3162,picture);
             if(repairs.dashInk || softCandidate) {
                 auto current=result.text;current.detected=true;
                 const auto proof=ProveCurrentSubtitleGlyphBacking(source,current,
                     repairs.dashInk?repairs.dashInk.get():result.ink.get(),64000-samples,false,
-                    {0,result.pictureTop,source.width,result.pictureBottom},&repairs);
+                    picture,&repairs);
                 if(proof.accepted) {
                     const bool dash=bool(repairs.dashInk);
                     if(dash)result.ink=std::move(repairs.dashInk);

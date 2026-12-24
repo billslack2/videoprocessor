@@ -153,6 +153,101 @@ TEST_CLASS(SubtitleCutPasteTests) {
             }
         }
     }
+    TEST_METHOD(CrossingLineKeepsLetterboxHyphenOnFullAndInterveningSources) {
+        constexpr int mark=979+16*54;
+        for(int bottom:{1852,1868}) { // dash entirely below the picture, then straddling its edge
+            TerminalCrossingFixture f;
+            f.Fill(1200,1630,2700,1790,12);
+            f.Fill(mark-2,1820,mark+43,1929,12);
+            f.Fill(mark+4,1866,mark+28,1876,568);
+            f.Fill(0,300,940,1610,200);
+            SubtitleMeasurementSampler sampler;
+            SubtitleBoxPresentation tracker;
+            SubtitleCutPastePresentation cutter;
+            SubtitleLayoutAnchor anchor;
+            SubtitleBoxRect destination;
+            for(int i=0;i<6;++i) {
+                auto key=f.Key(201+i);
+                key.identity.captureTimestamp=(201+i)*166833;
+                key.sharedPicture.identity=key.identity;
+                key.sharedPicture.bounds.bottom=bottom;
+                key.analysisStride=2;key.cadenceSkipped=i%2!=0;
+                f.Fill(100,400,620,780,201+i);
+                auto o=sampler.Measure(f.Source(),key,{},60000./1001.);
+                Assert::IsTrue(o.text.detected && o.ink && o.ink->Get((mark+8)/4,1868/4,true));
+                Assert::IsTrue(SameAnalysisFrameIdentity(key.identity,o.identity));
+                Assert::AreEqual(bottom,o.pictureBottom);
+                Assert::IsTrue(o.text.capturePanel.bottom<1876);
+                if(!i) {
+                    Assert::AreEqual("current-infix-dash-backing",o.glyphLocalProofReason);
+                    SubtitleBoxDetector detector;
+                    detector.SetScriptHint(key.scriptHint);detector.SetNearBarDistance(key.nearBarDistance);
+                    auto before=SubtitleBoxLookahead::Measure(detector,f.Source(),{},key.identity,false,{},
+                        key.policyGeneration,key.continuityGeneration,key.sharedPicture);
+                    Assert::IsFalse(before.text.detected);
+                    Assert::IsTrue(CurrentExtractionFixture::SameRect(o.text.capturePanel,before.text.capturePanel));
+                    Assert::AreEqual(before.barEvidence.bottom,o.barEvidence.bottom);
+                    const auto rejects=[&](SubtitleBoxResult text,SubtitleBoxRect picture) {
+                        size_t samples=0;
+                        Assert::IsFalse(bool(CurrentInfixDashInk(f.Source(),text,*before.ink,
+                            before.glyphLocalMismatchX,before.glyphLocalMismatchY,samples,3162,picture)));
+                    };
+                    const SubtitleBoxRect picture{0,276,3840,bottom};
+                    rejects(before.text,{});
+                    auto detached=before.text;detached.lineCapturePanels[0].bottom=bottom-1;
+                    rejects(detached,picture);
+                    auto narrow=before.text;narrow.lineCapturePanels[0].right=mark+12;
+                    rejects(narrow,picture);
+                    auto clipped=before.text;clipped.anchor.bottom=bottom;
+                    rejects(clipped,picture);
+                    size_t exhausted=3162;
+                    Assert::IsFalse(bool(CurrentInfixDashInk(f.Source(),before.text,*before.ink,
+                        before.glyphLocalMismatchX,before.glyphLocalMismatchY,exhausted,3162,picture)));
+                    Assert::AreEqual(size_t(3162),exhausted);
+                    // A stale nomination cannot authorize a removed or recolored mark.
+                    f.Fill(mark+4,1866,mark+28,1876,12);
+                    rejects(before.text,picture);
+                    f.Fill(mark+4,1866,mark+28,1876,568);
+                    f.SetUV(mark+14,1871,670,450);
+                    rejects(before.text,picture);
+                    f.SetUV(mark+14,1871,512,512);
+                    f.SetY(mark+14,1871,12); // unseen hole between coarse grid samples
+                    rejects(before.text,picture);
+                    f.SetY(mark+14,1871,568);
+                }
+                auto preview=SubtitleBoxLookahead::Resolve(&o,1,11,21);
+                auto text=tracker.Consume(preview,250,1001./60.);
+                auto g=CurrentExtractionFixture::Compose(cutter,anchor,text,preview);
+                Assert::IsTrue(g.valid && g.content.top<=1824 && g.content.bottom>=1924);
+                Assert::IsTrue(g.destination.bottom<=bottom-10);
+                if(i)Assert::IsTrue(CurrentExtractionFixture::SameRect(destination,g.destination));
+                destination=g.destination;
+            }
+        }
+    }
+    TEST_METHOD(TopLetterboxHyphenStaysBoundToItsCrossingLine) {
+        constexpr int mark=979+16*54;
+        TerminalCrossingFixture f;
+        f.Fill(1200,1630,2700,1790,12);
+        f.Fill(mark-2,1820,mark+43,1929,12);
+        f.Fill(mark+4,1866,mark+28,1876,568);
+        // Mirror the current luma plane. This fixture's chroma is neutral.
+        constexpr int width=TerminalCrossingFixture::Width,height=TerminalCrossingFixture::Height;
+        for(int y=0;y<height/2;++y)
+            std::swap_ranges(f.words.begin()+y*width,f.words.begin()+(y+1)*width,
+                f.words.begin()+(height-1-y)*width);
+        for(int top:{height-1852,height-1868}) {
+            SubtitleMeasurementSampler sampler;
+            auto key=f.Key(390);
+            key.sharedPicture.bounds.top=top;
+            auto o=sampler.Measure(f.Source(),key,{},24.);
+            Assert::IsTrue(o.text.detected && o.ink && o.ink->Get((mark+8)/4,(height-1872)/4,true));
+            Assert::AreEqual("current-infix-dash-backing",o.glyphLocalProofReason);
+            Assert::AreEqual(top,o.pictureTop);
+            Assert::IsTrue(o.text.capturePanel.top>height-1876);
+            Assert::IsTrue(SameAnalysisFrameIdentity(key.identity,o.identity));
+        }
+    }
     TEST_METHOD(TwoRowContractionKeepsAnchoredLayoutOverFourSourcesAndTenOutputs) {
         // Match the Federation incident's four source packets and 3:2 repeats.
         // The real detector provides each source's glyphs. Only its one-cell

@@ -183,7 +183,8 @@ inline SubtitleLocalGlyphProof ProveLocalSubtitleGlyphBacking(
 // terminal-dash grouping rule. Name only the complete raw component from this
 // source. A failed enclosure, missing neighbor or a second mark stays unknown.
 inline std::shared_ptr<const SubtitleInkSnapshot> CurrentInfixDashInk(
-    const AnalysisLumaSource& source,const SubtitleBoxResult& text,const SubtitleInkSnapshot& ink,int px,int py,size_t& samplesUsed,size_t sampleBudget)
+    const AnalysisLumaSource& source,const SubtitleBoxResult& text,const SubtitleInkSnapshot& ink,int px,int py,size_t& samplesUsed,size_t sampleBudget,
+    const SubtitleBoxRect& picture={})
 {
     const int step=ink.step;
     if(step<1 || step>8 || ink.sourceRows.size()!=size_t(ink.height) ||
@@ -216,7 +217,23 @@ inline std::shared_ptr<const SubtitleInkSnapshot> CurrentInfixDashInk(
         if(line>=0)return {};
         line=i;
     }
-    if(line<0 || !contains(text.capturePanel,ring))return {};
+    if(line<0)return {};
+    if(!contains(text.capturePanel,ring)) {
+        // A crossing line's measured panel stops at the picture edge. A
+        // hyphen extending into the adjoining letterbox must stay inside
+        // the current anchor and between that same panel's side edges.
+        // Its entire picture-side collar must remain in the measured
+        // interior. Neither the panel nor cleanup authority grows.
+        const auto& panel=text.lineCapturePanels[line];
+        const auto& a=text.anchor;
+        if(!picture.Valid() || picture.top<0 || picture.bottom>source.height ||
+            !panel.Valid() || !contains(a,ring) || ring.left<panel.left || ring.right>panel.right)return {};
+        const bool bottom=ring.bottom>picture.bottom && a.top<picture.bottom && ring.top>=panel.top &&
+            panel.top<picture.bottom && panel.bottom>=picture.bottom;
+        const bool top=ring.top<picture.top && a.bottom>picture.top && ring.bottom<=panel.bottom &&
+            panel.bottom>picture.top && panel.top<=picture.top;
+        if(!bottom && !top)return {};
+    }
     const auto& box=text.lineBounds[line];
     const int height=box.bottom-box.top;
     if(w*step>height/2 || h*step>height/5 ||
@@ -238,8 +255,8 @@ inline std::shared_ptr<const SubtitleInkSnapshot> CurrentInfixDashInk(
         if(above<2 || below<2)return {};
     }
     // Verify a closed dark collar in native pixels, including positions
-    // skipped by the detector grid. Keep the candidate and its drawing inside
-    // the source's already established card.
+    // skipped by the detector grid. This applies on both sides of
+    // the picture edge.
     const int dark=(std::min)(96,(std::max)(32,ink.blackLimit+12));
     const int rw=ring.right-ring.left,rh=ring.bottom-ring.top;
     if(rw<=0 || rh<=0 || rw>128 || rh>64 || rw*rh>2048 ||
@@ -581,7 +598,7 @@ inline SubtitleLocalGlyphProof ProveCurrentSubtitleGlyphBacking(
                         repairs->connectedFringe=adjacent=true;
                 }
                 if(!adjacent && !repairs->dashInk) {
-                    auto mark=CurrentInfixDashInk(source,text,*ink,ix*step,y,samples,budget);
+                    auto mark=CurrentInfixDashInk(source,text,*ink,ix*step,y,samples,budget,acceptedPicture);
                     if(mark) {
                         repairs->dashInk=std::move(mark);ink=repairs->dashInk.get();
                         // The nomination starts within one grid step of this
