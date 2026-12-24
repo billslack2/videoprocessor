@@ -158,6 +158,7 @@ namespace MainConfigSchema
 		// names remain accepted for configuration-file compatibility.
 		const std::vector<ConfigSchema::KeyRule> queueRules = {
 			ConfigSchema::Any("when"),
+			ConfigSchema::Any("label"),
 			ConfigSchema::Any("shortcut"),
 			ConfigSchema::Any("cycle_shortcut"),
 			ConfigSchema::Integer("queue_size", 1, INT_MAX),
@@ -327,6 +328,7 @@ namespace MainConfigSchema
 		const std::vector<ConfigSchema::KeyRule> lldvRules = {
 			ConfigSchema::Boolean("dolby_vision_tunnel"),
 			ConfigSchema::Any("when"),
+			ConfigSchema::Any("label"),
 			ConfigSchema::Any("shortcut"),
 			ConfigSchema::Any("cycle_shortcut"),
 			ConfigSchema::NumberAtLeast("max_cll", 0.0),

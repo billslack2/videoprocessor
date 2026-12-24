@@ -217,7 +217,38 @@ static void CheckObjectsCrossingHorizontalBoundary() {
     }
 }
 
+// Bright, straight panel edges surrounded by a dim but detailed picture.
+// The same boundaries without the distributed diagonal marks are genuine
+// raised, uneven mattes. A small isolated mark must not defeat that control.
+static void CheckDarkPanelExteriors() {
+    constexpr int width = 3840, height = 2160;
+    for (int axis : {0,1}) for (int black : {0,64}) {
+        const int band = axis ? 174 : 322;
+        const Prior prior{width,height,axis ? 0 : band,axis ? band : 0,
+            axis ? width : width-band,axis ? height-band : height,true};
+        for (bool picture : {false,true}) {
+            const auto result = Measure(width,height,black,[&](int x,int y,Pixel& p) {
+                const int a = axis ? x : y;
+                const int d = axis ? (std::min)(y,height-1-y) : (std::min)(x,width-1-x);
+                const bool mark = picture ? (3*d+2*a)%463 < 25 :
+                    (a >= 300 && a < 370 && d >= 50 && d < 88);
+                p.luma = d >= band ? black+300 : black+6+(d/11+a/23)%20+(mark?110:0);
+                return true;
+            },[]{return true;},24000,&prior);
+            check(result.complete && !result.budgetExhausted && (picture ?
+                (result.exteriorPictureConflict[axis] && !result.acceptedPairAttempt[axis] &&
+                    result.kind != Kind::Bars) :
+                (result.kind == Kind::Bars && result.left == prior.left && result.right == prior.right &&
+                    result.top == prior.top && result.bottom == prior.bottom)),
+                picture ? "distributed picture outside a panel defeats a remembered crop" :
+                    "uneven raised bars with isolated marks keep their exact boundaries");
+        }
+    }
+}
+
+
 int main(){
+ CheckDarkPanelExteriors();
  CheckIndependentBoundarySpan();
  CheckObjectsCrossingHorizontalBoundary();
  CheckDimPictureOutsideShelf();

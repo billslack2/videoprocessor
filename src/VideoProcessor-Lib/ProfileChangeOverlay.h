@@ -109,6 +109,7 @@ namespace ProfileChangeOverlay
 				});
 			if (normalized == "rec709") word = "Rec709";
 			else if (normalized == "bt2020") word = "BT2020";
+			else if (normalized == "tv") word = "TV";
 			else if (normalized == "vp") word = "VP";
 			else if (normalized == "lldv") word = "LLDV";
 			else if (normalized == "hdr") word = "HDR";
@@ -175,7 +176,7 @@ namespace ProfileChangeOverlay
 		return order;
 	}
 
-	inline std::string StateLabel(const ConfigFile* config,
+	inline std::string ConfiguredLabel(const ConfigFile* config,
 		const std::string& section, const std::string& fallback)
 	{
 		std::string label;
@@ -202,8 +203,8 @@ namespace ProfileChangeOverlay
 			if (selection == current.end()) continue;
 			if (RendererProfileConfig::IsStateSection(group))
 			{
-				items.push_back({ group, StateLabel(config, group, group.substr(6)),
-					StateLabel(config, group + "." + selection->second, selection->second) });
+				items.push_back({ group, ConfiguredLabel(config, group, group.substr(6)),
+					ConfiguredLabel(config, group + "." + selection->second, selection->second) });
 				continue;
 			}
 			Item item{ group, GroupLabel(group), ProfileLabel(selection->second) };
@@ -220,6 +221,12 @@ namespace ProfileChangeOverlay
 					item.value = "Off";
 					item.indicator = Item::Indicator::Off;
 				}
+			}
+			else if (const auto* definition = config ? ProfileGroups::ForGroup(group) : nullptr)
+			{
+				// Keep IDs for change detection. Explicit labels bypass ID formatting.
+				const auto section = ProfileSectionIdentity::Resolve(*config, definition->section, selection->second);
+				item.value = ConfiguredLabel(config, section, item.value);
 			}
 			if (group == "viewport" && !visibleScreenName.empty())
 				item.value = visibleScreenName;

@@ -587,6 +587,7 @@ Result Measure(int width,int height,int nominalBlack,Read read,Allow allow,
     // Challenge matte-like panels with picture still visible at the raster sides.
     // Central captions may contaminate strips; distributed exterior picture at
     // the far sides contradicts crop regardless of history or ratio support.
+    bool suspectExterior[2]{};
     bool exteriorConflict=false;
     bool distributedPicture[4]{};
     for(int axis=0;axis<2&&!failed;++axis)if(accepted[axis]){
@@ -651,6 +652,7 @@ Result Measure(int width,int height,int nominalBlack,Read read,Allow allow,
                 if(level>nominalBlack+MaxMatteElevation)++bright;
                 if(uv[6]<=32 && y[6]-y[2]<=24)++quiet;
             }
+            if (varyingLanes >= 2) suspectExterior[axis] = true;
             const bool structuredRaised=raisedDetail>=3 && slopingLanes>=6;
             out.tintedBand[axis+2*k] = bandColor.Supported(7);
             if constexpr (PixelReader<Read>::hasChroma) {
@@ -792,6 +794,49 @@ Result Measure(int width,int height,int nominalBlack,Read read,Allow allow,
             break;
         }
     }
+    // A bright panel over a dim scene can pass the sparse matte grid. Verify
+    // that bright details persist in adjacent native samples at several
+    // depths and across both excluded strips. A single logo, a raised black
+    // level or a flat ramp across a strip is not sufficient.
+    for (int axis = 0; axis < 2 && !failed; ++axis) {
+        if (!accepted[axis] || !suspectExterior[axis]) continue;
+        const int across = axis ? width : height, extent = axis ? height : width;
+        const auto detailed = [&](int side) {
+            const int depth = out.edges[side].depth;
+            if (depth < 32 || across < 320) return false;
+            unsigned regions = 0, depths = 0;
+            int lanes = 0;
+            for (int i = 0; i < 32 && !failed; ++i) {
+                const int a = (2*i+1)*across/64;
+                int low = 1024, high = 0, peak = 0;
+                for (int j = 0; j < 8 && !failed; ++j) {
+                    const int d = (2*j+1)*depth/16;
+                    const int at = side >= 2 ? extent-1-d : d;
+                    const int y = pixel(axis ? a : at, axis ? at : a);
+                    low = (std::min)(low,y);
+                    if (y < nominalBlack+64 || y <= high) continue;
+                    const int next = pixel(axis ? a+4 : at, axis ? at : a+4);
+                    const int level = (std::min)(y,next);
+                    if (level > high) { high = level; peak = j; }
+                }
+                if (high < nominalBlack+64 || high-low < 48) continue;
+                regions |= 1u << (i/4);
+                depths |= 1u << (peak/2);
+                if (++lanes >= 5 && (depths & (depths-1))) {
+                    const unsigned rest = regions & (regions-1);
+                    if (rest & (rest-1)) return true;
+                }
+            }
+            return false;
+        };
+        if (!detailed(axis) || !detailed(axis+2)) continue;
+        accepted[axis] = false;
+        out.acceptedPairAttempt[axis] = 0;
+        out.opposingMatteQualified[axis] = false;
+        out.exteriorPictureConflict[axis] = exteriorConflict = true;
+        insetBoundaryCrossed = true;
+    }
+
     out.fullScore=*std::min_element(fullSupport.begin(),fullSupport.end());
     if (!failed && !accepted[0] && !accepted[1]) {
         int supportedEdges = 0;

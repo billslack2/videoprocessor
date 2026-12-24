@@ -43,6 +43,8 @@ public:
 	std::vector<std::string> GetSectionNames() const;
 
 	static std::string NormalizeName(const std::string& value);
+	static std::string EncodeLabel(const std::string& text);
+	static std::string DecodeLabel(const std::string& text);
 	static std::string Trim(const std::string& value);
 	static bool TryParseIndexedKey(
 		const std::string& key,

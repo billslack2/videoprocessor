@@ -131,28 +131,22 @@ bool StatsOverlayWindow::RenderBgra(
 }
 
 
-namespace
+CStringW StatsData::ProfileText(const std::string& text)
 {
-	CStringW ProfileOverlayText(const std::string& text, bool stateLabel)
+	const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+		text.c_str(), -1, nullptr, 0);
+	if (size > 0)
 	{
-		if (stateLabel)
-		{
-			const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-				text.c_str(), -1, nullptr, 0);
-			if (size > 0)
-			{
-				CStringW wide;
-				wchar_t* buffer = wide.GetBuffer(size);
-				const bool decoded = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-					text.c_str(), -1, buffer, size) == size;
-				wide.ReleaseBuffer(decoded ? size - 1 : 0);
-				if (decoded)
-					return wide;
-			}
-		}
-		// Built-in captions and legacy non-UTF-8 config labels use the ACP.
-		return CStringW(text.c_str());
+		CStringW wide;
+		wchar_t* buffer = wide.GetBuffer(size);
+		const bool decoded = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+			text.c_str(), -1, buffer, size) == size;
+		wide.ReleaseBuffer(decoded ? size - 1 : 0);
+		if (decoded)
+			return wide;
 	}
+	// Legacy non-UTF-8 config labels use the Windows code page.
+	return CStringW(text.c_str());
 }
 
 bool StatsOverlayWindow::RenderProfileChangesBgra(
@@ -197,9 +191,8 @@ bool StatsOverlayWindow::RenderProfileChangesBgra(
 	columns.reserve(items.size());
 	for (const auto& item : items)
 	{
-		const bool stateLabel = RendererProfileConfig::IsStateSection(item.group);
-		const CStringW label = ProfileOverlayText(item.label, stateLabel);
-		const CStringW value = ProfileOverlayText(item.value, stateLabel);
+		const CStringW label = StatsData::ProfileText(item.label);
+		const CStringW value = StatsData::ProfileText(item.value);
 		SIZE labelSize{};
 		SIZE valueSize{};
 		HGDIOBJ oldFont = SelectObject(memory, labelFont);

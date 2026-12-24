@@ -245,6 +245,7 @@ struct StatsData : OsdCounters
 	CString displayRefreshRateStatus; // warming, quarantined, or unavailable
 	CString eotf;              // e.g., "PQ"
 	CString colorspace;        // e.g., "BT.2020"
+	static CStringW ProfileText(const std::string& text);
 	static CString DtmDisplayName(CString identifier, CString label);
 	CString dtmProfile;        // active Rendering / DTM profile, e.g., "Rich"
 	CString hdr10;             // static metadata of the rendered frame, or "DV | M min-max"

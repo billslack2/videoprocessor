@@ -368,7 +368,8 @@ bool ConfigFile::Load(const std::string& filename, ReadPolicy policy)
 		}
 
 		const std::string key = NormalizeName(line.substr(0, separatorPos));
-		const std::string value = Trim(line.substr(separatorPos + 1));
+		std::string value = Trim(line.substr(separatorPos + 1));
+		if (key == "label") value = DecodeLabel(value);
 		if (currentSection.empty())
 		{
 			m_warnings.push_back("Line " + std::to_string(lineNumber) + ": key outside a section");
@@ -525,6 +526,33 @@ const std::map<std::string, std::string>* ConfigFile::GetSectionValues(const std
 	return &sectionIt->second;
 }
 
+
+// Only escape labels that could be read as a comment or section delimiter.
+// Leave existing unmarked text, including literal backslashes, untouched.
+std::string ConfigFile::EncodeLabel(const std::string& text)
+{
+	if (text.find_first_of("#;]") == std::string::npos && text.rfind("@label:", 0) != 0)
+		return text;
+	std::string encoded = "@label:";
+	for (const char c : text)
+	{
+		if (c == '\\' || c == '#' || c == ';' || c == ']') encoded += '\\';
+		encoded += c;
+	}
+	return encoded + "@";
+}
+
+std::string ConfigFile::DecodeLabel(const std::string& text)
+{
+	if (text.size() < 8 || text.rfind("@label:", 0) != 0 || text.back() != '@') return text;
+	std::string decoded;
+	for (size_t i = 7; i + 1 < text.size(); ++i)
+	{
+		if (text[i] == '\\' && ++i + 1 >= text.size()) return text;
+		decoded += text[i];
+	}
+	return EncodeLabel(decoded) == text ? decoded : text;
+}
 
 std::vector<std::string> ConfigFile::GetSectionNames() const
 {

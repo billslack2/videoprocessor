@@ -12701,11 +12701,6 @@ CVideoProcessorDlg::GetProfileOverlaySelections(
 						RendererProfileConfig::Selection() : typed->second);
 				continue;
 			}
-			const auto profile = profileModel.profiles.find(
-				selection.first + "." + selection.second);
-			if (profile != profileModel.profiles.end() &&
-				!ConfigFile::Trim(profile->second.label).empty())
-				selection.second = ConfigFile::Trim(profile->second.label);
 		}
 	}
 	return selections;
@@ -17644,8 +17639,9 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 			std::string name = RendererProfileConfig::FormatSelection(display->second);
 			std::string label;
 			if (snapshot->configuration)
-				snapshot->configuration->TryGetString("vprenderer." + name, "label", label);
-			stats.dtmProfile = StatsData::DtmDisplayName(CString(name.c_str()), CString(label.c_str()));
+				snapshot->configuration->TryGetString(ProfileSectionIdentity::Resolve(
+					*snapshot->configuration, "vprenderer", name), "label", label);
+			stats.dtmProfile = StatsData::DtmDisplayName(CString(name.c_str()), StatsData::ProfileText(label));
 		}
 	}
 
