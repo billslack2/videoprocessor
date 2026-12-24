@@ -3306,6 +3306,48 @@ void testLldvStandardProfiles()
     require(reopenedList->count() == 1, "Cannot remove an LLDV profile");
     save(reopened);
 }
+void testProfileLabelsSurviveRenameAndReopen()
+{
+    QTemporaryDir directory;
+    const QString path = directory.filePath("VideoProcessor.cfg");
+    QFile file(path);
+    require(file.open(QIODevice::WriteOnly), "Cannot write profile name fixture");
+    file.write("[general]\nrenderer: VP Renderer\n"
+        "[vprenderer.Standard]\n"
+        "[vprenderer.motion.profile_1]\nlabel: Default\nsmooth_motion: auto\n"
+        "[vprenderer.motion.profile_off]\nlabel: Smooth Motion Off\nsmooth_motion: off\n"
+        "[vprenderer.scaling.TV]\nupscaler: bicubic\n");
+    file.close();
+    const QString renderLabel = QStringLiteral("\u2605 #1 [4K] ; film_A / 2.35:1]");
+    const auto selectOff = [](ConfigEditorWindow& editor) {
+        auto* list = requireControl<QListWidget>(editor, "config.vprenderer.motion.profiles");
+        require(list->count() == 2, "Unexpected motion list");
+        list->setCurrentRow(1);
+    };
+    const auto rename = [](ConfigEditorWindow& editor, const QString& field, const QString& label) {
+        auto* name = requireControl<QLineEdit>(editor, field);
+        name->setText(label);
+        QMetaObject::invokeMethod(name, "editingFinished", Qt::DirectConnection);
+        require(name->text() == label, "Profile editor changed the typed name");
+    };
+    ConfigEditorWindow window(path, 0, true);
+    selectOff(window);
+    rename(window, "config.vprenderer.motion.name", "Off");
+    rename(window, "config.vprenderer.name", renderLabel);
+    rename(window, "config.vprenderer.scaling.name", "24p TV");
+    save(window);
+    const auto bytes = readBytes(path);
+    require(bytes.contains("[vprenderer.motion.profile_off]") && bytes.contains("label: Off") &&
+        bytes.contains("label: Default") && bytes.contains("smooth_motion: off") &&
+        bytes.contains("smooth_motion: auto"), "Motion rename modified its selection ID or mode");
+    ConfigEditorWindow reopened(path, 0, true);
+    selectOff(reopened);
+    require(requireControl<QLineEdit>(reopened, "config.vprenderer.motion.name")->text() == "Off" &&
+        requireControl<QLineEdit>(reopened, "config.vprenderer.name")->text() == renderLabel &&
+        requireControl<QLineEdit>(reopened, "config.vprenderer.scaling.name")->text() == "24p TV",
+        "Profile name lost on Apply and reopen");
+}
+
 void testProfileLifecycleThroughWidgets()
 {
     QTemporaryDir directory;
@@ -9629,6 +9671,7 @@ int main(int argc, char** argv)
         testOptionalSectionsAreCreatedWhenEdited);
     failures += run("DV mode selector preserves LLDV settings", testDvModeSelectorPreservesLldvSettings);
     failures += run("LLDV standard profiles", testLldvStandardProfiles);
+    failures += run("profile names survive rename and reopen", testProfileLabelsSurviveRenameAndReopen);
     failures += run("profile lifecycle through widgets", testProfileLifecycleThroughWidgets);
     failures += run("unrelated content remains exact", testUnrelatedContentRemainsExact);
     failures += run("scene detection defaults off and hides manual overrides",

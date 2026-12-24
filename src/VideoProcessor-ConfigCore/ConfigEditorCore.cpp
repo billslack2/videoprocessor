@@ -287,7 +287,10 @@ namespace ConfigEditorCore
 	{
 		size_t line = 0, start = 0, end = 0;
         if (Find(section, key, line, start, end))
-            return lines[line].substr(start, end - start);
+        {
+            const auto value = lines[line].substr(start, end - start);
+            return ConfigFile::NormalizeName(key) == "label" ? ConfigFile::DecodeLabel(value) : value;
+        }
         const std::string canonical = ConfigFile::NormalizeName(key);
         const std::string alias = RendererProfileConfig::SettingAlias(section, canonical);
         if (!alias.empty() && Find(section, alias, line, start, end))
@@ -306,8 +309,10 @@ namespace ConfigEditorCore
 	}
 
 	bool ConfigDocument::SetKnown(const std::string& wantedSection,
-		const char* key, const std::string& value)
+		const char* key, const std::string& input)
 	{
+		const std::string value = ConfigFile::NormalizeName(key) == "label" ?
+			ConfigFile::EncodeLabel(input) : input;
 		size_t line = 0, start = 0, end = 0;
 		if (Find(wantedSection, key, line, start, end))
 		{
@@ -355,7 +360,7 @@ namespace ConfigEditorCore
 		// Optional sections are legitimately absent from minimal and older
 		// configurations; add the section before writing the first edited key.
 		if (!AddSection(wantedSection)) return false;
-		return SetKnown(wantedSection, key, value);
+		return SetKnown(wantedSection, key, input);
 	}
 
 	bool ConfigDocument::RemoveKnown(const std::string& wantedSection,

@@ -2845,8 +2845,8 @@ QString ConfigEditorWindow::value(const QString& section, const QString& key, co
     if (!configurationLoaded_ || !document_) return fallback;
     const std::string result = document_->Get(section.toStdString().c_str(), key.toStdString().c_str());
     if (result.empty()) return fallback;
-    // User-defined state labels are saved as UTF-8 by the State editor.
-    if (key == QStringLiteral("label") && section.startsWith(QStringLiteral("state."), Qt::CaseInsensitive))
+    // Profile labels use UTF-8. Legacy files can still contain local code page bytes.
+    if (key == QStringLiteral("label") && QByteArrayView(result.data(), qsizetype(result.size())).isValidUtf8())
         return QString::fromStdString(result);
     return QString::fromLocal8Bit(result.c_str());
 }
@@ -8800,7 +8800,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                 }
             return settings;
         };
-        // His rename rules: names unique, and encoded in 64 characters or fewer.
+        // A visible label can be different from its section identifier.
         const auto nameInUse = [this, profileName](const QString& name) {
             const QString section = QStringLiteral("vprenderer.") + profileIdentifier(name);
             for (const QString& existing : profileSections(QStringLiteral("vprenderer")))
@@ -8813,16 +8813,20 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         const auto addProfileFrom = [this, refresh, plan = renderingFreezePlan](const QString& name,
             const std::vector<std::pair<QString, QString>>& settings)
         {
-            const QString identifier = profileIdentifier(name);
-            if (identifier.isEmpty() || identifier.size() > 64)
+            const QString root = QStringLiteral("vprenderer");
+            QString identifier = profileIdentifier(name);
+            if (identifier.size() > 64 || RendererProfileConfig::IsRendererChildNamespace(identifier.toLower().toStdString()))
             {
-                QMessageBox::warning(this, QStringLiteral("Profile name"),
-                    QStringLiteral("Profile names must encode to 64 characters or fewer."));
-                return;
+                const auto existing = profileSections(root);
+                int index = 1;
+                do { identifier = QStringLiteral("profile_%1").arg(index++); }
+                while (existing.contains(root + u'.' + identifier, Qt::CaseInsensitive));
             }
-            const std::string section = (QStringLiteral("vprenderer.") + identifier).toStdString();
+            const std::string section = (root + u'.' + identifier).toStdString();
+            const bool needsLabel = displayName(QString::fromStdString(section), root) != name;
             ConfigEditorCore::ConfigDocument candidate = *document_;
             candidate.AddSection(section);
+            if (needsLabel) candidate.SetKnown(section, "label", name.toStdString());
             for (const auto& setting : settings)
                 candidate.SetKnown(section, setting.first.toStdString().c_str(), setting.second.toStdString());
             std::wstring error;
@@ -8836,6 +8840,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                 return;
             }
             document_->AddSection(section);
+            if (needsLabel) document_->SetKnown(section, "label", name.toStdString());
             for (const auto& setting : settings)
                 document_->SetKnown(section, setting.first.toStdString().c_str(), setting.second.toStdString());
             const QString added = QString::fromStdString(section);
@@ -8866,12 +8871,17 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         {
             const QString source = selectedSection();
             if (source.isEmpty() || !document_) return;
+            const QString label = profileName(source);
+            const QString identifier = profileIdentifier(label).left(64);
             const QString path = QFileDialog::getSaveFileName(this, QStringLiteral("Export profile"),
-                profileName(source) + QStringLiteral(".vpprofile"),
+                identifier + QStringLiteral(".vpprofile"),
                 QStringLiteral("VP Tone Mapping profile (*.vpprofile)"));
             if (path.isEmpty()) return;
-            const ToneProfileFile::Profile file{
-                QStringLiteral("vprenderer.") + profileIdentifier(profileName(source)), profileSettings(source) };
+            ToneProfileFile::Profile file{
+                QStringLiteral("vprenderer.") + identifier, profileSettings(source) };
+            if (displayName(file.section, QStringLiteral("vprenderer")) != label)
+                file.settings.emplace_back(QStringLiteral("label"),
+                    QString::fromStdString(ConfigFile::EncodeLabel(label.toStdString())));
             QString error;
             if (!ToneProfileFile::Write(path, file, error))
                 QMessageBox::warning(this, QStringLiteral("Export profile"), error);
@@ -8896,7 +8906,8 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             std::vector<std::pair<QString, QString>> settings;
             for (const auto& setting : file.settings)
             {
-                if (setting.first == QStringLiteral("label") && !setting.second.isEmpty()) name = setting.second;
+                if (setting.first == QStringLiteral("label") && !setting.second.isEmpty())
+                    name = QString::fromStdString(ConfigFile::DecodeLabel(setting.second.toStdString()));
                 if (carried(setting.first)) settings.push_back(setting);
             }
             while (nameInUse(name))
@@ -9004,28 +9015,25 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                 return;
             }
         }
-        QString identifier = profileIdentifier(requested);
-        if (identifier.size() > 64)
-        {
-            name->setText(currentName);
-            QMessageBox::warning(this, QStringLiteral("Profile name"), QStringLiteral("Profile names must encode to 64 characters or fewer."));
-            return;
-        }
-        QString renamed = sectionPrefix + u'.' + identifier;
-        if (renamed == state->section) return;
-        const QStringList existing = profileSections(sectionPrefix);
-        if (existing.contains(renamed, Qt::CaseInsensitive) &&
-            renamed.compare(state->section, Qt::CaseInsensitive) != 0)
-        {
-            QMessageBox::warning(this, QStringLiteral("Profile name"), QStringLiteral("Another profile already uses that name."));
-            name->setText(currentName);
-            return;
-        }
-        const QString old = state->section;
-        if (!document_->RenameSection(old.toStdString(), renamed.toStdString())) return;
-        if (sectionPrefix == QStringLiteral("vprenderer.viewport") ||
-            sectionPrefix == QStringLiteral("vprenderer.zoom") || sectionPrefix == QStringLiteral("vprenderer.subtitles"))
-            document_->SetKnown(renamed.toStdString(), "label", requested.toLocal8Bit().constData());
+        if (requested == currentName) return;
+        // Keep existing label-based IDs and any ID that cannot represent the
+        // requested text losslessly. References and shortcuts still use the ID.
+        const QString identifier = profileIdentifier(requested);
+        const QString candidate = sectionPrefix + u'.' + identifier;
+        const auto id = identifier.toLower().toStdString();
+        const bool reserved = id == "base" ||
+            (sectionPrefix == QStringLiteral("vprenderer") && RendererProfileConfig::IsRendererChildNamespace(id)) ||
+            ((sectionPrefix == QStringLiteral("vprenderer.viewport") || sectionPrefix == QStringLiteral("vprenderer.zoom")) &&
+                RendererProfileConfig::IsReservedViewportIdentifier(id));
+        const bool useLabel = reserved || !configuredLabel.isEmpty() ||
+            !requested.front().isLetter() ||
+            displayName(candidate, sectionPrefix) != requested ||
+            identifier.size() > 64 ||
+            profileSections(sectionPrefix).contains(candidate, Qt::CaseInsensitive);
+        const QString renamed = useLabel ? state->section : candidate;
+        if (renamed != state->section &&
+            !document_->RenameSection(state->section.toStdString(), renamed.toStdString())) return;
+        document_->SetKnown(renamed.toStdString(), "label", requested.toStdString());
         state->section = renamed;
         markDirty();
         refresh(renamed);

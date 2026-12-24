@@ -250,6 +250,34 @@ namespace VideoProcessorTest
                 "previous.video_delay_ms",{"renderer.delay_ready"}));
         }
 
+        TEST_METHOD(ProfileNamesKeepExactLabelsAndSeparateSelectionIds)
+        {
+            CachedConfigTestFile fixture;
+            const std::string name = "#1 [4K] ; film_A / 2.35:1]";
+            std::ofstream(fixture.path) <<
+                "[vprenderer.motion.profile_1]\nlabel: Default\nsmooth_motion: auto\n"
+                "[vprenderer.motion.profile_off]\nlabel: off\nsmooth_motion: off\n"
+                "[vprenderer.scaling.movies]\nlabel: iMovie_24\n"
+                "[vprenderer.scaling.TV]\n"
+                "[vprenderer.standard]\nlabel: " << ConfigFile::EncodeLabel(name) << " ; old comment\n";
+            ConfigFile config;
+            Assert::IsTrue(config.Load(fixture.path));
+            RendererProfileConfig::Model model;
+            std::string error;
+            Assert::IsTrue(RendererProfileConfig::Read(config, model, error));
+            Assert::IsTrue(model.profiles.at("display.standard").label == name);
+            Assert::IsTrue(model.profiles.at("scaling.tv").label.empty());
+            const auto items = ProfileChangeOverlay::CollectAll(
+                {{"motion","profile_off"},{"scaling","tv"},{"display","standard"}}, {}, &config);
+            Assert::AreEqual(size_t(3), items.size());
+            for (const auto& item : items)
+                Assert::IsTrue(item.value == (item.group == "motion" ? "off" :
+                    item.group == "scaling" ? "TV" : name));
+            const auto change = ProfileChangeOverlay::CollectChanges(
+                {{"scaling","tv"}}, {{"scaling","movies"}}, {}, &config);
+            Assert::IsTrue(change.size() == 1 && change.front().value == "iMovie_24");
+        }
+
         TEST_METHOD(StateOverlayUsesConfiguredLabelsAndRetainsGroupIds)
         {
             CachedConfigTestFile fixture;

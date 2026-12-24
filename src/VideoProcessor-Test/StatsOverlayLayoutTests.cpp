@@ -91,6 +91,7 @@ TEST_CLASS(StatsOverlayLayoutTests)
 public:
     TEST_METHOD(DtmProfileUsesLabelOrReadableIdentifier)
     {
+        Assert::IsTrue(StatsData::ProfileText("\xE2\x98\x85 24p TV") == L"\u2605 24p TV");
         Assert::IsTrue(StatsData::DtmDisplayName(L"standard_scope", L"") == L"Standard Scope");
         Assert::IsTrue(StatsData::DtmDisplayName(L"bright_cinema_scope", L" ") == L"Bright Cinema Scope");
         Assert::IsTrue(StatsData::DtmDisplayName(L"test__1", L"") == L"Test_1");

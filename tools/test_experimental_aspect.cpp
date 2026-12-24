@@ -166,6 +166,72 @@ static void CheckDimPictureOutsideShelf() {
     }
 }
 
+// A bright inset panel over dark arena footage. The player controls can
+// black out one strip while detail survives in the other. An old crop
+// must also be challenged when the overlay obscures the original seam.
+static void CheckDimStripBehindPanel() {
+    constexpr int width=3840, height=2160, depth=176;
+    for (int black : {0,64}) for (bool bottom : {false,true}) {
+        for (int style=0; style<8; ++style) {
+            const auto read = [=](int x,int y) {
+                const int d=bottom ? height-1-y : y;
+                if (d>=depth && d<height-184) return black+280;
+                if (d>=depth) return black;
+                const int band=d/44;
+                // Dim edges in disjoint areas. No single sampled row
+                // needs to have identifiable detail across its full width.
+                const bool visible=(band%2) ? x>width/3 : x<2*width/3;
+                const int ink=20*((x+band*19)/(27+band)%2);
+                switch (style) {
+                case 0:
+                    // Scattered highlights accompany the low-contrast texture.
+                    if (visible && (x<width/6 || x>=5*width/6) && band>0)
+                        return black+8+ink*3;
+                    return black+8+(visible ? ink : 0);
+                case 1: return black+40+(x*17+d*23)%11;
+                case 2: return black+10+20*((x/31)%2)+band;
+                case 3: return black+8+(x>width/3 && x<2*width/3 ? ink : 0);
+                case 4: return black+8+(band==1 || band==2 ? ink : 0);
+                case 5: return black+8+(x<width/8 && d>32 && d<125 ? ink : 0);
+                case 6: return black+8+(visible ? ink : 0);
+                default: return black+8+(visible ? (x<width/6 ? ink*3 : ink) : 0);
+                }
+            };
+            auto result=Measure(width,height,black,[&](int x,int y,Pixel& p) {
+                p={read(x,y),512,512};return true;
+            },[]{return true;});
+            bool failed=false;
+            Edge held;held.depth=depth;held.contrast=240;
+            const int conflict=RetainedRowCrossing(width,height,bottom,held,184,black,read,failed);
+            if (style==0) {
+                check(result.complete && result.kind!=Kind::Bars && result.pictureRowDepth[bottom]>0,
+                    "one dim strip with distributed edges disproves an inset panel");
+                check(!failed && conflict>0 && conflict<=depth,
+                    "an old crop cannot discard distributed picture on one side");
+            } else {
+                check(result.complete && result.kind==Kind::Bars &&
+                    result.top==(bottom?184:depth) && result.bottom==height-(bottom?depth:184),
+                    "noise, lateral shading, captions and localized marks keep genuine bars");
+                check(!failed && !conflict,"localized or static detail cannot release a retained crop");
+            }
+        }
+    }
+    // White glyphs spread across both flanks and center are insufficient on
+    // their own. A partial scan must not return evidence for a held crop.
+    bool failed=false;
+    const auto lettering=[](int x,int y) {
+        return 64+700*(((x+17*(y/44))/(23+y/44))%2);
+    };
+    check(!DistributedRowDetail(width,height,false,depth,64,lettering,failed),
+        "bright overlay strokes alone do not establish dim picture");
+    int reads=0;
+    const auto interrupted=[&](int x,int y) {
+        if (++reads>=30) failed=true;
+        return 64+((x+y)%5)*32;
+    };
+    check(!DistributedRowDetail(width,height,false,depth,64,interrupted,failed) && failed,
+        "an incomplete row-detail check has no crop authority");
+}
 static void CheckIndependentBoundarySpan() {
     constexpr int w=3840,h=2160;
     for (int side=0;side<4;++side) for (int black : {0,64}) {
@@ -217,10 +283,42 @@ static void CheckObjectsCrossingHorizontalBoundary() {
     }
 }
 
+// Bright, straight panel edges surrounded by a dim but detailed picture.
+// The same boundaries without the distributed diagonal marks are genuine
+// raised, uneven mattes. A small isolated mark must not defeat that control.
+static void CheckDarkPanelExteriors() {
+    constexpr int width = 3840, height = 2160;
+    for (int axis : {0,1}) for (int black : {0,64}) {
+        const int band = axis ? 174 : 322;
+        const Prior prior{width,height,axis ? 0 : band,axis ? band : 0,
+            axis ? width : width-band,axis ? height-band : height,true};
+        for (bool picture : {false,true}) {
+            const auto result = Measure(width,height,black,[&](int x,int y,Pixel& p) {
+                const int a = axis ? x : y;
+                const int d = axis ? (std::min)(y,height-1-y) : (std::min)(x,width-1-x);
+                const bool mark = picture ? (3*d+2*a)%463 < 25 :
+                    (a >= 300 && a < 370 && d >= 50 && d < 88);
+                p.luma = d >= band ? black+300 : black+6+(d/11+a/23)%20+(mark?110:0);
+                return true;
+            },[]{return true;},24000,&prior);
+            check(result.complete && !result.budgetExhausted && (picture ?
+                (result.exteriorPictureConflict[axis] && !result.acceptedPairAttempt[axis] &&
+                    result.kind != Kind::Bars) :
+                (result.kind == Kind::Bars && result.left == prior.left && result.right == prior.right &&
+                    result.top == prior.top && result.bottom == prior.bottom)),
+                picture ? "distributed picture outside a panel defeats a remembered crop" :
+                    "uneven raised bars with isolated marks keep their exact boundaries");
+        }
+    }
+}
+
+
 int main(){
+ CheckDarkPanelExteriors();
  CheckIndependentBoundarySpan();
  CheckObjectsCrossingHorizontalBoundary();
  CheckDimPictureOutsideShelf();
+ CheckDimStripBehindPanel();
  CheckNearBlackPerimeter();
  CheckDarkPictureEntry();
  CheckInsetGraphicMargins();

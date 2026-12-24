@@ -1751,8 +1751,7 @@ namespace RendererProfileConfig
 				for (const auto& entry : *baselineValues)
 				{
                     if (std::string(spec.name) != "subtitles" && IsLegacySubtitleKey(entry.first)) continue;
-					if ((std::string(spec.name) == "viewport" ||
-						std::string(spec.name) == "zoom" || std::string(spec.name) == "subtitles" || std::string(spec.name) == "motion") && entry.first == "label")
+					if (entry.first == "label")
 					{
 						base.label = entry.second;
 						continue;
@@ -1939,6 +1938,7 @@ namespace RendererProfileConfig
 					profile.settings.erase("fullscreen_presentation");
 				}
 				profile.name = variant;
+				profile.label.clear(); // A label belongs only to its own section.
 				profile.when.clear();
 				profile.whenExpression = {};
 				profile.priority = 0;
@@ -1947,8 +1947,7 @@ namespace RendererProfileConfig
 				for (const auto& entry : *values)
 				{
                     if (std::string(spec.name) != "subtitles" && IsLegacySubtitleKey(entry.first)) continue;
-					if ((std::string(spec.name) == "viewport" ||
-						std::string(spec.name) == "zoom" || std::string(spec.name) == "subtitles" || std::string(spec.name) == "motion") && entry.first == "label")
+					if (entry.first == "label")
 					{
 						profile.label = entry.second;
 						continue;
