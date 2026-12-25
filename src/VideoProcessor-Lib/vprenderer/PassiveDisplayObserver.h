@@ -19,6 +19,7 @@ public:
     DisplayCountersV2 Snapshot(bool reset, PresentationHeadroomV5* headroom = nullptr,
         DisplayCadenceV1* cadence = nullptr) const;
     PassiveDisplayStatistics::DisplayDelay LatestDelay() const;
+    void RequestCutUpdate() const noexcept;
     bool TrySample(PassiveDisplayStatistics::DisplayDelay&, DisplayCountersV1&, int64_t&,
         PassiveDisplayStatistics::PhaseWindow* window=nullptr, const char** failure=nullptr,
         bool firstMotion=false) const;

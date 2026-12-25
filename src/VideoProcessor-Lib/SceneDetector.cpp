@@ -34,10 +34,90 @@ SceneDetector::Difference SceneDetector::Compare(
 	return result;
 }
 
+// Only paired, contiguous outer rows that remain close to limited-range
+// black can explain a jump between histogram bins 0 and 1. Never normalize
+// the picture histogram or use these rows to nominate a cut.
+size_t SceneDetector::QuietBarRows(const Signature& a, const Signature& b)
+{
+	if (!a.limitedMotionSequence || !b.limitedMotionSequence ||
+		a.limitedMotionSequence != b.limitedMotionSequence + 1)
+		return 0;
+	for (size_t row = 0; row < Signature::ROWS / 4; ++row)
+	{
+		for (size_t i = row * Signature::COLUMNS; i < (row + 1) * Signature::COLUMNS; ++i)
+		{
+			for (size_t j : { i, a.luma.size() - 1 - i })
+			{
+				const int x = a.luma[j], y = b.luma[j];
+				if (std::abs(x - 64) > 4 || std::abs(y - 64) > 4 || std::abs(x - y) > 4)
+					return row;
+			}
+		}
+	}
+	return Signature::ROWS / 4;
+}
+
+size_t SceneDetector::MotionCutBarRows(const Signature& current) const
+{
+	const size_t rows = QuietBarRows(current, m_previous);
+	if (!rows)
+		return 0;
+	// A pan can move almost every pixel without changing the distribution.
+	// The two bins straddling black cannot supply this evidence.
+	int histogramChange = 0;
+	for (size_t i = 2; i < current.histogram.size(); ++i)
+		histogramChange += std::abs(int(current.histogram[i]) - int(m_previous.histogram[i]));
+	if (histogramChange * 10 < static_cast<int>(current.luma.size()))
+		return 0;
+
+	// A large central menu can also nominate a cut. Require independent
+	// picture change along each edge just inside the quiet bars.
+	auto changed = [&](size_t start, size_t stride, size_t count) {
+		size_t n = 0;
+		for (size_t i = start; i < start + stride * count; i += stride)
+			if (std::abs(int(current.luma[i]) - int(m_previous.luma[i])) >= 32)
+				++n;
+		return n * 4 >= count;
+	};
+	const size_t w = Signature::COLUMNS, h = Signature::ROWS - 2 * rows;
+	const size_t first = rows * w;
+	return changed(first, 1, w) && changed(first + (h - 1) * w, 1, w) &&
+		changed(first, w, h) && changed(first + w - 1, w, h) ? rows : 0;
+}
+
+bool SceneDetector::SettledExceptForBarNoise(const Signature& current, const Difference& settling) const
+{
+	// Recovery can only use an immediate confirmation outside cooldown.
+	if (!m_pendingBarRows || m_pendingHardCutFrames != 0 || m_framesUntilNextEvent > 1 ||
+		settling.averageLumaDifference > 4 || settling.changedSampleCount > current.luma.size() / 50)
+		return false;
+	const size_t rows = std::min(m_pendingBarRows, QuietBarRows(current, m_pendingHardCut));
+	if (!rows)
+		return false;
+	// Bound every crossing outside the persistent bars, even when opposing
+	// movements cancel in the histogram. Reject continuing picture changes.
+	const size_t edge = rows * Signature::COLUMNS;
+	const size_t end = current.luma.size() - edge;
+	const int pictureSamples = static_cast<int>(end - edge);
+	int crossings = 0, direction = 0, net = 0;
+	for (size_t i = edge; i < end; ++i)
+	{
+		const int x = current.luma[i], y = m_pendingHardCut.luma[i];
+		crossings += x / 64 != y / 64;
+		direction += (x > y) - (x < y);
+		net += x - y;
+	}
+	// A continuing fade can stay within a single bin. Require a balanced
+	// noise pattern with less than half a code of overall brightness drift.
+	return crossings <= pictureSamples / 20 && std::abs(direction) < pictureSamples / 8 &&
+		std::abs(net) * 2 < pictureSamples;
+}
+
 void SceneDetector::Reset(uint64_t generation)
 {
 	m_previous = {};
 	m_pendingHardCut = {};
+	m_pendingBarRows = 0;
 	m_pendingHardCutFrames = 0;
 	m_pendingInitialAverageLumaDifference = 0;
 	m_pendingInitialChangedSampleCount = 0;
@@ -71,6 +151,8 @@ SceneDetectorResult SceneDetector::Analyze(const SceneDetectorInput& input)
 		Reset(input.generation);
 
 	Signature current;
+	if (input.motionCutRecovery && source && source->range == AnalysisLumaRange::Limited)
+		current.limitedMotionSequence = input.sourceSequence;
 	uint64_t totalLuma = 0;
 	size_t darkSampleCount = 0;
 	for (size_t row = 0; row < Signature::ROWS; ++row)
@@ -127,7 +209,8 @@ SceneDetectorResult SceneDetector::Analyze(const SceneDetectorInput& input)
 			const Difference settling = Compare(current, m_pendingHardCut, 24);
 			const bool settled = settling.averageLumaDifference <= 64 &&
 				settling.changedSampleCount <= sampleCount * 50 / 100 &&
-				settling.histogramDistance <= 140 &&
+				(settling.histogramDistance <= 140 ||
+					(!nearBlack && SettledExceptForBarNoise(current, settling))) &&
 				static_cast<uint64_t>(settling.averageLumaDifference) * 100 <=
 					static_cast<uint64_t>(m_pendingInitialAverageLumaDifference) * 80 &&
 				static_cast<uint64_t>(settling.changedSampleCount) * 100 <=
@@ -155,6 +238,10 @@ SceneDetectorResult SceneDetector::Analyze(const SceneDetectorInput& input)
 		result.hardCutCandidate = result.hardCutCandidate || hardSceneCut;
 		if (hardSceneCut && !sceneEvent && !m_pendingHardCutValid)
 		{
+			// Require a strong cut independent of histogram evidence, with
+			// the same quiet bars already present before the cut.
+			m_pendingBarRows = current.limitedMotionSequence && immediate.averageLumaDifference >= 64
+				? MotionCutBarRows(current) : 0;
 			m_pendingHardCut = current;
 			m_pendingHardCutValid = true;
 			m_pendingHardCutFrames = 0;

@@ -780,8 +780,29 @@ namespace
 
     // Synchronous libplacebo diagnostics scoped to the calling render thread.
     // Do not forward debug shader source, or change the normal logging level.
+    static bool MotionShaderTrace() {
+        static const bool enabled=[] {
+            char option[2]{};
+            return GetEnvironmentVariableA("VP_SM_SHADER_TRACE",option,2)==1 && option[0]=='1';
+        }();
+        return enabled;
+    }
     struct ProgramSample {
-        unsigned translations=0,hits=0;
+        unsigned translations=0,hits=0,stores=0;
+        uint64_t lastKey=0;
+        size_t lastBytes=0;
+        bool sawFadeKey=false;
+        // Match the extra object in the isolated LG fade traces. No allocation,
+        // cache access, or logging inside the cache callback.
+        static void OnStore(void*,pl_cache_obj obj) {
+            auto* p=current;
+            if (p && obj.size) {
+                ++p->stores;
+                p->lastKey=obj.key;
+                p->lastBytes=obj.size;
+                p->sawFadeKey|=obj.key==0xa36249338e3fb9f2ULL;
+            }
+        }
         double compileMs=0;
         static thread_local ProgramSample* current;
         pl_log context;
@@ -5354,6 +5375,17 @@ struct LibplaceboVideoRenderer::Impl
     });
     int transferFieldOrder=0;
     double transferInputHz=0.0;
+    bool transferInputHdr=false;
+
+    // Use the same gate for conversion, advance and consumption. No queue,
+    // scanout or scene policy uses this broader set of staging rates.
+    bool TransferRateAllowed(double inputHz,double displayHz) const
+    {
+        return EarlyHdrReadback::TransferRate(inputHz,displayHz,
+            transferInputHdr && earlyHdr.Enabled() && !peakDetectionSweep &&
+            activeSettings.motion.smoothMotion=="off" && !temporalRenderer.Active(),
+            renderParams);
+    }
 
     void PublishTransferPolicy(double displayHz, bool temporalActive)
     {
@@ -5361,7 +5393,7 @@ struct LibplaceboVideoRenderer::Impl
             TemporalRenderer::AllowsSourceReserve(activeSettings.motion,transferFieldOrder,
                 transferInputHz,displayHz,temporalActive);
         const bool prepare=sourceDriven && flipQueue.Active() &&
-            PresentationConfig::MatchedSourceRate(transferInputHz,displayHz);
+            TransferRateAllowed(transferInputHz,displayHz);
         if (prepare!=preparePlanarTransfer.load(std::memory_order_relaxed))
             preparePlanarTransfer.store(prepare,std::memory_order_release);
         const bool eligible=preparation.settleQueue && sourceDriven;
@@ -5438,6 +5470,7 @@ struct LibplaceboVideoRenderer::Impl
         }
         transferFieldOrder=static_cast<int>(state.displayMode->FirstFieldOrder());
         transferInputHz=state.displayMode->RefreshRateHz();
+        transferInputHdr=pl_color_transfer_is_hdr(TranslateTransfer(state.eotf));
         PublishTransferPolicy(QueueDisplayRefreshHz(),false);
         DebugLog::Log("VP transfer worker: enabled=%d width=%d height=%d chroma=%d lead=1 settle_reserve=%d scene_spare=%d",
             int(ok),width,height,chroma,int(settleReserve.load()),int(transfer.HasSpare()));
@@ -9289,6 +9322,10 @@ struct LibplaceboVideoRenderer::Impl
     // reserve. Keep its observer and startup budget completely separate.
 #if defined(VP_SCENE_CORRECTION)
     void ResetMotionCut() {
+        if (motionCut.UnseenStep() || motionCut.PendingHold())
+            DebugLog::Log("VP motion evidence: discontinuity armed=%d baseline_ms=%.2f",int(motionCut.Armed()),motionCut.StableMs());
+        if (motionCut.Armed())
+            DebugLog::Log("VP motion cut: result=cancelled reason=lost_continuity");
         if (motionCut.Verifying())
             DebugLog::Log("VP motion cut: result=unverified reason=lost_continuity");
         motionCut.Reset();
@@ -9305,11 +9342,30 @@ struct LibplaceboVideoRenderer::Impl
             return false;
         }
         using Result=SmoothMotionCutRecovery::Result;
+        const bool credited=motionCut.KeepCredit();
+        const bool armed=motionCut.Armed();
+        const bool pending=motionCut.PendingHold();
+        const auto cumulative=motionCut.CumulativeHolds();
+        const bool unseen=motionCut.UnseenStep();
+        const auto baselineMs=motionCut.StableMs();
         const auto result=motionCut.Observe(now,f,counts);
-        if (result!=Result::None)
-            DebugLog::Log("VP motion cut: result=%s source=%llu observed=%llu held=%llu dxgi_held=%llu",
-                result==Result::Armed?"armed":result==Result::Verified?"verified":"unverified",
+        if (unseen && !pending)
+            DebugLog::Log("VP motion evidence: evaluation source=%llu observed=%llu baseline_ms=%.2f age_ms=%.2f held=%llu sparse=%llu gaps=%llu uncertain=%d tracking=%d pending=%d",
+                source,f.source,baselineMs,1000.*(now-f.screen)/frequency,counts.held,counts.dxgiHeld,counts.gaps,int(f.uncertainPhase),
+                int(motionCut.Tracking()),int(motionCut.PendingHold()));
+        if (pending && !motionCut.Tracking())
+            DebugLog::Log("VP motion evidence: reset source=%llu age_ms=%.3f fresh=%d uncertain=%d gaps=%llu discarded=%llu repeated=%llu",
+                source,1000.*(now-f.screen)/frequency,int(counts.fresh),int(f.uncertainPhase),counts.gaps,counts.discarded,counts.repeated);
+        if (pending && !armed && !motionCut.Tracking())
+            DebugLog::Log("VP motion evidence: lost=feedback source=%llu observed=%llu held=%llu sparse=%llu cumulative=%u gaps=%llu mode=%u",
+                source,f.source,counts.held,counts.dxgiHeld,cumulative,counts.gaps,f.mode);
+        if (armed && !motionCut.Tracking())
+            DebugLog::Log("VP motion cut: result=cancelled reason=feedback source=%llu observed=%llu held=%llu dxgi_held=%llu",
                 source,f.source,counts.held,counts.dxgiHeld);
+        if (result!=Result::None)
+            DebugLog::Log("VP motion cut: result=%s source=%llu observed=%llu held=%llu dxgi_held=%llu path=%s cumulative=%u",
+                result==Result::Armed?"armed":result==Result::Verified?"verified":"unverified",
+                source,f.source,counts.held,counts.dxgiHeld,credited?"queued":"timeout",cumulative);
         return motionCut.Tracking();
     }
 #endif
@@ -9887,14 +9943,108 @@ struct LibplaceboVideoRenderer::Impl
         const int initial=pl_cache_objects(cache);
         bool warmed=false;
         {
+            const double sourceHz=state.displayMode->RefreshRateHz();
+            const double outputHz=QueueDisplayRefreshHz();
+            const double aspect=configuredScreenTarget ? configuredScreenAspect : double(ow)/oh;
+            const pl_filter_config* mixer=nullptr;
+            char skip[2]{};
+            const bool control=GetEnvironmentVariableA("VP_SM_COLD_CONTROL",skip,2)==1 && skip[0]=='1';
+            if (!control && src.color.transfer==PL_COLOR_TRC_PQ && renderParams.peak_detect_params &&
+                activeSettings.motion.smoothMotion!="off" &&
+                activeSettings.motion.mixer=="linear" && !state.displayMode->IsInterlaced() &&
+                PresentationConfig::FilmTo60(sourceHz,outputHz)) {
+                for (const pl_filter_preset* p=pl_frame_mixers;p->name;++p)
+                    if (activeSettings.motion.mixer==p->name) { mixer=p->filter; break; }
+            }
+            if (MotionShaderTrace())
+                DebugLog::Log("VP mix startup: input=%.6f output=%.6f motion=%s mixer=%s enabled=%d control=%d",
+                    sourceHz,outputHz,activeSettings.motion.smoothMotion.c_str(),activeSettings.motion.mixer.c_str(),
+                    int(mixer!=nullptr),int(control));
+            if (MotionShaderTrace() && mixer)
+                DebugLog::Log("VP mix signal: src=%d/%d %.5f..%.1f dst=%d/%d %.5f..%.1f target=%d format=%d smoothing=%.2f",
+                    int(src.color.primaries),int(src.color.transfer),src.color.hdr.min_luma,src.color.hdr.max_luma,
+                    int(dst.color.primaries),int(dst.color.transfer),dst.color.hdr.min_luma,dst.color.hdr.max_luma,
+                    int(targetPrimaries),int(dst.repr.bits.color_depth),renderParams.peak_detect_params->smoothing_period);
+            char count[3]{};
+            // Only an eligible film-to-60 HDR mixer enters the expanded warmup.
+            // An explicit zero retains the previous fade-only control for comparisons.
+            int workers=mixer ? 2 : 0;
+            if (mixer && GetEnvironmentVariableA("VP_SM_WARM_WORKERS",count,3)==1 &&
+                (count[0]=='0'||count[0]=='1'||count[0]=='2'||count[0]=='4'))
+                workers=count[0]-'0';
             ProgramSample sample(log);
             warmed=VpGeometryWarmup::Run(d3d11->gpu,log,cache,plan,w,h,ow,oh,!p210,
                 ten?"rgb10a2":"rgba8",src,dst,renderParams,
                 [&](const char* name,bool ok,double ms,int added,double allocation){
                     DebugLog::Log("VP geometry warmup: case=%s ok=%d draw_ms=%.3f texture_setup_ms=%.3f cache_delta=%d translates=%u compile_ms=%.3f dxbc_hits=%u",
                         name,int(ok),ms,allocation,added,sample.translations,sample.compileMs,sample.hits);
-                    sample.translations=sample.hits=0;sample.compileMs=0;
-                });
+                    if (sample.stores)
+                        DebugLog::Log("VP mix cache: case=%s stores=%u last_key=%016llx bytes=%zu fade_key=%d",
+                            name,sample.stores,sample.lastKey,sample.lastBytes,int(sample.sawFadeKey));
+                    sample.translations=sample.hits=sample.stores=0;sample.compileMs=0;sample.sawFadeKey=false;
+                },workers ? nullptr : mixer,mixer ? sourceHz/outputHz : 0.,aspect,MotionShaderTrace());
+            sample.Finish();
+            if (warmed && workers) {
+                CComPtr<IDXGIDevice> dxgi;
+                CComPtr<IDXGIAdapter> adapter;
+                DXGI_ADAPTER_DESC description{};
+                if (FAILED(d3d11->device->QueryInterface(IID_PPV_ARGS(&dxgi))) ||
+                    FAILED(dxgi->GetAdapter(&adapter)) || FAILED(adapter->GetDesc(&description))) {
+                    DebugLog::Log("VP warm workers: adapter unavailable");
+                    return;
+                }
+                pl_d3d11_params device{};
+                device.adapter_luid=description.AdapterLuid;
+                device.no_compute=nlsPreparationNoCompute;
+                device.min_feature_level=device.max_feature_level=d3d11->device->GetFeatureLevel();
+                const auto origin=SteadyClock::now();
+                std::array<bool,4> done{};
+                const auto prepare=[&](int index) noexcept {
+                    struct PrivateDevice {
+                        pl_log logger=nullptr;
+                        pl_d3d11 handle=nullptr;
+                        ~PrivateDevice() {
+                            if(handle) pl_d3d11_destroy(&handle);
+                            if(logger) pl_log_destroy(&logger);
+                        }
+                    } local;
+                    try {
+                        const auto started=SteadyClock::now();
+                        pl_log_params lp{};
+                        lp.log_cb=LibplaceboLog;
+                        lp.log_level=PL_LOG_WARN;
+                        local.logger=pl_log_create(PL_API_VER,&lp);
+                        if (!local.logger) return;
+                        local.handle=pl_d3d11_create(local.logger,&device);
+                        if (!local.handle) return;
+                        auto gpu=local.handle->gpu;
+                        pl_gpu_set_cache(gpu,cache);
+                        DebugLog::Log("VP warm device: index=%d setup_ms=%.3f",index,VpGeometryWarmup::Ms(started));
+                        for(int v=index+1;v<=4;v+=workers) {
+                            const auto job=SteadyClock::now();
+                            ProgramSample trace(local.logger);
+                            bool ok=VpGeometryWarmup::Run(gpu,local.logger,cache,plan,w,h,ow,oh,!p210,
+                                ten?"rgb10a2":"rgba8",src,dst,renderParams,
+                                [](const char*,bool,double,int,double){},
+                                mixer,sourceHz/outputHz,aspect,false,v);
+                            trace.Finish();
+                            done[v-1]=ok;
+                            DebugLog::Log("VP warm job: index=%d variant=%d ok=%d wall_ms=%.3f translates=%u compile_ms=%.3f dxbc_hits=%u stores=%u fade_key=%d",
+                                index,v,int(ok),VpGeometryWarmup::Ms(job),trace.translations,trace.compileMs,
+                                trace.hits,trace.stores,int(trace.sawFadeKey));
+                        }
+                        pl_gpu_finish(gpu);
+                    } catch (...) { DebugLog::Log("VP warm worker failed: index=%d",index); }
+                };
+                // Join on initialization only. No tasks survive into capture.
+                std::array<std::thread,4> pool;
+                try {
+                    for(int i=0;i<workers;++i) pool[i]=std::thread(prepare,i);
+                } catch (...) { DebugLog::Log("VP warm workers: launch failed"); }
+                for(auto& worker:pool) if(worker.joinable()) worker.join();
+                warmed=std::all_of(done.begin(),done.end(),[](bool ok){return ok;});
+                DebugLog::Log("VP warm workers: count=%d ok=%d elapsed_ms=%.3f",workers,int(warmed),VpGeometryWarmup::Ms(origin));
+            }
         }
         // Drain synthetic draws before admitting the first capture callback.
         // This initialization-only fence never executes on a live AR change.
@@ -10005,7 +10155,8 @@ struct LibplaceboVideoRenderer::Impl
 		cacheParams.log = log;
 		cacheParams.max_object_size = 64u * 1024u * 1024u;
 		cacheParams.max_total_size = 256u * 1024u * 1024u;
-		cache = pl_cache_create(&cacheParams);
+		if (MotionShaderTrace()) cacheParams.set=ProgramSample::OnStore;
+        cache = pl_cache_create(&cacheParams);
 		if (shaderCacheEnabled)
 		{
 			LoadShaderCache();
@@ -15030,7 +15181,11 @@ struct LibplaceboVideoRenderer::Impl
 #if defined(VP_SCENE_CORRECTION)
                 || motionSceneEnabled
 #endif
-                , &analysisSource });
+                , &analysisSource
+#if defined(VP_SCENE_CORRECTION)
+                , motionSceneEnabled && motionCut.Armed()
+#endif
+            });
 		}
 		if (!cadenceRepeat && analysisSource.IsValid() &&
 			sceneDetectionEnabled)
@@ -15980,7 +16135,7 @@ struct LibplaceboVideoRenderer::Impl
             !nativeRgbUpload && !nativePlanarUpload && !repeatedTemporalOutput &&
             !activeSettings.presentEveryVsync && !temporalRenderer.Active() &&
             !state.displayMode->IsInterlaced() &&
-            PresentationConfig::MatchedSourceRate(captureRateHz,renderLoadDisplayRefreshHz.load()) &&
+            TransferRateAllowed(captureRateHz,renderLoadDisplayRefreshHz.load()) &&
             transfer.Matches(width,height,chromaHeight) &&
             (!state.dolbyVisionTunnel || (convertedPayload->dolby.valid && !convertedPayload->dolby.requiresBlackFrame));
         const bool transferEligible = stagedFormat && !cadenceRepeat;
@@ -21869,8 +22024,10 @@ releaseDriftBaseRetention =
             (geometryTraceBurst<6 || GetTickCount64()>=nextGeometryTraceTick);
         lastProgramGeometry=programGeometry;
         traceGeometryReuse=geometryChanged;
-        const int objectsBefore=traceGeometry?pl_cache_objects(cache):0;
-        ProgramSample programSample(traceGeometry?log:nullptr);
+        const bool traceMix=MotionShaderTrace() && temporalRenderer.Mixing() && shaderCacheEnabled && cache &&
+            PresentationConfig::FilmTo60(captureRateHz,renderLoadDisplayRefreshHz.load());
+        const int objectsBefore=(traceGeometry || traceMix)?pl_cache_objects(cache):0;
+        ProgramSample programSample((traceGeometry || traceMix)?log:nullptr);
         const auto threadCpu=[]() -> uint64_t {
             FILETIME created{},exited{},kernel{},user{};
             if(!GetThreadTimes(GetCurrentThread(),&created,&exited,&kernel,&user)) return 0;
@@ -22084,6 +22241,22 @@ releaseDriftBaseRetention =
         const auto workCpuEnd=CpuStamp::Read();
         const double renderMs = std::chrono::duration<double, std::milli>(
 			renderEnd - renderStart).count();
+#if defined(VP_SCENE_CORRECTION)
+        if (motionSceneEnabled && renderMs>40.)
+            DebugLog::Log("VP motion long render: source=%llu invocation_ms=%.3f cpu_ms=%.3f callbacks_ms=%.3f hdr_status_ms=%.3f geometry=%d",
+                sourceSequence,std::chrono::duration<double,std::milli>(renderInvocationEnd-renderStart).count(),
+                invokeCpuMs,std::chrono::duration<double,std::milli>(renderCallbacksEnd-renderInvocationEnd).count(),
+                std::chrono::duration<double,std::milli>(renderEnd-renderCallbacksEnd).count(),int(geometryChanged));
+#endif
+        if (traceMix) {
+            programSample.Finish();
+            if (programSample.translations || programSample.stores || renderMs>25. ||
+                programSample.compileMs>0. || geometryChanged)
+                DebugLog::Log("VP mix shader: source=%llu render_ms=%.3f geometry=%d cache_delta=%d translates=%u compile_ms=%.3f dxbc_hits=%u stores=%u last_key=%016llx bytes=%zu fade_key=%d",
+                    sourceSequence,renderMs,int(geometryChanged),pl_cache_objects(cache)-objectsBefore,
+                    programSample.translations,programSample.compileMs,programSample.hits,programSample.stores,
+                    programSample.lastKey,programSample.lastBytes,int(programSample.sawFadeKey));
+        }
         if(traceGeometry) {
             const auto cpuAfter=threadCpu();
             const auto sampleMs=programSample.compileMs;
@@ -22903,13 +23076,33 @@ releaseDriftBaseRetention =
                 sample.syncQpc>0 && !videoFrame.IsSourceDiscontinuity() &&
                 (!flipQueue.Bypassed() || flipQueue.TimedOut()) && !cadencePendingActionId) {
                 const bool wasVerifying=motionCut.Verifying();
+                const bool wasArmed=motionCut.Armed();
+                const bool wasPending=motionCut.PendingHold() || motionCut.UnseenStep();
+                const auto priorBoundary=motionCut.Cut();
                 motionCut.Submitted({FlipOutput(desiredQueueDepth),sceneDetectorGeneration,
                     activePictureIdentity.sourceFormatGeneration,motionStatsCutoff.load(),
                     sample.qpcFrequency,observerSourceHz,sample.expectedDisplayHz},
                     {record.sourceSequence,record.selectedSourceSequence,record.presentId,
-                     sample.presentCount,record.swapEndQpc,record.outputPts,flipQueue.TimedOut()},sceneResult);
+                     sample.presentCount,record.swapEndQpc,record.outputPts,flipQueue.TimedOut(),
+                     sample.presentRefreshCount,activeSubmissionMs,
+                     sample.syncRefreshCount==sample.presentRefreshCount ? sample.syncQpc : 0},sceneResult);
+                if (motionCut.NewStep())
+                    DebugLog::Log("VP motion evidence: step source=%llu present=%u displayed=%u refresh=%u span=%u cumulative=%u baseline_ms=%.2f",
+                        record.sourceSequence,record.presentId,sample.presentCount,sample.presentRefreshCount,
+                        motionCut.StepSpan(),motionCut.CumulativeHolds(),motionCut.StableMs());
+                if (wasPending && !wasArmed && !motionCut.PendingHold() && !motionCut.UnseenStep())
+                    DebugLog::Log("VP motion evidence: lost=submission source=%llu present=%u displayed=%u refresh=%u",
+                        record.sourceSequence,record.presentId,sample.presentCount,sample.presentRefreshCount);
+                if (wasArmed && !motionCut.Armed())
+                    DebugLog::Log("VP motion cut: result=cancelled reason=submission_or_expiry source=%llu pending=%u",
+                        record.sourceSequence,record.presentId-sample.presentCount);
+                if (motionCut.Cut() && motionCut.Cut()!=priorBoundary)
+                    DebugLog::Log("VP motion cut: result=boundary kind=%s target=%llu source=%llu armed=%d phase_ms=%.3f",
+                        motionCut.DarkBoundary() ? "dark_entry" : "hard_cut",motionCut.Cut(),
+                        record.sourceSequence,int(motionCut.Armed()),motionCut.PhaseMs());
                 if (wasVerifying && !motionCut.Verifying())
                     DebugLog::Log("VP motion cut: result=unverified reason=changed_submission source=%llu",sourceSequence);
+                if (motionCut.Armed() && motionCut.KeepCredit()) displayObserver.RequestCutUpdate();
                 if (!repeatedTemporalOutput && motionCut.Tracking())
                     CheckMotionCut(record.swapEndQpc,sourceSequence);
             } else if (motionCut.Tracking()) ResetMotionCut();
@@ -28775,7 +28968,7 @@ void LibplaceboVideoRenderer::SnapshotPlanarTransferLocked(TransferSnapshot& sna
             break;
         const auto& state=*frame.state;
         const auto& mode=*state.displayMode;
-        if (mode.IsInterlaced() || !PresentationConfig::MatchedSourceRate(mode.RefreshRateHz(),
+        if (mode.IsInterlaced() || !output.TransferRateAllowed(mode.RefreshRateHz(),
             output.renderLoadDisplayRefreshHz.load(std::memory_order_acquire)) ||
             (state.dolbyVisionTunnel && (!pixels->dolby.valid || pixels->dolby.requiresBlackFrame)))
             break;
@@ -30465,6 +30658,7 @@ void LibplaceboVideoRenderer::RenderLoop()
                     std::memory_order_release);
                 // Auto can enter or leave mixing without a profile change. Publish
                 // the current decision before scene evaluation and the next dequeue.
+                m_impl->transferInputHdr=state && pl_color_transfer_is_hdr(TranslateTransfer(state->eotf));
                 m_impl->PublishTransferPolicy(motionDisplayHz>0 ? motionDisplayHz : m_impl->QueueDisplayRefreshHz(),
                     m_impl->temporalRenderer.Active());
                 const bool effectiveRepeatCadence=!m_impl->displayCadenceRecovery.Fallback() &&
@@ -30522,6 +30716,8 @@ void LibplaceboVideoRenderer::RenderLoop()
                 bool advancedMotion=false;
 #if defined(VP_SCENE_CORRECTION)
                 bool retiredAtCut=false;
+                const char* blockedCut=nullptr;
+                SmoothMotionCutRecovery::Admission admission{};
                 // Track the bypass itself even when pacing is disabled on the
                 // timed-out submission. All admission checks apply at the cut.
                 const bool motionSceneEnabled=m_impl->temporalRenderer.ProgressiveMix() && !m_impl->finishMotionOff &&
@@ -30573,19 +30769,23 @@ void LibplaceboVideoRenderer::RenderLoop()
                         staleGeneration = true; break;
                     }
 #if defined(VP_SCENE_CORRECTION)
-                    // Only the normal third admission can dispose of an extra
-                    // credit. Never wait for a fourth capture or poll for a slot.
+                    // Only omit a third blend after normal slot admission.
+                    // Dispose of a credit only to repay a timed-out Present.
                     if (motionSceneEnabled && paceMotion && motionDraw==2 && motionDraws==3 &&
                         renderedMotionDraws==2 && m_impl->renderLoadSubmissionSerial==batchStartSerial+2 &&
                         m_impl->motionCut.AtCut(sourceSequence) && m_impl->StableMotionOutput() &&
                         !m_impl->motionStartup.Pending(sourceSequence) &&
                         !m_impl->pendingProfileIntent.HasPending() &&
                         m_impl->CheckMotionCut(PerformanceCounterNow(),sourceSequence)) {
+                        blockedCut="queue_state";
                         const auto& temporal=m_impl->temporalRenderer;
                         const auto selected=temporal.SelectedPacketSequence();
                         const auto following=temporal.DescribePacket(selected+1);
                         std::lock_guard<std::mutex> cutGuard(m_queueMutex);
-                        if (selected+2==sourceSequence && following.found && !m_stopRequested &&
+                        if (selected+2!=sourceSequence) blockedCut="selection";
+                        else if (!following.found) blockedCut="missing_packet";
+                        else if (m_frameQueue.empty()) blockedCut="empty_queue";
+                        else if (!m_stopRequested &&
                             frameGeneration==m_queueGeneration && !m_startupPrefillPending &&
                             !m_transferStock && !m_previewSuspended && !m_frameQueue.empty() &&
                             m_sceneDetectionEnabled.load() && currentMotionOutput()) {
@@ -30599,18 +30799,23 @@ void LibplaceboVideoRenderer::RenderLoop()
                             const SmoothMotionCutRecovery::Context context{m_impl->FlipOutput(PrefillTargetLocked()),
                                 m_sceneDetectorGeneration.load(),activePictureIdentity.sourceFormatGeneration,
                                 m_impl->motionStatsCutoff.load(),m_impl->motionCut.Frequency(),captureRateHz,motionDisplayHz};
+                            blockedCut="tail_identity";
                             const auto& tail=m_frameQueue.back();
                             if (tail.generation==frameGeneration && !tail.frame.IsSourceDiscontinuity() &&
-                                tail.sourceSequence==sourceSequence+m_frameQueue.size() &&
-                                SmoothMotionCutRecovery::RefillInTime(context,m_frameQueue.size(),now,
-                                    tail.callbackQpc,CanDequeueLocked()) &&
-                                m_impl->motionCut.CanRetire(context,now,sourceSequence,motionOutputs[2],
-                                    following.pts,m_frameQueue.size(),ready) &&
-                                m_impl->flipQueue.RetireReservedMotionCredit()) {
-                                m_impl->motionCut.Retired(now);
-                                retiredAtCut=true;
-                                motionDraws=2;
-                                break;
+                                tail.sourceSequence==sourceSequence+m_frameQueue.size()) {
+                                admission.next=(following.pts-motionOutputs[2])*context.displayHz;
+                                blockedCut=m_impl->motionCut.RefillBlock(context,m_frameQueue.size(),now,
+                                    tail.callbackQpc,CanDequeueLocked(),motionOutputs[2],admission);
+                                if (!blockedCut)
+                                    blockedCut=m_impl->motionCut.RetirementBlock(context,now,sourceSequence,
+                                        motionOutputs[2],following.pts,m_frameQueue.size(),ready);
+                                if (!blockedCut && (m_impl->motionCut.KeepCredit() ? m_impl->flipQueue.HasCredit() :
+                                         m_impl->flipQueue.RetireReservedMotionCredit())) {
+                                    m_impl->motionCut.Retired(now);
+                                    retiredAtCut=true;
+                                    motionDraws=2;
+                                    break;
+                                } else if (!blockedCut) blockedCut="credit";
                             }
                         }
                     }
@@ -30772,8 +30977,16 @@ void LibplaceboVideoRenderer::RenderLoop()
                 }
 #if defined(VP_SCENE_CORRECTION)
                 if (retiredAtCut) {
-                    DebugLog::Log("VP motion cut: result=retired_insert source=%llu selected=%llu skipped_pts=%.6f phase_ms=%.3f",
-                        sourceSequence,sourceSequence-2,motionOutputs[2],m_impl->motionCut.PhaseMs());
+                    DebugLog::Log("VP motion cut: result=retired_insert source=%llu selected=%llu skipped_pts=%.6f phase_ms=%.3f pending=%u feedback_ms=%.3f refill_ms=%.3f lead_ms=%.3f peak_ms=%.3f required_ms=%.3f slot20=%d",
+                        sourceSequence,sourceSequence-2,motionOutputs[2],m_impl->motionCut.PhaseMs(),
+                        admission.pending,admission.ageMs,admission.refillMs,admission.leadMs,
+                        admission.peakMs,admission.requiredMs,int(admission.ageMs>1000./3.));
+                } else if (blockedCut) {
+                    // Emit after the queue lock and the normal draw, using the admission snapshot.
+                    DebugLog::Log("VP motion cut: result=deferred source=%llu reason=%s pending=%u queue=%zu/%u feedback_ms=%.3f incident_ms=%.3f refill_ms=%.3f lead_ms=%.3f step_ticks=%.5f next_ticks=%.5f phase_ms=%.3f peak_ms=%.3f required_ms=%.3f",
+                        sourceSequence,blockedCut,admission.pending,admission.queued,admission.reserve,
+                        admission.ageMs,admission.incidentMs,admission.refillMs,admission.leadMs,
+                        admission.step,admission.next,admission.phaseMs,admission.peakMs,admission.requiredMs);
                 }
                 if (advancedMotion || staleGeneration || !rendered) m_impl->ResetMotionCut();
 #else

@@ -1,10 +1,13 @@
 #pragma once
 #include <libplacebo/renderer.h>
 #include <libplacebo/cache.h>
+#include <libplacebo/dispatch.h>
+#include <cstdio>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 
 // Synthetic geometry only. No detector state, capture surface, swapchain,
 // live renderer, temporal history, or queued source enters this helper.
@@ -45,7 +48,7 @@ inline Plan Build(int w,int h,int ow,int oh,double aspect)
 struct Resources {
     pl_gpu gpu;
     pl_renderer rr=nullptr;
-    pl_tex tex[3]{};
+    pl_tex tex[4]{};
     ~Resources() {
         if(rr) pl_renderer_destroy(&rr);
         for(auto& t:tex) if(t) pl_tex_destroy(gpu,&t);
@@ -58,7 +61,8 @@ inline double Ms(Clock::time_point start) {
 template<class Report>
 bool Run(pl_gpu gpu,pl_log log,pl_cache cache,const Plan& plan,
     int w,int h,int ow,int oh,bool is420,const char* format,
-    pl_frame src,pl_frame dst,pl_render_params params,Report report)
+    pl_frame src,pl_frame dst,pl_render_params params,Report report,
+    const pl_filter_config* mixer=nullptr,double duration=0.,double aspect=0.,bool diagnostic=false,int variant=0)
 {
     if(!gpu || !cache || !plan.count || !format || !params.dynamic_constants) return false;
     Resources resources{gpu};
@@ -86,7 +90,9 @@ bool Run(pl_gpu gpu,pl_log log,pl_cache cache,const Plan& plan,
     const double allocationMs=Ms(start);
     params.info_callback=nullptr; params.info_priv=nullptr;
     params.hooks=nullptr; params.num_hooks=0;
-    for(unsigned i=0;i<plan.count;++i) {
+    // Independent synthetic histories for the optional startup workers.
+    // The ordinary geometry pass has already run on the startup device.
+    for(unsigned i=variant>1 ? plan.count-1 : 0;i<plan.count;++i) {
         const auto& shape=plan.shapes[i];
         src.crop=shape.source; dst.crop=shape.target;
         const int before=pl_cache_objects(cache);
@@ -94,6 +100,113 @@ bool Run(pl_gpu gpu,pl_log log,pl_cache cache,const Plan& plan,
         const bool ok=pl_render_image(resources.rr,&src,&dst,&params);
         report(shape.name,ok,Ms(begin),pl_cache_objects(cache)-before,i?0.0:allocationMs);
         if(!ok) return false;
+    }
+    if (mixer && duration>0 && aspect>0 && plan.count>=2) {
+        // Use only the startup renderer and neutral surfaces. Unique signatures
+        // prevent the mixer reusing a picture processed for a different crop.
+        struct Pass {
+            char desc[256]{};
+            static void Record(void* data,const pl_render_info* info) {
+                if (info && info->stage==PL_RENDER_STAGE_FRAME && info->pass && info->pass->shader &&
+                    info->pass->shader->description)
+                    std::snprintf(static_cast<Pass*>(data)->desc,256,"%s",info->pass->shader->description);
+            }
+        } pass;
+        if (diagnostic) { params.info_callback=Pass::Record; params.info_priv=&pass; }
+        const auto direct=params;
+        params.frame_mixer=mixer;
+        params.deband_params=nullptr;
+        const float sw=float(w),sh=float(h),dw=float(ow),dh=float(oh);
+        const float height=(std::min)(sh,float(sw/aspect));
+        const float width=(std::min)(sw,float(sh*aspect));
+        const float tw=(std::min)(dw,float(dh*aspect)),th=(std::min)(dh,float(dw/aspect));
+        const Shape scope{"scope",{(sw-width)/2,(sh-height)/2,(sw+width)/2,(sh+height)/2},
+            {(dw-tw)/2,(dh-th)/2,(dw+tw)/2,(dh+th)/2}};
+        uint64_t signature=100;
+        auto draw=[&](const Shape& shape,const char* name,bool pair) {
+            src.crop=shape.source;
+            dst.crop=shape.target;
+            const pl_frame* frames[]={&src,&src};
+            const uint64_t signatures[]={signature,signature+1};
+            signature+=2;
+            using Timestamp=std::remove_const_t<std::remove_pointer_t<decltype(pl_frame_mix{}.timestamps)>>;
+            const Timestamp times[]={pair ? -.8f : 0.f,.2f};
+            pl_frame_mix mix{};
+            mix.num_frames=pair ? 2 : 1;
+            mix.frames=frames;
+            mix.signatures=signatures;
+            mix.timestamps=times;
+            mix.vsync_duration=float(duration);
+            const int before=pl_cache_objects(cache);
+            const auto begin=Clock::now();
+            const bool ok=pl_render_image_mix(resources.rr,&mix,&dst,&params);
+            report(name,ok,Ms(begin),pl_cache_objects(cache)-before,0.);
+            if (diagnostic) {
+                pl_hdr_metadata hdr{};
+                pl_renderer_get_hdr_metadata(resources.rr,&hdr);
+                char desc[420]{};
+                std::snprintf(desc,sizeof(desc),"pass_%s peak=%.6f avg=%.6f stage=%s",name,hdr.max_pq_y,hdr.avg_pq_y,pass.desc);
+                report(desc,ok,0.,0,0.);
+            }
+            return ok;
+        };
+        // Cross the peak-detection threshold on this private renderer.
+        // Neutral mid-gray alone leaves the low-peak HDR path cold. A black
+        // Y plane with neutral chroma models a fade without any input pixels.
+        if (variant==3) {
+            // Bright HDR with changing scale, including near-unity filters.
+            for(unsigned i=0;i<plan.count;++i)
+                if (!draw(plan.shapes[i],plan.shapes[i].name,false) ||
+                    !draw(plan.shapes[i],plan.shapes[i].name,true)) return false;
+            return true;
+        }
+        if (variant==4) {
+            // Synthetic source-frame RGBA layer. Never borrow a real cue.
+            pl_tex_params t{};
+            t.format=pl_find_named_fmt(gpu,"rgba8");
+            if (!t.format) return false;
+            t.w=128; t.h=32; t.sampleable=true; t.blit_dst=true; t.renderable=true;
+            resources.tex[3]=pl_tex_create(gpu,&t);
+            if (!resources.tex[3]) return false;
+            const float white[]={1.f,1.f,1.f,.75f};
+            pl_tex_clear(gpu,resources.tex[3],white);
+            pl_overlay_part part{};
+            part.src={0,0,128,32}; part.dst={sw/2-64,sh/2-16,sw/2+64,sh/2+16};
+            pl_overlay overlay{};
+            overlay.tex=resources.tex[3]; overlay.mode=PL_OVERLAY_NORMAL;
+            overlay.coords=PL_OVERLAY_COORDS_SRC_FRAME;
+            overlay.repr=pl_color_repr_rgb; overlay.repr.levels=PL_COLOR_LEVELS_FULL;
+            overlay.repr.alpha=PL_ALPHA_INDEPENDENT; overlay.color=src.color;
+            overlay.parts=&part; overlay.num_parts=1;
+            src.overlays=&overlay; src.num_overlays=1;
+            return draw(scope,"overlay_single",false) && draw(scope,"overlay_pair",true) &&
+                draw(plan.shapes[0],"overlay_fit",true);
+        }
+        const float black[]={64.f/1024,0,0,1};
+        pl_tex_clear(gpu,resources.tex[0],black);
+        const int before=pl_cache_objects(cache);
+        const auto begin=Clock::now();
+        const bool primed=pl_render_image(resources.rr,&src,&dst,&direct);
+        report("fade_raster",primed,Ms(begin),pl_cache_objects(cache)-before,0.);
+        if (!primed) return false;
+        // Exercise the low-peak path without a gamut conversion, even when
+        // HDMI mastering metadata differs from the configured output. Only
+        // the synthetic frame is changed. The actual input remains untouched.
+        if (dst.color.primaries!=PL_COLOR_PRIM_UNKNOWN) {
+            src.color.primaries=dst.color.primaries;
+            dst.color.hdr.prim=*pl_raw_primaries_get(dst.color.primaries);
+        }
+        src.color.hdr={};
+        src.color.hdr.prim=dst.color.hdr.prim;
+        src.color.hdr.min_luma=dst.color.hdr.min_luma;
+        src.color.hdr.max_luma=1000.f;
+        if (variant==2) {
+            src.color.primaries=dst.color.primaries==PL_COLOR_PRIM_BT_2020 ?
+                PL_COLOR_PRIM_DISPLAY_P3 : PL_COLOR_PRIM_BT_2020;
+            src.color.hdr.prim=*pl_raw_primaries_get(src.color.primaries);
+        }
+        return draw(scope,"fade_single",false) && draw(scope,"fade_pair",true) &&
+            draw(plan.shapes[0],"fit_single",false) && draw(plan.shapes[0],"fit_pair",true);
     }
     return true;
 }
