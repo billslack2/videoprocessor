@@ -1922,10 +1922,51 @@ namespace Tests
             }
         };
     public:
+        TEST_METHOD(NoisyLimitedBarsRecoverMeasuredHoldOnlyOnSettledPicture) {
+            for (const bool enabled : {false,true}) {
+                for (const bool settled : {false,true}) {
+                    Feed f;
+                    f.Through(32639);
+                    Assert::IsTrue(f.arms==1);
+                    SceneDetector detector;
+                    uint16_t pixels[32*27]{};
+                    AnalysisLumaSource src{};
+                    src.data=reinterpret_cast<const uint8_t*>(pixels);
+                    src.dataBytes=sizeof(pixels);
+                    src.width=32; src.height=18;
+                    src.rowBytes=src.chromaRowBytes=64;
+                    src.format=AnalysisLumaFormat::P010;
+                    src.encoding=VideoFrameEncoding::V210;
+                    src.colorspace=ColorSpace::REC_709;
+                    src.generation=3;
+                    src.range=AnalysisLumaRange::Limited;
+                    auto frame=[&](uint64_t seq,int center,int bars) {
+                        for (int i=0;i<32*18;++i)
+                            pixels[i]=uint16_t((i<64 || i>=512 ? bars : center)<<6);
+                        return detector.Analyze({pixels,32,18,64,seq,int64_t(seq*417083),3,
+                            417083,true,&src,enabled && f.policy.Armed()});
+                    };
+                    frame(13439,512,60);
+                    Assert::IsTrue(frame(13440,200,60).hardCutCandidate);
+                    const auto boundary=frame(13441,settled ? 200 : 219,64);
+                    f.Through(32641,boundary);
+                    Assert::IsFalse(f.Ready());
+                    f.Through(32643);
+                    Assert::AreEqual(enabled && settled,f.Ready());
+                    if (f.Ready()) {
+                        Assert::IsTrue(f.Draw(32642).selected==13440 && f.Draw(32643).selected==13440);
+                        f.Retire();
+                        Assert::IsTrue(f.Draw(32644).selected==13441);
+                        f.Through(32780);
+                        Assert::IsTrue(f.verified==1 && !f.rejected && f.arms==1 && !f.policy.Armed());
+                    }
+                }
+            }
+        }
         TEST_METHOD(MeasuredHoldRetiresOnlyThirdBlendOnFirstConfirmedCut) {
             Feed f;
             f.Through(32639);
-            Assert::IsTrue(f.arms==1 && !f.policy.AtCut(13440));
+            Assert::IsTrue(f.arms==1 && !f.policy.AtCut(13440) && !f.policy.KeepCredit());
             Assert::IsTrue(std::abs(f.policy.PhaseMs()-16.680)<.01);
             f.Through(32641); // confirmation input selects the last pre-cut picture
             Assert::IsTrue(f.policy.Cut()==13440 && !f.Ready());
@@ -1975,12 +2016,12 @@ namespace Tests
             // Modeled 3rd credit just before input 13446, with the ready
             // successor already in the queue. An extra capture is never awaited.
             const int64_t now=1534863056370;
-            Assert::IsTrue(Policy::RefillInTime(f.c,3,now,now-405000,false));
-            Assert::IsTrue(Policy::RefillInTime(f.c,4,now,0,true));
-            Assert::IsFalse(Policy::RefillInTime(f.c,4,now,0,false));
+            Assert::IsTrue(f.policy.RefillInTime(f.c,3,now,now-405000,false,0.));
+            Assert::IsTrue(f.policy.RefillInTime(f.c,4,now,0,true,0.));
+            Assert::IsFalse(f.policy.RefillInTime(f.c,4,now,0,false,0.));
             for (int64_t age : {0,250000,520000})
-                Assert::IsFalse(Policy::RefillInTime(f.c,3,now,now-age,false));
-            Assert::IsFalse(Policy::RefillInTime(f.c,2,now,now-405000,false));
+                Assert::IsFalse(f.policy.RefillInTime(f.c,3,now,now-age,false,0.));
+            Assert::IsFalse(f.policy.RefillInTime(f.c,2,now,now-405000,false,0.));
         }
         TEST_METHOD(MissingFeedbackCannotSpendTheSameStepAgain) {
             Feed f;
@@ -2015,19 +2056,387 @@ namespace Tests
                 Assert::IsTrue(f.arms==1 && !f.Ready());
             }
         }
-        TEST_METHOD(RequireRealTimeoutAndSustainedExtraDisplayStock) {
+        // LG 19:18:03 and 19:13:13: another distinct DXGI step one or two
+        // submissions after verification. Model delayed ETW publications and
+        // the actual 2/3 source schedule, not a second vote for the same hold.
+        enum class Follow { Clean, None, MissingEtw, MissingDxgi, NoPhase, Gap, Reset,
+                            Composed, NoCut, NotReady, DoubleJump, Discard, NoFreshVote, Burst };
+        static void FollowVerifiedStep(int lag,int delay,Follow fault) {
+            Policy p;
+            auto c=Feed{}.c;
+            const auto hz=c.displayHz;
+            const auto tick=[&](double n){return c.cutoff+std::llround(n*c.frequency/hz);};
+            const auto picture=[&](int n){return uint64_t(100+std::floor((n+.1)*c.inputHz/hz));};
+            DisplayCountersV1 counts{};
+            counts.cutoff=c.cutoff; counts.fresh=true;
+            int omitted=0,verified=0,arms=0,again=10000,third=10000,firstVerified=0;
+            uint64_t selected[550]{};
+            int64_t ends[550]{};
+            for (int i=10;i<540;++i) {
+                const int n=i+omitted;
+                selected[i]=picture(n);
+                ends[i]=tick(i-3.25);
+                const bool first=selected[i]!=selected[i-1];
+                const bool second=i>=again;
+                if(i==again && fault==Follow::Reset) ++c.output.revision;
+                const auto id=uint32_t(i);
+                const unsigned secondTicks=second && fault!=Follow::MissingDxgi ?
+                    (fault==Follow::DoubleJump ? 2u : 1u) : 0u;
+                const unsigned refresh=10000+id-3+(i>=123)+secondTicks+(i>=third);
+                SceneDetectorResult cut{};
+                if (first && picture(n+2)==selected[i] &&
+                    ((i>=200 && i<204) || (i>=399 && i<404 && fault!=Follow::NoCut) ||
+                     (i>=500 && i<505 && fault==Follow::Burst))) {
+                    cut=Feed::Cut();
+                    cut.eventId=id;
+                    cut.sourceSequence=selected[i]+2;
+                }
+                p.Submitted(c,{selected[i]+2,selected[i],id,id-3,ends[i],(n+.1)/hz,false,refresh,7.},cut);
+                if (first && i>=lag+12) {
+                    const int j=(i-lag)/6*6;
+                    const bool extra=j>=again-3, burst=j>=third-3;
+                    Policy::Delay f{};
+                    f.generation=c.output.generation; f.epoch=c.output.epoch;
+                    f.revision=c.output.revision; f.viewport=c.output.viewport; f.chain=c.output.chain;
+                    f.mode=second && fault==Follow::Composed ? 4 : 3;
+                    f.source=selected[j]; f.swapEnd=ends[j];
+                    f.screen=tick(j+int(j>=120)+int(extra && fault!=Follow::NoPhase)+int(burst));
+                    counts.intervals=counts.displayed=j;
+                    counts.held=int(j>=120)+int(extra && fault!=Follow::MissingEtw)+int(burst);
+                    counts.gaps=second && fault==Follow::Gap;
+                    counts.discarded=second && fault==Follow::Discard;
+                    counts.fresh=!(second && fault==Follow::NoFreshVote);
+                    const auto result=p.Observe(ends[i],f,counts);
+                    arms+=result==Result::Armed;
+                    if (result==Result::Verified) {
+                        ++verified;
+                        if (verified==1) {
+                            firstVerified=i;
+                            if(fault!=Follow::None) again=i+delay;
+                        } else if (fault==Follow::Burst) third=i+delay;
+                        Assert::IsFalse(p.Armed() || p.PendingHold() || p.AtCut(selected[i]+2));
+                    }
+                }
+                if(first || picture(n+1)!=selected[i] || !p.AtCut(selected[i]+2)) continue;
+                const double next=(selected[i]+1-100)/c.inputHz;
+                const bool ready=!omitted || fault!=Follow::NotReady;
+                if(!p.CanRetire(c,ends[i],selected[i]+2,(n+1.1)/hz,next,4,ready)) continue;
+                Assert::IsTrue(p.KeepCredit() && picture(n+2)==selected[i]+1);
+                Assert::IsTrue(!omitted || (i>firstVerified && i>=399));
+                p.Retired(ends[i]);
+                ++omitted;
+            }
+            Assert::IsTrue(firstVerified>200 && firstVerified<320);
+            const bool recoverBoth=fault==Follow::Clean || fault==Follow::Burst;
+            Assert::IsTrue(omitted==(recoverBoth ? 2 : 1) && verified==omitted);
+            Assert::IsTrue(arms==(recoverBoth || fault==Follow::NoCut || fault==Follow::NotReady ? 2 : 1));
+        }
+        // LG 59.9507 Hz. Admission was at 333.658 ms with three flips
+        // pending, 49.990 ms lead and only one confirmed queued hold.
+        TEST_METHOD(TwentiethSlotRequiresExactReceiptAndCurrentScanout) {
+            for (const double hz : {59.94,59.950727,60.}) {
+              for(int previous : {0,1,2,3,4}) {
+                Policy p;
+                auto c=Feed{}.c;
+                c.displayHz=hz;
+                const auto tick=[&](double x){return c.cutoff+std::llround(x*c.frequency/hz);};
+                const auto pic=[&](int i){return uint64_t(100+std::floor((i+.3)*c.inputHz/hz));};
+                const auto end=[&](int i){return tick(i-2.9+int(i>=120));};
+                DisplayCountersV1 counts{};
+                counts.fresh=true; counts.cutoff=c.cutoff;
+                Policy::Delay f{};
+                f.generation=c.output.generation; f.epoch=c.output.epoch; f.mode=3;
+                f.revision=c.output.revision; f.viewport=c.output.viewport; f.chain=c.output.chain;
+                // Publish before the slot so even a three-draw-old receipt
+                // was fresh when accepted. Poll the same sample at draw 200.
+                for(int i=10;i<=200;++i) {
+                    const uint32_t id=i;
+                    auto cut=i==200 ? Feed::Cut() : SceneDetectorResult{};
+                    cut.sourceSequence=pic(i)+2;
+                    p.Submitted(c,{pic(i)+2,pic(i),id,id-3,end(i),(i+.3)/hz,false,
+                        id+9997+unsigned(i>=123),7.,tick(i-3+int(i>=123))},cut);
+                    if(i>=40 && (i%5==0 || i==196)) {
+                        const int j=i>=196 ? 179-previous : i-21;
+                        f.source=pic(j); f.swapEnd=end(j); f.screen=tick(j+int(j>=120));
+                        counts.intervals=counts.displayed=j;
+                        counts.held=int(j>=120);
+                        p.Observe(end(i),f,counts);
+                    }
+                }
+                Assert::IsTrue(p.Armed() && p.AtCut(pic(201)+2));
+                f.source=pic(179); f.swapEnd=end(179); f.screen=tick(180);
+                counts.displayed=counts.intervals=179;
+                const auto trial=[&](int fault,int jitter) {
+                    Policy q=p;
+                    auto sample=f;
+                    auto counters=counts;
+                    const auto now=tick(200)+jitter;
+                    const auto sync=tick(199);
+                    const auto src=pic(201)+2;
+                    q.Submitted(c,{src,pic(201),201,fault==1 ? 199u : 198u,end(201),201.3/hz,false,
+                        fault==2 ? 10200u : 10199u,7.,fault==3 ? 0 : fault==4 ? sync-3000 : sync},{});
+                    if(fault==5) ++sample.swapEnd;
+                    if(fault==6) ++sample.source;
+                    if(fault==7) ++counters.held;
+                    if(fault==8) ++counters.gaps;
+                    if(fault==9) ++counters.discarded;
+                    if(fault==10) ++counters.repeated;
+                    if(fault==11) sample.mode=4;
+                    if(fault==12) counters.fresh=false;
+                    if(fault==13) ++sample.revision;
+                    if(fault==14) sample.uncertainPhase=true;
+                    if(fault==15) sample.screen-=previous ? 3500 : 1;
+                    if(fault!=16) q.Observe(now,sample,counters);
+                    const auto at=fault==17 ? now+3000 : now;
+                    return q.RefillInTime(c,4,at,0,true,202.3/hz) &&
+                        q.CanRetire(c,at,src,202.3/hz,202.55/hz,4,fault!=18);
+                };
+                for(int jitter : {500,1000,2000}) {
+                    Assert::IsTrue(trial(0,jitter)==(previous<=3));
+                    for(int fault=1;fault<=18;++fault) Assert::IsFalse(trial(fault,jitter));
+                }
+                Assert::IsFalse(trial(0,3000));
+                Assert::IsFalse(trial(0,167000));
+              }
+            }
+        }
+        TEST_METHOD(DistinctHoldImmediatelyFollowingVerifiedCutNeedsFreshEvidence) {
+            for(int lag : {12,15,17}) for(int delay : {1,2,3,5,9,14,23,36,48}) {
+                for (auto fault : {Follow::None, Follow::MissingEtw, Follow::MissingDxgi,
+                    Follow::NoPhase, Follow::Gap, Follow::Reset, Follow::Composed, Follow::DoubleJump,
+                    Follow::Discard, Follow::NoFreshVote, Follow::Clean, Follow::NoCut, Follow::NotReady})
+                    FollowVerifiedStep(lag,delay,fault);
+                // A rapid third step cannot chain a series of corrections.
+                if (delay<=2) FollowVerifiedStep(lag,delay,Follow::Burst);
+            }
+        }
+        // Eternals, LG Independent Flip, 2026-12-24. Actual ETW swap/screen
+        // pairs, DXGI hold IDs, trace PTS anchors and first confirmed cuts.
+        // Model intervening draws, observation delivery, FIFO and post-trim
+        // scanout. No timeout occurred in either live interval.
+        enum class Fault { None, MissingDxgi, MissingEtw, NoStep, Late, Reset, Gap,
+            SecondHold, Composed, Matched, NotReady, NoCut, ShortQueue, TightDeadline, NewOutput, StillLate };
+        static void ReplayQueuedHold(bool second,int lag,Fault fault=Fault::None,int offset=0,int early=6,
+            const SceneDetectorResult* entry=nullptr,bool valid=true,int batch=0) {
+            const int held=second ? 17102 : 6374;
+            const int slot=second ? 17138 : 7749;
+            const uint64_t confirm=second ? 6932 : 3178;
+            const int64_t before=second ? 2285166944471 : 2283377313425;
+            const int64_t after=second ? 2285167278183 : 2283377641700;
+            const double film=23.97654, hz=59.95084;
+            const auto pts=[&](int n) {
+                return second ? 228518.079338+(n-17199)/hz : 228360.550157+(n-7755)/hz;
+            };
+            const auto picture=[&](int n) {
+                return uint64_t(std::floor((pts(n)-(second ? 228516.983310 : 228360.330070))*film)
+                    + (second ? 6930 : 3174));
+            };
+            Policy p;
+            auto c=Feed{}.c;
+            c.inputHz=film; c.displayHz=fault==Fault::Matched ? film : hz;
+            const auto tick=[&](double n) { return std::llround(n*c.frequency/hz); };
+            const bool pair=batch==9 || batch==10;
+            int nextSlot=slot+150;
+            while (picture(nextSlot)!=picture(nextSlot-2) || picture(nextSlot+1)==picture(nextSlot)) ++nextSlot;
+            const auto extra=[&](int n) { return int(pair && n>=held+34)+int(batch==10 && n>=held+68); };
+            const auto screen=[&](int n) {
+                return n<held || fault==Fault::NoStep ? before+tick(n-held+1) : after+tick(n-held+extra(n));
+            };
+            const auto swap=[&](int n) -> int64_t {
+                if (n==held-1) return second ? 2285166590259LL : 2283377000308LL;
+                if (fault==Fault::Late && n>=held && n<=held+3) return before+tick(.95+.4*(n-held));
+                if ((batch==5 || batch==6) && n==held+1) return before+tick(1.25);
+                if ((batch==5 || batch==6) && n==held)
+                    return before+tick(batch==5 ? .797 : .95);
+                if (n==held) return second ? 2285166657031LL : 2283377121361LL;
+                return before+tick(n-held+1-(second ? 2.4 : 1.4));
+            };
+            int omitted=0,arms=0,verified=0,failed=0;
+            int published=held-120;
+            DisplayCountersV1 counts{};
+            counts.fresh=true; counts.cutoff=c.cutoff;
+            for (int i=held-120;i<=(pair ? nextSlot : slot)+112;++i) {
+                const auto id=uint32_t(i);
+                const int n=i+omitted;
+                const auto selected=picture(n);
+                const bool first=selected!=picture(n-1);
+                if ((i==held+3 && fault==Fault::Reset) || (i==held-30 && fault==Fault::NewOutput))
+                    ++c.output.revision;
+                const unsigned pending=(second ? 2u : 1u)+(id%2)+(i>=held)+(!second && i>=held && id%5==0);
+                SceneDetectorResult cut{};
+                if (selected+2==(pair && omitted ? picture(nextSlot) : confirm-(entry ? 1 : 0)) && first && fault!=Fault::NoCut) {
+                    cut=entry ? *entry : Feed::Cut();
+                    if (!entry || !cut.sourceSequence) cut.sourceSequence=selected+2;
+                }
+                // Across the hold, DXGI repeats the old sample, then reports
+                // two presents over three refreshes. A per-ID counter misses it.
+                const uint32_t observed=batch>=11 ? id-3 :
+                    batch ? (id-2==uint32_t(held) ? id-3 : id-2) : id-pending;
+                uint32_t refresh=batch ? observed+10000u : 0u;
+                if (batch && observed>=uint32_t(held)) {
+                    if (batch==1 || batch==5 || batch==6 || batch==7 || batch==8 || batch>=11) ++refresh;
+                    if (pair) refresh+=1+extra(observed);
+                    if (batch==3) refresh+=2;
+                    if (batch==4) refresh-=100;
+                }
+                p.Submitted(c,{selected+2,selected,id,observed,swap(i),pts(n),false,refresh,
+                    batch>=11 ? (i==slot-20 ? (batch==11 ? 19.015 : batch==12 ? 22. : 0.) : 9.) : 0.},cut);
+                if (batch==1 && i==held+3 && fault==Fault::None)
+                    Assert::IsTrue(p.NewStep() && p.StepSpan()==2 && p.CumulativeHolds()==1);
+                // Poll after first submission and at third-slot admission.
+                // Model the recorded third-draw lead and ~100 ms publications.
+                const bool third=!first && picture(n+1)==selected && p.AtCut(selected+2);
+                const int observedAt=i+int(third);
+                const auto now=third ? screen(i+1)-tick(second ? 4.04 : 3.12) : swap(i);
+                if ((first || third) && i>=held-120+lag) {
+                    published=(std::max)(held-120,held+offset+int(std::floor((observedAt-lag-held-offset)/6.))*6);
+                    // Hold back publications, then deliver a distinct stale
+                    // sample before catching up. Keep both clocks monotonic.
+                    int j=published;
+                    if (batch==7 && i<held+10)
+                        j=(std::min)(published,held-(i<held+6 ? 18 : 17));
+                    if (batch==8 && i<held+18) j=(std::min)(j,held-15);
+                    Policy::Delay f{};
+                    f.generation=c.output.generation; f.epoch=c.output.epoch;
+                    f.revision=c.output.revision; f.viewport=c.output.viewport;
+                    f.chain=c.output.chain; f.mode=fault==Fault::Composed ? 4 : 3;
+                    f.source=picture(j+(omitted && j>=slot)+(omitted==2 && j>=nextSlot-1)); f.swapEnd=swap(j);
+                    f.screen=screen(j)+(fault==Fault::StillLate && omitted && j>=slot ? tick(1) : 0);
+                    counts.intervals=counts.displayed=j;
+                    counts.held=extra(j)+(j>=held && fault!=Fault::MissingEtw)+(fault==Fault::SecondHold && j>=held+12);
+                    counts.dxgiHeld=(!batch && j>=held-early && fault!=Fault::MissingDxgi);
+                    counts.gaps=(fault==Fault::Gap && j>=held);
+                    const auto r=p.Observe(now,f,counts);
+                    arms+=r==Result::Armed;
+                    verified+=r==Result::Verified;
+                    failed+=r==Result::Unverified;
+                }
+                if (!p.AtCut(selected+2) || first || selected!=picture(n+1)) continue;
+                const double following=(second ? 228516.983310 : 228360.330070)+
+                    (double(selected+1)-(second ? 6930 : 3174))/film;
+                // Source 3181 callback from the trace. Interpolate 6936 from
+                // 6958 at the measured film rate. Keep three captures queued.
+                const int64_t tail=second ? 2285181550308LL-std::llround(22*c.frequency/film) : 2283606259258LL;
+                const auto queued=omitted ? 4u : fault==Fault::ShortQueue ? 2u : fault==Fault::TightDeadline ? 4u : 3u;
+                const auto admission=fault==Fault::TightDeadline ? now+tick(2.75) : now;
+                if (batch>=11) {
+                    // LG 17:19:38: 41.723 ms lead, 17.245 ms until refill.
+                    // Recreate that margin with fresh feedback, then check
+                    // missing history, a slower recent draw and stale feedback.
+                    Policy::Admission sample{};
+                    const auto when=screen(i+1)-417230;
+                    const auto callback=when-std::llround(c.frequency*(1./film-.017245));
+                    const auto reason=p.RefillBlock(c,3,when,callback,false,pts(n+1),sample);
+                    Assert::IsTrue((reason==nullptr)==(batch==11));
+                    Assert::IsTrue(sample.requiredMs>20.8 && sample.requiredMs<25.1);
+                    Assert::IsFalse(p.CanRetire(c,when+c.frequency/3,selected+2,pts(n+1),following,3,true));
+                    Assert::IsTrue(p.RefillBlock(c,3,when,callback+50000,false,pts(n+1),sample)!=nullptr);
+                }
+                if (!p.RefillInTime(c,queued,admission,tail,queued==4,pts(n+1)) ||
+                    !p.CanRetire(c,admission,selected+2,pts(n+1),following,queued,fault!=Fault::NotReady)) continue;
+                Assert::IsTrue(n+1==(omitted ? nextSlot : slot) && p.KeepCredit() && picture(n+2)==selected+1);
+                Assert::IsTrue(std::abs(p.PhaseMs()-1000./hz)<1.);
+                p.Retired(now);
+                ++omitted;
+            }
+            const bool eligible=valid && (fault==Fault::None || fault==Fault::StillLate);
+            Assert::IsTrue(omitted==int(eligible)*(pair && fault!=Fault::StillLate ? 2 : 1) && arms<=(pair ? 3 : 1));
+            Assert::IsTrue(verified==int(valid && fault==Fault::None)*(pair ? 2 : 1) && failed==int(fault==Fault::StillLate));
+        }
+        TEST_METHOD(CumulativeFilmRecoveryBridgesBatchedDxgiWithoutInventingDisplayEvidence) {
+            auto entry=Feed::Cut();
+            entry.sourceSequence=0;
+            entry.hardCutCandidate=entry.hardCutConfirmed=false;
+            entry.nearBlackEntry=entry.differenceEvaluated=true;
+            entry.eventFramesBack=0;
+            entry.sampleCount=576;
+            entry.changedSampleCount=60;
+            entry.averageLuma=96;
+            for (int lag : {12,15,17}) for (int offset=0;offset<6;++offset) {
+                ReplayQueuedHold(false,lag,Fault::None,offset,0,&entry,true,1);
+                ReplayQueuedHold(false,lag,Fault::None,offset,0,nullptr,true,1);
+            }
+            for (auto fault : {Fault::Matched,Fault::Composed,Fault::Gap,Fault::NoStep,Fault::Late,
+                Fault::Reset,Fault::SecondHold,Fault::MissingEtw,Fault::NotReady,Fault::ShortQueue,
+                Fault::TightDeadline,Fault::NoCut,Fault::StillLate})
+                ReplayQueuedHold(false,15,fault,0,0,&entry,true,1);
+            ReplayQueuedHold(false,15,Fault::None,0,0,&entry,true,5);
+            ReplayQueuedHold(false,15,Fault::None,0,0,&entry,true,7);
+            // A batched observer can report 15 draws of progress when
+            // already 18 submissions behind. All receipts are mandatory.
+            ReplayQueuedHold(false,15,Fault::None,0,0,&entry,true,8);
+            ReplayQueuedHold(false,15,Fault::Late,0,0,&entry,true,8);
+            for (int history : {11,12,13})
+                ReplayQueuedHold(false,15,Fault::None,0,0,&entry,true,history);
+            // Two distinct holds 34 presents apart, as observed on LG.
+            for (int offset=0;offset<6;++offset)
+                ReplayQueuedHold(false,15,Fault::None,offset,0,&entry,true,9);
+            ReplayQueuedHold(false,15,Fault::None,0,0,&entry,false,10);
+            ReplayQueuedHold(false,15,Fault::StillLate,0,0,&entry,true,9);
+            for (int bad : {2,3,4,6})
+                ReplayQueuedHold(false,15,Fault::None,0,0,&entry,false,bad);
+        }
+        TEST_METHOD(QueuedFilmHoldCanRecoverAtSparseBlackEntryOnlyWithCurrentEvidence) {
+            auto entry=Feed::Cut();
+            entry.sourceSequence=0;
+            entry.hardCutCandidate=entry.hardCutConfirmed=false;
+            entry.nearBlackEntry=entry.differenceEvaluated=true;
+            entry.eventFramesBack=0;
+            entry.sampleCount=576;
+            // Black Widow credits, events 26, 28 and 37 on the LG.
+            for (int changed : {75,60,80}) {
+                entry.changedSampleCount=changed;
+                entry.averageLuma=changed==80 ? 95 : 96;
+                for (bool second : {false,true})
+                    ReplayQueuedHold(second,15,Fault::None,0,6,&entry);
+            }
+            for (auto fault : {Fault::Matched,Fault::Composed,Fault::MissingEtw,Fault::MissingDxgi,
+                Fault::NotReady,Fault::TightDeadline,Fault::ShortQueue,Fault::Reset,Fault::SecondHold})
+                ReplayQueuedHold(false,15,fault,0,6,&entry);
+            for (int i=0;i<10;++i) {
+                auto stale=entry;
+                switch(i) {
+                    case 0: stale.averageLuma=97; break;
+                    case 1: stale.changedSampleCount=116; break;
+                    case 2: stale.safeBoundary=false; break;
+                    case 3: stale.hardCutCandidate=true; break;
+                    case 4: stale.sourceSequence=20; break;
+                    case 5: ++stale.generation; break;
+                    case 6: stale.differenceEvaluated=false; break;
+                    case 7: stale.sampleCount=0; break;
+                    case 8: stale.eventFramesBack=1; break;
+                    case 9: stale.nearBlackEntry=false; break;
+                }
+                ReplayQueuedHold(false,15,Fault::None,0,6,&stale,false);
+            }
+        }
+        TEST_METHOD(BothQueuedHoldsRecoverAtFirstEligibleCutWithoutConsumingCredit) {
+            for (bool second : {false,true})
+                for (int lag : {12,15,17})
+                    for (int early : {0,3,6})
+                        for (int offset=0;offset<6;++offset)
+                            ReplayQueuedHold(second,lag,Fault::None,offset,early);
+            ReplayQueuedHold(false,17,Fault::None,3,12);
+            ReplayQueuedHold(true,18,Fault::None,5,12); // final vote at the third slot
+        }
+        TEST_METHOD(QueuedHoldRejectsAmbiguousFeedbackUnsafeCutsAndFailedRecovery) {
+            for (const auto fault : {Fault::MissingDxgi,Fault::MissingEtw,Fault::NoStep,Fault::Late,
+                Fault::Reset,Fault::Gap,Fault::SecondHold,Fault::Composed,Fault::Matched,Fault::NotReady,
+                Fault::NoCut,Fault::ShortQueue,Fault::TightDeadline,Fault::NewOutput,Fault::StillLate}) ReplayQueuedHold(true,15,fault);
+        }
+        TEST_METHOD(RequireCorroborationAndSustainedExtraDisplayStockAfterTimeout) {
             for (int n=0;n<7;++n) {
                 Feed f;
                 for (uint32_t i=f.next;i<=32643;++i) {
                     auto d=f.Draw(i);
-                    if (n==0) d.timeout=false;
+                    if (n==0) d.timeout=false; // queues alone do not prove a hold
                     if (n==1 && i>=31795) d.displayed=i-3;
                     if (n==2 && i>=31794) f.c.inputHz=f.c.displayHz;
                     f.policy.Submitted(f.c,d,i==32640 ? f.Cut() : SceneDetectorResult{});
                     if (i%6) continue;
                     auto sample=f.Sample(i-8);
                     if (n==3) sample.mode=4;
-                    if (n==4 && i-8>=31791) sample.screen=f.Tick(i-8);
+                    if ((n==0 || n==4) && i-8>=31791) sample.screen=f.Tick(i-8);
                     f.counts.intervals=f.counts.displayed=i-8;
                     f.counts.held=10+(i-8>=31791 && n!=5);
                     f.counts.dxgiHeld=16+(i-8>=31791 && n!=6);

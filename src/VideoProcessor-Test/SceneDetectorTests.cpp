@@ -29,6 +29,132 @@ namespace Tests
 			return detector.Analyze(Input(pixels, sequence, generation));
 		}
 
+		struct MotionFrames
+		{
+			SceneDetector detector;
+			std::vector<uint16_t> pixels = std::vector<uint16_t>(64 * 54);
+			AnalysisLumaSource source{};
+			MotionFrames()
+			{
+				source.data = reinterpret_cast<const uint8_t*>(pixels.data());
+				source.dataBytes = pixels.size() * sizeof(uint16_t);
+				source.width = 64;
+				source.height = 36;
+				source.rowBytes = source.chromaRowBytes = 64 * sizeof(uint16_t);
+				source.format = AnalysisLumaFormat::P010;
+				source.encoding = VideoFrameEncoding::V210;
+				source.colorspace = ColorSpace::REC_709;
+				source.generation = 1;
+				source.range = AnalysisLumaRange::Limited;
+			}
+			SceneDetectorResult Frame(uint64_t sequence, int picture, int bar,
+				bool motion = true, int middle = -1, int x0 = 12, int x1 = 52)
+			{
+				for (int y = 0; y < 36; ++y)
+					for (int x = 0; x < 64; ++x)
+					{
+						const int active = middle >= 0 && x >= x0 && x < x1 ? middle : picture;
+						pixels[y * 64 + x] = uint16_t((y < 4 || y >= 32 ? bar : active) << 6);
+					}
+				auto input = Input(pixels, sequence);
+				input.analysisSource = &source;
+				input.motionCutRecovery = motion;
+				return detector.Analyze(input);
+			}
+		};
+
+		TEST_METHOD(LimitedFootroomBarNoiseSettlesOnlyContiguousMotionCut)
+		{
+			for (const auto range : { AnalysisLumaRange::Limited, AnalysisLumaRange::Full, AnalysisLumaRange::Unknown })
+			{
+				for (const bool motion : { false, true })
+				{
+					MotionFrames f;
+					f.source.range = range;
+					f.Frame(1, 512, 60, motion);
+					Assert::IsTrue(f.Frame(2, 200, 60, motion).hardCutCandidate);
+					const auto settled = f.Frame(3, 200, 64, motion);
+					const bool expected = motion && range == AnalysisLumaRange::Limited;
+					Assert::AreEqual(expected, settled.hardCutConfirmed);
+					Assert::AreEqual(expected, settled.safeBoundary);
+					Assert::AreEqual(uint32_t{223}, settled.histogramDistance);
+					if (expected)
+						Assert::AreEqual(uint8_t{1}, settled.eventFramesBack);
+				}
+			}
+		}
+
+		TEST_METHOD(BarNoiseCannotBridgeGapsModeChangesOrUnsettledPicture)
+		{
+			auto rejected = [](const SceneDetectorResult& r) {
+				Assert::IsTrue(r.hardCutCandidate && r.histogramDistance > 140);
+				Assert::IsFalse(r.hardCutConfirmed || r.safeBoundary);
+			};
+			MotionFrames cooldown;
+			cooldown.Frame(1, 512, 60);
+			cooldown.Frame(2, 200, 60);
+			Assert::IsTrue(cooldown.Frame(3, 200, 60).safeBoundary);
+			cooldown.Frame(4, 512, 60);
+			rejected(cooldown.Frame(5, 512, 64));
+
+			MotionFrames newBars;
+			newBars.Frame(1, 512, 512);
+			newBars.Frame(2, 200, 60);
+			rejected(newBars.Frame(3, 200, 64));
+			for (uint64_t off = 1; off <= 3; ++off)
+			{
+				MotionFrames switched;
+				switched.Frame(1, 512, 60, off != 1);
+				switched.Frame(2, 200, 60, off != 2);
+				rejected(switched.Frame(3, 200, 64, off != 3));
+			}
+
+			MotionFrames cut;
+			cut.Frame(1, 512, 60);
+			cut.Frame(2, 200, 60);
+			// Each probe has its own copy of the same pending cut.
+			auto probe = [&](uint64_t seq, int center, int bars, int middle = -1) {
+				auto pending = cut.detector;
+				rejected(cut.Frame(seq, center, bars, true, middle));
+				cut.detector = pending;
+			};
+			probe(4, 200, 64); // sequence gap
+			probe(3, 200, 72); // large change in the bars
+			probe(3, 200, 64, 190); // center crosses a bin
+			for (int luma : { 181, 196, 199, 201, 204, 219 })
+				probe(3, luma, 64); // even a small coherent fade is not noise
+		}
+
+		TEST_METHOD(BarNoiseDoesNotPromoteCentralMenuOrStoppedPan)
+		{
+			MotionFrames menu;
+			menu.Frame(1, 200, 60);
+			Assert::IsTrue(menu.Frame(2, 200, 60, true, 700).hardCutCandidate);
+			const auto overlay = menu.Frame(3, 200, 64, true, 700);
+			Assert::IsFalse(overlay.hardCutConfirmed || overlay.safeBoundary);
+
+			MotionFrames pan;
+			pan.Frame(1, 200, 60, true, 700, 0, 32);
+			Assert::IsTrue(pan.Frame(2, 700, 60, true, 200, 0, 32).hardCutCandidate);
+			const auto stopped = pan.Frame(3, 700, 64, true, 200, 0, 32);
+			Assert::IsFalse(stopped.hardCutConfirmed || stopped.safeBoundary);
+		}
+
+		TEST_METHOD(PictureShadowsAndRealDarkCutsKeepTheirHistogramEvidence)
+		{
+			MotionFrames f;
+			f.Frame(1, 205, 205);
+			Assert::IsTrue(f.Frame(2, 205, 205, true, 57).hardCutCandidate);
+			const auto changing = f.Frame(3, 205, 205, true, 76);
+			Assert::IsFalse(changing.hardCutConfirmed || changing.safeBoundary);
+
+			MotionFrames dark;
+			dark.Frame(1, 60, 450);
+			Assert::IsTrue(dark.Frame(2, 117, 450).hardCutCandidate);
+			const auto settled = dark.Frame(3, 117, 450);
+			Assert::IsTrue(settled.hardCutConfirmed && settled.safeBoundary);
+		}
+
 		TEST_METHOD(GradualNearBlackEntryReportsOnlyDarknessCause)
 		{
 			SceneDetector detector;

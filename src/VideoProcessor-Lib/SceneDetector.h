@@ -30,6 +30,8 @@ struct SceneDetectorInput
 	// Preferred format-neutral source. It is trailing to preserve existing
 	// positional P010 initializers while adapters migrate independently.
 	const AnalysisLumaSource* analysisSource = nullptr;
+	// Only enabled for film-to-high-refresh Smooth Motion cut recovery.
+	bool motionCutRecovery = false;
 };
 
 struct SceneDetectorResult
@@ -71,6 +73,7 @@ private:
 		std::array<uint16_t, COLUMNS * ROWS> luma{};
 		std::array<uint16_t, HISTOGRAM_BINS> histogram{};
 		uint32_t averageLuma = 0;
+		uint64_t limitedMotionSequence = 0;
 		bool valid = false;
 	};
 
@@ -84,9 +87,14 @@ private:
 	static Difference Compare(const Signature& a, const Signature& b,
 		uint16_t threshold);
 
+	static size_t QuietBarRows(const Signature& a, const Signature& b);
+	size_t MotionCutBarRows(const Signature& current) const;
+	bool SettledExceptForBarNoise(const Signature& current, const Difference& settling) const;
+
 	Signature m_previous;
 	Signature m_pendingHardCut;
 	uint8_t m_pendingHardCutFrames = 0;
+	size_t m_pendingBarRows = 0;
 	uint32_t m_pendingInitialAverageLumaDifference = 0;
 	uint32_t m_pendingInitialChangedSampleCount = 0;
 	uint32_t m_framesUntilNextEvent = 0;

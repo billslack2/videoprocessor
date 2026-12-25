@@ -223,7 +223,7 @@ class HeadroomWindow
     std::array<Point, 5120> points{}; // 10 s at the maximum supported 500 Hz
     size_t first = 0, count = 0;
     int64_t ticksPerSecond = 0;
-    bool copyPath = false;
+    bool drawOnlyPath = false;
     int64_t recent[5]{};
     double lastWait = 0;
 
@@ -253,13 +253,16 @@ public:
     }
 
     void Record(const OutputIntent& i, const PassiveDisplayProtocol::Message& e,
-        int64_t priorScreen, int64_t frequency)
+        int64_t priorScreen, int64_t frequency, bool filmWork = false)
     {
         const auto at = static_cast<int64_t>(e.screen);
         const auto packet = static_cast<int64_t>(e.packetEnd);
-        const bool copy = ComposedCopy(e.mode);
-        const double hz = copy ? i.renderBudgetHz : i.hz;
-        const double work = copy ? i.drawWorkMs : i.slotWorkMs;
+        // Source-paced film has one draw per movie frame. A display slot
+        // can be ready long before the next capture, so never charge its
+        // idle time or treat that slot as a one-refresh deadline.
+        const bool drawOnly = ComposedCopy(e.mode) || filmWork;
+        const double hz = drawOnly ? i.renderBudgetHz : i.hz;
+        const double work = drawOnly ? i.drawWorkMs : i.slotWorkMs;
         if (frequency <= 0 || priorScreen <= 0 || at <= priorScreen ||
             !(hz >= 10 && hz <= 500) || !(work >= 0) || !std::isfinite(work) ||
             !e.packetEnd || packet < static_cast<int64_t>(e.start) ||
@@ -268,13 +271,11 @@ public:
             return;
         }
         const double period = 1000.0 / hz;
-        // A composed copy has no waitable flip slot. Start with the same
-        // active draw as the CPU diagnostic and extend it from submission
-        // to packet completion. Present can block beyond that for VSync.
-        // Flip work already includes Present, so only add its uncovered tail.
-        const auto covered = copy ? i.start : i.end;
+        // Extend active draw work through packet completion. Refresh-paced
+        // flip work already includes Present, so only add its uncovered tail.
+        const auto covered = drawOnly ? i.start : i.end;
         const double tail = packet > covered ? (packet - covered) * 1000.0 / frequency : 0;
-        if (frequency != ticksPerSecond || copy != copyPath) Clear();
+        if (frequency != ticksPerSecond || drawOnly != drawOnlyPath) Clear();
         for (size_t j=4; j; --j) recent[j]=recent[j-1];
         recent[0]=priorScreen;
         lastWait=0;
@@ -285,11 +286,11 @@ public:
         // Packet completion may overlap the following draw. Preserve that
         // latency for diagnostics without charging it to submission cost.
         const double submit = work - lastWait;
-        if (frequency != ticksPerSecond || copy != copyPath) {
+        if (frequency != ticksPerSecond || drawOnly != drawOnlyPath) {
             ticksPerSecond = frequency;
-            copyPath = copy;
+            drawOnlyPath = drawOnly;
         }
-        const double flip = copy ? 0 : period + (priorScreen - packet) * 1000.0 / frequency;
+        const double flip = drawOnly ? 0 : period + (priorScreen - packet) * 1000.0 / frequency;
         while (count && (count == points.size() ||
                 (at - points[first].at) / frequency >= 10)) {
             first = (first + 1) % points.size();
@@ -349,7 +350,7 @@ public:
             const double throughPacket = p.submit + p.packetLag;
             const double remaining = p.period - throughPacket;
             // The legacy minima require real flip evidence.
-            if (!copyPath) {
+            if (!drawOnlyPath) {
                 if (!n || remaining < result.workMs) result.workMs = remaining;
                 if (!n || p.flip < result.flipMs) result.flipMs = p.flip;
                 ++result.samples;
@@ -734,9 +735,10 @@ class Meter
         // independent film span before Gap() invalidates its previous screen.
         const bool film = FilmPicture(i, e);
         unsigned filmCycles = 0;
-        if (film && cadenceAnchor && sameStream && mode == e.mode &&
+        const bool filmPair = film && cadenceAnchor && sameStream && mode == e.mode &&
             i.source == previous.source + 1 &&
-            PresentationConfig::MatchedSourceRate(previous.cadenceHz, i.cadenceHz)) {
+            PresentationConfig::MatchedSourceRate(previous.cadenceHz, i.cadenceHz);
+        if (filmPair) {
             const double periods = (at - screen) * i.hz / frequency;
             const double nearest = std::round(periods);
             if (nearest >= 1 && std::abs(periods - nearest) <= 0.04)
@@ -749,6 +751,10 @@ class Meter
             PresentationConfig::MatchedSourceRate(previous.renderBudgetHz, i.renderBudgetHz);
         // PresentMon flip paths: legacy, independent, composed and hardware-composed independent.
         const auto flip = [](uint32_t m) { return m==1 || m==3 || m==4 || m==8; };
+        // A matched film pair can measure work independently of the 2/3
+        // phase. Preserve the gap for all refresh-based correction counters.
+        const bool filmWork = filmPair && flip(mode) && !i.motionInput && !previous.motionInput &&
+            PresentationConfig::MatchedSourceRate(i.cadenceHz, i.renderBudgetHz);
         const bool switched = continuous && mode != e.mode && flip(mode) && flip(e.mode);
         // A viewport publication invalidates measurements for the old
         // framing, but two directly observed, consecutive presents can still
@@ -774,11 +780,11 @@ class Meter
                 totals.held += cycles - 1;
             } else Gap();
         } else if (screen && (!previous.perRefresh || !i.perRefresh)) {
-            if (copyWork) ++totals.gaps; // still no cadence evidence across unmatched rates
+            if (copyWork || filmWork) ++totals.gaps; // still no cadence evidence across unmatched rates
             else Gap();
         }
-        if (screen && (copyWork || (continuous && mode == e.mode && flip(mode))))
-            headroom.Record(i, e, screen, frequency);
+        if (screen && (copyWork || filmWork || (continuous && mode == e.mode && flip(mode))))
+            headroom.Record(i, e, screen, frequency, filmWork);
         else
             headroom.Clear();
         // One missing capture-clock pair only invalidates that delay.

@@ -197,6 +197,11 @@ public:
         const auto at=f.screen ? f.screen : i.start;
         const auto system=load.At(at,hz);
         if (!relative) {
+            // Compare against the first possible refresh, not the late scanout.
+            if (event.held && f.mode==3 && i.hz>0 && f.previousScreen && f.packet && i.end && hz>0)
+                DebugLog::Log("VP hold timing: id=%lld refreshes=%u predicted_present_margin_ms=%.3f predicted_packet_margin_ms=%.3f",
+                    event.start,f.cycles,1000./i.hz+(f.previousScreen-i.end)*1000./hz,
+                    1000./i.hz+(f.previousScreen-f.packet)*1000./hz);
             DebugLog::Log("VP display incident: id=%lld generation=%llu epoch=%llu source=%llu previous=%llu"
                 " held=%u skipped=%llu reused=%d discarded=%d observer_gaps=%llu suppressed=%llu"
                 " qpc_hz=%lld display_hz=%.6f observer_age_ms=%.3f coverage=matched",
@@ -287,6 +292,7 @@ struct PassiveDisplayObserver::State {
     std::atomic<uint64_t> previewRevision{0};
     std::atomic<uintptr_t> targetSwapchain{0};
     std::atomic<uint32_t> targetThread{0};
+    std::atomic<bool> cutUpdate{false};
     mutable std::mutex publicationMutex;
     DisplayCountersV2 publication;
     PresentationHeadroomV5 publishedHeadroom{};
@@ -545,7 +551,13 @@ struct PassiveDisplayObserver::State {
             if(!protocolValid) { if(!error || error==ERROR_NOT_READY) error=ERROR_INVALID_DATA; break; }
             meter.Drain(frequency);
             const uint64_t now=GetTickCount64();
+            // Keep the regular observer cadence. While film recovery is
+            // armed, publish available feedback on the existing worker poll
+            // instead of making the next cut wait for a 100 ms boundary.
+            const bool requested=cutUpdate.load(std::memory_order_relaxed) &&
+                cutUpdate.exchange(false,std::memory_order_relaxed);
             if(now>=nextPublish) { Publish(true); nextPublish=now+100; }
+            else if(requested) Publish(true);
             if((!hello && now-started>5000) || (hello && ((!lastStatusTick && now-started>5000) || (lastStatusTick && now-lastStatusTick>5000)))) {
 #if defined(VP_SCENE_CORRECTION)
                 const auto last=meter.Snapshot().lastPresent;
@@ -603,6 +615,9 @@ PassiveDisplayStatistics::DisplayDelay PassiveDisplayObserver::LatestDelay() con
     std::lock_guard<std::mutex> lock(state->publicationMutex);
     if (state->publication.cutoff != state->meter.Cutoff()) return {};
     return state->publishedDelay;
+}
+void PassiveDisplayObserver::RequestCutUpdate() const noexcept {
+    if (state) state->cutUpdate.store(true,std::memory_order_relaxed);
 }
 // No wait and no I/O from startup recovery or scene correction. On contention the current source advances.
 bool PassiveDisplayObserver::TrySample(PassiveDisplayStatistics::DisplayDelay& frame,

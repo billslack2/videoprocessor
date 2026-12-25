@@ -623,6 +623,10 @@ void StatsData::UpdateFrameHistory(FrameHistory& saved, uint64_t now, double hz)
         saved = {};
         return;
     }
+    // Native film on a faster display supplies ~120 samples in five
+    // seconds. Test completeness against source cadence, not scanout Hz.
+    if (hz>0 && filmCadence.sourceHz>0 && filmCadence.displayHz>0)
+        hz=filmCadence.sourceHz;
     if (saved.cutoff != displayCounters.cutoff || now < saved.tick ||
         (hz > 0 && saved.hz > 0 && !PresentationConfig::MatchedSourceRate(saved.hz,hz)) ||
         (displayCounters.lastPresent && displayCounters.lastPresent < saved.present))

@@ -263,6 +263,35 @@ namespace Tests
             q.emplace_back(); reject();
         }
 
+        TEST_METHOD(DirectFilmStagesOnlyExactHdrWithoutGrantingMatchedCadence)
+        {
+            auto p=pl_render_default_params;
+            auto peak=pl_peak_detect_high_quality_params;
+            peak.allow_delayed=false;
+            p.peak_detect_params=&peak;
+            for (double film : {24.,24000./1001,23.97654}) {
+                for (double display : {60.,60000./1001,59.95084}) {
+                    Assert::IsTrue(EarlyHdrReadback::TransferRate(film,display,true,p));
+                    Assert::IsFalse(EarlyHdrReadback::TransferRate(film,display,false,p));
+                    Assert::IsFalse(PresentationConfig::MatchedSourceRate(film,display));
+                    Assert::IsFalse(PresentationConfig::MatchedCaptureRate(film,display));
+                }
+            }
+            for (double hz : {0.,23.5,25.,30.,50.,55.})
+                Assert::IsFalse(EarlyHdrReadback::TransferRate(hz,59.951,true,p));
+            for (double display : {0.,25.,48.,50.,75.,120.})
+                Assert::IsFalse(EarlyHdrReadback::TransferRate(24.,display,true,p));
+            p.num_hooks=1;
+            Assert::IsFalse(EarlyHdrReadback::TransferRate(24.,60.,true,p));
+            p.num_hooks=0;
+            peak.allow_delayed=true;
+            Assert::IsFalse(EarlyHdrReadback::TransferRate(24.,60.,true,p));
+            p.peak_detect_params=nullptr;
+            Assert::IsFalse(EarlyHdrReadback::TransferRate(24.,60.,true,p));
+            for (double matched : {24.,24000./1001,50.,60000./1001,60.})
+                Assert::IsTrue(EarlyHdrReadback::TransferRate(matched,matched,false,p));
+        }
+
         TEST_METHOD(EarlyHdrWakesOnlyWithTimeRemainingInsideOneInputPeriod)
         {
             for(double hz : {23.976,24.0,25.0,29.97,50.0,59.94,60.0}) {

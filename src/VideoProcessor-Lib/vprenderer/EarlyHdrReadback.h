@@ -1,6 +1,7 @@
 #pragma once
 #include <vprenderer/D3D11PlanarStage.h>
 #include <libplacebo/renderer.h>
+#include <PresentationRates.h>
 #include <algorithm>
 #include <cmath>
 
@@ -17,6 +18,16 @@ public:
                 revision==c.revision && viewport==c.viewport;
         }
     };
+    // Upload eligibility only. Film on a faster display still consumes one
+    // source per draw when motion is off. It has no matched-rate flip credit.
+    static bool TransferRate(double inputHz,double displayHz,bool directFilmHdr,
+                             const pl_render_params& params) {
+        if (PresentationConfig::MatchedSourceRate(inputHz,displayHz)) return true;
+        return directFilmHdr && PresentationConfig::FilmTo60(inputHz,displayHz) &&
+            params.peak_detect_params && !params.peak_detect_params->allow_delayed &&
+            !params.num_hooks && !params.lut;
+    }
+    bool Enabled() const { return enabled; }
     // Wake once inside the existing predicate wait. If the predicted input
     // is too close, already late, or the queue has no reserve, do nothing.
     static double WakeMs(double hz, double ageMs) {
