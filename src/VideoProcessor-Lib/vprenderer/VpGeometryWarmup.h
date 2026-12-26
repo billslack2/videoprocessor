@@ -66,6 +66,21 @@ bool Run(pl_gpu gpu,pl_log log,pl_cache cache,const Plan& plan,
     bool (*filmFi)(pl_gpu,pl_renderer,const pl_frame&,const pl_frame&,pl_render_params&)=nullptr)
 {
     if(!gpu || !cache || !plan.count || !format || !params.dynamic_constants) return false;
+    // A private FilmFI worker exercises the FP16 route only. Keep the
+    // input encoding, calibration and output contract from initialization.
+    // The mastering volume can change without a new HDMI mode or crop.
+    const bool privateFilm=filmFi && variant!=0;
+    if(privateFilm && variant!=1) {
+        const bool container=variant==3;
+        const bool low=variant==4;
+        auto& hdr=src.color.hdr;
+        hdr={};
+        hdr.prim=*pl_raw_primaries_get(container ? PL_COLOR_PRIM_BT_2020 : PL_COLOR_PRIM_DISPLAY_P3);
+        hdr.min_luma=low ? .05f : .005f;
+        hdr.max_luma=low ? 250.f : 4000.f;
+        hdr.max_cll=low ? 250.f : 1000.f;
+        hdr.max_fall=low ? 100.f : 400.f;
+    }
     Resources resources{gpu};
     resources.rr=pl_renderer_create(log,gpu);
     if(!resources.rr) return false;
@@ -94,7 +109,7 @@ bool Run(pl_gpu gpu,pl_log log,pl_cache cache,const Plan& plan,
     params.hooks=nullptr; params.num_hooks=0;
     // Independent synthetic histories for the optional startup workers.
     // The ordinary geometry pass has already run on the startup device.
-    for(unsigned i=variant>1 ? plan.count-1 : 0;i<plan.count;++i) {
+    for(unsigned i=variant>1 ? plan.count-1 : 0;!privateFilm && i<plan.count;++i) {
         const auto& shape=plan.shapes[i];
         src.crop=shape.source; dst.crop=shape.target;
         const int before=pl_cache_objects(cache);
@@ -106,7 +121,7 @@ bool Run(pl_gpu gpu,pl_log log,pl_cache cache,const Plan& plan,
     if (filmFi) {
         // The ordinary direct pass renders into the swapchain format. FilmFI
         // first maps into FP16 and dithers separately. Exercise both passes
-        // on the startup device, including the distinct dark HDR path.
+        // with synthetic inputs, including the distinct dark HDR paths.
         auto draw=[&](const Shape& shape,const char* name) {
             src.crop=shape.source; dst.crop=shape.target;
             const int before=pl_cache_objects(cache);
@@ -118,9 +133,18 @@ bool Run(pl_gpu gpu,pl_log log,pl_cache cache,const Plan& plan,
         if(!draw(plan.shapes[0],"filmfi_fit"))return false;
         if(plan.count>1 && !draw(plan.shapes[1],"filmfi_cropped"))return false;
         if(src.color.transfer==PL_COLOR_TRC_PQ && params.peak_detect_params) {
-            const float black[4]={0.f,0.f,0.f,1.f};
+            // Neutral chroma and legal limited-range black. A low, nonzero
+            // PQ signal also exercises measured peaks below the target white
+            // when the detector discards fully black samples.
+            const float black[4]={64.f/1024.f,0.f,0.f,1.f};
             pl_tex_clear(gpu,resources.tex[0],black);
             if(!draw(plan.shapes[0],"filmfi_dark"))return false;
+            if(privateFilm) {
+                const float dim[4]={.25f,0.f,0.f,1.f};
+                pl_tex_clear(gpu,resources.tex[0],dim);
+                if(!draw(plan.shapes[0],"filmfi_dim_fit") ||
+                    (plan.count>1 && !draw(plan.shapes[1],"filmfi_dim_cropped")))return false;
+            }
         }
         return true;
     }

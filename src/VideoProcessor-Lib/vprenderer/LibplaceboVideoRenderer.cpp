@@ -66,6 +66,7 @@
 #include <vprenderer/PlaybackPreparation.h>
 #include <vprenderer/AlphaRecoveryHistory.h>
 #include <vprenderer/VpGeometryWarmup.h>
+#include <vprenderer/FilmFiCadence.h>
 #include "DxgiFlipQueue.h"
 #include <vprenderer/LibplaceboDisplayLut.h>
 #include <vprenderer/LibplaceboCalibrationLutPolicy.h>
@@ -792,11 +793,15 @@ namespace
         uint64_t lastKey=0;
         size_t lastBytes=0;
         bool sawFadeKey=false;
+        using Keys=std::array<uint64_t,64>;
+        Keys* startupKeys=nullptr;
         // Match the extra object in the isolated LG fade traces. No allocation,
         // cache access, or logging inside the cache callback.
         static void OnStore(void*,pl_cache_obj obj) {
             auto* p=current;
             if (p && obj.size) {
+                if(p->startupKeys && p->stores<p->startupKeys->size())
+                    (*p->startupKeys)[p->stores]=obj.key;
                 ++p->stores;
                 p->lastKey=obj.key;
                 p->lastBytes=obj.size;
@@ -4997,6 +5002,8 @@ struct LibplaceboVideoRenderer::Impl
     StartupFlipRecovery startupFlip; // render thread only
     SmoothMotionStartup motionStartup;
     SmoothMotionStartup::DrawClock motionClock;
+    VpFilmFi::Cadence filmFiCadence;
+    double filmFiDisplayHz=0.;
     bool finishMotionOff=false; // render thread only, one final linear batch
     MotionConfig::Settings deferredMotionOff{};
     uint64_t lastFilmFiLog=0;
@@ -10038,10 +10045,11 @@ struct LibplaceboVideoRenderer::Impl
                     int(dst.color.primaries),int(dst.color.transfer),dst.color.hdr.min_luma,dst.color.hdr.max_luma,
                     int(targetPrimaries),int(dst.repr.bits.color_depth),renderParams.peak_detect_params->smoothing_period);
             char count[3]{};
-            // Only an eligible film-to-60 HDR mixer enters the expanded warmup.
-            // An explicit zero retains the previous fade-only control for comparisons.
-            int workers=mixer ? 2 : 0;
-            if (mixer && GetEnvironmentVariableA("VP_SM_WARM_WORKERS",count,3)==1 &&
+            // The mixer and FilmFI use different render paths. Prepare the
+            // eligible HDR path on private devices before admitting capture.
+            const bool warmFilm=filmFi && !control && src.color.transfer==PL_COLOR_TRC_PQ;
+            int workers=(mixer || warmFilm) ? 2 : 0;
+            if (workers && GetEnvironmentVariableA("VP_SM_WARM_WORKERS",count,3)==1 &&
                 (count[0]=='0'||count[0]=='1'||count[0]=='2'||count[0]=='4'))
                 workers=count[0]-'0';
             ProgramSample sample(log);
@@ -10055,7 +10063,7 @@ struct LibplaceboVideoRenderer::Impl
                             name,sample.stores,sample.lastKey,sample.lastBytes,int(sample.sawFadeKey));
                     sample.translations=sample.hits=sample.stores=0;sample.compileMs=0;sample.sawFadeKey=false;
                 },workers ? nullptr : mixer,mixer ? sourceHz/outputHz : 0.,aspect,MotionShaderTrace(),0,
-                filmFi && !control ? &TemporalRenderer::WarmFilmFi : nullptr);
+                filmFi && !control && !workers ? &TemporalRenderer::WarmFilmFi : nullptr);
             sample.Finish();
             if (warmed && workers) {
                 CComPtr<IDXGIDevice> dxgi;
@@ -10096,11 +10104,17 @@ struct LibplaceboVideoRenderer::Impl
                         for(int v=index+1;v<=4;v+=workers) {
                             const auto job=SteadyClock::now();
                             ProgramSample trace(local.logger);
+                            ProgramSample::Keys keys{};
+                            if(warmFilm && MotionShaderTrace())trace.startupKeys=&keys;
                             bool ok=VpGeometryWarmup::Run(gpu,local.logger,cache,plan,w,h,ow,oh,!p210,
                                 ten?"rgb10a2":"rgba8",src,dst,renderParams,
                                 [](const char*,bool,double,int,double){},
-                                mixer,sourceHz/outputHz,aspect,false,v);
+                                mixer,sourceHz/outputHz,aspect,false,v,
+                                warmFilm ? &TemporalRenderer::WarmFilmFi : nullptr);
                             trace.Finish();
+                            if(trace.startupKeys)
+                                for(size_t k=0;k<keys.size() && k<trace.stores;++k)
+                                    DebugLog::Log("VP FilmFI warm cache: variant=%d object=%zu key=%016llx",v,k,keys[k]);
                             done[v-1]=ok;
                             DebugLog::Log("VP warm job: index=%d variant=%d ok=%d wall_ms=%.3f translates=%u compile_ms=%.3f dxbc_hits=%u stores=%u fade_key=%d",
                                 index,v,int(ok),VpGeometryWarmup::Ms(job),trace.translations,trace.compileMs,
@@ -22259,6 +22273,10 @@ releaseDriftBaseRetention =
                 temporalRenderer.ScheduledOutputRateHz(),counts.filmFiQueued,counts.filmFiGenerated,
                 counts.filmFiOriginal,counts.filmFiFallback,temporalRenderer.FilmFiWorkerWorstUs(),
                 counts.sourceRenders,counts.sourceReuses);
+            if (temporalRenderer.FilmFiActive())
+                DebugLog::Log("VP FilmFI cadence: source=%llu display_hz=%.6f credit_hz=%.6f timeline_hz=%.6f waited=%u window_hz=%.6f",
+                    sourceSequence,filmFiDisplayHz,filmFiCadence.MeasuredHz(),temporalRenderer.ScheduledOutputRateHz(),
+                    filmFiCadence.WindowWaits(),filmFiCadence.WindowHz());
             const auto& f=counts.filmFiReasons;
             const auto peak=temporalRenderer.TakeFilmFiPeak();
             const auto worker=temporalRenderer.TakeFilmFiWorkerWindow();
@@ -24193,6 +24211,14 @@ releaseDriftBaseRetention =
         presentationTelemetry.RecordSubmission(record);
         presentationTelemetry.Observe(sample);
         const double slotWorkMs = ObserveFlip(record, sample, previousDisplay, nativeSwapchain.p, stages, sourceHz);
+        // A successful flip consumes one output tick, including inserts.
+        // Software pacing and queued credits are not observations of DXGI rate.
+        if (record.temporalActive && temporalRenderer.FilmFiActive() && filmFiDisplayHz>0. &&
+            flipQueue.Active() && !flipQueue.Bypassed() && !flipQueue.TimedOut()) {
+            const bool paced=flipQueue.PacingMs()>0. || flipQueue.SoftwareWaitMs()>0.;
+            filmFiCadence.Observe(flipQueue.ReadyAt(),record.submitQpc,sample.qpcFrequency,
+                paced ? 0. : flipQueue.CreditWaitMs());
+        } else filmFiCadence.Reset();
         // Use the existing submission and qualified DXGI sample. No additional
         // device calls, queries, allocation, logging or waits on this path.
         const auto& shown = presentationTelemetry.DisplayedFrame();
@@ -30758,11 +30784,23 @@ void LibplaceboVideoRenderer::RenderLoop()
                     DebugLog::Log("libplacebo source metadata changed: source=%llu (%s/%s -> %s/%s)",
                         sourceSequence,CStringA(ToString(priorEotf)).GetString(),CStringA(ToString(priorColor)).GetString(),
                         CStringA(ToString(inputEotf)).GetString(),CStringA(ToString(inputColor)).GetString());
+                const bool fields=state&&state->displayMode&&state->displayMode->IsInterlaced();
+                const int fieldOrder=state&&state->displayMode?static_cast<int>(state->displayMode->FirstFieldOrder()):0;
+                // The physical output still selects the mode, buffer policy and
+                // draw deadline. Only FilmFI's future PTS steps follow delivery.
+                const bool estimateFilmFi=!m_embeddedPreview && !cadenceRepeat &&
+                    m_impl->flipQueue.Active() && TemporalRenderer::WillFilmFi(
+                        m_impl->activeSettings.motion,captureRateHz,motionDisplayHz,fields,fieldOrder);
+                if(!estimateFilmFi || frame.IsSourceDiscontinuity() ||
+                    m_impl->flipQueue.Bypassed() || m_impl->flipQueue.TimedOut())
+                    m_impl->filmFiCadence.Reset();
+                m_impl->filmFiDisplayHz=estimateFilmFi ? motionDisplayHz : 0.;
+                const double filmFiPaceHz=estimateFilmFi ? m_impl->filmFiCadence.Hz(
+                    motionDisplayHz,frameGeneration,m_impl->displayCadenceOutputEpoch) : 0.;
                 m_impl->temporalRenderer.Begin(m_impl->activeSettings.motion,captureRateHz,motionDisplayHz,
-                    state&&state->displayMode&&state->displayMode->IsInterlaced(),
-                    state&&state->displayMode?static_cast<int>(state->displayMode->FirstFieldOrder()):0,
-                    temporalCaptureEpoch,sourceSequence,sourcePts,frame.IsSourceDiscontinuity(),
-                    sourceSubtitleComposition,cadenceRepeat,inputEotf,inputColor,m_impl->subtitlePreparationFallback);
+                    fields,fieldOrder,temporalCaptureEpoch,sourceSequence,sourcePts,frame.IsSourceDiscontinuity(),
+                    sourceSubtitleComposition,cadenceRepeat,inputEotf,inputColor,m_impl->subtitlePreparationFallback,
+                    filmFiPaceHz);
                 // Off normally clears both not-yet-displayed linear inputs.
                 // Use at most a normal three-draw batch to show them once in
                 // order and join current PTS. Begin invalidates stale packets
@@ -31044,6 +31082,8 @@ void LibplaceboVideoRenderer::RenderLoop()
                     if (m_impl->motionPeakAvailable) m_impl->temporalRenderer.CancelMotionPeak();
                     presentationPaused=state && m_impl->lastRenderPresentationPaused;
                     ++renderedMotionDraws;
+                    if (estimateFilmFi && (!rendered || m_impl->renderLoadSubmissionSerial!=beforeSubmission+1))
+                        m_impl->filmFiCadence.Reset();
                     if (paceMotion) {
                         if (rendered && m_impl->renderLoadSubmissionSerial==beforeSubmission+1)
                             motionClock.Submitted(motionStart);

@@ -234,6 +234,28 @@ struct Fixture {
             require(ok && draws==3 && !t.HistoryDepth() && !t.ProcessingSnapshot().sourceRenders,
                     "Synthetic FilmFI startup passes failed or leaked into live state");
         }
+        dst.repr.bits.sample_depth=dst.repr.bits.color_depth=10;
+        dst.color.primaries=PL_COLOR_PRIM_BT_2020;
+        dst.color.transfer=PL_COLOR_TRC_GAMMA24;
+        dst.color.hdr.max_luma=79.f;
+        auto mapping=pl_color_map_default_params;
+        mapping.contrast_recovery=.10f;
+        params.color_map_params=&mapping;
+        for(int pass=0;pass<2;++pass) {
+            const int initial=pl_cache_objects(cache);
+            for(int v=1;v<=4;++v) {
+                int draws=0;
+                const bool ok=VpGeometryWarmup::Run(gpu,log,cache,plan,W,H,W,H,false,
+                    "rgb10a2",src,dst,params,[&](const char* name,bool success,double,int,double) {
+                        if(success && std::string(name).find("filmfi_")==0)++draws;
+                    },nullptr,0.,2.35,false,v,&TemporalRenderer::WarmFilmFi);
+                require(ok && draws==5 && !t.HistoryDepth() && !t.ProcessingSnapshot().sourceRenders,
+                        "HDR mastering or fade preparation failed or leaked into live state");
+            }
+            const int added=pl_cache_objects(cache)-initial;
+            std::printf("warmup=filmfi_hdr pass=%d added=%d\n",pass,added);
+            require(!pass || !added,"FilmFI prepared HDR programs were not reusable");
+        }
     }
     void run(bool complete,bool hdr=false) {
         hdrTest=hdr;

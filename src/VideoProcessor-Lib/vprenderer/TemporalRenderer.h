@@ -444,7 +444,7 @@ public:
         bool inputInterlaced,int inputOrder,uint64_t epoch,uint64_t sequence,double pts,bool discontinuity,
         bool sourceSubtitleComposition=false,bool cadenceRepeat=false,
         EOTF eotf=EOTF::UNKNOWN,ColorSpace color=ColorSpace::UNKNOWN,
-        bool subtitlePreparationPending=false) {
+        bool subtitlePreparationPending=false,double filmFiPaceHz=0.) {
         pendingComposition=subtitlePreparationPending;
         // Strength is applied at synthesis and checked on presentation.
         // It cannot invalidate existing source pixels or restart the clock.
@@ -514,7 +514,11 @@ public:
         }
         // Both interpolation and blending use the display clock. Deinterlacing
         // produces the configured number of fields or frames per source.
-        const double outputHz = mixing ? displayHz : nominalHz;
+        // Do not move nextOutput or reset source history as DXGI feedback
+        // settles. New increments alone determine the cadence of future draws.
+        const bool corrected=filmFiActive && filmFiPaceHz>0. &&
+            filmFiPaceHz<=displayHz && filmFiPaceHz>=displayHz*0.998;
+        const double outputHz = corrected ? filmFiPaceHz : mixing ? displayHz : nominalHz;
         displayDuration=1.0/outputHz;
         const double start=pts-delay*sourceDuration;
         if(!initialized){nextOutput=start;initialized=true;}

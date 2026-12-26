@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "CppUnitTest.h"
 #include <vprenderer/TemporalRenderer.h>
+#include <vprenderer/FilmFiCadence.h>
 #include <vprenderer/PackedRgbGpuUpload.h>
 #include <vprenderer/NativeStatsOverlayPlacement.h>
 #include <vprenderer/DisplayFrameCache.h>
@@ -1178,6 +1179,92 @@ TEST_CLASS(MotionRendererTests){public:
         Assert::AreEqual(uint64_t(0),first.temporal.LastSubtitleSequence());
         // Release the retained second-device owner before that fixture dies.
         first.temporal.Clear();
+    }
+    TEST_METHOD(FilmFiCadenceTracksSparseComposedFlipCreditsWithoutRewindingPts) {
+        constexpr double source=24000./1001.,display=60.,delivered=59.9507;
+        constexpr int64_t frequency=10000000;
+        MotionConfig::Settings cfg{};
+        cfg.filmFi=true;cfg.smoothMotion="off";cfg.deinterlace="off";
+        TemporalRenderer tr;
+        VpFilmFi::Cadence cadence;
+        int draws=0;
+        double next=-2./source,lastHz=display;
+        // Ten minutes would accumulate almost 30 excess draws at fixed 60.
+        for(int i=0;i<14400;++i) {
+            const double hz=cadence.Hz(display,2,3);
+            Assert::IsTrue(hz<=display && hz>=display*.9985 && std::abs(hz-lastHz)<display*.000076);
+            tr.Begin(cfg,source,display,false,0,1,i+1,i/source,false,false,false,
+                EOTF::UNKNOWN,ColorSpace::UNKNOWN,false,hz);
+            Assert::IsTrue(tr.FilmFiActive() && !tr.skipOutput);
+            Assert::IsTrue(tr.outputs.size()==2 || tr.outputs.size()==3);
+            Assert::AreEqual(hz,tr.ScheduledOutputRateHz(),1e-8);
+            for(double pts:tr.outputs) {
+                Assert::AreEqual(next,pts,1e-8);
+                next+=1./hz;
+                // Only one of every five draws waits. Vary the position of
+                // that wait and alternate expensive source vs cheap reuse.
+                const bool waited=draws%5==(draws/120)%5;
+                const auto ready=4273730303873LL+std::llround(draws*double(frequency)/delivered)
+                    +(draws%7-3)*100+(waited?0:30000);
+                cadence.Observe(ready,ready+(pts==tr.outputs.front()?90000:3200),frequency,waited?5.:.002);
+                ++draws;
+            }
+            lastHz=hz;
+        }
+        Assert::AreEqual(delivered,cadence.MeasuredHz(),.001);
+        Assert::AreEqual(delivered,lastHz,.001);
+        Assert::IsTrue(std::abs(draws-14400.*delivered/source)<2.);
+        Assert::AreEqual(2000./source,tr.DelayMs(),1e-6);
+        cfg.filmFi=false;cfg.smoothMotion="always";
+        tr.Begin(cfg,source,display,false,0,1,14401,14400./source,false,false,false,
+            EOTF::UNKNOWN,ColorSpace::UNKNOWN,false,lastHz);
+        Assert::AreEqual(display,tr.ScheduledOutputRateHz(),1e-8);
+    }
+    TEST_METHOD(FilmFiCadenceRejectsBusyPollsOverloadAndSpuriousSlowWindows) {
+        const auto check=[](double requested,double delivered,double waitMs,bool late,bool disturbed) {
+            VpFilmFi::Cadence cadence;
+            for(int i=0;i<960;++i) {
+                Assert::AreEqual(requested,cadence.Hz(requested,1,1));
+                const auto ready=10000000LL+std::llround(i*1.e7/delivered)+
+                    (disturbed && i>=240 && i<360 ? 16500 : 0);
+                cadence.Observe(ready,ready+(late?160000:4000),10000000,i%2?waitMs:0.);
+            }
+            Assert::AreEqual(requested,cadence.Hz(requested,1,1));
+        };
+        check(60000./1001.,60000./1001.,6.,false,false); // matched
+        check(60000./1001.,59.9507,6.,false,false);      // spare capacity
+        check(60.,59.9507,.01,false,false);               // already free
+        check(60.,59.9507,4.,true,false);                 // heavy draws
+        check(60.,59.9507,21.,false,false);               // timeout
+        check(60.,59.8,4.,false,false);                   // outside the rate bound
+        check(60.,60.,4.,false,true);                     // single delayed window
+    }
+    TEST_METHOD(FilmFiCadenceDropsStaleEvidenceOnChangesAndStalls) {
+        constexpr int64_t frequency=10000000;
+        VpFilmFi::Cadence cadence;
+        int64_t ready=0;
+        const auto acquire=[&] {
+            cadence.Reset();
+            for(int i=0;i<480;++i) {
+                const double hz=cadence.Hz(60.,1,1);
+                if(i<360)Assert::AreEqual(60.,hz);
+                ready=frequency+std::llround(i*double(frequency)/59.9507);
+                cadence.Observe(ready,ready+4000,frequency,i%2?8.:.001);
+            }
+            Assert::AreEqual(59.9507,cadence.Hz(60.,1,1),.001);
+        };
+        acquire();Assert::AreEqual(60.,cadence.Hz(60.,2,1));
+        acquire();Assert::AreEqual(60.,cadence.Hz(60.,1,2));
+        acquire();Assert::AreEqual(59.94,cadence.Hz(59.94,1,1));
+        acquire();cadence.Observe(ready,ready+4000,frequency,8.);
+        Assert::AreEqual(0.,cadence.MeasuredHz());
+        acquire();cadence.Observe(ready+frequency,ready+frequency+4000,frequency,8.);
+        Assert::AreEqual(0.,cadence.MeasuredHz());
+        for(int i=0;i<20;++i)cadence.Hz(60.,1,1);
+        Assert::AreEqual(60.,cadence.Hz(60.,1,1));
+        acquire();cadence.Reset();
+        Assert::AreEqual(0.,cadence.MeasuredHz());
+        Assert::AreEqual(60.,cadence.Hz(60.,1,1));
     }
     TEST_METHOD(FilmFiStartsOnHdmiModeThenAcceptsMeasuredRateWithoutRestarting) {
         MotionConfig::Settings cfg{};
