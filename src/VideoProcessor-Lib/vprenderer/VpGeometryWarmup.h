@@ -62,7 +62,8 @@ template<class Report>
 bool Run(pl_gpu gpu,pl_log log,pl_cache cache,const Plan& plan,
     int w,int h,int ow,int oh,bool is420,const char* format,
     pl_frame src,pl_frame dst,pl_render_params params,Report report,
-    const pl_filter_config* mixer=nullptr,double duration=0.,double aspect=0.,bool diagnostic=false,int variant=0)
+    const pl_filter_config* mixer=nullptr,double duration=0.,double aspect=0.,bool diagnostic=false,int variant=0,
+    bool (*filmFi)(pl_gpu,pl_renderer,const pl_frame&,const pl_frame&,pl_render_params&)=nullptr)
 {
     if(!gpu || !cache || !plan.count || !format || !params.dynamic_constants) return false;
     Resources resources{gpu};
@@ -78,6 +79,7 @@ bool Run(pl_gpu gpu,pl_log log,pl_cache cache,const Plan& plan,
             !(t.format->caps & PL_FMT_CAP_BLITTABLE) ||
             (i!=2 && !(t.format->caps & PL_FMT_CAP_SAMPLEABLE))) return false;
         t.sampleable=i!=2; t.renderable=true; t.blit_dst=true;
+        t.blit_src=filmFi && i!=2;
         resources.tex[i]=pl_tex_create(gpu,&t);
         if(!resources.tex[i]) return false;
         const float neutral[]={0.5f,0.5f,0.5f,1};
@@ -100,6 +102,27 @@ bool Run(pl_gpu gpu,pl_log log,pl_cache cache,const Plan& plan,
         const bool ok=pl_render_image(resources.rr,&src,&dst,&params);
         report(shape.name,ok,Ms(begin),pl_cache_objects(cache)-before,i?0.0:allocationMs);
         if(!ok) return false;
+    }
+    if (filmFi) {
+        // The ordinary direct pass renders into the swapchain format. FilmFI
+        // first maps into FP16 and dithers separately. Exercise both passes
+        // on the startup device, including the distinct dark HDR path.
+        auto draw=[&](const Shape& shape,const char* name) {
+            src.crop=shape.source; dst.crop=shape.target;
+            const int before=pl_cache_objects(cache);
+            const auto begin=Clock::now();
+            const bool ok=filmFi(gpu,resources.rr,src,dst,params);
+            report(name,ok,Ms(begin),pl_cache_objects(cache)-before,0.);
+            return ok;
+        };
+        if(!draw(plan.shapes[0],"filmfi_fit"))return false;
+        if(plan.count>1 && !draw(plan.shapes[1],"filmfi_cropped"))return false;
+        if(src.color.transfer==PL_COLOR_TRC_PQ && params.peak_detect_params) {
+            const float black[4]={0.f,0.f,0.f,1.f};
+            pl_tex_clear(gpu,resources.tex[0],black);
+            if(!draw(plan.shapes[0],"filmfi_dark"))return false;
+        }
+        return true;
     }
     if (mixer && duration>0 && aspect>0 && plan.count>=2) {
         // Use only the startup renderer and neutral surfaces. Unique signatures

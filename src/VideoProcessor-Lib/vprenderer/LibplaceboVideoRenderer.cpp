@@ -9955,10 +9955,10 @@ struct LibplaceboVideoRenderer::Impl
             const pl_filter_config* mixer=nullptr;
             char skip[2]{};
             const bool control=GetEnvironmentVariableA("VP_SM_COLD_CONTROL",skip,2)==1 && skip[0]=='1';
+            const bool filmFi=TemporalRenderer::WillFilmFi(activeSettings.motion,sourceHz,outputHz,
+                state.displayMode->IsInterlaced(),static_cast<int>(state.displayMode->FirstFieldOrder()));
             if (!control && src.color.transfer==PL_COLOR_TRC_PQ && renderParams.peak_detect_params &&
-                activeSettings.motion.smoothMotion!="off" &&
-                !TemporalRenderer::WillFilmFi(activeSettings.motion,sourceHz,outputHz,
-                    state.displayMode->IsInterlaced(),static_cast<int>(state.displayMode->FirstFieldOrder())) &&
+                activeSettings.motion.smoothMotion!="off" && !filmFi &&
                 activeSettings.motion.mixer=="linear" && !state.displayMode->IsInterlaced() &&
                 PresentationConfig::FilmTo60(sourceHz,outputHz)) {
                 for (const pl_filter_preset* p=pl_frame_mixers;p->name;++p)
@@ -9990,7 +9990,8 @@ struct LibplaceboVideoRenderer::Impl
                         DebugLog::Log("VP mix cache: case=%s stores=%u last_key=%016llx bytes=%zu fade_key=%d",
                             name,sample.stores,sample.lastKey,sample.lastBytes,int(sample.sawFadeKey));
                     sample.translations=sample.hits=sample.stores=0;sample.compileMs=0;sample.sawFadeKey=false;
-                },workers ? nullptr : mixer,mixer ? sourceHz/outputHz : 0.,aspect,MotionShaderTrace());
+                },workers ? nullptr : mixer,mixer ? sourceHz/outputHz : 0.,aspect,MotionShaderTrace(),0,
+                filmFi && !control ? &TemporalRenderer::WarmFilmFi : nullptr);
             sample.Finish();
             if (warmed && workers) {
                 CComPtr<IDXGIDevice> dxgi;
@@ -22181,6 +22182,15 @@ releaseDriftBaseRetention =
                 temporalRenderer.ScheduledOutputRateHz(),counts.filmFiQueued,counts.filmFiGenerated,
                 counts.filmFiOriginal,counts.filmFiFallback,temporalRenderer.FilmFiWorkerWorstUs(),
                 counts.sourceRenders,counts.sourceReuses);
+            const auto& f=counts.filmFiReasons;
+            const auto peak=temporalRenderer.TakeFilmFiPeak();
+            const auto worker=temporalRenderer.TakeFilmFiWorkerWindow();
+            DebugLog::Log("VP FilmFI fallback totals: source=%llu unavailable=%llu geometry=%llu protected=%llu continuity=%llu missing=%llu pending=%llu policy=%llu phase=%llu strength_changed=%llu fresh_surfaces=%llu recycled_surfaces=%llu",
+                sourceSequence,f.unavailable,f.geometry,f.protectedCue,f.continuity,f.missing,
+                f.pending,f.policy,f.phase,f.strength,counts.filmFiFreshSurfaces,counts.filmFiRecycledSurfaces);
+            DebugLog::Log("VP FilmFI window: source=%llu jobs=%u fence_peak_us=%u process_peak_us=%u worker_peak_us=%u peak_selected=%llu peak_processed=%llu draw_peak_ms=%.3f current_ms=%.3f prepare_ms=%.3f submit_ms=%.3f present_ms=%.3f",
+                sourceSequence,worker.jobs,worker.fenceUs,worker.processUs,worker.totalUs,
+                peak.selected,peak.processed,peak.totalMs,peak.currentMs,peak.prepareMs,peak.submitMs,peak.presentMs);
         }
         const bool usedEarlyHdr=earlyHdr.Committed();
         earlyHdr.Observe(d3d11->gpu,hdrContext,sourceSequence,directHdr && rendered && !hookRender.retried,
@@ -30409,7 +30419,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 		bool staleGeneration = false;
 		AlphaCadenceCorrectionDecision correctionDecision;
 		AlphaDisplayedFrame displayedFrame;
-		const double captureRateHz =
+		double captureRateHz =
 			m_measuredFrameRate.load(std::memory_order_relaxed);
 		const SteadyClock::time_point renderCycleStart = SteadyClock::now();
         preCpuMs=CpuStamp::Sum(preCpuMs,CpuStamp::Read().Since(preCpuStart));
@@ -30629,10 +30639,17 @@ void LibplaceboVideoRenderer::RenderLoop()
 			{
                 const double rawSourcePts=m_timingClock&&m_timingClock->TimingClockTicksPerSecond()>0?
                     static_cast<double>(frame.GetTimingTimestamp())/m_timingClock->TimingClockTicksPerSecond():NAN;
+                const double motionDisplayHz=m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire);
+                // Use the same signalled film rate as the flip queue during
+                // preroll. Avoid changing clocks in the middle of live video
+                // when the first five-second measurement arrives.
+                if(captureRateHz==0. && state && state->displayMode && m_impl->activeSettings.motion.filmFi)
+                    captureRateHz=TemporalRenderer::FilmFiStartupRate(m_impl->activeSettings.motion,
+                        captureRateHz,state->displayMode->RefreshRateHz(),motionDisplayHz,
+                        state->displayMode->IsInterlaced(),static_cast<int>(state->displayMode->FirstFieldOrder()));
                 const bool useRepeatCadence = m_impl->UseMatchedRefresh(state);
                 const double sourcePts=m_impl->displaySourceClock.Select(useRepeatCadence,
                     rawSourcePts,sourceSequence,captureRateHz,frameGeneration,frame.IsSourceDiscontinuity());
-                const double motionDisplayHz=m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire);
                 const auto sourceSubtitleMode=m_impl->SelectPreparedSubtitleMode(
                     m_impl->CurrentSubtitlePreviewMode(), frameGeneration,
                     activePictureIdentity.sourceFormatGeneration,captureRateHz,motionDisplayHz,

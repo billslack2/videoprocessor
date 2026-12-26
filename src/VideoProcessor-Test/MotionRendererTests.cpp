@@ -1179,6 +1179,34 @@ TEST_CLASS(MotionRendererTests){public:
         // Release the retained second-device owner before that fixture dies.
         first.temporal.Clear();
     }
+    TEST_METHOD(FilmFiStartsOnHdmiModeThenAcceptsMeasuredRateWithoutRestarting) {
+        MotionConfig::Settings cfg{};
+        cfg.filmFi=true; cfg.smoothMotion="off"; cfg.deinterlace="off";
+        const double nominal=24000./1001.,display=60000./1001.;
+        auto rate=[&](double measured,double mode,double output,bool interlaced=false) {
+            return TemporalRenderer::FilmFiStartupRate(cfg,measured,mode,output,interlaced,0);
+        };
+        Assert::AreEqual(nominal,rate(0,nominal,display));
+        Assert::AreEqual(0.,rate(0,display,display));
+        Assert::AreEqual(0.,rate(0,nominal,display,true));
+        Assert::AreEqual(0.,rate(0,nominal,nominal));
+        Assert::AreEqual(display,rate(display,nominal,display));
+        TemporalRenderer tr;
+        double next=-2./nominal;
+        for(int i=0;i<125;++i) {
+            const double hz=rate(i<119?0.:23.976551,nominal,display);
+            tr.Begin(cfg,hz,display,false,0,1,i+1,i/nominal,false,false);
+            Assert::IsTrue(tr.FilmFiActive());
+            Assert::AreEqual(2,int(std::round(tr.DelayMs()*hz/1000.)));
+            Assert::IsFalse(tr.outputs.empty());
+            for(const auto pts:tr.outputs) {
+                Assert::AreEqual(next,pts,1e-9);
+                next+=1./display;
+            }
+        }
+        cfg.filmFi=false;
+        Assert::AreEqual(0.,rate(0,nominal,display));
+    }
     TEST_METHOD(FilmFiStrengthChangePreservesScheduleAndPendingPreparationProtectsRawPackets) {
         GpuFixture g;
         auto& t=g.temporal;
@@ -1293,7 +1321,16 @@ TEST_CLASS(MotionRendererTests){public:
                     Assert::IsTrue(t.AnnotateCueMixEvidence(seq,cue));
                 } else Assert::IsTrue(t.Capture(g.device->gpu,g.cleanInput,seq));
                 Assert::IsTrue(t.HistoryDepth()<=8);
-                if(seq<=2)continue; // FilmFI preroll
+                if(seq<=2) {
+                    auto params=pl_render_fast_params;
+                    for(double pts:t.outputs) {
+                        t.outputPts=pts;
+                        Assert::AreEqual(uint64_t(0),t.SelectedPacketSequence());
+                        Assert::IsFalse(t.Render(g.renderer,g.cleanInput,g.output,params));
+                    }
+                    Assert::AreEqual(uint64_t(0),t.ProcessingSnapshot().sourceRenders);
+                    continue;
+                }
                 for(double pts:t.outputs) {
                     t.outputPts=pts;
                     const uint64_t floor=1+ticks*2/5;
@@ -1326,6 +1363,11 @@ TEST_CLASS(MotionRendererTests){public:
             Assert::IsTrue(stats.sourceReuses>=ticks-stats.sourceRenders);
 
             Assert::AreEqual(uint64_t(48),stats.filmFiFallback);
+            Assert::AreEqual(stats.filmFiFallback,stats.filmFiReasons.Total());
+            Assert::IsTrue(stats.filmFiFreshSurfaces<=3 && stats.filmFiRecycledSurfaces>=21);
+            const auto slowest=t.TakeFilmFiPeak();
+            Assert::IsTrue(slowest.selected>0 && slowest.totalMs>0.);
+            Assert::AreEqual(0.,t.TakeFilmFiPeak().totalMs);
             Assert::AreEqual(uint64_t(12),stats.filmFiOriginal);
             Assert::AreEqual(uint64_t(0),stats.filmFiGenerated);
 

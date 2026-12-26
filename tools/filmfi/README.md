@@ -19,6 +19,14 @@ smooth_motion: off
 
 VP automatically targets the current display rate. FilmFI does not change display modes. Press **Ctrl+I** to see the FilmFI cadence label. Check `VP FilmFI` in `logs\vp.log`. The counters are cumulative. A rising `generated` count confirms interpolation. `original` counts exact source ticks. `fallback` counts fractional ticks drawn from the scheduled source, including cuts, protected cues, preparation and missed work. `active=1` alone only establishes an eligible cadence. Measure live source progression, actual present gaps and audio sync separately. Exclude the first five seconds following a start or HDMI resync from settled comparisons.
 
+For an eligible FilmFI signal, VP starts with the HDMI mode rate until the capture estimator publishes a measured rate. The first measurement usually arrives five seconds after resync. VP keeps the display grid when that update is within the existing rate tolerance.
+
+The five-second reports separate display scheduling from GPU work.
+
+- **VP FilmFI fallback totals** breaks down the cumulative fractional outputs that used the selected original. Each tick has one reason. `unavailable` covers startup and an unavailable provider. Geometry, protected cues and continuity are pair guards. A missing job means no matching processed pair was available, which can also happen immediately after a guard. Pending means a matching job was still running. Policy means FilmFI chose the original, including on cuts. Phase and strength changes reject mismatched results. Fresh and recycled surface counts measure processed texture storage, independent of HDR peak passes.
+- **VP FilmFI window** gives worker job count and independent fence, processing and total peaks in microseconds. Draw times are milliseconds for the single slowest FilmFI draw in that interval. The selected ID is the scheduled floor. The processed ID is the new source rendered during that draw, or zero on cache hits. Times cover current-source processing, worker startup and source preparation, GPU job submission, and the final image draw. They exclude swap and scanout.
+- Enable VP_SM_SHADER_TRACE=1 for a diagnostic run to correlate a long 24 to 60 Hz draw with shader activity. A worker peak alone cannot establish a presentation stall.
+
 ## Processing and limits
 
 - VP retains ownership of HDMI timing, crop, composition, HDR and presentation. FilmFI schedules its own display ticks and uses two source frames of history (about 83 ms at 24 fps). There is no additional source queue.

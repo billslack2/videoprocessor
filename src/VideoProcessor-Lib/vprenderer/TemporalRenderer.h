@@ -156,12 +156,25 @@ private:
     pl_deinterlace_params deinterlace{};
 public:
     MotionPeakPreparation motionPeak;
+    struct FilmFiFallbacks {
+        uint64_t unavailable=0,geometry=0,protectedCue=0,continuity=0;
+        uint64_t missing=0,pending=0,policy=0,phase=0,strength=0;
+        uint64_t Total() const {
+            return unavailable+geometry+protectedCue+continuity+missing+pending+policy+phase+strength;
+        }
+    };
+    struct FilmFiDraw {
+        uint64_t selected=0,processed=0;
+        double totalMs=0,currentMs=0,prepareMs=0,submitMs=0,presentMs=0;
+    };
     struct ProcessingStatistics {
         uint64_t sourceRenders=0,sourceReuses=0,outputRenders=0;
         uint64_t sourceRendererCreations=0,sourceRendererHistoryFlushes=0;
         uint64_t subtitleFallbackOutputs=0;
         uint64_t completeOutputRenders=0;
         uint64_t filmFiQueued=0,filmFiGenerated=0,filmFiFallback=0,filmFiOriginal=0;
+        FilmFiFallbacks filmFiReasons;
+        uint64_t filmFiFreshSurfaces=0,filmFiRecycledSurfaces=0;
         // Successful renderer draws, not necessarily successful presentations.
         uint64_t cueTrialMixedOutputs=0,cueTrialFloorOnlyUnknown=0;
         uint64_t cueTrialFloorOnlyChanged=0,cueTrialFloorOnlyContext=0;
@@ -172,6 +185,7 @@ public:
     const ProcessingStatistics& ProcessingSnapshot() const { return processingStatistics; }
 private:
     ProcessingStatistics processingStatistics;
+    FilmFiDraw filmFiPeak{};
     RendererHdrStatus lastHdrStatus{};
     bool lastHdrStatusAvailable=false;
     void ResetHistory(bool keepProcessingRenderer) {
@@ -311,6 +325,8 @@ public:
     const char* FilmFiStatus() const {return filmFi.Status();}
     unsigned FilmFiWorkerWorstUs() const {return filmFi.WorstUs();}
     void ShutdownFilmFi(){filmFi.Shutdown();}
+    FilmFiDraw TakeFilmFiPeak() {auto peak=filmFiPeak;filmFiPeak={};return peak;}
+    VpFilmFi::WorkerWindow TakeFilmFiWorkerWindow() {return filmFi.TakeWindow();}
     const char* ProcessingPath() const {
         if(FilmFiActive())return "filmfi_after_source";
         return CompleteCompositionSelected()?"complete_packet_library_mix":"source_before_blend";
@@ -353,6 +369,13 @@ public:
         return requested.filmFi && !inputInterlaced &&
             !WillDeinterlace(requested,inputInterlaced,inputOrder) &&
             sourceHz>=23 && sourceHz<=30 && displayHz>=47 && displayHz<=61;
+    }
+    // The capture estimator publishes its first measurement after five seconds.
+    // Use the signalled HDMI timing only while that measurement is unavailable.
+    static double FilmFiStartupRate(const MotionConfig::Settings& requested,double measuredHz,
+        double nominalHz,double displayHz,bool interlaced,int order) {
+        return measuredHz==0. && WillFilmFi(requested,nominalHz,displayHz,interlaced,order)
+            ? nominalHz : measuredHz;
     }
     // The display clock is shared by both conversions. FilmFI takes precedence
     // and never uses the saved Smooth Motion mode, filter or filter radius.
@@ -1005,9 +1028,11 @@ public:
         storage.format=pl_find_fmt(gpu,PL_FMT_FLOAT,4,16,0,
             static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE|PL_FMT_CAP_RENDERABLE|PL_FMT_CAP_BLITTABLE));
         storage.sampleable=true;storage.renderable=true;storage.blit_src=true;storage.blit_dst=true;
+        const bool freshFilmFiSurface=filmFiActive && !cached.texture;
         if(!storage.format||!pl_tex_recreate(gpu,&cached.texture,&storage)) {
             status="Motion: processed source allocation failed";return false;
         }
+        if(freshFilmFiSurface)++processingStatistics.filmFiFreshSurfaces;
         // Compose each packet's own subtitle before scaling and tone mapping.
         // Smooth motion blends complete processed source pictures afterward.
         pl_overlay overlay{};pl_overlay_part part{};
@@ -1330,24 +1355,90 @@ public:
         lastHdrStatusAvailable=true;
         return true;
     }
-    bool FilmFiPair(size_t index,const pl_frame& source) const {
-        if(index+1>=history.size())return false;
+    enum class FilmFiGuard { Clear, Continuity, Geometry, Protected };
+    FilmFiGuard CheckFilmFiPair(size_t index,const pl_frame& source) const {
+        if(index+1>=history.size())return FilmFiGuard::Continuity;
         const auto& a=*history[index];const auto& b=*history[index+1];
-        if(a.filmFiProtected||b.filmFiProtected||
-           b.sequence!=a.sequence+1||std::abs((b.pts-a.pts)/sourceDuration-1.0)>.02||
-           a.presentation.valid!=b.presentation.valid||
+        if(a.filmFiProtected||b.filmFiProtected)return FilmFiGuard::Protected;
+        if(b.sequence!=a.sequence+1||std::abs((b.pts-a.pts)/sourceDuration-1.0)>.02)
+            return FilmFiGuard::Continuity;
+        if(a.presentation.valid!=b.presentation.valid||
            a.presentation.outputContract!=b.presentation.outputContract||
            !SameRect(a.presentation.sourceCrop,b.presentation.sourceCrop)||
-           !CompatiblePresentation(a,b,source.crop))return false;
-        if(!composition)return true;
+           !CompatiblePresentation(a,b,source.crop))return FilmFiGuard::Geometry;
+        if(!composition)return FilmFiGuard::Clear;
         using Status=CueMixEvidence::Status;
         // A reconstructed layer is already in this RGB surface. Until a
         // separate protected layer exists, never warp known text or infer
         // permission from a late/missing cue decision.
-        return a.completeComposition && b.completeComposition &&
+        const bool clear=a.completeComposition && b.completeComposition &&
             !a.hasSubtitle && !b.hasSubtitle &&
             (a.cueMixEvidence.status==Status::ConfirmedAbsent||a.cueMixEvidence.status==Status::MixClear) &&
             CompareCueMixEvidence(a.cueMixEvidence,b.cueMixEvidence)==CueMixRelation::Compatible;
+        return clear?FilmFiGuard::Clear:FilmFiGuard::Protected;
+    }
+    bool FilmFiPair(size_t index,const pl_frame& source) const {
+        return CheckFilmFiPair(index,source)==FilmFiGuard::Clear;
+    }
+    void CountFilmFiFallback(bool ready,FilmFiGuard guard,VpFilmFi::Lookup lookup) {
+        auto& f=processingStatistics.filmFiReasons;
+        ++processingStatistics.filmFiFallback;
+        if(!ready)++f.unavailable;
+        else if(guard==FilmFiGuard::Protected)++f.protectedCue;
+        else if(guard==FilmFiGuard::Geometry)++f.geometry;
+        else if(guard==FilmFiGuard::Continuity)++f.continuity;
+        else if(lookup==VpFilmFi::Lookup::Policy)++f.policy;
+        else if(lookup==VpFilmFi::Lookup::Pending)++f.pending;
+        else if(lookup==VpFilmFi::Lookup::Phase)++f.phase;
+        else if(lookup==VpFilmFi::Lookup::Strength)++f.strength;
+        else ++f.missing;
+    }
+    void RecycleFilmFiSurfaces(size_t floor) {
+        // D3D copies to the worker mailboxes are ordered before later writes
+        // on this GPU. Move only storage, never a packet's pixels or metadata.
+        const size_t end=(std::min)(history.size(),floor+3);
+        size_t empty=floor;
+        for(size_t i=0;i<history.size();++i) {
+            if(i>=floor && i<end)continue;
+            auto& old=history[i]->processed[0];
+            if(!old.texture)continue;
+            old.valid=false;
+            old.frame={};
+            while(empty<end && history[empty]->processed[0].texture)++empty;
+            if(empty==end) {
+                pl_tex_destroy(gpu,&old.texture);
+                continue;
+            }
+            auto& dst=history[empty++]->processed[0];
+            dst.valid=false;
+            dst.texture=old.texture;
+            old.texture=nullptr;
+            ++processingStatistics.filmFiRecycledSurfaces;
+        }
+    }
+    static bool PresentFilmFi(pl_renderer renderer,const pl_frame& picture,
+        const pl_frame& target,const pl_render_params& params) {
+        pl_frame destination=target;
+        destination.lut=nullptr;destination.icc=nullptr;destination.profile={};
+        auto present=pl_render_fast_params;
+        present.dither_params=params.dither_params;present.error_diffusion=params.error_diffusion;
+        present.blend_params=params.blend_params;present.dynamic_constants=true;
+        present.info_callback=params.info_callback;present.info_priv=params.info_priv;
+        return pl_render_image(renderer,&picture,&destination,&present);
+    }
+    // Called only by startup shader preparation with synthetic images. Exercise
+    // the identical FP16 source and final dither paths without starting CUDA,
+    // feeding a live renderer's peak history or manufacturing a display tick.
+    static bool WarmFilmFi(pl_gpu device,pl_renderer renderer,const pl_frame& source,
+        const pl_frame& target,pl_render_params& params) {
+        TemporalRenderer warm;
+        warm.mixing=warm.filmFiActive=true;
+        Stored::Processed* frame=nullptr;
+        const bool ok=warm.Capture(device,source,1) &&
+            warm.ProcessSource(renderer,0,0,source,target,params,1,frame,nullptr) &&
+            PresentFilmFi(renderer,frame->frame,target,params);
+        warm.Clear();
+        return ok;
     }
     bool RenderFilmFi(pl_renderer renderer,const pl_frame& source,const pl_frame& target,
         pl_render_params& params,uint64_t epoch,DeadlineDispatchTrace* trace) {
@@ -1357,12 +1448,18 @@ public:
         if(floor==history.size()||target.num_planes!=1||!target.planes[0].texture)return false;
         const auto output=target.planes[0].texture;
         const int width=output->params.w,height=output->params.h;
+        using Clock=std::chrono::steady_clock;
+        const auto start=Clock::now();
+        RecycleFilmFiSurfaces(floor);
         const auto before=processingStatistics.sourceRenders;
         Stored::Processed* current=nullptr;
         if(!ProcessSource(renderer,floor,0,source,target,params,epoch,current,trace))return false;
         if(trace)trace->AddCandidate(sequence);
+        uint64_t processed=processingStatistics.sourceRenders!=before?sequence:0;
+        const auto currentEnd=Clock::now();
         const bool ready=filmFi.Start(gpu,width,height);
-        const bool pair=ready && FilmFiPair(floor,source);
+        const auto guard=CheckFilmFiPair(floor,source);
+        const bool pair=ready && guard==FilmFiGuard::Clear;
         const bool next=pair && FilmFiPair(floor+1,source);
         // Look only inside the two packets already held by the FilmFI clock.
         // Warm one uncached source at most per draw. Never make processing a
@@ -1371,9 +1468,14 @@ public:
         auto prepare=[&](size_t i,Stored::Processed*& result) {
             if(processingStatistics.sourceRenders!=before &&
                !MatchesProcessedOutput(history[i]->processed[0],source,target,params,epoch,width,height))return false;
-            return ProcessSource(renderer,i,0,source,target,params,epoch,result,trace);
+            const auto prior=processingStatistics.sourceRenders;
+            const bool ok=ProcessSource(renderer,i,0,source,target,params,epoch,result,trace);
+            if(processingStatistics.sourceRenders!=prior)processed=history[i]->sequence;
+            return ok;
         };
-        if(pair && prepare(floor+1,b) && next && prepare(floor+2,c)) {
+        const bool prepared=pair && prepare(floor+1,b) && next && prepare(floor+2,c);
+        const auto prepEnd=Clock::now();
+        if(prepared) {
             const double from=history[floor+1]->pts,to=history[floor+2]->pts;
             VpFilmFi::Job job{};
             job.a=b->signature;job.b=c->signature;job.strength=settings.filmFiStrength;
@@ -1384,32 +1486,30 @@ public:
             }
             if(filmFi.Submit(b->texture,c->texture,job))++processingStatistics.filmFiQueued;
         }
+        const auto submitEnd=Clock::now();
         auto picture=current->frame;
         const double phase=b?(outputPts-history[floor]->pts)/(history[floor+1]->pts-history[floor]->pts):0;
-        const auto generated=b?filmFi.Find(current->signature,b->signature,phase,settings.filmFiStrength):nullptr;
+        VpFilmFi::Lookup lookup=VpFilmFi::Lookup::Missing;
+        const auto generated=b?filmFi.Find(current->signature,b->signature,phase,settings.filmFiStrength,&lookup):nullptr;
         cueBoundaryDecision=generated?"filmfi":pair?"filmfi-source":"filmfi-guard";
         if(generated) {
             picture.planes[0].texture=generated;
             if(trace)trace->AddCandidate(history[floor+1]->sequence);
         }
-        pl_frame destination=target;
-        destination.lut=nullptr;destination.icc=nullptr;destination.profile={};
-        auto present=pl_render_fast_params;
-        present.dither_params=params.dither_params;present.error_diffusion=params.error_diffusion;
-        present.blend_params=params.blend_params;present.dynamic_constants=true;
-        present.info_callback=params.info_callback;present.info_priv=params.info_priv;
-        const bool rendered=pl_render_image(renderer,&picture,&destination,&present);
+        const bool rendered=PresentFilmFi(renderer,picture,target,params);
         if(rendered) {
             ++processingStatistics.outputRenders;
             if(generated)++processingStatistics.filmFiGenerated;
-            else if(outputPts>history[floor]->pts+1e-8)++processingStatistics.filmFiFallback;
+            else if(outputPts>history[floor]->pts+1e-8)CountFilmFiFallback(ready,guard,lookup);
             else ++processingStatistics.filmFiOriginal;
             lastHdrStatus=current->hdrStatus;lastHdrStatusAvailable=true;
             lastSubtitleSequence=SelectedSubtitleSequence();
         }
-        for(size_t i=0;i<history.size();++i)if(i<floor||i>floor+2) {
-            auto& processed=history[i]->processed[0];
-            pl_tex_destroy(gpu,&processed.texture);processed.valid=false;
+        const auto end=Clock::now();
+        const auto ms=[](Clock::duration d){return std::chrono::duration<double,std::milli>(d).count();};
+        if(ms(end-start)>filmFiPeak.totalMs) {
+            filmFiPeak={sequence,processed,ms(end-start),ms(currentEnd-start),
+                ms(prepEnd-currentEnd),ms(submitEnd-prepEnd),ms(end-submitEnd)};
         }
         return rendered;
     }
@@ -1569,8 +1669,10 @@ public:
         lastSubmittedField=PL_FIELD_NONE;
         lastHdrStatusAvailable=false;lastHdrStatus={};
         if (completedDirectDraw) return completedDirectDraw>0;
-        if(FilmFiActive() && !history.empty() && SelectedPacketSequence())
-            return RenderFilmFi(renderer,source,target,params,epoch,trace);
+        // The host skips preroll before acquiring the swapchain. A direct
+        // caller also must not select a future packet before the first floor.
+        if(FilmFiActive())
+            return SelectedPacketSequence() && RenderFilmFi(renderer,source,target,params,epoch,trace);
         if(CompleteCompositionSelected())return RenderCompleteComposition(source,target,params,epoch,nullptr,trace);
         if(composition&&Active())return RenderProcessed(renderer,source,target,params,epoch,trace);
         if(!Active()||history.empty())return pl_render_image(renderer,&source,&target,&params);

@@ -3,6 +3,7 @@
 #define NOMINMAX
 #include <afxwin.h>
 #include <vprenderer/TemporalRenderer.h>
+#include <vprenderer/VpGeometryWarmup.h>
 #include <libplacebo/d3d11.h>
 #include <DirectXPackedVector.h>
 #include <atomic>
@@ -58,6 +59,7 @@ struct Fixture {
     uint64_t peakPasses=0;
     bool hdrTest=false;
     pl_log log=nullptr;
+    pl_cache cache=nullptr;
     pl_d3d11 device=nullptr;
     pl_gpu gpu=nullptr;
     pl_renderer renderer=nullptr;
@@ -75,6 +77,7 @@ struct Fixture {
         if(gpu) for(auto p:{&source,&target,&panorama,&sample,&cue}) pl_tex_destroy(gpu,p);
         pl_renderer_destroy(&renderer);
         pl_d3d11_destroy(&device);
+        pl_cache_destroy(&cache);
         pl_log_destroy(&log);
     }
     void init() {
@@ -88,6 +91,10 @@ struct Fixture {
         device=pl_d3d11_create(log,&d);
         require(device && !device->software,"Hardware D3D11 required");
         gpu=device->gpu;
+        pl_cache_params cp{};
+        cp.max_total_size=256u*1024u*1024u;
+        cache=pl_cache_create(&cp);
+        pl_gpu_set_cache(gpu,cache);
         renderer=pl_renderer_create(log,gpu);
         require(renderer!=nullptr,"Renderer creation failed");
         pixels.resize(Stride*H);
@@ -203,12 +210,47 @@ struct Fixture {
         require(expected>0 && std::abs(best-expected)<=2 &&
             errorsByShift[expected]<std::min(errorsByShift.front(),errorsByShift.back()),"Wrong motion in generated output");
     }
+    void checkStartupPrograms() {
+        pl_frame src{},dst{};
+        src.repr.sys=PL_COLOR_SYSTEM_BT_2020_NC;
+        src.repr.alpha=PL_ALPHA_NONE;
+        src.repr.levels=PL_COLOR_LEVELS_LIMITED;
+        src.repr.bits.sample_depth=16;src.repr.bits.color_depth=10;src.repr.bits.bit_shift=6;
+        src.color=pl_color_space_hdr10;
+        dst.repr=out.repr;dst.color=out.color;
+        auto params=pl_render_default_params;
+        params.dynamic_constants=true;
+        params.peak_detect_params=&pl_peak_detect_high_quality_params;
+        const auto plan=VpGeometryWarmup::Build(W,H,W,H,2.35);
+        for(int pass=0;pass<2;++pass) {
+            int draws=0;
+            const bool ok=VpGeometryWarmup::Run(gpu,log,cache,plan,W,H,W,H,false,
+                "rgba8",src,dst,params,[&](const char* name,bool success,double ms,int added,double) {
+                    if(std::string(name).find("filmfi_")==0 && success) {
+                        ++draws;
+                        std::printf("warmup=%s pass=%d draw_ms=%.3f added=%d\n",name,pass,ms,added);
+                    }
+                },nullptr,0.,2.35,false,0,&TemporalRenderer::WarmFilmFi);
+            require(ok && draws==3 && !t.HistoryDepth() && !t.ProcessingSnapshot().sourceRenders,
+                    "Synthetic FilmFI startup passes failed or leaked into live state");
+        }
+    }
     void run(bool complete,bool hdr=false) {
         hdrTest=hdr;
         speed=hdr?1000./1001.:1.;
         in.color=hdr?pl_color_space_hdr10:pl_color_space_srgb;
         const int epoch=hdr?4:complete?2:1;
         uint64_t priorPeaks=0;
+        auto warmParams=hdr?pl_render_default_params:pl_render_fast_params;
+        if(hdr) {
+            warmParams.deband_params=nullptr;
+            warmParams.peak_detect_params=&pl_peak_detect_high_quality_params;
+        }
+        const auto prior=t.ProcessingSnapshot();
+        const float black[]={0.f,0.f,0.f,1.f};
+        pl_tex_clear(gpu,source,black);
+        require(TemporalRenderer::WarmFilmFi(gpu,renderer,in,out,warmParams),"FP16 startup warmup failed");
+        require(t.ProcessingSnapshot().sourceRenders==prior.sourceRenders,"Warmup contaminated live statistics");
         const auto origin=Clock::now();
         int tick=0,sampleTick=-1,distinct=0;
         uint64_t lastSource=0;
@@ -218,7 +260,10 @@ struct Fixture {
         for(int i=0;i<Sources;++i) {
             const bool settled=i>=Warm+Preroll;
             timer.until(origin+std::chrono::microseconds(int64_t(i*1000000./(24*speed))));
-            if(i==Warm+Preroll){before=t.ProcessingSnapshot();priorPeaks=peakPasses;}
+            if(i==Warm+Preroll) {
+                before=t.ProcessingSnapshot();priorPeaks=peakPasses;
+                t.TakeFilmFiPeak();t.TakeFilmFiWorkerWindow();
+            }
             const auto start=Clock::now();
             capture(i,complete,epoch);
             double captureMs=ms(Clock::now()-start);
@@ -259,6 +304,17 @@ struct Fixture {
         require(tick==(Warm+Measure)*5/2 && draws==120 && distinct==48,"Bad source or output cadence");
         require(inputs>=Measure-2 && inputs<=Measure+2,"Processing did not stay at input cadence");
         require(originals==24 && generated+fallback==96,"Invalid 24 to 60 phase counts");
+        require(after.filmFiReasons.Total()==after.filmFiFallback,"Missing FilmFI fallback classification");
+        require(after.filmFiFreshSurfaces==before.filmFiFreshSurfaces &&
+                after.filmFiRecycledSurfaces-before.filmFiRecycledSurfaces==Measure,
+                "Steady UHD processing failed to recycle one surface per source");
+        const auto worker=t.TakeFilmFiWorkerWindow();
+        const auto peak=t.TakeFilmFiPeak();
+        require(worker.jobs && worker.totalUs>=worker.processUs && worker.totalUs>=worker.fenceUs &&
+                peak.selected && peak.totalMs>0.,"FilmFI timing diagnostics missing");
+        std::printf("recycled=%llu new_surfaces=%llu jobs=%u fence_peak_us=%u process_peak_us=%u worker_peak_us=%u peak_selected=%llu peak_processed=%llu draw_peak_ms=%.3f\n",
+            after.filmFiRecycledSurfaces-before.filmFiRecycledSurfaces,after.filmFiFreshSurfaces-before.filmFiFreshSurfaces,
+            worker.jobs,worker.fenceUs,worker.processUs,worker.totalUs,peak.selected,peak.processed,peak.totalMs);
         require(queued>0 && generated>0 && generated<=96 && sampleTick>=0,"No genuine intermediate frames");
         if(hdr) {
             std::printf("23.976 -> 59.94 HDR peak dispatches=%llu\n",peakPasses-priorPeaks);
@@ -286,6 +342,9 @@ struct Fixture {
             }
         }
         require(vetoes==5,"Cue appearance and release missed a display tick");
+        const auto counters=t.ProcessingSnapshot();
+        require(counters.filmFiReasons.Total()==counters.filmFiFallback &&
+                counters.filmFiReasons.protectedCue>=3,"Cue protection was not reported");
         // Reuse sequence IDs and timestamps under a new generation. The old
         // textured scene must never reappear over the new green raster.
         for(int i=0;i<=Preroll;++i)capture(i,true,3);
@@ -306,6 +365,7 @@ int main() {
     try {
         Fixture f;
         f.init();
+        f.checkStartupPrograms();
         f.run(false);
         f.run(true);
         f.checkCuesAndReset();

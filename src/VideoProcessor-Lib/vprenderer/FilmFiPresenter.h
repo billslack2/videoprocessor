@@ -11,6 +11,10 @@
 #include <chrono>
 
 namespace VpFilmFi {
+enum class Lookup { Hit, Missing, Pending, Policy, Phase, Strength };
+struct WorkerWindow {
+    unsigned jobs=0,fenceUs=0,processUs=0,totalUs=0;
+};
 // One job outstanding, zero pending. The render thread never waits for a
 // fence, CUDA or model construction. The two mailboxes alternate so a new
 // analysis can run during presentation of the previous pair.
@@ -28,7 +32,8 @@ class Presenter {
         uint64_t ticket=0;
         Surfaces images[Slots]{};
         Job jobs[Slots]{};
-        std::atomic<Result> results[Slots]{Result::Original,Result::Original};
+        std::atomic<Lookup> results[Slots]{Lookup::Missing,Lookup::Missing};
+        WorkerWindow latest{};
         unsigned current=0;
         std::atomic<State> state{State::Starting};
         std::atomic<bool> stop{false};
@@ -70,11 +75,16 @@ class Presenter {
                        WaitForSingleObject(done,250)!=WAIT_OBJECT_0 ||
                        fence->GetCompletedValue()==UINT64_MAX)throw "D3D11 fence failed";
                     if(stop.load())break;
+                    const auto processing=Clock::now();
                     const auto result=api->process(provider,&jobs[current],error,sizeof(error));
                     if(result==Result::Error)throw "GPU inference failed";
-                    const auto us=std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-start).count();
-                    if(us>worstUs.load())worstUs=static_cast<unsigned>(us);
-                    results[current]=result;
+                    const auto end=Clock::now();
+                    const auto us=[](Clock::duration elapsed) {
+                        return static_cast<unsigned>(std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count());
+                    };
+                    latest={1,us(processing-start),us(end-processing),us(end-start)};
+                    if(latest.totalUs>worstUs.load())worstUs=latest.totalUs;
+                    results[current]=result==Result::Generated?Lookup::Hit:Lookup::Policy;
                     state=State::Ready;
                 }
             } catch(const char* why) {
@@ -89,6 +99,21 @@ class Presenter {
         }
     };
     std::unique_ptr<Session> worker;
+    WorkerWindow window{};
+    // Ready publishes one complete sample. Only this render thread can
+    // start the next job, so drain it before reuse or on a reporting tick.
+    void collect() {
+        if(!worker)return;
+        const auto state=worker->state.load();
+        if(state!=State::Ready && state!=State::Stopped)return;
+        auto& sample=worker->latest;
+        if(!sample.jobs)return;
+        ++window.jobs;
+        if(sample.fenceUs>window.fenceUs)window.fenceUs=sample.fenceUs;
+        if(sample.processUs>window.processUs)window.processUs=sample.processUs;
+        if(sample.totalUs>window.totalUs)window.totalUs=sample.totalUs;
+        sample.jobs=0;
+    }
     pl_gpu gpu=nullptr;
     struct Views {pl_tex input[2]{},output[MaxOutputs]{};} views[Slots];
     bool wrapped=false,failed=false;
@@ -130,13 +155,19 @@ public:
     }
     const char* Status() const {return message;}
     unsigned WorstUs() const {return worker?worker->worstUs.load():0;}
+    WorkerWindow TakeWindow() {
+        collect();
+        const auto result=window;
+        window={};
+        return result;
+    }
     bool Start(pl_gpu device,int width,int height) {
         if(failed)return false;
         if(worker && worker->stop.load()) {
             // A failure may be published before CUDA has retired. Reap only
             // after the thread has actually exited, even on a rapid toggle.
             if(WaitForSingleObject(worker->thread.native_handle(),0)!=WAIT_OBJECT_0)return false;
-            worker.reset();
+            collect();worker.reset();
         }
         if(worker && (device!=gpu||int(worker->w)!=width||int(worker->h)!=height)) {
             Disable();return false;
@@ -189,20 +220,30 @@ public:
         if(FAILED(s.context->Signal(s.fence.Get(),++s.ticket)))return fail("D3D11 signal failed");
         s.context->Flush();
         s.current=job.slot;s.jobs[job.slot]=job;
-        s.results[job.slot]=Result::Original;
+        collect();
+        s.results[job.slot]=Lookup::Pending;
         s.state=State::Busy;
         if(!SetEvent(s.wake))return fail("worker notification failed");
         return true;
     }
-    pl_tex Find(uint64_t a,uint64_t b,double phase,int strength) const {
+    pl_tex Find(uint64_t a,uint64_t b,double phase,int strength,Lookup* reason=nullptr) const {
+        if(reason)*reason=Lookup::Missing;
         if(!wrapped||failed||phase<=1e-6||phase>=1.0)return nullptr;
         for(unsigned i=0;i<Slots;++i) {
             const auto& job=worker->jobs[i];
-            if(job.a!=a||job.b!=b||job.strength!=strength||
-               worker->results[i].load()!=Result::Generated)continue;
+            if(job.a!=a||job.b!=b)continue;
+            const auto result=job.strength==strength?worker->results[i].load():Lookup::Strength;
+            if(result!=Lookup::Hit) {
+                if(reason)*reason=result;
+                return nullptr;
+            }
             for(unsigned j=0;j<job.count;++j)
                 // Sub-0.05 ms grid drift can occur between measured refresh updates.
-                if(std::abs(phase-job.phase[j])<1e-3)return views[i].output[j];
+                if(std::abs(phase-job.phase[j])<1e-3) {
+                    if(reason)*reason=Lookup::Hit;
+                    return views[i].output[j];
+                }
+            if(reason)*reason=Lookup::Phase;
         }
         return nullptr;
     }
