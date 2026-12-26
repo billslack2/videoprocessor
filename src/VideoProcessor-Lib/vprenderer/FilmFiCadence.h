@@ -82,8 +82,8 @@ public:
         // Slew by at most 75 ppm per input instead of jumping between clocks.
         const double step=displayHz*.000075;
         if(!pace)pace=displayHz;
-        pace=std::clamp(slower ? measured : displayHz,pace-step,pace+step);
-        pace=std::clamp(pace,displayHz*(1-Limit),displayHz);
+        pace=(std::max)(pace-step,(std::min)(pace+step,slower ? measured : displayHz));
+        pace=(std::max)(displayHz*(1-Limit),(std::min)(displayHz,pace));
         if(pace==displayHz)pace=0;
         return pace ? pace : displayHz;
     }
