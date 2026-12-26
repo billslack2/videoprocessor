@@ -1,5 +1,6 @@
 #pragma once
 #include <MotionConfig.h>
+#include "FilmFiPresenter.h"
 #include <vprenderer/MotionPeakPreparation.h>
 #include <ColorSpace.h>
 #include <EOTF.h>
@@ -99,7 +100,7 @@ private:
         // Records an actual successful output of this complete packet. It is
         // not a processed texture or a claim about libplacebo's internal cache.
         OutputContract completeOutput;
-        bool completeComposition=false;
+        bool completeComposition=false,filmFiProtected=false;
         std::array<Prepared,2> prepared{};
         std::array<Processed,2> processed{};
         NativePrepare nativePrepare;
@@ -142,7 +143,9 @@ private:
     uint64_t subtitleFallbackSequence=0;
     const char* subtitleFallbackReason="not-selected";
     bool initialized=false,interlaced=false,topFirst=true,mixing=false,composition=false,nativeMode=false;
-    bool lastSourceDiscontinuity=false;
+    bool lastSourceDiscontinuity=false,filmFiActive=false,previousInputInterlaced=false;
+    VpFilmFi::Presenter filmFi;
+    bool pendingComposition=false;
     EOTF inputEotf=EOTF::UNKNOWN;
     ColorSpace inputColor=ColorSpace::UNKNOWN;
     bool cueBoundaryEnabled=true;
@@ -158,6 +161,7 @@ public:
         uint64_t sourceRendererCreations=0,sourceRendererHistoryFlushes=0;
         uint64_t subtitleFallbackOutputs=0;
         uint64_t completeOutputRenders=0;
+        uint64_t filmFiQueued=0,filmFiGenerated=0,filmFiFallback=0,filmFiOriginal=0;
         // Successful renderer draws, not necessarily successful presentations.
         uint64_t cueTrialMixedOutputs=0,cueTrialFloorOnlyUnknown=0;
         uint64_t cueTrialFloorOnlyChanged=0,cueTrialFloorOnlyContext=0;
@@ -303,7 +307,12 @@ public:
             if(packet->sequence==selected)return packet->completeComposition;
         return false;
     }
+    bool FilmFiActive() const {return filmFiActive;}
+    const char* FilmFiStatus() const {return filmFi.Status();}
+    unsigned FilmFiWorkerWorstUs() const {return filmFi.WorstUs();}
+    void ShutdownFilmFi(){filmFi.Shutdown();}
     const char* ProcessingPath() const {
+        if(FilmFiActive())return "filmfi_after_source";
         return CompleteCompositionSelected()?"complete_packet_library_mix":"source_before_blend";
     }
     // Optional subtitle readiness never selects an older movie packet. Smooth
@@ -323,7 +332,7 @@ public:
     std::string status="Motion: Off";
     void MarkSubmitted(){if(Active() && SelectedPacketSequence()){submittedOutputPts=outputPts;submittedOutputAvailable=true;}}
     // Full resource release remains mandatory for renderer/device teardown.
-    void Clear(){ResetHistory(false);}
+    void Clear(){ResetHistory(false);filmFi.Disable();filmFiActive=false;}
     // Same-device queue recovery drops every packet and HDR/mix observation.
     // Keeping compiled programs prevents recovery from recompiling each frame.
     void ResetHistoryAfterSourceGap(){ResetHistory(true);}
@@ -391,7 +400,7 @@ public:
     bool PreparesComposedSources() const { return composition && Active(); }
     const pl_filter_config* CompleteSubtitlePreparationMixer() const {
         // Preparation is requested before the composition policy is active.
-        return mixing && !interlaced ? mixer : nullptr;
+        return mixing && !interlaced && !FilmFiActive() ? mixer : nullptr;
     }
     double ScheduledOutputRateHz() const {
         return Active() && initialized && std::isfinite(displayDuration) && displayDuration>0.0
@@ -401,7 +410,12 @@ public:
     void Begin(const MotionConfig::Settings& requested,double sourceHz,double displayHz,
         bool inputInterlaced,int inputOrder,uint64_t epoch,uint64_t sequence,double pts,bool discontinuity,
         bool sourceSubtitleComposition=false,bool cadenceRepeat=false,
-        EOTF eotf=EOTF::UNKNOWN,ColorSpace color=ColorSpace::UNKNOWN) {
+        EOTF eotf=EOTF::UNKNOWN,ColorSpace color=ColorSpace::UNKNOWN,
+        bool subtitlePreparationPending=false) {
+        pendingComposition=subtitlePreparationPending;
+        // Strength is applied at synthesis and checked on presentation.
+        // It cannot invalidate existing source pixels or restart the clock.
+        settings.filmFiStrength=requested.filmFiStrength;
         outputs.clear();skipOutput=false;currentPts=pts;subtitleFallbackSequence=0;
         if(!std::isfinite(sourceHz)||sourceHz<=0||!std::isfinite(pts)) {
             Bypass("Motion: source cadence unavailable");outputs.push_back(pts);outputPts=pts;return;
@@ -416,6 +430,7 @@ public:
         // it through the display queue. A new transfer or set of primaries
         // invalidates history once, before scheduling any of its draws.
         const bool changed=inputEotf!=eotf || inputColor!=color ||
+            (requested.filmFi && previousInputInterlaced!=inputInterlaced) ||
             settings.Fingerprint()!=requested.Fingerprint()||generation!=epoch||
             interlaced!=newInterlaced||mixing!=newMix||composition!=sourceSubtitleComposition||(newInterlaced&&topFirst!=newTopFirst)||
             (sourceDuration>0&&std::abs(1.0/sourceDuration-sourceHz)>(std::max)(0.05,sourceHz*0.001))||
@@ -437,6 +452,10 @@ public:
         inputEotf=eotf;inputColor=color;
         settings=requested;generation=epoch;interlaced=newInterlaced;mixing=newMix;composition=sourceSubtitleComposition;
         topFirst=newTopFirst;measuredDisplayHz=displayHz;
+        previousInputInterlaced=inputInterlaced;
+        filmFiActive=requested.filmFi && !inputInterlaced && ProgressiveMix() &&
+            requested.mixer=="linear" && sourceHz>=23 && sourceHz<=30 &&
+            displayHz>=47 && displayHz<=61;
         sourceDuration=1.0/sourceHz;
         deinterlace.algo=requested.algorithm=="bob"?PL_DEINTERLACE_BOB:requested.algorithm=="yadif"?PL_DEINTERLACE_YADIF:PL_DEINTERLACE_BWDIF;
         deinterlace.skip_spatial_check=requested.skipSpatial;
@@ -462,7 +481,8 @@ public:
         if(outputs.size()==16&&nextOutput<end-1e-8){Clear();outputs.push_back(pts);mixing=false;interlaced=false;status="Motion: output cadence exceeds bounded live budget";return;}
         skipOutput=outputs.empty();
         if(!skipOutput)outputPts=outputs.front();
-        status=(mixing?"Smooth motion: "+requested.mixer:"Smooth motion: bypassed")+
+        status=(filmFiActive?"FilmFI "+std::to_string(settings.filmFiStrength)+"%":
+            mixing?"Smooth motion: "+requested.mixer:"Smooth motion: bypassed")+
             (interlaced?"; deinterlacing: "+requested.algorithm+(topFirst?" TFF":" BFF"):"; progressive")+
             "; buffer "+std::to_string(delay)+" frame(s)"+
             (composition?"; subtitles synchronized":"");
@@ -495,6 +515,8 @@ public:
         stored->completeComposition=false;stored->completeOutput.valid=false;
         for(auto& field:stored->prepared)field.valid=false;
         for(auto& field:stored->processed)field.valid=false;
+        if(FilmFiActive())stored->presentation={};
+        stored->filmFiProtected=pendingComposition;
         stored->subtitleBounds={};
         stored->frame=source;stored->frame.overlays=nullptr;stored->frame.num_overlays=0;
         if(source.repr.dovi){stored->dovi=*source.repr.dovi;stored->frame.repr.dovi=&stored->dovi;}
@@ -1091,7 +1113,7 @@ public:
     // mixer list, draw clock, cache or cue admission of the actual draw.
     void PrepareMotionPeak(double pts,const MotionPeakPreparation::Context& ctx,
                            const pl_render_params& params) {
-        if (!motionPeak.Ready(ctx) || !ProgressiveMix() || !sourceRenderer || nativeMode ||
+        if (FilmFiActive() || !motionPeak.Ready(ctx) || !ProgressiveMix() || !sourceRenderer || nativeMode ||
             sourceRendererCompleteMode!=composition || sourceRendererEpoch!=ctx.processing ||
             settings.mixer!="linear" || subtitleFallbackSequence || !params.peak_detect_params ||
             params.peak_detect_params->allow_delayed || params.num_hooks || params.lut ||
@@ -1292,6 +1314,89 @@ public:
         lastHdrStatusAvailable=true;
         return true;
     }
+    bool FilmFiPair(size_t index,const pl_frame& source) const {
+        if(index+1>=history.size())return false;
+        const auto& a=*history[index];const auto& b=*history[index+1];
+        if(a.filmFiProtected||b.filmFiProtected||
+           b.sequence!=a.sequence+1||std::abs((b.pts-a.pts)/sourceDuration-1.0)>.02||
+           a.presentation.valid!=b.presentation.valid||
+           a.presentation.outputContract!=b.presentation.outputContract||
+           !SameRect(a.presentation.sourceCrop,b.presentation.sourceCrop)||
+           !CompatiblePresentation(a,b,source.crop))return false;
+        if(!composition)return true;
+        using Status=CueMixEvidence::Status;
+        // A reconstructed layer is already in this RGB surface. Until a
+        // separate protected layer exists, never warp known text or infer
+        // permission from a late/missing cue decision.
+        return a.completeComposition && b.completeComposition &&
+            !a.hasSubtitle && !b.hasSubtitle &&
+            (a.cueMixEvidence.status==Status::ConfirmedAbsent||a.cueMixEvidence.status==Status::MixClear) &&
+            CompareCueMixEvidence(a.cueMixEvidence,b.cueMixEvidence)==CueMixRelation::Compatible;
+    }
+    bool RenderFilmFi(pl_renderer renderer,const pl_frame& source,const pl_frame& target,
+        pl_render_params& params,uint64_t epoch,DeadlineDispatchTrace* trace) {
+        const auto sequence=SelectedPacketSequence();
+        size_t floor=0;
+        while(floor<history.size() && history[floor]->sequence!=sequence)++floor;
+        if(floor==history.size()||target.num_planes!=1||!target.planes[0].texture)return false;
+        const auto output=target.planes[0].texture;
+        const int width=output->params.w,height=output->params.h;
+        const auto before=processingStatistics.sourceRenders;
+        Stored::Processed* current=nullptr;
+        if(!ProcessSource(renderer,floor,0,source,target,params,epoch,current,trace))return false;
+        if(trace)trace->AddCandidate(sequence);
+        const bool ready=filmFi.Start(gpu,width,height);
+        const bool pair=ready && FilmFiPair(floor,source);
+        const bool next=pair && FilmFiPair(floor+1,source);
+        // Look only inside the two packets already held for linear mixing.
+        // Warm one uncached source at most per draw. Never make processing a
+        // future packet, engine readiness or interpolation a presentation gate.
+        Stored::Processed *b=nullptr,*c=nullptr;
+        auto prepare=[&](size_t i,Stored::Processed*& result) {
+            if(processingStatistics.sourceRenders!=before &&
+               !MatchesProcessedOutput(history[i]->processed[0],source,target,params,epoch,width,height))return false;
+            return ProcessSource(renderer,i,0,source,target,params,epoch,result,trace);
+        };
+        if(pair && prepare(floor+1,b) && next && prepare(floor+2,c)) {
+            const double from=history[floor+1]->pts,to=history[floor+2]->pts;
+            VpFilmFi::Job job{};
+            job.a=b->signature;job.b=c->signature;job.strength=settings.filmFiStrength;
+            for(int i=1;i<=6 && job.count<VpFilmFi::MaxOutputs;++i) {
+                const double tick=outputPts+i*displayDuration;
+                if(tick>=to-1e-8)break;
+                if(tick>from+1e-8)job.phase[job.count++]=(tick-from)/(to-from);
+            }
+            if(filmFi.Submit(b->texture,c->texture,job))++processingStatistics.filmFiQueued;
+        }
+        auto picture=current->frame;
+        const double phase=b?(outputPts-history[floor]->pts)/(history[floor+1]->pts-history[floor]->pts):0;
+        const auto generated=b?filmFi.Find(current->signature,b->signature,phase,settings.filmFiStrength):nullptr;
+        cueBoundaryDecision=generated?"filmfi":pair?"filmfi-source":"filmfi-guard";
+        if(generated) {
+            picture.planes[0].texture=generated;
+            if(trace)trace->AddCandidate(history[floor+1]->sequence);
+        }
+        pl_frame destination=target;
+        destination.lut=nullptr;destination.icc=nullptr;destination.profile={};
+        auto present=pl_render_fast_params;
+        present.dither_params=params.dither_params;present.error_diffusion=params.error_diffusion;
+        present.blend_params=params.blend_params;present.dynamic_constants=true;
+        present.info_callback=params.info_callback;present.info_priv=params.info_priv;
+        const bool rendered=pl_render_image(renderer,&picture,&destination,&present);
+        if(rendered) {
+            ++processingStatistics.outputRenders;
+            if(generated)++processingStatistics.filmFiGenerated;
+            else if(outputPts>history[floor]->pts+1e-8)++processingStatistics.filmFiFallback;
+            else ++processingStatistics.filmFiOriginal;
+            lastHdrStatus=current->hdrStatus;lastHdrStatusAvailable=true;
+            lastSubtitleSequence=SelectedSubtitleSequence();
+        }
+        for(size_t i=0;i<history.size();++i)if(i<floor||i>floor+2) {
+            auto& processed=history[i]->processed[0];
+            pl_tex_destroy(gpu,&processed.texture);processed.valid=false;
+        }
+        return rendered;
+    }
     bool RenderProcessed(pl_renderer renderer,const pl_frame& source,
         const pl_frame& target,pl_render_params& params,uint64_t epoch,DeadlineDispatchTrace* trace=nullptr) {
         lastHdrStatusAvailable=false;lastHdrStatus={};
@@ -1448,6 +1553,8 @@ public:
         lastSubmittedField=PL_FIELD_NONE;
         lastHdrStatusAvailable=false;lastHdrStatus={};
         if (completedDirectDraw) return completedDirectDraw>0;
+        if(FilmFiActive() && !history.empty() && SelectedPacketSequence())
+            return RenderFilmFi(renderer,source,target,params,epoch,trace);
         if(CompleteCompositionSelected())return RenderCompleteComposition(source,target,params,epoch,nullptr,trace);
         if(composition&&Active())return RenderProcessed(renderer,source,target,params,epoch,trace);
         if(!Active()||history.empty())return pl_render_image(renderer,&source,&target,&params);

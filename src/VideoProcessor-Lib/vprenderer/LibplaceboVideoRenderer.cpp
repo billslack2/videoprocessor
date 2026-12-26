@@ -1270,8 +1270,10 @@ namespace
 
 	std::string EffectiveSettingsFingerprint(
 		const RendererSettings& settings,
-		bool includeViewportSettings = true)
+		bool includeViewportSettings = true, bool includeMotionStrength = true)
 	{
+        auto motion=settings.motion;
+        if(!includeMotionStrength)motion.filmFiStrength=MotionConfig::FilmFiStrengthDefault;
 		// Stable, locale-independent representation of every renderer-affecting
 		// value. Profile labels deliberately do not participate.
 		std::ostringstream stream;
@@ -1298,7 +1300,7 @@ namespace
             << ToneMappingTuning::Fingerprint(settings.toneTuning)
             << settings.hasContrastRecovery << '|' << settings.contrastRecovery << '|'
 			<< settings.upscaler << '|' << settings.downscaler << '|'
-            << settings.chromaUpscaler << '|' << settings.motion.Fingerprint() << '|'
+            << settings.chromaUpscaler << '|' << motion.Fingerprint() << '|'
 			<< settings.debandStrength << '|'
 			<< static_cast<int>(settings.deband) << '|'
 			<< static_cast<int>(settings.sigmoid) << '|'
@@ -4931,6 +4933,8 @@ struct LibplaceboVideoRenderer::Impl
     SmoothMotionStartup motionStartup;
     SmoothMotionStartup::DrawClock motionClock;
     bool finishMotionOff=false; // render thread only, one final linear batch
+    MotionConfig::Settings deferredMotionOff{};
+    uint64_t lastFilmFiLog=0;
     // F12 only resets display statistics. It cannot cancel the live warm-up
     // ticket or give the current incident a fresh correction budget.
     std::atomic<int64_t> motionLiveStart{0}, motionStatsCutoff{0};
@@ -6824,6 +6828,7 @@ struct LibplaceboVideoRenderer::Impl
             subtitleCutPasteHookFailed = false;
             subtitleCutPastePresentation.Reset(); subtitleLayoutAnchor.Reset(); subtitleDonorGeometry.Reset();
 			temporalRenderer.Clear();
+            temporalRenderer.ShutdownFilmFi();
             subtitlePreparationRenderer.Reset();
             earlyHdr.Reset(renderer);
             pl_renderer_destroy(&renderer);
@@ -10587,6 +10592,8 @@ struct LibplaceboVideoRenderer::Impl
         // TemporalRenderer::Begin rebuilds its history at the source boundary.
         // Mixer, field order, deinterlacing and transport changes stay gated.
         currentTransport.motion.smoothMotion=next.motion.smoothMotion;
+        currentTransport.motion.filmFi=next.motion.filmFi;
+        currentTransport.motion.filmFiStrength=next.motion.filmFiStrength;
 		currentTransport.debandStrength = next.debandStrength;
 		currentTransport.deband = next.deband;
 		currentTransport.sigmoid = next.sigmoid;
@@ -11089,9 +11096,13 @@ struct LibplaceboVideoRenderer::Impl
 
     bool MotionSelectorOnly(const RendererSettings& current,const RendererSettings& next) const
     {
-        if (current.motion.smoothMotion==next.motion.smoothMotion) return false;
+        if (current.motion.smoothMotion==next.motion.smoothMotion &&
+            current.motion.filmFi==next.motion.filmFi &&
+            current.motion.filmFiStrength==next.motion.filmFiStrength) return false;
         RendererSettings candidate=current;
         candidate.motion.smoothMotion=next.motion.smoothMotion;
+        candidate.motion.filmFi=next.motion.filmFi;
+        candidate.motion.filmFiStrength=next.motion.filmFiStrength;
         return EffectiveSettingsFingerprint(candidate)==EffectiveSettingsFingerprint(next);
     }
 
@@ -11265,7 +11276,7 @@ struct LibplaceboVideoRenderer::Impl
 	void ApplyPendingProfileSettingsLocked()
 	{
         if (finishMotionOff) {
-            activeSettings.motion.smoothMotion="off";
+            activeSettings.motion=deferredMotionOff;
             finishMotionOff=false;
         }
 		ViewportIntentMailbox<RendererSettings>::Intent pending;
@@ -11278,7 +11289,8 @@ struct LibplaceboVideoRenderer::Impl
             finishMotionOff=pending.settings.motion.smoothMotion=="off" &&
                 activeSettings.motion.mixer=="linear" && temporalRenderer.Mixing() &&
                 SmoothMotionStartup::Rates(observerSourceHz,renderLoadDisplayRefreshHz.load());
-            if (!finishMotionOff) activeSettings.motion=pending.settings.motion;
+            if (finishMotionOff) deferredMotionOff=pending.settings.motion;
+            else activeSettings.motion=pending.settings.motion;
             displayRepeatValid=false;
             displayVsyncClock.Reset();
             PublishSettingsState(pending.settings);
@@ -11520,7 +11532,7 @@ struct LibplaceboVideoRenderer::Impl
         subtitlePipelinePreparationKey = std::to_string(generation) + "|" +
             std::to_string(sourceFormat) + "|" + std::to_string(deinterlacing) + "|" +
             std::to_string(mixing) + "|" + std::to_string(inputOrder) + "|" +
-            EffectiveSettingsFingerprint(activeSettings, false);
+            EffectiveSettingsFingerprint(activeSettings, false, false);
         auto state = subtitlePipelinePreparation.Get(subtitlePipelinePreparationKey);
         if (!previouslyRequested && state == NlsPipelinePreparation::Status::Failed) {
             subtitlePipelinePreparation.Invalidate();
@@ -22158,6 +22170,16 @@ releaseDriftBaseRetention =
         const auto invokeCpuMs=CpuStamp::Read().Since(invokeCpuStart);
         auto callbackTiming=criticalPath.Detail(FrameCriticalPathProbe::DetailStage::PostRenderCallbacks);
         bool rendered = hookRender.rendered;
+        if (activeSettings.motion.filmFi && GetTickCount64()-lastFilmFiLog>=5000) {
+            lastFilmFiLog=GetTickCount64();
+            const auto& counts=temporalRenderer.ProcessingSnapshot();
+            DebugLog::Log("VP FilmFI: active=%d status=%s strength=%d source=%llu selected=%llu output_hz=%.4f cumulative_pairs=%llu generated=%llu original=%llu fallback=%llu worker_max_us=%u all_source_renders=%llu all_source_reuses=%llu",
+                int(temporalRenderer.FilmFiActive()),temporalRenderer.FilmFiStatus(),
+                activeSettings.motion.filmFiStrength,sourceSequence,temporalRenderer.SelectedPacketSequence(),
+                temporalRenderer.ScheduledOutputRateHz(),counts.filmFiQueued,counts.filmFiGenerated,
+                counts.filmFiOriginal,counts.filmFiFallback,temporalRenderer.FilmFiWorkerWorstUs(),
+                counts.sourceRenders,counts.sourceReuses);
+        }
         const bool usedEarlyHdr=earlyHdr.Committed();
         earlyHdr.Observe(d3d11->gpu,hdrContext,sourceSequence,directHdr && rendered && !hookRender.retried,
             renderImage,target,renderParams);
@@ -30632,7 +30654,7 @@ void LibplaceboVideoRenderer::RenderLoop()
                     state&&state->displayMode&&state->displayMode->IsInterlaced(),
                     state&&state->displayMode?static_cast<int>(state->displayMode->FirstFieldOrder()):0,
                     temporalCaptureEpoch,sourceSequence,sourcePts,frame.IsSourceDiscontinuity(),
-                    sourceSubtitleComposition,cadenceRepeat,inputEotf,inputColor);
+                    sourceSubtitleComposition,cadenceRepeat,inputEotf,inputColor,m_impl->subtitlePreparationFallback);
                 // Off normally clears both not-yet-displayed linear inputs.
                 // Use at most a normal three-draw batch to show them once in
                 // order and join current PTS. Begin invalidates stale packets

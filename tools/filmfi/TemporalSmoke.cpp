@@ -1,0 +1,319 @@
+// Hardware integration test for VP's real temporal scheduler and optional
+// FilmFI provider. Offscreen Render + MarkSubmitted is not a DXGI presentation.
+#define NOMINMAX
+#include <afxwin.h>
+#include <vprenderer/TemporalRenderer.h>
+#include <libplacebo/d3d11.h>
+#include <DirectXPackedVector.h>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <stdexcept>
+#include <thread>
+
+namespace {
+using Clock = std::chrono::steady_clock;
+using namespace DirectX::PackedVector;
+using Cue = TemporalRenderer::CueMixEvidence;
+constexpr int W=3840, H=2160, Pan=25, Warm=120, Measure=48, Preroll=2;
+constexpr int Sources=Warm+Measure+Preroll, Stride=W+Pan*(Sources+4);
+constexpr int SampleW=384, SampleH=128, X=(W-SampleW)/2, Y=(H-SampleH)/2;
+using Pixels=std::array<unsigned char,SampleW*SampleH*4>;
+
+void require(bool ok,const char* why) { if(!ok) throw std::runtime_error(why); }
+double ms(Clock::duration d) { return std::chrono::duration<double,std::milli>(d).count(); }
+
+// Same aperiodic pan as the provider test. Upload once, change only the GPU
+// source box per frame. At 60% strength the exact phase shifts are 3,6,9,12 px.
+float noise(unsigned x,unsigned y,unsigned scale) {
+    auto grid=[](unsigned i,unsigned j) {
+        unsigned n=0x9e3779b9u*i+0x6a09e667u*j+17;
+        n^=n>>16; n*=0x7feb352du; n^=n>>15;
+        return float(n&65535)/65535.f;
+    };
+    const unsigned i=x/scale,j=y/scale;
+    const float u=float(x%scale)/scale,v=float(y%scale)/scale;
+    return (1-v)*((1-u)*grid(i,j)+u*grid(i+1,j))
+             +v*((1-u)*grid(i,j+1)+u*grid(i+1,j+1));
+}
+
+// Use a local high-resolution waitable timer. The default Windows sleep
+// granularity can exceed almost an entire display interval.
+struct TestTimer {
+    HANDLE timer=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);
+    ~TestTimer(){if(timer)CloseHandle(timer);}
+    void until(Clock::time_point deadline) {
+        const auto left=deadline-Clock::now();
+        if(left<=Clock::duration::zero())return;
+        LARGE_INTEGER delay{};
+        delay.QuadPart=-(std::max)(1LL,std::chrono::duration_cast<std::chrono::nanoseconds>(left).count()/100LL);
+        require(timer && SetWaitableTimer(timer,&delay,0,nullptr,nullptr,FALSE) &&
+            WaitForSingleObject(timer,2000)==WAIT_OBJECT_0,"Timer failed");
+    }
+};
+
+struct Fixture {
+    TestTimer timer;
+    double speed=1.0;
+    uint64_t peakPasses=0;
+    bool hdrTest=false;
+    pl_log log=nullptr;
+    pl_d3d11 device=nullptr;
+    pl_gpu gpu=nullptr;
+    pl_renderer renderer=nullptr;
+    pl_tex panorama=nullptr,source=nullptr,target=nullptr,sample=nullptr,cue=nullptr;
+    pl_frame in{},out{};
+    TemporalRenderer t;
+    MotionConfig::Settings settings;
+    std::atomic<int> errors{0};
+    std::vector<XMHALF4> pixels;
+    Pixels readback{};
+
+    ~Fixture() {
+        t.ShutdownFilmFi();
+        t.Clear();
+        if(gpu) for(auto p:{&source,&target,&panorama,&sample,&cue}) pl_tex_destroy(gpu,p);
+        pl_renderer_destroy(&renderer);
+        pl_d3d11_destroy(&device);
+        pl_log_destroy(&log);
+    }
+    void init() {
+        pl_log_params logging{};
+        logging.log_level=PL_LOG_ERR;logging.log_priv=this;
+        logging.log_cb=[](void* p,pl_log_level level,const char* text) {
+            if(level<=PL_LOG_ERR) { ++static_cast<Fixture*>(p)->errors;std::fprintf(stderr,"%s\n",text); }
+        };
+        log=pl_log_create(PL_API_VER,&logging);
+        pl_d3d11_params d{};
+        device=pl_d3d11_create(log,&d);
+        require(device && !device->software,"Hardware D3D11 required");
+        gpu=device->gpu;
+        renderer=pl_renderer_create(log,gpu);
+        require(renderer!=nullptr,"Renderer creation failed");
+        pixels.resize(Stride*H);
+        for(int y=0;y<H;++y)for(int x=0;x<Stride;++x) {
+            const auto a=noise(x,y,128), b=noise(x,y,41), c=noise(x,y,13);
+            const auto l=.06f+.22f*a+.30f*b+.18f*c;
+            pixels[y*Stride+x]=XMHALF4(l+.18f*a,l+.18f*b,l+.18f*c,1.f);
+        }
+        pl_tex_params p{};
+        p.w=Stride;p.h=H;p.format=pl_find_named_fmt(gpu,"rgba16f");
+        require(p.format && p.format->internal_size==8,"FP16 format missing");
+        p.sampleable=p.blit_src=true;
+        // D3D11 can expose FP16 texture storage through a float32 host view.
+        if(p.format->texel_size==16) {
+            std::vector<DirectX::XMFLOAT4> full(pixels.size());
+            for(size_t i=0;i<pixels.size();++i)
+                DirectX::XMStoreFloat4(&full[i],XMLoadHalf4(&pixels[i]));
+            p.initial_data=full.data();
+            panorama=pl_tex_create(gpu,&p);
+        } else {
+            require(p.format->texel_size==sizeof(XMHALF4),"Unsupported host layout");
+            p.initial_data=pixels.data();
+            panorama=pl_tex_create(gpu,&p);
+        }
+        p.initial_data=nullptr;p.w=W;p.renderable=p.blit_dst=true;
+        source=pl_tex_create(gpu,&p);
+        p.w=64;p.h=32;
+        cue=pl_tex_create(gpu,&p);
+        p.w=W;p.h=H;p.format=pl_find_named_fmt(gpu,"rgba8");
+        require(p.format!=nullptr,"RGBA8 missing");
+        target=pl_tex_create(gpu,&p);
+        p.w=SampleW;p.h=SampleH;p.host_readable=true;
+        sample=pl_tex_create(gpu,&p);
+        require(panorama && source && cue && target && sample,"Texture allocation failed");
+        const float white[]={1,1,1,1};
+        pl_tex_clear(gpu,cue,white);
+        in.num_planes=1;in.planes[0].texture=source;in.planes[0].components=4;
+        for(int c=0;c<4;++c)in.planes[0].component_mapping[c]=c;
+        in.repr=pl_color_repr_rgb;in.repr.levels=PL_COLOR_LEVELS_FULL;in.repr.alpha=PL_ALPHA_NONE;
+        in.color=pl_color_space_srgb;in.crop={0,0,float(W),float(H)};
+        out=in;out.planes[0].texture=target;
+        settings.smoothMotion="auto";settings.mixer="linear";settings.deinterlace="off";
+        settings.filmFi=true;settings.filmFiStrength=60;
+    }
+    void capture(int i,bool complete,int epoch,bool caption=false) {
+        const uint64_t seq=i+1;
+        t.Begin(settings,24*speed,60*speed,false,0,epoch,seq,double(i)/(24*speed),false,complete);
+        require(t.FilmFiActive() && !t.skipOutput && std::abs(t.DelayMs()-2000./(24*speed))<1e-6,
+                "FilmFI bypassed or changed the linear mixer delay");
+        if(i==0)require(t.HistoryDepth()==0,"History survived reset");
+        if(epoch==3) {
+            const float green[]={0,1,0,1};pl_tex_clear(gpu,source,green);
+        } else {
+            pl_tex_blit_params b{};b.src=panorama;b.dst=source;
+            b.src_rc={i*Pan,0,0,i*Pan+W,H,1};pl_tex_blit(gpu,&b);
+            if(caption) {
+                b={};b.src=cue;b.dst=source;
+                b.dst_rc={W/2-32,H/2-16,0,W/2+32,H/2+16,1};pl_tex_blit(gpu,&b);
+            }
+        }
+        if(complete) {
+            require(t.CaptureCompleteComposition(gpu,in,seq,caption),"Complete capture failed");
+            Cue proof{};proof.contextFingerprint=epoch;
+            proof.status=caption ? Cue::Status::Present : Cue::Status::ConfirmedAbsent;
+            if(caption) { proof.cue=1;proof.glyphFingerprint=2;proof.placementFingerprint=3; }
+            require(t.AnnotateCueMixEvidence(seq,proof),"Cue annotation failed");
+        } else require(t.Capture(gpu,in,seq),"Source capture failed");
+        require(t.HistoryDepth()<=8 && t.HasCurrentFrame(seq),"History lost the current source");
+    }
+    void draw(double pts,int tick,int epoch) {
+        t.outputPts=pts;
+        const uint64_t floor=1+tick*2/5;
+        require(std::abs(pts-tick/(60*speed))<1e-7 && t.SelectedPacketSequence()==floor,"Grid or source skipped");
+        auto params=hdrTest?pl_render_default_params:pl_render_fast_params;
+        DeadlineDispatchTrace trace;
+        if(hdrTest) {
+            params.deband_params=nullptr;
+            params.peak_detect_params=&pl_peak_detect_high_quality_params;
+            params.info_callback=DeadlineDispatchTrace::Observe;
+            params.info_priv=&trace;
+        }
+        require(t.Render(renderer,in,out,params,epoch,hdrTest?&trace:nullptr),"Render failed");
+        require(!trace.peakUnknown && trace.peakCount<=1,"Extra or unattributed HDR peak dispatch");
+        peakPasses+=trace.peakCount;
+        t.MarkSubmitted();
+        RendererHdrStatus hdr{};
+        require(t.HdrStatusSnapshot(hdr) && hdr.sourceSequence==floor && t.SelectedPacketSequence()==floor,
+                "Output no longer belongs to the selected source");
+        pl_gpu_flush(gpu);
+    }
+    void saveCenter() {
+        pl_tex_blit_params b{};b.src=target;b.dst=sample;b.src_rc={X,Y,0,X+SampleW,Y+SampleH,1};
+        pl_tex_blit(gpu,&b);
+    }
+    void read() {
+        pl_tex_transfer_params x{};x.tex=sample;x.ptr=readback.data();
+        require(pl_tex_download(gpu,&x),"Readback failed");
+    }
+    void verifyMotion(int tick) {
+        read();
+        const int start=Pan*(tick*2/5),expected=3*((tick*2)%5);
+        std::array<double,Pan+1> errorsByShift{};
+        for(int y=0;y<SampleH;++y)for(int x=0;x<SampleW;++x) {
+            const auto* p=&pixels[(Y+y)*Stride+X+x+start];
+            const double actual=readback[4*(y*SampleW+x)+1]/255.;
+            for(int offset=0;offset<=Pan;++offset)
+                errorsByShift[offset]+=std::abs(actual-XMConvertHalfToFloat(p[offset].y));
+        }
+        const auto best=int(std::min_element(errorsByShift.begin(),errorsByShift.end())-errorsByShift.begin());
+        std::printf("tick=%d pan_px=%d expected=%d MAE(target,A,B)=%.5f,%.5f,%.5f\n",tick,best,expected,
+            errorsByShift[expected]/(SampleW*SampleH),errorsByShift[0]/(SampleW*SampleH),errorsByShift[Pan]/(SampleW*SampleH));
+        require(expected>0 && std::abs(best-expected)<=2 &&
+            errorsByShift[expected]<std::min(errorsByShift.front(),errorsByShift.back()),"Wrong motion in generated output");
+    }
+    void run(bool complete,bool hdr=false) {
+        hdrTest=hdr;
+        speed=hdr?1000./1001.:1.;
+        in.color=hdr?pl_color_space_hdr10:pl_color_space_srgb;
+        const int epoch=hdr?4:complete?2:1;
+        uint64_t priorPeaks=0;
+        const auto origin=Clock::now();
+        int tick=0,sampleTick=-1,distinct=0;
+        uint64_t lastSource=0;
+        double renderMax=0,captureMax=0,activeMax=0,gapMax=0;
+        Clock::time_point previous{};
+        TemporalRenderer::ProcessingStatistics before{};
+        for(int i=0;i<Sources;++i) {
+            const bool settled=i>=Warm+Preroll;
+            timer.until(origin+std::chrono::microseconds(int64_t(i*1000000./(24*speed))));
+            if(i==Warm+Preroll){before=t.ProcessingSnapshot();priorPeaks=peakPasses;}
+            const auto start=Clock::now();
+            capture(i,complete,epoch);
+            double captureMs=ms(Clock::now()-start);
+            if(i<Preroll)continue;
+            if(settled)captureMax=std::max(captureMax,captureMs);
+            for(double pts:t.outputs) {
+                timer.until(origin+std::chrono::microseconds(int64_t((tick+5)*1000000./(60*speed))));
+                const auto generated=t.ProcessingSnapshot().filmFiGenerated;
+                const auto begin=Clock::now();
+                draw(pts,tick,epoch);
+                const auto end=Clock::now();
+                if(settled) {
+                    const auto current=t.SelectedPacketSequence();
+                    if(current!=lastSource) { ++distinct;lastSource=current; }
+                    renderMax=std::max(renderMax,ms(end-begin));
+                    activeMax=std::max(activeMax,captureMs+ms(end-begin));
+                    if(previous!=Clock::time_point{})gapMax=std::max(gapMax,ms(end-previous));
+                    previous=end;
+                    if(t.ProcessingSnapshot().filmFiGenerated>generated) {
+                        require(tick%5!=0,"Original incorrectly classified as generated");
+                        if(sampleTick<0) { saveCenter(); sampleTick=tick; }
+                    }
+                }
+                ++tick;captureMs=0;
+            }
+        }
+        const auto after=t.ProcessingSnapshot();
+        const auto draws=after.outputRenders-before.outputRenders;
+        const auto inputs=after.sourceRenders-before.sourceRenders;
+        const auto generated=after.filmFiGenerated-before.filmFiGenerated;
+        const auto queued=after.filmFiQueued-before.filmFiQueued;
+        const auto fallback=after.filmFiFallback-before.filmFiFallback;
+        const auto originals=after.filmFiOriginal-before.filmFiOriginal;
+        std::printf("complete=%d settled_sources=%d processed=%llu outputs=%llu queued=%llu generated=%llu "
+            "fallback=%llu original=%llu max_cpu_ms(capture,render,combined)=%.3f,%.3f,%.3f "
+            "max_offscreen_draw_gap_ms=%.3f status=%s\n",int(complete),distinct,inputs,draws,queued,generated,
+            fallback,originals,captureMax,renderMax,activeMax,gapMax,t.FilmFiStatus());
+        require(tick==(Warm+Measure)*5/2 && draws==120 && distinct==48,"Bad source or output cadence");
+        require(inputs>=Measure-2 && inputs<=Measure+2,"Processing did not stay at input cadence");
+        require(originals==24 && generated+fallback==96,"Invalid 24 to 60 phase counts");
+        require(queued>0 && generated>0 && generated<=96 && sampleTick>=0,"No genuine intermediate frames");
+        if(hdr) {
+            std::printf("23.976 -> 59.94 HDR peak dispatches=%llu\n",peakPasses-priorPeaks);
+            require(peakPasses-priorPeaks==inputs,"HDR peak work exceeded source cadence or was skipped");
+        } else verifyMotion(sampleTick);
+    }
+    void checkCuesAndReset() {
+        int tick=(Warm+Measure)*5/2,vetoes=0;
+        for(int i=Sources;i<Sources+4;++i) {
+            capture(i,true,2,i==Sources);
+            for(double pts:t.outputs) {
+                const int selected=tick*2/5;
+                const auto generated=t.ProcessingSnapshot().filmFiGenerated;
+                draw(pts,tick++,2);
+                const bool present=selected==Sources;
+                require(t.LastSubtitleSequence()==(present?uint64_t(selected+1):0),"Cue source mismatch");
+                if(selected==Sources-1 || present) {
+                    require(t.ProcessingSnapshot().filmFiGenerated==generated,"Interpolated across a cue boundary");
+                    saveCenter();read();
+                    const int center=4*((SampleH/2)*SampleW+SampleW/2);
+                    const auto expected=present?1.f:XMConvertHalfToFloat(pixels[(H/2)*Stride+W/2+selected*Pan].y);
+                    require(std::abs(readback[center+1]/255.-expected)<.015,"Caption lost or displayed too early");
+                    ++vetoes;
+                }
+            }
+        }
+        require(vetoes==5,"Cue appearance and release missed a display tick");
+        // Reuse sequence IDs and timestamps under a new generation. The old
+        // textured scene must never reappear over the new green raster.
+        for(int i=0;i<=Preroll;++i)capture(i,true,3);
+        tick=0;
+        for(double pts:t.outputs) {
+            draw(pts,tick++,3);
+            saveCenter();read();
+            for(size_t n=0;n<readback.size();n+=4)
+                require(readback[n]<3 && readback[n+1]>252 && readback[n+2]<3,"Stale output after reset");
+        }
+        require(tick==3,"No output after reset");
+        std::printf("cue_boundary_ticks=%d reset_ticks=%d\n",vetoes,tick);
+    }
+};
+} // namespace
+
+int main() {
+    try {
+        Fixture f;
+        f.init();
+        f.run(false);
+        f.run(true);
+        f.checkCuesAndReset();
+        f.run(true,true);
+        require(f.errors.load()==0,"libplacebo error");
+        std::puts("PASS 4K 24 -> 60 Hz offscreen TemporalRenderer + FilmFI");
+        return 0;
+    } catch(const std::exception& e) {
+        std::fprintf(stderr,"Temporal FilmFI smoke failed: %s\n",e.what());
+        return 1;
+    }
+}

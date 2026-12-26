@@ -9360,6 +9360,59 @@ void testConcreteVideoChoicesAndCanonicalScaling()
     }
 }
 
+void testFilmFiMotionProfileSettings()
+{
+    std::string expected;
+    require(!RendererProfileConfig::ValidateProfileSetting("motion","filmfi","maybe",expected),
+        "FilmFI accepted a non-boolean switch");
+    for(int n=5;n<=100;n+=5)
+        require(RendererProfileConfig::ValidateProfileSetting("motion","filmfi_strength",std::to_string(n),expected),
+            "FilmFI rejected an allowed strength");
+    for(const char* bad:{"","0","-5","1","6","95%","100.0","105","999999999999999999999"})
+        require(!RendererProfileConfig::ValidateProfileSetting("motion","filmfi_strength",bad,expected),
+            "FilmFI accepted invalid strength");
+
+    QTemporaryDir directory;
+    const QString path=copyFixture(directory);
+    QFile file(path);
+    require(file.open(QIODevice::Append),"Cannot add FilmFI fixture");
+    file.write("\n[vprenderer.motion.Default]\nsmooth_motion: auto\nframe_mixer: linear\nfilmfi: yes\nfilmfi_strength: 75\n"
+               "[vprenderer.motion.Child]\nlabel: Child\n");
+    file.close();
+    const auto original=readBytes(path);
+    ConfigEditorWindow window(path,0,true);
+    window.selectPage(21);
+    auto* profiles=requireControl<QListWidget>(window,"config.vprenderer.motion.profiles");
+    profiles->setCurrentRow(1);
+    auto* enabled=requireControl<QComboBox>(window,"config.vprenderer.motion.filmfi");
+    auto* strength=requireControl<QComboBox>(window,"config.vprenderer.motion.filmfi_strength");
+    require(enabled->isEnabled() && enabled->currentData()=="true" &&
+        strength->isEnabled() && strength->currentData()=="75","FilmFI inheritance failed");
+    require(strength->count()==20 && strength->findData("5")>=0 && strength->findData("100")>=0 &&
+        strength->findData("76")<0,"Invalid FilmFI strength menu");
+    require(readBytes(path)==original,"Loading FilmFI fields rewrote a motion profile");
+    selectData(enabled,"false");
+    require(!strength->isEnabled(),"Disabled FilmFI allowed strength changes");
+    requireControl<QPushButton>(window,"config.vprenderer.motion.filmfi.reset_override")->click();
+    require(enabled->currentData()=="true" && strength->isEnabled(),"Reset lost inherited FilmFI mode");
+    selectData(strength,"35");
+    save(window);
+    ConfigFile config;
+    require(config.Load(path.toStdString()),"Could not reload FilmFI profiles");
+    MotionConfig::Settings motion;
+    auto switched=motion;
+    switched.filmFi=true;
+    require(switched.Fingerprint()!=motion.Fingerprint(),"FilmFI switch leaves stale motion history");
+    MotionConfig::Read(config,"vprenderer.motion.default",motion);
+    require(motion.filmFi && motion.filmFiStrength==75,"Default FilmFI settings changed");
+    const auto baseline=motion.Fingerprint();
+    MotionConfig::Read(config,"vprenderer.motion.child",motion);
+    require(motion.filmFi && motion.filmFiStrength==35 && motion.Fingerprint()!=baseline,
+        "FilmFI strength override failed to invalidate motion history");
+    require(MotionConfig::Mix(motion,24,60) && !MotionConfig::Mix(motion,24,48),
+        "FilmFI changed Auto scheduling");
+}
+
 void testMotionAndChromaControlsPersistAndExposeNewTab()
 {
     QTemporaryDir directory;
@@ -9372,6 +9425,10 @@ void testMotionAndChromaControlsPersistAndExposeNewTab()
     auto* mode=requireControl<QComboBox>(window,"config.vprenderer.motion.smooth_motion");
     auto* mixer=requireControl<QComboBox>(window,"config.vprenderer.motion.frame_mixer");
     require(mode->currentData()=="off"&&mixer->currentData()=="oversample","Motion defaults changed");
+    auto* filmFi=requireControl<QComboBox>(window,"config.vprenderer.motion.filmfi");
+    auto* strength=requireControl<QComboBox>(window,"config.vprenderer.motion.filmfi_strength");
+    require(!filmFi->isEnabled() && filmFi->currentData()=="false" &&
+        !strength->isEnabled() && strength->currentData()=="60","Legacy profile changed FilmFI defaults");
     require(requireControl<QLabel>(window,"motionSection.smoothMotion")->isVisible(),"Smooth motion section is not expanded");
     require(requireControl<QLabel>(window,"motionSection.deinterlacing")->isVisible(),"Deinterlacing section is not expanded");
     auto* advanced=requireControl<QToolButton>(window,"rendererSection.deinterlacingAdvanced");
@@ -9384,6 +9441,13 @@ void testMotionAndChromaControlsPersistAndExposeNewTab()
     require(mixer->toolTip().contains("Applies only to smooth motion"),"Mixer relationship is not explained");
 
     selectData(mode,"always");selectData(mixer,"mitchell_clamp");
+    require(!filmFi->isEnabled() && !strength->isEnabled(),"FilmFI requires the Linear mixing filter");
+    selectData(mixer,"linear");
+    require(filmFi->isEnabled() && !strength->isEnabled(),"FilmFI switch is unavailable in Always mode");
+    selectData(filmFi,"true");
+    selectData(strength,"85");
+    selectData(mixer,"mitchell_clamp");
+    require(!filmFi->isEnabled() && !strength->isEnabled(),"FilmFI ignored a mixer change");
     selectData(requireControl<QComboBox>(window,"config.vprenderer.motion.field_order"),"bottom");
     selectData(requireControl<QComboBox>(window,"config.vprenderer.motion.deinterlace_algorithm"),"yadif");
     selectData(requireControl<QComboBox>(window,"config.vprenderer.motion.deinterlace_cadence"),"frame");
@@ -9395,6 +9459,9 @@ void testMotionAndChromaControlsPersistAndExposeNewTab()
     ConfigEditorWindow reopened(path,0,true);reopened.selectPage(21);
     require(requireControl<QComboBox>(reopened,"config.vprenderer.motion.smooth_motion")->currentData()=="always","Smooth motion did not persist");
     require(requireControl<QComboBox>(reopened,"config.vprenderer.motion.frame_mixer")->currentData()=="mitchell_clamp","Mixer did not persist");
+    require(requireControl<QComboBox>(reopened,"config.vprenderer.motion.filmfi")->currentData()=="true" &&
+        requireControl<QComboBox>(reopened,"config.vprenderer.motion.filmfi_strength")->currentData()=="85",
+        "FilmFI settings did not persist");
     reopened.selectPage(17);require(requireControl<QComboBox>(reopened,"config.vprenderer.scaling.chroma_upscaler")->currentData()=="lanczos","Chroma did not persist");
     const QString images=qEnvironmentVariable("VP_CONFIG_REVIEW_IMAGES");
     if(!images.isEmpty()){reopened.resize(1040,700);reopened.show();reopened.selectPage(21);QApplication::processEvents();reopened.grab().save(images+"/motion.png");reopened.selectPage(17);QApplication::processEvents();reopened.grab().save(images+"/chroma.png");}
@@ -9601,6 +9668,7 @@ int main(int argc, char** argv)
     failures += run("preset resolution precedes editor section migration", testPresetResolutionPrecedesEditorSectionMigration);
     failures += run("subtitle surrounding fill round trip", testSubtitleSurroundFillRoundTrip);
     failures += run("subtitle retired temporal fill preserves saved profiles", testSubtitleRetiredTemporalFillPreservesSavedProfiles);
+    failures += run("FilmFI motion profile settings",testFilmFiMotionProfileSettings);
     failures += run("Motion and chroma controls persist and expose new tab",testMotionAndChromaControlsPersistAndExposeNewTab);
     failures += run("integrated updates respect local package", testIntegratedUpdatesRespectLocalPackage);
     if (!qEnvironmentVariable("VP_UPDATE_HELPER_PATH").isEmpty())

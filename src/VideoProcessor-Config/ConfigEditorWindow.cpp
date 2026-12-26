@@ -4331,7 +4331,7 @@ QWidget* ConfigEditorWindow::createShell()
         QStringLiteral("Manage updates on this computer. Remote VideoProcessors update separately."), updatePanel_));
 
     pages_->addWidget(createProfilePage(QStringLiteral("Motion"),
-        QStringLiteral("Configure smooth motion and field-aware deinterlacing. Changes apply after renderer restart."),
+        QStringLiteral("Configure frame blending, experimental FilmFI interpolation and field-aware deinterlacing."),
         QStringLiteral("vprenderer.motion")));
     const int displayPageIndex = pages_->addWidget(createDisplayPage());
     statePageIndex_ = pages_->addWidget(createStatePage());
@@ -7489,12 +7489,22 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             return sectionForm;
         };
         form=addMotionSection(QStringLiteral("smoothMotion"),QStringLiteral("Smooth motion"),
-            QStringLiteral("Blends frames to reduce cadence judder; adds buffering."));
+            QStringLiteral("FilmFI requires Smooth Motion with the Linear mixing filter, the optional NVIDIA RTX runtime, progressive input at 23–30 fps and a 47–61 Hz display."));
         auto* smoothMotion=addChoice(QStringLiteral("Mode"),QStringLiteral("smooth_motion"),{QStringLiteral("off"),QStringLiteral("auto"),QStringLiteral("always")});
         auto* frameMixer=addChoice(QStringLiteral("Mixing filter"),QStringLiteral("frame_mixer"),
             {QStringLiteral("oversample"),QStringLiteral("linear"),QStringLiteral("hermite"),QStringLiteral("mitchell_clamp")});
         frameMixer->setItemText(frameMixer->findData(QStringLiteral("oversample")),
             QStringLiteral("Oversample (default)"));
+        auto* filmFi=addChoice(QStringLiteral("FilmFI (experimental)"),QStringLiteral("filmfi"),
+            {QStringLiteral("false"),QStringLiteral("true")});
+        filmFi->setItemText(filmFi->findData("false"),QStringLiteral("Off (default)"));
+        filmFi->setItemText(filmFi->findData("true"),QStringLiteral("On"));
+        QStringList strengths;
+        for(int value=MotionConfig::FilmFiStrengthStep;value<=100;value+=MotionConfig::FilmFiStrengthStep)
+            strengths.append(QString::number(value));
+        auto* filmFiStrength=addChoice(QStringLiteral("FilmFI strength"),QStringLiteral("filmfi_strength"),strengths);
+        for(const auto& value:strengths)
+            filmFiStrength->setItemText(filmFiStrength->findData(value),value+QStringLiteral("%"));
         form=addMotionSection(QStringLiteral("deinterlacing"),QStringLiteral("Deinterlacing"),
             QStringLiteral("Converts interlaced video to progressive frames. Auto detects input."));
         auto* deinterlacing=addChoice(QStringLiteral("Mode"),QStringLiteral("deinterlace"),{QStringLiteral("auto"),QStringLiteral("off"),QStringLiteral("force")});
@@ -7523,20 +7533,26 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             if(auto* layout=qobject_cast<QFormLayout*>(combo->parentWidget()->layout()))
                 if(auto* label=layout->labelForField(combo))label->setToolTip(text);
         };
-        setMotionHelp(smoothMotion,QStringLiteral("Smooth motion blends neighboring frames; it does not generate motion-compensated frames like RIFE.\nOff: normal playback (default).\nAuto: blend only when measured source/display rates are not an integer match.\nAlways: blend even at matching rates. Active mixing adds frame buffering."));
+        setMotionHelp(smoothMotion,QStringLiteral("Off keeps normal playback (default).\nCadence mismatch only activates Smooth Motion when the refresh rate is not an integer multiple of the source rate.\nAlways keeps Smooth Motion active even for integer multiples."));
+        setMotionHelp(filmFi,QStringLiteral("FilmFI uses motion estimation to create intermediate frames after picture processing. Requires the optional FilmFI runtime and active Smooth Motion.\nFor 24 fps at 60 Hz choose Cadence mismatch only or Always. At 48 Hz choose Always. If an intermediate frame is unavailable, VP shows the source picture due at that instant."));
+        setMotionHelp(filmFiStrength,QStringLiteral("Higher percentages give smoother motion. Lower values preserve more of the original film cadence. The default is 60%."));
         setMotionHelp(frameMixer,QStringLiteral("Applies only to smooth motion.\nOversample: default frame blending.\nHermite: smooth transition between neighboring frames.\nLinear: linear blend between neighboring frames.\nClamped Mitchell: clamped spline frame mixing.\nThese are libplacebo frame mixers, not image upscalers."));
         setMotionHelp(deinterlacing,QStringLiteral("Applies to interlaced input.\nAuto: deinterlace only when input reports interlacing and a known field order (default).\nOff: leave input unchanged.\nForce: apply the selected algorithm even if input is reported progressive; field order must still be known or explicitly selected."));
         setMotionHelp(deinterlaceAlgorithm,QStringLiteral("Applies only to deinterlacing.\nBWDIF: default temporal deinterlacer.\nYADIF: alternative temporal deinterlacer.\nBob: deinterlace each field without neighboring-frame references.\nWeave: preserve both fields in the original frame.\nBWDIF/YADIF use neighboring frames; missing references fall back to Bob."));
         setMotionHelp(fieldOrder,QStringLiteral("The order in which interlaced fields were captured.\nFrom input: use capture metadata (default). Unknown order bypasses deinterlacing.\nTop/Bottom field first: override missing or incorrect metadata. An incorrect order can cause uneven motion."));
         setMotionHelp(fieldCadence,QStringLiteral("Applies only to deinterlacing.\nField rate: submit both fields as separate progressive images to preserve motion (default), limited by the actual display refresh rate.\nFrame rate: submit one field-derived image per source frame."));
         setMotionHelp(spatialCheck,QStringLiteral("Applies only to YADIF. False keeps its spatial check enabled (default). True skips that check. Leave False unless you specifically need this YADIF option."));
-        updateToneControls=[smoothMotion,frameMixer,deinterlacing,deinterlaceAlgorithm,fieldOrder,fieldCadence,spatialCheck] {
-            frameMixer->setEnabled(smoothMotion->currentData().toString()!="off");
+        updateToneControls=[smoothMotion,frameMixer,filmFi,filmFiStrength,deinterlacing,deinterlaceAlgorithm,fieldOrder,fieldCadence,spatialCheck] {
+            const bool mixing=smoothMotion->currentData().toString()!="off";
+            frameMixer->setEnabled(mixing);
+            const bool filmFiAvailable=mixing && frameMixer->currentData().toString()=="linear";
+            filmFi->setEnabled(filmFiAvailable);
+            filmFiStrength->setEnabled(filmFiAvailable && filmFi->currentData().toString()=="true");
             const bool enabled=deinterlacing->currentData().toString()!="off";
             deinterlaceAlgorithm->setEnabled(enabled);fieldOrder->setEnabled(enabled);fieldCadence->setEnabled(enabled);
             spatialCheck->setEnabled(enabled&&deinterlaceAlgorithm->currentData().toString()=="yadif");
         };
-        for(auto* combo:{smoothMotion,deinterlacing,deinterlaceAlgorithm})connect(combo,qOverload<int>(&QComboBox::currentIndexChanged),this,[updateToneControls]{updateToneControls();});
+        for(auto* combo:{smoothMotion,frameMixer,filmFi,deinterlacing,deinterlaceAlgorithm})connect(combo,qOverload<int>(&QComboBox::currentIndexChanged),this,[updateToneControls]{updateToneControls();});
 
     }
     else if (sectionPrefix == QStringLiteral("vprenderer.subtitles"))
@@ -8176,6 +8192,8 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             if(sectionPrefix==QStringLiteral("vprenderer.motion")) {
                 if(key=="smooth_motion")return "off";
                 if(key=="frame_mixer")return "oversample";
+                if(key=="filmfi")return "false";
+                if(key=="filmfi_strength")return QString::number(MotionConfig::FilmFiStrengthDefault);
                 if(key=="deinterlace")return "auto";
                 if(key=="deinterlace_algorithm")return "bwdif";
                 if(key=="field_order")return "auto";
@@ -8276,6 +8294,16 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
 			if (!requiresExplicitValue && configured.isEmpty())
 				configured = fallback(field.key);
             const auto concreteChoice = [&](QString choice) {
+                if (field.key == "filmfi") {
+                    bool enabled = false;
+                    if (RendererProfileConfig::ParseBoolean(choice.toStdString(), enabled))
+                        return enabled ? QStringLiteral("true") : QStringLiteral("false");
+                }
+                if (field.key == "filmfi_strength") {
+                    int strength = 0;
+                    if (MotionConfig::ParseFilmFiStrength(choice.toStdString(), strength))
+                        return QString::number(strength);
+                }
                 const QString lower = choice.trimmed().toLower();
                 if (field.key == QStringLiteral("dithering") &&
                     (lower == "auto" || lower == "on" || lower == "true")) return QStringLiteral("blue_noise");

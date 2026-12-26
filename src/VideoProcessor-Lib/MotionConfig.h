@@ -2,18 +2,37 @@
 #include "ConfigFile.h"
 #include <string>
 #include <cmath>
+#include <cstdlib>
 namespace MotionConfig {
+constexpr int FilmFiStrengthStep=5;
+constexpr int FilmFiStrengthDefault=60;
+inline bool ParseFilmFiStrength(const std::string& value,int& strength) {
+    const auto text=ConfigFile::Trim(value);
+    char* end=nullptr;
+    const long parsed=std::strtol(text.c_str(),&end,10);
+    if(end!=text.c_str()+text.size() || parsed<FilmFiStrengthStep || parsed>100 ||
+        parsed%FilmFiStrengthStep!=0)return false;
+    strength=static_cast<int>(parsed);
+    return true;
+}
 struct Settings {
     std::string smoothMotion="off", mixer="oversample", deinterlace="auto";
     std::string algorithm="bwdif", fieldOrder="auto", cadence="field";
     bool skipSpatial=false;
+    bool filmFi=false;
+    int filmFiStrength=FilmFiStrengthDefault;
     std::string Fingerprint() const {
-        return smoothMotion+"|"+mixer+"|"+deinterlace+"|"+algorithm+"|"+fieldOrder+"|"+cadence+"|"+(skipSpatial?"1":"0");
+        return smoothMotion+"|"+mixer+"|"+deinterlace+"|"+algorithm+"|"+fieldOrder+"|"+cadence+"|"+(skipSpatial?"1":"0")+
+            "|"+(filmFi?"1":"0")+"|"+std::to_string(filmFiStrength);
     }
 };
 inline void Read(const ConfigFile& config,const std::string& section,Settings& settings) {
     auto read=[&](const char* key,std::string& dst){std::string text;if(config.TryGetString(section,key,text))dst=ConfigFile::NormalizeName(text);};
     read("smooth_motion",settings.smoothMotion);read("frame_mixer",settings.mixer);
+    config.TryGetBool(section,"filmfi",settings.filmFi);
+    std::string strength;
+    if(config.TryGetString(section,"filmfi_strength",strength))
+        ParseFilmFiStrength(strength,settings.filmFiStrength);
     read("deinterlace",settings.deinterlace);read("deinterlace_algorithm",settings.algorithm);
     read("field_order",settings.fieldOrder);read("deinterlace_cadence",settings.cadence);
     config.TryGetBool(section,"deinterlace_skip_spatial",settings.skipSpatial);
