@@ -133,13 +133,21 @@ bool Run(pl_gpu gpu,pl_log log,pl_cache cache,const Plan& plan,
         if(!draw(plan.shapes[0],"filmfi_fit"))return false;
         if(plan.count>1 && !draw(plan.shapes[1],"filmfi_cropped"))return false;
         if(src.color.transfer==PL_COLOR_TRC_PQ && params.peak_detect_params) {
-            // Neutral chroma and legal limited-range black. A low, nonzero
-            // PQ signal also exercises measured peaks below the target white
-            // when the detector discards fully black samples.
+            // Neutral chroma and legal limited-range black.
             const float black[4]={64.f/1024.f,0.f,0.f,1.f};
             pl_tex_clear(gpu,resources.tex[0],black);
             if(!draw(plan.shapes[0],"filmfi_dark"))return false;
             if(privateFilm) {
+                // The first measured peak can fall back to mastering, even
+                // on black. Explicitly exercise the gamut-only fade with no
+                // black point adjustment. Leave scene_avg for peak detection
+                // so mastering-clip processing still follows the live path.
+                auto& hdr=src.color.hdr;
+                hdr.min_luma=dst.color.hdr.min_luma;
+                hdr.max_pq_y=pl_hdr_rescale(PL_HDR_NITS,PL_HDR_PQ,10.f);
+                hdr.avg_pq_y=pl_hdr_rescale(PL_HDR_NITS,PL_HDR_PQ,1.f);
+                hdr.scene_avg=0;
+                for(auto& peak:hdr.scene_max)peak=10.f;
                 const float dim[4]={.25f,0.f,0.f,1.f};
                 pl_tex_clear(gpu,resources.tex[0],dim);
                 if(!draw(plan.shapes[0],"filmfi_dim_fit") ||

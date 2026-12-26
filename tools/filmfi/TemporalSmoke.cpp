@@ -238,6 +238,7 @@ struct Fixture {
         dst.color.primaries=PL_COLOR_PRIM_BT_2020;
         dst.color.transfer=PL_COLOR_TRC_GAMMA24;
         dst.color.hdr.max_luma=79.f;
+        dst.color.hdr.min_luma=.005f;
         auto mapping=pl_color_map_default_params;
         mapping.contrast_recovery=.10f;
         params.color_map_params=&mapping;
