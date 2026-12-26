@@ -85,6 +85,16 @@ namespace Tests
             Assert::IsTrue(rounded.size()==1 && rounded.front().selected.numerator==59941);
         }
 
+        TEST_METHOD(FilmFiFixedHandoffComparesWireToWireAcrossRoundedPathRates)
+        {
+            const DisplayRefreshRational film{24000,1001}, menu{60000,1001}, wire{59941,1000};
+            const auto mode=FilmFiRefreshMode::Fixed5994;
+            Assert::IsTrue(SameRefreshSession(film,menu,wire,FixedHandoffSignalRate(menu,wire),true,mode));
+            Assert::IsFalse(SameRefreshSession(film,menu,wire,FixedHandoffSignalRate(wire,menu),true,mode));
+            Assert::IsFalse(SameRefreshSession(film,menu,wire,FixedHandoffSignalRate({60,1},wire),true,mode));
+            Assert::IsFalse(SameRefreshSession(film,menu,wire,FixedHandoffSignalRate({},wire),true,mode));
+        }
+
         TEST_METHOD(FilmFiFixedHandoffRequiresMatchingActualRateAndSamePhysicalOutput)
         {
             using F=FilmFiRefreshMode;

@@ -4034,14 +4034,21 @@ namespace
 
 		bool HasPendingRestore() const { return m_changed; }
 
-        bool NativeModeStillActive() const
+        bool VerifyHandoffMode(DISPLAYCONFIG_RATIONAL& observed) const
         {
             if (!m_refreshCommandSettings.outputDisplayNative &&
                 !(FixedFilmFiRefresh(m_filmFiMode) && m_refreshCommandSettings.outputDisplayAdvanced)) return true;
             CurrentDisplayMode current{};
-            return m_appliedNative.hasTargetMode &&
-                ReadCurrentDisplayMode(m_displayDeviceName, current, &m_modeTarget) &&
-                DisplayModesEquivalentForRestore(m_appliedNative, current);
+            if (!m_appliedNative.hasTargetMode ||
+                !ReadCurrentDisplayMode(m_displayDeviceName, current, &m_modeTarget) ||
+                !DisplayModesEquivalentForRestore(m_appliedNative, current)) return false;
+            if (FixedFilmFiRefresh(m_filmFiMode)) {
+                const auto signal=FixedHandoffSignalRate({observed.Numerator,observed.Denominator},
+                    {current.refreshRate.Numerator,current.refreshRate.Denominator});
+                if (!signal.numerator) return false;
+                observed={signal.numerator,signal.denominator};
+            }
+            return true;
         }
 
         bool FixedOwner() const
@@ -4060,7 +4067,7 @@ namespace
                 (FixedOwner() || MayKeepDedicatedRefresh(settings.refreshRateSwitchMode, settings.outputDisplayAdvanced,
                     !settings.outputDisplayMonitor.empty(), settings.restorePreviousDisplayMode)) &&
                 GetCurrentRefreshRate(observed) &&
-                RefreshRatesEqual(observed, m_applied) && NativeModeStillActive();
+                VerifyHandoffMode(observed) && RefreshRatesEqual(observed, m_applied);
         }
 
         // Called once on the successor's initialization thread before a fresh
@@ -4107,13 +4114,14 @@ namespace
             std::wstring current;
             if (!QueryDisplayPath(m_displayDeviceName, paths, modes, count, modeCount,
                 index, &m_modeTarget, &current)) return false;
-            const auto observed = paths[index].targetInfo.refreshRate;
+            auto observed = paths[index].targetInfo.refreshRate;
+            if (!VerifyHandoffMode(observed)) return false;
             const DisplayRefreshRational nextInput{static_cast<uint32_t>(state.displayMode->TimeScale()),
                 static_cast<uint32_t>(state.displayMode->FrameDuration())};
             if (!SameRefreshSession(m_input,nextInput,
                 {m_applied.Numerator,m_applied.Denominator}, {observed.Numerator,observed.Denominator},
-                _wcsicmp(current.c_str(),requested.c_str()) == 0, fixed ? m_filmFiMode : FilmFiRefreshMode::Off)
-                || !NativeModeStillActive()) return false;
+                _wcsicmp(current.c_str(),requested.c_str()) == 0, fixed ? m_filmFiMode : FilmFiRefreshMode::Off))
+                return false;
             m_input=nextInput;
             m_displayDeviceName = current;
             m_refreshCommandSettings = settings;

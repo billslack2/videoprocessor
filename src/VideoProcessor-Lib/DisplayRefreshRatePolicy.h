@@ -232,6 +232,17 @@ inline bool IsTemporaryDisplayHandoff(bool hostChange, bool separatePreview, boo
     return hostChange && separatePreview && sameInput && sameRenderer && !leavingSession;
 }
 
+// Full-mode switches record the wire timing. The Windows path can report
+// a rounded equivalent, e.g. 60000/1001 on a 59941/1000 signal. Validate
+// both, then compare the signal exactly with the earlier signal readback.
+inline DisplayRefreshRational FixedHandoffSignalRate(DisplayRefreshRational path,
+    DisplayRefreshRational signal)
+{
+    if (!path.numerator || !path.denominator || !signal.numerator || !signal.denominator ||
+        !DisplayRefreshRatesEquivalentForRestore(path,signal)) return {};
+    return signal;
+}
+
 inline bool SameRefreshSession(DisplayRefreshRational input, DisplayRefreshRational next,
     DisplayRefreshRational applied, DisplayRefreshRational observed, bool sameOutput,
     FilmFiRefreshMode fixed = FilmFiRefreshMode::Off)
