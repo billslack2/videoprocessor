@@ -4,9 +4,13 @@ This trial targets Windows x64, an RTX 3080 (sm_86), D3D11 and API 388. VP loads
 
 ## Trying it
 
-Use a progressive 23–30 fps HDMI source with the output already at 47–61 Hz. For a 23.976 fps source choose 59.94 Hz, or 60 Hz for 24 fps. Automatic switching back to the film's own rate leaves no intermediate display ticks. Film embedded in a 60 Hz HDMI input bypasses the trial. VP does not recover film cadence from that transport.
+In Config, open **VP Renderer → FilmFI** and select a Motion profile. Enable FilmFI and choose a refresh rate. Strength defaults to 60% and accepts 5–100% in steps of five. The saved Smooth Motion mode and mixer remain independent.
 
-In Config, open **VP Renderer → FilmFI**, choose a profile and switch FilmFI on. Its strength defaults to 60% and accepts 5–100% in steps of five. The switch works with Smooth Motion off and any saved mixing filter. Motion and FilmFI share the same profile list, rules and shortcuts. Enabling FilmFI leaves the other settings intact.
+- **Best match** is the default. For progressive film inputs VP prefers 59.94 Hz for 23.976 or 29.97 fps, 60 Hz for 24 or 30 fps, and 50 Hz for 25 fps. It can choose another compatible advertised rate such as 48 Hz, then falls back to ordinary rate matching.
+- **Fixed 59.94 Hz** or **Fixed 60 Hz** requests the same output timing across inputs, including menus and sports, while the profile is active. VP accepts driver rounding within the normal close-match tolerance. If the selected timing is unavailable within the chosen output policy, it leaves the display alone. A fixed rate can reduce HDMI resyncs. Other display or source changes can still require a resync.
+- The Display page controls when switching is allowed. Never preserves the current desktop mode. Native uses the selected monitor's preferred resolution. Advanced only considers available modes on its allowed list.
+
+Set the HDMI player to match the original film rate. Film embedded in a 60 Hz input bypasses interpolation. VP does not recover film cadence from that transport.
 
 Eligible examples include 23.976 → 59.94, 24 → 60, 24 → 48, 25 → 50 and 30 → 60. Interlaced and 50p or 60p input, a 24 Hz display and a 120 Hz display are outside this trial. On these signals or with FilmFI off, VP follows the saved Smooth Motion settings. No blending filter runs alongside FilmFI.
 
@@ -14,10 +18,11 @@ Eligible examples include 23.976 → 59.94, 24 → 60, 24 → 48, 25 → 50 and 
 [vprenderer.motion.Film]
 filmfi: true
 filmfi_strength: 60
+filmfi_refresh_rate: best
 smooth_motion: off
 ```
 
-VP automatically targets the current display rate. FilmFI does not change display modes. Press **Ctrl+I** to see the FilmFI cadence label. Check `VP FilmFI` in `logs\vp.log`. The counters are cumulative. A rising `generated` count confirms interpolation. `original` counts exact source ticks. `fallback` counts fractional ticks drawn from the scheduled source, including cuts, protected cues, preparation and missed work. `active=1` alone only establishes an eligible cadence. Measure live source progression, actual present gaps and audio sync separately. Exclude the first five seconds following a start or HDMI resync from settled comparisons.
+Use filmfi_refresh_rate with best, 59.94 or 60. VP schedules interpolation against the measured output rate after mode selection. Press **Ctrl+I** to see the FilmFI cadence label. Check `VP FilmFI` in `logs\vp.log`. The counters are cumulative. A rising `generated` count confirms interpolation. `original` counts exact source ticks. `fallback` counts fractional ticks drawn from the scheduled source, including cuts, protected cues, preparation and missed work. `active=1` alone only establishes an eligible cadence. Measure live source progression, actual present gaps and audio sync separately. Exclude the first five seconds following a start or HDMI resync from settled comparisons.
 
 For an eligible FilmFI signal, VP starts with the HDMI mode rate until the capture estimator publishes a measured rate. The first measurement usually arrives five seconds after resync. VP keeps the display grid when that update is within the existing rate tolerance.
 

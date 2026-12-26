@@ -696,6 +696,11 @@ namespace RendererProfileConfig
                 int strength=0;
                 return MotionConfig::ParseFilmFiStrength(value,strength);
             }
+            if(key=="filmfi_refresh_rate") {
+                expected="best, 59.94, or 60";
+                std::string rate;
+                return MotionConfig::ParseFilmFiRefreshRate(value,rate);
+            }
             if(key=="deinterlace")return IsChoice(value,{"auto","off","force"});
             if(key=="deinterlace_algorithm")return IsChoice(value,{"weave","bob","yadif","bwdif"});
             if(key=="field_order")return IsChoice(value,{"auto","top","bottom"});

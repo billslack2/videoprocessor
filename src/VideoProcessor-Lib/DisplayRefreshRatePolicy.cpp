@@ -140,9 +140,25 @@ DisplayRefreshModeSelection SelectDisplayRefreshMode(
 }
 
 
+DisplayRefreshRational FilmFiRefreshTarget(DisplayRefreshRational input,
+    bool interlaced, FilmFiRefreshMode mode)
+{
+    if (!input.numerator || !input.denominator || mode==FilmFiRefreshMode::Off) return {};
+    if (mode==FilmFiRefreshMode::Fixed5994) return {60000,1001};
+    if (mode==FilmFiRefreshMode::Fixed60) return {60,1};
+    const double hz=DisplayRefreshRateHz(input);
+    if (interlaced || hz<23. || hz>30.) return {};
+    // Use the closer member of the fractional/integer input families.
+    // In particular, Windows may report 23976/1000 instead of 24000/1001.
+    if (std::fabs(hz-25.)<0.1) return {50,1};
+    const double base=hz<27.?24.:30.;
+    if (std::fabs(hz-base*1000./1001.)<std::fabs(hz-base)) return {60000,1001};
+    return {60,1};
+}
+
 std::vector<DisplayRefreshModeSelection> RankDisplayRefreshModesForInput(
 	const DisplayRefreshRational& input, bool interlaced,
-	const std::vector<DisplayRefreshRational>& candidates)
+	const std::vector<DisplayRefreshRational>& candidates, FilmFiRefreshMode filmFi)
 {
 	std::vector<DisplayRefreshModeSelection> ranked;
 	if (input.numerator == 0 || input.denominator == 0) return ranked;
@@ -152,6 +168,10 @@ std::vector<DisplayRefreshModeSelection> RankDisplayRefreshModesForInput(
 		{
 			auto selected = SelectDisplayRefreshMode(requested, remaining);
 			if (selected.path == DisplayRefreshModeSelectionPath::None) break;
+            // A fixed rate may tolerate driver rounding, never the other
+            // broadcast family. 60.000 and 59.940 are separate choices.
+            if (FixedFilmFiRefresh(filmFi) &&
+                selected.path!=DisplayRefreshModeSelectionPath::ExactOrClose) break;
 			selected.doubledRate = doubled;
 			ranked.push_back(selected);
 			remaining.erase(std::remove_if(remaining.begin(), remaining.end(),
@@ -160,6 +180,37 @@ std::vector<DisplayRefreshModeSelection> RankDisplayRefreshModesForInput(
 				}), remaining.end());
 		}
 	};
+    const auto preferred=FilmFiRefreshTarget(input,interlaced,filmFi);
+    if (preferred.numerator) {
+        appendGroup(preferred,false);
+        if (FixedFilmFiRefresh(filmFi)) return ranked;
+        // Prefer a clean double for film if neither 60 Hz timing exists.
+        if (DisplayRefreshRateHz(input)<24.1)
+            appendGroup(preferred.denominator==1001 ? DisplayRefreshRational{48000,1001}
+                                                     : DisplayRefreshRational{48,1},true);
+        if (preferred.numerator==50) appendGroup({60,1},false);
+        else appendGroup({50,1},false);
+        // Include other supported FilmFI timings before falling back to
+        // ordinary matching. Never invent a timing absent from this output.
+        std::vector<DisplayRefreshRational> other;
+        for (auto rate : remaining) {
+            const double hz=DisplayRefreshRateHz(rate);
+            if (hz>=47. && hz<=61.) other.push_back(rate);
+        }
+        std::stable_sort(other.begin(),other.end(),[&](const auto& a,const auto& b) {
+            const double target=DisplayRefreshRateHz(preferred);
+            return std::fabs(DisplayRefreshRateHz(a)-target)<std::fabs(DisplayRefreshRateHz(b)-target);
+        });
+        for (auto rate : other) {
+            if (std::none_of(ranked.begin(),ranked.end(),[&](const auto& entry) {
+                return DisplayRefreshRatesExactlyEqual(entry.selected,rate);
+            })) ranked.push_back(SelectDisplayRefreshMode(rate,{rate}));
+        }
+        remaining.erase(std::remove_if(remaining.begin(),remaining.end(),[](auto rate) {
+            const double hz=DisplayRefreshRateHz(rate);
+            return hz>=47. && hz<=61.;
+        }),remaining.end());
+    }
 	if (!interlaced) appendGroup(input, false);
 	const double inputHz = DisplayRefreshRateHz(input);
 	if ((interlaced || (inputHz > 24.1 && inputHz < 31.0)) &&
@@ -480,7 +531,8 @@ bool DisplayOutputModesExactlyEqual(const DisplayOutputMode& first,
 
 std::vector<DisplayOutputModeChoice> RankNativeDisplayModes(
     DisplayRefreshRational input, bool interlaced, DisplayRefreshRational current,
-    uint32_t width, uint32_t height, const std::vector<DisplayOutputMode>& available)
+    uint32_t width, uint32_t height, const std::vector<DisplayOutputMode>& available,
+    FilmFiRefreshMode filmFi)
 {
     if (width < 100 || height < 100 || !input.numerator || !input.denominator) return {};
     std::vector<DisplayRefreshRational> rates;
@@ -489,11 +541,11 @@ std::vector<DisplayOutputModeChoice> RankNativeDisplayModes(
             mode.refreshRate.numerator && mode.refreshRate.denominator)
             rates.push_back(mode.refreshRate);
     std::vector<DisplayOutputModeChoice> result;
-    for (const auto& choice : RankDisplayRefreshModesForInput(input, interlaced, rates))
+    for (const auto& choice : RankDisplayRefreshModesForInput(input, interlaced, rates, filmFi))
         result.push_back({{width,height,choice.selected},choice.path,choice.doubledRate});
     // A monitor without a film rate can still draw native pixels at its
     // existing refresh. Do not select a different unrelated desktop rate.
-    if (result.empty() && current.numerator && current.denominator)
+    if (!FixedFilmFiRefresh(filmFi) && result.empty() && current.numerator && current.denominator)
     {
         const auto fallback = SelectDisplayRefreshMode(current, rates);
         if (fallback.path == DisplayRefreshModeSelectionPath::ExactOrClose)
@@ -505,7 +557,7 @@ std::vector<DisplayOutputModeChoice> RankNativeDisplayModes(
 std::vector<DisplayOutputModeChoice> RankDisplayOutputModesForInput(
 	const DisplayRefreshRational& input, bool interlaced,
 	const std::vector<DisplayOutputMode>& configured,
-	const std::vector<DisplayOutputMode>& available)
+	const std::vector<DisplayOutputMode>& available, FilmFiRefreshMode filmFi)
 {
     if (!input.numerator || !input.denominator) return {};
 	std::vector<DisplayRefreshRational> rates;
@@ -518,7 +570,7 @@ std::vector<DisplayOutputModeChoice> RankDisplayOutputModesForInput(
 			rates.push_back(mode.refreshRate);
 	}
 	const std::vector<DisplayRefreshModeSelection> rankedRates =
-		RankDisplayRefreshModesForInput(input, interlaced, rates);
+		RankDisplayRefreshModesForInput(input, interlaced, rates, filmFi);
 	std::vector<DisplayOutputModeChoice> result;
 	for (const DisplayRefreshModeSelection& rate : rankedRates)
 		for (const DisplayOutputMode& mode : configured)
@@ -528,6 +580,7 @@ std::vector<DisplayOutputModeChoice> RankDisplayOutputModesForInput(
 					[&mode](const DisplayOutputModeChoice& existing)
 						{ return DisplayOutputModesExactlyEqual(existing.mode, mode); }))
 				result.push_back({ mode, rate.path, rate.doubledRate });
+    if (FixedFilmFiRefresh(filmFi)) return result;
     struct CadenceRatioMode { DisplayOutputMode mode; uint64_t factor; bool multiple; };
     std::vector<CadenceRatioMode> related;
     if (!interlaced || input.numerator <= (std::numeric_limits<uint32_t>::max)() / 2)

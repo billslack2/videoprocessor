@@ -5048,8 +5048,16 @@ QWidget* ConfigEditorWindow::createFilmFiPage(QWidget* settings)
         layout->addWidget(label);
         layout->addWidget(helpLabel(text));
     };
-    addTip(tr("HDMI input"), tr("Use progressive video at 23–30 fps. Set the player to match the film rate. Interlaced and 50p or 60p input bypass FilmFI."));
-    addTip(tr("Display refresh"), tr("VP automatically targets the current display rate (47–61 Hz). Use 59.94 Hz for 23.976 fps or 60 Hz for 24 fps. Exact multiples such as 25 to 50 and 30 to 60 also work."));
+    addTip(tr("HDMI input"), tr(
+        "For interpolation, set the player to match the film rate. VP needs progressive "
+        "video at 23–30 fps and a display running at 47–61 Hz."));
+    addTip(tr("Best match"), tr(
+        "VP prefers 59.94 Hz for 23.976 or 29.97 fps, 60 Hz for 24 or 30 fps, "
+        "and 50 Hz for 25 fps. It can use another supported rate such as 48 Hz."));
+    addTip(tr("Fixed refresh rate"), tr(
+        "While FilmFI is on, VP requests the same rate for every input, even 50p, 60p "
+        "or interlaced video. These inputs skip interpolation. If the rate is unavailable, "
+        "VP keeps the current display mode."));
     addTip(tr("Playback"), tr("Requires the optional NVIDIA RTX runtime. FilmFI buffers two source frames (83 ms at 24 fps). Cuts, protected subtitles and late results use the original picture."));
     cards->addCard(createCard(tr("Playback requirements"), {}, guide));
     return createPage(tr("FilmFI"), tr("Experimental interpolation creates intermediate frames after tone mapping and scaling. VP processes each original picture at the source rate."), cards);
@@ -5737,6 +5745,9 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                 QStringLiteral("Always") });
         switchRate->setObjectName(QStringLiteral("config.general.switch_refresh_rate"));
         switchRate->setAccessibleName(QStringLiteral("Switch refresh rate"));
+        switchRate->setToolTip(QStringLiteral(
+            "Controls when VP can switch display modes, including FilmFI refresh requests. "
+            "Never keeps the current display mode."));
         form->addRow(QStringLiteral("Switch refresh rate"), switchRate);
         auto* policyRow = new QWidget;
         auto* policyLayout = new QHBoxLayout(policyRow);
@@ -5745,8 +5756,9 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         outputDisplayNative = new QRadioButton(QStringLiteral("Automatic"));
         outputDisplayNative->setObjectName(QStringLiteral("config.output_display.mode_policy.native"));
         outputDisplayNative->setToolTip(QStringLiteral(
-            "Use the fullscreen display's preferred resolution and match the input refresh rate. "
-            "Restore the previous desktop and signal mode when VP closes."));
+            "Use the display's preferred resolution. When switching is allowed, VP matches "
+            "the input rate or uses the FilmFI setting in the active Motion profile. "
+            "VP restores the previous display mode on exit."));
         outputDisplayAdvanced = new QRadioButton(QStringLiteral("Advanced"));
         outputDisplayAdvanced->setObjectName(QStringLiteral("config.output_display.mode_policy.advanced"));
         auto* modePolicyGroup = new QButtonGroup(policyRow);
@@ -5757,9 +5769,9 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         policyLayout->addStretch();
         form->addRow(QStringLiteral("Resolution mode"), policyRow);
         form->addRow(QString(), helpLabel(QStringLiteral(
-            "Automatic requests native resolution and matches the input refresh rate when switching "
-            "is enabled. VP restores the previous mode on exit. Presentation preferences set under "
-            "Advanced still apply.")));
+            "Automatic uses native resolution and normally matches the input rate. When switching "
+            "is allowed, FilmFI can request a higher or fixed rate. VP restores the previous mode "
+            "on exit. Advanced presentation preferences still apply.")));
 
         outputDisplayPolicy = new QComboBox;
         outputDisplayPolicy->setObjectName(QStringLiteral("config.output_display.mode_policy"));
@@ -5794,14 +5806,14 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         outputDisplayModesList->setObjectName(QStringLiteral("config.output_display.allowed_modes"));
         outputDisplayModesList->setAccessibleName(QStringLiteral("Allowed display modes"));
         outputDisplayModesList->setAccessibleDescription(QStringLiteral(
-            "Ordered progressive display modes. VP tries available choices in cadence order."));
+            "Only listed progressive modes are eligible, including for FilmFI. One entry fixes the output."));
         outputDisplayModesList->setMinimumHeight(96);
         outputDisplayModesList->setMaximumHeight(150);
         advancedLayout->addWidget(helpLabel(QStringLiteral(
-            "VP tries matching rates first, then exact multiples or divisors, then other listed modes. "
-            "One entry fixes the output. Add progressive modes such as 3840x2160p23.976 or "
-            "1920x1080p60. Entries stay listed when unavailable; only exact "
-            "progressive DXGI or 32-bit GDI mode matches can be selected during playback.")));
+            "One entry fixes the output. With several entries, VP normally tries matching rates, "
+            "then exact multiples or divisors, then other listed modes. FilmFI can only use listed "
+            "rates. Add progressive modes such as 3840x2160p23.976 or 1920x1080p60. "
+            "Unavailable entries stay listed. Playback requires a progressive DXGI or 32-bit GDI match.")));
         advancedLayout->addWidget(outputDisplayModesList);
         auto* modeButtons = new QHBoxLayout;
         auto* addMode = new QPushButton(QStringLiteral("Add mode"));
@@ -5835,7 +5847,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         availabilityLayout->addWidget(outputDisplayRefreshAvailability);
         advancedLayout->addWidget(availabilityRow);
 
-        auto* previewBox = new QGroupBox(QStringLiteral("Selection preview"));
+        auto* previewBox = new QGroupBox(QStringLiteral("Selection preview without FilmFI"));
         previewBox->setObjectName(QStringLiteral("config.output_display.selection_preview"));
         auto* previewForm = new QFormLayout(previewBox);
         previewForm->setContentsMargins(10, 10, 10, 10);
@@ -7527,6 +7539,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             QStringLiteral("Oversample (default)"));
         Q_ASSERT(filmFiSettings);
         form=createForm(filmFiSettings);
+        form->setRowWrapPolicy(QFormLayout::WrapLongRows);
         auto* filmFiProfile=new QComboBox;
         filmFiProfile->setObjectName(QStringLiteral("config.filmfi.profile"));
         filmFiProfile->setAccessibleName(tr("Motion profile"));
@@ -7542,14 +7555,24 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             {QStringLiteral("false"),QStringLiteral("true")});
         filmFi->setItemText(filmFi->findData("false"),QStringLiteral("Off (default)"));
         filmFi->setItemText(filmFi->findData("true"),QStringLiteral("On"));
+        auto* filmFiRefresh=addChoice(tr("Refresh rate"),QStringLiteral("filmfi_refresh_rate"),
+            {QStringLiteral("best"),QStringLiteral("59.94"),QStringLiteral("60")});
+        filmFiRefresh->setItemText(filmFiRefresh->findData("best"),tr("Best match (default)"));
+        filmFiRefresh->setItemText(filmFiRefresh->findData("59.94"),tr("Fixed 59.94 Hz"));
+        filmFiRefresh->setItemText(filmFiRefresh->findData("60"),tr("Fixed 60 Hz"));
+        filmFiRefresh->setMinimumWidth(filmFiRefresh->fontMetrics().horizontalAdvance(
+            filmFiRefresh->itemText(filmFiRefresh->findData("best")))+36);
         QStringList strengths;
         for(int value=MotionConfig::FilmFiStrengthStep;value<=100;value+=MotionConfig::FilmFiStrengthStep)
             strengths.append(QString::number(value));
         auto* filmFiStrength=addChoice(tr("Strength"),QStringLiteral("filmfi_strength"),strengths);
         for(const auto& value:strengths)
             filmFiStrength->setItemText(filmFiStrength->findData(value),value+QStringLiteral("%"));
-        form->addRow(helpLabel(tr("Lower strength keeps more of the film cadence. Choose 100% for full interpolation. The default is 60%.")));
-        form->addRow(helpLabel(tr("FilmFI takes priority on supported signals. On other signals, VP follows your saved Smooth Motion settings.")));
+        form->addRow(helpLabel(tr("Lower strength keeps more of the film cadence. Choose 100% for full interpolation.")));
+        form->addRow(helpLabel(tr(
+            "Display > Switch refresh rate controls when VP can switch. Never keeps the current rate. "
+            "A custom mode list limits both Best match and Fixed to the listed modes.")));
+        form->addRow(helpLabel(tr("For unsupported signals, VP follows your saved Smooth Motion settings.")));
         auto* motionLink=new QPushButton(tr("Open Motion settings"));
         motionLink->setObjectName(QStringLiteral("config.filmfi.motion"));
         motionLink->setAccessibleName(motionLink->text());
@@ -7584,7 +7607,12 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                 if(auto* label=layout->labelForField(combo))label->setToolTip(text);
         };
         setMotionHelp(smoothMotion,QStringLiteral("Off keeps normal playback (default).\nCadence mismatch only activates Smooth Motion when the refresh rate is not an integer multiple of the source rate.\nAlways keeps Smooth Motion active even for integer multiples."));
-        setMotionHelp(filmFi,tr("Enable interpolation after picture processing. Smooth Motion and its mixing filter stay unchanged."));
+        setMotionHelp(filmFi,tr(
+            "Enable interpolation after picture processing. FilmFI works independently of Smooth Motion."));
+        setMotionHelp(filmFiRefresh,tr(
+            "Best match chooses a higher refresh rate for supported film inputs. "
+            "Fixed requests the selected rate across all inputs while FilmFI is on. "
+            "Display switching settings still apply."));
         setMotionHelp(filmFiStrength,QStringLiteral("Higher percentages give smoother motion. Lower values preserve more of the original film cadence. The default is 60%."));
         setMotionHelp(frameMixer,QStringLiteral("Applies only to smooth motion.\nOversample: default frame blending.\nHermite: smooth transition between neighboring frames.\nLinear: linear blend between neighboring frames.\nClamped Mitchell: clamped spline frame mixing.\nThese are libplacebo frame mixers, not image upscalers."));
         setMotionHelp(deinterlacing,QStringLiteral("Applies to interlaced input.\nAuto: deinterlace only when input reports interlacing and a known field order (default).\nOff: leave input unchanged.\nForce: apply the selected algorithm even if input is reported progressive; field order must still be known or explicitly selected."));
@@ -7592,13 +7620,15 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         setMotionHelp(fieldOrder,QStringLiteral("The order in which interlaced fields were captured.\nFrom input: use capture metadata (default). Unknown order bypasses deinterlacing.\nTop/Bottom field first: override missing or incorrect metadata. An incorrect order can cause uneven motion."));
         setMotionHelp(fieldCadence,QStringLiteral("Applies only to deinterlacing.\nField rate: submit both fields as separate progressive images to preserve motion (default), limited by the actual display refresh rate.\nFrame rate: submit one field-derived image per source frame."));
         setMotionHelp(spatialCheck,QStringLiteral("Applies only to YADIF. False keeps its spatial check enabled (default). True skips that check. Leave False unless you specifically need this YADIF option."));
-        updateToneControls=[smoothMotion,frameMixer,filmFi,filmFiStrength,deinterlacing,deinterlaceAlgorithm,fieldOrder,fieldCadence,spatialCheck,
+        updateToneControls=[smoothMotion,frameMixer,filmFi,filmFiRefresh,filmFiStrength,deinterlacing,deinterlaceAlgorithm,fieldOrder,fieldCadence,spatialCheck,
                             list,filmFiProfile] {
             const QSignalBlocker sync(filmFiProfile);
             filmFiProfile->setCurrentIndex(list->currentRow());
             const bool mixing=smoothMotion->currentData().toString()!="off";
             frameMixer->setEnabled(mixing);
-            filmFiStrength->setEnabled(filmFi->currentData().toString()=="true");
+            const bool filmFiOn=filmFi->currentData().toString()=="true";
+            filmFiRefresh->setEnabled(filmFiOn);
+            filmFiStrength->setEnabled(filmFiOn);
             const bool enabled=deinterlacing->currentData().toString()!="off";
             deinterlaceAlgorithm->setEnabled(enabled);fieldOrder->setEnabled(enabled);fieldCadence->setEnabled(enabled);
             spatialCheck->setEnabled(enabled&&deinterlaceAlgorithm->currentData().toString()=="yadif");
@@ -8245,6 +8275,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                 if(key=="smooth_motion")return "off";
                 if(key=="frame_mixer")return "oversample";
                 if(key=="filmfi")return "false";
+                if(key=="filmfi_refresh_rate")return "best";
                 if(key=="filmfi_strength")return QString::number(MotionConfig::FilmFiStrengthDefault);
                 if(key=="deinterlace")return "auto";
                 if(key=="deinterlace_algorithm")return "bwdif";
@@ -8350,6 +8381,11 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                     bool enabled = false;
                     if (RendererProfileConfig::ParseBoolean(choice.toStdString(), enabled))
                         return enabled ? QStringLiteral("true") : QStringLiteral("false");
+                }
+                if (field.key == "filmfi_refresh_rate") {
+                    std::string rate;
+                    if (MotionConfig::ParseFilmFiRefreshRate(choice.toStdString(), rate))
+                        return QString::fromStdString(rate);
                 }
                 if (field.key == "filmfi_strength") {
                     int strength = 0;

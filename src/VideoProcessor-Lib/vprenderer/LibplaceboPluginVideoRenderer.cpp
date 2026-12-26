@@ -409,6 +409,12 @@ bool LibplaceboPluginVideoRenderer::PrepareRefreshHandoff(bool sceneCorrection)
 		m_refreshHandoff(m_renderer, RefreshHandoffOp::Prepare, nullptr);
 }
 
+bool LibplaceboPluginVideoRenderer::PrepareFixedRefreshHandoff(bool sceneCorrection)
+{
+	return m_scenePlugin == sceneCorrection && m_refreshHandoff &&
+		m_refreshHandoff(m_renderer, RefreshHandoffOp::PrepareFixed, nullptr);
+}
+
 bool LibplaceboPluginVideoRenderer::HasRefreshHandoff() const
 {
 	return m_refreshHandoff && m_refreshHandoff(m_renderer, RefreshHandoffOp::Pending, nullptr);

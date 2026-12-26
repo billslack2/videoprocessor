@@ -3,6 +3,7 @@
 #include <string>
 #include <cmath>
 #include <cstdlib>
+#include <cctype>
 namespace MotionConfig {
 constexpr int FilmFiStrengthStep=5;
 constexpr int FilmFiStrengthDefault=60;
@@ -15,15 +16,24 @@ inline bool ParseFilmFiStrength(const std::string& value,int& strength) {
     strength=static_cast<int>(parsed);
     return true;
 }
+inline bool ParseFilmFiRefreshRate(const std::string& value,std::string& rate) {
+    // NormalizeName strips leading '-' and '/', which are invalid here.
+    auto text=ConfigFile::Trim(value);
+    for(char& c:text)c=static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if(text!="best" && text!="59.94" && text!="60")return false;
+    rate=text;
+    return true;
+}
 struct Settings {
     std::string smoothMotion="off", mixer="oversample", deinterlace="auto";
     std::string algorithm="bwdif", fieldOrder="auto", cadence="field";
     bool skipSpatial=false;
     bool filmFi=false;
     int filmFiStrength=FilmFiStrengthDefault;
+    std::string filmFiRefreshRate="best";
     std::string Fingerprint() const {
         return smoothMotion+"|"+mixer+"|"+deinterlace+"|"+algorithm+"|"+fieldOrder+"|"+cadence+"|"+(skipSpatial?"1":"0")+
-            "|"+(filmFi?"1":"0")+"|"+std::to_string(filmFiStrength);
+            "|"+(filmFi?"1":"0")+"|"+std::to_string(filmFiStrength)+(filmFi?"|"+filmFiRefreshRate:"");
     }
 };
 inline void Read(const ConfigFile& config,const std::string& section,Settings& settings) {
@@ -33,6 +43,9 @@ inline void Read(const ConfigFile& config,const std::string& section,Settings& s
     std::string strength;
     if(config.TryGetString(section,"filmfi_strength",strength))
         ParseFilmFiStrength(strength,settings.filmFiStrength);
+    std::string rate;
+    if(config.TryGetString(section,"filmfi_refresh_rate",rate))
+        ParseFilmFiRefreshRate(rate,settings.filmFiRefreshRate);
     read("deinterlace",settings.deinterlace);read("deinterlace_algorithm",settings.algorithm);
     read("field_order",settings.fieldOrder);read("deinterlace_cadence",settings.cadence);
     config.TryGetBool(section,"deinterlace_skip_spatial",settings.skipSpatial);

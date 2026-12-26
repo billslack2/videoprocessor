@@ -12,7 +12,8 @@ using GetObservedPresentationV2Fn = bool (__cdecl *)(const IVideoRenderer*, Obse
 static constexpr const char* VP_OBSERVED_DELAY_EXPORT = "VideoProcessorGetObservedDelayV1";
 // Optional. Older plugins continue to restore on every retirement.
 static constexpr const char* VP_REFRESH_HANDOFF_EXPORT = "VideoProcessorRefreshHandoffV1";
-enum class RefreshHandoffOp : uint32_t { Prepare, Pending, Transfer };
+// Append only. An older V1 implementation declines an unknown operation.
+enum class RefreshHandoffOp : uint32_t { Prepare, Pending, Transfer, PrepareFixed };
 using RefreshHandoffFn = bool (__cdecl *)(IVideoRenderer*, RefreshHandoffOp, IVideoRenderer*);
 static constexpr const char* VP_QUERY_FULLSCREEN_QUEUE_EXPORT = "VideoProcessorQueryFullscreenQueueV1";
 using QueryFullscreenQueueFn = bool (__cdecl *)(const IVideoRenderer*, double*, bool*);

@@ -87,6 +87,7 @@ VideoProcessorRefreshHandoffV1(IVideoRenderer* renderer, RefreshHandoffOp op, IV
     auto& vp = *static_cast<LibplaceboVideoRenderer*>(renderer);
     switch (op) {
     case RefreshHandoffOp::Prepare: vp.PrepareRefreshHandoff(); return true;
+    case RefreshHandoffOp::PrepareFixed: return vp.PrepareFixedRefreshHandoff();
     case RefreshHandoffOp::Pending: return vp.HasRefreshHandoff();
     case RefreshHandoffOp::Transfer:
         return successor && vp.TransferRefreshTo(*static_cast<LibplaceboVideoRenderer*>(successor));

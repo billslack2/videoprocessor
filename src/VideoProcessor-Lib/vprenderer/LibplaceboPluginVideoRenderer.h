@@ -44,6 +44,7 @@ public:
 		const std::function<void()>& drainAfterGraphStop) override;
 	bool UsesScenePlugin(bool enabled) const { return m_scenePlugin == enabled; }
 	bool PrepareRefreshHandoff(bool sceneCorrection);
+	bool PrepareFixedRefreshHandoff(bool sceneCorrection);
 	bool HasRefreshHandoff() const;
 	bool TransferRefreshTo(LibplaceboPluginVideoRenderer& successor);
 	void Retire() noexcept override;

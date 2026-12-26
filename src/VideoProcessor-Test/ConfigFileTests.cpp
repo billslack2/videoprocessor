@@ -1140,6 +1140,50 @@ namespace VideoProcessorTest
             Assert::IsTrue(actual.count("vprenderer.input.chosen") == 1);
         }
 
+        TEST_METHOD(FilmFiRefreshPreferenceBelongsToTheMotionProfile)
+        {
+            CachedConfigTestFile file;
+            std::ofstream(file.path) <<
+                "[vprenderer.motion.Default]\nfilmfi: true\nsmooth_motion: off\n"
+                "[vprenderer.motion.Fractional]\nfilmfi_refresh_rate: 59.94\n"
+                "[vprenderer.motion.Integer]\nfilmfi_refresh_rate: 60\n"
+                "[vprenderer.motion.Automatic]\nfilmfi_refresh_rate: BEST\n";
+            ConfigFile config;
+            Assert::IsTrue(config.Load(file.path));
+            std::string error;
+            RendererProfileConfig::Model model;
+            Assert::IsTrue(RendererProfileConfig::Read(config,model,error));
+            const auto& variant=model.profiles.at("motion.fractional").settings;
+            Assert::AreEqual(std::string("59.94"),variant.at("filmfi_refresh_rate"));
+            Assert::AreEqual(std::string("true"),variant.at("filmfi"));
+            MotionConfig::Settings baseline;
+            MotionConfig::Read(config,"vprenderer.motion.default",baseline);
+            Assert::AreEqual(std::string("best"),baseline.filmFiRefreshRate);
+            auto selected=baseline;
+            MotionConfig::Read(config,"vprenderer.motion.fractional",selected);
+            Assert::AreEqual(std::string("59.94"),selected.filmFiRefreshRate);
+            Assert::IsTrue(selected.filmFi && selected.Fingerprint()!=baseline.Fingerprint());
+            const auto fractional=selected.Fingerprint();
+            MotionConfig::Read(config,"vprenderer.motion.integer",selected);
+            Assert::AreEqual(std::string("60"),selected.filmFiRefreshRate);
+            Assert::IsTrue(selected.Fingerprint()!=fractional);
+            MotionConfig::Read(config,"vprenderer.motion.automatic",selected);
+            Assert::AreEqual(baseline.Fingerprint(),selected.Fingerprint());
+            baseline.filmFi=selected.filmFi=false;
+            MotionConfig::Read(config,"vprenderer.motion.integer",selected);
+            Assert::AreEqual(baseline.Fingerprint(),selected.Fingerprint());
+        }
+
+        TEST_METHOD(FilmFiRefreshPreferenceRejectsInvalidValuesWithoutOverwritingTheBase)
+        {
+            std::string expected,rate="59.94";
+            for(const char* value:{"", "auto", "59", "50", "60.0", "-60", "/best", "60Hz", "60000/1001"}) {
+                Assert::IsFalse(RendererProfileConfig::ValidateProfileSetting("motion","filmfi_refresh_rate",value,expected));
+                Assert::IsFalse(MotionConfig::ParseFilmFiRefreshRate(value,rate));
+                Assert::AreEqual(std::string("59.94"),rate);
+            }
+        }
+
         TEST_METHOD(ManualMotionSelectionOverridesRulesAndPublishesSavedSection)
         {
             CachedConfigTestFile file;

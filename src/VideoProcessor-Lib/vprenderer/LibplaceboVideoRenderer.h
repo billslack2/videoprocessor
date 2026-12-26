@@ -72,6 +72,7 @@ public:
 	void StopWithIngressDrain(
 		const std::function<void()>& drainAfterGraphStop) override;
 	void PrepareRefreshHandoff() noexcept { m_keepRefreshOnRetire = true; }
+    bool PrepareFixedRefreshHandoff() noexcept;
 	bool HasRefreshHandoff() const noexcept { return m_heldRefresh != nullptr; }
 	bool TransferRefreshTo(LibplaceboVideoRenderer& next) noexcept;
 	void Retire() noexcept override;

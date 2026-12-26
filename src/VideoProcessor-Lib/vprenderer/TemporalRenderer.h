@@ -449,6 +449,9 @@ public:
         // Strength is applied at synthesis and checked on presentation.
         // It cannot invalidate existing source pixels or restart the clock.
         settings.filmFiStrength=requested.filmFiStrength;
+        // Windows mode changes are handled by the host. An edit with
+        // switching disabled must leave this same-rate packet history intact.
+        settings.filmFiRefreshRate=requested.filmFiRefreshRate;
         outputs.clear();skipOutput=false;currentPts=pts;subtitleFallbackSequence=0;
         if(!std::isfinite(sourceHz)||sourceHz<=0||!std::isfinite(pts)) {
             Bypass("Motion: source cadence unavailable");outputs.push_back(pts);outputPts=pts;return;

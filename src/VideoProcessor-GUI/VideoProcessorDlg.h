@@ -761,7 +761,12 @@ protected:
 	// Retained only until the successor has accepted the original desktop
 	// refresh, or the retirement worker has restored it on cancellation.
 	std::shared_ptr<IVideoRenderer> m_refreshHandoff;
+	enum class RefreshHandoffReason { HostChange, FixedResync };
+	RefreshHandoffReason m_refreshHandoffReason = RefreshHandoffReason::HostChange;
 	uint64_t m_refreshCaptureSequence = 0;
+	uint64_t m_refreshCaptureEpoch = 0;
+	CString m_refreshOutputName;
+	HMONITOR m_refreshOutputMonitor = nullptr;
 	bool CanContinueRefreshHandoff();
 	void RestorePendingRefresh();
 	RendererRetirementService m_rendererRetirementService;
