@@ -348,8 +348,17 @@ public:
         return requested.deinterlace!="off"&&requested.algorithm!="weave"&&knownOrder&&
             (inputInterlaced||requested.deinterlace=="force");
     }
+    static bool WillFilmFi(const MotionConfig::Settings& requested,double sourceHz,
+        double displayHz,bool inputInterlaced,int inputOrder) {
+        return requested.filmFi && !inputInterlaced &&
+            !WillDeinterlace(requested,inputInterlaced,inputOrder) &&
+            sourceHz>=23 && sourceHz<=30 && displayHz>=47 && displayHz<=61;
+    }
+    // The display clock is shared by both conversions. FilmFI takes precedence
+    // and never uses the saved Smooth Motion mode, filter or filter radius.
     static bool WillMix(const MotionConfig::Settings& requested,double sourceHz,
         double displayHz,bool inputInterlaced,int inputOrder) {
+        if(WillFilmFi(requested,sourceHz,displayHz,inputInterlaced,inputOrder))return true;
         const double nominalHz=sourceHz*(WillDeinterlace(requested,inputInterlaced,inputOrder)&&
             requested.cadence=="field"?2.0:1.0);
         return MotionConfig::Mix(requested,nominalHz,displayHz);
@@ -360,6 +369,7 @@ public:
     static bool AllowsSourceReserve(const MotionConfig::Settings& requested,
         int inputOrder, double inputHz, double displayHz, bool temporalActive) {
         if (temporalActive || WillDeinterlace(requested,false,inputOrder)) return false;
+        if (WillFilmFi(requested,inputHz,displayHz,false,inputOrder)) return false;
         if (requested.smoothMotion=="off") return true;
         return requested.smoothMotion=="auto" &&
             PresentationConfig::MatchedSourceRate(inputHz,displayHz) &&
@@ -425,12 +435,18 @@ public:
         const bool knownOrder=requested.fieldOrder!="auto"||inputOrder!=0;
         const bool newInterlaced=WillDeinterlace(requested,inputInterlaced,inputOrder);
         const double nominalHz=sourceHz*(newInterlaced&&requested.cadence=="field"?2.0:1.0);
-        const bool newMix=WillMix(requested,sourceHz,displayHz,inputInterlaced,inputOrder);
+        const bool newFilmFi=WillFilmFi(requested,sourceHz,displayHz,inputInterlaced,inputOrder);
+        const bool newMix=newFilmFi || MotionConfig::Mix(requested,nominalHz,displayHz);
+        if(filmFiActive && newFilmFi) {
+            // An edit to the inactive blending preferences cannot flush the film queue.
+            settings.smoothMotion=requested.smoothMotion;
+            settings.mixer=requested.mixer;
+        }
         // Compare successive input packets, independently of what has made
         // it through the display queue. A new transfer or set of primaries
         // invalidates history once, before scheduling any of its draws.
         const bool changed=inputEotf!=eotf || inputColor!=color ||
-            (requested.filmFi && previousInputInterlaced!=inputInterlaced) ||
+            filmFiActive!=newFilmFi || (requested.filmFi && previousInputInterlaced!=inputInterlaced) ||
             settings.Fingerprint()!=requested.Fingerprint()||generation!=epoch||
             interlaced!=newInterlaced||mixing!=newMix||composition!=sourceSubtitleComposition||(newInterlaced&&topFirst!=newTopFirst)||
             (sourceDuration>0&&std::abs(1.0/sourceDuration-sourceHz)>(std::max)(0.05,sourceHz*0.001))||
@@ -453,16 +469,16 @@ public:
         settings=requested;generation=epoch;interlaced=newInterlaced;mixing=newMix;composition=sourceSubtitleComposition;
         topFirst=newTopFirst;measuredDisplayHz=displayHz;
         previousInputInterlaced=inputInterlaced;
-        filmFiActive=requested.filmFi && !inputInterlaced && ProgressiveMix() &&
-            requested.mixer=="linear" && sourceHz>=23 && sourceHz<=30 &&
-            displayHz>=47 && displayHz<=61;
+        filmFiActive=newFilmFi;
         sourceDuration=1.0/sourceHz;
         deinterlace.algo=requested.algorithm=="bob"?PL_DEINTERLACE_BOB:requested.algorithm=="yadif"?PL_DEINTERLACE_YADIF:PL_DEINTERLACE_BWDIF;
         deinterlace.skip_spatial_check=requested.skipSpatial;
         mixer=nullptr;
-        for(const pl_filter_preset* p=pl_frame_mixers;p->name;++p)
-            if(requested.mixer==p->name){mixer=p->filter;break;}
-        delay=mixing?static_cast<int>(std::ceil(mixer&&mixer->kernel?mixer->kernel->radius:1.0))+1:interlaced?1:0;
+        if(!filmFiActive) {
+            for(const pl_filter_preset* p=pl_frame_mixers;p->name;++p)
+                if(requested.mixer==p->name){mixer=p->filter;break;}
+        }
+        delay=filmFiActive?2:mixing?static_cast<int>(std::ceil(mixer&&mixer->kernel?mixer->kernel->radius:1.0))+1:interlaced?1:0;
         if(!Active()) {
             outputs.push_back(pts);outputPts=pts;
             status=requested.smoothMotion!="off"&&displayHz<=0?"Motion: display cadence unavailable":
@@ -470,7 +486,7 @@ public:
             if(requested.smoothMotion=="off"&&!inputInterlaced)status="Motion: Off";
             previousPts=pts;lastSequence=sequence;lastSourceDiscontinuity=discontinuity;return;
         }
-        // Only Smooth Motion converts to the display rate. Deinterlacing
+        // Both interpolation and blending use the display clock. Deinterlacing
         // produces the configured number of fields or frames per source.
         const double outputHz = mixing ? displayHz : nominalHz;
         displayDuration=1.0/outputHz;
@@ -1348,7 +1364,7 @@ public:
         const bool ready=filmFi.Start(gpu,width,height);
         const bool pair=ready && FilmFiPair(floor,source);
         const bool next=pair && FilmFiPair(floor+1,source);
-        // Look only inside the two packets already held for linear mixing.
+        // Look only inside the two packets already held by the FilmFI clock.
         // Warm one uncached source at most per draw. Never make processing a
         // future packet, engine readiness or interpolation a presentation gate.
         Stored::Processed *b=nullptr,*c=nullptr;

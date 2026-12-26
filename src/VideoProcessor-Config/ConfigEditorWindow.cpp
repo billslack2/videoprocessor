@@ -1748,7 +1748,7 @@ void ConfigEditorWindow::selectPage(int index)
     if (index == 13) index = 16; // Preserve old Output page links.
     pages_->setCurrentIndex(index);
     if (!navigation_) return;
-    const int navigationIndex = index == 4 || index == 11 || index == 13 ? 2 :
+    const int navigationIndex = index == 4 || index == 11 || index == 13 || index == filmFiPageIndex_ ? 2 :
         index == 12 ? 3 :
         index == statePageIndex_ ? 7 : index == 8 || index == 9 ? 8 : index;
     for (QAbstractButton* button : navigation_->findChildren<QAbstractButton*>())
@@ -4330,11 +4330,14 @@ QWidget* ConfigEditorWindow::createShell()
     pages_->addWidget(createPage(QStringLiteral("Updates"),
         QStringLiteral("Manage updates on this computer. Remote VideoProcessors update separately."), updatePanel_));
 
+    // Both pages edit the same Motion profile, including pending changes.
+    auto* filmFiSettings = new QWidget;
     pages_->addWidget(createProfilePage(QStringLiteral("Motion"),
-        QStringLiteral("Configure frame blending, experimental FilmFI interpolation and field-aware deinterlacing."),
-        QStringLiteral("vprenderer.motion")));
+        QStringLiteral("Configure frame blending and field-aware deinterlacing. Open FilmFI to set up frame interpolation."),
+        QStringLiteral("vprenderer.motion"), filmFiSettings));
     const int displayPageIndex = pages_->addWidget(createDisplayPage());
     statePageIndex_ = pages_->addWidget(createStatePage());
+    filmFiPageIndex_ = pages_->addWidget(createFilmFiPage(filmFiSettings));
     auto* navGroup = new QButtonGroup(root);
     navGroup->setExclusive(true);
     const auto addLeaf = [this, navLayout, navGroup](const QString& title, int page)
@@ -4416,7 +4419,7 @@ QWidget* ConfigEditorWindow::createShell()
                 { QStringLiteral("NLS"), 9 } }, page);
         }
         else if (page == 2 || page == 4 || page == 11 || page == 13 ||
-			page == 16 || page == 17 || page == 18 || page == 19 || page == 21)
+			page == 16 || page == 17 || page == 18 || page == 19 || page == 21 || page == filmFiPageIndex_)
         {
             vpNavigation->setChecked(true);
             showSectionTabs({ { QStringLiteral("Tone Mapping"), 2 },
@@ -4426,6 +4429,7 @@ QWidget* ConfigEditorWindow::createShell()
 				{ QStringLiteral("Zoom"), 18 },
                 { QStringLiteral("Subtitles"), 19 },
 				{ QStringLiteral("Motion"), 21 },
+				{ QStringLiteral("FilmFI"), filmFiPageIndex_ },
 				{ QStringLiteral("Input Processing"), 11 } }, page);
         }
         else if (page == 3 || page == 12)
@@ -5025,8 +5029,34 @@ QString ConfigEditorWindow::legacySubtitleHdrValue(const QString& key) const
                     return QStringLiteral("false");
 }
 
+QWidget* ConfigEditorWindow::createFilmFiPage(QWidget* settings)
+{
+    auto* cards = new ResponsiveCardGrid;
+    cards->addCard(createCard(tr("Frame interpolation"),
+        tr("Choose a profile and switch FilmFI on. Smooth Motion can stay off."), settings));
+
+    auto* guide = new QWidget;
+    auto* layout = new QVBoxLayout(guide);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(12);
+    const auto addTip = [layout](const QString& title, const QString& text) {
+        auto* label = new QLabel(title);
+        auto font = label->font();
+        font.setBold(true);
+        label->setFont(font);
+        label->setWordWrap(true);
+        layout->addWidget(label);
+        layout->addWidget(helpLabel(text));
+    };
+    addTip(tr("HDMI input"), tr("Use progressive video at 23–30 fps. Set the player to match the film rate. Interlaced and 50p or 60p input bypass FilmFI."));
+    addTip(tr("Display refresh"), tr("VP automatically targets the current display rate (47–61 Hz). Use 59.94 Hz for 23.976 fps or 60 Hz for 24 fps. Exact multiples such as 25 to 50 and 30 to 60 also work."));
+    addTip(tr("Playback"), tr("Requires the optional NVIDIA RTX runtime. FilmFI buffers two source frames (83 ms at 24 fps). Cuts, protected subtitles and late results use the original picture."));
+    cards->addCard(createCard(tr("Playback requirements"), {}, guide));
+    return createPage(tr("FilmFI"), tr("Experimental interpolation creates intermediate frames after tone mapping and scaling. VP processes each original picture at the source rate."), cards);
+}
+
 QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QString& description,
-    const QString& sectionPrefix)
+    const QString& sectionPrefix, QWidget* filmFiSettings)
 {
     const auto legacyPresetCompatibility = [this] {
         if (!document_) return false;
@@ -7489,22 +7519,42 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             return sectionForm;
         };
         form=addMotionSection(QStringLiteral("smoothMotion"),QStringLiteral("Smooth motion"),
-            QStringLiteral("FilmFI requires Smooth Motion with the Linear mixing filter, the optional NVIDIA RTX runtime, progressive input at 23–30 fps and a 47–61 Hz display."));
+            QStringLiteral("Blend neighboring frames to match the display refresh rate. FilmFI takes priority on supported signals and has its own tab."));
         auto* smoothMotion=addChoice(QStringLiteral("Mode"),QStringLiteral("smooth_motion"),{QStringLiteral("off"),QStringLiteral("auto"),QStringLiteral("always")});
         auto* frameMixer=addChoice(QStringLiteral("Mixing filter"),QStringLiteral("frame_mixer"),
             {QStringLiteral("oversample"),QStringLiteral("linear"),QStringLiteral("hermite"),QStringLiteral("mitchell_clamp")});
         frameMixer->setItemText(frameMixer->findData(QStringLiteral("oversample")),
             QStringLiteral("Oversample (default)"));
-        auto* filmFi=addChoice(QStringLiteral("FilmFI (experimental)"),QStringLiteral("filmfi"),
+        Q_ASSERT(filmFiSettings);
+        form=createForm(filmFiSettings);
+        auto* filmFiProfile=new QComboBox;
+        filmFiProfile->setObjectName(QStringLiteral("config.filmfi.profile"));
+        filmFiProfile->setAccessibleName(tr("Motion profile"));
+        filmFiProfile->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
+        filmFiProfile->setModel(list->model());
+        form->addRow(tr("Motion profile"),filmFiProfile);
+        // ProfileListController rebuilds the list with signals blocked, then
+        // loads the chosen row. Ignore intermediate model changes here.
+        connect(filmFiProfile,qOverload<int>(&QComboBox::currentIndexChanged),list,[list](int row) {
+            if(row>=0 && !list->signalsBlocked() && row!=list->currentRow())list->setCurrentRow(row);
+        });
+        auto* filmFi=addChoice(tr("FilmFI"),QStringLiteral("filmfi"),
             {QStringLiteral("false"),QStringLiteral("true")});
         filmFi->setItemText(filmFi->findData("false"),QStringLiteral("Off (default)"));
         filmFi->setItemText(filmFi->findData("true"),QStringLiteral("On"));
         QStringList strengths;
         for(int value=MotionConfig::FilmFiStrengthStep;value<=100;value+=MotionConfig::FilmFiStrengthStep)
             strengths.append(QString::number(value));
-        auto* filmFiStrength=addChoice(QStringLiteral("FilmFI strength"),QStringLiteral("filmfi_strength"),strengths);
+        auto* filmFiStrength=addChoice(tr("Strength"),QStringLiteral("filmfi_strength"),strengths);
         for(const auto& value:strengths)
             filmFiStrength->setItemText(filmFiStrength->findData(value),value+QStringLiteral("%"));
+        form->addRow(helpLabel(tr("Lower strength keeps more of the film cadence. Choose 100% for full interpolation. The default is 60%.")));
+        form->addRow(helpLabel(tr("FilmFI takes priority on supported signals. On other signals, VP follows your saved Smooth Motion settings.")));
+        auto* motionLink=new QPushButton(tr("Open Motion settings"));
+        motionLink->setObjectName(QStringLiteral("config.filmfi.motion"));
+        motionLink->setAccessibleName(motionLink->text());
+        form->addRow(motionLink);
+        connect(motionLink,&QPushButton::clicked,this,[this]{selectPage(21);});
         form=addMotionSection(QStringLiteral("deinterlacing"),QStringLiteral("Deinterlacing"),
             QStringLiteral("Converts interlaced video to progressive frames. Auto detects input."));
         auto* deinterlacing=addChoice(QStringLiteral("Mode"),QStringLiteral("deinterlace"),{QStringLiteral("auto"),QStringLiteral("off"),QStringLiteral("force")});
@@ -7534,7 +7584,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                 if(auto* label=layout->labelForField(combo))label->setToolTip(text);
         };
         setMotionHelp(smoothMotion,QStringLiteral("Off keeps normal playback (default).\nCadence mismatch only activates Smooth Motion when the refresh rate is not an integer multiple of the source rate.\nAlways keeps Smooth Motion active even for integer multiples."));
-        setMotionHelp(filmFi,QStringLiteral("FilmFI uses motion estimation to create intermediate frames after picture processing. Requires the optional FilmFI runtime and active Smooth Motion.\nFor 24 fps at 60 Hz choose Cadence mismatch only or Always. At 48 Hz choose Always. If an intermediate frame is unavailable, VP shows the source picture due at that instant."));
+        setMotionHelp(filmFi,tr("Enable interpolation after picture processing. Smooth Motion and its mixing filter stay unchanged."));
         setMotionHelp(filmFiStrength,QStringLiteral("Higher percentages give smoother motion. Lower values preserve more of the original film cadence. The default is 60%."));
         setMotionHelp(frameMixer,QStringLiteral("Applies only to smooth motion.\nOversample: default frame blending.\nHermite: smooth transition between neighboring frames.\nLinear: linear blend between neighboring frames.\nClamped Mitchell: clamped spline frame mixing.\nThese are libplacebo frame mixers, not image upscalers."));
         setMotionHelp(deinterlacing,QStringLiteral("Applies to interlaced input.\nAuto: deinterlace only when input reports interlacing and a known field order (default).\nOff: leave input unchanged.\nForce: apply the selected algorithm even if input is reported progressive; field order must still be known or explicitly selected."));
@@ -7542,12 +7592,13 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         setMotionHelp(fieldOrder,QStringLiteral("The order in which interlaced fields were captured.\nFrom input: use capture metadata (default). Unknown order bypasses deinterlacing.\nTop/Bottom field first: override missing or incorrect metadata. An incorrect order can cause uneven motion."));
         setMotionHelp(fieldCadence,QStringLiteral("Applies only to deinterlacing.\nField rate: submit both fields as separate progressive images to preserve motion (default), limited by the actual display refresh rate.\nFrame rate: submit one field-derived image per source frame."));
         setMotionHelp(spatialCheck,QStringLiteral("Applies only to YADIF. False keeps its spatial check enabled (default). True skips that check. Leave False unless you specifically need this YADIF option."));
-        updateToneControls=[smoothMotion,frameMixer,filmFi,filmFiStrength,deinterlacing,deinterlaceAlgorithm,fieldOrder,fieldCadence,spatialCheck] {
+        updateToneControls=[smoothMotion,frameMixer,filmFi,filmFiStrength,deinterlacing,deinterlaceAlgorithm,fieldOrder,fieldCadence,spatialCheck,
+                            list,filmFiProfile] {
+            const QSignalBlocker sync(filmFiProfile);
+            filmFiProfile->setCurrentIndex(list->currentRow());
             const bool mixing=smoothMotion->currentData().toString()!="off";
             frameMixer->setEnabled(mixing);
-            const bool filmFiAvailable=mixing && frameMixer->currentData().toString()=="linear";
-            filmFi->setEnabled(filmFiAvailable);
-            filmFiStrength->setEnabled(filmFiAvailable && filmFi->currentData().toString()=="true");
+            filmFiStrength->setEnabled(filmFi->currentData().toString()=="true");
             const bool enabled=deinterlacing->currentData().toString()!="off";
             deinterlaceAlgorithm->setEnabled(enabled);fieldOrder->setEnabled(enabled);fieldCadence->setEnabled(enabled);
             spatialCheck->setEnabled(enabled&&deinterlaceAlgorithm->currentData().toString()=="yadif");
@@ -7959,7 +8010,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
     detailLayout->addStretch();
 
     auto loadDetails = [this, state, fields, legacyPresetCompatibility, selectedTitle, name, shortcut, cycleShortcut, rule, ruleField, useRule, remove, up, down, list, sdrGammaEnabled, sdrGammaStatus, desiredSdrGamma, sdrGammaInherit,
-		profileFields, sectionPrefix, anamorphicEnabled, anamorphicValue,
+		profileFields, filmFiSettings, sectionPrefix, anamorphicEnabled, anamorphicValue,
 		hdrAnalysisMode, pictureOnlyHdrAnalysis,
 		motionCompensatedHdrAnalysis, hdrAnalysisHeight, hdrAnalysisPosition,
         deprecatedViewportAlias, updateOutputCompatibility, updateToneControls, dvModeControls, dvLldvMode, updateDvModeControls,
@@ -7975,6 +8026,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         useRule->setEnabled(available);
         rule->setEnabled(available && useRule->isChecked());
         profileFields->setEnabled(available);
+        if(filmFiSettings)filmFiSettings->setEnabled(available);
         if (dvModeControls) dvModeControls->setEnabled(available);
         if (sectionPrefix == QStringLiteral("output_display"))
         {
@@ -8326,7 +8378,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                 profileValue(list->item(0)->data(Qt::UserRole).toString(), field.key);
             if (resetChoice.isEmpty()) resetChoice = fallback(field.key);
             field.widget->setProperty("resetValue", concreteChoice(resetChoice));
-            if (auto* reset = profileFields->findChild<QPushButton*>(field.widget->objectName() + QStringLiteral(".reset_override")))
+            if (auto* reset = field.widget->parentWidget()->findChild<QPushButton*>(field.widget->objectName() + QStringLiteral(".reset_override")))
                 reset->setEnabled(!raw.isEmpty());
             // Display the accepted legacy alias as Latin without rewriting the
             // stored profile value; edits persist only after the user changes it.

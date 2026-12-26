@@ -204,6 +204,16 @@ VideoProcessorGetDisplayCountersV9(const IVideoRenderer* renderer, DisplayCounte
         static_cast<const LibplaceboVideoRenderer*>(renderer)->GetDisplayCounters(*counts, reset, liveStart, headroom, cadence);
 }
 
+extern "C" __declspec(dllexport) bool __cdecl
+VideoProcessorGetDisplayCountersV10(const IVideoRenderer* renderer, DisplayCountersV2* counts, bool reset,
+    bool liveStart, PresentationHeadroomV5* headroom, DisplayCadenceV1* cadence, bool* filmFiActive)
+{
+    return renderer && counts &&
+        static_cast<const LibplaceboVideoRenderer*>(renderer)->GetDisplayCounters(
+            *counts, reset, liveStart, headroom, cadence, filmFiActive);
+}
+
+static_assert(std::is_same_v<decltype(&VideoProcessorGetDisplayCountersV10), GetDisplayCountersV10Fn>);
 static_assert(std::is_same_v<decltype(&VideoProcessorGetDisplayCountersV5), GetDisplayCountersV5Fn>);
 static_assert(std::is_same_v<decltype(&VideoProcessorGetDisplayCountersV6), GetDisplayCountersV6Fn>);
 static_assert(std::is_same_v<decltype(&VideoProcessorGetDisplayCountersV7), GetDisplayCountersV7Fn>);

@@ -6,20 +6,22 @@ This trial targets Windows x64, an RTX 3080 (sm_86), D3D11 and API 388. VP loads
 
 Use a progressive 23–30 fps HDMI source with the output already at 47–61 Hz. For a 23.976 fps source choose 59.94 Hz, or 60 Hz for 24 fps. Automatic switching back to the film's own rate leaves no intermediate display ticks. Film embedded in a 60 Hz HDMI input bypasses the trial. VP does not recover film cadence from that transport.
 
-In Config, choose Motion, enable Smooth Motion, select the Linear filter and turn on FilmFI. Strength defaults to 60% and accepts 5–100% in steps of five. Auto bypasses integer multiples. Use Always for 24 to 48 or 30 to 60. Set FilmFI to Off to return to the selected VP mixer. The example below shows the settings within a motion profile.
+In Config, open **VP Renderer → FilmFI**, choose a profile and switch FilmFI on. Its strength defaults to 60% and accepts 5–100% in steps of five. The switch works with Smooth Motion off and any saved mixing filter. Motion and FilmFI share the same profile list, rules and shortcuts. Enabling FilmFI leaves the other settings intact.
+
+Eligible examples include 23.976 → 59.94, 24 → 60, 24 → 48, 25 → 50 and 30 → 60. Interlaced and 50p or 60p input, a 24 Hz display and a 120 Hz display are outside this trial. On these signals or with FilmFI off, VP follows the saved Smooth Motion settings. No blending filter runs alongside FilmFI.
 
 ```ini
-smooth_motion: auto
-frame_mixer: linear
+[vprenderer.motion.Film]
 filmfi: true
 filmfi_strength: 60
+smooth_motion: off
 ```
 
-Check `VP FilmFI` in `logs\vp.log`. The counters are cumulative. A rising `generated` count confirms interpolation. `original` counts exact source ticks. `fallback` counts fractional ticks drawn from the scheduled source, including cuts, protected cues, preparation and missed work. `active=1` alone only establishes an eligible cadence. Measure live source progression, actual present gaps and audio sync separately. Exclude the first five seconds following a start or HDMI resync from settled comparisons.
+VP automatically targets the current display rate. FilmFI does not change display modes. Press **Ctrl+I** to see the FilmFI cadence label. Check `VP FilmFI` in `logs\vp.log`. The counters are cumulative. A rising `generated` count confirms interpolation. `original` counts exact source ticks. `fallback` counts fractional ticks drawn from the scheduled source, including cuts, protected cues, preparation and missed work. `active=1` alone only establishes an eligible cadence. Measure live source progression, actual present gaps and audio sync separately. Exclude the first five seconds following a start or HDMI resync from settled comparisons.
 
 ## Processing and limits
 
-- VP retains ownership of HDMI timing, crop, composition, HDR and presentation. The normal two-frame Linear delay (about 83 ms at 24 fps) supplies the neighboring inputs. There is no additional source queue.
+- VP retains ownership of HDMI timing, crop, composition, HDR and presentation. FilmFI schedules its own display ticks and uses two source frames of history (about 83 ms at 24 fps). There is no additional source queue.
 - ProcessSource caches full-range FP16 RGB after VP scaling, tone mapping and LUT processing. Changing the processing contract can invalidate the cache. Final output conversion, dithering and OSD stay on the display clock.
 - One worker uses the pinned FilmFI IFRNet-L encoder and flow models, pair statistics, cut and shot policy, camera fit and flow derivation. The 0.1875 network setting gives 720×405 padded to 720×416 for UHD. VP-specific CUDA kernels sample the RGB inputs and warp RGB at full output resolution. This avoids a 4:2:0 round trip. The experiment omits adaptive resolution, DirectShow clock correction and cut extrapolation.
 - D3D11 signals a fence after copying the two processed pictures. CUDA waits only on the worker. A single in-flight pair produces up to three phases. The render thread accepts only matching processed signatures, strength and timing. The two shared surface sets use about 633 MiB at UHD, in addition to network and VP resources. The first model load or engine build can take several seconds.

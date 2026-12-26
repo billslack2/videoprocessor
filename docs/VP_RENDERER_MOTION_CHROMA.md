@@ -14,10 +14,12 @@ Sigmoid upscaling to distinguish it from a separate filter anti-ringing strength
 
 ## Motion profiles
 
-The compact Qt tab row adds Motion between Subtitles and Processing. The
+The VP Renderer tabs include Motion and FilmFI after Subtitles. The
 Motion page uses the existing ordered profile, shortcut, and conditional-rule
 model. Controls appear before shortcut metadata so they are visible at 1040x700.
-Changing motion configuration restarts the renderer to discard temporal history.
+The FilmFI tab edits the same Motion profiles. The optional interpolation stage
+runs after picture processing and defaults to off. Changing its strength does
+not reset temporal history. FilmFI works independently of Smooth Motion and the saved filter. See [FilmFI setup and trial limits](../tools/filmfi/README.md).
 
 ```ini
 [vprenderer.motion]

@@ -17777,7 +17777,7 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 		stats.hasPlaybackCounters = libplaceboRenderer && libplaceboRenderer->GetPlaybackCounters(stats);
         if (stats.hasPlaybackCounters)
             libplaceboRenderer->GetDisplayCounters(stats.displayCounters, snapshotBaseline,
-                snapshotBaseline && finishingWarmup, &stats.headroom, &stats.filmCadence);
+                snapshotBaseline && finishingWarmup, &stats.headroom, &stats.filmCadence, &stats.filmFiActive);
         if (observedDisplay && !snapshotBaseline && presentedLiveFrame)
         {
             // A qualified short fit or a full measured-rate window can

@@ -4917,7 +4917,8 @@ struct LibplaceboVideoRenderer::Impl
     // reset changes only the host's baseline, never these or the log windows.
     std::atomic<uint64_t> longSubmissions{0}, twoRefresh{0}, repeatPresents{0};
     PassiveDisplayObserver displayObserver;
-    std::atomic<bool> osdMotionActive{false};
+    enum class OsdMotion { Off, Smooth, FilmFi };
+    std::atomic<OsdMotion> osdMotion{OsdMotion::Off};
     std::atomic<int64_t> liveStartCutoff{0}; // UI publishes once per completed live warm-up
     // Owned by the source queue, including while the timer releases its lock.
     RefillPhase::Clock refillClock{};
@@ -7692,7 +7693,7 @@ struct LibplaceboVideoRenderer::Impl
         // This comparison follows the selected profile so a cue coming or
         // going cannot switch peak detection within steady playback.
         const bool suppressPeak = suppressPeakWithSubtitlePanels &&
-            settings.motion.smoothMotion=="off" &&
+            !settings.motion.filmFi && settings.motion.smoothMotion=="off" &&
             SubtitlePreviewOverridesClassicHandling(settings.subtitleMode);
 		parameterSettings.peakDetection = suppressPeak ? PeakDetection::Off : settings.peakDetection;
 		parameterSettings.toneTuning = settings.toneTuning;
@@ -9956,6 +9957,8 @@ struct LibplaceboVideoRenderer::Impl
             const bool control=GetEnvironmentVariableA("VP_SM_COLD_CONTROL",skip,2)==1 && skip[0]=='1';
             if (!control && src.color.transfer==PL_COLOR_TRC_PQ && renderParams.peak_detect_params &&
                 activeSettings.motion.smoothMotion!="off" &&
+                !TemporalRenderer::WillFilmFi(activeSettings.motion,sourceHz,outputHz,
+                    state.displayMode->IsInterlaced(),static_cast<int>(state.displayMode->FirstFieldOrder())) &&
                 activeSettings.motion.mixer=="linear" && !state.displayMode->IsInterlaced() &&
                 PresentationConfig::FilmTo60(sourceHz,outputHz)) {
                 for (const pl_filter_preset* p=pl_frame_mixers;p->name;++p)
@@ -11286,8 +11289,8 @@ struct LibplaceboVideoRenderer::Impl
         // processing policy. Preserve the accepted picture and caption state.
         if (pending.viewportRequestSerial==renderViewportRequestSerial &&
             MotionSelectorOnly(activeSettings,pending.settings)) {
-            finishMotionOff=pending.settings.motion.smoothMotion=="off" &&
-                activeSettings.motion.mixer=="linear" && temporalRenderer.Mixing() &&
+            finishMotionOff=!pending.settings.motion.filmFi && pending.settings.motion.smoothMotion=="off" &&
+                (temporalRenderer.FilmFiActive() || activeSettings.motion.mixer=="linear") && temporalRenderer.Mixing() &&
                 SmoothMotionStartup::Rates(observerSourceHz,renderLoadDisplayRefreshHz.load());
             if (finishMotionOff) deferredMotionOff=pending.settings.motion;
             else activeSettings.motion=pending.settings.motion;
@@ -11527,8 +11530,7 @@ struct LibplaceboVideoRenderer::Impl
         const bool deinterlacing = std::isfinite(sourceHz) && sourceHz > 0.0 &&
             motion.deinterlace != "off" && motion.algorithm != "weave" &&
             knownOrder && (inputInterlaced || motion.deinterlace == "force");
-        const double nominalHz = sourceHz * (deinterlacing && motion.cadence == "field" ? 2.0 : 1.0);
-        const bool mixing = MotionConfig::Mix(motion, nominalHz, displayHz);
+        const bool mixing = TemporalRenderer::WillMix(motion, sourceHz, displayHz, inputInterlaced, inputOrder);
         subtitlePipelinePreparationKey = std::to_string(generation) + "|" +
             std::to_string(sourceFormat) + "|" + std::to_string(deinterlacing) + "|" +
             std::to_string(mixing) + "|" + std::to_string(inputOrder) + "|" +
@@ -24137,7 +24139,9 @@ releaseDriftBaseRetention =
             timing.plannedDrop=adjustment.source;
 #endif
         const bool osdMix = record.temporalActive && temporalRenderer.Mixing();
-        osdMotionActive.store(osdMix, std::memory_order_relaxed);
+        osdMotion.store(!osdMix ? OsdMotion::Off :
+            temporalRenderer.FilmFiActive() ? OsdMotion::FilmFi : OsdMotion::Smooth,
+            std::memory_order_relaxed);
         displayObserver.Submit({reinterpret_cast<uintptr_t>(chain), GetCurrentThreadId(),
             record.generation, displayCadenceOutputEpoch, record.presentationEpoch,
             record.submitQpc, record.swapEndQpc, hz, outputKind == SourceRepeatKind::CadenceRepeat,
@@ -26672,17 +26676,20 @@ bool LibplaceboVideoRenderer::GetPlaybackCounters(PlaybackCountersV1& counts) co
 }
 
 bool LibplaceboVideoRenderer::GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart,
-    PresentationHeadroomV5* headroom, DisplayCadenceV1* cadence) const
+    PresentationHeadroomV5* headroom, DisplayCadenceV1* cadence, bool* filmFiActive) const
 {
     if (!m_impl) return false;
     // A cadence-only caller still needs the mode of this exact publication.
     PresentationHeadroomV5 modeSample{};
     if (cadence && !headroom) headroom = &modeSample;
     counts = m_impl->displayObserver.Snapshot(reset, headroom, cadence);
+    // Both labels and the legacy mixing flag describe the same submission.
+    const auto motion = m_impl->osdMotion.load(std::memory_order_relaxed);
+    if (filmFiActive) *filmFiActive = motion == Impl::OsdMotion::FilmFi;
     if (headroom) {
         // The observer publishes asynchronously. Never relabel an old window
         // with a new mode while waiting for the first matching display event.
-        const bool active = m_impl->osdMotionActive.load(std::memory_order_relaxed);
+        const bool active = motion != Impl::OsdMotion::Off;
         if (active != headroom->smoothMotion) {
             *headroom = {};
             headroom->smoothMotion = active;
@@ -30641,7 +30648,7 @@ void LibplaceboVideoRenderer::RenderLoop()
                     SmoothMotionStartup::Rates(captureRateHz,motionDisplayHz) &&
                     m_impl->temporalRenderer.SelectedPacketSequence()==sourceSequence-3;
                 if (m_impl->finishMotionOff && !finishLinear)
-                    m_impl->activeSettings.motion.smoothMotion="off";
+                    m_impl->activeSettings.motion=m_impl->deferredMotionOff;
                 const auto inputEotf=state ? state->eotf : EOTF::UNKNOWN;
                 const auto inputColor=state ? state->colorspace : ColorSpace::UNKNOWN;
                 const auto priorEotf=m_impl->temporalRenderer.InputEotf();
@@ -30745,7 +30752,8 @@ void LibplaceboVideoRenderer::RenderLoop()
                 const bool motionSceneEnabled=m_impl->temporalRenderer.ProgressiveMix() && !m_impl->finishMotionOff &&
                     !m_embeddedPreview && !cadenceRepeat && !recoveryAlreadyPending &&
                     m_impl->activeSettings.delay.presentation && !m_impl->activeSettings.delay.expectedMs &&
-                    m_impl->activeSettings.motion.mixer=="linear" && m_impl->flipQueue.Depth()==3 &&
+                    (m_impl->temporalRenderer.FilmFiActive() || m_impl->activeSettings.motion.mixer=="linear") &&
+                    m_impl->flipQueue.Depth()==3 &&
                     m_sceneDetectionEnabled.load() && SmoothMotionStartup::Rates(captureRateHz,motionDisplayHz);
 #endif
                 const bool paceMotion=!m_impl->finishMotionOff &&
@@ -30955,7 +30963,7 @@ void LibplaceboVideoRenderer::RenderLoop()
                             !m_impl->peakDetectionSweep && !m_impl->pendingProfileIntent.HasPending()) {
                             const bool across=motionDraw+1>=motionOutputs.size();
                             const auto now=SteadyClockNowNs();
-                            if (MotionPeakPreparation::Window(paceMotion,m_impl->activeSettings.motion.mixer=="linear",
+                            if (!m_impl->temporalRenderer.FilmFiActive() && MotionPeakPreparation::Window(paceMotion,m_impl->activeSettings.motion.mixer=="linear",
                                 motionClock.Due(across)-now)) {
                                 const double pts=across ? m_impl->temporalRenderer.NextScheduledPts() :
                                     motionOutputs[motionDraw+1];

@@ -1382,6 +1382,27 @@ public:
         Assert::IsTrue(s.CadenceText().Find(L"Measuring")>0);
     }
 
+    TEST_METHOD(FilmFiCadenceReportsOnlyAnActiveFilmFiSchedule)
+    {
+        auto s=Example(true);
+        s.hasPlaybackCounters=true;
+        s.refreshRate=24;
+        s.displayRefreshRate=48;
+        s.cadenceIntervalEstimate=L"Repeat every <1s";
+        s.headroom.smoothMotion=true;
+        Assert::IsTrue(s.CadenceText()==L"Smooth Motion"); // Older renderer.
+        s.filmFiActive=true;
+        for (double hz : {48.0,59.94,60.0}) {
+            s.displayRefreshRate=hz;
+            const auto rows=StatsOverlayWindow::BuildStatsRows(s);
+            Assert::IsTrue(Find(rows,L"Cadence:").value==L"FilmFI");
+            for (const auto& row:rows) Assert::IsFalse(row.label==L"Frame interval:");
+        }
+        s.headroom.smoothMotion=false;
+        s.displayRefreshRate=24;
+        Assert::IsTrue(s.CadenceText()==L"1:1");
+    }
+
     TEST_METHOD(CadenceManualResetIsRelativeAndNewSessionClearsTheBaseline)
     {
         OsdOutputBaseline baseline;

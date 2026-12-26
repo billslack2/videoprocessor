@@ -1183,11 +1183,15 @@ TEST_CLASS(MotionRendererTests){public:
         GpuFixture g;
         auto& t=g.temporal;
         MotionConfig::Settings settings;
-        settings.smoothMotion="auto";settings.mixer="linear";settings.filmFi=true;
+        settings.smoothMotion="off";settings.mixer="mitchell_clamp";settings.filmFi=true;
         for(uint64_t seq=1;seq<=5;++seq) {
             if(seq==3)settings.filmFiStrength=85;
+            if(seq==4){settings.smoothMotion="always";settings.mixer="oversample";}
+            if(seq==5)settings.smoothMotion="off";
             t.Begin(settings,24,60,false,0,1,seq,(seq-1)/24.,false,false,false,
                 EOTF::UNKNOWN,ColorSpace::UNKNOWN,seq==2);
+            Assert::IsTrue(t.FilmFiActive());
+            Assert::AreEqual(2000./24,t.DelayMs(),1e-6);
             Assert::IsTrue(t.Capture(g.device->gpu,g.cleanInput,seq));
             Assert::AreEqual(size_t(seq),t.HistoryDepth());
             if(seq==3)Assert::AreEqual(uint64_t(1),t.SelectedPacketSequence());
@@ -1196,32 +1200,61 @@ TEST_CLASS(MotionRendererTests){public:
         Assert::IsFalse(t.FilmFiPair(1,g.cleanInput));
         Assert::IsTrue(t.FilmFiPair(2,g.cleanInput));
     }
-    TEST_METHOD(FilmFiRequiresOptInAndActiveProgressiveLinearFilmCadence) {
+    TEST_METHOD(FilmFiSchedulesIndependentlyOfSmoothMotionAndSavedMixer) {
         MotionConfig::Settings settings;
-        settings.smoothMotion="auto";settings.mixer="linear";
-        const auto active=[&](double sourceHz,double displayHz,bool interlaced=false) {
-            TemporalRenderer temporal;
-            temporal.Begin(settings,sourceHz,displayHz,interlaced,interlaced?1:0,1,1,0,false);
-            return temporal.FilmFiActive();
+        const auto check=[&](double sourceHz,double displayHz,bool film,bool inputInterlaced=false,int order=0) {
+            TemporalRenderer t;
+            const bool fields=TemporalRenderer::WillDeinterlace(settings,inputInterlaced,order);
+            const double nominal=sourceHz*(fields && settings.cadence=="field" ? 2 : 1);
+            const bool ordinary=MotionConfig::Mix(settings,nominal,displayHz);
+            const bool schedule=film || ordinary;
+            Assert::AreEqual(schedule,TemporalRenderer::WillMix(settings,sourceHz,displayHz,inputInterlaced,order));
+            t.Begin(settings,sourceHz,displayHz,inputInterlaced,order,1,1,0,false);
+            Assert::AreEqual(film,t.FilmFiActive());
+            Assert::AreEqual(schedule,t.Mixing());
+            Assert::AreEqual(schedule || fields,t.Active());
+            if(film) {
+                Assert::IsTrue(t.ProgressiveMix() && !t.skipOutput);
+                Assert::IsFalse(TemporalRenderer::AllowsSourceReserve(settings,order,sourceHz,displayHz,false));
+                Assert::IsTrue(t.MixerParameters()==nullptr,L"FilmFI must not bind a blending filter");
+                Assert::IsTrue(t.CompleteSubtitlePreparationMixer()==nullptr);
+                Assert::AreEqual(2000./sourceHz,t.DelayMs(),1e-6,L"FilmFI requires exactly two source intervals");
+                Assert::AreEqual(displayHz,t.ScheduledOutputRateHz(),1e-6);
+                Assert::AreEqual(-2./sourceHz,t.outputs.front(),1e-8);
+            } else if(ordinary) {
+                const pl_filter_config* saved=nullptr;
+                for(auto p=pl_frame_mixers;p->name;++p)if(settings.mixer==p->name)saved=p->filter;
+                Assert::IsTrue(t.MixerParameters()==saved,L"Smooth Motion lost the saved filter");
+            } else if(!fields) {
+                Assert::AreEqual(0.,t.DelayMs());
+                Assert::AreEqual(size_t(1),t.outputs.size());
+            }
         };
-        Assert::IsFalse(active(24,60));
-        settings.filmFi=true;
-        Assert::IsTrue(active(24000./1001,60000./1001));
-        Assert::IsTrue(active(24,60));
-        Assert::IsFalse(active(24,48),L"Auto must respect integer multiples");
-        settings.smoothMotion="always";
-        Assert::IsTrue(active(24,48));
-        Assert::IsTrue(active(30,60));
-        Assert::IsFalse(active(24,60,true));
-        Assert::IsFalse(active(22,60));
-        Assert::IsFalse(active(31,60));
-        Assert::IsFalse(active(24,46));
-        Assert::IsFalse(active(24,62));
-        Assert::IsFalse(active(24,24));
-        settings.mixer="oversample";
-        Assert::IsFalse(active(24,60));
-        settings.mixer="linear";settings.smoothMotion="off";
-        Assert::IsFalse(active(24,60));
+        for(const char* mode:{"off","auto","always"})for(const char* filter:{"oversample","linear","hermite","mitchell_clamp"}) {
+            settings.smoothMotion=mode;settings.mixer=filter;
+            settings.deinterlace="auto";settings.filmFi=false;
+            check(24,60,false);
+            settings.filmFi=true;
+            Assert::AreEqual(settings.smoothMotion=="always",MotionConfig::Mix(settings,24,48));
+            check(23,47,true);
+            check(24000./1001,60000./1001,true);
+            check(24,48,true);
+            check(24,60,true);
+            check(25,50,true);
+            check(30,60,true);
+            check(30,61,true);
+            check(22.99,60,false);
+            check(30.01,60,false);
+            check(24,46.99,false);
+            check(24,61.01,false);
+            check(24,24,false);
+            check(24,60,false,true,1);
+            settings.deinterlace="off";
+            check(24,60,false,true,1);
+            settings.deinterlace="force";
+            check(24,60,false,false,1);
+            check(30,60,false,false,1);
+        }
     }
     // The VSTest payload intentionally has no optional FilmFI provider. At
     // 24 -> 60, the five output ticks for each pair need floors A,A,A,B,B.
@@ -1232,7 +1265,7 @@ TEST_CLASS(MotionRendererTests){public:
             GpuFixture g;
             auto& t=g.temporal;
             MotionConfig::Settings settings;
-            settings.smoothMotion="auto";settings.mixer="linear";settings.filmFi=true;
+            settings.smoothMotion="off";settings.mixer="mitchell_clamp";settings.filmFi=true;
             uint64_t ticks=0;
             for(uint64_t seq=1;seq<=26;++seq) {
                 t.Begin(settings,24,60,false,0,1,seq,(seq-1)/24.,false,complete);
@@ -1260,7 +1293,7 @@ TEST_CLASS(MotionRendererTests){public:
                     Assert::IsTrue(t.AnnotateCueMixEvidence(seq,cue));
                 } else Assert::IsTrue(t.Capture(g.device->gpu,g.cleanInput,seq));
                 Assert::IsTrue(t.HistoryDepth()<=8);
-                if(seq<=2)continue; // ordinary linear mixing preroll
+                if(seq<=2)continue; // FilmFI preroll
                 for(double pts:t.outputs) {
                     t.outputPts=pts;
                     const uint64_t floor=1+ticks*2/5;
@@ -1292,23 +1325,37 @@ TEST_CLASS(MotionRendererTests){public:
                 L"Source processing must follow input cadence even for complete compositions");
             Assert::IsTrue(stats.sourceReuses>=ticks-stats.sourceRenders);
 
-            // Switching off must discard queued provider results and use the
-            // existing linear mixer again, including the complete-packet path.
+            Assert::AreEqual(uint64_t(48),stats.filmFiFallback);
+            Assert::AreEqual(uint64_t(12),stats.filmFiOriginal);
+            Assert::AreEqual(uint64_t(0),stats.filmFiGenerated);
+
+            // With Smooth Motion disabled, turning off FilmFI returns to the
+            // source clock immediately, with no buffered picture left over.
             settings.filmFi=false;
-            for(uint64_t seq=27;seq<=28;++seq) {
+            t.Begin(settings,24,60,false,0,1,27,26./24,false,complete);
+            Assert::IsFalse(t.Active() || t.FilmFiActive());
+            Assert::AreEqual(size_t(0),t.HistoryDepth());
+            Assert::AreEqual(0.,t.DelayMs());
+            Assert::AreEqual(size_t(1),t.outputs.size());
+            Assert::AreEqual(26./24,t.outputs.front(),1e-8);
+
+            // Turning Smooth Motion on explicitly still enables its normal
+            // linear mix, including the complete-packet path.
+            settings.smoothMotion="auto";settings.mixer="linear";
+            for(uint64_t seq=28;seq<=29;++seq) {
                 t.Begin(settings,24,60,false,0,1,seq,(seq-1)/24.,false,complete);
                 Assert::IsTrue(t.Mixing() && !t.FilmFiActive());
-                if(seq==27)Assert::AreEqual(size_t(0),t.HistoryDepth());
-                g.UploadComposition(seq==28,0);
+                if(seq==28)Assert::AreEqual(size_t(0),t.HistoryDepth());
+                g.UploadComposition(seq==29,0);
                 if(complete) {
                     Assert::IsTrue(t.CaptureCompleteComposition(g.device->gpu,g.cleanInput,seq,false));
                     Evidence cue{};cue.status=Evidence::Status::ConfirmedAbsent;cue.contextFingerprint=1;
                     Assert::IsTrue(t.AnnotateCueMixEvidence(seq,cue));
                 } else Assert::IsTrue(t.Capture(g.device->gpu,g.cleanInput,seq));
             }
-            t.outputPts=26.5/24;
+            t.outputPts=27.5/24;
             for(int channel:g.Draw())Assert::IsTrue(channel>25 && channel<235,
-                L"Disabling FilmFI did not restore ordinary linear mixing");
+                L"Smooth Motion linear mixing did not resume");
             if(complete)Assert::AreEqual(stats.completeOutputRenders+1,t.ProcessingSnapshot().completeOutputRenders);
         }
     }
@@ -1454,12 +1501,14 @@ TEST_CLASS(MotionRendererTests){public:
         for(bool complete:{false,true}) {
             GpuFixture g;
             MotionConfig::Settings settings;
-            settings.smoothMotion="auto";settings.mixer="linear";settings.filmFi=true;
+            settings.smoothMotion="off";settings.mixer="mitchell_clamp";settings.filmFi=true;
             auto source=g.cleanInput;
             source.color=pl_color_space_hdr10;
             for(uint64_t seq=1;seq<=2;++seq) {
                 g.UploadComposition(false,0);
                 g.temporal.Begin(settings,24,60,false,0,1,seq,(seq-1)/24.,false,complete);
+                Assert::IsTrue(g.temporal.FilmFiActive());
+                Assert::AreEqual(2000./24,g.temporal.DelayMs(),1e-6);
                 if(complete) {
                     Assert::IsTrue(g.temporal.CaptureCompleteComposition(g.device->gpu,source,seq,false));
                     TemporalRenderer::CueMixEvidence cue{};

@@ -148,7 +148,8 @@ public:
         const char** failure = nullptr) const;
 	bool QueryFullscreenQueue(double& totalMs, bool& reprime) const;
 	bool GetDisplayCounters(DisplayCountersV2& counts, bool reset, bool liveStart = false,
-        PresentationHeadroomV5* headroom = nullptr, DisplayCadenceV1* cadence = nullptr) const;
+        PresentationHeadroomV5* headroom = nullptr, DisplayCadenceV1* cadence = nullptr,
+        bool* filmFiActive = nullptr) const;
 	bool GetEstimatedPresentationDelay(double& leadMs, double& totalMs) const;
 	bool GetHdrStatus(RendererHdrStatus& status) const;
 	void SetRenderLoadDisplayRefreshRate(double refreshRateHz) override;

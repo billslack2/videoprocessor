@@ -129,14 +129,15 @@ struct Fixture {
         in.repr=pl_color_repr_rgb;in.repr.levels=PL_COLOR_LEVELS_FULL;in.repr.alpha=PL_ALPHA_NONE;
         in.color=pl_color_space_srgb;in.crop={0,0,float(W),float(H)};
         out=in;out.planes[0].texture=target;
-        settings.smoothMotion="auto";settings.mixer="linear";settings.deinterlace="off";
+        // The saved wide-radius filter must not set FilmFI's delay or cadence.
+        settings.smoothMotion="off";settings.mixer="mitchell_clamp";settings.deinterlace="off";
         settings.filmFi=true;settings.filmFiStrength=60;
     }
     void capture(int i,bool complete,int epoch,bool caption=false) {
         const uint64_t seq=i+1;
         t.Begin(settings,24*speed,60*speed,false,0,epoch,seq,double(i)/(24*speed),false,complete);
         require(t.FilmFiActive() && !t.skipOutput && std::abs(t.DelayMs()-2000./(24*speed))<1e-6,
-                "FilmFI bypassed or changed the linear mixer delay");
+                "FilmFI bypassed or exceeded its two-source buffer");
         if(i==0)require(t.HistoryDepth()==0,"History survived reset");
         if(epoch==3) {
             const float green[]={0,1,0,1};pl_tex_clear(gpu,source,green);
@@ -251,7 +252,7 @@ struct Fixture {
         const auto queued=after.filmFiQueued-before.filmFiQueued;
         const auto fallback=after.filmFiFallback-before.filmFiFallback;
         const auto originals=after.filmFiOriginal-before.filmFiOriginal;
-        std::printf("complete=%d settled_sources=%d processed=%llu outputs=%llu queued=%llu generated=%llu "
+        std::printf("smooth_motion=off mixer=mitchell_clamp complete=%d settled_sources=%d processed=%llu outputs=%llu queued=%llu generated=%llu "
             "fallback=%llu original=%llu max_cpu_ms(capture,render,combined)=%.3f,%.3f,%.3f "
             "max_offscreen_draw_gap_ms=%.3f status=%s\n",int(complete),distinct,inputs,draws,queued,generated,
             fallback,originals,captureMax,renderMax,activeMax,gapMax,t.FilmFiStatus());

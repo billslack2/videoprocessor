@@ -571,7 +571,7 @@ bool StatsData::HasFilmIntervals() const
 
 CString StatsData::CadenceText() const
 {
-    if (headroom.smoothMotion) return L"Smooth Motion";
+    if (headroom.smoothMotion) return filmFiActive ? L"FilmFI" : L"Smooth Motion";
     if (!hasPlaybackCounters) return {};
     if (PresentationConfig::MatchedCaptureRate(refreshRate, displayRefreshRate)) return L"1:1";
     if (!PresentationConfig::FilmTo60(refreshRate, displayRefreshRate)) return {};
@@ -965,7 +965,8 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
         if (!pattern.IsEmpty()) add(L"Cadence:", pattern, false);
         // At 24 -> 60 the rate difference describes intentional conversion.
         // "Repeat every <1s" would imply an impending clock correction.
-        if (pattern.IsEmpty() || !PresentationConfig::FilmTo60(stats.refreshRate, stats.displayRefreshRate))
+        if (!(h.smoothMotion && stats.filmFiActive) &&
+            (pattern.IsEmpty() || !PresentationConfig::FilmTo60(stats.refreshRate, stats.displayRefreshRate)))
             add(L"Frame interval:", cadence, false);
         add(L"Correction:", correction, false);
     }

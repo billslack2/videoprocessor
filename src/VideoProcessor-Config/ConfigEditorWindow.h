@@ -123,11 +123,13 @@ private:
     void attachVariableButton(QWidget* editor, bool toneMapping,
         QListWidget* events = nullptr, QCheckBox* startup = nullptr);
     int statePageIndex_ = -1;
+    int filmFiPageIndex_ = -1;
+    QWidget* createFilmFiPage(QWidget* settings);
     QWidget* createShortcutsSetupPage();
     QWidget* createShortcutsPage();
     QWidget* createLogsPage();
     QWidget* createProfilePage(const QString& title, const QString& description,
-        const QString& sectionPrefix);
+        const QString& sectionPrefix, QWidget* filmFiSettings = nullptr);
     QWidget* createCard(const QString& title, const QString& description, QWidget* content);
     QWidget* createPage(const QString& title, const QString& description, QWidget* body);
     QPushButton* addNavigationButton(const QString& text, int pageIndex);
