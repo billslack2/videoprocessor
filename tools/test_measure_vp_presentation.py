@@ -75,7 +75,11 @@ class PresentationTests(unittest.TestCase):
                        preview_samples=6, preview_future="4..5", preview_backlog=1,
                        preview_attempts=5, preview_completed=4,
                        long_submits=1, fallback_long_submits=1, fallback_over_budget=0)
-            log.write_text(line() + line(epoch=4, first_submit_qpc=5999) + now * 3 + line().rstrip())
+            def shift(i):
+                return now.replace("first_submit_qpc=6000", f"first_submit_qpc={6000+i*5000}").replace(
+                    "last_end_qpc=6099", f"last_end_qpc={6099+i*5000}")
+            log.write_text(line() + line(epoch=4, first_submit_qpc=5999) +
+                           "".join(shift(i) for i in range(3)) + line().rstrip())
             result = status(log, 10)
             self.assertEqual(result["covered_ms"], 10000)
             self.assertAlmostEqual(result["last_target_hz"], 59.941)
@@ -112,6 +116,40 @@ class PresentationTests(unittest.TestCase):
             log.write_text(legacy * 3 + "stamp | VP async flip partial: reason=epoch\n")
             with self.assertRaises(ValueError):
                 status(log, 30)
+
+    def test_quiet_windows_and_resync_do_not_extend_live_coverage(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "vp.log"
+            def row(t, span=5000):
+                fields = window(window_ms=span, first_submit_qpc=t, last_end_qpc=t+4900,
+                                fifo_after="3..3", over_budget=0)
+                return "stamp | VP async flip window: " + " ".join(
+                    f"{k}={v}" for k, v in fields.items()) + "\n"
+            log.write_text(row(6000) + row(16000))
+            result = status(log, 10)
+            self.assertEqual(result["coverage_breaks_in_epoch"], 1)
+            self.assertFalse(result["duration_covered"])
+            self.assertEqual(result["covered_ms"], 5000)
+            log.write_text(row(6000) + row(16000, 10000))
+            self.assertTrue(status(log, 15)["duration_covered"])
+            log.write_text(row(6000) * 2)
+            with self.assertRaises(ValueError):
+                status(log, 10)
+            log.write_text(row(6000) + "stamp | BlackMagic: HDMI format change/resync\n")
+            with self.assertRaises(ValueError):
+                status(log, 10)
+
+    def test_paced_host_gaps_do_not_hide_later_display_incidents(self):
+        first = sample()[0xab][0]
+        rows = {0xab: [dict(first, line=i+2, QPCTime=6000+40*i, msBetweenPresents=40,
+                            msBetweenDisplayChange=33 if i == 40 else 16,
+                            Dropped=int(i == 41)) for i in range(43)]}
+        result = measure(rows, pair(rows, [window(temporal=1, sources=18, repeats=25,
+                                                  last_end_qpc=7700)], 9))
+        self.assertEqual(result["long_submit"], 42)
+        self.assertEqual(result["long_display"], 1)
+        self.assertEqual(result["dropped"], 1)
+        self.assertEqual([e["line"] for e in result["first_display_events"]], [42, 43])
 
     def test_no_identity_when_order_is_ambiguous(self):
         rows = sample()

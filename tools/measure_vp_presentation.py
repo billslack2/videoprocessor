@@ -31,11 +31,15 @@ def status(path, seconds):
     recent = deque()
     previous = None
     warmup_ms = elapsed = 0
+    breaks = 0
     with path.open(encoding="utf-8", errors="replace") as log:
         for line in log:
             if not line.endswith("\n"):
                 continue
-            if "VP build identity: module=host " in line or "VP async flip partial:" in line:
+            if any(marker in line for marker in (
+                    "VP build identity: module=host ", "VP async flip partial:",
+                    "BlackMagic: HDMI format change/resync", "event=first-live-frame-reveal",
+                    "=== VP LOG SESSION START", "Application shutdown owned surface cleanup complete")):
                 recent.clear()
                 previous = None
             if "VP async flip window:" not in line:
@@ -45,7 +49,7 @@ def status(path, seconds):
             if key != previous:
                 recent.clear()
                 previous = key
-                warmup_ms = elapsed = 0
+                warmup_ms = elapsed = breaks = 0
             span = int(w["window_ms"])
             if span <= 0:
                 raise ValueError("Invalid flip window duration")
@@ -57,6 +61,19 @@ def status(path, seconds):
                 # Older logs lack the exact reveal time. Skip two full windows.
                 warmup_ms += span
                 continue
+            # Normal logging may suppress entire quiet windows. Do not join
+            # the two sides into a purportedly continuous live sample. Compare
+            # window ends so a genuine stall included in window_ms is retained.
+            if recent and "last_end_qpc" in w and "last_end_qpc" in recent[-1]:
+                hz = int(w["qpc_hz"])
+                delta = int(w["last_end_qpc"]) - int(recent[-1]["last_end_qpc"])
+                if hz <= 0 or int(recent[-1]["qpc_hz"]) != hz or delta <= 0:
+                    raise ValueError("Non-monotonic or inconsistent VP clock within an epoch")
+                # GetTickCount64 and swap-end QPC sample slightly different boundaries.
+                if delta * 1000 > (span + 250) * hz:
+                    recent.clear()
+                    elapsed = 0
+                    breaks += 1
             w["end"] = line[:19]
             recent.append(w)
             elapsed += span
@@ -78,6 +95,8 @@ def status(path, seconds):
     samples = total("callback_samples")
     queue_samples = total("queue_samples")
     return dict(last_window_end=last["end"], windows=len(recent), covered_ms=elapsed,
+                requested_ms=seconds * 1000, duration_covered=elapsed >= seconds * 1000,
+                coverage_breaks_in_epoch=breaks if "last_end_qpc" in last else None,
                 generation=int(last["generation"]), epoch=int(last["epoch"]), last_source=int(last["source"]),
                 last_target_hz=float(last["target_hz"]) if "target_hz" in last else None,
                 sources=total("sources"), skipped=total("skipped"), repeats=total("repeats"),
@@ -156,6 +175,7 @@ def measure(chains, spans):
                     long_display=0, mode_changes=0)
     modes = Counter()
     events = []
+    display_events = []
     display_latencies = []
     previous = shown = None
     peak_submit = peak_display = 0.0
@@ -197,10 +217,17 @@ def measure(chains, spans):
                     if display > threshold:
                         flags.append("long_display")
             stats.update(flags)
-            if flags and len(events) < 30:
-                events.append(dict(line=row["line"], qpc=row.get("QPCTime"), chain=hex(chain),
-                                   flags=flags, mode=mode, input=source, submit_ms=submit,
-                                   display_ms=display, previous_displayed=shown))
+            # Film-to-60 cadence can fill the first 30 host-gap examples
+            # in seconds. Preserve a separate sample of display anomalies.
+            on_display = dropped or "long_display" in flags
+            if flags and (len(events) < 30 or (on_display and len(display_events) < 30)):
+                event = dict(line=row["line"], qpc=row.get("QPCTime"), chain=hex(chain),
+                             flags=flags, mode=mode, input=source, submit_ms=submit,
+                             display_ms=display, previous_displayed=shown)
+                if len(events) < 30:
+                    events.append(event)
+                if on_display and len(display_events) < 30:
+                    display_events.append(event)
             if not dropped:
                 latency = float(row.get("msUntilDisplayed") or 0)
                 if latency > 0 and math.isfinite(latency):
@@ -215,7 +242,8 @@ def measure(chains, spans):
                 present_to_display_samples=len(display_latencies),
                 present_to_display_median_ms=statistics.median(display_latencies) if display_latencies else None,
                 present_to_display_peak_ms=max(display_latencies, default=None),
-                excluded_pid_rows=sum(map(len, chains.values())) - stats["presents"], first_events=events)
+                excluded_pid_rows=sum(map(len, chains.values())) - stats["presents"],
+                first_events=events, first_display_events=display_events)
 
 
 def main():
