@@ -38,6 +38,13 @@ counters at these transitions. No corresponding HDMI resync was logged.
 All 15 Fades and 8 Pacing PQ state notifications reviewed carried a block.
 These counts cover state notifications only.
 
+There is also evidence predating FilmFI. On December 24 in the SM-Scene
+trial (dirty 18eb7f5, vp.log.3 lines 7953 and 16182–16251), the same
+0.005–3999 nit block disappeared and returned at 11:16:16 during PQ with
+temporal processing off. That build requested a renderer restart. The log
+does not establish visibility or a cross-restart gap. This was a different
+build and profile, so it cannot be used as a matched comparison.
+
 * The GUI's `LLDV state trace` reads the capture state's HDR pointer before
   overrides in `BuildPushVideoState`. That is **after** DeckLink validation.
   The legacy LLDV heuristic recognizes the absence, but LLDV follow modes
@@ -83,6 +90,28 @@ The change skips that redundant application when settings are already
 committed. Real profile updates, pending or consumed changes, source
 publication, actions and metadata validation remain active. This needs a
 matched live run before attributing a particular amount of recovery time to it.
+
+The distinction between frame history and presentation records matters.
+Refresh line 1097 and UI both show eight source packets still available.
+In the renderer, a new viewport serial clears temporal source evidence and
+presentation mappings. FilmFI selects an older packet on its ordinary
+schedule. Without that packet's mapping for the new viewport it can defer
+submission. A direct draw can use the current source immediately. The
+static block alone is absent from the reset conditions in
+`TemporalRenderer::Begin`. This mechanism explains how a small metadata
+notification can have different consequences in the two paths.
+
+### Carry-forward decision
+
+Preserve presentation continuity independently of metadata. The observed
+values matched again after both short gaps, but the arriving frame gives
+no such guarantee. Reusing stale mastering values across a real program
+switch can change tone mapping. A missing block can also be meaningful to
+configured LLDV detection. Keep source and effective metadata separate.
+If future evidence isolates transient read failures, test a narrowly scoped
+fallback against uninterrupted HDR, true changes of master, a deliberate
+untagged interval, SDR, LLDV and resync. Never delay a packet waiting for
+the next tag or replay an old picture.
 
 ## When compilation is necessary
 
@@ -164,7 +193,9 @@ translation before adding the untagged case. It now has zero translations.
 
 Preparation moves cost to initialization. In this run empty-cache FilmFI
 startup took 3.69 s, repeat startup 0.195 s. A prepared 1715-object local
-seed reloaded with zero translations for both startup plans. This covers
+seed reloaded with zero translations for both startup plans. The combined
+seed from five trials contributed 1713 byte-identical objects and offline
+preparation added `036644a14c5baea5` and `4989ed31817a952c`. This covers
 the measured signal and profile. The test excludes the provider, capture,
 queueing, physical presentation and audio. Even some translation-free
 draws plus a forced GPU drain exceeded a 16.68 ms interval. Live deadlines,
