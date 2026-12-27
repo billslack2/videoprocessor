@@ -1493,7 +1493,7 @@ public:
     }
     // Strength controls same-time pixel influence, never motion phase.
     // A full-strength replacement bypasses mixing. Native always keeps its center.
-    pl_tex SportsPicture(pl_tex original,pl_tex generated,pl_tex following=nullptr) {
+    pl_tex SportsPicture(pl_tex original,pl_tex generated,pl_tex following=nullptr,pl_tex nextReal=nullptr) {
         if(!generated || (!following && settings.filmFiStrength==100))return generated;
         if(!sportsBlend)sportsBlend=pl_dispatch_create(gpu->log,gpu);
         if(!sportsBlend)return nullptr;
@@ -1505,12 +1505,17 @@ public:
         pl_dispatch_reset_frame(sportsBlend);
         auto shader=pl_dispatch_begin(sportsBlend);
         if(!shader)return nullptr;
-        pl_shader_desc images[3]{};
-        const int count=following?3:2;
+        const bool variant=following && MotionConfig::NativeVariant(settings.filmFiSportsMode);
+        if(variant && !nextReal) {
+            pl_dispatch_abort(sportsBlend,&shader);
+            return nullptr;
+        }
+        pl_shader_desc images[4]{};
+        const int count=variant?4:following?3:2;
         for(int i=0;i<count;++i) {
-            images[i].desc.name=i==2?"following":i?"midpoint":"original";
+            images[i].desc.name=i==3?"nextReal":i==2?"following":i?"midpoint":"original";
             images[i].desc.type=PL_DESC_SAMPLED_TEX;
-            images[i].binding.object=i==2?following:i?generated:original;
+            images[i].binding.object=i==3?nextReal:i==2?following:i?generated:original;
         }
         const float weight=following?settings.NativeSideWeight():settings.filmFiStrength*.01f;
         pl_shader_var amount{pl_var_float("amount"),&weight,true};
@@ -1525,18 +1530,21 @@ public:
         // an RGB consistency check, not a motion classifier.
         if(following) {
             blend.description="FilmFI Native 60 centered exposure";
-            // Adaptive jobs store camera agreement in alpha. Require both
-            // adjacent estimates to support a pan. Large disagreement on
-            // even one side suppresses trails around a moving foreground.
-            if(settings.AdaptiveExposure())blend.body=
+            // Suppress displaced estimates in stationary score graphics
+            // using the already processed, exact next source. The adaptive
+            // jobs store camera confidence in alpha. Ultra and Five supply
+            // one there. Both sides must agree with the current picture.
+            if(variant)blend.body=
                        "ivec2 p=ivec2(gl_FragCoord.xy);"
                        "vec4 center=texelFetch(original,p,0);"
                        "vec4 a=texelFetch(midpoint,p,0);"
                        "vec4 b=texelFetch(following,p,0);"
+                       "vec3 change=abs(texelFetch(nextReal,p,0).rgb-center.rgb);"
+                       "float moving=smoothstep(0.001,0.006,max(change.r,max(change.g,change.b)));"
                        "vec3 delta=max(abs(a.rgb-center.rgb),abs(b.rgb-center.rgb));"
                        "float risk=max(delta.r,max(delta.g,delta.b));"
                        "float trust=clamp(min(a.a,b.a),0.0,1.0)*(1.0-smoothstep(0.12,0.32,risk));"
-                       "color=vec4(mix(center.rgb,0.5*(a.rgb+b.rgb),2.0*amount*trust),center.a);";
+                       "color=vec4(mix(center.rgb,0.5*(a.rgb+b.rgb),2.0*amount*trust*moving),center.a);";
             else blend.body="ivec2 p=ivec2(gl_FragCoord.xy);"
                        "vec4 center=texelFetch(original,p,0);"
                        "vec3 side=0.5*(texelFetch(midpoint,p,0).rgb+texelFetch(following,p,0).rgb);"
@@ -1624,7 +1632,7 @@ public:
                 auto left=filmFi.Find(prior,current->signature,.5,100,&lookup,&effect);
                 if(left) {
                     auto right=filmFi.Find(current->signature,b->signature,.5,100,&lookup,&effect);
-                    if(right)generated=SportsPicture(current->texture,left,right);
+                    if(right)generated=SportsPicture(current->texture,left,right,b->texture);
                     if(!generated && right)lookup=VpFilmFi::Lookup::Missing;
                 }
             }

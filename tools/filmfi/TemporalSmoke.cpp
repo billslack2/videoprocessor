@@ -75,7 +75,7 @@ struct Fixture {
     ~Fixture() {
         t.ShutdownFilmFi();
         t.Clear();
-        if(gpu) for(auto p:{&source,&target,&panorama,&sample,&secondSample,&cue}) pl_tex_destroy(gpu,p);
+        if(gpu) for(auto p:{&source,&target,&panorama,&sample,&secondSample,&cue,&atlas}) pl_tex_destroy(gpu,p);
         pl_renderer_destroy(&renderer);
         pl_d3d11_destroy(&device);
         pl_cache_destroy(&cache);
@@ -398,6 +398,58 @@ struct Fixture {
             exposure/(SampleW*SampleH),sharp/(SampleW*SampleH));
         require(exposure<sharp*.85 && exposure/(SampleW*SampleH)<.004,"Subframe exposure absent or shifted");
     }
+    // Counter-moving orange ball and a fixed two-tone graphic, over the
+    // existing 4K pan. Upload the test tiles once, outside the timed loop.
+    static_assert(SettledEnd+6<=432 && SampleW==384 && SampleH==128);
+    pl_tex atlas=nullptr;
+    static constexpr int tileW=16*SampleW;
+    static int bx(int i){return 78+int(13*((i+5)%18));}
+    static int by(int i){const int n=(i+5)%18-9;return 48+n*n/2;}
+    static bool onBall(int x,int y,int i) {
+        const int dx=x-bx(i),dy=y-by(i);
+        return dx*dx+dy*dy<=8*8;
+    }
+    static bool clockArea(int x,int y){return x>=70 && x<294 && y>=97 && y<121;}
+    XMHALF4 scene(int x,int y,int i) {
+        if(onBall(x,y,i))return XMHALF4(.99f,.24f,.03f,1.f);
+        if(clockArea(x,y)) {
+            const float l=(x%12<4 && y>101 && y<117)?.96f:.035f;
+            return XMHALF4(l,l,l,1.f);
+        }
+        return pixels[(Y+y)*Stride+X+x+i*SportsPan];
+    }
+    void makeAtlas(){
+        pl_tex_params p{};p.format=source->params.format;p.w=tileW;p.h=27*SampleH;p.blit_src=true;p.sampleable=true;
+        std::vector<XMHALF4> half(p.w*p.h);
+        for(int i=0;i<432;i++)for(int y=0;y<SampleH;y++)for(int x=0;x<SampleW;x++)
+            half[(i/16*SampleH+y)*p.w+i%16*SampleW+x]=scene(x,y,i);
+        std::vector<DirectX::XMFLOAT4> full;
+        if(p.format->texel_size==16) {
+            full.resize(half.size());
+            for(size_t i=0;i<half.size();++i)DirectX::XMStoreFloat4(&full[i],XMLoadHalf4(&half[i]));
+            p.initial_data=full.data();
+        }else p.initial_data=half.data();
+        atlas=pl_tex_create(gpu,&p);
+        require(atlas!=nullptr,"shot texture");
+    }
+    void checkShot(int tick){
+        read(tick%2==0);
+        double rgb[4]={};int count[4]={},found=0,ghost=0;
+        double sx=0,sy=0;
+        for(int y=0;y<SampleH;y++)for(int x=0;x<SampleW;x++) {
+            auto p=scene(x,y,tick);auto q=&readback[4*(y*SampleW+x)];
+            const bool actual=q[0]>210 && q[1]<110 && q[2]<65;
+            const bool real=onBall(x,y,tick);
+            if(actual){sx+=x;sy+=y;++found;if(!real)++ghost;}
+            const int bin=real?0:clockArea(x,y)?1:(std::abs(x-bx(tick))<28 && std::abs(y-by(tick))<16)?2:3;
+            rgb[bin]+=(std::abs(q[0]-XMConvertHalfToFloat(p.x)*255)+std::abs(q[1]-XMConvertHalfToFloat(p.y)*255)+std::abs(q[2]-XMConvertHalfToFloat(p.z)*255))/3;
+            count[bin]++;
+        }
+        const double dist=std::hypot(sx/(std::max)(1,found)-bx(tick),sy/(std::max)(1,found)-by(tick));
+        std::printf("shot=%s tick=%d ball_pixels=%d/%d orange_outside=%d centroid_error_px=%.3f mean_absolute_delta_8bit(ball,score,near,pan)=%.2f,%.2f,%.2f,%.2f\n",
+          settings.SportsEffect().c_str(),tick,found,count[0],ghost,dist,rgb[0]/count[0],rgb[1]/count[1],rgb[2]/count[2],rgb[3]/count[3]);
+        require(found>count[0]*.9 && dist<1. && ghost<10 && rgb[1]/count[1]<(MotionConfig::NativeVariant(settings.filmFiSportsMode)?1.:3.),"lost ball, trail or damaged score");
+    }
     void verifyNative(int tick,int strength,bool caption) {
         read(tick%2==0);
         double sharp=0,exposed=0,slope=0,energy=0;
@@ -465,6 +517,13 @@ struct Fixture {
             pl_tex_blit_params b{};b.src=panorama;b.dst=source;
             const int pan=i*SportsPan+(!native && i%stride?BOffset:0);
             b.src_rc={pan,0,0,pan+W,H,1};pl_tex_blit(gpu,&b);
+            if(atlas) {
+                b={};b.src=atlas;b.dst=source;
+                const int ax=i%16*SampleW,ay=i/16*SampleH;
+                b.src_rc={ax,ay,0,ax+SampleW,ay+SampleH,1};
+                b.dst_rc={X,Y,0,X+SampleW,Y+SampleH,1};
+                pl_tex_blit(gpu,&b);
+            }
             const bool caption=i>=firstCaption && i<=lastCaption;
             if(caption) {
                 b={};b.src=cue;b.dst=source;
@@ -540,8 +599,10 @@ struct Fixture {
                         n,kept,after.nativePairs-before.nativePairs);
                     require(n+kept==SportsMeasure && n==after.filmFiGenerated-before.filmFiGenerated,
                         "Native 60 lost a real center");
-                    verifyNative(sampleTick[0],strength,false);
-                    verifyNative(sampleTick[1],strength,false);
+                    for(int sample: {sampleTick[0],sampleTick[1]}) {
+                        if(atlas)checkShot(sample);
+                        else verifyNative(sample,strength,false);
+                    }
                     std::fflush(stdout);
                 }
                 if(effect=="adaptive")require(worker.width==960,"Adaptive missed detailed network");
@@ -560,7 +621,12 @@ struct Fixture {
                 require(fallback && after.filmFiReasons.protectedCue==prior.filmFiReasons.protectedCue+1 &&
                         t.LastSubtitleSequence()==selected,"Sports failed to protect B");
                 saveCenter(phase==2);
-                if(native)verifyNative(tick,0,true);
+                if(atlas) {
+                    read(false);
+                    for(int y=SampleH/2-16;y<SampleH/2+16;++y)
+                        for(int x=SampleW/2-32;x<SampleW/2+32;++x)
+                            require(readback[4*(y*SampleW+x)+1]>250,"Missing protected shot caption");
+                } else if(native)verifyNative(tick,0,true);
                 else verifySportsPixels(tick,stride,0,true);
             }
         }
@@ -611,9 +677,10 @@ int main(int argc,char** argv) {
         const bool sports20Only=argc==2 && std::string(argv[1])=="--sports20-only";
         const bool lab=argc==2 && std::string(argv[1])=="--lab";
         const bool variants=argc==2 && std::string(argv[1])=="--native-lab";
-        const bool native=variants || (argc==2 && std::string(argv[1])=="--native60");
+        const bool shot=argc==2 && std::string(argv[1])=="--native-shot";
+        const bool native=shot || variants || (argc==2 && std::string(argv[1])=="--native60");
         require(argc==1 || lab || native || sportsOnly || sports20Only,
-            "Usage: TemporalSmoke [--sports-only|--sports20-only|--lab|--native60|--native-lab]");
+            "Usage: TemporalSmoke [--sports-only|--sports20-only|--lab|--native60|--native-lab|--native-shot]");
         Fixture f;
         f.init();
         if(!native && !lab && !sportsOnly && !sports20Only) {
@@ -650,12 +717,20 @@ int main(int argc,char** argv) {
             require(f.errors.load()==0,"Native variants libplacebo error");
             std::puts("PASS Native 60 Ultra, Five-Sample, Adaptive, Five-Sample Adaptive");
         }
-        if((native && !variants) || argc==1) {
+        if((native && !variants && !shot) || argc==1) {
             int epoch=21;
             for(int strength:{60,30,100})for(double hz:{60000./1001.,60.})
                 f.runSports(hz,strength,epoch++,60,"native60");
             require(f.errors.load()==0,"Native 60 libplacebo error");
             std::puts("PASS 4K 59.94/60 Native 60 Light, Medium, Strong");
+        }
+        if(shot || argc==1) {
+            f.makeAtlas();
+            int epoch=90;
+            for(auto mode:{"standard","native_ultra","native_five","native_adaptive","native_five_adaptive"})
+                f.runSports(60000./1001.,100,epoch++,60,mode);
+            require(!f.errors.load(),"Shot libplacebo error");
+            std::puts("PASS 4K moving ball and stationary score graphic");
         }
         std::puts("PASS 4K 59.94/60 Hz offscreen TemporalRenderer + FilmFI Sports");
         return 0;

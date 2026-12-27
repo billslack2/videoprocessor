@@ -21,9 +21,12 @@ One flow estimate per adjacent pair drives both quarter phases. CUDA averages
 each pair before sharing it with the two neighboring output frames. Adaptive
 uses camera-fit agreement from both sides and fades on slow or invalid pans,
 at image borders and where the estimates disagree with the real center.
-It does not recognize individual objects. The native blend count measures
+The four comparison modes reduce displaced samples on stationary graphics
+by comparing each pixel with its position in the next real frame. This
+does not recognize individual objects. The native blend count measures
 successful composites. Individual pixels can still be entirely original.
 Use TemporalSmoke --native-lab for packet, pixel and caption checks at 4K.
+Run --native-shot to check a ball crossing the pan and a static score graphic.
 A V2-only plug-in supports the previous modes and Ultra. The other variants
 require V3 and fall back to the real frame when unavailable.
 
