@@ -184,6 +184,7 @@ public:
         uint64_t filmFiQueued=0,filmFiGenerated=0,filmFiFallback=0,filmFiOriginal=0;
         // Distinguish a late first third from a successful second third.
         uint64_t sportsFirstThird=0,sportsSecondThird=0;
+        uint64_t nativeBlends=0,nativeFallbacks=0,nativePairs=0;
         FilmFiFallbacks filmFiReasons;
         uint64_t filmFiFreshSurfaces=0,filmFiRecycledSurfaces=0;
         // Successful renderer draws, not necessarily successful presentations.
@@ -542,7 +543,8 @@ public:
             const auto stride=FilmFiStride();
             outputPts=history.size()>=stride ? history[history.size()-stride]->pts : pts-stride*sourceDuration;
             outputs.push_back(outputPts);
-            status="FilmFI Sports "+std::to_string(settings.filmFiSportsFps)+"->60 "+
+            status=settings.Native60()?"FilmFI Native 60 "+std::to_string(settings.filmFiStrength)+
+                "%; progressive; buffer 2 frames":"FilmFI Sports "+std::to_string(settings.filmFiSportsFps)+"->60 "+
                 (settings.SportsEffect()=="standard"?"":settings.SportsEffect()+" ")+
                 std::to_string(settings.filmFiStrength)+"%; progressive; buffer "+std::to_string(stride)+" frames";
             previousPts=pts;lastSequence=sequence;lastSourceDiscontinuity=discontinuity;
@@ -1488,8 +1490,8 @@ public:
     }
     // Strength controls same-time pixel influence, never motion phase.
     // The 100% path samples the worker result directly without a blend pass.
-    pl_tex SportsPicture(pl_tex original,pl_tex generated) {
-        if(!generated || settings.filmFiStrength==100)return generated;
+    pl_tex SportsPicture(pl_tex original,pl_tex generated,pl_tex following=nullptr) {
+        if(!generated || (!following && settings.filmFiStrength==100))return generated;
         if(!sportsBlend)sportsBlend=pl_dispatch_create(gpu->log,gpu);
         if(!sportsBlend)return nullptr;
         pl_tex_params storage{};
@@ -1500,20 +1502,34 @@ public:
         pl_dispatch_reset_frame(sportsBlend);
         auto shader=pl_dispatch_begin(sportsBlend);
         if(!shader)return nullptr;
-        pl_shader_desc images[2]{};
-        for(int i=0;i<2;++i) {
-            images[i].desc.name=i?"midpoint":"original";
+        pl_shader_desc images[3]{};
+        const int count=following?3:2;
+        for(int i=0;i<count;++i) {
+            images[i].desc.name=i==2?"following":i?"midpoint":"original";
             images[i].desc.type=PL_DESC_SAMPLED_TEX;
-            images[i].binding.object=i?generated:original;
+            images[i].binding.object=i==2?following:i?generated:original;
         }
-        const float weight=settings.filmFiStrength*.01f;
+        const float weight=following?settings.NativeSideWeight():settings.filmFiStrength*.01f;
         pl_shader_var amount{pl_var_float("amount"),&weight,true};
         pl_custom_shader blend{};
         blend.description="FilmFI Sports influence";
         blend.output=PL_SHADER_SIG_COLOR;
-        blend.descriptors=images;blend.num_descriptors=2;
+        blend.descriptors=images;blend.num_descriptors=count;
         blend.variables=&amount;blend.num_variables=1;
-        blend.body="ivec2 p=ivec2(gl_FragCoord.xy);"
+        // Generated samples are symmetric about the actual captured frame.
+        // Attenuate both equally where their average disagrees strongly
+        // with that frame, e.g. a small ball against the crowd. This is
+        // an RGB consistency check, not a motion classifier.
+        if(following) {
+            blend.description="FilmFI Native 60 centered exposure";
+            blend.body="ivec2 p=ivec2(gl_FragCoord.xy);"
+                       "vec4 center=texelFetch(original,p,0);"
+                       "vec3 side=0.5*(texelFetch(midpoint,p,0).rgb+texelFetch(following,p,0).rgb);"
+                       "vec3 delta=abs(side-center.rgb);"
+                       "float risk=max(delta.r,max(delta.g,delta.b));"
+                       "float exposure=2.0*amount*(1.0-smoothstep(0.12,0.32,risk));"
+                       "color=vec4(mix(center.rgb,side,exposure),center.a);";
+        } else blend.body="ivec2 p=ivec2(gl_FragCoord.xy);"
                    "color=mix(texelFetch(original,p,0),texelFetch(midpoint,p,0),amount);";
         if(!pl_shader_custom(shader,&blend)) {
             pl_dispatch_abort(sportsBlend,&shader);
@@ -1548,11 +1564,12 @@ public:
         const size_t offset=sports ? (sequence-sportsOrigin)%stride : 0;
         const bool middle=offset!=0;
         const auto mode=settings.SportsEffect();
+        const bool native=settings.Native60();
         const bool dual=mode=="subframe" || mode=="pan";
         // A dual job owns its midpoint and closing tick. The next job
         // submitted on the closing tick uses the other mailbox.
         const size_t position=dual && !middle ? stride : offset;
-        const bool replacement=position!=0;
+        const bool replacement=!native && position!=0;
         // Prime at most one extra surface per sports tick. Once primed,
         // only one new picture has to be processed, in chronological order.
         Stored::Processed* frames[4]={current};
@@ -1571,7 +1588,36 @@ public:
         }
         const auto prepEnd=Clock::now();
         auto* b=frames[1];
-        if(prepared==stride && sports && !middle) {
+        VpFilmFi::Lookup lookup=VpFilmFi::Lookup::Missing;
+        pl_tex generated=nullptr;
+        auto reason=guard;
+        if(native) {
+            // n is always the original center. Read the finished (n-1,n)
+            // and (n,n+1) midpoints BEFORE Submit reuses the older mailbox.
+            // The signal after the two input copies fences these reads too.
+            if(!floor)reason=FilmFiGuard::Continuity;
+            else if(reason==FilmFiGuard::Clear)reason=CheckFilmFiPair(floor-1,source);
+            if(ready && reason==FilmFiGuard::Clear && b) {
+                // Donation of an old texture preserves its unique signature.
+                // A rebuilt source or a gap cannot match an earlier midpoint.
+                const auto prior=history[floor-1]->processed[0].signature;
+                auto left=filmFi.Find(prior,current->signature,.5,100,&lookup);
+                if(left) {
+                    auto right=filmFi.Find(current->signature,b->signature,.5,100,&lookup);
+                    if(right)generated=SportsPicture(current->texture,left,right);
+                    if(!generated && right)lookup=VpFilmFi::Lookup::Missing;
+                }
+            }
+            if(prepared==2) {
+                VpFilmFi::Job job{};
+                job.a=b->signature;job.b=frames[2]->signature;
+                job.phase[0]=.5;job.count=1;job.strength=100;
+                if(filmFi.Submit(b->texture,frames[2]->texture,job)) {
+                    ++processingStatistics.filmFiQueued;
+                    ++processingStatistics.nativePairs;
+                }
+            }
+        } else if(prepared==stride && sports && !middle) {
             // One flow estimate per pair of real anchors. Ask for both
             // thirds together so the second output needs no extra inference.
             VpFilmFi::Job job{};
@@ -1602,9 +1648,6 @@ public:
         const auto submitEnd=Clock::now();
         auto picture=current->frame;
         const double phase=b?(outputPts-history[floor]->pts)/(history[floor+1]->pts-history[floor]->pts):0;
-        VpFilmFi::Lookup lookup=VpFilmFi::Lookup::Missing;
-        pl_tex generated=nullptr;
-        auto reason=guard;
         if(replacement) {
             auto& request=history[floor]->sports;
             // Validate the full span again on each tick. A late first
@@ -1631,19 +1674,24 @@ public:
         cueBoundaryDecision=generated?(sports?"filmfi-sports":"filmfi"):pair?"filmfi-source":"filmfi-guard";
         if(generated) {
             picture.planes[0].texture=generated;
+            if(trace && native)trace->AddCandidate(history[floor-1]->sequence);
             if(trace && replacement)trace->AddCandidate(history[floor-position]->sequence);
             if(trace)trace->AddCandidate(history[floor+(replacement?stride-position:1)]->sequence);
         }
         const bool rendered=PresentFilmFi(renderer,picture,target,params);
         if(rendered) {
             ++processingStatistics.outputRenders;
+            if(native) {
+                if(generated)++processingStatistics.nativeBlends;
+                else ++processingStatistics.nativeFallbacks;
+            }
             if(generated) {
                 ++processingStatistics.filmFiGenerated;
                 if(sports && stride==3) {
                     if(offset==1)++processingStatistics.sportsFirstThird;
                     else ++processingStatistics.sportsSecondThird;
                 }
-            } else if(replacement || outputPts>history[floor]->pts+1e-8)CountFilmFiFallback(ready,reason,lookup);
+            } else if(native || replacement || outputPts>history[floor]->pts+1e-8)CountFilmFiFallback(ready,reason,lookup);
             else ++processingStatistics.filmFiOriginal;
             lastHdrStatus=current->hdrStatus;lastHdrStatusAvailable=true;
             lastSubtitleSequence=SelectedSubtitleSequence();

@@ -398,10 +398,36 @@ struct Fixture {
             exposure/(SampleW*SampleH),sharp/(SampleW*SampleH));
         require(exposure<sharp*.85 && exposure/(SampleW*SampleH)<.004,"Subframe exposure absent or shifted");
     }
+    void verifyNative(int tick,int strength,bool caption) {
+        read(tick%2==0);
+        double sharp=0,exposed=0,slope=0,energy=0;
+        const double amount=strength*.005;
+        for(int y=0;y<SampleH;++y)for(int x=0;x<SampleW;++x) {
+            const double actual=readback[4*(y*SampleW+x)+1]/255.;
+            if(caption && x>=SampleW/2-32 && x<SampleW/2+32 && y>=SampleH/2-16 && y<SampleH/2+16) {
+                require(actual>.98,"Native 60 lost a protected cue");
+                continue;
+            }
+            const auto* p=&pixels[(Y+y)*Stride+X+x+tick*SportsPan];
+            const double center=XMConvertHalfToFloat(p->y);
+            const double d=.5*(XMConvertHalfToFloat(p[-SportsPan/2].y)+XMConvertHalfToFloat(p[SportsPan/2].y))-center;
+            sharp+=std::abs(actual-center);
+            exposed+=std::abs(actual-center-amount*d);
+            slope+=(actual-center)*d;
+            energy+=d*d;
+        }
+        const double measured=slope/energy;
+        std::printf("native_tick=%d protected=%d weight_expected=%.3f measured=%.3f MAE(exposure,sharp)=%.6f,%.6f\n",
+            tick,int(caption),amount,measured,exposed/(SampleW*SampleH),sharp/(SampleW*SampleH));
+        require(exposed/(SampleW*SampleH)<.003 && std::abs(measured-amount)<.035 &&
+            (caption || exposed<sharp),"Wrong Native 60 samples, exposure or strength");
+    }
     void runSports(double hz,int strength,int epoch,int fps=30,const std::string& effect="standard") {
         settings.filmFiSportsMode=effect;
-        const bool dual=effect=="subframe" || effect=="pan";
-        const int stride=60/fps,delay=fps==20?Sports20Delay:Preroll;
+        const bool native=fps==60;
+        const bool dual=native || effect=="subframe" || effect=="pan";
+        // For native, check even and odd output ticks independently.
+        const int stride=native?2:60/fps,delay=fps==20?Sports20Delay:Preroll;
         const int firstCaption=SettledEnd+stride+1,lastCaption=firstCaption+stride-2;
         settings.filmFiSports=true;
         settings.filmFiSportsFps=fps;
@@ -427,7 +453,7 @@ struct Fixture {
             require(t.FilmFiActive() && std::abs(t.DelayMs()-1000.*delay/hz)<1e-6,"Sports bypass or wrong delay");
             if(!i)require(!t.HistoryDepth(),"Sports history crossed a source reset");
             pl_tex_blit_params b{};b.src=panorama;b.dst=source;
-            const int pan=i*SportsPan+(i%stride?BOffset:0);
+            const int pan=i*SportsPan+(!native && i%stride?BOffset:0);
             b.src_rc={pan,0,0,pan+W,H,1};pl_tex_blit(gpu,&b);
             const bool caption=i>=firstCaption && i<=lastCaption;
             if(caption) {
@@ -497,6 +523,17 @@ struct Fixture {
                 std::printf("effect=%s endpoints=%d width=%u exposure_pairs=%u max_pan_px=%.3f\n",
                     effect.c_str(),phaseHits[0],worker.width,worker.subframePairs,worker.maxCorrection);
                 if(dual)require(phaseHits[0]>0 && phaseHits[1]>0,"Missing effect phase");
+                if(native) {
+                    const auto n=after.nativeBlends-before.nativeBlends;
+                    const auto kept=after.nativeFallbacks-before.nativeFallbacks;
+                    std::printf("native60_blended=%llu passthrough=%llu adjacent_pairs=%llu\n",
+                        n,kept,after.nativePairs-before.nativePairs);
+                    require(n+kept==SportsMeasure && n==after.filmFiGenerated-before.filmFiGenerated,
+                        "Native 60 lost a real center");
+                    verifyNative(sampleTick[0],strength,false);
+                    verifyNative(sampleTick[1],strength,false);
+                    std::fflush(stdout);
+                }
                 if(effect=="adaptive")require(worker.width==960,"Adaptive missed detailed network");
                 if(effect=="subframe") {
                     require(worker.subframePairs>0,"Subframe jobs absent");
@@ -506,13 +543,15 @@ struct Fixture {
                 // Separate samples avoid CPU readback between the two outputs.
                 for(int j=1;j<stride;++j) {
                     require(sampleTick[j]>=0,"No generated output at a required Sports phase");
-                    if(effect!="subframe")verifySportsPixels(sampleTick[j],stride,strength,false);
+                    if(!native && effect!="subframe")verifySportsPixels(sampleTick[j],stride,strength,false);
                 }
             }
             if(tick>=firstCaption) {
                 require(fallback && after.filmFiReasons.protectedCue==prior.filmFiReasons.protectedCue+1 &&
                         t.LastSubtitleSequence()==selected,"Sports failed to protect B");
-                saveCenter(phase==2);verifySportsPixels(tick,stride,0,true);
+                saveCenter(phase==2);
+                if(native)verifyNative(tick,0,true);
+                else verifySportsPixels(tick,stride,0,true);
             }
         }
     }
@@ -561,10 +600,12 @@ int main(int argc,char** argv) {
         const bool sportsOnly=argc==2 && std::string(argv[1])=="--sports-only";
         const bool sports20Only=argc==2 && std::string(argv[1])=="--sports20-only";
         const bool lab=argc==2 && std::string(argv[1])=="--lab";
-        require(argc==1 || lab || sportsOnly || sports20Only,"Usage: TemporalSmoke [--sports-only|--sports20-only|--lab]");
+        const bool native=argc==2 && std::string(argv[1])=="--native60";
+        require(argc==1 || lab || native || sportsOnly || sports20Only,
+            "Usage: TemporalSmoke [--sports-only|--sports20-only|--lab|--native60]");
         Fixture f;
         f.init();
-        if(!lab && !sportsOnly && !sports20Only) {
+        if(!native && !lab && !sportsOnly && !sports20Only) {
             f.checkStartupPrograms();
             f.run(false);
             f.run(true);
@@ -573,11 +614,11 @@ int main(int argc,char** argv) {
             require(f.errors.load()==0,"libplacebo error");
             std::puts("PASS 4K 24 -> 60 Hz offscreen TemporalRenderer + FilmFI");
         }
-        if(!lab && !sports20Only) {
+        if(!native && !lab && !sports20Only) {
             f.runSports(60000./1001.,100,5);
             f.runSports(60.,50,6);
         }
-        if(!lab) {
+        if(!native && !lab) {
             f.runSports(60000./1001.,100,7,20);
             f.runSports(60.,50,8,20);
         }
@@ -591,6 +632,13 @@ int main(int argc,char** argv) {
             std::puts("PASS 4K Subframe, Pan Smooth and Adaptive");
         }
         require(f.errors.load()==0,"libplacebo error");
+        if(native || argc==1) {
+            int epoch=21;
+            for(int strength:{60,30,100})for(double hz:{60000./1001.,60.})
+                f.runSports(hz,strength,epoch++,60,"native60");
+            require(f.errors.load()==0,"Native 60 libplacebo error");
+            std::puts("PASS 4K 59.94/60 Native 60 Light, Medium, Strong");
+        }
         std::puts("PASS 4K 59.94/60 Hz offscreen TemporalRenderer + FilmFI Sports");
         return 0;
     } catch(const std::exception& e) {

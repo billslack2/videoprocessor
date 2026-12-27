@@ -1285,6 +1285,35 @@ TEST_CLASS(MotionRendererTests){public:
         cfg.filmFiSports=false;cfg.deinterlace="off";
         Assert::IsTrue(enabled(24,60) && !enabled(60,60));
     }
+    TEST_METHOD(FilmFiNative60MissingProviderAndModeChangeKeepCurrentOriginal) {
+        GpuFixture g;
+        auto& t=g.temporal;
+        MotionConfig::Settings cfg{};
+        cfg.filmFi=true;cfg.filmFiSports=true;cfg.filmFiSportsFps=60;
+        for(uint64_t seq=1;seq<=23;++seq) {
+            cfg.filmFiStrength=seq<9?30:seq<15?60:100;
+            t.Begin(cfg,60.,60.,false,0,1,seq,seq/60.,false);
+            Assert::IsTrue(t.FilmFiActive() && t.outputs.size()==1);
+            Assert::AreEqual(2000./60.,t.DelayMs(),1e-7);
+            float color[4]={0,0,0,1};color[seq%3]=1;
+            pl_tex_clear(g.device->gpu,g.clean,color);
+            Assert::IsTrue(t.Capture(g.device->gpu,g.cleanInput,seq));
+            if(seq<3)continue;
+            Assert::AreEqual(seq-2,t.SelectedPacketSequence());
+            auto params=pl_render_fast_params;
+            Assert::IsTrue(t.Render(g.renderer,g.cleanInput,g.output,params));
+            t.MarkSubmitted();
+            auto pixels=g.ReadPixels();
+            for(int c=0;c<3;++c)Assert::IsTrue((seq-2)%3==c?pixels[c]>230:pixels[c]<20);
+        }
+        auto counts=t.ProcessingSnapshot();
+        Assert::AreEqual(uint64_t(21),counts.nativeFallbacks);
+        Assert::AreEqual(uint64_t(0),counts.nativeBlends);
+        cfg.filmFiSportsFps=30;
+        t.Begin(cfg,60.,60.,false,0,1,24,24./60.,false);
+        Assert::AreEqual(size_t(0),t.HistoryDepth());
+    }
+
     TEST_METHOD(FilmFiSportsOriginalFallbackKeepsExactMiddleCadenceAndResets) {
         // No provider in the VSTest folder. Exercise real output pixels,
         // timestamp jitter, parity, repeated input, a gap and an Off toggle.

@@ -10,8 +10,8 @@ constexpr int FilmFiStrengthDefault=60;
 constexpr int FilmFiSportsFpsDefault=30;
 inline bool ParseFilmFiSportsFps(const std::string& value,int& fps) {
     const auto text=ConfigFile::Trim(value);
-    if(text!="20" && text!="30")return false;
-    fps=text=="20"?20:30;
+    if(text!="20" && text!="30" && text!="60")return false;
+    fps=text=="60"?60:text=="20"?20:30;
     return true;
 }
 inline bool SportsMode(const std::string& value) {
@@ -47,14 +47,21 @@ struct Settings {
     bool filmFiSports=false;
     int filmFiSportsFps=FilmFiSportsFpsDefault;
     std::string filmFiSportsMode="standard";
+    bool Native60() const {return filmFi && filmFiSports && filmFiSportsFps==60;}
+    // Strength spans the range from no exposure to equal real and total
+    // generated contributions. Keep at least half of every real frame.
+    float NativeSideWeight() const {
+        return (filmFiStrength<0?0:filmFiStrength>100?100:filmFiStrength)*.0025f;
+    }
     std::string SportsEffect() const {
+        if(Native60())return "native60";
         return filmFi && filmFiSports && filmFiSportsFps==30 ? filmFiSportsMode : "standard";
     }
     std::string Fingerprint() const {
         return smoothMotion+"|"+mixer+"|"+deinterlace+"|"+algorithm+"|"+fieldOrder+"|"+cadence+"|"+(skipSpatial?"1":"0")+
             "|"+(filmFi?"1":"0")+"|"+std::to_string(filmFiStrength)+
             (filmFi?"|"+filmFiRefreshRate:"")+
-            (filmFi && filmFiSports?(filmFiSportsFps==20?"|sports20":"|sports|"+filmFiSportsMode):"");
+            (filmFi && filmFiSports?(Native60()?"|native60":filmFiSportsFps==20?"|sports20":"|sports|"+filmFiSportsMode):"");
     }
 };
 inline void Read(const ConfigFile& config,const std::string& section,Settings& settings) {

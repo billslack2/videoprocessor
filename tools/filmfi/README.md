@@ -2,6 +2,29 @@
 
 This trial targets Windows x64, an RTX 3080 (sm_86), D3D11 and API 388. VP loads the optional provider from `filmfi\VpFilmFi.dll` beside the player. The ordinary VP build has no CUDA, Python or TensorRT dependency. The integration uses the [FilmFI v0.9.6 source](https://github.com/FoLLgoTT/FilmFI/tree/9fb8556ab66f8b7520217175a7447c7361b8c300) and [matching model and runtime package](https://github.com/FoLLgoTT/FilmFI/releases/tag/v0.9.6). Leave DirectShow filters and registration unchanged.
 
+## Native 60 (private V2 provider)
+
+Set filmfi and filmfi_sports to true and filmfi_sports_fps to 60. Input
+and output must be matched 59.94p or 60p. Each output keeps the source
+frame at its exact timestamp. Two half-interval samples come from FilmFI
+on consecutive input pairs. Adjacent outputs share one sample. The strength
+is a fraction of the maximum exposure, capped at 50% total contribution.
+
+| Profile | Strength | Minimum real center | Each side at most |
+| --- | ---: | ---: | ---: |
+| Light | 30% | 85% | 7.5% |
+| Medium | 60% | 70% | 15% |
+| Strong | 100% | 50% | 25% |
+
+A large RGB difference between the real pixel and the average of the
+two estimates reduces both sides equally. This can reduce ghosting but
+does not identify objects. Both exact samples must be ready, with no cut,
+geometry change or protected cue in the span. Otherwise the entire real
+center is passed through. The existing two-frame source buffer, one job
+limit and nonblocking deadline fallback are unchanged. Use TemporalSmoke
+--native60 to check measured weights and packet timing. The VP FilmFI
+Native 60 log counts submitted adjacent pairs, blended centers and originals.
+
 ## Experimental sports profiles (private V2 provider)
 
 For matched progressive 59.94 or 60 Hz input and output, set filmfi and

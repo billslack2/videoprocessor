@@ -693,7 +693,7 @@ namespace RendererProfileConfig
             if(key=="filmfi" || key=="filmfi_sports")return IsBoolean(value);
             if(key=="filmfi_sports_mode")return MotionConfig::SportsMode(value);
             if(key=="filmfi_sports_fps") {
-                expected="20 or 30";
+                expected="20, 30 or 60";
                 int fps=0;
                 return MotionConfig::ParseFilmFiSportsFps(value,fps);
             }

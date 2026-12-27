@@ -1233,6 +1233,31 @@ namespace VideoProcessorTest
             Assert::IsFalse(RendererProfileConfig::ValidateProfileSetting("motion","filmfi_sports_mode","auto",error));
         }
 
+        TEST_METHOD(FilmFiNative60KeepsEveryCenterAndResolvesStrength)
+        {
+            CachedConfigTestFile file;
+            std::ofstream(file.path) << "[vprenderer.motion.Native]\nfilmfi: true\nfilmfi_sports: true\n"
+                "filmfi_sports_fps: 60\nfilmfi_strength: 60\nfilmfi_sports_mode: pan\n";
+            ConfigFile config;
+            Assert::IsTrue(config.Load(file.path));
+            std::string error;
+            RendererProfileConfig::Model model;
+            Assert::IsTrue(RendererProfileConfig::Read(config,model,error));
+            MotionConfig::Settings motion;
+            MotionConfig::Read(config,"vprenderer.motion.native",motion);
+            Assert::IsTrue(motion.Native60());
+            Assert::AreEqual(std::string("native60"),motion.SportsEffect());
+            Assert::AreEqual(.15f,motion.NativeSideWeight(),.00001f);
+            auto thirty=motion;thirty.filmFiSportsFps=30;
+            Assert::AreNotEqual(thirty.Fingerprint(),motion.Fingerprint());
+            motion.filmFiStrength=30;
+            Assert::AreEqual(.075f,motion.NativeSideWeight(),.00001f);
+            motion.filmFiStrength=100;
+            Assert::AreEqual(.25f,motion.NativeSideWeight(),.00001f);
+            motion.filmFiSports=false;
+            Assert::IsFalse(motion.Native60());
+        }
+
         TEST_METHOD(FilmFiSportsFpsOverridesOnlyActiveSportsProfiles)
         {
             CachedConfigTestFile file;
@@ -1256,7 +1281,7 @@ namespace VideoProcessorTest
             twenty.filmFiSports=thirty.filmFiSports=false;
             Assert::AreEqual(twenty.Fingerprint(),thirty.Fingerprint());
             int value=20;
-            for (const char* bad:{"", "0", "19", "25", "30.0", "60", "-20", "20fps"}) {
+            for (const char* bad:{"", "0", "19", "25", "30.0", "60.0", "61", "-20", "20fps"}) {
                 Assert::IsFalse(RendererProfileConfig::ValidateProfileSetting("motion","filmfi_sports_fps",bad,error));
                 Assert::IsFalse(MotionConfig::ParseFilmFiSportsFps(bad,value));
                 Assert::AreEqual(20,value);

@@ -9438,7 +9438,7 @@ void testFilmFiMotionProfileSettings()
         sports->accessibleDescription().contains("59.94p") && sports->accessibleDescription().contains("matching output"),
         "Existing FilmFI profiles must default to Film and explain Sports eligibility");
     require(readBytes(path)==original,"Loading FilmFI fields rewrote a motion profile");
-    require(sports->count()==6 && sports->findData("20")>=0 && sports->findData("30")>=0,
+    require(sports->count()==7 && sports->findData("60")>=0 && sports->findData("20")>=0 && sports->findData("30")>=0,
         "The FilmFI selector must offer Film and both Sports modes");
     for(const char* effect:{"subframe","pan","adaptive"}) {
         selectData(sports,effect);
@@ -9534,6 +9534,13 @@ void testFilmFiMotionProfileSettings()
         require(readBytes(path).contains(QByteArray("filmfi_sports_mode: ")+mode) &&
             readBytes(path).contains("filmfi_sports_fps: 30"),"Sports 30 choice lost on save");
     }
+    selectData(restored,"60");
+    selectData(savedStrength,"60");
+    save(reopened);
+    require(readBytes(path).contains("filmfi_sports_fps: 60") &&
+        readBytes(path).contains("filmfi_sports_mode: standard") &&
+        savedStrength->accessibleDescription().contains("70%") &&
+        savedStrength->accessibleDescription().contains("15%"),"Native 60 lost its cadence or exposure weights");
     selectData(restored,"30");
     save(reopened);
     require(readBytes(path).contains("filmfi_sports: true") && readBytes(path).contains("filmfi_sports_fps: 30"),
