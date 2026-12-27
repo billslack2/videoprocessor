@@ -104,6 +104,7 @@
 #include <vprenderer/D3D11PlanarStage.h>
 #include <vprenderer/EarlyHdrReadback.h>
 #include <vprenderer/StatsOverlayStage.h>
+#include <vprenderer/RenderedOutputReadback.h>
 #include <vprenderer/ActivePictureMeasurementCache.h>
 #include <SubtitleBoxDetector.h>
 #include <SubtitleCurrentCue.h>
@@ -6557,8 +6558,9 @@ struct LibplaceboVideoRenderer::Impl
 	bool diagnosticReadbackComplete = false;
 	unsigned int diagnosticReadbackAttempts = 0;
 	bool diagnosticReadbackNonBlack = false;
-	std::atomic_bool renderedOutputCaptureRequested{false};
-	std::vector<std::thread> captureWorkers;
+	RenderedOutputReadback renderedOutputCapture;
+	RenderedOutputReadback diagnosticReadback;
+	std::shared_ptr<std::atomic<int>> diagnosticResult;
 	bool cadenceLogInitialized = false;
 	uint64_t cadenceLoggedPolicyGeneration = 0;
 	bool cadenceLoggedDue = false;
@@ -6915,9 +6917,8 @@ struct LibplaceboVideoRenderer::Impl
             lookaheadMeasurementWorker.Stop();
             outwardWindowWorker.Stop();
             subtitleMeasurementWorker.Stop();
-			for (std::thread& worker : captureWorkers)
-				if (worker.joinable()) worker.join();
-			captureWorkers.clear();
+			renderedOutputCapture.Stop();
+			diagnosticReadback.Stop();
 			pl_mpv_user_shader_destroy(&nlsHook);
             pl_mpv_user_shader_destroy(&subtitleCutPasteHook);
             subtitleCutPasteHookFailed = false;
@@ -7378,178 +7379,152 @@ struct LibplaceboVideoRenderer::Impl
 			static_cast<unsigned long long>(chromaSamples));
 	}
 
-	bool ReadR10Texture(ID3D11Texture2D* authoritativeBackbuffer,
-		std::vector<uint32_t>& pixels, D3D11_TEXTURE2D_DESC& desc,
-		std::string& error)
-	{
-		CComPtr<ID3D11Texture2D> backBuffer = authoritativeBackbuffer;
-		if (!backBuffer)
-		{
-			CComPtr<IDXGISwapChain> nativeSwapchain;
-			nativeSwapchain.Attach(pl_d3d11_swapchain_unwrap(swapchain));
-			if (!nativeSwapchain)
-			{
-				error = "cannot unwrap libplacebo swapchain";
-				return false;
-			}
-			const HRESULT getBuffer = nativeSwapchain->GetBuffer(
-				0, IID_PPV_ARGS(&backBuffer));
-			if (FAILED(getBuffer) || !backBuffer)
-			{
-				char message[64] = {};
-				sprintf_s(message, "GetBuffer=0x%08lX",
-					static_cast<unsigned long>(getBuffer));
-				error = message;
-				return false;
-			}
-		}
-		backBuffer->GetDesc(&desc);
-		if (desc.Format != DXGI_FORMAT_R10G10B10A2_UNORM)
-		{
-			error = "authoritative backbuffer is not R10G10B10A2_UNORM";
-			return false;
-		}
-
-		D3D11_TEXTURE2D_DESC stagingDesc = desc;
-		stagingDesc.Usage = D3D11_USAGE_STAGING;
-		stagingDesc.BindFlags = 0;
-		stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-		stagingDesc.MiscFlags = 0;
-		CComPtr<ID3D11Texture2D> staging;
-		HRESULT result = d3d11->device->CreateTexture2D(
-			&stagingDesc, nullptr, &staging);
-		if (FAILED(result) || !staging)
-		{
-			char message[64] = {};
-			sprintf_s(message, "CreateTexture2D=0x%08lX",
-				static_cast<unsigned long>(result));
-			error = message;
-			return false;
-		}
-
-		CComPtr<ID3D11DeviceContext> context;
-		d3d11->device->GetImmediateContext(&context);
-		context->CopyResource(staging, backBuffer);
-		D3D11_MAPPED_SUBRESOURCE mapped{};
-		result = context->Map(staging, 0, D3D11_MAP_READ, 0, &mapped);
-		if (FAILED(result))
-		{
-			char message[64] = {};
-			sprintf_s(message, "Map=0x%08lX",
-				static_cast<unsigned long>(result));
-			error = message;
-			return false;
-		}
-		pixels.resize(static_cast<size_t>(desc.Width) * desc.Height);
-		for (unsigned int y = 0; y < desc.Height; ++y)
-			memcpy(pixels.data() + static_cast<size_t>(y) * desc.Width,
-				static_cast<const uint8_t*>(mapped.pData) +
-					static_cast<size_t>(y) * mapped.RowPitch,
-				static_cast<size_t>(desc.Width) * sizeof(uint32_t));
-		context->Unmap(staging, 0);
-		return true;
-	}
-
-	void LogOutputReadback(ID3D11Texture2D* authoritativeBackbuffer,
-		const char* owner)
-	{
-		using namespace LibplaceboOutput;
-		++diagnosticReadbackAttempts;
-		std::vector<uint32_t> pixels;
-		D3D11_TEXTURE2D_DESC desc{};
-		std::string error;
-		if (!ReadR10Texture(authoritativeBackbuffer, pixels, desc, error))
-		{
-			DebugLog::Log(
-				"libplacebo output diagnostic readback failed: owner=%s reason=%s",
-				owner, error.c_str());
-			return;
-		}
-
-		const PackedR10Stats stats = AnalyzePackedR10(
-			pixels.data(), desc.Width,
-			desc.Width,
-			desc.Height,
-			8);
-		const bool allZero = stats.sampledPixels > 0 &&
-			stats.maximum[0] == 0 && stats.maximum[1] == 0 &&
-			stats.maximum[2] == 0;
-		if (allZero && diagnosticReadbackAttempts < 10)
-		{
-			DebugLog::Log(
-				"libplacebo output diagnostic readback: status=not-ready all_zero=1 attempt=%u/10; retrying after GPU flush",
-				diagnosticReadbackAttempts);
-			return;
-		}
-		diagnosticReadbackComplete = true;
-		diagnosticReadbackNonBlack = !allZero;
-		const double divisor =
-			stats.sampledPixels > 0 ? static_cast<double>(stats.sampledPixels) : 1.0;
-		DebugLog::Log(
-			"libplacebo output diagnostic readback: source=authoritative-present-backbuffer owner=%s format=R10G10B10A2 size=%ux%u sampled=%llu step=8 encoding=%s transfer=%s min_rgb=%u/%u/%u max_rgb=%u/%u/%u mean_rgb=%.2f/%.2f/%.2f channels_below_64=%llu channels_above_940=%llu near_black_codes=0:%llu,1-3:%llu,4-15:%llu,16-31:%llu,32-63:%llu,64-79:%llu,80-127:%llu,128+:%llu cache=%s objects=%d signature=%016llX",
-			owner,
-			desc.Width,
-			desc.Height,
-			static_cast<unsigned long long>(stats.sampledPixels),
-			ToString(actualOutput.encoding),
-			LibplaceboOutput::ToString(actualOutput.targetTransfer),
-			stats.minimum[0],
-			stats.minimum[1],
-			stats.minimum[2],
-			stats.maximum[0],
-			stats.maximum[1],
-			stats.maximum[2],
-			stats.sum[0] / divisor,
-			stats.sum[1] / divisor,
-			stats.sum[2] / divisor,
-			static_cast<unsigned long long>(stats.channelsBelowStudioBlack),
-			static_cast<unsigned long long>(stats.channelsAboveStudioWhite),
-			static_cast<unsigned long long>(stats.nearBlackBuckets[0]),
-			static_cast<unsigned long long>(stats.nearBlackBuckets[1]),
-			static_cast<unsigned long long>(stats.nearBlackBuckets[2]),
-			static_cast<unsigned long long>(stats.nearBlackBuckets[3]),
-			static_cast<unsigned long long>(stats.nearBlackBuckets[4]),
-			static_cast<unsigned long long>(stats.nearBlackBuckets[5]),
-			static_cast<unsigned long long>(stats.nearBlackBuckets[6]),
-			static_cast<unsigned long long>(stats.nearBlackBuckets[7]),
-			shaderCacheEnabled ? "enabled" : "disabled",
-			cache ? pl_cache_objects(cache) : 0,
-			static_cast<unsigned long long>(cache ? pl_cache_signature(cache) : 0));
-	}
-
-	void CaptureRenderedOutput(ID3D11Texture2D* authoritativeBackbuffer,
+	// The only operations on the presentation thread are selecting the exact
+	// pre-Present texture, snapshotting scalar state and issuing the GPU copy.
+	// No swap-chain buffer, renderer pointer or Dolby metadata escapes this call.
+	void QueueOutputReadback(ID3D11Texture2D* authoritativeBackbuffer,
 		const char* owner, uint64_t frameGeneration, uint64_t sourceSequence,
 		const struct pl_frame& sourceImage,
-		const DolbyVisionLuminanceStatus& captureDvLuminance)
+		const DolbyVisionLuminanceStatus& captureDvLuminance,
+		EOTF sourceEotf, ColorSpace sourceColorspace) noexcept
 	{
-		std::vector<uint32_t> pixels;
-		D3D11_TEXTURE2D_DESC desc{};
-		std::string error;
-		if (!ReadR10Texture(authoritativeBackbuffer, pixels, desc, error))
+		const bool manual = renderedOutputCapture.Queued();
+		if (!manual)
 		{
-			DebugLog::Log(
-				"Rendered-output capture failed: stage=readback owner=%s source=%llu reason=%s",
-				owner, static_cast<unsigned long long>(sourceSequence), error.c_str());
-			return;
-		}
-		const LibplaceboOutput::PackedR10Stats stats =
-			LibplaceboOutput::AnalyzePackedR10(
-				pixels.data(), desc.Width, desc.Width, desc.Height, 1);
-		const std::wstring directory = ScreenshotDirectory();
-		const std::wstring stem = CaptureTimestampStem(sourceSequence);
-		uint64_t contentSignature = 1469598103934665603ull;
-		for (const uint32_t pixel : pixels)
-		{
-			for (unsigned int byte = 0; byte < sizeof(pixel); ++byte)
+			if (!outputDiagnostics || diagnosticReadbackComplete ||
+				diagnosticReadbackAttempts >= 10 || !diagnosticReadback.Idle()) return;
+			if (diagnosticReadbackFramesRemaining)
 			{
-				contentSignature ^= static_cast<uint8_t>(pixel >> (byte * 8));
-				contentSignature *= 1099511628211ull;
+				--diagnosticReadbackFramesRemaining;
+				return;
 			}
+			if (!diagnosticReadback.Request()) return;
+			++diagnosticReadbackAttempts;
 		}
-		const std::string rawSha256 = Sha256Hex(pixels.data(),
-			pixels.size() * sizeof(uint32_t));
-		const std::wstring pngPath = directory + L"\\" + stem + L".png";
-		const std::wstring jsonPath = directory + L"\\" + stem + L".json";
+		auto& readback = manual ? renderedOutputCapture : diagnosticReadback;
+		try
+		{
+			CComPtr<ID3D11Texture2D> buffer = authoritativeBackbuffer;
+			if (!buffer && !vpOwnedSwapchain && swapchain)
+			{
+				CComPtr<IDXGISwapChain> native;
+				native.Attach(pl_d3d11_swapchain_unwrap(swapchain));
+				if (native) native->GetBuffer(0, IID_PPV_ARGS(&buffer));
+			}
+			if (!buffer)
+			{
+				readback.Reject("authoritative backbuffer unavailable");
+				return;
+			}
+			D3D11_TEXTURE2D_DESC desc{};
+			buffer->GetDesc(&desc);
+			if (desc.Format != DXGI_FORMAT_R10G10B10A2_UNORM)
+			{
+				readback.Reject("authoritative backbuffer is not R10G10B10A2_UNORM");
+				return;
+			}
+
+			if (!manual)
+			{
+				// A changed profile can discard its mailbox without a writer
+				// publishing previous settings into the new diagnostic.
+				auto result = std::make_shared<std::atomic<int>>(0);
+				diagnosticResult = result;
+				readback.Issue(renderTimingContext, buffer, sourceSequence,
+					[result, owner, desc, attempt = diagnosticReadbackAttempts,
+					 encoding = actualOutput.encoding, transfer = actualOutput.targetTransfer,
+					 enabled = shaderCacheEnabled, objects = cache ? pl_cache_objects(cache) : 0,
+					 signature = cache ? pl_cache_signature(cache) : 0](std::vector<uint32_t>&& pixels)
+				{
+					using namespace LibplaceboOutput;
+					const PackedR10Stats stats = AnalyzePackedR10(
+						pixels.data(), desc.Width,
+						desc.Width,
+						desc.Height,
+						8);
+					const bool allZero = stats.sampledPixels > 0 &&
+						stats.maximum[0] == 0 && stats.maximum[1] == 0 &&
+						stats.maximum[2] == 0;
+					if (allZero && attempt < 10)
+					{
+						DebugLog::Log(
+							"libplacebo output diagnostic readback: status=not-ready all_zero=1 attempt=%u/10; retrying on a later output",
+							attempt);
+						return;
+					}
+					result->store(allZero ? -1 : 1, std::memory_order_release);
+					const double divisor =
+						stats.sampledPixels > 0 ? static_cast<double>(stats.sampledPixels) : 1.0;
+					DebugLog::Log(
+						"libplacebo output diagnostic readback: source=authoritative-present-backbuffer owner=%s format=R10G10B10A2 size=%ux%u sampled=%llu step=8 encoding=%s transfer=%s min_rgb=%u/%u/%u max_rgb=%u/%u/%u mean_rgb=%.2f/%.2f/%.2f channels_below_64=%llu channels_above_940=%llu near_black_codes=0:%llu,1-3:%llu,4-15:%llu,16-31:%llu,32-63:%llu,64-79:%llu,80-127:%llu,128+:%llu cache=%s objects=%d signature=%016llX",
+						owner,
+						desc.Width,
+						desc.Height,
+						static_cast<unsigned long long>(stats.sampledPixels),
+						ToString(encoding),
+						LibplaceboOutput::ToString(transfer),
+						stats.minimum[0],
+						stats.minimum[1],
+						stats.minimum[2],
+						stats.maximum[0],
+						stats.maximum[1],
+						stats.maximum[2],
+						stats.sum[0] / divisor,
+						stats.sum[1] / divisor,
+						stats.sum[2] / divisor,
+						static_cast<unsigned long long>(stats.channelsBelowStudioBlack),
+						static_cast<unsigned long long>(stats.channelsAboveStudioWhite),
+						static_cast<unsigned long long>(stats.nearBlackBuckets[0]),
+						static_cast<unsigned long long>(stats.nearBlackBuckets[1]),
+						static_cast<unsigned long long>(stats.nearBlackBuckets[2]),
+						static_cast<unsigned long long>(stats.nearBlackBuckets[3]),
+						static_cast<unsigned long long>(stats.nearBlackBuckets[4]),
+						static_cast<unsigned long long>(stats.nearBlackBuckets[5]),
+						static_cast<unsigned long long>(stats.nearBlackBuckets[6]),
+						static_cast<unsigned long long>(stats.nearBlackBuckets[7]),
+						enabled ? "enabled" : "disabled",
+						objects,
+						static_cast<unsigned long long>(signature));
+				});
+				return;
+			}
+
+			const auto captureStarted = SteadyClock::now();
+			const auto stem = CaptureTimestampStem(sourceSequence);
+			auto snapshot = RenderedOutputMetadata(desc, stem, owner, frameGeneration,
+				sourceSequence, sourceImage, captureDvLuminance, sourceEotf, sourceColorspace);
+			readback.Issue(renderTimingContext, buffer, sourceSequence,
+				[desc, stem, snapshot = std::move(snapshot), sourceSequence, captureStarted]
+				(std::vector<uint32_t>&& pixels)
+			{
+				WriteRenderedOutput(desc, stem, snapshot, sourceSequence, captureStarted, pixels);
+			});
+		}
+		catch (...)
+		{
+			readback.Reject("could not stage capture metadata");
+		}
+	}
+
+	void PollOutputReadback() noexcept
+	{
+		renderedOutputCapture.Poll(renderTimingContext);
+		diagnosticReadback.Poll(renderTimingContext);
+		if (diagnosticResult && diagnosticReadback.Idle())
+		{
+			const int measured = diagnosticResult->load(std::memory_order_acquire);
+			diagnosticResult.reset();
+			diagnosticReadbackComplete = measured != 0;
+			diagnosticReadbackNonBlack = measured > 0;
+		}
+	}
+
+	std::string RenderedOutputMetadata(const D3D11_TEXTURE2D_DESC& desc,
+		const std::wstring& stem, const char* owner, uint64_t frameGeneration,
+		uint64_t sourceSequence, const struct pl_frame& sourceImage,
+		const DolbyVisionLuminanceStatus& captureDvLuminance,
+		EOTF sourceEotf, ColorSpace sourceColorspace)
+	{
 		// The caller supplies this frame's DM status, not the mutable UI
 		// snapshot which can reset concurrently on a source transition. The
 		// HDMI image is already composed; 12-bit ingress does not prove FEL.
@@ -7562,6 +7537,9 @@ struct LibplaceboVideoRenderer::Impl
 			<< "{\n  \"schema\": \"vp-rendered-output-capture-v1\",\n"
 			<< "  \"capture_id\": \"" << JsonEscape(WideToUtf8(stem)) << "\",\n"
 			<< "  \"source_sequence\": " << sourceSequence << ",\n"
+			<< "  \"source_metadata_scope\": \"incoming\",\n"
+			<< "  \"selected_sequence\": " << (temporalRenderer.Active() ?
+				temporalRenderer.SelectedPacketSequence() : sourceSequence) << ",\n"
 			<< "  \"renderer_generation\": " << frameGeneration << ",\n"
 			<< "  \"presenter_owner\": \"" << JsonEscape(owner) << "\",\n"
 			<< "  \"swapchain_generation\": " << vpOwnedSwapchainGeneration << ",\n"
@@ -7572,10 +7550,6 @@ struct LibplaceboVideoRenderer::Impl
 			<< "  \"png_mapping\": \"R10 code c stored as 16-bit (c<<6)|(c>>4); recover with value>>6\",\n"
 			<< "  \"width\": " << desc.Width << ",\n"
 			<< "  \"height\": " << desc.Height << ",\n"
-			<< "  \"content_signature_fnv1a64\": \"" << std::hex <<
-				std::setw(16) << std::setfill('0') << contentSignature << std::dec <<
-				"\",\n"
-			<< "  \"raw_r10_sha256\": \"" << rawSha256 << "\",\n"
 			<< "  \"ingress\": \"" << JsonEscape(ingressStatus) << "\",\n"
 			<< "  \"sdr_adjust_gamma_requested\": \"" <<
 				LibplaceboOutput::ToString(lastSdrGammaDecision.requested) << "\",\n"
@@ -7623,9 +7597,9 @@ struct LibplaceboVideoRenderer::Impl
 			<< "  \"source_primaries\": \"" << JsonEscape(
 				pl_color_primaries_name(sourceImage.color.primaries)) << "\",\n"
 			<< "  \"source_eotf\": \"" << JsonEscape(
-				CStringA(ToString(lastRenderedEotf)).GetString()) << "\",\n"
+				CStringA(ToString(sourceEotf)).GetString()) << "\",\n"
 			<< "  \"source_colorspace\": \"" << JsonEscape(
-				CStringA(ToString(lastRenderedColorspace)).GetString()) << "\",\n"
+				CStringA(ToString(sourceColorspace)).GetString()) << "\",\n"
 			<< "  \"requested_presentation\": \"" <<
 				JsonEscape(activeSettings.outputPresentation) << "\",\n"
 			<< "  \"requested_range\": \"" <<
@@ -7659,7 +7633,39 @@ struct LibplaceboVideoRenderer::Impl
 			<< "  \"tone_mapping\": \"" <<
 				JsonEscape(activeSettings.toneMapping) << "\",\n"
 			<< "  \"gamut_mapping\": \"" <<
-				JsonEscape(activeSettings.gamutMapping) << "\",\n"
+				JsonEscape(activeSettings.gamutMapping) << "\",\n";
+		return metadata.str();
+	}
+
+	static void WriteRenderedOutput(const D3D11_TEXTURE2D_DESC& desc,
+		const std::wstring& stem, const std::string& snapshot, uint64_t sourceSequence,
+		SteadyClock::time_point captureStarted, const std::vector<uint32_t>& pixels)
+	{
+		const UINT width = desc.Width, height = desc.Height;
+		const LibplaceboOutput::PackedR10Stats stats =
+			LibplaceboOutput::AnalyzePackedR10(
+				pixels.data(), desc.Width, desc.Width, desc.Height, 1);
+		const std::wstring directory = ScreenshotDirectory();
+		uint64_t contentSignature = 1469598103934665603ull;
+		for (const uint32_t pixel : pixels)
+		{
+			for (unsigned int byte = 0; byte < sizeof(pixel); ++byte)
+			{
+				contentSignature ^= static_cast<uint8_t>(pixel >> (byte * 8));
+				contentSignature *= 1099511628211ull;
+			}
+		}
+		const std::string rawSha256 = Sha256Hex(pixels.data(),
+			pixels.size() * sizeof(uint32_t));
+		const std::wstring pngPath = directory + L"\\" + stem + L".png";
+		const std::wstring jsonPath = directory + L"\\" + stem + L".json";
+		std::ostringstream metadata;
+		metadata.imbue(std::locale::classic());
+		metadata << snapshot
+			<< "  \"content_signature_fnv1a64\": \"" << std::hex <<
+				std::setw(16) << std::setfill('0') << contentSignature << std::dec <<
+				"\",\n"
+			<< "  \"raw_r10_sha256\": \"" << rawSha256 << "\",\n"
 			<< "  \"min_rgb_code\": [" << stats.minimum[0] << ", " <<
 				stats.minimum[1] << ", " << stats.minimum[2] << "],\n"
 			<< "  \"max_rgb_code\": [" << stats.maximum[0] << ", " <<
@@ -7677,48 +7683,43 @@ struct LibplaceboVideoRenderer::Impl
 				stats.nearBlackBuckets[5] << ", \"80-127\": " <<
 				stats.nearBlackBuckets[6] << ", \"128+\": " <<
 				stats.nearBlackBuckets[7] << "}\n}\n";
-		const SteadyClock::time_point captureStarted = SteadyClock::now();
-		captureWorkers.emplace_back([
-			pixels = std::move(pixels), width = desc.Width, height = desc.Height,
-			pngPath, jsonPath, directory, json = metadata.str(), sourceSequence,
-			captureStarted]()
+		const std::string json = metadata.str();
+		if (!CreateDirectoryW(directory.c_str(), nullptr) &&
+			GetLastError() != ERROR_ALREADY_EXISTS)
 		{
-			if (!CreateDirectoryW(directory.c_str(), nullptr) &&
-				GetLastError() != ERROR_ALREADY_EXISTS)
-			{
-				DebugLog::Log(
-					"Rendered-output capture failed: stage=create-directory source=%llu error=%lu",
-					static_cast<unsigned long long>(sourceSequence),
-					static_cast<unsigned long>(GetLastError()));
-				return;
-			}
-			std::string writeError;
-			if (!WriteR10Png16(pngPath, pixels, width, height, writeError))
-			{
-				DebugLog::Log(
-					"Rendered-output capture failed: stage=png source=%llu reason=%s path=%ls",
-					static_cast<unsigned long long>(sourceSequence),
-					writeError.c_str(), pngPath.c_str());
-				return;
-			}
-			std::ofstream sidecar(jsonPath, std::ios::binary | std::ios::trunc);
-			if (!sidecar || !sidecar.write(json.data(),
-				static_cast<std::streamsize>(json.size())))
-			{
-				DebugLog::Log(
-					"Rendered-output capture failed: stage=json source=%llu path=%ls",
-					static_cast<unsigned long long>(sourceSequence), jsonPath.c_str());
-				return;
-			}
 			DebugLog::Log(
-				"Rendered-output capture complete: source=%llu png=%ls metadata=%ls raw_bytes=%llu elapsed_ms=%.2f",
-				static_cast<unsigned long long>(sourceSequence), pngPath.c_str(),
-				jsonPath.c_str(),
-				static_cast<unsigned long long>(pixels.size() * sizeof(uint32_t)),
-				std::chrono::duration<double, std::milli>(
-					SteadyClock::now() - captureStarted).count());
-		});
+				"Rendered-output capture failed: stage=create-directory source=%llu error=%lu",
+				static_cast<unsigned long long>(sourceSequence),
+				static_cast<unsigned long>(GetLastError()));
+			return;
+		}
+		std::string writeError;
+		if (!WriteR10Png16(pngPath, pixels, width, height, writeError))
+		{
+			DebugLog::Log(
+				"Rendered-output capture failed: stage=png source=%llu reason=%s path=%ls",
+				static_cast<unsigned long long>(sourceSequence),
+				writeError.c_str(), pngPath.c_str());
+			return;
+		}
+		std::ofstream sidecar(jsonPath, std::ios::binary | std::ios::trunc);
+		if (!sidecar || !sidecar.write(json.data(),
+			static_cast<std::streamsize>(json.size())))
+		{
+			DebugLog::Log(
+				"Rendered-output capture failed: stage=json source=%llu path=%ls",
+				static_cast<unsigned long long>(sourceSequence), jsonPath.c_str());
+			return;
+		}
+		DebugLog::Log(
+			"Rendered-output capture complete: source=%llu png=%ls metadata=%ls raw_bytes=%llu elapsed_ms=%.2f",
+			static_cast<unsigned long long>(sourceSequence), pngPath.c_str(),
+			jsonPath.c_str(),
+			static_cast<unsigned long long>(pixels.size() * sizeof(uint32_t)),
+			std::chrono::duration<double, std::milli>(
+				SteadyClock::now() - captureStarted).count());
 	}
+
 
 	void LogResolvedRenderOptions(const char* lifecycle)
 	{
@@ -11358,6 +11359,7 @@ struct LibplaceboVideoRenderer::Impl
 			diagnosticReadbackFramesRemaining = 30;
 			diagnosticReadbackComplete = false;
 			diagnosticReadbackAttempts = 0;
+			diagnosticResult.reset();
 			diagnosticReadbackNonBlack = false;
 		}
 		ConfigureRenderParams(settings, "live profile update", shaderProcessingChanged);
@@ -22458,19 +22460,10 @@ releaseDriftBaseRetention =
 			// DXGI presentation boundary in VP: flush GPU work, release every
 			// backbuffer reference, then Present exactly once.
 			pl_gpu_flush(d3d11->gpu);
-			if (rendered && renderedOutputCaptureRequested.exchange(false,
-				std::memory_order_acq_rel))
-			{
-				CaptureRenderedOutput(vpOwnedBackbuffer, "VP-owned-DXGI",
-					frameGeneration, sourceSequence, image, frameDvLuminance);
-			}
-			if (outputDiagnostics && rendered && !diagnosticReadbackComplete)
-			{
-				if (diagnosticReadbackFramesRemaining == 0)
-					LogOutputReadback(vpOwnedBackbuffer, "VP-owned-DXGI");
-				else
-					--diagnosticReadbackFramesRemaining;
-			}
+			if (rendered && (outputDiagnostics || renderedOutputCapture.Queued()))
+				QueueOutputReadback(vpOwnedBackbuffer, "VP-owned-DXGI",
+					frameGeneration, sourceSequence, image, frameDvLuminance,
+					state.eotf, state.colorspace);
 			pl_tex_destroy(d3d11->gpu, &vpOwnedFrameTarget);
 			vpOwnedBackbuffer.Release();
 			if (rendered)
@@ -22493,19 +22486,10 @@ releaseDriftBaseRetention =
 		}
 		else
 		{
-			if (rendered && renderedOutputCaptureRequested.exchange(false,
-				std::memory_order_acq_rel))
-			{
-				CaptureRenderedOutput(nullptr, "libplacebo-owned",
-					frameGeneration, sourceSequence, image, frameDvLuminance);
-			}
-			if (outputDiagnostics && rendered && !diagnosticReadbackComplete)
-			{
-				if (diagnosticReadbackFramesRemaining == 0)
-					LogOutputReadback(nullptr, "libplacebo-owned");
-				else
-					--diagnosticReadbackFramesRemaining;
-			}
+			if (rendered && (outputDiagnostics || renderedOutputCapture.Queued()))
+				QueueOutputReadback(nullptr, "libplacebo-owned",
+					frameGeneration, sourceSequence, image, frameDvLuminance,
+					state.eotf, state.colorspace);
             if (!rendered)
             {
                 // The pinned API requires consuming every acquired frame. Clear
@@ -26732,11 +26716,9 @@ bool LibplaceboVideoRenderer::RequestRenderedOutputCapture(CString& status)
 		status = TEXT("Rendered-output capture requires an active VP Renderer");
 		return false;
 	}
-	bool expected = false;
-	if (!m_impl->renderedOutputCaptureRequested.compare_exchange_strong(
-		expected, true, std::memory_order_acq_rel))
+	if (!m_impl->renderedOutputCapture.Request())
 	{
-		status = TEXT("A rendered-output capture is already queued");
+		status = TEXT("A rendered-output capture is already queued or in progress");
 		return false;
 	}
 	status = TEXT("Rendered-output capture queued (screenshots folder)");
@@ -31132,6 +31114,7 @@ void LibplaceboVideoRenderer::RenderLoop()
                     if (m_impl->renderLoadSubmissionSerial>beforeSubmission) {
                         actuallySubmitted=true;
                         m_impl->statsOverlayStage.AfterPresent(m_impl->statsOverlayFrames);
+                        m_impl->PollOutputReadback();
                     }
                     if (m_impl->motionPeakAvailable) {
                         // Submit first, then use the gap before the next output.
