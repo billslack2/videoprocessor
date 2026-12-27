@@ -67,6 +67,7 @@
 #include <vprenderer/AlphaRecoveryHistory.h>
 #include <vprenderer/VpGeometryWarmup.h>
 #include <vprenderer/FilmFiCadence.h>
+#include <vprenderer/VpShaderCache.h>
 #include "DxgiFlipQueue.h"
 #include <vprenderer/LibplaceboDisplayLut.h>
 #include <vprenderer/LibplaceboCalibrationLutPolicy.h>
@@ -714,8 +715,6 @@ namespace
 		"vprenderer-beta\\VideoProcessorShaderCache.bin";
 	constexpr const char* SHADER_CACHE_CLEAR_RELATIVE_PATH =
 		"vprenderer-beta\\VideoProcessorShaderCache.clear";
-	constexpr size_t MAX_SHADER_CACHE_FILE_SIZE =
-		256u * 1024u * 1024u;
 	std::mutex g_runtimeDisplayRuleMutex;
 	std::string g_runtimeManualDisplayRule;
 
@@ -778,6 +777,29 @@ namespace
 			throw std::runtime_error("libplacebo runtime is missing a required data export");
 		return *value;
 	}
+
+    // API 388 calls get only on a cache miss. A store can also be a
+    // reinsertion after a hit. Record only misses that also failed the
+    // startup lookup. Never do I/O or enable shader-source logging here.
+    struct DrawCacheMisses {
+        static thread_local DrawCacheMisses* active;
+        DrawCacheMisses* previous=active;
+        unsigned count=0;
+        std::array<uint64_t,4> keys{};
+        DrawCacheMisses() { active=this; }
+        void Finish() { if (active==this) active=previous; }
+        ~DrawCacheMisses() { Finish(); }
+        static pl_cache_obj Observe(void* priv,uint64_t key) {
+            const auto obj=static_cast<const VpShaderCache::StartupObjects*>(priv)->Lookup(key);
+            if (obj.size) return obj;
+            if (auto* draw=active) {
+                if (draw->count<draw->keys.size()) draw->keys[draw->count]=key;
+                ++draw->count;
+            }
+            return {}; // Leave the ordinary cache miss path unchanged.
+        }
+    };
+    thread_local DrawCacheMisses* DrawCacheMisses::active=nullptr;
 
     // Synchronous libplacebo diagnostics scoped to the calling render thread.
     // Do not forward debug shader source, or change the normal logging level.
@@ -4959,6 +4981,7 @@ struct LibplaceboVideoRenderer::Impl
 	pl_log log = nullptr;
 	enum pl_log_level activeLogLevel = PL_LOG_WARN;
 	pl_d3d11 d3d11 = nullptr;
+    VpShaderCache::StartupObjects startupObjects;
 	pl_cache cache = nullptr;
 	pl_swapchain swapchain = nullptr;
     DxgiFlipQueue flipQueue;
@@ -6938,6 +6961,11 @@ struct LibplaceboVideoRenderer::Impl
 			SaveShaderCache();
 			pl_d3d11_destroy(&d3d11);
 			pl_cache_destroy(&cache);
+            if (startupObjects.Size()) {
+                DebugLog::Log("VP startup cache retired: objects=%zu recovered=%u",
+                    startupObjects.Size(),startupObjects.Reuses());
+                startupObjects.Clear();
+            }
 			pl_log_destroy(&log);
 			outputResourcesRetired = true;
 			DebugLog::Log(
@@ -7237,7 +7265,7 @@ struct LibplaceboVideoRenderer::Impl
 
 		const std::streamoff length = input.tellg();
 		if (length <= 0 ||
-			static_cast<uint64_t>(length) > MAX_SHADER_CACHE_FILE_SIZE)
+			static_cast<uint64_t>(length) > VpShaderCache::MaxFile)
 		{
 			DebugLog::Log(
 				"libplacebo persistent shader cache ignored: invalid size %lld bytes",
@@ -7245,18 +7273,8 @@ struct LibplaceboVideoRenderer::Impl
 			return;
 		}
 
-		std::vector<uint8_t> data(static_cast<size_t>(length));
 		input.seekg(0, std::ios::beg);
-		if (!input.read(
-				reinterpret_cast<char*>(data.data()),
-				static_cast<std::streamsize>(data.size())))
-		{
-			DebugLog::Log(
-				"libplacebo persistent shader cache ignored: read failed");
-			return;
-		}
-
-		const int loaded = pl_cache_load(cache, data.data(), data.size());
+		const int loaded = VpShaderCache::Load(cache, input, static_cast<size_t>(length));
 		if (loaded < 0)
 		{
 			DebugLog::Log(
@@ -7268,7 +7286,7 @@ struct LibplaceboVideoRenderer::Impl
 		DebugLog::Log(
 			"libplacebo persistent shader cache loaded: %d objects, %zu bytes",
 			loaded,
-			data.size());
+			static_cast<size_t>(length));
 	}
 
 	void SaveShaderCache()
@@ -7291,39 +7309,15 @@ struct LibplaceboVideoRenderer::Impl
 			!cache || shaderCachePath.empty() || pl_cache_objects(cache) <= 0)
 			return;
 
-		const size_t required = pl_cache_save(cache, nullptr, 0);
-		if (required == 0 || required > MAX_SHADER_CACHE_FILE_SIZE)
-		{
-			DebugLog::Log(
-				"libplacebo persistent shader cache not saved: invalid size %zu bytes",
-				required);
-			return;
-		}
-
-		std::vector<uint8_t> data(required);
-		const size_t written =
-			pl_cache_save(cache, data.data(), data.size());
-		if (written != required)
-		{
-			DebugLog::Log(
-				"libplacebo persistent shader cache not saved: serialization failed");
-			return;
-		}
-
 		const std::string temporaryPath = shaderCachePath + ".tmp";
+		std::ofstream output(temporaryPath, std::ios::binary | std::ios::trunc);
+		const size_t written = output ? VpShaderCache::Save(cache, output) : 0;
+		output.close();
+		if (!written || !output)
 		{
-			std::ofstream output(
-				temporaryPath,
-				std::ios::binary | std::ios::trunc);
-			if (!output.is_open() ||
-				!output.write(
-					reinterpret_cast<const char*>(data.data()),
-					static_cast<std::streamsize>(data.size())))
-			{
-				DebugLog::Log(
-					"libplacebo persistent shader cache not saved: write failed");
-				return;
-			}
+			DeleteFileA(temporaryPath.c_str());
+			DebugLog::Log("libplacebo persistent shader cache not saved: serialization or write failed");
+			return;
 		}
 
 		if (!MoveFileExA(
@@ -7341,7 +7335,7 @@ struct LibplaceboVideoRenderer::Impl
 		DebugLog::Log(
 			"libplacebo persistent shader cache saved: %d objects, %zu bytes",
 			pl_cache_objects(cache),
-			data.size());
+			written);
 	}
 
 	void LogFormatterInputDiagnostics(
@@ -10045,11 +10039,15 @@ struct LibplaceboVideoRenderer::Impl
                     int(dst.color.primaries),int(dst.color.transfer),dst.color.hdr.min_luma,dst.color.hdr.max_luma,
                     int(targetPrimaries),int(dst.repr.bits.color_depth),renderParams.peak_detect_params->smoothing_period);
             char count[3]{};
-            // The mixer and FilmFI use different render paths. Prepare the
-            // eligible HDR path on private devices before admitting capture.
+            // Shared pl_cache_get removes a hit until D3D reinserts it.
+            // Run overlapping FilmFI cases on one startup renderer when we
+            // can cover the whole HDR transition set there. Preserve the
+            // private jobs for other outputs and explicit worker controls.
             const bool warmFilm=filmFi && !control && src.color.transfer==PL_COLOR_TRC_PQ;
-            int workers=(mixer || warmFilm) ? 2 : 0;
-            if (workers && GetEnvironmentVariableA("VP_SM_WARM_WORKERS",count,3)==1 &&
+            const bool transitions=!control && !mixer && !state.displayMode->IsInterlaced() &&
+                VpGeometryWarmup::SupportsHdrTransitions(src,dst,renderParams);
+            int workers=(mixer || (warmFilm && !transitions)) ? 2 : 0;
+            if ((mixer || warmFilm) && GetEnvironmentVariableA("VP_SM_WARM_WORKERS",count,3)==1 &&
                 (count[0]=='0'||count[0]=='1'||count[0]=='2'||count[0]=='4'))
                 workers=count[0]-'0';
             ProgramSample sample(log);
@@ -10063,9 +10061,11 @@ struct LibplaceboVideoRenderer::Impl
                             name,sample.stores,sample.lastKey,sample.lastBytes,int(sample.sawFadeKey));
                     sample.translations=sample.hits=sample.stores=0;sample.compileMs=0;sample.sawFadeKey=false;
                 },workers ? nullptr : mixer,mixer ? sourceHz/outputHz : 0.,aspect,MotionShaderTrace(),0,
-                filmFi && !control && !workers ? &TemporalRenderer::WarmFilmFi : nullptr);
+                filmFi && !control && !workers ? &TemporalRenderer::WarmFilmFi : nullptr,
+                transitions && !workers);
             sample.Finish();
             if (warmed && workers) {
+                startupObjects.Include(cache);
                 CComPtr<IDXGIDevice> dxgi;
                 CComPtr<IDXGIAdapter> adapter;
                 DXGI_ADAPTER_DESC description{};
@@ -10240,18 +10240,22 @@ struct LibplaceboVideoRenderer::Impl
 		struct pl_cache_params cacheParams =
 			LibplaceboExportedData<pl_cache_params>("pl_cache_default_params");
 		cacheParams.log = log;
-		cacheParams.max_object_size = 64u * 1024u * 1024u;
-		cacheParams.max_total_size = 256u * 1024u * 1024u;
+		VpShaderCache::Configure(cacheParams);
 		if (MotionShaderTrace()) cacheParams.set=ProgramSample::OnStore;
+        startupObjects.Clear();
+        if (shaderCacheEnabled) {
+            cacheParams.get=DrawCacheMisses::Observe;
+            cacheParams.priv=&startupObjects;
+        }
         cache = pl_cache_create(&cacheParams);
 		if (shaderCacheEnabled)
 		{
 			LoadShaderCache();
 			pl_gpu_set_cache(d3d11->gpu, cache);
 			DebugLog::Log(
-				"libplacebo GPU shader cache enabled: memory limit=%u MiB object limit=%u MiB path=%s",
-				256u,
-				64u,
+				"libplacebo GPU shader cache enabled: memory limit=%zu MiB object limit=%zu MiB path=%s",
+				cacheParams.max_total_size / VpShaderCache::MiB,
+				cacheParams.max_object_size / VpShaderCache::MiB,
 				shaderCachePath.c_str());
 		}
 		else
@@ -10471,6 +10475,12 @@ struct LibplaceboVideoRenderer::Impl
 		ConfigureRenderParams(settings, "renderer initialization");
         try { PrepareGeometryPrograms(*state,videoConversionOverride); }
         catch (...) { DebugLog::Log("VP geometry warmup unavailable; continuing normal initialization"); }
+        if (shaderCacheEnabled) {
+            const auto start=SteadyClock::now();
+            startupObjects.Include(cache);
+            DebugLog::Log("VP startup cache snapshot: objects=%zu primary=%d recovered=%u elapsed_ms=%.3f",
+                startupObjects.Size(),pl_cache_objects(cache),startupObjects.Reuses(),VpGeometryWarmup::Ms(start));
+        }
 
 		DebugLog::Log(
 			"libplacebo initialized: D3D11, %s upload, SDR target request=%s %.1f nits",
@@ -11389,6 +11399,7 @@ struct LibplaceboVideoRenderer::Impl
             displayRepeatValid=false;
             displayVsyncClock.Reset();
             PublishSettingsState(pending.settings);
+            pendingProfileIntent.MarkApplied();
             DebugLog::Log("VP motion selector: mode=%s finish_linear=%d viewport=%llu",
                 pending.settings.motion.smoothMotion.c_str(),int(finishMotionOff),renderViewportRequestSerial);
             return;
@@ -11403,6 +11414,7 @@ struct LibplaceboVideoRenderer::Impl
         {
             ApplyViewportSettingsLocked(pending.settings, true);
             renderConfiguredScreenActive = pending.configuredScreenActive;
+            pendingProfileIntent.MarkApplied();
             DebugLog::Log("Alpha picture placement update: detector authority and subtitle evidence preserved; viewport=%llu",
                 static_cast<unsigned long long>(renderViewportRequestSerial));
             return;
@@ -11435,6 +11447,7 @@ struct LibplaceboVideoRenderer::Impl
 			renderViewportRequestSerial = pending.viewportRequestSerial;
 			renderViewportRequestNs = pending.viewportRequestNs;
             PublishSettingsState(activeSettings);
+            pendingProfileIntent.MarkApplied();
 			DebugLog::Log(
 				"libplacebo queued profile and viewport intent applied atomically on render thread: request=%llu",
 				static_cast<unsigned long long>(renderViewportRequestSerial));
@@ -22211,6 +22224,7 @@ releaseDriftBaseRetention =
         if (directHdr) hdrSource={frameGeneration,sourceSequence,convertedPayload,
             convertedPayload->pixels.data(),convertedPayload->pixels.size()};
         auto renderCallTiming=criticalPath.Detail(FrameCriticalPathProbe::DetailStage::RenderInvocation);
+        DrawCacheMisses cacheMisses;
         const auto hookRender = NlsHookRecovery::Render(temporalRenderer.ProcessingRenderer(renderer), d3d11->gpu,
             renderImage, target, baseTarget, renderParams, submittedNls, [&]()
             {
@@ -22258,6 +22272,7 @@ releaseDriftBaseRetention =
                 }
                 return drawn;
             });
+        cacheMisses.Finish();
         renderCallTiming.Complete();
         const int64_t drawEndQpc=PerformanceCounterNow();
         const auto renderInvocationEnd=SteadyClock::now();
@@ -22377,6 +22392,16 @@ releaseDriftBaseRetention =
                 invokeCpuMs,std::chrono::duration<double,std::milli>(renderCallbacksEnd-renderInvocationEnd).count(),
                 std::chrono::duration<double,std::milli>(renderEnd-renderCallbacksEnd).count(),int(geometryChanged));
 #endif
+        if (cacheMisses.count) {
+            // Objects can include LUTs. Report the whole invocation, not
+            // an inferred compiler time or a claim about physical scanout.
+            DebugLog::Log("VP draw cache miss: generation=%llu source=%llu path=%s geometry=%d objects=%u keys=%016llx,%016llx,%016llx,%016llx invocation_ms=%.3f",
+                static_cast<unsigned long long>(frameGeneration),sourceSequence,
+                temporalRenderer.FilmFiActive() ? "filmfi" : temporalRenderer.Mixing() ? "mix" :
+                temporalRenderer.Active() ? "fields" : "direct",int(geometryChanged),cacheMisses.count,
+                cacheMisses.keys[0],cacheMisses.keys[1],cacheMisses.keys[2],cacheMisses.keys[3],
+                std::chrono::duration<double,std::milli>(renderInvocationEnd-renderStart).count());
+        }
         if (traceMix) {
             programSample.Finish();
             if (programSample.translations || programSample.stores || renderMs>25. ||
@@ -25521,6 +25546,9 @@ bool LibplaceboVideoRenderer::ApplyApplicationState(
 	std::string currentDisplayRule;
 	std::string currentEffectiveFingerprint;
 	std::string currentRestartFingerprint;
+	// Capture this before reading the published settings. The render thread
+	// may be applying a profile that has already left the mailbox.
+	const bool profileCommitted = m_impl && m_impl->pendingProfileIntent.IsCommitted();
 	if (m_impl)
 	{
 		m_impl->GetPublishedSettingsState(
@@ -25603,7 +25631,17 @@ bool LibplaceboVideoRenderer::ApplyApplicationState(
 				"output panel",
 			candidateSettings.verticalAlignment.c_str());
 	}
-	if (!rendererRestartRequired && m_impl)
+	// A change to the hdr_metadata source variable can publish another
+	// application snapshot without changing a single render setting. Do
+	// not advance the viewport serial or restart FilmFI in that case.
+	// OnVideoState still receives the actual block and reevaluates rules.
+	const bool reuseViewport = profileCommitted && !anyRendererSettingChanged &&
+		next == m_manualUnifiedProfiles && !currentEffectiveFingerprint.empty();
+	if (!rendererRestartRequired && m_impl && reuseViewport)
+		DebugLog::Log("VP application snapshot reused viewport: generation=%llu request=%llu",
+			static_cast<unsigned long long>(snapshot.generation),
+			static_cast<unsigned long long>(m_viewportRequestSerial.load()));
+	if (!rendererRestartRequired && m_impl && !reuseViewport)
 	{
         if (!m_impl->CanPreservePictureForPresentationUpdate(candidateSettings,
             m_viewportRequestSerial.load(std::memory_order_acquire)))

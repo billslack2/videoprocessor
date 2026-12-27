@@ -37,12 +37,28 @@ public:
 		return m_pending != nullptr;
 	}
 
+	// A consumed update can still be replacing the published settings.
+	// The single render consumer acknowledges it after publication. A new
+	// queued intent must still supersede an identical-looking snapshot.
+	bool IsCommitted() const
+	{
+		std::lock_guard<std::mutex> guard(m_mutex);
+		return !m_pending && !m_applying;
+	}
+
+	void MarkApplied()
+	{
+		std::lock_guard<std::mutex> guard(m_mutex);
+		m_applying = false;
+	}
+
 	bool Consume(Intent& intent)
 	{
 		std::unique_ptr<Intent> pending;
 		{
 			std::lock_guard<std::mutex> guard(m_mutex);
 			pending.swap(m_pending);
+			if (pending) m_applying = true;
 		}
 		if (!pending)
 			return false;
@@ -53,4 +69,5 @@ public:
 private:
 	mutable std::mutex m_mutex;
 	std::unique_ptr<Intent> m_pending;
+	bool m_applying = false;
 };

@@ -696,7 +696,8 @@ HRESULT STDMETHODCALLTYPE BlackMagicDeckLinkCaptureDevice::VideoInputFrameArrive
 		}
 		const timingclocktime_t captureTimingClockFrameTime = timingClockFrameTime;
 
-        const bool hasInput = (videoFrame->GetFlags() & bmdFrameHasNoInputSource) == 0;
+        const auto frameFlags = videoFrame->GetFlags();
+        const bool hasInput = (frameFlags & bmdFrameHasNoInputSource) == 0;
         DeckLinkCaptureDelivery::Observation delivery;
         CaptureDeliveryStats deliveryStats;
         {
@@ -743,7 +744,7 @@ HRESULT STDMETHODCALLTYPE BlackMagicDeckLinkCaptureDevice::VideoInputFrameArrive
 		timingClockFrameTime += m_frameOffsetTicks;
 
 		// Check if vertical inverted
-		const bool videoInvertedVertical = (videoFrame->GetFlags() & bmdFrameFlagFlipVertical) != 0;
+		const bool videoInvertedVertical = (frameFlags & bmdFrameFlagFlipVertical) != 0;
 		if (videoInvertedVertical != m_videoInvertedVertical)
 		{
 			m_videoInvertedVertical = videoInvertedVertical;
@@ -789,7 +790,12 @@ HRESULT STDMETHODCALLTYPE BlackMagicDeckLinkCaptureDevice::VideoInputFrameArrive
 			videoStateChanged = true;
 		}
 
-		// Metdata
+		// Observe the SDK flag, read failures and validation separately. The
+		// GUI's raw_hdr only describes the pointer after all three checks.
+		const bool hdrFlag = (frameFlags & bmdFrameContainsHDRMetadata) != 0;
+		unsigned failedFields = 0;
+		HRESULT firstFailure = S_OK;
+		const char* firstField = "none";
 		CComQIPtr<IDeckLinkVideoFrameMetadataExtensions> metadataExtensions(videoFrame);
 		if (metadataExtensions)
 		{
@@ -823,8 +829,18 @@ HRESULT STDMETHODCALLTYPE BlackMagicDeckLinkCaptureDevice::VideoInputFrameArrive
 			}
 
 			// HDR meta data - OPTIMIZED: Skip heavy HDR processing for SDR content
-			if (videoFrame->GetFlags() & bmdFrameContainsHDRMetadata)
+			if (hdrFlag)
 			{
+				const auto read = [&](BMDDeckLinkFrameMetadataID field, unsigned bit, const char* name) {
+					const HRESULT hr = metadataExtensions->GetFloat(field, &doubleValue);
+					if (hr == S_OK) return;
+					if (!failedFields) {
+						firstFailure = hr;
+						firstField = name;
+					}
+					failedFields |= 1u << bit;
+					doubleValue = 0.0;
+				};
 				// Was nothing, now is something
 				if (!m_videoHasHdrData)
 				{
@@ -833,48 +849,42 @@ HRESULT STDMETHODCALLTYPE BlackMagicDeckLinkCaptureDevice::VideoInputFrameArrive
 				}
 
 				// Primaries
-				IF_NOT_S_OK(metadataExtensions->GetFloat(bmdDeckLinkFrameMetadataHDRDisplayPrimariesBlueX, &doubleValue))
-					doubleValue = 0.0;
+				read(bmdDeckLinkFrameMetadataHDRDisplayPrimariesBlueX, 0, "blue_x");
 				if (!CieEquals(m_videoHdrData.displayPrimaryBlueX, doubleValue))
 				{
 					m_videoHdrData.displayPrimaryBlueX = doubleValue;
 					videoStateChanged = true;
 				}
 
-				IF_NOT_S_OK(metadataExtensions->GetFloat(bmdDeckLinkFrameMetadataHDRDisplayPrimariesBlueY, &doubleValue))
-					doubleValue = 0.0;
+				read(bmdDeckLinkFrameMetadataHDRDisplayPrimariesBlueY, 1, "blue_y");
 				if (!CieEquals(m_videoHdrData.displayPrimaryBlueY, doubleValue))
 				{
 					m_videoHdrData.displayPrimaryBlueY = doubleValue;
 					videoStateChanged = true;
 				}
 
-				IF_NOT_S_OK(metadataExtensions->GetFloat(bmdDeckLinkFrameMetadataHDRDisplayPrimariesRedX, &doubleValue))
-					doubleValue = 0.0;
+				read(bmdDeckLinkFrameMetadataHDRDisplayPrimariesRedX, 2, "red_x");
 				if (!CieEquals(m_videoHdrData.displayPrimaryRedX, doubleValue))
 				{
 					m_videoHdrData.displayPrimaryRedX = doubleValue;
 					videoStateChanged = true;
 				}
 
-				IF_NOT_S_OK(metadataExtensions->GetFloat(bmdDeckLinkFrameMetadataHDRDisplayPrimariesRedY, &doubleValue))
-					doubleValue = 0.0;
+				read(bmdDeckLinkFrameMetadataHDRDisplayPrimariesRedY, 3, "red_y");
 				if (!CieEquals(m_videoHdrData.displayPrimaryRedY, doubleValue))
 				{
 					m_videoHdrData.displayPrimaryRedY = doubleValue;
 					videoStateChanged = true;
 				}
 
-				IF_NOT_S_OK(metadataExtensions->GetFloat(bmdDeckLinkFrameMetadataHDRDisplayPrimariesGreenX, &doubleValue))
-					doubleValue = 0.0;
+				read(bmdDeckLinkFrameMetadataHDRDisplayPrimariesGreenX, 4, "green_x");
 				if (!CieEquals(m_videoHdrData.displayPrimaryGreenX, doubleValue))
 				{
 					m_videoHdrData.displayPrimaryGreenX = doubleValue;
 					videoStateChanged = true;
 				}
 
-				IF_NOT_S_OK(metadataExtensions->GetFloat(bmdDeckLinkFrameMetadataHDRDisplayPrimariesGreenY, &doubleValue))
-					doubleValue = 0.0;
+				read(bmdDeckLinkFrameMetadataHDRDisplayPrimariesGreenY, 5, "green_y");
 				if (!CieEquals(m_videoHdrData.displayPrimaryGreenY, doubleValue))
 				{
 					m_videoHdrData.displayPrimaryGreenY = doubleValue;
@@ -882,16 +892,14 @@ HRESULT STDMETHODCALLTYPE BlackMagicDeckLinkCaptureDevice::VideoInputFrameArrive
 				}
 
 				// White point
-				IF_NOT_S_OK(metadataExtensions->GetFloat(bmdDeckLinkFrameMetadataHDRWhitePointX, &doubleValue))
-					doubleValue = 0.0;
+				read(bmdDeckLinkFrameMetadataHDRWhitePointX, 6, "white_x");
 				if (!CieEquals(m_videoHdrData.whitePointX, doubleValue))
 				{
 					m_videoHdrData.whitePointX = doubleValue;
 					videoStateChanged = true;
 				}
 
-				IF_NOT_S_OK(metadataExtensions->GetFloat(bmdDeckLinkFrameMetadataHDRWhitePointY, &doubleValue))
-					doubleValue = 0.0;
+				read(bmdDeckLinkFrameMetadataHDRWhitePointY, 7, "white_y");
 				if (!CieEquals(m_videoHdrData.whitePointY, doubleValue))
 				{
 					m_videoHdrData.whitePointY = doubleValue;
@@ -899,16 +907,14 @@ HRESULT STDMETHODCALLTYPE BlackMagicDeckLinkCaptureDevice::VideoInputFrameArrive
 				}
 
 				// Mastering display luminance
-				IF_NOT_S_OK(metadataExtensions->GetFloat(bmdDeckLinkFrameMetadataHDRMaxDisplayMasteringLuminance, &doubleValue))
-					doubleValue = 0.0;
+				read(bmdDeckLinkFrameMetadataHDRMaxDisplayMasteringLuminance, 8, "master_max");
 				if (fabs(m_videoHdrData.masteringDisplayMaxLuminance-doubleValue) > 0.001)
 				{
 					m_videoHdrData.masteringDisplayMaxLuminance = doubleValue;
 					videoStateChanged = true;
 				}
 
-				IF_NOT_S_OK(metadataExtensions->GetFloat(bmdDeckLinkFrameMetadataHDRMinDisplayMasteringLuminance, &doubleValue))
-					doubleValue = 0.0;
+				read(bmdDeckLinkFrameMetadataHDRMinDisplayMasteringLuminance, 9, "master_min");
 				if (fabs(m_videoHdrData.masteringDisplayMinLuminance - doubleValue) > 0.001)
 				{
 					m_videoHdrData.masteringDisplayMinLuminance = doubleValue;
@@ -916,16 +922,14 @@ HRESULT STDMETHODCALLTYPE BlackMagicDeckLinkCaptureDevice::VideoInputFrameArrive
 				}
 
 				// MaxCLL MaxFALL
-				IF_NOT_S_OK(metadataExtensions->GetFloat(bmdDeckLinkFrameMetadataHDRMaximumContentLightLevel, &doubleValue))
-					doubleValue = 0.0;
+				read(bmdDeckLinkFrameMetadataHDRMaximumContentLightLevel, 10, "max_cll");
 				if (m_videoHdrData.maxCll != doubleValue)
 				{
 					m_videoHdrData.maxCll = doubleValue;
 					videoStateChanged = true;
 				}
 
-				IF_NOT_S_OK(metadataExtensions->GetFloat(bmdDeckLinkFrameMetadataHDRMaximumFrameAverageLightLevel, &doubleValue))
-					doubleValue = 0.0;
+				read(bmdDeckLinkFrameMetadataHDRMaximumFrameAverageLightLevel, 11, "max_fall");
 				if (m_videoHdrData.maxFall != doubleValue)
 				{
 					m_videoHdrData.maxFall = doubleValue;
@@ -943,6 +947,30 @@ HRESULT STDMETHODCALLTYPE BlackMagicDeckLinkCaptureDevice::VideoInputFrameArrive
 					// This eliminates ~900 unnecessary COM calls per second for 59.94fps SDR content
 				}
 			}
+		}
+
+		// Emit on transitions only. No additional COM reads or file I/O.
+		const unsigned hdrReadStatus = failedFields | (hdrFlag ? 0x1000u : 0u) |
+			(metadataExtensions ? 0x2000u : 0u);
+		if (videoStateChanged || hdrReadStatus != m_lastHdrReadStatus)
+		{
+			m_lastHdrReadStatus = hdrReadStatus;
+			const bool usable = m_videoHasHdrData && m_videoHdrData.IsValid();
+			const char* status = !metadataExtensions ? "interface-unavailable" :
+				!hdrFlag ? "flag-absent" : !usable ? "validation-rejected" : "accepted";
+			// Never label retained values as measurements on a missing block.
+			const HDRData empty;
+			const HDRData& h = metadataExtensions && hdrFlag ? m_videoHdrData : empty;
+			DebugLog::Log("DeckLink HDR observation: generation=%llu capture_counter=%llu input=%d eotf=%lld "
+				"flag=%d status=%s state_change=%d usable=%d failed_mask=0x%03x first_failed=%s hr=0x%08lx "
+				"r=%.5f,%.5f g=%.5f,%.5f b=%.5f,%.5f white=%.5f,%.5f master=%.5f..%.1f cll=%.1f fall=%.1f",
+				static_cast<unsigned long long>(InputSignalGeneration()),
+				static_cast<unsigned long long>(m_capturedVideoFrameCount.load()), int(hasInput), m_videoEotf,
+				int(hdrFlag), status, int(videoStateChanged), int(usable), failedFields, firstField,
+				static_cast<unsigned long>(firstFailure), h.displayPrimaryRedX, h.displayPrimaryRedY,
+				h.displayPrimaryGreenX, h.displayPrimaryGreenY, h.displayPrimaryBlueX, h.displayPrimaryBlueY,
+				h.whitePointX, h.whitePointY, h.masteringDisplayMinLuminance, h.masteringDisplayMaxLuminance,
+				h.maxCll, h.maxFall);
 		}
 
 		if (videoStateChanged)
@@ -1097,6 +1125,7 @@ void BlackMagicDeckLinkCaptureDevice::ResetVideoState()
 	m_ignoredVideoEotf = BMD_EOTF_INVALID;
 	m_videoColorSpace = BMD_COLOR_SPACE_INVALID;
 	m_videoHasHdrData = false;
+	m_lastHdrReadStatus = 0;
 
 	ZeroMemory(&m_videoHdrData, sizeof(m_videoHdrData));
 }

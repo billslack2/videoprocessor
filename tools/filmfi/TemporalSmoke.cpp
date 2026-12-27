@@ -4,6 +4,7 @@
 #include <afxwin.h>
 #include <vprenderer/TemporalRenderer.h>
 #include <vprenderer/VpGeometryWarmup.h>
+#include <vprenderer/VpShaderCache.h>
 #include <libplacebo/d3d11.h>
 #include <DirectXPackedVector.h>
 #include <atomic>
@@ -92,7 +93,7 @@ struct Fixture {
         require(device && !device->software,"Hardware D3D11 required");
         gpu=device->gpu;
         pl_cache_params cp{};
-        cp.max_total_size=256u*1024u*1024u;
+        VpShaderCache::Configure(cp);
         cache=pl_cache_create(&cp);
         pl_gpu_set_cache(gpu,cache);
         renderer=pl_renderer_create(log,gpu);

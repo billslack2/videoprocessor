@@ -57,3 +57,97 @@ gh release download v0.9.6 --repo FoLLgoTT/FilmFI --pattern FilmFI-0.9.6.zip --d
 ```
 
 The provider test checks a known 4K pan at two strengths and a cut to black. The offscreen temporal test exercises VP's source-rate cache, 24 to 60 timing, caption boundaries, generation reset and HDR peak dispatches at 23.976 to 59.94. It does not include physical HDMI capture, the full player, DXGI scanout or audio. Stage the verified `$build\filmfi` folder beside the player in the isolated test directory. The generated engines belong to the tested GPU/runtime combination.
+
+## Shader cache coverage
+
+The player prepares representative programs before admitting HDMI capture. On
+progressive BT.2020 PQ input with peak detection and an SDR destination, the
+direct and FilmFI paths exercise both container and P3 mastering primaries,
+with and without tone mapping. The input container, target gamut and live HDR
+settings are unchanged. FilmFI uses the FP16 processing pass and separate
+presentation pass. Overlapping FilmFI cases run on one synthetic renderer
+for this input and output combination. The existing Smooth Motion worker plan
+remains independent. Explicit VP_SM_WARM_WORKERS values 1, 2 and 4 still
+exercise the four private FilmFI jobs for comparisons. VP_SM_COLD_CONTROL=1
+bypasses the additional cases.
+
+The dimension uniforms are already dynamic. The remaining expensive changes can
+include a mastering-space matrix in the peak compute pass, a 3D gamut lookup in
+the pixel shader, or a fade that drops the tone curve while retaining gamut
+mapping. A fresh all-black draw can miss that last path. The extra startup cases
+use synthetic scene metadata with a matching black level to reach it reliably.
+All additional work uses synthetic textures and a private renderer. A new
+profile, driver, hook, input format or shader can still incur a first use cost.
+
+The cache grows on demand up to 4 GiB of objects, with a 512 MiB limit per
+object and room for headers and padding up to 5 GiB on disk. Initialization
+and shutdown stream the cache using API 388. No serialization runs during a
+draw. These are retention limits, with no up-front reservation. Initialization
+also keeps an immutable copy of the populated cache for simultaneous readers.
+API 388 temporarily removes primary entries during use. Another device can
+borrow those bytes without allocating or waiting for the first device. The
+snapshot can approximately double actual cache memory. Concurrent first use
+of a key absent at startup can still compile on both devices.
+
+### Reproduce the comparison
+
+Use PowerShell 7 on a hardware D3D11 system and a fresh build directory. The
+shader check needs the pinned compiler and API 388 runtime. It runs without
+the optional interpolation provider. Omit `-ShaderCache` for an empty cache.
+
+```powershell
+$build = 'G:\codex-vp-builds\shader-check'
+New-Item -ItemType Directory -Path $build
+.\tools\filmfi\Test-Temporal.ps1 -BuildRoot $build -ShadersOnly
+```
+
+The test uses the same initial cache for each side and a separate processing
+renderer after warmup. It changes mastering metadata at a fixed upscaled crop,
+then exercises a full-raster fade through consecutive draws. It compares output
+hashes for RGB10 and processed FP16, counts actual translations, and repeats
+startup with the populated cache. The reference is the single-renderer plan
+before private workers were added. The suite also checks that all four private
+FilmFI variants can run after the new plan without additional translations.
+A forced overlap holds every primary entry across a fresh replay. The empty
+cache test covers loss of mastering tags and seeds the test process's random
+blue-noise generator for reproducible output. Draw and GPU drain times exclude
+readback.
+This measures shader coverage. It does not measure HDMI capture, interpolation,
+queue progression, DXGI presentation or audio sync.
+
+### Reuse compatible trial caches
+
+Use trusted, stopped installations from the same machine. The merger loads only
+the checkout's API 388 library. It checks the nine runtime DLLs, verifies each
+input by round trip, rejects conflicting keys, and verifies the union before
+writing a new directory. The manifest records every source and output hash.
+No installed configuration, executable or cache is replaced.
+
+```powershell
+$seed = Join-Path $build 'seed'
+python -I tools\merge_vp_shader_caches.py --output $seed G:\codex\testing\TrialA G:\codex\testing\TrialB
+.\tools\filmfi\Test-Temporal.ps1 -BuildRoot $build -ShadersOnly -ShaderCache "$seed\VideoProcessorShaderCache.bin" -PrepareSeed
+```
+
+The optional -PrepareSeed step adds the tested 4K P210 programs to a copy
+of that seed in a new prepared-* directory under the build root. It reloads
+the file and requires both plans to run again without translation. Keep
+the input manifest, resulting seed and its runtime manifest together. Check the receiver's runtime hashes and
+cache-clear request before using a seed in an isolated test package. A seed is
+local to the tested environment and does not belong in a release archive.
+
+### Diagnose live misses
+
+`VP draw cache miss` reports the incoming source, generation, render path,
+geometry-change flag, total object misses, first four keys and invocation
+duration. This event counts misses after the startup snapshot lookup.
+The snapshot and retirement messages include the number of objects recovered
+from that copy. The callback does no logging or allocation. A miss can be
+a LUT. A cache store can be a hit reinserted after use. Neither counter by
+itself measures compiler time. Use `VP_SM_SHADER_TRACE=1` for translation timing
+on eligible film-to-60 mixing draws. Correlate the source with FilmFI's
+selected and processed IDs, submit gaps and queue recovery. Exclude the first
+five seconds after startup or HDMI resync from settled playback reports.
+
+See [Shader compilation and HDR input review](../../docs/SHADER_COMPILATION_REVIEW.md)
+for the incident evidence, cache behavior and DeckLink diagnostic fields.
