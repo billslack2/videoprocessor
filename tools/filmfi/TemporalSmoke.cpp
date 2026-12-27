@@ -64,7 +64,7 @@ struct Fixture {
     pl_d3d11 device=nullptr;
     pl_gpu gpu=nullptr;
     pl_renderer renderer=nullptr;
-    pl_tex panorama=nullptr,source=nullptr,target=nullptr,sample=nullptr,cue=nullptr;
+    pl_tex panorama=nullptr,source=nullptr,target=nullptr,sample=nullptr,secondSample=nullptr,cue=nullptr;
     pl_frame in{},out{};
     TemporalRenderer t;
     MotionConfig::Settings settings;
@@ -75,7 +75,7 @@ struct Fixture {
     ~Fixture() {
         t.ShutdownFilmFi();
         t.Clear();
-        if(gpu) for(auto p:{&source,&target,&panorama,&sample,&cue}) pl_tex_destroy(gpu,p);
+        if(gpu) for(auto p:{&source,&target,&panorama,&sample,&secondSample,&cue}) pl_tex_destroy(gpu,p);
         pl_renderer_destroy(&renderer);
         pl_d3d11_destroy(&device);
         pl_cache_destroy(&cache);
@@ -129,7 +129,8 @@ struct Fixture {
         target=pl_tex_create(gpu,&p);
         p.w=SampleW;p.h=SampleH;p.host_readable=true;
         sample=pl_tex_create(gpu,&p);
-        require(panorama && source && cue && target && sample,"Texture allocation failed");
+        secondSample=pl_tex_create(gpu,&p);
+        require(panorama && source && cue && target && sample && secondSample,"Texture allocation failed");
         const float white[]={1,1,1,1};
         pl_tex_clear(gpu,cue,white);
         in.num_planes=1;in.planes[0].texture=source;in.planes[0].components=4;
@@ -187,12 +188,12 @@ struct Fixture {
                 "Output no longer belongs to the selected source");
         pl_gpu_flush(gpu);
     }
-    void saveCenter() {
-        pl_tex_blit_params b{};b.src=target;b.dst=sample;b.src_rc={X,Y,0,X+SampleW,Y+SampleH,1};
+    void saveCenter(bool second=false) {
+        pl_tex_blit_params b{};b.src=target;b.dst=second?secondSample:sample;b.src_rc={X,Y,0,X+SampleW,Y+SampleH,1};
         pl_tex_blit(gpu,&b);
     }
-    void read() {
-        pl_tex_transfer_params x{};x.tex=sample;x.ptr=readback.data();
+    void read(bool second=false) {
+        pl_tex_transfer_params x{};x.tex=second?secondSample:sample;x.ptr=readback.data();
         require(pl_tex_download(gpu,&x),"Readback failed");
     }
     void verifyMotion(int tick) {
@@ -345,16 +346,16 @@ struct Fixture {
             require(peakPasses-priorPeaks==inputs,"HDR peak work exceeded source cadence or was skipped");
         } else verifyMotion(sampleTick);
     }
-    // Pan at ten pixels per refresh between the genuine anchor frames A and C.
-    // Offset only the real B by six pixels. A pass-through, a phase shift and a
-    // blend of B with the true midpoint must yield distinguishable images.
+    // Anchors pan at ten pixels per output tick. Offset the real intervening
+    // images by six pixels so each phase, the original and their blend differ.
     static constexpr int SportsPan=10, BOffset=6, SportsWarm=306, SportsMeasure=120;
-    static constexpr int SettledEnd=SportsWarm+SportsMeasure, CaptionTick=SettledEnd+3;
-    static_assert(W+SportsPan*(CaptionTick+Preroll)+BOffset<=Stride);
-    void verifySportsPixels(int tick,int strength,bool caption) {
-        read();
-        const int base=(tick-1)*SportsPan;
-        double err[5]{};int count=0;
+    static constexpr int SettledEnd=SportsWarm+SportsMeasure, Sports20Delay=3;
+    static_assert(W+SportsPan*(SettledEnd+5+Sports20Delay)+BOffset<=Stride);
+    void verifySportsPixels(int tick,int stride,int strength,bool caption) {
+        const int phase=tick%stride;
+        read(phase==2);
+        const int base=(tick-phase)*SportsPan;
+        double err[6]{};int count=0;
         const double amount=strength/100.;
         for(int y=0;y<SampleH;++y)for(int x=0;x<SampleW;++x) {
             const auto* p=&pixels[(Y+y)*Stride+X+x+base];
@@ -363,30 +364,37 @@ struct Fixture {
                 require(actual>.98,"Protected B lost its caption");
                 continue;
             }
-            const double a=XMConvertHalfToFloat(p[0].y), c=XMConvertHalfToFloat(p[2*SportsPan].y);
-            const double mid=XMConvertHalfToFloat(p[SportsPan].y), b=XMConvertHalfToFloat(p[SportsPan+BOffset].y);
-            const double targets[]={b+amount*(mid-b),a,b,c,mid};
-            for(int j=0;j<5;++j)err[j]+=std::abs(actual-targets[j]);
+            const double a=XMConvertHalfToFloat(p[0].y), c=XMConvertHalfToFloat(p[stride*SportsPan].y);
+            const double mid=XMConvertHalfToFloat(p[phase*SportsPan].y);
+            const double b=XMConvertHalfToFloat(p[phase*SportsPan+BOffset].y);
+            const double other=XMConvertHalfToFloat(p[(stride-phase)*SportsPan].y);
+            const double targets[]={b+amount*(mid-b),a,b,c,mid,b+amount*(other-b)};
+            for(int j=0;j<6;++j)err[j]+=std::abs(actual-targets[j]);
             ++count;
         }
         for(double& e:err)e/=count;
-        std::printf("sports_tick=%d influence=%d protected=%d MAE(target,A,B,C,midpoint)=%.5f,%.5f,%.5f,%.5f,%.5f\n",
-            tick,strength,int(caption),err[0],err[1],err[2],err[3],err[4]);
+        std::printf("sports_tick=%d phase=%d/%d influence=%d protected=%d "
+            "MAE(target,A,original,end,generated,other_phase)=%.5f,%.5f,%.5f,%.5f,%.5f,%.5f\n",
+            tick,phase,stride,strength,int(caption),err[0],err[1],err[2],err[3],err[4],err[5]);
         require(err[0]<err[1] && err[0]<err[3],"Sports reproduced an anchor instead of B");
         if(caption)require(err[0]<.004 && err[0]<err[4],"Protected output did not use exact B");
-        else require(err[0]<err[2] && (strength==100 || err[0]<err[4]),"Sports midpoint or B blend incorrect");
+        else require(err[0]<err[2] && (strength==100 || err[0]<err[4]) &&
+                     (stride!=3 || err[0]<err[5]),"Sports phase or original blend incorrect");
     }
-    void runSports(double hz,int strength,int epoch) {
+    void runSports(double hz,int strength,int epoch,int fps=30) {
+        const int stride=60/fps,delay=fps==20?Sports20Delay:Preroll;
+        const int firstCaption=SettledEnd+stride+1,lastCaption=firstCaption+stride-2;
         settings.filmFiSports=true;
+        settings.filmFiSportsFps=fps;
         settings.filmFiStrength=strength;
         in.color=pl_color_space_srgb;
         const auto origin=Clock::now();
         Clock::time_point previous{};
-        int sampleTick=-1,overBudget=0;
+        int sampleTick[3]={-1,-1,-1},phaseHits[3]{},overBudget=0;
         double maxCapture=0,maxDraw=0,maxCombined=0,maxGap=0;
         TemporalRenderer::ProcessingStatistics before{};
-        for(int i=0;i<=CaptionTick+Preroll;++i) {
-            const int tick=i-Preroll;
+        for(int i=0;i<=lastCaption+delay;++i) {
+            const int tick=i-delay;
             const bool settled=tick>=SportsWarm && tick<SettledEnd;
             timer.until(origin+std::chrono::microseconds(int64_t(i*1000000./hz)));
             if(tick==SportsWarm) {
@@ -397,12 +405,12 @@ struct Fixture {
             const auto start=Clock::now();
             const uint64_t seq=i+1;
             t.Begin(settings,hz,hz,false,0,epoch,seq,i/hz,false,true);
-            require(t.FilmFiActive() && std::abs(t.DelayMs()-2000./hz)<1e-6,"Sports bypass or wrong delay");
+            require(t.FilmFiActive() && std::abs(t.DelayMs()-1000.*delay/hz)<1e-6,"Sports bypass or wrong delay");
             if(!i)require(!t.HistoryDepth(),"Sports history crossed a source reset");
             pl_tex_blit_params b{};b.src=panorama;b.dst=source;
-            const int pan=i*SportsPan+(i%2?BOffset:0);
+            const int pan=i*SportsPan+(i%stride?BOffset:0);
             b.src_rc={pan,0,0,pan+W,H,1};pl_tex_blit(gpu,&b);
-            const bool caption=i==CaptionTick;
+            const bool caption=i>=firstCaption && i<=lastCaption;
             if(caption) {
                 b={};b.src=cue;b.dst=source;
                 b.dst_rc={W/2-32,H/2-16,0,W/2+32,H/2+16,1};pl_tex_blit(gpu,&b);
@@ -433,7 +441,8 @@ struct Fixture {
             const auto generated=after.filmFiGenerated-prior.filmFiGenerated;
             const auto fallback=after.filmFiFallback-prior.filmFiFallback;
             const auto original=after.filmFiOriginal-prior.filmFiOriginal;
-            require(original==(tick%2?0:1) && generated+fallback==tick%2 &&
+            const int phase=tick%stride;
+            require(original==(phase?0u:1u) && generated+fallback==(phase?1u:0u) &&
                     after.outputRenders==prior.outputRenders+1,"Sports output parity or accounting error");
             const auto renders=after.sourceRenders-prior.sourceRenders;
             require(renders<=2 && (!settled || renders==1),"Sports exceeded one settled source render per tick");
@@ -444,30 +453,38 @@ struct Fixture {
                 if(ms(end-start)>1000./hz)++overBudget;
                 if(previous!=Clock::time_point{})maxGap=std::max(maxGap,ms(end-previous));
                 previous=end;
-                if(generated && sampleTick<0) { saveCenter();sampleTick=tick; }
+                if(generated && !phaseHits[phase]++) {
+                    saveCenter(phase==2);
+                    sampleTick[phase]=tick;
+                }
             }
             if(tick==SettledEnd-1) {
                 const auto worker=t.TakeFilmFiWorkerWindow();
                 const auto peak=t.TakeFilmFiPeak();
                 const auto& f=after.filmFiReasons;
                 const auto& old=before.filmFiReasons;
-                std::printf("sports_hz=%.6f strength=%d settled_sources=%d processed=%llu outputs=%llu "
+                std::printf("sports_hz=%.6f strength=%d anchor_fps=%d phase1_hits=%d phase2_hits=%d "
+                    "settled_sources=%d processed=%llu outputs=%llu "
                     "original=%llu queued=%llu generated=%llu fallback=%llu pending=%llu policy=%llu "
                     "max_cpu_ms(capture,draw,combined)=%.3f,%.3f,%.3f over_budget=%d max_offscreen_gap_ms=%.3f "
                     "jobs=%u fence_peak_us=%u process_peak_us=%u worker_peak_us=%u draw_peak_ms=%.3f status=%s\n",
-                    hz,strength,SportsMeasure,after.sourceRenders-before.sourceRenders,after.outputRenders-before.outputRenders,
+                    hz,strength,fps,phaseHits[1],phaseHits[2],SportsMeasure,
+                    after.sourceRenders-before.sourceRenders,after.outputRenders-before.outputRenders,
                     after.filmFiOriginal-before.filmFiOriginal,after.filmFiQueued-before.filmFiQueued,
                     after.filmFiGenerated-before.filmFiGenerated,after.filmFiFallback-before.filmFiFallback,
                     f.pending-old.pending,f.policy-old.policy,maxCapture,maxDraw,maxCombined,overBudget,maxGap,
                     worker.jobs,worker.fenceUs,worker.processUs,worker.totalUs,peak.totalMs,t.FilmFiStatus());
-                require(sampleTick>=0 && worker.jobs && f.Total()==after.filmFiFallback,"No Sports generations or unclassified fallback");
-                // Read back only outside the timing window.
-                verifySportsPixels(sampleTick,strength,false);
+                require(worker.jobs && f.Total()==after.filmFiFallback,"No Sports work or unclassified fallback");
+                // Separate samples avoid CPU readback between the two outputs.
+                for(int j=1;j<stride;++j) {
+                    require(sampleTick[j]>=0,"No generated output at a required Sports phase");
+                    verifySportsPixels(sampleTick[j],stride,strength,false);
+                }
             }
-            if(tick==CaptionTick) {
+            if(tick>=firstCaption) {
                 require(fallback && after.filmFiReasons.protectedCue==prior.filmFiReasons.protectedCue+1 &&
                         t.LastSubtitleSequence()==selected,"Sports failed to protect B");
-                saveCenter();verifySportsPixels(tick,0,true);
+                saveCenter(phase==2);verifySportsPixels(tick,stride,0,true);
             }
         }
     }
@@ -514,10 +531,11 @@ struct Fixture {
 int main(int argc,char** argv) {
     try {
         const bool sportsOnly=argc==2 && std::string(argv[1])=="--sports-only";
-        require(argc==1 || sportsOnly,"Usage: TemporalSmoke [--sports-only]");
+        const bool sports20Only=argc==2 && std::string(argv[1])=="--sports20-only";
+        require(argc==1 || sportsOnly || sports20Only,"Usage: TemporalSmoke [--sports-only|--sports20-only]");
         Fixture f;
         f.init();
-        if(!sportsOnly) {
+        if(!sportsOnly && !sports20Only) {
             f.checkStartupPrograms();
             f.run(false);
             f.run(true);
@@ -526,8 +544,12 @@ int main(int argc,char** argv) {
             require(f.errors.load()==0,"libplacebo error");
             std::puts("PASS 4K 24 -> 60 Hz offscreen TemporalRenderer + FilmFI");
         }
-        f.runSports(60000./1001.,100,5);
-        f.runSports(60.,50,6);
+        if(!sports20Only) {
+            f.runSports(60000./1001.,100,5);
+            f.runSports(60.,50,6);
+        }
+        f.runSports(60000./1001.,100,7,20);
+        f.runSports(60.,50,8,20);
         require(f.errors.load()==0,"libplacebo error");
         std::puts("PASS 4K 59.94/60 Hz offscreen TemporalRenderer + FilmFI Sports");
         return 0;

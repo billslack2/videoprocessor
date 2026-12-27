@@ -10701,6 +10701,7 @@ struct LibplaceboVideoRenderer::Impl
         currentTransport.motion.smoothMotion=next.motion.smoothMotion;
         currentTransport.motion.filmFi=next.motion.filmFi;
         currentTransport.motion.filmFiSports=next.motion.filmFiSports;
+        currentTransport.motion.filmFiSportsFps=next.motion.filmFiSportsFps;
         currentTransport.motion.filmFiStrength=next.motion.filmFiStrength;
         currentTransport.motion.filmFiRefreshRate=next.motion.filmFiRefreshRate;
 		currentTransport.debandStrength = next.debandStrength;
@@ -11208,12 +11209,14 @@ struct LibplaceboVideoRenderer::Impl
         if (current.motion.smoothMotion==next.motion.smoothMotion &&
             current.motion.filmFi==next.motion.filmFi &&
             current.motion.filmFiSports==next.motion.filmFiSports &&
+            current.motion.filmFiSportsFps==next.motion.filmFiSportsFps &&
             current.motion.filmFiStrength==next.motion.filmFiStrength &&
             current.motion.filmFiRefreshRate==next.motion.filmFiRefreshRate) return false;
         RendererSettings candidate=current;
         candidate.motion.smoothMotion=next.motion.smoothMotion;
         candidate.motion.filmFi=next.motion.filmFi;
         candidate.motion.filmFiSports=next.motion.filmFiSports;
+        candidate.motion.filmFiSportsFps=next.motion.filmFiSportsFps;
         candidate.motion.filmFiStrength=next.motion.filmFiStrength;
         candidate.motion.filmFiRefreshRate=next.motion.filmFiRefreshRate;
         return EffectiveSettingsFingerprint(candidate)==EffectiveSettingsFingerprint(next);
@@ -22301,12 +22304,14 @@ releaseDriftBaseRetention =
         if (activeSettings.motion.filmFi && GetTickCount64()-lastFilmFiLog>=5000) {
             lastFilmFiLog=GetTickCount64();
             const auto& counts=temporalRenderer.ProcessingSnapshot();
-            DebugLog::Log("VP FilmFI: active=%d status=%s strength=%d source=%llu selected=%llu output_hz=%.4f cumulative_pairs=%llu generated=%llu original=%llu fallback=%llu worker_max_us=%u all_source_renders=%llu all_source_reuses=%llu mode=%s",
+            DebugLog::Log("VP FilmFI: active=%d status=%s strength=%d source=%llu selected=%llu output_hz=%.4f cumulative_pairs=%llu generated=%llu original=%llu fallback=%llu worker_max_us=%u all_source_renders=%llu all_source_reuses=%llu mode=%s sports_fps=%d first_third=%llu second_third=%llu",
                 int(temporalRenderer.FilmFiActive()),temporalRenderer.FilmFiStatus(),
                 activeSettings.motion.filmFiStrength,sourceSequence,temporalRenderer.SelectedPacketSequence(),
                 temporalRenderer.ScheduledOutputRateHz(),counts.filmFiQueued,counts.filmFiGenerated,
                 counts.filmFiOriginal,counts.filmFiFallback,temporalRenderer.FilmFiWorkerWorstUs(),
-                counts.sourceRenders,counts.sourceReuses,activeSettings.motion.filmFiSports?"sports":"film");
+                counts.sourceRenders,counts.sourceReuses,activeSettings.motion.filmFiSports?"sports":"film",
+                activeSettings.motion.filmFiSports?activeSettings.motion.filmFiSportsFps:0,
+                counts.sportsFirstThird,counts.sportsSecondThird);
             if (temporalRenderer.FilmFiActive())
                 DebugLog::Log("VP FilmFI cadence: source=%llu display_hz=%.6f credit_hz=%.6f timeline_hz=%.6f waited=%u window_hz=%.6f",
                     sourceSequence,filmFiDisplayHz,filmFiCadence.MeasuredHz(),temporalRenderer.ScheduledOutputRateHz(),

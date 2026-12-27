@@ -102,10 +102,10 @@ private:
         // not a processed texture or a claim about libplacebo's internal cache.
         OutputContract completeOutput;
         bool completeComposition=false,filmFiProtected=false;
-        // Bind a replacement to the exact processed triple. Only signatures
-        // survive recycling A's FP16 storage on B's display tick.
+        // Each replacement keeps the identities of the entire processed
+        // span, even after the earlier packets donate their texture storage.
         struct SportsRequest {
-            uint64_t a=0,middle=0,c=0;
+            std::array<uint64_t,4> signatures{};
             bool decided=false,used=false;
         } sports;
         std::array<Prepared,2> prepared{};
@@ -182,6 +182,8 @@ public:
         uint64_t subtitleFallbackOutputs=0;
         uint64_t completeOutputRenders=0;
         uint64_t filmFiQueued=0,filmFiGenerated=0,filmFiFallback=0,filmFiOriginal=0;
+        // Distinguish a late first third from a successful second third.
+        uint64_t sportsFirstThird=0,sportsSecondThird=0;
         FilmFiFallbacks filmFiReasons;
         uint64_t filmFiFreshSurfaces=0,filmFiRecycledSurfaces=0;
         // Successful renderer draws, not necessarily successful presentations.
@@ -518,7 +520,7 @@ public:
             for(const pl_filter_preset* p=pl_frame_mixers;p->name;++p)
                 if(requested.mixer==p->name){mixer=p->filter;break;}
         }
-        delay=filmFiActive?2:mixing?static_cast<int>(std::ceil(mixer&&mixer->kernel?mixer->kernel->radius:1.0))+1:interlaced?1:0;
+        delay=filmFiActive?int(FilmFiStride()):mixing?static_cast<int>(std::ceil(mixer&&mixer->kernel?mixer->kernel->radius:1.0))+1:interlaced?1:0;
         if(!Active()) {
             outputs.push_back(pts);outputPts=pts;
             status=requested.smoothMotion!="off"&&displayHz<=0?"Motion: display cadence unavailable":
@@ -537,9 +539,11 @@ public:
             if(!initialized)sportsOrigin=sequence;
             initialized=true;
             displayDuration=sourceDuration;
-            outputPts=history.size()>=2 ? history[history.size()-2]->pts : pts-2*sourceDuration;
+            const auto stride=FilmFiStride();
+            outputPts=history.size()>=stride ? history[history.size()-stride]->pts : pts-stride*sourceDuration;
             outputs.push_back(outputPts);
-            status="FilmFI Sports "+std::to_string(settings.filmFiStrength)+"%; progressive; buffer 2 frames";
+            status="FilmFI Sports "+std::to_string(settings.filmFiSportsFps)+"->60 "+
+                std::to_string(settings.filmFiStrength)+"%; progressive; buffer "+std::to_string(stride)+" frames";
             previousPts=pts;lastSequence=sequence;lastSourceDiscontinuity=discontinuity;
             return;
         }
@@ -1428,10 +1432,16 @@ public:
         else if(lookup==VpFilmFi::Lookup::Strength)++f.strength;
         else ++f.missing;
     }
+    // For matched-rate sports conversion the closing anchor is needed
+    // when drawing the opening anchor. Its first replacement is due one
+    // display tick later. Film keeps its existing two-frame schedule.
+    size_t FilmFiStride() const {
+        return settings.filmFiSports && settings.filmFiSportsFps==20 ? 3u : 2u;
+    }
     void RecycleFilmFiSurfaces(size_t floor) {
         // D3D copies to the worker mailboxes are ordered before later writes
         // on this GPU. Move only storage, never a packet's pixels or metadata.
-        const size_t end=(std::min)(history.size(),floor+3);
+        const size_t end=(std::min)(history.size(),floor+FilmFiStride()+1);
         size_t empty=floor;
         for(size_t i=0;i<history.size();++i) {
             if(i>=floor && i<end)continue;
@@ -1532,14 +1542,13 @@ public:
         const bool ready=filmFi.Start(gpu,width,height);
         const auto guard=CheckFilmFiPair(floor,source);
         const bool pair=ready && guard==FilmFiGuard::Clear;
-        const bool next=pair && FilmFiPair(floor+1,source);
-        // Look only inside the two packets already held by the FilmFI clock.
-        // Sports gets just one tick per source. Prime at most one extra
-        // surface per draw until caught up, then one new picture per tick.
-        // Preserve chronological HDR processing and the movie path's limit.
         const bool sports=settings.filmFiSports;
-        const bool middle=sports && (sequence-sportsOrigin)%2!=0;
-        Stored::Processed *b=nullptr,*c=nullptr;
+        const size_t stride=FilmFiStride();
+        const size_t offset=sports ? (sequence-sportsOrigin)%stride : 0;
+        const bool middle=offset!=0;
+        // Prime at most one extra surface per sports tick. Once primed,
+        // only one new picture has to be processed, in chronological order.
+        Stored::Processed* frames[4]={current};
         auto prepare=[&](size_t i,Stored::Processed*& result) {
             if(processingStatistics.sourceRenders-before>=(sports?2u:1u) &&
                !MatchesProcessedOutput(history[i]->processed[0],source,target,params,epoch,width,height))return false;
@@ -1548,17 +1557,28 @@ public:
             if(processingStatistics.sourceRenders!=prior)processed=history[i]->sequence;
             return ok;
         };
-        const bool prepared=pair && prepare(floor+1,b) && next && prepare(floor+2,c) && !middle;
+        size_t prepared=0;
+        if(pair)for(size_t i=1;i<=stride;++i) {
+            if((i>1 && !FilmFiPair(floor+i-1,source)) || !prepare(floor+i,frames[i]))break;
+            prepared=i;
+        }
         const auto prepEnd=Clock::now();
-        if(prepared && sports) {
+        auto* b=frames[1];
+        if(prepared==stride && sports && !middle) {
+            // One flow estimate per pair of real anchors. Ask for both
+            // thirds together so the second output needs no extra inference.
             VpFilmFi::Job job{};
-            job.a=current->signature;job.b=c->signature;
-            job.count=1;job.phase[0]=.5;job.strength=100;
-            if(filmFi.Submit(current->texture,c->texture,job)) {
+            job.a=current->signature;job.b=frames[stride]->signature;
+            job.count=unsigned(stride-1);job.strength=100;
+            for(size_t i=1;i<stride;++i)job.phase[i-1]=double(i)/stride;
+            if(filmFi.Submit(current->texture,frames[stride]->texture,job)) {
                 ++processingStatistics.filmFiQueued;
-                history[floor+1]->sports={job.a,b->signature,job.b};
+                Stored::SportsRequest request{};
+                for(size_t i=0;i<=stride;++i)request.signatures[i]=frames[i]->signature;
+                for(size_t i=1;i<stride;++i)history[floor+i]->sports=request;
             }
-        } else if(prepared) {
+        } else if(!sports && prepared==stride) {
+            auto* c=frames[2];
             const double from=history[floor+1]->pts,to=history[floor+2]->pts;
             VpFilmFi::Job job{};
             job.a=b->signature;job.b=c->signature;job.strength=settings.filmFiStrength;
@@ -1577,15 +1597,22 @@ public:
         auto reason=guard;
         if(middle) {
             auto& request=history[floor]->sports;
-            if(reason==FilmFiGuard::Clear)
-                reason=floor?CheckFilmFiPair(floor-1,source):FilmFiGuard::Continuity;
-            // A late result after an original B was submitted cannot revise
-            // that decision on a repeated draw. No result can serve B+2.
-            if(ready && reason==FilmFiGuard::Clear && b &&
-               request.middle==current->signature && request.c==b->signature &&
-               request.a==history[floor-1]->processed[0].signature &&
+            // Validate the full span again on each tick. A late first
+            // third falls back to its own original without vetoing the next.
+            const size_t ahead=stride-offset;
+            bool exact=floor>=offset && history.size()>floor+ahead;
+            if(!exact)reason=FilmFiGuard::Continuity;
+            else {
+                for(size_t i=0;i<stride && reason==FilmFiGuard::Clear;++i)
+                    reason=CheckFilmFiPair(floor-offset+i,source);
+                for(size_t i=0;i<=stride && exact;++i)
+                    exact=request.signatures[i] &&
+                        request.signatures[i]==history[floor-offset+i]->processed[0].signature;
+            }
+            if(ready && reason==FilmFiGuard::Clear && exact && prepared>=ahead &&
                (!request.decided || request.used)) {
-                generated=SportsPicture(current->texture,filmFi.Find(request.a,request.c,.5,100,&lookup));
+                generated=SportsPicture(current->texture,filmFi.Find(request.signatures[0],
+                    request.signatures[stride],double(offset)/stride,100,&lookup));
             }
             request.decided=true;request.used=generated!=nullptr;
         } else if(!sports && b) {
@@ -1594,14 +1621,19 @@ public:
         cueBoundaryDecision=generated?(sports?"filmfi-sports":"filmfi"):pair?"filmfi-source":"filmfi-guard";
         if(generated) {
             picture.planes[0].texture=generated;
-            if(trace && middle)trace->AddCandidate(history[floor-1]->sequence);
-            if(trace)trace->AddCandidate(history[floor+1]->sequence);
+            if(trace && middle)trace->AddCandidate(history[floor-offset]->sequence);
+            if(trace)trace->AddCandidate(history[floor+(middle?stride-offset:1)]->sequence);
         }
         const bool rendered=PresentFilmFi(renderer,picture,target,params);
         if(rendered) {
             ++processingStatistics.outputRenders;
-            if(generated)++processingStatistics.filmFiGenerated;
-            else if(middle || outputPts>history[floor]->pts+1e-8)CountFilmFiFallback(ready,reason,lookup);
+            if(generated) {
+                ++processingStatistics.filmFiGenerated;
+                if(sports && stride==3) {
+                    if(offset==1)++processingStatistics.sportsFirstThird;
+                    else ++processingStatistics.sportsSecondThird;
+                }
+            } else if(middle || outputPts>history[floor]->pts+1e-8)CountFilmFiFallback(ready,reason,lookup);
             else ++processingStatistics.filmFiOriginal;
             lastHdrStatus=current->hdrStatus;lastHdrStatusAvailable=true;
             lastSubtitleSequence=SelectedSubtitleSequence();

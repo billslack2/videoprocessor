@@ -5053,6 +5053,7 @@ QWidget* ConfigEditorWindow::createFilmFiPage(QWidget* settings)
         "video at 23–30 fps and a display running at 47–61 Hz."));
     addTip(tr("Sports mode"), tr(
         "Use progressive 59.94 or 60 fps with matching output. Choose Best match. "
+        "Sports 30 keeps every second frame. Sports 20 keeps every third. "
         "If the rates differ, VP skips Sports interpolation."));
     addTip(tr("Best match for film"), tr(
         "VP prefers 59.94 Hz for 23.976 or 29.97 fps, 60 Hz for 24 or 30 fps, "
@@ -5060,7 +5061,10 @@ QWidget* ConfigEditorWindow::createFilmFiPage(QWidget* settings)
     addTip(tr("Fixed refresh rate"), tr(
         "Film requests the same rate for every input. Sports requests it only for 59.94p "
         "or 60p. If the rate is unavailable, VP keeps the current display mode."));
-    addTip(tr("Playback"), tr("Requires the optional NVIDIA RTX runtime. FilmFI buffers two source frames (83 ms at 24 fps). Cuts, protected subtitles and late results use the original picture."));
+    addTip(tr("Playback"), tr(
+        "Requires the optional NVIDIA RTX runtime. Film buffers two frames (83 ms at 24 fps). "
+        "Sports 30 buffers two frames (33 ms), Sports 20 three (50 ms). "
+        "Cuts, protected subtitles and late results use the original picture."));
     cards->addCard(createCard(tr("Playback requirements"), {}, guide));
     return createPage(tr("FilmFI"), tr("Experimental interpolation creates intermediate frames after tone mapping and scaling. VP processes each original picture at the source rate."), cards);
 }
@@ -5563,10 +5567,26 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         choiceLayout->addWidget(reset);
         form->addRow(label, choiceRow);
         fields->push_back({ key, combo, Field::Choice });
-        connect(reset, &QPushButton::clicked, this, [this, state, key, combo, reset, sectionPrefix] {
+        // One mode selector edits two independent profile keys. Both keyboard
+        // activation and selection changes must write the same boolean and rate.
+        const auto saveChoice = [this, state, key](const std::string& selected) {
+            const auto section = state->section.toStdString();
+            if (key == "filmfi_sports") {
+                if (selected.empty() || selected == "false")
+                    document_->RemoveKnown(section, "filmfi_sports_fps");
+                else
+                    document_->SetKnown(section, "filmfi_sports_fps", selected);
+            }
+            if (selected.empty())
+                document_->RemoveKnown(section, key.toStdString().c_str());
+            else
+                document_->SetKnown(section, key.toStdString().c_str(),
+                    key == "filmfi_sports" && selected != "false" ? "true" : selected);
+        };
+        connect(reset, &QPushButton::clicked, this, [this, state, key, combo, reset, sectionPrefix, saveChoice] {
             if (state->loading || state->section.isEmpty() || !document_) return;
             const auto previousTransport = outputTransportSelections();
-            document_->RemoveKnown(state->section.toStdString(), key.toStdString().c_str());
+            saveChoice({});
             state->loading = true;
             const QString resolved = combo->property("resetValue").toString();
             combo->setCurrentIndex(combo->findData(resolved, Qt::UserRole, Qt::MatchFixedString));
@@ -5582,7 +5602,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             refreshCalibrationControls();
         });
         connect(combo, qOverload<int>(&QComboBox::currentIndexChanged), this,
-            [this, state, key, combo, sectionPrefix](int index)
+            [this, state, key, combo, sectionPrefix, saveChoice](int index)
         {
             if (state->loading || state->section.isEmpty() || !document_ || index < 0) return;
             const auto previousTransport = outputTransportSelections();
@@ -5603,11 +5623,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             // from the editor because they have overlapping semantics.
             if (canonicalDebanding)
                 document_->RemoveKnown(state->section.toStdString(), "deband");
-            if (selected.isEmpty()) document_->RemoveKnown(state->section.toStdString(), key.toStdString().c_str());
-            else
-            {
-                document_->SetKnown(state->section.toStdString(), key.toStdString().c_str(), selected.toLocal8Bit().constData());
-            }
+            saveChoice(selected.toLocal8Bit().constData());
             if (sectionPrefix == QStringLiteral("vprenderer.color") &&
                 (key == QStringLiteral("output_range") || key == QStringLiteral("output_transport_gamma")))
                 synchronizeLimitedTransportFlags(previousTransport, state->section);
@@ -5616,11 +5632,11 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             markDirty();
             refreshLimitedTransportControls();
         });
-        connect(combo, qOverload<int>(&QComboBox::activated), this, [this, state, key, combo, reset](int index) {
+        connect(combo, qOverload<int>(&QComboBox::activated), this, [this, state, combo, reset, saveChoice](int index) {
             if (state->loading || state->section.isEmpty() || !document_ || index < 0) return;
             const QString selected = combo->itemData(index).toString();
             if (selected.isEmpty()) return;
-            document_->SetKnown(state->section.toStdString(), key.toStdString().c_str(), selected.toStdString());
+            saveChoice(selected.toStdString());
             combo->setProperty("inherited", false);
             reset->setEnabled(true);
             markDirty();
@@ -7558,10 +7574,13 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         filmFi->setItemText(filmFi->findData("false"),QStringLiteral("Off (default)"));
         filmFi->setItemText(filmFi->findData("true"),QStringLiteral("On"));
         auto* filmFiSports=addChoice(tr("Mode"),QStringLiteral("filmfi_sports"),
-            {QStringLiteral("false"),QStringLiteral("true")});
+            {QStringLiteral("false"),QStringLiteral("30"),QStringLiteral("20")});
         filmFiSports->setAccessibleName(tr("FilmFI mode"));
         filmFiSports->setItemText(filmFiSports->findData("false"),tr("Film (default)"));
-        filmFiSports->setItemText(filmFiSports->findData("true"),tr("Sports"));
+        filmFiSports->setItemText(filmFiSports->findData("30"),tr("Sports 30 \u2192 60"));
+        filmFiSports->setItemText(filmFiSports->findData("20"),tr("Sports 20 \u2192 60"));
+        filmFiSports->setMinimumWidth(filmFiSports->fontMetrics().horizontalAdvance(
+            filmFiSports->itemText(filmFiSports->findData("30")))+36);
         auto* filmFiRefresh=addChoice(tr("Refresh rate"),QStringLiteral("filmfi_refresh_rate"),
             {QStringLiteral("best"),QStringLiteral("59.94"),QStringLiteral("60")});
         filmFiRefresh->setItemText(filmFiRefresh->findData("best"),tr("Best match (default)"));
@@ -7618,8 +7637,8 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         setMotionHelp(filmFi,tr(
             "Enable interpolation after picture processing. FilmFI works independently of Smooth Motion."));
         setMotionHelp(filmFiSports,tr(
-            "Film interpolates 23 to 30 fps. Sports reconstructs every other frame only at "
-            "59.94p or 60p with matching output. Choose a separate Motion profile to switch between them."));
+            "Film interpolates 23 to 30 fps. Sports uses 59.94p or 60p with matching output. "
+            "Sports 30 keeps every second frame. Sports 20 keeps every third frame."));
         filmFiSports->setAccessibleDescription(filmFiSports->toolTip());
         setMotionHelp(filmFiRefresh,tr(
             "Best match chooses a higher refresh rate for supported film inputs and matches the input in Sports. "
@@ -7643,10 +7662,15 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             frameMixer->setEnabled(mixing);
             const bool filmFiOn=filmFi->currentData().toString()=="true";
             filmFiSports->setEnabled(filmFiOn);
-            strengthHelp->setText(filmFiSports->currentData().toString()=="true" ?
-                tr("At 100%, Sports replaces every other frame with a generated midpoint when available. "
-                   "Lower values blend in the original frame.") :
-                tr("Lower strength keeps more of the film cadence. Choose 100% for full interpolation."));
+            const auto mode=filmFiSports->currentData().toString();
+            if(mode=="20")
+                strengthHelp->setText(tr("At 100%, Sports 20 replaces two of every three frames when available. "
+                    "Lower values blend each generated frame with its original."));
+            else if(mode=="30")
+                strengthHelp->setText(tr("At 100%, Sports 30 replaces every other frame with a generated midpoint "
+                    "when available. Lower values blend in the original frame."));
+            else
+                strengthHelp->setText(tr("Lower strength keeps more of the film cadence. Choose 100% for full interpolation."));
             filmFiStrength->setAccessibleDescription(strengthHelp->text());
             filmFiRefresh->setEnabled(filmFiOn);
             filmFiStrength->setEnabled(filmFiOn);
@@ -8434,7 +8458,20 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             QString resetChoice = useDefault ? fallback(field.key) :
                 profileValue(list->item(0)->data(Qt::UserRole).toString(), field.key);
             if (resetChoice.isEmpty()) resetChoice = fallback(field.key);
-            field.widget->setProperty("resetValue", concreteChoice(resetChoice));
+            resetChoice = concreteChoice(resetChoice);
+            if (field.key == "filmfi_sports") {
+                // Children may override only the rate or only the boolean.
+                // Resolve each independently and reset them as a single mode.
+                const QString fpsKey = QStringLiteral("filmfi_sports_fps");
+                const auto ownRate = profileValue(section, fpsKey).trimmed();
+                auto parentRate = useDefault ? QString() :
+                    profileValue(list->item(0)->data(Qt::UserRole).toString(), fpsKey).trimmed();
+                if (parentRate.isEmpty()) parentRate = QString::number(MotionConfig::FilmFiSportsFpsDefault);
+                if (configured == "true") configured = ownRate.isEmpty() ? parentRate : ownRate;
+                if (resetChoice == "true") resetChoice = parentRate;
+                if (raw.isEmpty()) raw = ownRate;
+            }
+            field.widget->setProperty("resetValue", resetChoice);
             if (auto* reset = field.widget->parentWidget()->findChild<QPushButton*>(field.widget->objectName() + QStringLiteral(".reset_override")))
                 reset->setEnabled(!raw.isEmpty());
             // Display the accepted legacy alias as Latin without rewriting the

@@ -9438,8 +9438,10 @@ void testFilmFiMotionProfileSettings()
         sports->accessibleDescription().contains("59.94p") && sports->accessibleDescription().contains("matching output"),
         "Existing FilmFI profiles must default to Film and explain Sports eligibility");
     require(readBytes(path)==original,"Loading FilmFI fields rewrote a motion profile");
-    selectData(sports,"true");
-    require(sports->currentText()=="Sports" && resetSports->isEnabled() &&
+    require(sports->count()==3 && sports->findData("20")>=0 && sports->findData("30")>=0,
+        "The FilmFI selector must offer Film and both Sports modes");
+    selectData(sports,"30");
+    require(sports->currentText().contains("Sports 30") && resetSports->isEnabled() &&
         strength->currentData()=="75" && strength->accessibleDescription().contains("generated midpoint") &&
         rate->isEnabled() && rate->currentData()=="59.94","Sports changed inherited settings or lost its strength guidance");
     resetSports->click();
@@ -9460,14 +9462,16 @@ void testFilmFiMotionProfileSettings()
     resetRate->click();
     require(rate->currentData()=="59.94" && !resetRate->isEnabled(),"Refresh reset lost inheritance");
     selectData(rate,"60");
-    selectData(sports,"true");
+    selectData(sports,"20");
+    require(sports->currentText().contains("Sports 20") &&
+        strength->accessibleDescription().contains("two of every three"),"Sports 20 timing is not explained");
     selectData(strength,"35");
     selector->setCurrentIndex(0);QApplication::processEvents();
     require(profiles->currentRow()==0 && sports->currentData()=="false" && strength->currentData()=="75" && reset->isEnabled() &&
         rate->currentData()=="59.94" && resetRate->isEnabled(),
         "FilmFI selected the wrong Motion profile or changed its parent");
     selector->setCurrentIndex(1);QApplication::processEvents();
-    require(profiles->currentRow()==1 && sports->currentData()=="true" && strength->currentData()=="35" &&
+    require(profiles->currentRow()==1 && sports->currentData()=="20" && strength->currentData()=="35" &&
         rate->currentData()=="60" && resetRate->isEnabled() && !reset->isEnabled() && resetStrength->isEnabled(),
         "Revisiting the child lost its FilmFI override");
     resetStrength->click();
@@ -9495,7 +9499,7 @@ void testFilmFiMotionProfileSettings()
     require(MotionConfig::Mix(motion,24,60) && !MotionConfig::Mix(motion,24,48),
         "FilmFI changed the Auto frame mixing decision");
     MotionConfig::Read(config,"vprenderer.motion.child",motion);
-    require(motion.filmFi && motion.filmFiSports && motion.filmFiStrength==35 && motion.filmFiRefreshRate=="60" && motion.smoothMotion=="off" &&
+    require(motion.filmFi && motion.filmFiSports && motion.filmFiSportsFps==20 && motion.filmFiStrength==35 && motion.filmFiRefreshRate=="60" && motion.smoothMotion=="off" &&
         motion.mixer=="oversample" && !MotionConfig::Mix(motion,24,60),
         "Saving FilmFI modified the child's Smooth Motion mode or filter");
     auto changedStrength=motion;
@@ -9515,9 +9519,18 @@ void testFilmFiMotionProfileSettings()
     require(savedMode->currentData()=="off" && savedMixer->currentData()=="oversample" &&
         savedRate->isEnabled() && savedRate->currentData()=="60" &&
         savedFilmFi->isEnabled() && savedFilmFi->currentData()=="true" &&
-        requireControl<QComboBox>(reopened,"config.vprenderer.motion.filmfi_sports")->currentData()=="true" &&
+        requireControl<QComboBox>(reopened,"config.vprenderer.motion.filmfi_sports")->currentData()=="20" &&
         savedStrength->isEnabled() && savedStrength->currentData()=="35",
         "Independent FilmFI settings were lost on reopen");
+    auto* restored=requireControl<QComboBox>(reopened,"config.vprenderer.motion.filmfi_sports");
+    selectData(restored,"30");
+    save(reopened);
+    require(readBytes(path).contains("filmfi_sports: true") && readBytes(path).contains("filmfi_sports_fps: 30"),
+        "Switching back to Sports 30 lost the boolean or rate");
+    requireControl<QPushButton>(reopened,"config.vprenderer.motion.filmfi_sports.reset_override")->click();
+    save(reopened);
+    require(!readBytes(path).contains("filmfi_sports:") && !readBytes(path).contains("filmfi_sports_fps:"),
+        "Reset must remove both Sports overrides");
 }
 
 void testMotionAndChromaControlsPersistAndExposeNewTab()
@@ -9591,7 +9604,8 @@ void testMotionAndChromaControlsPersistAndExposeNewTab()
     require(requireControl<QComboBox>(reopened,"config.vprenderer.motion.filmfi")->currentData()=="true" &&
         requireControl<QComboBox>(reopened,"config.vprenderer.motion.filmfi_strength")->currentData()=="85" &&
         requireControl<QComboBox>(reopened,"config.vprenderer.motion.filmfi_refresh_rate")->currentData()=="best" &&
-        !readBytes(path).contains("filmfi_refresh_rate:") && !readBytes(path).contains("filmfi_sports:"),
+        !readBytes(path).contains("filmfi_refresh_rate:") && !readBytes(path).contains("filmfi_sports:") &&
+        !readBytes(path).contains("filmfi_sports_fps:"),
         "FilmFI settings did not persist or wrote a new refresh override");
     reopened.selectPage(17);require(requireControl<QComboBox>(reopened,"config.vprenderer.scaling.chroma_upscaler")->currentData()=="lanczos","Chroma did not persist");
     const QString images=qEnvironmentVariable("VP_CONFIG_REVIEW_IMAGES");

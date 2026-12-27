@@ -1194,6 +1194,7 @@ namespace VideoProcessorTest
             Assert::IsTrue(settings.filmFi && !settings.filmFiSports);
             MotionConfig::Read(config,"vprenderer.motion.sports",settings);
             Assert::IsTrue(settings.filmFi && settings.filmFiSports);
+            Assert::AreEqual(30,settings.filmFiSportsFps);
             Assert::AreEqual(100,settings.filmFiStrength);
             auto film=settings;
             MotionConfig::Read(config,"vprenderer.motion.film",film);
@@ -1204,6 +1205,36 @@ namespace VideoProcessorTest
             Assert::IsFalse(RendererProfileConfig::ValidateProfileSetting("motion","filmfi_sports","maybe",error));
             for(double hz:{59.8,60000./1001.,60.,60.2})Assert::IsTrue(MotionConfig::SportsRate(hz));
             for(double hz:{23.976,29.97,50.,59.79,60.21,120.})Assert::IsFalse(MotionConfig::SportsRate(hz));
+        }
+
+        TEST_METHOD(FilmFiSportsFpsOverridesOnlyActiveSportsProfiles)
+        {
+            CachedConfigTestFile file;
+            std::ofstream(file.path) <<
+                "[vprenderer.motion.Default]\nfilmfi: true\nfilmfi_sports: true\nfilmfi_sports_fps: 20\n"
+                "[vprenderer.motion.Child]\nfilmfi_strength: 50\n"
+                "[vprenderer.motion.Thirty]\nfilmfi_sports_fps: 30\n";
+            ConfigFile config;
+            Assert::IsTrue(config.Load(file.path));
+            std::string error;
+            RendererProfileConfig::Model model;
+            Assert::IsTrue(RendererProfileConfig::Read(config,model,error));
+            Assert::AreEqual(std::string("20"),model.profiles.at("motion.child").settings.at("filmfi_sports_fps"));
+            MotionConfig::Settings twenty;
+            MotionConfig::Read(config,"vprenderer.motion.default",twenty);
+            Assert::AreEqual(20,twenty.filmFiSportsFps);
+            auto thirty=twenty;
+            MotionConfig::Read(config,"vprenderer.motion.thirty",thirty);
+            Assert::AreEqual(30,thirty.filmFiSportsFps);
+            Assert::IsTrue(twenty.Fingerprint()!=thirty.Fingerprint());
+            twenty.filmFiSports=thirty.filmFiSports=false;
+            Assert::AreEqual(twenty.Fingerprint(),thirty.Fingerprint());
+            int value=20;
+            for (const char* bad:{"", "0", "19", "25", "30.0", "60", "-20", "20fps"}) {
+                Assert::IsFalse(RendererProfileConfig::ValidateProfileSetting("motion","filmfi_sports_fps",bad,error));
+                Assert::IsFalse(MotionConfig::ParseFilmFiSportsFps(bad,value));
+                Assert::AreEqual(20,value);
+            }
         }
 
         TEST_METHOD(FilmFiRefreshPreferenceRejectsInvalidValuesWithoutOverwritingTheBase)
