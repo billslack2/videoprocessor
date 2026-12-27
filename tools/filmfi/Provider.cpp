@@ -14,6 +14,8 @@
 #include "film_core.h"
 #include "policy.h"
 
+void NativeRgb(cudaTextureObject_t,cudaTextureObject_t,cudaSurfaceObject_t,filmfi::NetGeometry,
+               const float*,const float*,const float*,const filmfi::CamState*,cudaStream_t);
 void PrepareRgb(cudaTextureObject_t,filmfi::NetGeometry,float*,cudaStream_t);
 void WarpRgb(cudaTextureObject_t,cudaTextureObject_t,cudaSurfaceObject_t,
              filmfi::NetGeometry,const float*,cudaStream_t);
@@ -161,6 +163,21 @@ struct Network {
         LaunchDeriveFlowMask(pair.get(),motion.get(),g,1.,2,phase.get(),stream);
         ExposeRgb(a,b,outputs[0].surface,outputs[1].surface,g,early.get(),pair.get(),late.get(),phase.get(),stream);
     }
+    void nativeExposure(Effect effect,cudaTextureObject_t a,cudaTextureObject_t b,SharedImage* outputs) {
+        const bool five=effect!=Effect::NativeAdaptive,adaptive=effect!=Effect::NativeFive;
+        if(five) {
+            // Use the existing midpoint and its derived motion. No second
+            // inference, extra shared textures or further source lookahead.
+            LaunchDeriveFlowMask(pair.get(),motion.get(),g,.25,2,phase.get(),stream);
+            const size_t len=size_t(g.pw)*g.ph*5;
+            if(!early.get()){early.Alloc(len);late.Alloc(len);}
+            LaunchDeriveFlowMask(pair.get(),motion.get(),g,.75,2,early.get(),stream);
+        }
+        // FilmFI 0.9.6 LaunchCameraFit leaves the smoothed background
+        // weight in scratch plane 8. Never read it when the fit failed.
+        NativeRgb(a,b,outputs[0].surface,g,five?phase.get():pair.get(),five?early.get():nullptr,
+            adaptive?scratch.get()+8*size_t(g.pw)*g.ph:nullptr,camera.get(),stream);
+    }
     void interpolate(const Job& job,cudaTextureObject_t first,cudaTextureObject_t second,SharedImage* outputs) {
         for(unsigned i=0;i<job.count;++i) {
             const double t=job.phase[i]*job.strength/100.0;
@@ -237,6 +254,7 @@ struct Worker {
     Result run(const Job& job,Report& report) {
         const bool dual=job.effect==Effect::Subframe || job.effect==Effect::Pan;
         if(job.slot>=Slots || !job.count || job.count>MaxOutputs ||
+           (NativeExposure(job.effect) && (job.count!=1 || job.phase[0]!=.5 || job.strength!=100)) ||
            (dual && (job.count!=2 || job.phase[0]!=.5 || job.phase[1]!=1.)))
             throw CoreError("Invalid FilmFI job");
         auto& slot=slots[job.slot];
@@ -275,7 +293,9 @@ struct Worker {
         }
         auto& n=*network;
         n.fit();
-        if(effect==Effect::Subframe) {
+        if(NativeExposure(effect)) {
+            n.nativeExposure(effect,a,b,slot.output);
+        } else if(effect==Effect::Subframe) {
             n.exposure(a,b,slot.output);
         } else if(effect==Effect::Pan) {
             CamState fit{};
@@ -315,3 +335,6 @@ extern "C" __declspec(dllexport) const VpFilmFi::Api* VpFilmFiV2() {
     static const VpFilmFi::Api api={create,process,destroy};
     return &api;
 }
+
+// V3 adds native exposure effects. Older V2 hosts still use the original jobs.
+extern "C" __declspec(dllexport) const VpFilmFi::Api* VpFilmFiV3() {return VpFilmFiV2();}

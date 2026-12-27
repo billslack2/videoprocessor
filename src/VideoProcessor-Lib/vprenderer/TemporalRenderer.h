@@ -543,7 +543,10 @@ public:
             const auto stride=FilmFiStride();
             outputPts=history.size()>=stride ? history[history.size()-stride]->pts : pts-stride*sourceDuration;
             outputs.push_back(outputPts);
-            status=settings.Native60()?"FilmFI Native 60 "+std::to_string(settings.filmFiStrength)+
+            status=settings.Native60()?std::string("FilmFI Native 60 ")+
+                (settings.FiveSamples()?(settings.AdaptiveExposure()?"Five-Sample Adaptive ":"Five-Sample "):
+                 settings.AdaptiveExposure()?"Adaptive ":settings.filmFiSportsMode=="native_ultra"?"Ultra ":"")+
+                std::to_string(settings.filmFiStrength)+
                 "%; progressive; buffer 2 frames":"FilmFI Sports "+std::to_string(settings.filmFiSportsFps)+"->60 "+
                 (settings.SportsEffect()=="standard"?"":settings.SportsEffect()+" ")+
                 std::to_string(settings.filmFiStrength)+"%; progressive; buffer "+std::to_string(stride)+" frames";
@@ -1489,7 +1492,7 @@ public:
         return ok;
     }
     // Strength controls same-time pixel influence, never motion phase.
-    // The 100% path samples the worker result directly without a blend pass.
+    // A full-strength replacement bypasses mixing. Native always keeps its center.
     pl_tex SportsPicture(pl_tex original,pl_tex generated,pl_tex following=nullptr) {
         if(!generated || (!following && settings.filmFiStrength==100))return generated;
         if(!sportsBlend)sportsBlend=pl_dispatch_create(gpu->log,gpu);
@@ -1522,7 +1525,19 @@ public:
         // an RGB consistency check, not a motion classifier.
         if(following) {
             blend.description="FilmFI Native 60 centered exposure";
-            blend.body="ivec2 p=ivec2(gl_FragCoord.xy);"
+            // Adaptive jobs store camera agreement in alpha. Require both
+            // adjacent estimates to support a pan. Large disagreement on
+            // even one side suppresses trails around a moving foreground.
+            if(settings.AdaptiveExposure())blend.body=
+                       "ivec2 p=ivec2(gl_FragCoord.xy);"
+                       "vec4 center=texelFetch(original,p,0);"
+                       "vec4 a=texelFetch(midpoint,p,0);"
+                       "vec4 b=texelFetch(following,p,0);"
+                       "vec3 delta=max(abs(a.rgb-center.rgb),abs(b.rgb-center.rgb));"
+                       "float risk=max(delta.r,max(delta.g,delta.b));"
+                       "float trust=clamp(min(a.a,b.a),0.0,1.0)*(1.0-smoothstep(0.12,0.32,risk));"
+                       "color=vec4(mix(center.rgb,0.5*(a.rgb+b.rgb),2.0*amount*trust),center.a);";
+            else blend.body="ivec2 p=ivec2(gl_FragCoord.xy);"
                        "vec4 center=texelFetch(original,p,0);"
                        "vec3 side=0.5*(texelFetch(midpoint,p,0).rgb+texelFetch(following,p,0).rgb);"
                        "vec3 delta=abs(side-center.rgb);"
@@ -1592,8 +1607,13 @@ public:
         pl_tex generated=nullptr;
         auto reason=guard;
         if(native) {
-            // n is always the original center. Read the finished (n-1,n)
-            // and (n,n+1) midpoints BEFORE Submit reuses the older mailbox.
+            using Effect=VpFilmFi::Effect;
+            const auto effect=settings.FiveSamples()?
+                (settings.AdaptiveExposure()?Effect::NativeFiveAdaptive:Effect::NativeFive):
+                (settings.AdaptiveExposure()?Effect::NativeAdaptive:Effect::Standard);
+            // Read both adjacent pair averages BEFORE Submit reuses a mailbox.
+            // Each contributes one midpoint or two quarter phases. Their
+            // mean is centered on this exact input, including on odd ticks.
             // The signal after the two input copies fences these reads too.
             if(!floor)reason=FilmFiGuard::Continuity;
             else if(reason==FilmFiGuard::Clear)reason=CheckFilmFiPair(floor-1,source);
@@ -1601,9 +1621,9 @@ public:
                 // Donation of an old texture preserves its unique signature.
                 // A rebuilt source or a gap cannot match an earlier midpoint.
                 const auto prior=history[floor-1]->processed[0].signature;
-                auto left=filmFi.Find(prior,current->signature,.5,100,&lookup);
+                auto left=filmFi.Find(prior,current->signature,.5,100,&lookup,&effect);
                 if(left) {
-                    auto right=filmFi.Find(current->signature,b->signature,.5,100,&lookup);
+                    auto right=filmFi.Find(current->signature,b->signature,.5,100,&lookup,&effect);
                     if(right)generated=SportsPicture(current->texture,left,right);
                     if(!generated && right)lookup=VpFilmFi::Lookup::Missing;
                 }
@@ -1611,7 +1631,7 @@ public:
             if(prepared==2) {
                 VpFilmFi::Job job{};
                 job.a=b->signature;job.b=frames[2]->signature;
-                job.phase[0]=.5;job.count=1;job.strength=100;
+                job.phase[0]=.5;job.count=1;job.strength=100;job.effect=effect;
                 if(filmFi.Submit(b->texture,frames[2]->texture,job)) {
                     ++processingStatistics.filmFiQueued;
                     ++processingStatistics.nativePairs;

@@ -31,6 +31,7 @@ class Presenter {
         HANDLE wake=CreateEventW(nullptr,FALSE,FALSE,nullptr);
         HANDLE done=CreateEventW(nullptr,FALSE,FALSE,nullptr);
         unsigned w=0,h=0;
+        bool nativeExposure=false;
         uint64_t ticket=0;
         Surfaces images[Slots]{};
         Job jobs[Slots]{};
@@ -60,11 +61,14 @@ class Presenter {
                 path+=L"filmfi";
                 // Keep the optional runtime loaded for the life of the process.
                 // Its extension modules can be reused by subsequent sessions.
-                static const auto load=[&]() -> LoadApi {
+                static const auto module=[&]() -> HMODULE {
                     auto mod=LoadLibraryExW((path+L"\\VpFilmFi.dll").c_str(),nullptr,
                         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
-                    return mod?reinterpret_cast<LoadApi>(GetProcAddress(mod,"VpFilmFiV2")):nullptr;
+                    return mod;
                 }();
+                auto load=module?reinterpret_cast<LoadApi>(GetProcAddress(module,"VpFilmFiV3")):nullptr;
+                nativeExposure=load!=nullptr;
+                if(!load && module)load=reinterpret_cast<LoadApi>(GetProcAddress(module,"VpFilmFiV2"));
                 if(!load || !(api=load()))throw "provider or dependency unavailable";
                 provider=api->create(device.Get(),w,h,path.c_str(),images,error,sizeof(error));
                 if(!provider)throw "provider initialization failed";
@@ -222,6 +226,7 @@ public:
         if(!wrapped||failed||!job.count||job.count>MaxOutputs||
            worker->state.load()!=State::Ready)return false;
         auto& s=*worker;
+        if(NativeExposure(job.effect) && !s.nativeExposure)return false;
         for(const auto& old:s.jobs)if(old.a==job.a && old.b==job.b)return false;
         job.slot=(s.current+1)%Slots;
         auto& slot=views[job.slot];
@@ -241,12 +246,13 @@ public:
         if(!SetEvent(s.wake))return fail("worker notification failed");
         return true;
     }
-    pl_tex Find(uint64_t a,uint64_t b,double phase,int strength,Lookup* reason=nullptr) const {
+    pl_tex Find(uint64_t a,uint64_t b,double phase,int strength,Lookup* reason=nullptr,
+                const Effect* expected=nullptr) const {
         if(reason)*reason=Lookup::Missing;
         if(!wrapped||failed||phase<=1e-6||phase>1.0)return nullptr;
         for(unsigned i=0;i<Slots;++i) {
             const auto& job=worker->jobs[i];
-            if(job.a!=a||job.b!=b)continue;
+            if(job.a!=a||job.b!=b||(expected && job.effect!=*expected))continue;
             const auto result=job.strength==strength?worker->results[i].load():Lookup::Strength;
             if(result!=Lookup::Hit) {
                 if(reason)*reason=result;

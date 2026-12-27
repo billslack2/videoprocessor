@@ -9438,7 +9438,7 @@ void testFilmFiMotionProfileSettings()
         sports->accessibleDescription().contains("59.94p") && sports->accessibleDescription().contains("matching output"),
         "Existing FilmFI profiles must default to Film and explain Sports eligibility");
     require(readBytes(path)==original,"Loading FilmFI fields rewrote a motion profile");
-    require(sports->count()==7 && sports->findData("60")>=0 && sports->findData("20")>=0 && sports->findData("30")>=0,
+    require(sports->count()==11 && sports->findData("60")>=0 && sports->findData("20")>=0 && sports->findData("30")>=0,
         "The FilmFI selector must offer Film and both Sports modes");
     for(const char* effect:{"subframe","pan","adaptive"}) {
         selectData(sports,effect);
@@ -9533,6 +9533,18 @@ void testFilmFiMotionProfileSettings()
         save(reopened);
         require(readBytes(path).contains(QByteArray("filmfi_sports_mode: ")+mode) &&
             readBytes(path).contains("filmfi_sports_fps: 30"),"Sports 30 choice lost on save");
+    }
+    selectData(savedStrength,"100");
+    for(const char* mode:{"native_ultra","native_five","native_adaptive","native_five_adaptive"}) {
+        selectData(restored,mode);
+        save(reopened);
+        require(readBytes(path).contains(QByteArray("filmfi_sports_mode: ")+mode) &&
+            readBytes(path).contains("filmfi_sports_fps: 60") &&
+            savedStrength->accessibleDescription().contains(QString::fromLatin1(mode)=="native_five"?"50%":"35%"),
+            "Native variant selection or strength is wrong");
+        auto* profile=requireControl<QComboBox>(reopened,"config.filmfi.profile");
+        profile->setCurrentIndex(0);profile->setCurrentIndex(1);
+        require(restored->currentData().toString()==QString::fromLatin1(mode),"Native variant lost on reload");
     }
     selectData(restored,"60");
     selectData(savedStrength,"60");

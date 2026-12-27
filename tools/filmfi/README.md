@@ -2,7 +2,32 @@
 
 This trial targets Windows x64, an RTX 3080 (sm_86), D3D11 and API 388. VP loads the optional provider from `filmfi\VpFilmFi.dll` beside the player. The ordinary VP build has no CUDA, Python or TensorRT dependency. The integration uses the [FilmFI v0.9.6 source](https://github.com/FoLLgoTT/FilmFI/tree/9fb8556ab66f8b7520217175a7447c7361b8c300) and [matching model and runtime package](https://github.com/FoLLgoTT/FilmFI/releases/tag/v0.9.6). Leave DirectShow filters and registration unchanged.
 
-## Native 60 (private V2 provider)
+## Native 60 comparison profiles (private V3 provider)
+
+Keep matched 59.94p or 60p input and output. Enable filmfi and filmfi_sports,
+select filmfi_sports_fps 60 and use the following filmfi_sports_mode values.
+The weights below assume filmfi_strength 100. Lower strengths reduce all
+side weights proportionally and restore the difference to the original.
+
+| Mode | Minimum real center | Samples relative to center | Maximum per sample |
+| --- | ---: | --- | ---: |
+| standard (Strong) | 50% | ±0.5 | 25% |
+| native_ultra | 35% | ±0.5 | 32.5% |
+| native_five | 50% | ±0.25 and ±0.75 | 12.5% |
+| native_adaptive | 35% | ±0.5 | 32.5% |
+| native_five_adaptive | 35% | ±0.25 and ±0.75 | 16.25% |
+
+One flow estimate per adjacent pair drives both quarter phases. CUDA averages
+each pair before sharing it with the two neighboring output frames. Adaptive
+uses camera-fit agreement from both sides and fades on slow or invalid pans,
+at image borders and where the estimates disagree with the real center.
+It does not recognize individual objects. The native blend count measures
+successful composites. Individual pixels can still be entirely original.
+Use TemporalSmoke --native-lab for packet, pixel and caption checks at 4K.
+A V2-only plug-in supports the previous modes and Ultra. The other variants
+require V3 and fall back to the real frame when unavailable.
+
+## Original Native 60 profiles (private V2 or V3 provider)
 
 Set filmfi and filmfi_sports to true and filmfi_sports_fps to 60. Input
 and output must be matched 59.94p or 60p. Each output keeps the source

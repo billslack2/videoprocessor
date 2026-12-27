@@ -80,6 +80,32 @@ __global__ void exposure(cudaTextureObject_t a,cudaTextureObject_t b,cudaSurface
     const auto sideB=mixRgb(tex2D<float4>(b,x+.5f-dx,y+.5f-dy),tex2D<float4>(b,x+.5f+dx,y+.5f+dy),.5f);
     storeRgb(end,x,y,mixRgb(tex2D<float4>(b,x+.5f,y+.5f),sideB,.5f));
 }
+// A pair contributes to both adjacent real centers. Keep the reduction
+// local so the renderer reads two FP16 surfaces even for five samples.
+__global__ void nativeRgb(cudaTextureObject_t a,cudaTextureObject_t b,cudaSurfaceObject_t out,
+        NetGeometry g,const float* first,const float* second,const float* use,const filmfi::CamState* camera) {
+    const int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
+    if(x>=g.width || y>=g.height)return;
+    float4 color=sampleFlow(a,b,g,first,x,y);
+    if(second)color=mixRgb(color,sampleFlow(a,b,g,second,x,y),.5f);
+    float confidence=1.f;
+    if(use) {
+        confidence=0.f;
+        if(camera->valid) {
+            float w[1];field(use,g,x,y,w);
+            const float vx=float(camera->coef[0])*g.width/g.nw;
+            const float vy=float(camera->coef[6])*g.height/g.nh;
+            // Fade up on camera motion, down where the scene does not
+            // follow it. Screen edges have no reliable exterior samples.
+            const float speed=__saturatef((sqrtf(vx*vx+vy*vy)-.5f)/3.f);
+            const float edge=float(min(min(x,g.width-1-x),min(y,g.height-1-y)));
+            confidence=__saturatef(w[0])*speed*__saturatef(edge/16.f);
+        }
+    }
+    auto pixel=make_ushort4(__half_as_ushort(__float2half(color.x)),__half_as_ushort(__float2half(color.y)),
+                            __half_as_ushort(__float2half(color.z)),__half_as_ushort(__float2half(confidence)));
+    surf2Dwrite(pixel,out,x*sizeof(pixel),y);
+}
 __global__ void panRgb(cudaTextureObject_t a,cudaTextureObject_t b,cudaSurfaceObject_t mid,
                        cudaSurfaceObject_t end,NetGeometry g,const float* fm,const float* mask,
                        float2 center,float2 finish) {
@@ -112,5 +138,13 @@ void ExposeRgb(cudaTextureObject_t a,cudaTextureObject_t b,cudaSurfaceObject_t m
 void PanRgb(cudaTextureObject_t a,cudaTextureObject_t b,cudaSurfaceObject_t mid,cudaSurfaceObject_t end,
             NetGeometry g,const float* pair,const float* mask,float2 center,float2 finish,cudaStream_t s) {
     panRgb<<<dim3((g.width+15)/16,(g.height+15)/16),dim3(16,16),0,s>>>(a,b,mid,end,g,pair,mask,center,finish);
+    FILMFI_CUDA(cudaGetLastError());
+}
+
+void NativeRgb(cudaTextureObject_t a,cudaTextureObject_t b,cudaSurfaceObject_t out,
+               filmfi::NetGeometry g,const float* first,const float* second,const float* use,
+               const filmfi::CamState* camera,cudaStream_t stream) {
+    nativeRgb<<<dim3((g.width+15)/16,(g.height+15)/16),dim3(16,16),0,stream>>>(
+        a,b,out,g,first,second,use,camera);
     FILMFI_CUDA(cudaGetLastError());
 }

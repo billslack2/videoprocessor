@@ -1,4 +1,5 @@
 #include "pch.h"
+#include <set>
 #include <PicturePlacementUpdatePolicy.h>
 #include "BackendInputConfig.h"
 
@@ -1231,6 +1232,31 @@ namespace VideoProcessorTest
                 Assert::AreEqual(std::string("standard"),settings.SportsEffect());
             }
             Assert::IsFalse(RendererProfileConfig::ValidateProfileSetting("motion","filmfi_sports_mode","auto",error));
+        }
+
+        TEST_METHOD(FilmFiNative60VariantsAreDistinctAndSpecificToNativeInput)
+        {
+            std::set<std::string> identities;
+            for(const char* variant:{"native_ultra","native_five","native_adaptive","native_five_adaptive"}) {
+                CachedConfigTestFile file;
+                std::ofstream(file.path) << "[vprenderer.motion.Native]\nfilmfi: true\nfilmfi_sports: true\n"
+                    "filmfi_sports_fps: 60\nfilmfi_strength: 100\nfilmfi_sports_mode: " << variant << "\n";
+                ConfigFile config;
+                Assert::IsTrue(config.Load(file.path));
+                std::string error, mode=variant;
+                RendererProfileConfig::Model model;
+                Assert::IsTrue(RendererProfileConfig::Read(config,model,error));
+                MotionConfig::Settings motion;
+                MotionConfig::Read(config,"vprenderer.motion.native",motion);
+                Assert::AreEqual(mode,motion.SportsEffect());
+                Assert::IsTrue(identities.insert(motion.Fingerprint()).second);
+                Assert::IsTrue(motion.FiveSamples()==(mode.find("five")!=std::string::npos));
+                Assert::IsTrue(motion.AdaptiveExposure()==(mode.find("adaptive")!=std::string::npos));
+                Assert::AreEqual(mode=="native_five"?.25f:.325f,motion.NativeSideWeight(),.0001f);
+                motion.filmFiSportsFps=30;
+                Assert::AreEqual(std::string("standard"),motion.SportsEffect());
+                Assert::IsFalse(motion.FiveSamples() || motion.AdaptiveExposure());
+            }
         }
 
         TEST_METHOD(FilmFiNative60KeepsEveryCenterAndResolvesStrength)

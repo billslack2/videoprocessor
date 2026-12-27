@@ -5567,7 +5567,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         choiceLayout->addWidget(reset);
         form->addRow(label, choiceRow);
         fields->push_back({ key, combo, Field::Choice });
-        // One mode selector edits two independent profile keys. Both keyboard
+        // One mode selector edits three independent profile keys. Both keyboard
         // activation and selection changes must write the same boolean and rate.
         const auto saveChoice = [this, state, key](const std::string& selected) {
             const auto section = state->section.toStdString();
@@ -5576,7 +5576,8 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                     document_->RemoveKnown(section, "filmfi_sports_fps");
                     document_->RemoveKnown(section, "filmfi_sports_mode");
                 } else {
-                    document_->SetKnown(section, "filmfi_sports_fps", selected == "20" || selected == "60" ? selected : "30");
+                    const bool native=selected=="60" || MotionConfig::NativeVariant(selected);
+                    document_->SetKnown(section, "filmfi_sports_fps", native ? "60" : selected=="20" ? "20" : "30");
                     document_->SetKnown(section, "filmfi_sports_mode",
                         selected == "20" || selected == "30" || selected == "60" ? "standard" : selected);
                 }
@@ -7578,18 +7579,24 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         filmFi->setItemText(filmFi->findData("false"),QStringLiteral("Off (default)"));
         filmFi->setItemText(filmFi->findData("true"),QStringLiteral("On"));
         auto* filmFiSports=addChoice(tr("Mode"),QStringLiteral("filmfi_sports"),
-            {QStringLiteral("false"),QStringLiteral("60"),QStringLiteral("30"),QStringLiteral("subframe"),
+            {QStringLiteral("false"),QStringLiteral("60"),QStringLiteral("native_ultra"),
+             QStringLiteral("native_five"),QStringLiteral("native_adaptive"),QStringLiteral("native_five_adaptive"),
+             QStringLiteral("30"),QStringLiteral("subframe"),
              QStringLiteral("adaptive"),QStringLiteral("pan"),QStringLiteral("20")});
         filmFiSports->setAccessibleName(tr("FilmFI mode"));
         filmFiSports->setItemText(filmFiSports->findData("false"),tr("Film (default)"));
         filmFiSports->setItemText(filmFiSports->findData("60"),tr("Native 60"));
+        filmFiSports->setItemText(filmFiSports->findData("native_ultra"),tr("Native 60 Ultra"));
+        filmFiSports->setItemText(filmFiSports->findData("native_five"),tr("Native 60 Five-Sample"));
+        filmFiSports->setItemText(filmFiSports->findData("native_adaptive"),tr("Native 60 Adaptive"));
+        filmFiSports->setItemText(filmFiSports->findData("native_five_adaptive"),tr("Native 60 Five-Sample Adaptive"));
         filmFiSports->setItemText(filmFiSports->findData("30"),tr("Sports 30 \u2192 60"));
         filmFiSports->setItemText(filmFiSports->findData("20"),tr("Sports 20 \u2192 60"));
         filmFiSports->setItemText(filmFiSports->findData("subframe"),tr("Sports 30 Subframe"));
         filmFiSports->setItemText(filmFiSports->findData("adaptive"),tr("Sports 30 Adaptive"));
         filmFiSports->setItemText(filmFiSports->findData("pan"),tr("Sports 30 Pan Smooth"));
         filmFiSports->setMinimumWidth(filmFiSports->fontMetrics().horizontalAdvance(
-            filmFiSports->itemText(filmFiSports->findData("pan")))+36);
+            filmFiSports->itemText(filmFiSports->findData("native_five_adaptive")))+36);
         auto* filmFiRefresh=addChoice(tr("Refresh rate"),QStringLiteral("filmfi_refresh_rate"),
             {QStringLiteral("best"),QStringLiteral("59.94"),QStringLiteral("60")});
         filmFiRefresh->setItemText(filmFiRefresh->findData("best"),tr("Best match (default)"));
@@ -7672,7 +7679,15 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             const bool filmFiOn=filmFi->currentData().toString()=="true";
             filmFiSports->setEnabled(filmFiOn);
             const auto mode=filmFiSports->currentData().toString();
-            if(mode=="60") {
+            if(MotionConfig::NativeVariant(mode.toStdString())) {
+                const bool five=mode.contains("five"),adaptive=mode.contains("adaptive");
+                const double total=filmFiStrength->currentData().toDouble()*(mode=="native_five"?.50:.65);
+                const QString phases=five?tr("four samples at quarter and three-quarter frames"):
+                    tr("two half-frame samples");
+                strengthHelp->setText(tr("Retains at least %1% of each real frame. Adds up to %2% from %3.")
+                    .arg(100.-total).arg(total).arg(phases) +
+                    (adaptive?tr(" Blending follows the camera pan and fades around independent motion."):QString()));
+            } else if(mode=="60") {
                 const double strength=filmFiStrength->currentData().toDouble();
                 strengthHelp->setText(tr("Native 60 keeps at least %1% of each real frame and adds up to %2% from each neighboring midpoint. "
                     "Missing samples leave the original unchanged.").arg(100.-strength*.5).arg(strength*.25));
@@ -8496,8 +8511,13 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                 const auto inherited = useDefault ? QString() :
                     profileValue(list->item(0)->data(Qt::UserRole).toString(),effectKey).trimmed();
                 const auto effect = ownEffect.isEmpty() ? inherited : ownEffect;
-                if (configured=="30" && !effect.isEmpty() && effect!="standard") configured=effect;
-                if (resetChoice=="30" && !inherited.isEmpty() && inherited!="standard") resetChoice=inherited;
+                auto resolvedMode=[](const QString& rate,const QString& effectName) {
+                    if(effectName.isEmpty() || effectName=="standard")return rate;
+                    const bool native=MotionConfig::NativeVariant(effectName.toStdString());
+                    return ((rate=="60" && native) || (rate=="30" && !native))?effectName:rate;
+                };
+                configured=resolvedMode(configured,effect);
+                resetChoice=resolvedMode(resetChoice,inherited);
                 if (raw.isEmpty()) raw = ownRate.isEmpty()?ownEffect:ownRate;
             }
             field.widget->setProperty("resetValue", resetChoice);

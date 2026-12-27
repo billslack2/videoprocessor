@@ -401,7 +401,10 @@ struct Fixture {
     void verifyNative(int tick,int strength,bool caption) {
         read(tick%2==0);
         double sharp=0,exposed=0,slope=0,energy=0;
-        const double amount=strength*.005;
+        static_assert(SportsPan==10,"Reference offsets require the 10px pan");
+        const bool five=settings.FiveSamples(),adaptive=settings.AdaptiveExposure();
+        const double amount=strength*(adaptive || settings.filmFiSportsMode=="native_ultra"?.0065:.005);
+        double wrong=0;
         for(int y=0;y<SampleH;++y)for(int x=0;x<SampleW;++x) {
             const double actual=readback[4*(y*SampleW+x)+1]/255.;
             if(caption && x>=SampleW/2-32 && x<SampleW/2+32 && y>=SampleH/2-16 && y<SampleH/2+16) {
@@ -410,7 +413,12 @@ struct Fixture {
             }
             const auto* p=&pixels[(Y+y)*Stride+X+x+tick*SportsPan];
             const double center=XMConvertHalfToFloat(p->y);
-            const double d=.5*(XMConvertHalfToFloat(p[-SportsPan/2].y)+XMConvertHalfToFloat(p[SportsPan/2].y))-center;
+            auto channel=[&](int i){return double(XMConvertHalfToFloat(p[i].y));};
+            const double midpoint=.5*(channel(-5)+channel(5))-center;
+            const double quarters=.125*(channel(-8)+channel(-7)+channel(-3)+channel(-2)+
+                                         channel(2)+channel(3)+channel(7)+channel(8))-center;
+            const double d=five?quarters:midpoint;
+            wrong+=std::abs(actual-center-amount*(five?midpoint:quarters));
             sharp+=std::abs(actual-center);
             exposed+=std::abs(actual-center-amount*d);
             slope+=(actual-center)*d;
@@ -419,7 +427,9 @@ struct Fixture {
         const double measured=slope/energy;
         std::printf("native_tick=%d protected=%d weight_expected=%.3f measured=%.3f MAE(exposure,sharp)=%.6f,%.6f\n",
             tick,int(caption),amount,measured,exposed/(SampleW*SampleH),sharp/(SampleW*SampleH));
-        require(exposed/(SampleW*SampleH)<.003 && std::abs(measured-amount)<.035 &&
+        std::printf("native_variant=%s alternate_mae=%.6f\n",settings.SportsEffect().c_str(),wrong/(SampleW*SampleH));
+        if(!caption && strength==100)require(exposed<wrong,"Native sample locations wrong");
+        require(exposed/(SampleW*SampleH)<.003 && std::abs(measured-amount)<(adaptive?.10:.035) &&
             (caption || exposed<sharp),"Wrong Native 60 samples, exposure or strength");
     }
     void runSports(double hz,int strength,int epoch,int fps=30,const std::string& effect="standard") {
@@ -600,9 +610,10 @@ int main(int argc,char** argv) {
         const bool sportsOnly=argc==2 && std::string(argv[1])=="--sports-only";
         const bool sports20Only=argc==2 && std::string(argv[1])=="--sports20-only";
         const bool lab=argc==2 && std::string(argv[1])=="--lab";
-        const bool native=argc==2 && std::string(argv[1])=="--native60";
+        const bool variants=argc==2 && std::string(argv[1])=="--native-lab";
+        const bool native=variants || (argc==2 && std::string(argv[1])=="--native60");
         require(argc==1 || lab || native || sportsOnly || sports20Only,
-            "Usage: TemporalSmoke [--sports-only|--sports20-only|--lab|--native60]");
+            "Usage: TemporalSmoke [--sports-only|--sports20-only|--lab|--native60|--native-lab]");
         Fixture f;
         f.init();
         if(!native && !lab && !sportsOnly && !sports20Only) {
@@ -632,7 +643,14 @@ int main(int argc,char** argv) {
             std::puts("PASS 4K Subframe, Pan Smooth and Adaptive");
         }
         require(f.errors.load()==0,"libplacebo error");
-        if(native || argc==1) {
+        if(variants || argc==1) {
+            int epoch=40;
+            for(const char* mode:{"native_five_adaptive","native_ultra","native_five","native_adaptive"})
+                for(double hz:{60000./1001.,60.})f.runSports(hz,100,epoch++,60,mode);
+            require(f.errors.load()==0,"Native variants libplacebo error");
+            std::puts("PASS Native 60 Ultra, Five-Sample, Adaptive, Five-Sample Adaptive");
+        }
+        if((native && !variants) || argc==1) {
             int epoch=21;
             for(int strength:{60,30,100})for(double hz:{60000./1001.,60.})
                 f.runSports(hz,strength,epoch++,60,"native60");

@@ -22323,9 +22323,11 @@ releaseDriftBaseRetention =
             const auto peak=temporalRenderer.TakeFilmFiPeak();
             const auto worker=temporalRenderer.TakeFilmFiWorkerWindow();
             if(activeSettings.motion.Native60())
-                DebugLog::Log("VP FilmFI Native 60: source=%llu pairs=%llu blended=%llu passthrough=%llu original_min_pct=%.1f each_side_max_pct=%.2f",
+                DebugLog::Log("VP FilmFI Native 60: source=%llu pairs=%llu blended=%llu passthrough=%llu original_min_pct=%.1f each_side_max_pct=%.2f samples=%d adaptive=%d effect=%s",
                     sourceSequence,counts.nativePairs,counts.nativeBlends,counts.nativeFallbacks,
-                    100.-200.*activeSettings.motion.NativeSideWeight(),100.*activeSettings.motion.NativeSideWeight());
+                    100.-200.*activeSettings.motion.NativeSideWeight(),100.*activeSettings.motion.NativeSideWeight(),
+                    activeSettings.motion.FiveSamples()?5:3,int(activeSettings.motion.AdaptiveExposure()),
+                    activeSettings.motion.SportsEffect().c_str());
             if(activeSettings.motion.SportsEffect()!="standard")
                 DebugLog::Log("VP FilmFI sports: effect=%s analysis_width=%u fast_pairs=%u retries=%u exposure_pairs=%u pan_corrections=%u peak_px=%.3f",
                     activeSettings.motion.SportsEffect().c_str(),worker.width,worker.fast,worker.retries,

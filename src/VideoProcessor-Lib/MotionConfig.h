@@ -14,7 +14,12 @@ inline bool ParseFilmFiSportsFps(const std::string& value,int& fps) {
     fps=text=="60"?60:text=="20"?20:30;
     return true;
 }
+inline bool NativeVariant(const std::string& value) {
+    return value=="native_ultra" || value=="native_five" ||
+           value=="native_adaptive" || value=="native_five_adaptive";
+}
 inline bool SportsMode(const std::string& value) {
+    if(NativeVariant(value))return true;
     return value=="standard" || value=="subframe" || value=="pan" || value=="adaptive";
 }
 inline bool SportsRate(double hz) {
@@ -48,20 +53,27 @@ struct Settings {
     int filmFiSportsFps=FilmFiSportsFpsDefault;
     std::string filmFiSportsMode="standard";
     bool Native60() const {return filmFi && filmFiSports && filmFiSportsFps==60;}
-    // Strength spans the range from no exposure to equal real and total
-    // generated contributions. Keep at least half of every real frame.
+    bool FiveSamples() const {
+        return Native60() && (filmFiSportsMode=="native_five" || filmFiSportsMode=="native_five_adaptive");
+    }
+    bool AdaptiveExposure() const {
+        return Native60() && (filmFiSportsMode=="native_adaptive" || filmFiSportsMode=="native_five_adaptive");
+    }
+    // Total budget for one side. A five-sample pair splits this equally.
     float NativeSideWeight() const {
-        return (filmFiStrength<0?0:filmFiStrength>100?100:filmFiStrength)*.0025f;
+        const bool boost=AdaptiveExposure() || (Native60() && filmFiSportsMode=="native_ultra");
+        return (filmFiStrength<0?0:filmFiStrength>100?100:filmFiStrength)*(boost?.00325f:.0025f);
     }
     std::string SportsEffect() const {
-        if(Native60())return "native60";
-        return filmFi && filmFiSports && filmFiSportsFps==30 ? filmFiSportsMode : "standard";
+        if(Native60())return NativeVariant(filmFiSportsMode)?filmFiSportsMode:"native60";
+        return filmFi && filmFiSports && filmFiSportsFps==30 && !NativeVariant(filmFiSportsMode) ?
+            filmFiSportsMode : "standard";
     }
     std::string Fingerprint() const {
         return smoothMotion+"|"+mixer+"|"+deinterlace+"|"+algorithm+"|"+fieldOrder+"|"+cadence+"|"+(skipSpatial?"1":"0")+
             "|"+(filmFi?"1":"0")+"|"+std::to_string(filmFiStrength)+
             (filmFi?"|"+filmFiRefreshRate:"")+
-            (filmFi && filmFiSports?(Native60()?"|native60":filmFiSportsFps==20?"|sports20":"|sports|"+filmFiSportsMode):"");
+            (filmFi && filmFiSports?(Native60()?"|60|"+SportsEffect():filmFiSportsFps==20?"|sports20":"|sports|"+SportsEffect()):"");
     }
 };
 inline void Read(const ConfigFile& config,const std::string& section,Settings& settings) {

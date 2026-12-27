@@ -1308,6 +1308,20 @@ TEST_CLASS(MotionRendererTests){public:
         }
         auto counts=t.ProcessingSnapshot();
         Assert::AreEqual(uint64_t(21),counts.nativeFallbacks);
+        for(const char* variant:{"native_ultra","native_five","native_adaptive","native_five_adaptive"}) {
+            cfg.filmFiSportsMode=variant;
+            for(uint64_t seq=1;seq<=6;++seq) {
+                t.Begin(cfg,60.,60.,false,0,1,seq,seq/60.,false);
+                if(seq==1)Assert::AreEqual(size_t(0),t.HistoryDepth());
+                Assert::IsTrue(t.Capture(g.device->gpu,g.cleanInput,seq));
+                if(seq<=2)continue;
+                auto params=pl_render_fast_params;
+                Assert::IsTrue(t.Render(g.renderer,g.cleanInput,g.output,params));
+                t.MarkSubmitted();
+                Assert::AreEqual(seq-2,t.SelectedPacketSequence());
+            }
+        }
+        Assert::AreEqual(uint64_t(37),t.ProcessingSnapshot().nativeFallbacks);
         Assert::AreEqual(uint64_t(0),counts.nativeBlends);
         cfg.filmFiSportsFps=30;
         t.Begin(cfg,60.,60.,false,0,1,24,24./60.,false);

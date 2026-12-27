@@ -12,7 +12,13 @@ struct Surfaces {
     ID3D11Texture2D* input[2]{};
     ID3D11Texture2D* output[MaxOutputs]{};
 };
-enum class Effect : unsigned { Standard, Subframe, Pan, Adaptive };
+enum class Effect : unsigned { Standard, Subframe, Pan, Adaptive, NativeFive, NativeAdaptive, NativeFiveAdaptive };
+inline bool NativeExposure(Effect e) {
+    return e==Effect::NativeFive || e==Effect::NativeAdaptive || e==Effect::NativeFiveAdaptive;
+}
+// Native exposure jobs publish one pair average at t=.5. In the five-sample
+// modes the two RGB samples at t=.25 and t=.75 are combined before upload.
+// Only native adaptive results use the internal surface alpha as confidence.
 struct Report {
     unsigned analysisWidth=0;
     bool retry=false;
