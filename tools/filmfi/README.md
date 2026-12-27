@@ -2,6 +2,33 @@
 
 This trial targets Windows x64, an RTX 3080 (sm_86), D3D11 and API 388. VP loads the optional provider from `filmfi\VpFilmFi.dll` beside the player. The ordinary VP build has no CUDA, Python or TensorRT dependency. The integration uses the [FilmFI v0.9.6 source](https://github.com/FoLLgoTT/FilmFI/tree/9fb8556ab66f8b7520217175a7447c7361b8c300) and [matching model and runtime package](https://github.com/FoLLgoTT/FilmFI/releases/tag/v0.9.6). Leave DirectShow filters and registration unchanged.
 
+## Experimental sports profiles (private V2 provider)
+
+For matched progressive 59.94 or 60 Hz input and output, set filmfi and
+filmfi_sports to true. With filmfi_sports_fps set to 30 the optional
+filmfi_sports_mode setting accepts the following values.
+
+- standard keeps the real anchors and reconstructs every midpoint.
+- subframe integrates a centered 1:2:1 exposure on every tick. FilmFI
+  warps the 3/8, 1/2 and 5/8 positions between real anchors. At the closing
+  anchor, sample the real image at its center and at symmetric offsets
+  projected from endpoint flow. This approximates a 120 Hz sample spacing,
+  without waiting for the following pair or changing the output rate.
+- pan corrects background positions using camera velocity changes across
+  successive fits, bounded to 0.15% of image width. The camera mask limits
+  correction to regions consistent with camera motion. Constant velocity,
+  invalid fits and cuts do not accumulate a shift.
+- adaptive uses FilmFI ResolutionSwitch at 960 and 480 analysis pixels
+  across UHD. Retry a fast pair at lower resolution and switch back on calm
+  motion. The first use loads two extra model sizes on the worker.
+
+At lower strength the original at each corresponding time contributes
+to the result. Late, disallowed or missing work uses the current original.
+The separate 20 fps setting uses standard thirds only. The film path below
+retains its own rate and strength rules. Use TemporalSmoke --lab for UHD
+pixel, cue, phase and deadline tests. See the VP FilmFI sports log for
+completed exposures, pan corrections, analysis width and retries.
+
 ## Trying it
 
 In Config, open **VP Renderer → FilmFI** and select a Motion profile. Enable FilmFI and choose a refresh rate. Strength defaults to 60% and accepts 5–100% in steps of five. The saved Smooth Motion mode and mixer remain independent.
@@ -36,7 +63,7 @@ The five-second reports separate display scheduling from GPU work.
 
 - VP retains ownership of HDMI timing, crop, composition, HDR and presentation. FilmFI schedules its own display ticks and uses two source frames of history (about 83 ms at 24 fps). There is no additional source queue.
 - ProcessSource caches full-range FP16 RGB after VP scaling, tone mapping and LUT processing. Changing the processing contract can invalidate the cache. Final output conversion, dithering and OSD stay on the display clock.
-- One worker uses the pinned FilmFI IFRNet-L encoder and flow models, pair statistics, cut and shot policy, camera fit and flow derivation. The 0.1875 network setting gives 720×405 padded to 720×416 for UHD. VP-specific CUDA kernels sample the RGB inputs and warp RGB at full output resolution. This avoids a 4:2:0 round trip. The experiment omits adaptive resolution, DirectShow clock correction and cut extrapolation.
+- One worker uses the pinned FilmFI IFRNet-L encoder and flow models, pair statistics, cut and shot policy, camera fit and flow derivation. The 0.1875 network setting gives 720×405 padded to 720×416 for UHD. VP-specific CUDA kernels sample the RGB inputs and warp RGB at full output resolution. This avoids a 4:2:0 round trip. Only Sports Adaptive changes resolution. VP omits DirectShow clock correction and cut extrapolation.
 - D3D11 signals a fence after copying the two processed pictures. CUDA waits only on the worker. A single in-flight pair produces up to three phases. The render thread accepts only matching processed signatures, strength and timing. The two shared surface sets use about 633 MiB at UHD, in addition to network and VP resources. The first model load or engine build can take several seconds.
 - Cuts, flow vetoes, fast-scene vetoes, changed geometry, missing runtime and late results keep VP on its scheduled source. Reconstruction uses originals around known text or missing cue evidence. This can switch motion character while subtitles are visible. Classic and Off can still expose burned-in text or UI to interpolation. Inspect these cases during live trials.
 - A local test build should retain its own configuration, state, shader cache, engine cache and logs. Use trusted private model and cache folders. Keep the accompanying license files with the local runtime. The provider and third-party payload are outside the standard installer and portable release.

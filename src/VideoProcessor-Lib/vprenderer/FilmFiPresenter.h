@@ -14,6 +14,8 @@ namespace VpFilmFi {
 enum class Lookup { Hit, Missing, Pending, Policy, Phase, Strength };
 struct WorkerWindow {
     unsigned jobs=0,fenceUs=0,processUs=0,totalUs=0;
+    unsigned width=0,retries=0,fast=0,subframePairs=0,panCorrections=0;
+    float maxCorrection=0;
 };
 // One job outstanding, zero pending. The render thread never waits for a
 // fence, CUDA or model construction. The two mailboxes alternate so a new
@@ -61,7 +63,7 @@ class Presenter {
                 static const auto load=[&]() -> LoadApi {
                     auto mod=LoadLibraryExW((path+L"\\VpFilmFi.dll").c_str(),nullptr,
                         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
-                    return mod?reinterpret_cast<LoadApi>(GetProcAddress(mod,"VpFilmFiV1")):nullptr;
+                    return mod?reinterpret_cast<LoadApi>(GetProcAddress(mod,"VpFilmFiV2")):nullptr;
                 }();
                 if(!load || !(api=load()))throw "provider or dependency unavailable";
                 provider=api->create(device.Get(),w,h,path.c_str(),images,error,sizeof(error));
@@ -76,13 +78,20 @@ class Presenter {
                        fence->GetCompletedValue()==UINT64_MAX)throw "D3D11 fence failed";
                     if(stop.load())break;
                     const auto processing=Clock::now();
-                    const auto result=api->process(provider,&jobs[current],error,sizeof(error));
+                    Report report{};
+                    const auto result=api->process(provider,&jobs[current],&report,error,sizeof(error));
                     if(result==Result::Error)throw "GPU inference failed";
                     const auto end=Clock::now();
                     const auto us=[](Clock::duration elapsed) {
                         return static_cast<unsigned>(std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count());
                     };
                     latest={1,us(processing-start),us(end-processing),us(end-start)};
+                    latest.width=report.analysisWidth;
+                    latest.retries=report.retry;
+                    latest.fast=jobs[current].effect==Effect::Adaptive && report.analysisWidth<=512;
+                    latest.subframePairs=result==Result::Generated && jobs[current].effect==Effect::Subframe;
+                    latest.maxCorrection=report.correctionPixels;
+                    latest.panCorrections=report.correctionPixels>.01f;
                     if(latest.totalUs>worstUs.load())worstUs=latest.totalUs;
                     results[current]=result==Result::Generated?Lookup::Hit:Lookup::Policy;
                     state=State::Ready;
@@ -109,6 +118,12 @@ class Presenter {
         auto& sample=worker->latest;
         if(!sample.jobs)return;
         ++window.jobs;
+        window.width=sample.width;
+        window.retries+=sample.retries;
+        window.fast+=sample.fast;
+        window.subframePairs+=sample.subframePairs;
+        window.panCorrections+=sample.panCorrections;
+        window.maxCorrection=(std::max)(window.maxCorrection,sample.maxCorrection);
         if(sample.fenceUs>window.fenceUs)window.fenceUs=sample.fenceUs;
         if(sample.processUs>window.processUs)window.processUs=sample.processUs;
         if(sample.totalUs>window.totalUs)window.totalUs=sample.totalUs;
@@ -228,7 +243,7 @@ public:
     }
     pl_tex Find(uint64_t a,uint64_t b,double phase,int strength,Lookup* reason=nullptr) const {
         if(reason)*reason=Lookup::Missing;
-        if(!wrapped||failed||phase<=1e-6||phase>=1.0)return nullptr;
+        if(!wrapped||failed||phase<=1e-6||phase>1.0)return nullptr;
         for(unsigned i=0;i<Slots;++i) {
             const auto& job=worker->jobs[i];
             if(job.a!=a||job.b!=b)continue;

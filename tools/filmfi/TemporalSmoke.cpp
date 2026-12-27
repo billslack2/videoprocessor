@@ -381,7 +381,26 @@ struct Fixture {
         else require(err[0]<err[2] && (strength==100 || err[0]<err[4]) &&
                      (stride!=3 || err[0]<err[5]),"Sports phase or original blend incorrect");
     }
-    void runSports(double hz,int strength,int epoch,int fps=30) {
+    void verifyExposure(int tick) {
+        // 20-pixel motion between anchors gives +/-2.5 pixels for the
+        // two side samples. Compare against sharp output at the same time.
+        read(tick%2==0);
+        double exposure=0,sharp=0;
+        for(int y=0;y<SampleH;++y)for(int x=0;x<SampleW;++x) {
+            const auto* p=&pixels[(Y+y)*Stride+X+x+tick*SportsPan];
+            const auto at=[&](int distance){return XMConvertHalfToFloat(p[distance].y);};
+            const double expected=.5*at(0)+.125*(at(-3)+at(-2)+at(2)+at(3));
+            const double actual=readback[4*(y*SampleW+x)+1]/255.;
+            exposure+=std::abs(actual-expected);
+            sharp+=std::abs(actual-at(0));
+        }
+        std::printf("exposure_tick=%d MAE(exposure,sharp)=%.6f,%.6f\n",tick,
+            exposure/(SampleW*SampleH),sharp/(SampleW*SampleH));
+        require(exposure<sharp*.85 && exposure/(SampleW*SampleH)<.004,"Subframe exposure absent or shifted");
+    }
+    void runSports(double hz,int strength,int epoch,int fps=30,const std::string& effect="standard") {
+        settings.filmFiSportsMode=effect;
+        const bool dual=effect=="subframe" || effect=="pan";
         const int stride=60/fps,delay=fps==20?Sports20Delay:Preroll;
         const int firstCaption=SettledEnd+stride+1,lastCaption=firstCaption+stride-2;
         settings.filmFiSports=true;
@@ -442,7 +461,7 @@ struct Fixture {
             const auto fallback=after.filmFiFallback-prior.filmFiFallback;
             const auto original=after.filmFiOriginal-prior.filmFiOriginal;
             const int phase=tick%stride;
-            require(original==(phase?0u:1u) && generated+fallback==(phase?1u:0u) &&
+            require(original==((phase||dual)?0u:1u) && generated+fallback==((phase||dual)?1u:0u) &&
                     after.outputRenders==prior.outputRenders+1,"Sports output parity or accounting error");
             const auto renders=after.sourceRenders-prior.sourceRenders;
             require(renders<=2 && (!settled || renders==1),"Sports exceeded one settled source render per tick");
@@ -454,7 +473,7 @@ struct Fixture {
                 if(previous!=Clock::time_point{})maxGap=std::max(maxGap,ms(end-previous));
                 previous=end;
                 if(generated && !phaseHits[phase]++) {
-                    saveCenter(phase==2);
+                    saveCenter(phase==2 || phase==0);
                     sampleTick[phase]=tick;
                 }
             }
@@ -475,10 +494,19 @@ struct Fixture {
                     f.pending-old.pending,f.policy-old.policy,maxCapture,maxDraw,maxCombined,overBudget,maxGap,
                     worker.jobs,worker.fenceUs,worker.processUs,worker.totalUs,peak.totalMs,t.FilmFiStatus());
                 require(worker.jobs && f.Total()==after.filmFiFallback,"No Sports work or unclassified fallback");
+                std::printf("effect=%s endpoints=%d width=%u exposure_pairs=%u max_pan_px=%.3f\n",
+                    effect.c_str(),phaseHits[0],worker.width,worker.subframePairs,worker.maxCorrection);
+                if(dual)require(phaseHits[0]>0 && phaseHits[1]>0,"Missing effect phase");
+                if(effect=="adaptive")require(worker.width==960,"Adaptive missed detailed network");
+                if(effect=="subframe") {
+                    require(worker.subframePairs>0,"Subframe jobs absent");
+                    verifyExposure(sampleTick[0]);
+                    verifyExposure(sampleTick[1]);
+                }
                 // Separate samples avoid CPU readback between the two outputs.
                 for(int j=1;j<stride;++j) {
                     require(sampleTick[j]>=0,"No generated output at a required Sports phase");
-                    verifySportsPixels(sampleTick[j],stride,strength,false);
+                    if(effect!="subframe")verifySportsPixels(sampleTick[j],stride,strength,false);
                 }
             }
             if(tick>=firstCaption) {
@@ -532,10 +560,11 @@ int main(int argc,char** argv) {
     try {
         const bool sportsOnly=argc==2 && std::string(argv[1])=="--sports-only";
         const bool sports20Only=argc==2 && std::string(argv[1])=="--sports20-only";
-        require(argc==1 || sportsOnly || sports20Only,"Usage: TemporalSmoke [--sports-only|--sports20-only]");
+        const bool lab=argc==2 && std::string(argv[1])=="--lab";
+        require(argc==1 || lab || sportsOnly || sports20Only,"Usage: TemporalSmoke [--sports-only|--sports20-only|--lab]");
         Fixture f;
         f.init();
-        if(!sportsOnly && !sports20Only) {
+        if(!lab && !sportsOnly && !sports20Only) {
             f.checkStartupPrograms();
             f.run(false);
             f.run(true);
@@ -544,12 +573,23 @@ int main(int argc,char** argv) {
             require(f.errors.load()==0,"libplacebo error");
             std::puts("PASS 4K 24 -> 60 Hz offscreen TemporalRenderer + FilmFI");
         }
-        if(!sports20Only) {
+        if(!lab && !sports20Only) {
             f.runSports(60000./1001.,100,5);
             f.runSports(60.,50,6);
         }
-        f.runSports(60000./1001.,100,7,20);
-        f.runSports(60.,50,8,20);
+        if(!lab) {
+            f.runSports(60000./1001.,100,7,20);
+            f.runSports(60.,50,8,20);
+        }
+        if(lab || argc==1) {
+            int epoch=11;
+            for(const auto* mode:{"subframe","pan","adaptive"}) {
+                f.runSports(60000./1001.,100,epoch++,30,mode);
+                f.runSports(60.,100,epoch++,30,mode);
+            }
+            require(f.errors.load()==0,"Sports lab libplacebo error");
+            std::puts("PASS 4K Subframe, Pan Smooth and Adaptive");
+        }
         require(f.errors.load()==0,"libplacebo error");
         std::puts("PASS 4K 59.94/60 Hz offscreen TemporalRenderer + FilmFI Sports");
         return 0;

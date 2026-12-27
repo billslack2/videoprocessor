@@ -10702,6 +10702,7 @@ struct LibplaceboVideoRenderer::Impl
         currentTransport.motion.filmFi=next.motion.filmFi;
         currentTransport.motion.filmFiSports=next.motion.filmFiSports;
         currentTransport.motion.filmFiSportsFps=next.motion.filmFiSportsFps;
+        currentTransport.motion.filmFiSportsMode=next.motion.filmFiSportsMode;
         currentTransport.motion.filmFiStrength=next.motion.filmFiStrength;
         currentTransport.motion.filmFiRefreshRate=next.motion.filmFiRefreshRate;
 		currentTransport.debandStrength = next.debandStrength;
@@ -11210,6 +11211,7 @@ struct LibplaceboVideoRenderer::Impl
             current.motion.filmFi==next.motion.filmFi &&
             current.motion.filmFiSports==next.motion.filmFiSports &&
             current.motion.filmFiSportsFps==next.motion.filmFiSportsFps &&
+            current.motion.filmFiSportsMode==next.motion.filmFiSportsMode &&
             current.motion.filmFiStrength==next.motion.filmFiStrength &&
             current.motion.filmFiRefreshRate==next.motion.filmFiRefreshRate) return false;
         RendererSettings candidate=current;
@@ -11217,6 +11219,7 @@ struct LibplaceboVideoRenderer::Impl
         candidate.motion.filmFi=next.motion.filmFi;
         candidate.motion.filmFiSports=next.motion.filmFiSports;
         candidate.motion.filmFiSportsFps=next.motion.filmFiSportsFps;
+        candidate.motion.filmFiSportsMode=next.motion.filmFiSportsMode;
         candidate.motion.filmFiStrength=next.motion.filmFiStrength;
         candidate.motion.filmFiRefreshRate=next.motion.filmFiRefreshRate;
         return EffectiveSettingsFingerprint(candidate)==EffectiveSettingsFingerprint(next);
@@ -22304,14 +22307,14 @@ releaseDriftBaseRetention =
         if (activeSettings.motion.filmFi && GetTickCount64()-lastFilmFiLog>=5000) {
             lastFilmFiLog=GetTickCount64();
             const auto& counts=temporalRenderer.ProcessingSnapshot();
-            DebugLog::Log("VP FilmFI: active=%d status=%s strength=%d source=%llu selected=%llu output_hz=%.4f cumulative_pairs=%llu generated=%llu original=%llu fallback=%llu worker_max_us=%u all_source_renders=%llu all_source_reuses=%llu mode=%s sports_fps=%d first_third=%llu second_third=%llu",
+            DebugLog::Log("VP FilmFI: active=%d status=%s strength=%d source=%llu selected=%llu output_hz=%.4f cumulative_pairs=%llu generated=%llu original=%llu fallback=%llu worker_max_us=%u all_source_renders=%llu all_source_reuses=%llu mode=%s sports_fps=%d first_third=%llu second_third=%llu effect=%s",
                 int(temporalRenderer.FilmFiActive()),temporalRenderer.FilmFiStatus(),
                 activeSettings.motion.filmFiStrength,sourceSequence,temporalRenderer.SelectedPacketSequence(),
                 temporalRenderer.ScheduledOutputRateHz(),counts.filmFiQueued,counts.filmFiGenerated,
                 counts.filmFiOriginal,counts.filmFiFallback,temporalRenderer.FilmFiWorkerWorstUs(),
                 counts.sourceRenders,counts.sourceReuses,activeSettings.motion.filmFiSports?"sports":"film",
                 activeSettings.motion.filmFiSports?activeSettings.motion.filmFiSportsFps:0,
-                counts.sportsFirstThird,counts.sportsSecondThird);
+                counts.sportsFirstThird,counts.sportsSecondThird,activeSettings.motion.SportsEffect().c_str());
             if (temporalRenderer.FilmFiActive())
                 DebugLog::Log("VP FilmFI cadence: source=%llu display_hz=%.6f credit_hz=%.6f timeline_hz=%.6f waited=%u window_hz=%.6f",
                     sourceSequence,filmFiDisplayHz,filmFiCadence.MeasuredHz(),temporalRenderer.ScheduledOutputRateHz(),
@@ -22319,6 +22322,10 @@ releaseDriftBaseRetention =
             const auto& f=counts.filmFiReasons;
             const auto peak=temporalRenderer.TakeFilmFiPeak();
             const auto worker=temporalRenderer.TakeFilmFiWorkerWindow();
+            if(activeSettings.motion.SportsEffect()!="standard")
+                DebugLog::Log("VP FilmFI sports: effect=%s analysis_width=%u fast_pairs=%u retries=%u exposure_pairs=%u pan_corrections=%u peak_px=%.3f",
+                    activeSettings.motion.SportsEffect().c_str(),worker.width,worker.fast,worker.retries,
+                    worker.subframePairs,worker.panCorrections,worker.maxCorrection);
             DebugLog::Log("VP FilmFI fallback totals: source=%llu unavailable=%llu geometry=%llu protected=%llu continuity=%llu missing=%llu pending=%llu policy=%llu phase=%llu strength_changed=%llu fresh_surfaces=%llu recycled_surfaces=%llu",
                 sourceSequence,f.unavailable,f.geometry,f.protectedCue,f.continuity,f.missing,
                 f.pending,f.policy,f.phase,f.strength,counts.filmFiFreshSurfaces,counts.filmFiRecycledSurfaces);

@@ -14,6 +14,9 @@ inline bool ParseFilmFiSportsFps(const std::string& value,int& fps) {
     fps=text=="20"?20:30;
     return true;
 }
+inline bool SportsMode(const std::string& value) {
+    return value=="standard" || value=="subframe" || value=="pan" || value=="adaptive";
+}
 inline bool SportsRate(double hz) {
     return hz>=59.8 && hz<=60.2;
 }
@@ -43,11 +46,15 @@ struct Settings {
     std::string filmFiRefreshRate="best";
     bool filmFiSports=false;
     int filmFiSportsFps=FilmFiSportsFpsDefault;
+    std::string filmFiSportsMode="standard";
+    std::string SportsEffect() const {
+        return filmFi && filmFiSports && filmFiSportsFps==30 ? filmFiSportsMode : "standard";
+    }
     std::string Fingerprint() const {
         return smoothMotion+"|"+mixer+"|"+deinterlace+"|"+algorithm+"|"+fieldOrder+"|"+cadence+"|"+(skipSpatial?"1":"0")+
             "|"+(filmFi?"1":"0")+"|"+std::to_string(filmFiStrength)+
             (filmFi?"|"+filmFiRefreshRate:"")+
-            (filmFi && filmFiSports?(filmFiSportsFps==20?"|sports20":"|sports"):"");
+            (filmFi && filmFiSports?(filmFiSportsFps==20?"|sports20":"|sports|"+filmFiSportsMode):"");
     }
 };
 inline void Read(const ConfigFile& config,const std::string& section,Settings& settings) {
@@ -58,6 +65,9 @@ inline void Read(const ConfigFile& config,const std::string& section,Settings& s
     std::string sportsFps;
     if(config.TryGetString(section,"filmfi_sports_fps",sportsFps))
         ParseFilmFiSportsFps(sportsFps,settings.filmFiSportsFps);
+    std::string effect;
+    if(config.TryGetString(section,"filmfi_sports_mode",effect) && SportsMode(ConfigFile::Trim(effect)))
+        settings.filmFiSportsMode=ConfigFile::Trim(effect);
     std::string strength;
     if(config.TryGetString(section,"filmfi_strength",strength))
         ParseFilmFiStrength(strength,settings.filmFiStrength);

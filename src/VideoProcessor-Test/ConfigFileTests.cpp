@@ -1207,6 +1207,32 @@ namespace VideoProcessorTest
             for(double hz:{23.976,29.97,50.,59.79,60.21,120.})Assert::IsFalse(MotionConfig::SportsRate(hz));
         }
 
+        TEST_METHOD(FilmFiSportsModesAffectOnlyThirtyAndSurviveProfileSelection)
+        {
+            std::string error;
+            for(const char* mode:{"standard","subframe","adaptive","pan"}) {
+                CachedConfigTestFile file;
+                std::ofstream(file.path) << "[vprenderer.motion.Sports]\nfilmfi: true\nfilmfi_sports: true\n"
+                    "filmfi_sports_fps: 30\nfilmfi_sports_mode: " << mode << "\n";
+                ConfigFile config;
+                Assert::IsTrue(config.Load(file.path));
+                RendererProfileConfig::Model model;
+                Assert::IsTrue(RendererProfileConfig::Read(config,model,error));
+                auto& values=model.profiles.at("motion.sports").settings;
+                Assert::AreEqual(std::string(mode),values.at("filmfi_sports_mode"));
+                MotionConfig::Settings settings;
+                MotionConfig::Read(config,"vprenderer.motion.sports",settings);
+                Assert::AreEqual(std::string(mode),settings.SportsEffect());
+                auto ref=settings;ref.filmFiSportsMode="standard";
+                Assert::IsTrue((ref.Fingerprint()==settings.Fingerprint())==(std::string(mode)=="standard"));
+                settings.filmFiSportsFps=20;
+                Assert::AreEqual(std::string("standard"),settings.SportsEffect());
+                settings.filmFiSportsFps=30;settings.filmFiSports=false;
+                Assert::AreEqual(std::string("standard"),settings.SportsEffect());
+            }
+            Assert::IsFalse(RendererProfileConfig::ValidateProfileSetting("motion","filmfi_sports_mode","auto",error));
+        }
+
         TEST_METHOD(FilmFiSportsFpsOverridesOnlyActiveSportsProfiles)
         {
             CachedConfigTestFile file;

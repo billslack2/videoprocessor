@@ -691,6 +691,7 @@ namespace RendererProfileConfig
             if(key=="smooth_motion")return IsChoice(value,{"off","auto","always"});
             if(key=="frame_mixer")return IsChoice(value,{"oversample","hermite","linear","cubic","mitchell_clamp"});
             if(key=="filmfi" || key=="filmfi_sports")return IsBoolean(value);
+            if(key=="filmfi_sports_mode")return MotionConfig::SportsMode(value);
             if(key=="filmfi_sports_fps") {
                 expected="20 or 30";
                 int fps=0;

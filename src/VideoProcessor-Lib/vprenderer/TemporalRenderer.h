@@ -543,6 +543,7 @@ public:
             outputPts=history.size()>=stride ? history[history.size()-stride]->pts : pts-stride*sourceDuration;
             outputs.push_back(outputPts);
             status="FilmFI Sports "+std::to_string(settings.filmFiSportsFps)+"->60 "+
+                (settings.SportsEffect()=="standard"?"":settings.SportsEffect()+" ")+
                 std::to_string(settings.filmFiStrength)+"%; progressive; buffer "+std::to_string(stride)+" frames";
             previousPts=pts;lastSequence=sequence;lastSourceDiscontinuity=discontinuity;
             return;
@@ -1546,6 +1547,12 @@ public:
         const size_t stride=FilmFiStride();
         const size_t offset=sports ? (sequence-sportsOrigin)%stride : 0;
         const bool middle=offset!=0;
+        const auto mode=settings.SportsEffect();
+        const bool dual=mode=="subframe" || mode=="pan";
+        // A dual job owns its midpoint and closing tick. The next job
+        // submitted on the closing tick uses the other mailbox.
+        const size_t position=dual && !middle ? stride : offset;
+        const bool replacement=position!=0;
         // Prime at most one extra surface per sports tick. Once primed,
         // only one new picture has to be processed, in chronological order.
         Stored::Processed* frames[4]={current};
@@ -1569,13 +1576,16 @@ public:
             // thirds together so the second output needs no extra inference.
             VpFilmFi::Job job{};
             job.a=current->signature;job.b=frames[stride]->signature;
-            job.count=unsigned(stride-1);job.strength=100;
-            for(size_t i=1;i<stride;++i)job.phase[i-1]=double(i)/stride;
+            using Effect=VpFilmFi::Effect;
+            job.effect=mode=="subframe"?Effect::Subframe:mode=="pan"?Effect::Pan:
+                mode=="adaptive"?Effect::Adaptive:Effect::Standard;
+            job.count=unsigned(stride-1+dual);job.strength=100;
+            for(unsigned i=0;i<job.count;++i)job.phase[i]=double(i+1)/stride;
             if(filmFi.Submit(current->texture,frames[stride]->texture,job)) {
                 ++processingStatistics.filmFiQueued;
                 Stored::SportsRequest request{};
                 for(size_t i=0;i<=stride;++i)request.signatures[i]=frames[i]->signature;
-                for(size_t i=1;i<stride;++i)history[floor+i]->sports=request;
+                for(size_t i=1;i<=job.count;++i)history[floor+i]->sports=request;
             }
         } else if(!sports && prepared==stride) {
             auto* c=frames[2];
@@ -1595,24 +1605,24 @@ public:
         VpFilmFi::Lookup lookup=VpFilmFi::Lookup::Missing;
         pl_tex generated=nullptr;
         auto reason=guard;
-        if(middle) {
+        if(replacement) {
             auto& request=history[floor]->sports;
             // Validate the full span again on each tick. A late first
             // third falls back to its own original without vetoing the next.
-            const size_t ahead=stride-offset;
-            bool exact=floor>=offset && history.size()>floor+ahead;
+            const size_t ahead=stride-position;
+            bool exact=floor>=position && history.size()>floor+ahead;
             if(!exact)reason=FilmFiGuard::Continuity;
             else {
                 for(size_t i=0;i<stride && reason==FilmFiGuard::Clear;++i)
-                    reason=CheckFilmFiPair(floor-offset+i,source);
+                    reason=CheckFilmFiPair(floor-position+i,source);
                 for(size_t i=0;i<=stride && exact;++i)
                     exact=request.signatures[i] &&
-                        request.signatures[i]==history[floor-offset+i]->processed[0].signature;
+                        request.signatures[i]==history[floor-position+i]->processed[0].signature;
             }
             if(ready && reason==FilmFiGuard::Clear && exact && prepared>=ahead &&
                (!request.decided || request.used)) {
                 generated=SportsPicture(current->texture,filmFi.Find(request.signatures[0],
-                    request.signatures[stride],double(offset)/stride,100,&lookup));
+                    request.signatures[stride],double(position)/stride,100,&lookup));
             }
             request.decided=true;request.used=generated!=nullptr;
         } else if(!sports && b) {
@@ -1621,8 +1631,8 @@ public:
         cueBoundaryDecision=generated?(sports?"filmfi-sports":"filmfi"):pair?"filmfi-source":"filmfi-guard";
         if(generated) {
             picture.planes[0].texture=generated;
-            if(trace && middle)trace->AddCandidate(history[floor-offset]->sequence);
-            if(trace)trace->AddCandidate(history[floor+(middle?stride-offset:1)]->sequence);
+            if(trace && replacement)trace->AddCandidate(history[floor-position]->sequence);
+            if(trace)trace->AddCandidate(history[floor+(replacement?stride-position:1)]->sequence);
         }
         const bool rendered=PresentFilmFi(renderer,picture,target,params);
         if(rendered) {
@@ -1633,7 +1643,7 @@ public:
                     if(offset==1)++processingStatistics.sportsFirstThird;
                     else ++processingStatistics.sportsSecondThird;
                 }
-            } else if(middle || outputPts>history[floor]->pts+1e-8)CountFilmFiFallback(ready,reason,lookup);
+            } else if(replacement || outputPts>history[floor]->pts+1e-8)CountFilmFiFallback(ready,reason,lookup);
             else ++processingStatistics.filmFiOriginal;
             lastHdrStatus=current->hdrStatus;lastHdrStatusAvailable=true;
             lastSubtitleSequence=SelectedSubtitleSequence();

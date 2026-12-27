@@ -83,7 +83,7 @@ struct Test {
         d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
         check(device->CreateTexture2D(&d,nullptr,&staging), "Create readback");
     }
-    void prepare(unsigned slot, unsigned x, bool cut) {
+    void prepare(unsigned slot, unsigned x, bool cut, unsigned span=Pan) {
         for (unsigned i=0;i<2;++i) {
             auto* texture=boxes[slot].input[i];
             if (cut && i==1) {
@@ -92,7 +92,7 @@ struct Test {
                 const float rgba[4]={0,0,0,1};
                 context->ClearRenderTargetView(black.Get(),rgba);
             } else {
-                const unsigned left=x+i*Pan;
+                const unsigned left=x+i*span;
                 D3D11_BOX crop{left,0,0,left+Width,Height,1};
                 context->CopySubresourceRegion(texture,0,0,0,0,panorama.Get(),0,&crop);
             }
@@ -168,7 +168,7 @@ struct Test {
             const auto begin=Clock::now();
             prepare(job.slot,i*Pan,cut);
             const auto process=Clock::now();
-            auto result=api->process(worker.get(),&job,error,sizeof(error));
+            auto result=api->process(worker.get(),&job,nullptr,error,sizeof(error));
             const double ms=elapsed(process), total=elapsed(begin);
             if (result==Result::Error) throw std::runtime_error(error);
             if (cut) {
@@ -190,6 +190,38 @@ struct Test {
         std::printf("settled_pairs=%u generated=%u process_mean_ms=%.3f process_max_ms=%.3f "
                     "copy_fence_and_process_max_ms=%.3f over_24fps_budget=%u\n",
                     Measured,2*Measured,sum/Measured,worst,totalWorst,over);
+        // Use real job boundaries. A 4K pan with changing speed should
+        // trigger bounded corrections, a cut must invalidate all history.
+        unsigned position=0;
+        uint64_t id=1000;
+        for(auto effect:{Effect::Subframe,Effect::Pan,Effect::Adaptive}) {
+            id+=100;
+            bool corrected=false,fast=false,back=false;
+            for(unsigned step:{20u,20u,26u,20u,24u,120u,110u,20u,20u,20u,20u,20u,0u}) {
+                Job job{};
+                job.a=id++;job.b=id;job.slot=unsigned(id%Slots);
+                job.effect=effect;job.strength=100;job.count=effect==Effect::Adaptive?1:2;
+                job.phase[0]=.5;job.phase[1]=1.;
+                prepare(job.slot,position,!step,step);
+                position+=step;
+                Report report{};
+                const auto started=Clock::now();
+                const auto result=api->process(worker.get(),&job,&report,error,sizeof(error));
+                if(result==Result::Error)throw std::runtime_error(error);
+                std::printf("effect=%u span=%u result=%d width=%u retry=%d pan_px=%.3f ms=%.2f\n",
+                    unsigned(effect),step,int(result),report.analysisWidth,int(report.retry),
+                    report.correctionPixels,elapsed(started));
+                std::fflush(stdout);
+                if(!step && result!=Result::Original)throw std::runtime_error("Sports crossed a cut");
+                if(step && step<30 && result!=Result::Generated)throw std::runtime_error("Missed measured pan");
+                if(report.correctionPixels>Width*.00151f)throw std::runtime_error("Unbounded pan");
+                if(report.correctionPixels>.25f)corrected=true;
+                if(report.analysisWidth==480)fast=true;
+                if(step && fast && report.analysisWidth==960)back=true;
+            }
+            if(effect==Effect::Pan && !corrected)throw std::runtime_error("No pan correction");
+            if(effect==Effect::Adaptive && !back)throw std::runtime_error("No fast resolution recovery");
+        }
     }
 };
 } // namespace
@@ -207,9 +239,9 @@ int wmain(int argc,wchar_t** argv) {
             std::fprintf(stderr,"Cannot load VpFilmFi.dll, Win32 error %lu\n",GetLastError());
             return 1;
         }
-        const auto load=reinterpret_cast<LoadApi>(GetProcAddress(module,"VpFilmFiV1"));
+        const auto load=reinterpret_cast<LoadApi>(GetProcAddress(module,"VpFilmFiV2"));
         const auto api=load ? load() : nullptr;
-        if (!api || !api->create || !api->process || !api->destroy) throw std::runtime_error("Invalid VpFilmFiV1");
+        if (!api || !api->create || !api->process || !api->destroy) throw std::runtime_error("Invalid VpFilmFiV2");
         Test test;
         test.init();
         test.run(api,path.c_str());

@@ -5572,10 +5572,14 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         const auto saveChoice = [this, state, key](const std::string& selected) {
             const auto section = state->section.toStdString();
             if (key == "filmfi_sports") {
-                if (selected.empty() || selected == "false")
+                if (selected.empty() || selected == "false") {
                     document_->RemoveKnown(section, "filmfi_sports_fps");
-                else
-                    document_->SetKnown(section, "filmfi_sports_fps", selected);
+                    document_->RemoveKnown(section, "filmfi_sports_mode");
+                } else {
+                    document_->SetKnown(section, "filmfi_sports_fps", selected == "20" ? "20" : "30");
+                    document_->SetKnown(section, "filmfi_sports_mode",
+                        selected == "20" || selected == "30" ? "standard" : selected);
+                }
             }
             if (selected.empty())
                 document_->RemoveKnown(section, key.toStdString().c_str());
@@ -7574,13 +7578,17 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         filmFi->setItemText(filmFi->findData("false"),QStringLiteral("Off (default)"));
         filmFi->setItemText(filmFi->findData("true"),QStringLiteral("On"));
         auto* filmFiSports=addChoice(tr("Mode"),QStringLiteral("filmfi_sports"),
-            {QStringLiteral("false"),QStringLiteral("30"),QStringLiteral("20")});
+            {QStringLiteral("false"),QStringLiteral("30"),QStringLiteral("subframe"),
+             QStringLiteral("adaptive"),QStringLiteral("pan"),QStringLiteral("20")});
         filmFiSports->setAccessibleName(tr("FilmFI mode"));
         filmFiSports->setItemText(filmFiSports->findData("false"),tr("Film (default)"));
         filmFiSports->setItemText(filmFiSports->findData("30"),tr("Sports 30 \u2192 60"));
         filmFiSports->setItemText(filmFiSports->findData("20"),tr("Sports 20 \u2192 60"));
+        filmFiSports->setItemText(filmFiSports->findData("subframe"),tr("Sports 30 Subframe"));
+        filmFiSports->setItemText(filmFiSports->findData("adaptive"),tr("Sports 30 Adaptive"));
+        filmFiSports->setItemText(filmFiSports->findData("pan"),tr("Sports 30 Pan Smooth"));
         filmFiSports->setMinimumWidth(filmFiSports->fontMetrics().horizontalAdvance(
-            filmFiSports->itemText(filmFiSports->findData("30")))+36);
+            filmFiSports->itemText(filmFiSports->findData("pan")))+36);
         auto* filmFiRefresh=addChoice(tr("Refresh rate"),QStringLiteral("filmfi_refresh_rate"),
             {QStringLiteral("best"),QStringLiteral("59.94"),QStringLiteral("60")});
         filmFiRefresh->setItemText(filmFiRefresh->findData("best"),tr("Best match (default)"));
@@ -7638,7 +7646,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             "Enable interpolation after picture processing. FilmFI works independently of Smooth Motion."));
         setMotionHelp(filmFiSports,tr(
             "Film interpolates 23 to 30 fps. Sports uses 59.94p or 60p with matching output. "
-            "Sports 30 keeps every second frame. Sports 20 keeps every third frame."));
+            "Sports 30 uses alternating anchors. Subframe and Pan Smooth also process the anchors. Sports 20 keeps every third frame."));
         filmFiSports->setAccessibleDescription(filmFiSports->toolTip());
         setMotionHelp(filmFiRefresh,tr(
             "Best match chooses a higher refresh rate for supported film inputs and matches the input in Sports. "
@@ -7666,6 +7674,15 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             if(mode=="20")
                 strengthHelp->setText(tr("At 100%, Sports 20 replaces two of every three frames when available. "
                     "Lower values blend each generated frame with its original."));
+            else if(mode=="subframe")
+                strengthHelp->setText(tr("Combines motion samples around each 60 Hz frame to soften strobing. "
+                    "Reduce strength to restore more original detail."));
+            else if(mode=="pan")
+                strengthHelp->setText(tr("Smooths small camera speed changes where the background follows the pan. "
+                    "Lower strength blends in the original."));
+            else if(mode=="adaptive")
+                strengthHelp->setText(tr("Switches from fine motion detail to a wider search during fast pans. "
+                    "At 100%, each available generated midpoint replaces the original."));
             else if(mode=="30")
                 strengthHelp->setText(tr("At 100%, Sports 30 replaces every other frame with a generated midpoint "
                     "when available. Lower values blend in the original frame."));
@@ -8469,7 +8486,14 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                 if (parentRate.isEmpty()) parentRate = QString::number(MotionConfig::FilmFiSportsFpsDefault);
                 if (configured == "true") configured = ownRate.isEmpty() ? parentRate : ownRate;
                 if (resetChoice == "true") resetChoice = parentRate;
-                if (raw.isEmpty()) raw = ownRate;
+                const QString effectKey = QStringLiteral("filmfi_sports_mode");
+                const auto ownEffect = profileValue(section,effectKey).trimmed();
+                const auto inherited = useDefault ? QString() :
+                    profileValue(list->item(0)->data(Qt::UserRole).toString(),effectKey).trimmed();
+                const auto effect = ownEffect.isEmpty() ? inherited : ownEffect;
+                if (configured=="30" && !effect.isEmpty() && effect!="standard") configured=effect;
+                if (resetChoice=="30" && !inherited.isEmpty() && inherited!="standard") resetChoice=inherited;
+                if (raw.isEmpty()) raw = ownRate.isEmpty()?ownEffect:ownRate;
             }
             field.widget->setProperty("resetValue", resetChoice);
             if (auto* reset = field.widget->parentWidget()->findChild<QPushButton*>(field.widget->objectName() + QStringLiteral(".reset_override")))

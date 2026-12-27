@@ -9438,8 +9438,13 @@ void testFilmFiMotionProfileSettings()
         sports->accessibleDescription().contains("59.94p") && sports->accessibleDescription().contains("matching output"),
         "Existing FilmFI profiles must default to Film and explain Sports eligibility");
     require(readBytes(path)==original,"Loading FilmFI fields rewrote a motion profile");
-    require(sports->count()==3 && sports->findData("20")>=0 && sports->findData("30")>=0,
+    require(sports->count()==6 && sports->findData("20")>=0 && sports->findData("30")>=0,
         "The FilmFI selector must offer Film and both Sports modes");
+    for(const char* effect:{"subframe","pan","adaptive"}) {
+        selectData(sports,effect);
+        require(sports->currentData()==effect && strength->isEnabled() &&
+            strength->currentData()=="75" && resetSports->isEnabled(),"Sports 30 effect lost its strength or override");
+    }
     selectData(sports,"30");
     require(sports->currentText().contains("Sports 30") && resetSports->isEnabled() &&
         strength->currentData()=="75" && strength->accessibleDescription().contains("generated midpoint") &&
@@ -9523,14 +9528,20 @@ void testFilmFiMotionProfileSettings()
         savedStrength->isEnabled() && savedStrength->currentData()=="35",
         "Independent FilmFI settings were lost on reopen");
     auto* restored=requireControl<QComboBox>(reopened,"config.vprenderer.motion.filmfi_sports");
+    for(const char* mode:{"subframe","adaptive","pan"}) {
+        selectData(restored,mode);
+        save(reopened);
+        require(readBytes(path).contains(QByteArray("filmfi_sports_mode: ")+mode) &&
+            readBytes(path).contains("filmfi_sports_fps: 30"),"Sports 30 choice lost on save");
+    }
     selectData(restored,"30");
     save(reopened);
     require(readBytes(path).contains("filmfi_sports: true") && readBytes(path).contains("filmfi_sports_fps: 30"),
         "Switching back to Sports 30 lost the boolean or rate");
     requireControl<QPushButton>(reopened,"config.vprenderer.motion.filmfi_sports.reset_override")->click();
     save(reopened);
-    require(!readBytes(path).contains("filmfi_sports:") && !readBytes(path).contains("filmfi_sports_fps:"),
-        "Reset must remove both Sports overrides");
+    require(!readBytes(path).contains("filmfi_sports:") && !readBytes(path).contains("filmfi_sports_fps:") &&
+        !readBytes(path).contains("filmfi_sports_mode:"),"Reset must remove all Sports overrides");
 }
 
 void testMotionAndChromaControlsPersistAndExposeNewTab()
