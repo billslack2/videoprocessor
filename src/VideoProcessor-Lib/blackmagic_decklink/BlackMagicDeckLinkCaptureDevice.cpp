@@ -770,7 +770,10 @@ HRESULT STDMETHODCALLTYPE BlackMagicDeckLinkCaptureDevice::VideoInputFrameArrive
 #endif // _DEBUG
 
 		double doubleValue = 0.0;
-		LONGLONG intValue = 0;
+		LONGLONG observedEotf = BMD_EOTF_INVALID;
+		LONGLONG observedColorspace = BMD_COLOR_SPACE_INVALID;
+		HRESULT eotfResult = E_NOINTERFACE;
+		HRESULT colorspaceResult = E_NOINTERFACE;
 
 		// Input changed
 		if (hasInput)
@@ -800,30 +803,32 @@ HRESULT STDMETHODCALLTYPE BlackMagicDeckLinkCaptureDevice::VideoInputFrameArrive
 		if (metadataExtensions)
 		{
 			// EOTF
-			IF_S_OK(metadataExtensions->GetInt(bmdDeckLinkFrameMetadataHDRElectroOpticalTransferFunc, &intValue))
+			eotfResult = metadataExtensions->GetInt(bmdDeckLinkFrameMetadataHDRElectroOpticalTransferFunc, &observedEotf);
+			if (eotfResult == S_OK)
 			{
 				// CTA-861.3 defines 0-3 and reserves 4-7. Ignore a value outside
 				// 0-3 so the last valid EOTF stays in force.
 				const auto eotf = BlackMagicDeckLinkEotfPolicy::Observe(
 					{ m_videoEotf, m_ignoredVideoEotf },
-					static_cast<int64_t>(intValue));
+					static_cast<int64_t>(observedEotf));
 				m_videoEotf = eotf.next.acceptedValue;
 				m_ignoredVideoEotf = eotf.next.lastIgnoredValue;
 				if (eotf.logIgnoredValue)
 				{
 					DebugLog::Log("BlackMagic: ignoring reserved HDR EOTF value %lld, keeping the last valid EOTF",
-						static_cast<long long>(intValue));
+						static_cast<long long>(observedEotf));
 				}
 				if (eotf.videoStateChanged)
 					videoStateChanged = true;
 			}
 
 			// Color space
-			IF_S_OK(metadataExtensions->GetInt(bmdDeckLinkFrameMetadataColorspace, &intValue))
+			colorspaceResult = metadataExtensions->GetInt(bmdDeckLinkFrameMetadataColorspace, &observedColorspace);
+			if (colorspaceResult == S_OK)
 			{
-				if (m_videoColorSpace != intValue)
+				if (m_videoColorSpace != observedColorspace)
 				{
-					m_videoColorSpace = intValue;
+					m_videoColorSpace = observedColorspace;
 					videoStateChanged = true;
 				}
 			}
@@ -951,7 +956,9 @@ HRESULT STDMETHODCALLTYPE BlackMagicDeckLinkCaptureDevice::VideoInputFrameArrive
 
 		// Emit on transitions only. No additional COM reads or file I/O.
 		const unsigned hdrReadStatus = failedFields | (hdrFlag ? 0x1000u : 0u) |
-			(metadataExtensions ? 0x2000u : 0u);
+			(metadataExtensions ? 0x2000u : 0u) | (eotfResult != S_OK ? 0x4000u : 0u) |
+			(colorspaceResult != S_OK ? 0x8000u : 0u) |
+			(eotfResult == S_OK && observedEotf != m_videoEotf ? 0x10000u : 0u);
 		if (videoStateChanged || hdrReadStatus != m_lastHdrReadStatus)
 		{
 			m_lastHdrReadStatus = hdrReadStatus;
@@ -961,11 +968,17 @@ HRESULT STDMETHODCALLTYPE BlackMagicDeckLinkCaptureDevice::VideoInputFrameArrive
 			// Never label retained values as measurements on a missing block.
 			const HDRData empty;
 			const HDRData& h = metadataExtensions && hdrFlag ? m_videoHdrData : empty;
-			DebugLog::Log("DeckLink HDR observation: generation=%llu capture_counter=%llu input=%d eotf=%lld "
+			DebugLog::Log("DeckLink HDR observation: generation=%llu capture_counter=%llu input=%d "
+				"accepted_eotf=%lld accepted_colorspace=%lld read_eotf=%lld eotf_hr=0x%08lx "
+				"read_colorspace=%lld colorspace_hr=0x%08lx "
 				"flag=%d status=%s state_change=%d usable=%d failed_mask=0x%03x first_failed=%s hr=0x%08lx "
 				"r=%.5f,%.5f g=%.5f,%.5f b=%.5f,%.5f white=%.5f,%.5f master=%.5f..%.1f cll=%.1f fall=%.1f",
 				static_cast<unsigned long long>(InputSignalGeneration()),
-				static_cast<unsigned long long>(m_capturedVideoFrameCount.load()), int(hasInput), m_videoEotf,
+				static_cast<unsigned long long>(m_capturedVideoFrameCount.load()), int(hasInput),
+				m_videoEotf, m_videoColorSpace, eotfResult == S_OK ? observedEotf : BMD_EOTF_INVALID,
+				static_cast<unsigned long>(eotfResult),
+				colorspaceResult == S_OK ? observedColorspace : BMD_COLOR_SPACE_INVALID,
+				static_cast<unsigned long>(colorspaceResult),
 				int(hdrFlag), status, int(videoStateChanged), int(usable), failedFields, firstField,
 				static_cast<unsigned long>(firstFailure), h.displayPrimaryRedX, h.displayPrimaryRedY,
 				h.displayPrimaryGreenX, h.displayPrimaryGreenY, h.displayPrimaryBlueX, h.displayPrimaryBlueY,
