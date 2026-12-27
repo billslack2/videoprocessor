@@ -9,6 +9,7 @@
 #include <vprenderer/OutputDeadlineTrace.h>
 #include <libplacebo/renderer.h>
 #include <libplacebo/gpu.h>
+#include <libplacebo/dispatch.h>
 #include <libplacebo/shaders/custom.h>
 #include <algorithm>
 #include <deque>
@@ -101,6 +102,12 @@ private:
         // not a processed texture or a claim about libplacebo's internal cache.
         OutputContract completeOutput;
         bool completeComposition=false,filmFiProtected=false;
+        // Bind a replacement to the exact processed triple. Only signatures
+        // survive recycling A's FP16 storage on B's display tick.
+        struct SportsRequest {
+            uint64_t a=0,middle=0,c=0;
+            bool decided=false,used=false;
+        } sports;
         std::array<Prepared,2> prepared{};
         std::array<Processed,2> processed{};
         NativePrepare nativePrepare;
@@ -145,6 +152,8 @@ private:
     bool initialized=false,interlaced=false,topFirst=true,mixing=false,composition=false,nativeMode=false;
     bool lastSourceDiscontinuity=false,filmFiActive=false,previousInputInterlaced=false;
     VpFilmFi::Presenter filmFi;
+    pl_dispatch sportsBlend=nullptr;
+    uint64_t sportsOrigin=0;
     bool pendingComposition=false;
     EOTF inputEotf=EOTF::UNKNOWN;
     ColorSpace inputColor=ColorSpace::UNKNOWN;
@@ -203,6 +212,8 @@ private:
             pl_renderer_destroy(&sourceRenderer);sourceRendererEpoch=0;sourceRendererCompleteMode=false;
         }
         if(gpu)pl_tex_destroy(gpu,&compositionSurface);
+        pl_dispatch_destroy(&sportsBlend);
+        sportsOrigin=0;
         nativeMode=false;initialized=false;lastSequence=0;lastSubtitleSequence=0;lastSourceDiscontinuity=false;outputs.clear();
     }
 public:
@@ -368,7 +379,10 @@ public:
         double displayHz,bool inputInterlaced,int inputOrder) {
         return requested.filmFi && !inputInterlaced &&
             !WillDeinterlace(requested,inputInterlaced,inputOrder) &&
-            sourceHz>=23 && sourceHz<=30 && displayHz>=47 && displayHz<=61;
+            (requested.filmFiSports
+                ? MotionConfig::SportsRate(sourceHz) && MotionConfig::SportsRate(displayHz) &&
+                  PresentationConfig::MatchedSourceRate(sourceHz,displayHz)
+                : sourceHz>=23 && sourceHz<=30 && displayHz>=47 && displayHz<=61);
     }
     // The capture estimator publishes its first measurement after five seconds.
     // Use the signalled HDMI timing only while that measurement is unavailable.
@@ -516,6 +530,19 @@ public:
         // produces the configured number of fields or frames per source.
         // Do not move nextOutput or reset source history as DXGI feedback
         // settles. New increments alone determine the cadence of future draws.
+        if(filmFiActive && settings.filmFiSports) {
+            // No synthetic display clock for Sports. One slot per source,
+            // including real B on a veto. Tiny rate differences must never
+            // accumulate into a second tick or shift the interpolation phase.
+            if(!initialized)sportsOrigin=sequence;
+            initialized=true;
+            displayDuration=sourceDuration;
+            outputPts=history.size()>=2 ? history[history.size()-2]->pts : pts-2*sourceDuration;
+            outputs.push_back(outputPts);
+            status="FilmFI Sports "+std::to_string(settings.filmFiStrength)+"%; progressive; buffer 2 frames";
+            previousPts=pts;lastSequence=sequence;lastSourceDiscontinuity=discontinuity;
+            return;
+        }
         const bool corrected=filmFiActive && filmFiPaceHz>0. &&
             filmFiPaceHz<=displayHz && filmFiPaceHz>=displayHz*0.998;
         const double outputHz = corrected ? filmFiPaceHz : mixing ? displayHz : nominalHz;
@@ -563,6 +590,7 @@ public:
         for(auto& field:stored->processed)field.valid=false;
         if(FilmFiActive())stored->presentation={};
         stored->filmFiProtected=pendingComposition;
+        stored->sports={};
         stored->subtitleBounds={};
         stored->frame=source;stored->frame.overlays=nullptr;stored->frame.num_overlays=0;
         if(source.repr.dovi){stored->dovi=*source.repr.dovi;stored->frame.repr.dovi=&stored->dovi;}
@@ -1447,6 +1475,43 @@ public:
         warm.Clear();
         return ok;
     }
+    // Strength controls same-time pixel influence, never motion phase.
+    // The 100% path samples the worker result directly without a blend pass.
+    pl_tex SportsPicture(pl_tex original,pl_tex generated) {
+        if(!generated || settings.filmFiStrength==100)return generated;
+        if(!sportsBlend)sportsBlend=pl_dispatch_create(gpu->log,gpu);
+        if(!sportsBlend)return nullptr;
+        pl_tex_params storage{};
+        storage.w=original->params.w;storage.h=original->params.h;
+        storage.format=original->params.format;
+        storage.renderable=true;storage.sampleable=true;
+        if(!pl_tex_recreate(gpu,&compositionSurface,&storage))return nullptr;
+        pl_dispatch_reset_frame(sportsBlend);
+        auto shader=pl_dispatch_begin(sportsBlend);
+        if(!shader)return nullptr;
+        pl_shader_desc images[2]{};
+        for(int i=0;i<2;++i) {
+            images[i].desc.name=i?"midpoint":"original";
+            images[i].desc.type=PL_DESC_SAMPLED_TEX;
+            images[i].binding.object=i?generated:original;
+        }
+        const float weight=settings.filmFiStrength*.01f;
+        pl_shader_var amount{pl_var_float("amount"),&weight,true};
+        pl_custom_shader blend{};
+        blend.description="FilmFI Sports influence";
+        blend.output=PL_SHADER_SIG_COLOR;
+        blend.descriptors=images;blend.num_descriptors=2;
+        blend.variables=&amount;blend.num_variables=1;
+        blend.body="ivec2 p=ivec2(gl_FragCoord.xy);"
+                   "color=mix(texelFetch(original,p,0),texelFetch(midpoint,p,0),amount);";
+        if(!pl_shader_custom(shader,&blend)) {
+            pl_dispatch_abort(sportsBlend,&shader);
+            return nullptr;
+        }
+        pl_dispatch_params run{};
+        run.shader=&shader;run.target=compositionSurface;
+        return pl_dispatch_finish(sportsBlend,&run)?compositionSurface:nullptr;
+    }
     bool RenderFilmFi(pl_renderer renderer,const pl_frame& source,const pl_frame& target,
         pl_render_params& params,uint64_t epoch,DeadlineDispatchTrace* trace) {
         const auto sequence=SelectedPacketSequence();
@@ -1469,20 +1534,31 @@ public:
         const bool pair=ready && guard==FilmFiGuard::Clear;
         const bool next=pair && FilmFiPair(floor+1,source);
         // Look only inside the two packets already held by the FilmFI clock.
-        // Warm one uncached source at most per draw. Never make processing a
-        // future packet, engine readiness or interpolation a presentation gate.
+        // Sports gets just one tick per source. Prime at most one extra
+        // surface per draw until caught up, then one new picture per tick.
+        // Preserve chronological HDR processing and the movie path's limit.
+        const bool sports=settings.filmFiSports;
+        const bool middle=sports && (sequence-sportsOrigin)%2!=0;
         Stored::Processed *b=nullptr,*c=nullptr;
         auto prepare=[&](size_t i,Stored::Processed*& result) {
-            if(processingStatistics.sourceRenders!=before &&
+            if(processingStatistics.sourceRenders-before>=(sports?2u:1u) &&
                !MatchesProcessedOutput(history[i]->processed[0],source,target,params,epoch,width,height))return false;
             const auto prior=processingStatistics.sourceRenders;
             const bool ok=ProcessSource(renderer,i,0,source,target,params,epoch,result,trace);
             if(processingStatistics.sourceRenders!=prior)processed=history[i]->sequence;
             return ok;
         };
-        const bool prepared=pair && prepare(floor+1,b) && next && prepare(floor+2,c);
+        const bool prepared=pair && prepare(floor+1,b) && next && prepare(floor+2,c) && !middle;
         const auto prepEnd=Clock::now();
-        if(prepared) {
+        if(prepared && sports) {
+            VpFilmFi::Job job{};
+            job.a=current->signature;job.b=c->signature;
+            job.count=1;job.phase[0]=.5;job.strength=100;
+            if(filmFi.Submit(current->texture,c->texture,job)) {
+                ++processingStatistics.filmFiQueued;
+                history[floor+1]->sports={job.a,b->signature,job.b};
+            }
+        } else if(prepared) {
             const double from=history[floor+1]->pts,to=history[floor+2]->pts;
             VpFilmFi::Job job{};
             job.a=b->signature;job.b=c->signature;job.strength=settings.filmFiStrength;
@@ -1497,17 +1573,35 @@ public:
         auto picture=current->frame;
         const double phase=b?(outputPts-history[floor]->pts)/(history[floor+1]->pts-history[floor]->pts):0;
         VpFilmFi::Lookup lookup=VpFilmFi::Lookup::Missing;
-        const auto generated=b?filmFi.Find(current->signature,b->signature,phase,settings.filmFiStrength,&lookup):nullptr;
-        cueBoundaryDecision=generated?"filmfi":pair?"filmfi-source":"filmfi-guard";
+        pl_tex generated=nullptr;
+        auto reason=guard;
+        if(middle) {
+            auto& request=history[floor]->sports;
+            if(reason==FilmFiGuard::Clear)
+                reason=floor?CheckFilmFiPair(floor-1,source):FilmFiGuard::Continuity;
+            // A late result after an original B was submitted cannot revise
+            // that decision on a repeated draw. No result can serve B+2.
+            if(ready && reason==FilmFiGuard::Clear && b &&
+               request.middle==current->signature && request.c==b->signature &&
+               request.a==history[floor-1]->processed[0].signature &&
+               (!request.decided || request.used)) {
+                generated=SportsPicture(current->texture,filmFi.Find(request.a,request.c,.5,100,&lookup));
+            }
+            request.decided=true;request.used=generated!=nullptr;
+        } else if(!sports && b) {
+            generated=filmFi.Find(current->signature,b->signature,phase,settings.filmFiStrength,&lookup);
+        }
+        cueBoundaryDecision=generated?(sports?"filmfi-sports":"filmfi"):pair?"filmfi-source":"filmfi-guard";
         if(generated) {
             picture.planes[0].texture=generated;
+            if(trace && middle)trace->AddCandidate(history[floor-1]->sequence);
             if(trace)trace->AddCandidate(history[floor+1]->sequence);
         }
         const bool rendered=PresentFilmFi(renderer,picture,target,params);
         if(rendered) {
             ++processingStatistics.outputRenders;
             if(generated)++processingStatistics.filmFiGenerated;
-            else if(outputPts>history[floor]->pts+1e-8)CountFilmFiFallback(ready,guard,lookup);
+            else if(middle || outputPts>history[floor]->pts+1e-8)CountFilmFiFallback(ready,reason,lookup);
             else ++processingStatistics.filmFiOriginal;
             lastHdrStatus=current->hdrStatus;lastHdrStatusAvailable=true;
             lastSubtitleSequence=SelectedSubtitleSequence();

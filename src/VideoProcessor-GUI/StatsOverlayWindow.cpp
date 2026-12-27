@@ -10,6 +10,7 @@
 #include <DisplayRasterInfo.h>
 #include <OsdTimingPolicy.h>
 #include <PresentationRates.h>
+#include <MotionConfig.h>
 #include "StatsOverlayWindow.h"
 #include <algorithm>
 #include <cmath>
@@ -571,7 +572,12 @@ bool StatsData::HasFilmIntervals() const
 
 CString StatsData::CadenceText() const
 {
-    if (headroom.smoothMotion) return filmFiActive ? L"FilmFI" : L"Smooth Motion";
+    if (headroom.smoothMotion) {
+        if (!filmFiActive) return L"Smooth Motion";
+        // Only Sports can activate FilmFI on 60p input. Neither a selected
+        // profile nor a 60 Hz display proves that this schedule is active.
+        return MotionConfig::SportsRate(refreshRate) ? L"FilmFI Sports" : L"FilmFI";
+    }
     if (!hasPlaybackCounters) return {};
     if (PresentationConfig::MatchedCaptureRate(refreshRate, displayRefreshRate)) return L"1:1";
     if (!PresentationConfig::FilmTo60(refreshRate, displayRefreshRate)) return {};
@@ -965,7 +971,9 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
         if (!pattern.IsEmpty()) add(L"Cadence:", pattern, false);
         // At 24 -> 60 the rate difference describes intentional conversion.
         // "Repeat every <1s" would imply an impending clock correction.
-        if (!(h.smoothMotion && stats.filmFiActive) &&
+        // Sports still consumes one original per refresh, so keep the
+        // normal interval estimate alongside the active schedule label.
+        if (!(h.smoothMotion && stats.filmFiActive && !MotionConfig::SportsRate(stats.refreshRate)) &&
             (pattern.IsEmpty() || !PresentationConfig::FilmTo60(stats.refreshRate, stats.displayRefreshRate)))
             add(L"Frame interval:", cadence, false);
         add(L"Correction:", correction, false);

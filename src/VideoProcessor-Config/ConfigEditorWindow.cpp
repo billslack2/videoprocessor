@@ -5048,16 +5048,18 @@ QWidget* ConfigEditorWindow::createFilmFiPage(QWidget* settings)
         layout->addWidget(label);
         layout->addWidget(helpLabel(text));
     };
-    addTip(tr("HDMI input"), tr(
+    addTip(tr("Film mode"), tr(
         "For interpolation, set the player to match the film rate. VP needs progressive "
         "video at 23–30 fps and a display running at 47–61 Hz."));
-    addTip(tr("Best match"), tr(
+    addTip(tr("Sports mode"), tr(
+        "Use progressive 59.94 or 60 fps with matching output. Choose Best match. "
+        "If the rates differ, VP skips Sports interpolation."));
+    addTip(tr("Best match for film"), tr(
         "VP prefers 59.94 Hz for 23.976 or 29.97 fps, 60 Hz for 24 or 30 fps, "
         "and 50 Hz for 25 fps. It can use another supported rate such as 48 Hz."));
     addTip(tr("Fixed refresh rate"), tr(
-        "While FilmFI is on, VP requests the same rate for every input, even 50p, 60p "
-        "or interlaced video. These inputs skip interpolation. If the rate is unavailable, "
-        "VP keeps the current display mode."));
+        "Film requests the same rate for every input. Sports requests it only for 59.94p "
+        "or 60p. If the rate is unavailable, VP keeps the current display mode."));
     addTip(tr("Playback"), tr("Requires the optional NVIDIA RTX runtime. FilmFI buffers two source frames (83 ms at 24 fps). Cuts, protected subtitles and late results use the original picture."));
     cards->addCard(createCard(tr("Playback requirements"), {}, guide));
     return createPage(tr("FilmFI"), tr("Experimental interpolation creates intermediate frames after tone mapping and scaling. VP processes each original picture at the source rate."), cards);
@@ -7555,6 +7557,11 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             {QStringLiteral("false"),QStringLiteral("true")});
         filmFi->setItemText(filmFi->findData("false"),QStringLiteral("Off (default)"));
         filmFi->setItemText(filmFi->findData("true"),QStringLiteral("On"));
+        auto* filmFiSports=addChoice(tr("Mode"),QStringLiteral("filmfi_sports"),
+            {QStringLiteral("false"),QStringLiteral("true")});
+        filmFiSports->setAccessibleName(tr("FilmFI mode"));
+        filmFiSports->setItemText(filmFiSports->findData("false"),tr("Film (default)"));
+        filmFiSports->setItemText(filmFiSports->findData("true"),tr("Sports"));
         auto* filmFiRefresh=addChoice(tr("Refresh rate"),QStringLiteral("filmfi_refresh_rate"),
             {QStringLiteral("best"),QStringLiteral("59.94"),QStringLiteral("60")});
         filmFiRefresh->setItemText(filmFiRefresh->findData("best"),tr("Best match (default)"));
@@ -7568,7 +7575,8 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         auto* filmFiStrength=addChoice(tr("Strength"),QStringLiteral("filmfi_strength"),strengths);
         for(const auto& value:strengths)
             filmFiStrength->setItemText(filmFiStrength->findData(value),value+QStringLiteral("%"));
-        form->addRow(helpLabel(tr("Lower strength keeps more of the film cadence. Choose 100% for full interpolation.")));
+        auto* strengthHelp=helpLabel(QString());
+        form->addRow(strengthHelp);
         form->addRow(helpLabel(tr(
             "Display > Switch refresh rate controls when VP can switch. Never keeps the current rate. "
             "A custom mode list limits both Best match and Fixed to the listed modes.")));
@@ -7609,31 +7617,44 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         setMotionHelp(smoothMotion,QStringLiteral("Off keeps normal playback (default).\nCadence mismatch only activates Smooth Motion when the refresh rate is not an integer multiple of the source rate.\nAlways keeps Smooth Motion active even for integer multiples."));
         setMotionHelp(filmFi,tr(
             "Enable interpolation after picture processing. FilmFI works independently of Smooth Motion."));
+        setMotionHelp(filmFiSports,tr(
+            "Film interpolates 23 to 30 fps. Sports reconstructs every other frame only at "
+            "59.94p or 60p with matching output. Choose a separate Motion profile to switch between them."));
+        filmFiSports->setAccessibleDescription(filmFiSports->toolTip());
         setMotionHelp(filmFiRefresh,tr(
-            "Best match chooses a higher refresh rate for supported film inputs. "
-            "Fixed requests the selected rate across all inputs while FilmFI is on. "
+            "Best match chooses a higher refresh rate for supported film inputs and matches the input in Sports. "
+            "Fixed applies to every input in Film and to 59.94p or 60p in Sports. "
             "Display switching settings still apply."));
-        setMotionHelp(filmFiStrength,QStringLiteral("Higher percentages give smoother motion. Lower values preserve more of the original film cadence. The default is 60%."));
+        setMotionHelp(filmFiStrength,tr(
+            "Lower values preserve more film cadence in Film or blend in more of the original frame in Sports. "
+            "The default is 60%."));
         setMotionHelp(frameMixer,QStringLiteral("Applies only to smooth motion.\nOversample: default frame blending.\nHermite: smooth transition between neighboring frames.\nLinear: linear blend between neighboring frames.\nClamped Mitchell: clamped spline frame mixing.\nThese are libplacebo frame mixers, not image upscalers."));
         setMotionHelp(deinterlacing,QStringLiteral("Applies to interlaced input.\nAuto: deinterlace only when input reports interlacing and a known field order (default).\nOff: leave input unchanged.\nForce: apply the selected algorithm even if input is reported progressive; field order must still be known or explicitly selected."));
         setMotionHelp(deinterlaceAlgorithm,QStringLiteral("Applies only to deinterlacing.\nBWDIF: default temporal deinterlacer.\nYADIF: alternative temporal deinterlacer.\nBob: deinterlace each field without neighboring-frame references.\nWeave: preserve both fields in the original frame.\nBWDIF/YADIF use neighboring frames; missing references fall back to Bob."));
         setMotionHelp(fieldOrder,QStringLiteral("The order in which interlaced fields were captured.\nFrom input: use capture metadata (default). Unknown order bypasses deinterlacing.\nTop/Bottom field first: override missing or incorrect metadata. An incorrect order can cause uneven motion."));
         setMotionHelp(fieldCadence,QStringLiteral("Applies only to deinterlacing.\nField rate: submit both fields as separate progressive images to preserve motion (default), limited by the actual display refresh rate.\nFrame rate: submit one field-derived image per source frame."));
         setMotionHelp(spatialCheck,QStringLiteral("Applies only to YADIF. False keeps its spatial check enabled (default). True skips that check. Leave False unless you specifically need this YADIF option."));
-        updateToneControls=[smoothMotion,frameMixer,filmFi,filmFiRefresh,filmFiStrength,deinterlacing,deinterlaceAlgorithm,fieldOrder,fieldCadence,spatialCheck,
+        updateToneControls=[smoothMotion,frameMixer,filmFi,filmFiSports,filmFiRefresh,filmFiStrength,strengthHelp,
+                            deinterlacing,deinterlaceAlgorithm,fieldOrder,fieldCadence,spatialCheck,
                             list,filmFiProfile] {
             const QSignalBlocker sync(filmFiProfile);
             filmFiProfile->setCurrentIndex(list->currentRow());
             const bool mixing=smoothMotion->currentData().toString()!="off";
             frameMixer->setEnabled(mixing);
             const bool filmFiOn=filmFi->currentData().toString()=="true";
+            filmFiSports->setEnabled(filmFiOn);
+            strengthHelp->setText(filmFiSports->currentData().toString()=="true" ?
+                tr("At 100%, Sports replaces every other frame with a generated midpoint when available. "
+                   "Lower values blend in the original frame.") :
+                tr("Lower strength keeps more of the film cadence. Choose 100% for full interpolation."));
+            filmFiStrength->setAccessibleDescription(strengthHelp->text());
             filmFiRefresh->setEnabled(filmFiOn);
             filmFiStrength->setEnabled(filmFiOn);
             const bool enabled=deinterlacing->currentData().toString()!="off";
             deinterlaceAlgorithm->setEnabled(enabled);fieldOrder->setEnabled(enabled);fieldCadence->setEnabled(enabled);
             spatialCheck->setEnabled(enabled&&deinterlaceAlgorithm->currentData().toString()=="yadif");
         };
-        for(auto* combo:{smoothMotion,frameMixer,filmFi,deinterlacing,deinterlaceAlgorithm})connect(combo,qOverload<int>(&QComboBox::currentIndexChanged),this,[updateToneControls]{updateToneControls();});
+        for(auto* combo:{smoothMotion,frameMixer,filmFi,filmFiSports,deinterlacing,deinterlaceAlgorithm})connect(combo,qOverload<int>(&QComboBox::currentIndexChanged),this,[updateToneControls]{updateToneControls();});
 
     }
     else if (sectionPrefix == QStringLiteral("vprenderer.subtitles"))
@@ -8274,7 +8295,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             if(sectionPrefix==QStringLiteral("vprenderer.motion")) {
                 if(key=="smooth_motion")return "off";
                 if(key=="frame_mixer")return "oversample";
-                if(key=="filmfi")return "false";
+                if(key=="filmfi" || key=="filmfi_sports")return "false";
                 if(key=="filmfi_refresh_rate")return "best";
                 if(key=="filmfi_strength")return QString::number(MotionConfig::FilmFiStrengthDefault);
                 if(key=="deinterlace")return "auto";
@@ -8377,7 +8398,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
 			if (!requiresExplicitValue && configured.isEmpty())
 				configured = fallback(field.key);
             const auto concreteChoice = [&](QString choice) {
-                if (field.key == "filmfi") {
+                if (field.key == "filmfi" || field.key == "filmfi_sports") {
                     bool enabled = false;
                     if (RendererProfileConfig::ParseBoolean(choice.toStdString(), enabled))
                         return enabled ? QStringLiteral("true") : QStringLiteral("false");

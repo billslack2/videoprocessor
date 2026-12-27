@@ -3974,9 +3974,14 @@ namespace
         const auto& motion=settings.motion;
         if (!settings.switchRefreshRate || !motion.filmFi || !state.displayMode)
             return FilmFiRefreshMode::Off;
+        const auto& signal=*state.displayMode;
+        if (motion.filmFiSports)
+            return FilmFiSportsRefreshMode({static_cast<uint32_t>(signal.TimeScale()),
+                static_cast<uint32_t>(signal.FrameDuration())},signal.IsInterlaced() ||
+                TemporalRenderer::WillDeinterlace(motion,signal.IsInterlaced(),
+                    static_cast<int>(signal.FirstFieldOrder())),motion.filmFiRefreshRate);
         if (motion.filmFiRefreshRate=="59.94") return FilmFiRefreshMode::Fixed5994;
         if (motion.filmFiRefreshRate=="60") return FilmFiRefreshMode::Fixed60;
-        const auto& signal=*state.displayMode;
         const auto rate=FilmFiRefreshTarget({static_cast<uint32_t>(signal.TimeScale()),
             static_cast<uint32_t>(signal.FrameDuration())}, signal.IsInterlaced(),FilmFiRefreshMode::Best);
         return rate.numerator && !TemporalRenderer::WillDeinterlace(motion,
@@ -10695,6 +10700,7 @@ struct LibplaceboVideoRenderer::Impl
         // Mixer, field order, deinterlacing and transport changes stay gated.
         currentTransport.motion.smoothMotion=next.motion.smoothMotion;
         currentTransport.motion.filmFi=next.motion.filmFi;
+        currentTransport.motion.filmFiSports=next.motion.filmFiSports;
         currentTransport.motion.filmFiStrength=next.motion.filmFiStrength;
         currentTransport.motion.filmFiRefreshRate=next.motion.filmFiRefreshRate;
 		currentTransport.debandStrength = next.debandStrength;
@@ -11201,11 +11207,13 @@ struct LibplaceboVideoRenderer::Impl
     {
         if (current.motion.smoothMotion==next.motion.smoothMotion &&
             current.motion.filmFi==next.motion.filmFi &&
+            current.motion.filmFiSports==next.motion.filmFiSports &&
             current.motion.filmFiStrength==next.motion.filmFiStrength &&
             current.motion.filmFiRefreshRate==next.motion.filmFiRefreshRate) return false;
         RendererSettings candidate=current;
         candidate.motion.smoothMotion=next.motion.smoothMotion;
         candidate.motion.filmFi=next.motion.filmFi;
+        candidate.motion.filmFiSports=next.motion.filmFiSports;
         candidate.motion.filmFiStrength=next.motion.filmFiStrength;
         candidate.motion.filmFiRefreshRate=next.motion.filmFiRefreshRate;
         return EffectiveSettingsFingerprint(candidate)==EffectiveSettingsFingerprint(next);
@@ -22293,12 +22301,12 @@ releaseDriftBaseRetention =
         if (activeSettings.motion.filmFi && GetTickCount64()-lastFilmFiLog>=5000) {
             lastFilmFiLog=GetTickCount64();
             const auto& counts=temporalRenderer.ProcessingSnapshot();
-            DebugLog::Log("VP FilmFI: active=%d status=%s strength=%d source=%llu selected=%llu output_hz=%.4f cumulative_pairs=%llu generated=%llu original=%llu fallback=%llu worker_max_us=%u all_source_renders=%llu all_source_reuses=%llu",
+            DebugLog::Log("VP FilmFI: active=%d status=%s strength=%d source=%llu selected=%llu output_hz=%.4f cumulative_pairs=%llu generated=%llu original=%llu fallback=%llu worker_max_us=%u all_source_renders=%llu all_source_reuses=%llu mode=%s",
                 int(temporalRenderer.FilmFiActive()),temporalRenderer.FilmFiStatus(),
                 activeSettings.motion.filmFiStrength,sourceSequence,temporalRenderer.SelectedPacketSequence(),
                 temporalRenderer.ScheduledOutputRateHz(),counts.filmFiQueued,counts.filmFiGenerated,
                 counts.filmFiOriginal,counts.filmFiFallback,temporalRenderer.FilmFiWorkerWorstUs(),
-                counts.sourceRenders,counts.sourceReuses);
+                counts.sourceRenders,counts.sourceReuses,activeSettings.motion.filmFiSports?"sports":"film");
             if (temporalRenderer.FilmFiActive())
                 DebugLog::Log("VP FilmFI cadence: source=%llu display_hz=%.6f credit_hz=%.6f timeline_hz=%.6f waited=%u window_hz=%.6f",
                     sourceSequence,filmFiDisplayHz,filmFiCadence.MeasuredHz(),temporalRenderer.ScheduledOutputRateHz(),
@@ -24231,7 +24239,7 @@ releaseDriftBaseRetention =
         const double slotWorkMs = ObserveFlip(record, sample, previousDisplay, nativeSwapchain.p, stages, sourceHz);
         // A successful flip consumes one output tick, including inserts.
         // Software pacing and queued credits are not observations of DXGI rate.
-        if (record.temporalActive && temporalRenderer.FilmFiActive() && filmFiDisplayHz>0. &&
+        if (record.temporalActive && temporalRenderer.FilmFiActive() && !activeSettings.motion.filmFiSports && filmFiDisplayHz>0. &&
             flipQueue.Active() && !flipQueue.Bypassed() && !flipQueue.TimedOut()) {
             const bool paced=flipQueue.PacingMs()>0. || flipQueue.SoftwareWaitMs()>0.;
             filmFiCadence.Observe(flipQueue.ReadyAt(),record.submitQpc,sample.qpcFrequency,
@@ -30817,13 +30825,14 @@ void LibplaceboVideoRenderer::RenderLoop()
                 const int fieldOrder=state&&state->displayMode?static_cast<int>(state->displayMode->FirstFieldOrder()):0;
                 // The physical output still selects the mode, buffer policy and
                 // draw deadline. Only FilmFI's future PTS steps follow delivery.
-                const bool estimateFilmFi=!m_embeddedPreview && !cadenceRepeat &&
+                const bool estimateFilmFi=!m_impl->activeSettings.motion.filmFiSports &&
+                    !m_embeddedPreview && !cadenceRepeat &&
                     m_impl->flipQueue.Active() && TemporalRenderer::WillFilmFi(
                         m_impl->activeSettings.motion,captureRateHz,motionDisplayHz,fields,fieldOrder);
                 if(!estimateFilmFi || frame.IsSourceDiscontinuity() ||
                     m_impl->flipQueue.Bypassed() || m_impl->flipQueue.TimedOut())
                     m_impl->filmFiCadence.Reset();
-                m_impl->filmFiDisplayHz=estimateFilmFi ? motionDisplayHz : 0.;
+                m_impl->filmFiDisplayHz=(estimateFilmFi || m_impl->activeSettings.motion.filmFiSports) ? motionDisplayHz : 0.;
                 const double filmFiPaceHz=estimateFilmFi ? m_impl->filmFiCadence.Hz(
                     motionDisplayHz,frameGeneration,m_impl->displayCadenceOutputEpoch) : 0.;
                 m_impl->temporalRenderer.Begin(m_impl->activeSettings.motion,captureRateHz,motionDisplayHz,

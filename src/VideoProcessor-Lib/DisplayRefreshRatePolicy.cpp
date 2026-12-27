@@ -1,4 +1,5 @@
 #include "DisplayRefreshRatePolicy.h"
+#include "MotionConfig.h"
 
 #include <algorithm>
 #include <cmath>
@@ -139,6 +140,16 @@ DisplayRefreshModeSelection SelectDisplayRefreshMode(
 	return result;
 }
 
+
+FilmFiRefreshMode FilmFiSportsRefreshMode(DisplayRefreshRational input,
+    bool interlaced, const std::string& preference)
+{
+    if (interlaced || !MotionConfig::SportsRate(DisplayRefreshRateHz(input)))
+        return FilmFiRefreshMode::Off;
+    if (preference=="59.94") return FilmFiRefreshMode::Fixed5994;
+    if (preference=="60") return FilmFiRefreshMode::Fixed60;
+    return FilmFiRefreshMode::Off;
+}
 
 DisplayRefreshRational FilmFiRefreshTarget(DisplayRefreshRational input,
     bool interlaced, FilmFiRefreshMode mode)

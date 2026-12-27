@@ -42,6 +42,34 @@ namespace Tests
             Assert::IsTrue(one.size()==1 && DisplayRefreshRatesExactlyEqual(one.front().selected,film));
         }
 
+        TEST_METHOD(FilmFiSportsMatchesNativeTimingWithoutRetargetingOtherSignals)
+        {
+            using F=FilmFiRefreshMode;
+            using R=DisplayRefreshRational;
+            const R ntsc{60000,1001},sixty{60,1},wire{59941,1000};
+            const std::vector<DisplayOutputMode> modes{
+                {3840,2160,sixty},{3840,2160,wire},{3840,2160,{24,1}},{3840,2160,{50,1}}};
+            for (auto input : {ntsc,sixty,wire}) {
+                const auto best=FilmFiSportsRefreshMode(input,false,"best");
+                Assert::IsTrue(best==F::Off);
+                const auto ranked=RankNativeDisplayModes(input,false,{24,1},3840,2160,modes,best);
+                const R target=input.numerator==60?sixty:wire;
+                Assert::IsTrue(!ranked.empty() &&
+                    DisplayRefreshRatesExactlyEqual(ranked.front().mode.refreshRate,target));
+                Assert::IsTrue(FilmFiSportsRefreshMode(input,false,"59.94")==F::Fixed5994);
+                Assert::IsTrue(FilmFiSportsRefreshMode(input,false,"60")==F::Fixed60);
+                Assert::IsTrue(FilmFiSportsRefreshMode(input,true,"60")==F::Off);
+            }
+            for (auto input : std::vector<R>{{},{60,0},{24000,1001},{24,1},{25,1},{30000,1001},
+                    {30,1},{50,1},{120,1}}) {
+                for (auto choice : {"best","59.94","60"})
+                    Assert::IsTrue(FilmFiSportsRefreshMode(input,false,choice)==F::Off);
+            }
+            const auto film=RankNativeDisplayModes({24,1},false,ntsc,3840,2160,modes,
+                FilmFiSportsRefreshMode({24,1},false,"60"));
+            Assert::IsTrue(!film.empty() && film.front().mode.refreshRate.numerator==24);
+        }
+
         TEST_METHOD(FilmFiBestUsesOnlyAvailableTimingAtTheSelectedRaster)
         {
             using F=FilmFiRefreshMode;

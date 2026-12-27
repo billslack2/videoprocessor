@@ -690,7 +690,7 @@ namespace RendererProfileConfig
         if (group == "motion") {
             if(key=="smooth_motion")return IsChoice(value,{"off","auto","always"});
             if(key=="frame_mixer")return IsChoice(value,{"oversample","hermite","linear","cubic","mitchell_clamp"});
-            if(key=="filmfi")return IsBoolean(value);
+            if(key=="filmfi" || key=="filmfi_sports")return IsBoolean(value);
             if(key=="filmfi_strength") {
                 expected="a percentage from 5 to 100 in steps of 5";
                 int strength=0;

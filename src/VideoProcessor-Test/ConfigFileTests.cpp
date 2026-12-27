@@ -1174,6 +1174,38 @@ namespace VideoProcessorTest
             Assert::AreEqual(baseline.Fingerprint(),selected.Fingerprint());
         }
 
+        TEST_METHOD(FilmFiSportsRequiresAnOptInMotionProfile)
+        {
+            CachedConfigTestFile file;
+            std::ofstream(file.path) <<
+                "[vprenderer.motion.Default]\nfilmfi: true\n"
+                "[vprenderer.motion.Sports]\nfilmfi_sports: yes\nfilmfi_strength: 100\n"
+                "[vprenderer.motion.Film]\nfilmfi_sports: off\n";
+            ConfigFile config;
+            Assert::IsTrue(config.Load(file.path));
+            std::string error;
+            RendererProfileConfig::Model model;
+            Assert::IsTrue(RendererProfileConfig::Read(config,model,error));
+            const auto& sports=model.profiles.at("motion.sports").settings;
+            Assert::AreEqual(std::string("true"),sports.at("filmfi"));
+            Assert::IsTrue(sports.count("filmfi_sports")==1);
+            MotionConfig::Settings settings;
+            MotionConfig::Read(config,"vprenderer.motion.default",settings);
+            Assert::IsTrue(settings.filmFi && !settings.filmFiSports);
+            MotionConfig::Read(config,"vprenderer.motion.sports",settings);
+            Assert::IsTrue(settings.filmFi && settings.filmFiSports);
+            Assert::AreEqual(100,settings.filmFiStrength);
+            auto film=settings;
+            MotionConfig::Read(config,"vprenderer.motion.film",film);
+            Assert::IsFalse(film.filmFiSports);
+            Assert::IsTrue(settings.Fingerprint()!=film.Fingerprint());
+            settings.filmFi=film.filmFi=false;
+            Assert::AreEqual(settings.Fingerprint(),film.Fingerprint());
+            Assert::IsFalse(RendererProfileConfig::ValidateProfileSetting("motion","filmfi_sports","maybe",error));
+            for(double hz:{59.8,60000./1001.,60.,60.2})Assert::IsTrue(MotionConfig::SportsRate(hz));
+            for(double hz:{23.976,29.97,50.,59.79,60.21,120.})Assert::IsFalse(MotionConfig::SportsRate(hz));
+        }
+
         TEST_METHOD(FilmFiRefreshPreferenceRejectsInvalidValuesWithoutOverwritingTheBase)
         {
             std::string expected,rate="59.94";

@@ -1403,6 +1403,26 @@ public:
         Assert::IsTrue(s.CadenceText()==L"1:1");
     }
 
+    TEST_METHOD(FilmFiSportsLabelRequiresAnActiveScheduleOnSportsInput)
+    {
+        auto s=Example(true);
+        s.hasPlaybackCounters=true;
+        s.cadenceIntervalEstimate=L"Measuring";
+        for (double input : {60000./1001.,60.}) {
+            s.refreshRate=input;
+            s.displayRefreshRate=input;
+            s.headroom.smoothMotion=true;
+            s.filmFiActive=false;
+            Assert::IsTrue(s.CadenceText()==L"Smooth Motion");
+            s.filmFiActive=true;
+            const auto rows=StatsOverlayWindow::BuildStatsRows(s);
+            Assert::IsTrue(Find(rows,L"Cadence:").value==L"FilmFI Sports");
+            Assert::IsTrue(Find(rows,L"Frame interval:").value==L"Measuring");
+            s.headroom.smoothMotion=false;
+            Assert::IsTrue(s.CadenceText()==L"1:1");
+        }
+    }
+
     TEST_METHOD(CadenceManualResetIsRelativeAndNewSessionClearsTheBaseline)
     {
         OsdOutputBaseline baseline;

@@ -345,6 +345,132 @@ struct Fixture {
             require(peakPasses-priorPeaks==inputs,"HDR peak work exceeded source cadence or was skipped");
         } else verifyMotion(sampleTick);
     }
+    // Pan at ten pixels per refresh between the genuine anchor frames A and C.
+    // Offset only the real B by six pixels. A pass-through, a phase shift and a
+    // blend of B with the true midpoint must yield distinguishable images.
+    static constexpr int SportsPan=10, BOffset=6, SportsWarm=306, SportsMeasure=120;
+    static constexpr int SettledEnd=SportsWarm+SportsMeasure, CaptionTick=SettledEnd+3;
+    static_assert(W+SportsPan*(CaptionTick+Preroll)+BOffset<=Stride);
+    void verifySportsPixels(int tick,int strength,bool caption) {
+        read();
+        const int base=(tick-1)*SportsPan;
+        double err[5]{};int count=0;
+        const double amount=strength/100.;
+        for(int y=0;y<SampleH;++y)for(int x=0;x<SampleW;++x) {
+            const auto* p=&pixels[(Y+y)*Stride+X+x+base];
+            const double actual=readback[4*(y*SampleW+x)+1]/255.;
+            if(caption && x>=SampleW/2-32 && x<SampleW/2+32 && y>=SampleH/2-16 && y<SampleH/2+16) {
+                require(actual>.98,"Protected B lost its caption");
+                continue;
+            }
+            const double a=XMConvertHalfToFloat(p[0].y), c=XMConvertHalfToFloat(p[2*SportsPan].y);
+            const double mid=XMConvertHalfToFloat(p[SportsPan].y), b=XMConvertHalfToFloat(p[SportsPan+BOffset].y);
+            const double targets[]={b+amount*(mid-b),a,b,c,mid};
+            for(int j=0;j<5;++j)err[j]+=std::abs(actual-targets[j]);
+            ++count;
+        }
+        for(double& e:err)e/=count;
+        std::printf("sports_tick=%d influence=%d protected=%d MAE(target,A,B,C,midpoint)=%.5f,%.5f,%.5f,%.5f,%.5f\n",
+            tick,strength,int(caption),err[0],err[1],err[2],err[3],err[4]);
+        require(err[0]<err[1] && err[0]<err[3],"Sports reproduced an anchor instead of B");
+        if(caption)require(err[0]<.004 && err[0]<err[4],"Protected output did not use exact B");
+        else require(err[0]<err[2] && (strength==100 || err[0]<err[4]),"Sports midpoint or B blend incorrect");
+    }
+    void runSports(double hz,int strength,int epoch) {
+        settings.filmFiSports=true;
+        settings.filmFiStrength=strength;
+        in.color=pl_color_space_srgb;
+        const auto origin=Clock::now();
+        Clock::time_point previous{};
+        int sampleTick=-1,overBudget=0;
+        double maxCapture=0,maxDraw=0,maxCombined=0,maxGap=0;
+        TemporalRenderer::ProcessingStatistics before{};
+        for(int i=0;i<=CaptionTick+Preroll;++i) {
+            const int tick=i-Preroll;
+            const bool settled=tick>=SportsWarm && tick<SettledEnd;
+            timer.until(origin+std::chrono::microseconds(int64_t(i*1000000./hz)));
+            if(tick==SportsWarm) {
+                before=t.ProcessingSnapshot();
+                t.TakeFilmFiPeak();t.TakeFilmFiWorkerWindow();
+            }
+            const auto prior=t.ProcessingSnapshot();
+            const auto start=Clock::now();
+            const uint64_t seq=i+1;
+            t.Begin(settings,hz,hz,false,0,epoch,seq,i/hz,false,true);
+            require(t.FilmFiActive() && std::abs(t.DelayMs()-2000./hz)<1e-6,"Sports bypass or wrong delay");
+            if(!i)require(!t.HistoryDepth(),"Sports history crossed a source reset");
+            pl_tex_blit_params b{};b.src=panorama;b.dst=source;
+            const int pan=i*SportsPan+(i%2?BOffset:0);
+            b.src_rc={pan,0,0,pan+W,H,1};pl_tex_blit(gpu,&b);
+            const bool caption=i==CaptionTick;
+            if(caption) {
+                b={};b.src=cue;b.dst=source;
+                b.dst_rc={W/2-32,H/2-16,0,W/2+32,H/2+16,1};pl_tex_blit(gpu,&b);
+            }
+            require(t.CaptureCompleteComposition(gpu,in,seq,caption),"Sports capture failed");
+            Cue proof{};proof.contextFingerprint=epoch;
+            proof.status=caption?Cue::Status::Present:Cue::Status::ConfirmedAbsent;
+            if(caption) { proof.cue=1;proof.glyphFingerprint=2;proof.placementFingerprint=3; }
+            require(t.AnnotateCueMixEvidence(seq,proof) && t.HasCurrentFrame(seq) && t.HistoryDepth()<=8,
+                "Sports lost its current input or cue");
+            if(tick<0)continue;
+            require(!t.skipOutput && t.outputs.size()==1 && std::abs(t.outputs.front()-tick/hz)<1e-7,
+                "Sports lost the 1:1 output grid");
+            t.outputPts=t.outputs.front();
+            const uint64_t selected=tick+1;
+            require(t.SelectedPacketSequence()==selected,"Sports skipped an input");
+            const auto drawStart=Clock::now();
+            auto params=pl_render_fast_params;
+            require(t.Render(renderer,in,out,params,epoch,nullptr),"Sports draw failed");
+            t.MarkSubmitted();
+            pl_gpu_flush(gpu);
+            const auto end=Clock::now();
+            RendererHdrStatus hdr{};
+            require(t.HdrStatusSnapshot(hdr) && hdr.sourceSequence==selected &&
+                    t.SelectedPacketSequence()==selected && std::abs(t.SelectedPacketPts()-tick/hz)<1e-7,
+                    "Sports lost the selected source or timestamp");
+            const auto after=t.ProcessingSnapshot();
+            const auto generated=after.filmFiGenerated-prior.filmFiGenerated;
+            const auto fallback=after.filmFiFallback-prior.filmFiFallback;
+            const auto original=after.filmFiOriginal-prior.filmFiOriginal;
+            require(original==(tick%2?0:1) && generated+fallback==tick%2 &&
+                    after.outputRenders==prior.outputRenders+1,"Sports output parity or accounting error");
+            const auto renders=after.sourceRenders-prior.sourceRenders;
+            require(renders<=2 && (!settled || renders==1),"Sports exceeded one settled source render per tick");
+            if(settled) {
+                maxCapture=std::max(maxCapture,ms(drawStart-start));
+                maxDraw=std::max(maxDraw,ms(end-drawStart));
+                maxCombined=std::max(maxCombined,ms(end-start));
+                if(ms(end-start)>1000./hz)++overBudget;
+                if(previous!=Clock::time_point{})maxGap=std::max(maxGap,ms(end-previous));
+                previous=end;
+                if(generated && sampleTick<0) { saveCenter();sampleTick=tick; }
+            }
+            if(tick==SettledEnd-1) {
+                const auto worker=t.TakeFilmFiWorkerWindow();
+                const auto peak=t.TakeFilmFiPeak();
+                const auto& f=after.filmFiReasons;
+                const auto& old=before.filmFiReasons;
+                std::printf("sports_hz=%.6f strength=%d settled_sources=%d processed=%llu outputs=%llu "
+                    "original=%llu queued=%llu generated=%llu fallback=%llu pending=%llu policy=%llu "
+                    "max_cpu_ms(capture,draw,combined)=%.3f,%.3f,%.3f over_budget=%d max_offscreen_gap_ms=%.3f "
+                    "jobs=%u fence_peak_us=%u process_peak_us=%u worker_peak_us=%u draw_peak_ms=%.3f status=%s\n",
+                    hz,strength,SportsMeasure,after.sourceRenders-before.sourceRenders,after.outputRenders-before.outputRenders,
+                    after.filmFiOriginal-before.filmFiOriginal,after.filmFiQueued-before.filmFiQueued,
+                    after.filmFiGenerated-before.filmFiGenerated,after.filmFiFallback-before.filmFiFallback,
+                    f.pending-old.pending,f.policy-old.policy,maxCapture,maxDraw,maxCombined,overBudget,maxGap,
+                    worker.jobs,worker.fenceUs,worker.processUs,worker.totalUs,peak.totalMs,t.FilmFiStatus());
+                require(sampleTick>=0 && worker.jobs && f.Total()==after.filmFiFallback,"No Sports generations or unclassified fallback");
+                // Read back only outside the timing window.
+                verifySportsPixels(sampleTick,strength,false);
+            }
+            if(tick==CaptionTick) {
+                require(fallback && after.filmFiReasons.protectedCue==prior.filmFiReasons.protectedCue+1 &&
+                        t.LastSubtitleSequence()==selected,"Sports failed to protect B");
+                saveCenter();verifySportsPixels(tick,0,true);
+            }
+        }
+    }
     void checkCuesAndReset() {
         int tick=(Warm+Measure)*5/2,vetoes=0;
         for(int i=Sources;i<Sources+4;++i) {
@@ -385,17 +511,25 @@ struct Fixture {
 };
 } // namespace
 
-int main() {
+int main(int argc,char** argv) {
     try {
+        const bool sportsOnly=argc==2 && std::string(argv[1])=="--sports-only";
+        require(argc==1 || sportsOnly,"Usage: TemporalSmoke [--sports-only]");
         Fixture f;
         f.init();
-        f.checkStartupPrograms();
-        f.run(false);
-        f.run(true);
-        f.checkCuesAndReset();
-        f.run(true,true);
+        if(!sportsOnly) {
+            f.checkStartupPrograms();
+            f.run(false);
+            f.run(true);
+            f.checkCuesAndReset();
+            f.run(true,true);
+            require(f.errors.load()==0,"libplacebo error");
+            std::puts("PASS 4K 24 -> 60 Hz offscreen TemporalRenderer + FilmFI");
+        }
+        f.runSports(60000./1001.,100,5);
+        f.runSports(60.,50,6);
         require(f.errors.load()==0,"libplacebo error");
-        std::puts("PASS 4K 24 -> 60 Hz offscreen TemporalRenderer + FilmFI");
+        std::puts("PASS 4K 59.94/60 Hz offscreen TemporalRenderer + FilmFI Sports");
         return 0;
     } catch(const std::exception& e) {
         std::fprintf(stderr,"Temporal FilmFI smoke failed: %s\n",e.what());

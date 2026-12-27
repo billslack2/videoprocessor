@@ -1266,6 +1266,77 @@ TEST_CLASS(MotionRendererTests){public:
         Assert::AreEqual(0.,cadence.MeasuredHz());
         Assert::AreEqual(60.,cadence.Hz(60.,1,1));
     }
+    TEST_METHOD(FilmFiSportsRequiresMatchedProgressiveRatesAndExplicitOptIn) {
+        MotionConfig::Settings cfg{};
+        const double ntsc=60000./1001.;
+        cfg.filmFiSports=true;
+        auto enabled=[&](double in,double out,bool fields=false) {
+            return TemporalRenderer::WillFilmFi(cfg,in,out,fields,1);
+        };
+        Assert::IsFalse(enabled(60,60));
+        cfg.filmFi=true;
+        Assert::IsTrue(enabled(ntsc,59.941) && enabled(60,60));
+        Assert::IsFalse(enabled(ntsc,60) || enabled(60,ntsc) || enabled(60,60,true));
+        for(double rate:{0.,24.,25.,29.97,30.,50.,75.,120.})
+            Assert::IsFalse(enabled(rate,60) || enabled(rate,rate));
+        Assert::AreEqual(ntsc,TemporalRenderer::FilmFiStartupRate(cfg,0.,ntsc,59.941,false,0));
+        cfg.deinterlace="force";
+        Assert::IsFalse(enabled(60,60));
+        cfg.filmFiSports=false;cfg.deinterlace="off";
+        Assert::IsTrue(enabled(24,60) && !enabled(60,60));
+    }
+    TEST_METHOD(FilmFiSportsOriginalFallbackKeepsExactMiddleCadenceAndResets) {
+        // No provider in the VSTest folder. Exercise real output pixels,
+        // timestamp jitter, parity, repeated input, a gap and an Off toggle.
+        GpuFixture g;
+        auto& t=g.temporal;
+        MotionConfig::Settings cfg{};
+        cfg.filmFi=true;cfg.filmFiSports=true;cfg.filmFiStrength=100;
+        const double rate=60000./1001.;
+        auto pts=[&](uint64_t seq){return seq/rate+(seq%2)*.000005;};
+        for(uint64_t origin:{1ULL,40ULL}) {
+            for(uint64_t seq=origin;seq<origin+26;++seq) {
+                if(seq==origin+11)cfg.filmFiStrength=50;
+                t.Begin(cfg,rate,59.941,false,0,1,seq,pts(seq),false,false,false,
+                    EOTF::UNKNOWN,ColorSpace::UNKNOWN,seq%5==0,59.90);
+                Assert::IsTrue(t.FilmFiActive() && t.outputs.size()==1);
+                Assert::AreEqual(2000./rate,t.DelayMs(),1e-7);
+                float color[4]={0,0,0,1};color[seq%3]=1;
+                pl_tex_clear(g.device->gpu,g.clean,color);
+                Assert::IsTrue(t.Capture(g.device->gpu,g.cleanInput,seq));
+                if(seq<origin+2) {
+                    Assert::AreEqual(uint64_t(0),t.SelectedPacketSequence());
+                    continue;
+                }
+                const auto scheduled=seq-2;
+                Assert::AreEqual(scheduled,t.SelectedPacketSequence());
+                Assert::AreEqual(pts(scheduled),t.outputs.front(),1e-9);
+                auto params=pl_render_fast_params;
+                Assert::IsTrue(t.Render(g.renderer,g.cleanInput,g.output,params));
+                t.MarkSubmitted();
+                const auto pixels=g.ReadPixels();
+                for(int c=0;c<3;++c)
+                    Assert::IsTrue(scheduled%3==c?pixels[c]>230:pixels[c]<20);
+                if(seq==origin+9) {
+                    const auto depth=t.HistoryDepth();
+                    t.Begin(cfg,rate,59.941,false,0,1,seq,pts(seq),false,false,true);
+                    Assert::AreEqual(scheduled,t.SelectedPacketSequence());
+                    Assert::AreEqual(depth,t.HistoryDepth());
+                }
+            }
+        }
+        const auto stats=t.ProcessingSnapshot();
+        Assert::AreEqual(uint64_t(48),stats.outputRenders);
+        Assert::AreEqual(uint64_t(24),stats.filmFiOriginal);
+        Assert::AreEqual(uint64_t(24),stats.filmFiFallback);
+        Assert::AreEqual(stats.filmFiFallback,stats.filmFiReasons.Total());
+        Assert::AreEqual(uint64_t(0),stats.filmFiGenerated);
+        cfg.filmFi=false;
+        t.Begin(cfg,rate,59.941,false,0,1,66,pts(66),false);
+        Assert::IsFalse(t.Active());
+        Assert::AreEqual(size_t(0),t.HistoryDepth());
+        Assert::AreEqual(pts(66),t.outputs.front(),1e-9);
+    }
     TEST_METHOD(FilmFiStartsOnHdmiModeThenAcceptsMeasuredRateWithoutRestarting) {
         MotionConfig::Settings cfg{};
         cfg.filmFi=true; cfg.smoothMotion="off"; cfg.deinterlace="off";

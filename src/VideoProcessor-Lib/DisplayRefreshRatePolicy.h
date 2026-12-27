@@ -81,6 +81,12 @@ inline bool FixedFilmFiRefresh(FilmFiRefreshMode mode) {
 DisplayRefreshRational FilmFiRefreshTarget(DisplayRefreshRational input,
     bool interlaced, FilmFiRefreshMode mode);
 
+// Best uses the same native-first policy as Motion Off so a Sports A/B
+// switch alone requires no new display transaction. Fixed choices only
+// apply to progressive sports inputs, never to film or field-rate sources.
+FilmFiRefreshMode FilmFiSportsRefreshMode(DisplayRefreshRational input,
+    bool interlaced, const std::string& preference);
+
 enum class DisplayRefreshModeSelectionPath
 {
 	None,
