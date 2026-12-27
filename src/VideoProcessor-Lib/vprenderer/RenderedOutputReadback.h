@@ -44,14 +44,14 @@ public:
     }
 
     bool Issue(ID3D11DeviceContext* context, ID3D11Texture2D* exactBackbuffer,
-        uint64_t source, Writer writer) noexcept
+        uint64_t source, Writer writer, Clock::time_point requested = Clock::now()) noexcept
     {
         if (!Queued()) {
             DebugLog::Log("Rendered-output readback skipped: reason=no-queued-request source=%llu",
                 static_cast<unsigned long long>(source));
             return false;
         }
-        started = Clock::now();
+        started = requested;
         sequence = source;
         if (!context || !exactBackbuffer || !writer || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
             return Fail("invalid-arguments", E_INVALIDARG);

@@ -4,6 +4,7 @@
 param(
     [Parameter(Mandatory)][string]$BuildRoot,
     [switch]$ShadersOnly,
+    [switch]$ReadbackOnly,
     [string]$ShaderCache,
     [switch]$PrepareSeed
 )
@@ -13,8 +14,10 @@ $repo=Split-Path (Split-Path $PSScriptRoot)
 $runtime=Join-Path $repo '3rdparty\libplacebo-beta'
 $root=(Resolve-Path -LiteralPath $BuildRoot).Path
 $plugin=Join-Path $root 'filmfi\VpFilmFi.dll'
-$program=if($ShadersOnly){'ShaderSmoke'}else{'TemporalSmoke'}
-if(!$ShadersOnly -and !(Test-Path -LiteralPath $plugin -PathType Leaf)){throw "Missing optional provider: $plugin"}
+if($ShadersOnly -and $ReadbackOnly){throw 'Choose either the shader or the readback test'}
+$program=if($ShadersOnly){'ShaderSmoke'}elseif($ReadbackOnly){'ReadbackSmoke'}else{'TemporalSmoke'}
+$needsProvider=!$ShadersOnly -and !$ReadbackOnly
+if($needsProvider -and !(Test-Path -LiteralPath $plugin -PathType Leaf)){throw "Missing optional provider: $plugin"}
 $arguments=@()
 if($ShaderCache) {
     if(!$ShadersOnly){throw 'Use -ShaderCache with -ShadersOnly'}
@@ -43,7 +46,7 @@ $oldPath=$env:PATH
 Push-Location -LiteralPath $root
 try {
     "API 388 SHA256 $((Get-FileHash -LiteralPath (Join-Path $runtime 'bin\libplacebo-388.dll')).Hash)" | Set-Content -LiteralPath $report
-    if(!$ShadersOnly){"FilmFI SHA256 $((Get-FileHash -LiteralPath $plugin).Hash)" | Add-Content -LiteralPath $report}
+    if($needsProvider){"FilmFI SHA256 $((Get-FileHash -LiteralPath $plugin).Hash)" | Add-Content -LiteralPath $report}
     if($ShaderCache){"Read-only seed SHA256 $((Get-FileHash -LiteralPath $arguments[0]).Hash)" | Add-Content -LiteralPath $report}
     & $cmd 2>&1 | Tee-Object -FilePath $report -Append
     if($LASTEXITCODE){throw "$program build failed with $LASTEXITCODE. See $report"}

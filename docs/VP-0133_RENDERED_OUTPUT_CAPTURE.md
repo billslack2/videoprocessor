@@ -25,6 +25,36 @@ The sidecar's `raw_r10_sha256` hashes the tightly packed authoritative R10
 pixels before PNG expansion. It is the preferred identity check when two
 captures are expected to contain exactly the same output codes.
 
+## Live playback and verification
+
+One request can be outstanding. The renderer queues a GPU copy before Present
+and tests for completion after subsequent submissions without waiting or flushing.
+A worker copies the mapped rows, calculates statistics and hashes, and writes
+the files. The render thread owns all D3D calls, including the nonblocking map
+and eventual unmap. It can reject a busy request, cancel on renderer retirement
+or abandon a GPU copy still pending after two seconds of polling. Count only a
+successful `capture complete` record with a matching PNG and JSON as a saved
+capture. Detailed output diagnostics use a separate bounded readback.
+
+`source_sequence` and source metadata describe the incoming packet.
+`selected_sequence` identifies the selected temporal source. Multiple output
+frames can share that source. `intended_submission` is the next renderer serial
+before Present, and `before_copy_qpc` is a CPU timestamp before the GPU copy.
+Neither establishes successful display. Capture precedes the optional frame
+stamp. Match against actual presentation events and inspect adjacent frames.
+
+`issue_ms` includes metadata setup and GPU enqueue. `poll_peak_ms` is the
+largest readiness, map or unmap probe cost. `ready_ms` includes the wait
+across frames until the map succeeds. `row_copy_ms` is worker time.
+`total_ms` ends when the renderer notices worker completion. Verify actual
+display intervals and source progression independently of these measures.
+Use passive counters during playback comparisons. A screenshot still requires
+GPU bandwidth, memory and CPU.
+
+Run `tools/filmfi/Test-Temporal.ps1 -BuildRoot <existing-directory> -ReadbackOnly`
+on an idle D3D11 system to test odd row pitches, source reuse, a blocked writer,
+duplicate requests, retirement and retry without a live swapchain.
+
 ## What to send with a report
 
 - The VP PNG and its JSON sidecar.

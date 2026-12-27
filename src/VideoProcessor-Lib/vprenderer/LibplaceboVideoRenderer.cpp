@@ -7401,6 +7401,7 @@ struct LibplaceboVideoRenderer::Impl
 			if (!diagnosticReadback.Request()) return;
 			++diagnosticReadbackAttempts;
 		}
+		const auto captureStarted = SteadyClock::now();
 		auto& readback = manual ? renderedOutputCapture : diagnosticReadback;
 		try
 		{
@@ -7485,11 +7486,10 @@ struct LibplaceboVideoRenderer::Impl
 						enabled ? "enabled" : "disabled",
 						objects,
 						static_cast<unsigned long long>(signature));
-				});
+				}, captureStarted);
 				return;
 			}
 
-			const auto captureStarted = SteadyClock::now();
 			const auto stem = CaptureTimestampStem(sourceSequence);
 			auto snapshot = RenderedOutputMetadata(desc, stem, owner, frameGeneration,
 				sourceSequence, sourceImage, captureDvLuminance, sourceEotf, sourceColorspace);
@@ -7498,7 +7498,7 @@ struct LibplaceboVideoRenderer::Impl
 				(std::vector<uint32_t>&& pixels)
 			{
 				WriteRenderedOutput(desc, stem, snapshot, sourceSequence, captureStarted, pixels);
-			});
+			}, captureStarted);
 		}
 		catch (...)
 		{
@@ -7538,6 +7538,8 @@ struct LibplaceboVideoRenderer::Impl
 			<< "  \"capture_id\": \"" << JsonEscape(WideToUtf8(stem)) << "\",\n"
 			<< "  \"source_sequence\": " << sourceSequence << ",\n"
 			<< "  \"source_metadata_scope\": \"incoming\",\n"
+			<< "  \"intended_submission\": " << renderLoadSubmissionSerial + 1 << ",\n"
+			<< "  \"before_copy_qpc\": " << PerformanceCounterNow() << ",\n"
 			<< "  \"selected_sequence\": " << (temporalRenderer.Active() ?
 				temporalRenderer.SelectedPacketSequence() : sourceSequence) << ",\n"
 			<< "  \"renderer_generation\": " << frameGeneration << ",\n"
@@ -7657,6 +7659,12 @@ struct LibplaceboVideoRenderer::Impl
 		}
 		const std::string rawSha256 = Sha256Hex(pixels.data(),
 			pixels.size() * sizeof(uint32_t));
+		if (rawSha256.size() != 64)
+		{
+			DebugLog::Log("Rendered-output capture failed: stage=sha256 source=%llu",
+				static_cast<unsigned long long>(sourceSequence));
+			return;
+		}
 		const std::wstring pngPath = directory + L"\\" + stem + L".png";
 		const std::wstring jsonPath = directory + L"\\" + stem + L".json";
 		std::ostringstream metadata;
@@ -7703,8 +7711,9 @@ struct LibplaceboVideoRenderer::Impl
 			return;
 		}
 		std::ofstream sidecar(jsonPath, std::ios::binary | std::ios::trunc);
-		if (!sidecar || !sidecar.write(json.data(),
-			static_cast<std::streamsize>(json.size())))
+		sidecar.write(json.data(), static_cast<std::streamsize>(json.size()));
+		sidecar.close();
+		if (!sidecar)
 		{
 			DebugLog::Log(
 				"Rendered-output capture failed: stage=json source=%llu path=%ls",
@@ -11296,8 +11305,6 @@ struct LibplaceboVideoRenderer::Impl
 			activeSettings.calibrationLutConstrainedBaseDirectory !=
 				settings.calibrationLutConstrainedBaseDirectory ||
 			activeSettings.sdrTargetPrimaries != settings.sdrTargetPrimaries;
-		const bool diagnosticsEnabled =
-			!outputDiagnostics && settings.outputDiagnostics;
 		if (lutChanged)
 		{
 			// libplacebo keys custom LUT state by the LUT's content signature and
@@ -11354,7 +11361,9 @@ struct LibplaceboVideoRenderer::Impl
 		lastSdrGammaDecisionSignature.clear();
 		outputContractLogged = false;
 		displayCalibrationContractLogged = false;
-		if (diagnosticsEnabled)
+		// A worker finishing the previous profile can only update its old mailbox.
+		// Invalidate the sample even when diagnostics stay enabled across profiles.
+		if (shaderProcessingChanged || lutChanged)
 		{
 			diagnosticReadbackFramesRemaining = 30;
 			diagnosticReadbackComplete = false;
