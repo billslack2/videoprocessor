@@ -5576,7 +5576,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                     document_->RemoveKnown(section, "filmfi_sports_fps");
                     document_->RemoveKnown(section, "filmfi_sports_mode");
                 } else {
-                    document_->SetKnown(section, "filmfi_sports_fps", selected == "20" || selected == "60" ? selected : QStringLiteral("30"));
+                    document_->SetKnown(section, "filmfi_sports_fps", selected == "20" || selected == "60" ? selected : "30");
                     document_->SetKnown(section, "filmfi_sports_mode",
                         selected == "20" || selected == "30" || selected == "60" ? "standard" : selected);
                 }
