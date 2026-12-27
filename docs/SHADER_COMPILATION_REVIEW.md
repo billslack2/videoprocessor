@@ -80,8 +80,11 @@ scanout, prove identical tone mapping or rule out visible disruption.
   or discarded by the warmup.
 
 The new `DeckLink HDR observation` records generation, capture counter,
-input, transfer, SDK flag, interface status, first failed field and HRESULT,
-failure mask, validation outcome and the captured state values. Bits 0–11
+input, SDK flag, interface status, first failed float field and HRESULT,
+failure mask, validation outcome and the captured state values. The two
+GetInt results have separate HRESULTs and current values (`read_eotf`
+and `read_colorspace`, -1 placeholders on failure). The `accepted_*`
+values can survive a failure or a reserved EOTF. Bits 0–11
 are Bx, By, Rx, Ry, Gx, Gy, Wx, Wy, mastering max, mastering min, MaxCLL and
 MaxFALL. A zero failure mask with flag present and validation rejected points
 to an invalid value after capture comparison. Check status before interpreting
@@ -110,17 +113,109 @@ static block alone is absent from the reset conditions in
 `TemporalRenderer::Begin`. This mechanism explains how a small metadata
 notification can have different consequences in the two paths.
 
-### Carry-forward decision
+### What should persist across an ambiguous gap?
 
-Preserve presentation continuity independently of metadata. The observed
-values matched again after both short gaps, but the arriving frame gives
-no such guarantee. Reusing stale mastering values across a real program
-switch can change tone mapping. A missing block can also be meaningful to
-configured LLDV detection. Keep source and effective metadata separate.
-If future evidence isolates transient read failures, test a narrowly scoped
-fallback against uninterrupted HDR, true changes of master, a deliberate
-untagged interval, SDR, LLDV and resync. Never delay a packet waiting for
-the next tag or replay an old picture.
+A short, conditional fallback is worth testing with live HDMI. The policy
+below is an offscreen experiment. It is **not enabled** in the player.
+The shader preparation and viewport fixes work independently of it.
+
+**Settled playback.** Motion Off on December 24 is a useful control.
+In 1,429 successive windows from 12:08:44 to 14:07:53 in SM-Scene, the
+source counters advanced by exactly the number of new sources in every
+window after the first. This covered 171,509 source frames over 7,153.203 s,
+including the 12:59:47 metadata event. There were zero reported skipped,
+repeated or nonadvancing sources and zero slot failures. The largest host
+submission gap was 71.401 ms and the highest callback-to-submit time was
+178.898 ms over the whole interval. Neither peak is attributed to that
+event. These counters support long uninterrupted source progression. They
+cannot certify every display refresh or the absence of a color change.
+
+**Receiver and player precedents**
+
+* [HDMI 2.1 §8.7, p. 267 (unofficial mirror)](https://it.scribd.com/document/797508292/HDMI2-1)
+  permits the applicable DRM InfoFrame to be sent once per two video fields.
+  The source signals termination with an explicit zero EOTF and descriptor
+  for two seconds or until video is interrupted. That duration governs the
+  transmitter. It does not justify retaining stale HDR for two seconds in VP.
+  This describes the cited edition and cannot predict the DeckLink callback
+  sequence on a particular link.
+* [CTA-861.3 Table 5 and p. 6 (mirror)](https://manuals.plus/m/daba89fd26a25086fa5fbb4855bca4cf77e76cfecbf8bd748a139fcbdc220332.pdf#page=11)
+  treats all-zero groups as unknown. [CTA-861-I §6.9.1 (mirror)](https://www.scribd.com/document/800341552/ANSI-CTA-861-I-Errata-Updated)
+  explicitly allows partial data. Preserve usable groups independently.
+  A successfully read unknown group is different from an SDK failure.
+* [Blackmagic HDR capture](https://sdk-doc.blackmagicdesign.com/decklink-sdk/HighLevel/hdrmetadata.html)
+  checks each frame. The [metadata extension](https://sdk-doc.blackmagicdesign.com/decklink-sdk/DeckLinkAPI/interfaces/idecklinkvideoframemetadataextensions.html)
+  distinguishes a missing item of the requested type from a general failure.
+  Neither page prescribes a grace period. [GStreamer's DeckLink source](https://github.com/GStreamer/gstreamer/blob/main/subprojects/gst-plugins-bad/sys/decklink/gstdecklinkvideosrc.cpp#L1634-L1656)
+  clears absent mastering and light-level information when updating caps.
+* [Amlogic HDMI receiver in the Nest kernel source](https://nest-open-source.googlesource.com/manifest_repos/kernel/%2B/1650886512330522da41d487bb2ce75fd5da5ec8/drivers/amlogic/media/vin/tvin/hdmirx/hdmi_rx_drv.c#1081)
+  counts missing polls before reporting a null HDR state and resets the
+  counter on receipt. The comment indicates about 100 ms. This is one
+  device's filtering policy, with no specified DeckLink frame count.
+* [FFmpeg HEVC](https://ffmpeg.org/doxygen/trunk/libavcodec_2hevc_2hevcdec_8c_source.html#l03939)
+  has coded-sequence boundaries for retaining static data.
+  [mpv](https://github.com/mpv-player/mpv/blob/master/filters/f_decoder_wrapper.c#L581-L676)
+  can fill missing frame values from track information. A live input has
+  no equivalent trustworthy track default. [libplacebo's FFmpeg adapter](https://github.com/haasn/libplacebo/blob/master/src/include/libplacebo/utils/libav_internal.h#L295-L323)
+  handles mastering luminance, primaries and light levels separately.
+
+**Proposed eligibility**
+
+1. Keep the capture observation and profile inputs truthful. Only the
+   effective static metadata for tone mapping may be inferred. Bind it to
+   the exact current capture ID, timestamp and signal generation before
+   queuing. Preserve that association across copies and temporal processing.
+   GUI state changes are asynchronous and cannot count missing source frames.
+2. Start with a failed read of required static information while the SDK flag
+   remains set. Require a previously verified complete block, fresh matching
+   PQ and BT.2020 reads, continuous input, stable format and unchanged
+   overrides. Require every successfully read field to agree. Keep explicit
+   unknown groups unknown. A missing interface, withdrawn flag or stale
+   transfer reading alone is insufficient. In particular, missing metadata
+   can be part of the legacy LLDV signature.
+3. Limit reuse to two consecutive input frames and at most 100 ms from the
+   last verified block, whichever expires first. Two frames are 83.4 ms at
+   23.976 Hz and 33.4 ms at 59.94 Hz. Repeats, interpolation, inferred
+   values and UI updates cannot renew it. Expire to ordinary untagged
+   processing on the next ineligible frame. No wait, replay or extra queue.
+4. Apply fresh values immediately. Clear on contrary evidence, signal loss,
+   discontinuity, format/source/profile change, SDR, HLG, Dolby Vision or
+   resync. Never carry dynamic metadata, detected peaks, scene data or old
+   pixels. Log reason and age separately from measured values. The earlier
+   incidents cannot be classified retrospectively under this rule.
+
+**4K offscreen experiment**
+
+One D3D11 renderer per five-frame sequence, same 23.976 Hz source times,
+fixed crop, constant P210-like normalized Y/Cb/Cr 0.55/0.36/0.62, PQ in
+BT.2020, 79 nit output as above. A represents P3 4000 nit mastering and B
+represents BT.2020 250 nit mastering. A dash withholds the block. This
+isolates the rendering effect of the time limit, bypassing SDK eligibility.
+The numbers are 64×64 center means in RGB10 code values on the first
+affected direct frame, with other comparisons using whole-texture hashes
+at corresponding frame indices. FP16 was sampled before interpolation.
+
+| Sequence | Effective behavior | RGB10 | Whole-frame result on both paths |
+| --- | --- | --- | --- |
+| AAAAA | Always current | 911, 321, 107 | Reference |
+| A--AA | Infer from untagged PQ immediately | 962, 343, 102 | Different on first missing frame and still different on return |
+| A--AA | Use verified A twice | 911, 321, 107 | All five hashes match uninterrupted A |
+| A---A | Expire at third missing frame | 962, 343, 102 | Third missing frame diverges from A |
+| ABBBB | Apply verified B immediately | 945, 340, 103 | Reference for real change |
+| A--BB | Hidden change to B, assume A twice | 911, 321, 107 | Incorrect through the gap, some difference persists after B arrives |
+
+There were no stage translations during these renders with the prepared seed.
+The trace isolated one 68.368 ms translation after rendering on the first
+FP16 readback (key `826d8f5056072866`). The harness downloads textures to
+compare pixels. The player does not issue that download. This synthetic
+color patch demonstrates a possible mapping change. It cannot establish
+what appeared on screen during any historical event.
+
+Before enabling a fallback, collect the new capture observations, then
+compare one and two missing frames, a persistent absence, explicit unknown
+groups, a hidden switch, LLDV and resync under the same settings on direct,
+Smooth Motion and FilmFI. Check actual source and presentation gaps and
+worst-case path time. Keep valid changes such as 250 to 4000 immediate.
 
 ## When compilation is necessary
 
@@ -210,3 +305,11 @@ queueing, physical presentation and audio. Even some translation-free
 draws plus a forced GPU drain exceeded a 16.68 ms interval. Live deadlines,
 the cause of transient flag or field changes, and actual scanout continuity
 remain unverified.
+
+The local evidence directory is
+`G:\codex-vp-capture-archive\20261226\filmfi-shader-reuse-6de3bda`.
+It includes the standalone HDR comparison source, logs, Motion Off query,
+test results and seed manifests. The 377-test focused run predates the
+final GetInt logging change. The subsequent x64 Release build and 149
+affected tests passed. Two broader runs were stopped during the slow
+subtitle preparation suite. The full GPU suite was not completed.
