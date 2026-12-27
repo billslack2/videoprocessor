@@ -151,3 +151,34 @@ five seconds after startup or HDMI resync from settled playback reports.
 
 See [Shader compilation and HDR input review](../../docs/SHADER_COMPILATION_REVIEW.md)
 for the incident evidence, cache behavior and DeckLink diagnostic fields.
+
+## Changing scaler sizes
+
+Run `Test-Scaler.ps1` from PowerShell 7.4 or later on Windows x64 with
+MSVC 14.44.35207. The reference directory must contain all nine DLLs
+from `3rdparty/libplacebo-beta/bin` at `a3e9807`. The candidate defaults
+to the checkout's bundled DLLs. The script checks the dependencies,
+creates a fresh subdirectory of an existing build root, and records the
+hashes and per-draw logs there. For example, from the repository root
+
+```powershell
+$root = 'G:\codex-vp-builds\scaler-reference'
+New-Item -ItemType Directory -Path $root
+git archive -o "$root\baseline.zip" a3e9807 3rdparty/libplacebo-beta/bin
+Expand-Archive -LiteralPath "$root\baseline.zip" -DestinationPath $root
+.\tools\filmfi\Test-Scaler.ps1 -BuildRoot $root `
+    -ReferenceBin "$root\3rdparty\libplacebo-beta\bin" -Uhd
+```
+
+The default is D3D11 WARP. Omit `-Uhd` for only the smaller cases.
+Use `-Hardware` to exercise a physical adapter. Run both modes with VP
+closed on an idle machine. CPU load can affect live capture even with WARP.
+
+Each process uses in-memory caches and a synthetic RGB10 source.
+`cold` starts empty, `repeat` keeps the renderer and `reload` creates
+another renderer over the same cache. The comparison checks every
+output hash, repeatability when returning to a previous size, static
+program keys, and dynamic pass counts. A translation counts one GLSL
+stage. Its downstream DXBC compile is logged separately. Cache hits
+count program loads. Readback and hashing are outside the draw timer.
+This tool does not exercise HDMI, the FilmFI provider or presentation.

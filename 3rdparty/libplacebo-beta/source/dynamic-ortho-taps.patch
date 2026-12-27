@@ -1,0 +1,50 @@
+--- a/src/shaders/sampling.c
++++ b/src/shaders/sampling.c
+@@ -1057,7 +1057,21 @@
+ 
+     describe_filter(sh, &cfg, names[pass], ratio[pass], ratio[pass]);
+ 
++    // A new tap count updates the LUT and loop bound. Keep its derived
++    // offsets out of the program key as well when constants are dynamic.
++    // Supply the same rounded reciprocal used by the folded D3D11 multiply.
+     float denom = PL_MAX(1, width - 1); // avoid division by zero
++    ident_t tap_params = NULL_IDENT;
++    if (SH_PARAMS(sh).dynamic_constants) {
++        tap_params = sh_var(sh, (struct pl_shader_var) {
++            .var  = pl_var_vec2("ortho_taps"),
++            .data = &(float[2]) { N / 2 - 1, 1.0f / denom },
++        });
++    }
++    // The dispatch signature hashes *all* packed template arguments before
++    // evaluating @if, including unused literals on the static branch.
++    const float fixed_offset = tap_params == NULL_IDENT ? N / 2 - 1 : 0;
++    const float fixed_denom = tap_params == NULL_IDENT ? denom : 1;
+     bool use_ar = cfg.antiring > 0 && ratio[pass] > 1.0;
+     bool use_linear = obj->filter->radius == obj->filter->radius_zero;
+     use_ar &= !use_linear; // filter has no negative weights
+@@ -1071,7 +1085,11 @@
+     pt *= dir;                                                                  \
+     vec2 fcoord2 = fract(pos * size - vec2(0.5));                               \
+     float fcoord = dot(fcoord2, dir);                                           \
+-    vec2 base = pos - fcoord * pt - pt * vec2(${const float: N / 2 - 1});       \
++    @if (tap_params != NULL_IDENT) {                                            \
++        vec2 base = pos - fcoord * pt - pt * vec2($tap_params.x);               \
++    @} else {                                                                   \
++        vec2 base = pos - fcoord * pt - pt * vec2(${const float: fixed_offset}); \
++    @}                                                                          \
+     vec4 ws;                                                                    \
+     float off;                                                                  \
+     ${vecType: comps} c;                                                        \
+@@ -1085,7 +1103,11 @@
+     #pragma unroll 4                                                            \
+     for (uint n = 0u; n < ${uint: N}; n += ${const uint: use_linear ? 2u : 1u}) { \
+         if (n % 4u == 0u)                                                        \
+-            ws = $lut(vec2(float(n / 4u) / ${const float: denom}, fcoord));     \
++            @if (tap_params != NULL_IDENT) {                                    \
++                ws = $lut(vec2(float(n / 4u) * $tap_params.y, fcoord));         \
++            @} else {                                                           \
++                ws = $lut(vec2(float(n / 4u) / ${const float: fixed_denom}, fcoord)); \
++            @}                                                                  \
+         off = float(n);                                                         \
+         @if (use_linear)                                                        \
+             off += ws[n % 4u + 1u];                                             \

@@ -313,3 +313,85 @@ test results and seed manifests. The 377-test focused run predates the
 final GetInt logging change. The subsequent x64 Release build and 149
 affected tests passed. Two broader runs were stopped during the slow
 subtitle preparation suite. The full GPU suite was not completed.
+
+## Reducing scaler variants
+
+The earlier API 388 library baked two values into the separated scaler
+even with dynamic constants enabled. The starting sample offset depends
+on the number of taps. The other value is the spacing between columns
+of the weight table. A different scaling ratio can cross a tap threshold
+without changing the operations performed by the shader. Many adjacent
+ratios use the same number of taps and never caused a new program.
+
+An offline check of the 1,715-object prepared seed (`ba9a1b24f5d6`)
+identified 133 distinct DXBC blobs with a candidate scaler loop. Seven
+lacked an unambiguous offset. Of the other 126, masking just the offset
+and reciprocal in the instruction stream left 51 distinct streams
+(87 pixel stages reduced to 38 and 39 compute stages to 13). This
+heuristic measures similarity in historical code. It cannot establish
+that cache keys or resource bindings are interchangeable, or how often
+those stages are used in a movie.
+
+The new library (`582fd35b`) supplies both values in a single uniform
+when dynamic constants are enabled. The table contents, loop bound,
+tap order and filter selection still follow the requested geometry.
+The reciprocal is rounded on the CPU before multiplication, matching
+the folded D3D11 instruction. The static path keeps its original GLSL.
+
+There was a second source of overhead. `pl_str_builder_hash` hashes
+the packed arguments before template conditions run. In a 21-draw
+prototype the inactive static branch still varied, causing 14 extra
+loads of already cached DXBC. Using fixed placeholders on the inactive
+branch removed those loads. Zero translations alone would have missed
+that cost.
+
+The [scaler test](../tools/filmfi/README.md#changing-scaler-sizes)
+compared the preceding DLL at `a3e9807` with the candidate on D3D11
+WARP. Counts below are per cold run, with separate processes and empty
+caches. Each program in these runs has two translated stages.
+
+| Sweep | Draws | Old programs | New programs | Old stages | New stages |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 512×416, each of four filter and format combinations | 31 | 27 | 4 | 54 | 8 |
+| 3840×2160 Lanczos to RGB10 | 34 | 28 | 4 | 56 | 8 |
+| 3840×2160 Catmull-Rom to FP16 | 34 | 28 | 4 | 56 | 8 |
+
+All 948 pairs of output hashes matched across cold runs, repeats and
+fresh renderers, including fractional crops, two-axis scaling and a
+4,096-tap stress case. All four static key sets matched. No candidate
+run required an extra program load while changing sizes. A new renderer
+loaded four cached programs with zero translations. Different passes
+still compile on first use. The first horizontal, vertical and combined
+cases accounted for all eight translations in each 4K sweep.
+
+A single 4K Lanczos software run spent 578 ms translating across the
+sweep before the change and 229 ms after it. Its slowest cold submission
+rose from 117 ms to 201 ms. The harness synchronizes and reads back each
+image. These figures do not establish a hardware frame budget or a
+playback speedup. Keep startup preparation. Test cold and warm costs
+on the target adapter and create a new, matching shader seed before a
+live trial. Do not relabel the previous DLL's cache. The change leaves
+HDR signal handling and FilmFI motion synthesis untouched.
+
+The candidate also completed the five-frame FilmFI portion of the 4K
+P210 HDR software test with and without expanded preparation. The same
+five output hashes were produced. The original preparation plan required
+ten translations during these draws. The expanded plan required zero.
+All four previous worker cases, a repeat startup and the replay with the
+primary entries held out of the cache also required zero translations.
+These are comparisons of preparation plans on the candidate DLL. The
+direct and untagged replays and a full comparison with the preceding
+library are incomplete.
+
+I stopped that extra test after the installed player registered another
+skipped source. The player was running the earlier DLL with temporal
+processing inactive. From 20:51:00 through
+21:05:30 on 2026-12-26, five settled five-second summaries each
+recorded one skip. All five followed stale queue age recovery and
+four had matched display incidents. Three coincided with software
+tests, one occurred between them and another after testing stopped.
+The largest reported host submission gap was 34.165 ms with 1.016 ms
+spent rendering that frame. None of those events logged a translation.
+Quiet windows may be suppressed. These observations cannot exclude
+contention or establish shader compilation as a cause. The comparison script now checks for an active player
+before running either software or hardware cases.
