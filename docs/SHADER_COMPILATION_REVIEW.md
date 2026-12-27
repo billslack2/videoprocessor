@@ -45,6 +45,15 @@ temporal processing off. That build requested a renderer restart. The log
 does not establish visibility or a cross-restart gap. This was a different
 build and profile, so it cannot be used as a matched comparison.
 
+A second Motion Off event at 12:59:47 is a better comparison (same trial,
+vp.log.2 lines 27283 and 27532, vp.log.0 lines 1613–1714). The renderer
+reported no block and then 0.005–3999 nit mastering again while still PQ.
+There was no renderer restart. The surrounding five-second window tracked
+120 sources, zero skips, zero repeats and a maximum host submission gap
+of 50.097 ms at 23.976 Hz input. The 41.708 ms source interval and the
+59.951 Hz output interval both matter. Those numbers cannot establish
+scanout, prove identical tone mapping or rule out visible disruption.
+
 * The GUI's `LLDV state trace` reads the capture state's HDR pointer before
   overrides in `BuildPushVideoState`. That is **after** DeckLink validation.
   The legacy LLDV heuristic recognizes the absence, but LLDV follow modes
