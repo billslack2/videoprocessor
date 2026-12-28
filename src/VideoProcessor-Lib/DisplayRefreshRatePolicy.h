@@ -74,7 +74,7 @@ struct DisplayRefreshRational
 
 // Mode selection is independent of the display's current refresh. A fixed
 // FilmFI profile keeps its transport rate even while interpolation bypasses.
-enum class FilmFiRefreshMode { Off, Best, Fixed5994, Fixed60 };
+enum class FilmFiRefreshMode { Off, Best, Fixed5994, Fixed60, PreferDouble, Advanced };
 inline bool FixedFilmFiRefresh(FilmFiRefreshMode mode) {
     return mode==FilmFiRefreshMode::Fixed5994 || mode==FilmFiRefreshMode::Fixed60;
 }
@@ -115,6 +115,24 @@ struct DisplayOutputMode
 	DisplayRefreshRational refreshRate{};
 };
 
+// A film request is resolved for the current input before comparing live
+// profiles. Only Advanced carries explicit modes, always including the raster.
+struct FilmFiRefreshRequest
+{
+    FilmFiRefreshMode mode;
+    DisplayOutputMode preferred{}, fallback{};
+    FilmFiRefreshRequest(FilmFiRefreshMode value = FilmFiRefreshMode::Off) : mode(value) {}
+    bool operator!=(const FilmFiRefreshRequest& other) const;
+    DisplayRefreshRational Target(DisplayRefreshRational input, bool interlaced) const;
+};
+
+constexpr size_t FilmFiInputCount = 5;
+constexpr DisplayRefreshRational FilmFiInputs[FilmFiInputCount] = {
+    {24000,1001}, {24,1}, {25,1}, {30000,1001}, {30,1}
+};
+size_t FilmFiInputIndex(DisplayRefreshRational input);
+bool FilmFiCompatibleMode(const DisplayOutputMode& mode);
+
 struct DisplayOutputModeChoice
 {
 	DisplayOutputMode mode{};
@@ -152,13 +170,13 @@ std::vector<DisplayOutputModeChoice> RankDisplayOutputModesForInput(
 	const DisplayRefreshRational& input, bool interlaced,
 	const std::vector<DisplayOutputMode>& configured,
 	const std::vector<DisplayOutputMode>& available,
-    FilmFiRefreshMode filmFi = FilmFiRefreshMode::Off);
+    FilmFiRefreshRequest filmFi = {});
 // Native mode follows only the bound target's preferred dimensions.
 // Never substitute a larger virtual resolution or a mode from another output.
 std::vector<DisplayOutputModeChoice> RankNativeDisplayModes(
     DisplayRefreshRational input, bool interlaced, DisplayRefreshRational current,
     uint32_t width, uint32_t height, const std::vector<DisplayOutputMode>& available,
-    FilmFiRefreshMode filmFi = FilmFiRefreshMode::Off);
+    FilmFiRefreshRequest filmFi = {});
 // Platform-independent read-back contract used by the Windows mode transaction.
 enum class DisplayOutputScan { Unknown, Progressive, InterlacedUpper, InterlacedLower };
 struct DisplayOutputModeState
@@ -209,7 +227,7 @@ DisplayRefreshModeSelection SelectDisplayRefreshMode(
 std::vector<DisplayRefreshModeSelection> RankDisplayRefreshModesForInput(
 	const DisplayRefreshRational& input, bool interlaced,
 	const std::vector<DisplayRefreshRational>& candidates,
-    FilmFiRefreshMode filmFi = FilmFiRefreshMode::Off);
+    FilmFiRefreshRequest filmFi = {});
 
 bool DisplayRefreshRatesExactlyEqual(
 	const DisplayRefreshRational& first,

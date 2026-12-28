@@ -11,6 +11,7 @@
 #include "ActionProfileTargets.h"
 #include "SettingsNavigationIcons.h"
 #include "DisplayMonitorInventory.h"
+#include "FilmFiModeEditor.h"
 #include "UpdatePanel.h"
 #include "ColorOutputProfileMigration.h"
 #include "QualityProfileMigration.h"
@@ -5052,12 +5053,16 @@ QWidget* ConfigEditorWindow::createFilmFiPage(QWidget* settings)
         "For interpolation, set the player to match the film rate. VP needs progressive "
         "video at 23–30 fps and a display running at 47–61 Hz."));
     addTip(tr("Sports mode"), tr(
-        "Use progressive 59.94 or 60 fps with matching output. Choose Best match. "
+        "Use progressive 59.94 or 60 fps with matching output. Choose Auto. "
         "Native 60 uses every original. Sports 30 uses every second frame as an anchor and Sports 20 every third. "
         "If the rates differ, VP skips Sports interpolation."));
-    addTip(tr("Best match for film"), tr(
+    addTip(tr("Auto for film"), tr(
         "VP prefers 59.94 Hz for 23.976 or 29.97 fps, 60 Hz for 24 or 30 fps, "
         "and 50 Hz for 25 fps. It can use another supported rate such as 48 Hz."));
+    addTip(tr("Prefer 2\u00d7 and Advanced"), tr(
+        "Prefer 2\u00d7 tries 47.952 Hz for 23.976 fps and 48 Hz for 24 fps, then uses Auto. "
+        "Advanced saves a preferred mode and an optional fallback for each input in this Motion profile. "
+        "Unavailable modes stay saved. Both options apply only to Film."));
     addTip(tr("Fixed refresh rate"), tr(
         "Film requests the same rate for every input. Sports requests it only for 59.94p "
         "or 60p. If the rate is unavailable, VP keeps the current display mode."));
@@ -5421,6 +5426,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
     std::function<void()> requestOutputDisplayAvailability = [] {};
     auto outputDisplayAvailabilityMessage = std::make_shared<QString>();
     auto outputDisplayPreferredResolution = std::make_shared<QSize>();
+    auto desktopResolution = std::make_shared<QSize>();
     auto outputDisplayRequestGeneration = std::make_shared<quint64>(0);
     auto outputDisplayQueryInFlight = std::make_shared<bool>(false);
     auto outputDisplayQueryPending = std::make_shared<bool>(false);
@@ -5924,7 +5930,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             moveModeUp->setEnabled(row > 0);
             moveModeDown->setEnabled(row >= 0 && row + 1 < outputDisplayModesList->count());
         };
-        refreshOutputDisplayPresentation = [outputDisplayModesList,
+        refreshOutputDisplayPresentation = [this, switchRate, desktopResolution, outputDisplayModesList,
             outputDisplayAvailableModes, outputDisplayAvailabilityKnown,
             outputDisplayAvailability, outputDisplayPreviewRate,
             outputDisplayPreviewInterlaced, outputDisplayPreview,
@@ -5978,6 +5984,14 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                     QStringLiteral(" Windows preferred: %1x%2.")
                         .arg(outputDisplayPreferredResolution->width()).arg(outputDisplayPreferredResolution->height()));
             const bool expanded = outputDisplayAdvanced->isChecked();
+            if (filmFiModes_) {
+                const auto policy=expanded ? outputDisplayPolicy->currentData().toString() : QStringLiteral("native");
+                const bool custom=policy=="advanced";
+                const QSize raster=policy=="native" && outputDisplayPreferredResolution->isValid() ?
+                    *outputDisplayPreferredResolution : *desktopResolution;
+                filmFiModes_->setInventory(*outputDisplayAvailableModes,configured,custom,raster,
+                    *outputDisplayAvailabilityKnown && (!custom || parsed),switchRate->currentData().toString());
+            }
             form->setRowVisible(outputDisplayPolicy, expanded);
             form->setRowVisible(fullscreen->parentWidget(), expanded);
             form->setRowVisible(everyRefresh, expanded);
@@ -6207,14 +6221,17 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             this, [refreshOutputDisplayPresentation](int) { refreshOutputDisplayPresentation(); });
         connect(outputDisplayPreviewInterlaced, &QCheckBox::toggled, this,
             [refreshOutputDisplayPresentation](bool) { refreshOutputDisplayPresentation(); });
+        connect(switchRate,qOverload<int>(&QComboBox::currentIndexChanged),switchRate,
+            [refreshOutputDisplayPresentation] { refreshOutputDisplayPresentation(); });
         requestOutputDisplayAvailability = [this, state, selectedDisplayName,
             outputDisplayAvailableModes, outputDisplayAvailabilityKnown,
             outputDisplayAvailabilityMessage, outputDisplayRequestGeneration,
             refreshOutputDisplayPresentation, outputDisplayRefreshAvailability,
-            outputDisplayQueryInFlight, outputDisplayQueryPending, outputDisplayPreferredResolution]
+            outputDisplayQueryInFlight, outputDisplayQueryPending, outputDisplayPreferredResolution, desktopResolution]
         {
             const auto generation = ++*outputDisplayRequestGeneration;
             *outputDisplayPreferredResolution = QSize();
+            *desktopResolution = QSize();
             *outputDisplayAvailabilityKnown = false;
             outputDisplayAvailableModes->clear();
             *outputDisplayAvailabilityMessage = QStringLiteral("Reading modes from the selected VP computer...");
@@ -6259,7 +6276,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                  selectedDisplayName, outputDisplayAvailableModes, outputDisplayAvailabilityKnown,
                  outputDisplayAvailabilityMessage, outputDisplayRequestGeneration,
                  refreshOutputDisplayPresentation, outputDisplayRefreshAvailability,
-                 outputDisplayQueryInFlight, outputDisplayQueryPending, outputDisplayPreferredResolution]
+                 outputDisplayQueryInFlight, outputDisplayQueryPending, outputDisplayPreferredResolution, desktopResolution]
             {
                 *outputDisplayQueryInFlight = false;
                 if (*outputDisplayQueryPending)
@@ -6273,6 +6290,8 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                     remotePort_ != port || currentInstanceId_ != instance) return;
                 *outputDisplayAvailabilityKnown = result->inventory.known;
                 *outputDisplayAvailableModes = result->inventory.modes;
+                *desktopResolution=result->inventory.desktopWidth && result->inventory.desktopHeight ?
+                    QSize(result->inventory.desktopWidth,result->inventory.desktopHeight) : QSize();
                 *outputDisplayPreferredResolution = result->inventory.preferredWidth && result->inventory.preferredHeight ?
                     QSize(result->inventory.preferredWidth, result->inventory.preferredHeight) : QSize();
                 *outputDisplayAvailabilityMessage = QString::fromStdString(result->inventory.diagnostic);
@@ -7598,12 +7617,29 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         filmFiSports->setMinimumWidth(filmFiSports->fontMetrics().horizontalAdvance(
             filmFiSports->itemText(filmFiSports->findData("native_five_adaptive")))+36);
         auto* filmFiRefresh=addChoice(tr("Refresh rate"),QStringLiteral("filmfi_refresh_rate"),
-            {QStringLiteral("best"),QStringLiteral("59.94"),QStringLiteral("60")});
-        filmFiRefresh->setItemText(filmFiRefresh->findData("best"),tr("Best match (default)"));
+            {QStringLiteral("best"),QStringLiteral("prefer_2x"),QStringLiteral("advanced"),
+             QStringLiteral("59.94"),QStringLiteral("60")});
+        filmFiRefresh->setItemText(filmFiRefresh->findData("best"),tr("Auto (default)"));
+        filmFiRefresh->setItemText(filmFiRefresh->findData("prefer_2x"),tr("Prefer 2\u00d7"));
+        filmFiRefresh->setItemText(filmFiRefresh->findData("advanced"),tr("Advanced"));
         filmFiRefresh->setItemText(filmFiRefresh->findData("59.94"),tr("Fixed 59.94 Hz"));
         filmFiRefresh->setItemText(filmFiRefresh->findData("60"),tr("Fixed 60 Hz"));
         filmFiRefresh->setMinimumWidth(filmFiRefresh->fontMetrics().horizontalAdvance(
-            filmFiRefresh->itemText(filmFiRefresh->findData("best")))+36);
+            filmFiRefresh->itemText(filmFiRefresh->findData("59.94")))+36);
+        filmFiModes_=new FilmFiModeEditor(filmFiRefresh,filmFiSports,filmFi);
+        filmFiModes_->setObjectName(QStringLiteral("filmfi.modeEditor"));
+        auto* filmForm=form;
+        for(size_t i=0;i<2*FilmFiInputCount;++i) {
+            auto* cell=new QWidget;
+            form=new QFormLayout(cell);
+            form->setContentsMargins(0,0,0,0);
+            form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+            auto* choice=addChoice(QString(),QString::fromStdString(MotionConfig::FilmFiModeKey(i)),
+                {QStringLiteral("auto")});
+            filmFiModes_->addSelector(i,cell,choice);
+        }
+        form=filmForm;
+        form->addRow(filmFiModes_);
         QStringList strengths;
         for(int value=MotionConfig::FilmFiStrengthStep;value<=100;value+=MotionConfig::FilmFiStrengthStep)
             strengths.append(QString::number(value));
@@ -7614,7 +7650,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         form->addRow(strengthHelp);
         form->addRow(helpLabel(tr(
             "Display > Switch refresh rate controls when VP can switch. Never keeps the current rate. "
-            "A custom mode list limits both Best match and Fixed to the listed modes.")));
+            "A custom mode list limits FilmFI to the listed modes.")));
         form->addRow(helpLabel(tr("For unsupported signals, VP follows your saved Smooth Motion settings.")));
         auto* motionLink=new QPushButton(tr("Open Motion settings"));
         motionLink->setObjectName(QStringLiteral("config.filmfi.motion"));
@@ -7657,7 +7693,8 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             "Native 60 centers the exposure on each real frame. Sports 30 uses alternating anchors. Subframe and Pan Smooth also process the anchors. Sports 20 keeps every third frame."));
         filmFiSports->setAccessibleDescription(filmFiSports->toolTip());
         setMotionHelp(filmFiRefresh,tr(
-            "Best match chooses a higher refresh rate for supported film inputs and matches the input in Sports. "
+            "Auto chooses a higher refresh rate for film and matches the input in Sports. "
+            "Prefer 2\u00d7 tries exact doubling first. Advanced uses your saved modes for each film rate. "
             "Fixed applies to every input in Film and to 59.94p or 60p in Sports. "
             "Display switching settings still apply."));
         setMotionHelp(filmFiStrength,tr(
@@ -7671,7 +7708,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         setMotionHelp(spatialCheck,QStringLiteral("Applies only to YADIF. False keeps its spatial check enabled (default). True skips that check. Leave False unless you specifically need this YADIF option."));
         updateToneControls=[smoothMotion,frameMixer,filmFi,filmFiSports,filmFiRefresh,filmFiStrength,strengthHelp,
                             deinterlacing,deinterlaceAlgorithm,fieldOrder,fieldCadence,spatialCheck,
-                            list,filmFiProfile] {
+                            list,filmFiProfile,editor=filmFiModes_,state] {
             const QSignalBlocker sync(filmFiProfile);
             filmFiProfile->setCurrentIndex(list->currentRow());
             const bool mixing=smoothMotion->currentData().toString()!="off";
@@ -7710,12 +7747,13 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                 strengthHelp->setText(tr("Lower strength keeps more of the film cadence. Choose 100% for full interpolation."));
             filmFiStrength->setAccessibleDescription(strengthHelp->text());
             filmFiRefresh->setEnabled(filmFiOn);
+            if(!state->loading)editor->updatePreview();
             filmFiStrength->setEnabled(filmFiOn);
             const bool enabled=deinterlacing->currentData().toString()!="off";
             deinterlaceAlgorithm->setEnabled(enabled);fieldOrder->setEnabled(enabled);fieldCadence->setEnabled(enabled);
             spatialCheck->setEnabled(enabled&&deinterlaceAlgorithm->currentData().toString()=="yadif");
         };
-        for(auto* combo:{smoothMotion,frameMixer,filmFi,filmFiSports,filmFiStrength,deinterlacing,deinterlaceAlgorithm})connect(combo,qOverload<int>(&QComboBox::currentIndexChanged),this,[updateToneControls]{updateToneControls();});
+        for(auto* combo:{smoothMotion,frameMixer,filmFi,filmFiSports,filmFiRefresh,filmFiStrength,deinterlacing,deinterlaceAlgorithm})connect(combo,qOverload<int>(&QComboBox::currentIndexChanged),this,[updateToneControls]{updateToneControls();});
 
     }
     else if (sectionPrefix == QStringLiteral("vprenderer.subtitles"))
@@ -8358,6 +8396,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                 if(key=="frame_mixer")return "oversample";
                 if(key=="filmfi" || key=="filmfi_sports")return "false";
                 if(key=="filmfi_refresh_rate")return "best";
+                if(MotionConfig::FilmFiModeSetting(key.toStdString()))return "auto";
                 if(key=="filmfi_strength")return QString::number(MotionConfig::FilmFiStrengthDefault);
                 if(key=="deinterlace")return "auto";
                 if(key=="deinterlace_algorithm")return "bwdif";
@@ -8463,6 +8502,11 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                     bool enabled = false;
                     if (RendererProfileConfig::ParseBoolean(choice.toStdString(), enabled))
                         return enabled ? QStringLiteral("true") : QStringLiteral("false");
+                }
+                if (MotionConfig::FilmFiModeSetting(field.key.toStdString())) {
+                    DisplayOutputMode mode;
+                    if(MotionConfig::ParseFilmFiMode(choice.toStdString(),mode))
+                        return mode.width ? QString::fromStdString(FormatDisplayOutputMode(mode)) : QStringLiteral("auto");
                 }
                 if (field.key == "filmfi_refresh_rate") {
                     std::string rate;
@@ -8785,6 +8829,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             }
         state->loading = false;
         if (sectionPrefix == QStringLiteral("output_display")) requestOutputDisplayAvailability();
+        if (filmFiSettings && filmFiModes_) filmFiModes_->rebuildChoices();
         updateToneControls();
         updateDvModeControls();
 		if (sectionPrefix == QStringLiteral("vprenderer.viewport"))

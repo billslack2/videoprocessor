@@ -84,7 +84,9 @@ completed exposures, pan corrections, analysis width and retries.
 
 In Config, open **VP Renderer → FilmFI** and select a Motion profile. Enable FilmFI and choose a refresh rate. Strength defaults to 60% and accepts 5–100% in steps of five. The saved Smooth Motion mode and mixer remain independent.
 
-- **Best match** is the default. For progressive film inputs VP prefers 59.94 Hz for 23.976 or 29.97 fps, 60 Hz for 24 or 30 fps, and 50 Hz for 25 fps. It can choose another compatible advertised rate such as 48 Hz, then falls back to ordinary rate matching.
+- **Auto** is the default and retains the existing `best` setting. For progressive film inputs VP prefers 59.94 Hz for 23.976 or 29.97 fps, 60 Hz for 24 or 30 fps, and 50 Hz for 25 fps. It can choose another compatible advertised rate such as 48 Hz, then falls back to ordinary rate matching.
+- **Prefer 2×** tries the matching double first. The 23.976 and 24 fps families use 47.952 and 48 Hz respectively. A display offering 48.000 Hz and 59.94 Hz without 47.952 Hz will use Auto for 23.976 fps. The other doubles are 25 → 50, 29.97 → 59.94 and 30 → 60. Driver rounding is allowed within the normal close-match tolerance.
+- **Advanced** saves a preferred progressive mode and optional fallback for each of those five film input rates per Motion profile. If the preferred mode cannot be used, VP tries the fallback and then Auto. A preferred choice of Auto skips both overrides. Each choice includes the resolution and exact timing. Unavailable choices remain saved. The preview uses the selected Display profile and cannot guarantee that Windows accepts the switch. Check the FilmFI refresh selection and verified output in the playback log. Both Prefer 2× and Advanced leave sports at matching input and output rates.
 - **Fixed 59.94 Hz** or **Fixed 60 Hz** requests the same output timing across inputs, including menus and sports, while the profile is active. VP accepts driver rounding within the normal close-match tolerance. If the selected timing is unavailable within the chosen output policy, it leaves the display alone. A fixed rate can reduce HDMI resyncs. Other display or source changes can still require a resync.
 - The Display page controls when switching is allowed. Never preserves the current desktop mode. Native uses the selected monitor's preferred resolution. Advanced only considers available modes on its allowed list.
 
@@ -100,7 +102,15 @@ filmfi_refresh_rate: best
 smooth_motion: off
 ```
 
-Use filmfi_refresh_rate with best, 59.94 or 60. VP schedules interpolation against the measured output rate after mode selection. Press **Ctrl+I** to see the FilmFI cadence label. Check `VP FilmFI` in `logs\vp.log`. The counters are cumulative. A rising `generated` count confirms interpolation. `original` counts exact source ticks. `fallback` counts fractional ticks drawn from the scheduled source, including cuts, protected cues, preparation and missed work. `active=1` alone only establishes an eligible cadence. Measure live source progression, actual present gaps and audio sync separately. Exclude the first five seconds following a start or HDMI resync from settled comparisons.
+Use filmfi_refresh_rate with best, prefer_2x, advanced, 59.94 or 60. Advanced uses the suffixes 23976, 24, 25, 2997 and 30. An omitted key inherits the default profile. Use auto to clear an inherited preference. For example, a 4K profile can select the fractional double and fall back to 59.94 Hz.
+
+    filmfi_refresh_rate: advanced
+    filmfi_preferred_23976: 3840x2160p48000/1001
+    filmfi_fallback_23976: 3840x2160p59.94
+    filmfi_preferred_24: 3840x2160p48
+    filmfi_fallback_24: 3840x2160p60
+
+VP schedules interpolation against the measured output rate after mode selection. Press **Ctrl+I** to see the FilmFI cadence label. Check `VP FilmFI` in `logs\vp.log`. The counters are cumulative. A rising `generated` count confirms interpolation. `original` counts exact source ticks. `fallback` counts fractional ticks drawn from the scheduled source, including cuts, protected cues, preparation and missed work. `active=1` alone only establishes an eligible cadence. Measure live source progression, actual present gaps and audio sync separately. Exclude the first five seconds following a start or HDMI resync from settled comparisons.
 
 For an eligible FilmFI signal, VP starts with the HDMI mode rate until the capture estimator publishes a measured rate. The first measurement usually arrives five seconds after resync. VP keeps the display grid when that update is within the existing rate tolerance.
 

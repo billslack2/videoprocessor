@@ -3683,10 +3683,9 @@ namespace
 	}
 
 	bool QueryDxgiSupportedRefreshRates(const std::wstring& displayDeviceName,
-		std::vector<DISPLAYCONFIG_RATIONAL>& refreshRates, bool progressiveOnly)
+		std::vector<DISPLAYCONFIG_RATIONAL>& refreshRates, bool progressiveOnly, DEVMODEW& currentMode)
 	{
 		refreshRates.clear();
-		DEVMODEW currentMode{};
 		currentMode.dmSize = sizeof(currentMode);
 		if (!EnumDisplaySettingsW(displayDeviceName.c_str(),
 			ENUM_CURRENT_SETTINGS, &currentMode)) return false;
@@ -3713,7 +3712,7 @@ namespace
 
 	std::vector<RankedDisplayRefreshRate> RankDisplayRefreshRates(
 		const DISPLAYCONFIG_RATIONAL& input, bool interlaced,
-		const std::vector<DISPLAYCONFIG_RATIONAL>& supportedRates, FilmFiRefreshMode filmFi)
+		const std::vector<DISPLAYCONFIG_RATIONAL>& supportedRates, FilmFiRefreshRequest filmFi)
 	{
 		std::vector<DisplayRefreshRational> candidates;
 		candidates.reserve(supportedRates.size());
@@ -3969,7 +3968,7 @@ namespace
     // Choose the transport independently of the current refresh. In fixed
     // mode the projector stays at the requested rate even for menus and
     // sports, while the temporal renderer still gates interpolation by input.
-    FilmFiRefreshMode FilmFiDisplayMode(const RendererSettings& settings,const VideoState& state)
+    FilmFiRefreshRequest FilmFiDisplayMode(const RendererSettings& settings,const VideoState& state)
     {
         const auto& motion=settings.motion;
         if (!settings.switchRefreshRate || !motion.filmFi || !state.displayMode)
@@ -3986,7 +3985,8 @@ namespace
             static_cast<uint32_t>(signal.FrameDuration())}, signal.IsInterlaced(),FilmFiRefreshMode::Best);
         return rate.numerator && !TemporalRenderer::WillDeinterlace(motion,
             signal.IsInterlaced(),static_cast<int>(signal.FirstFieldOrder()))
-            ? FilmFiRefreshMode::Best : FilmFiRefreshMode::Off;
+            ? motion.FilmRequest({static_cast<uint32_t>(signal.TimeScale()),
+                static_cast<uint32_t>(signal.FrameDuration())}) : FilmFiRefreshRequest{};
     }
 
     // Only display-global restoration belongs to the temporary handoff.
@@ -3996,7 +3996,7 @@ namespace
 		std::wstring m_displayDeviceName;
 		DisplayModeTarget m_modeTarget;
         DisplayRefreshRational m_input{};
-        FilmFiRefreshMode m_filmFiMode=FilmFiRefreshMode::Off;
+        FilmFiRefreshRequest m_filmFiRequest{};
         DISPLAYCONFIG_RATIONAL m_applied{};
         CurrentDisplayMode m_appliedNative{};
 		DISPLAYCONFIG_RATIONAL m_originalRefreshRate{};
@@ -4067,15 +4067,33 @@ namespace
 
 		bool HasPendingRestore() const { return m_changed; }
 
+        void LogFilmChoice(const DisplayOutputMode& candidate, DisplayRefreshRational input, size_t attempt) const
+        {
+            const auto& request=m_filmFiRequest;
+            if (request.mode!=FilmFiRefreshMode::Advanced && request.mode!=FilmFiRefreshMode::PreferDouble) return;
+            const bool advanced=request.mode==FilmFiRefreshMode::Advanced;
+            const auto target=request.Target(input,false);
+            const bool first=advanced ? DisplayOutputModesExactlyEqual(candidate,request.preferred) :
+                DisplayRefreshRatesEquivalentForRestore(candidate.refreshRate,target);
+            const bool second=advanced && DisplayOutputModesExactlyEqual(candidate,request.fallback);
+            DebugLog::Log("FilmFI refresh: input=%.6f preferred=%s fallback=%s candidate=%s selection=%s reason=%s",
+                DisplayRefreshRateHz(input),
+                FormatDisplayOutputMode(advanced ? request.preferred :
+                    DisplayOutputMode{candidate.width,candidate.height,target}).c_str(),
+                request.fallback.width ? FormatDisplayOutputMode(request.fallback).c_str() : "auto",
+                FormatDisplayOutputMode(candidate).c_str(), first ? "preferred" : second ? "fallback" : "auto",
+                first ? "eligible" : attempt ? "earlier-candidate-failed" : "preferred-unavailable-or-disallowed");
+        }
+
         bool VerifyHandoffMode(DISPLAYCONFIG_RATIONAL& observed) const
         {
             if (!m_refreshCommandSettings.outputDisplayNative &&
-                !(FixedFilmFiRefresh(m_filmFiMode) && m_refreshCommandSettings.outputDisplayAdvanced)) return true;
+                !(FixedFilmFiRefresh(m_filmFiRequest.mode) && m_refreshCommandSettings.outputDisplayAdvanced)) return true;
             CurrentDisplayMode current{};
             if (!m_appliedNative.hasTargetMode ||
                 !ReadCurrentDisplayMode(m_displayDeviceName, current, &m_modeTarget) ||
                 !DisplayModesEquivalentForRestore(m_appliedNative, current)) return false;
-            if (FixedFilmFiRefresh(m_filmFiMode)) {
+            if (FixedFilmFiRefresh(m_filmFiRequest.mode)) {
                 const auto signal=FixedHandoffSignalRate({observed.Numerator,observed.Denominator},
                     {current.refreshRate.Numerator,current.refreshRate.Denominator});
                 if (!signal.numerator) return false;
@@ -4086,10 +4104,10 @@ namespace
 
         bool FixedOwner() const
         {
-            return m_changed && !m_finalRestoreAttempted && FixedFilmFiRefresh(m_filmFiMode) &&
+            return m_changed && !m_finalRestoreAttempted && FixedFilmFiRefresh(m_filmFiRequest.mode) &&
                 m_refreshCommandSettings.restorePreviousDisplayMode &&
                 DisplayRefreshRatesEquivalentForRestore({m_applied.Numerator,m_applied.Denominator},
-                    FilmFiRefreshTarget(m_input,false,m_filmFiMode));
+                    FilmFiRefreshTarget(m_input,false,m_filmFiRequest.mode));
         }
 
         bool CanHandOff() const
@@ -4110,7 +4128,7 @@ namespace
             const RendererSettings& settings)
         {
             if (!m_changed || !state.displayMode || !settings.switchRefreshRate ||
-                FilmFiDisplayMode(settings,state)!=m_filmFiMode ||
+                FilmFiDisplayMode(settings,state)!=m_filmFiRequest ||
                 settings.refreshRateSwitchMode!=m_refreshCommandSettings.refreshRateSwitchMode ||
                 settings.outputDisplayAdvanced!=m_refreshCommandSettings.outputDisplayAdvanced ||
                 settings.outputDisplayNative != m_refreshCommandSettings.outputDisplayNative ||
@@ -4153,7 +4171,7 @@ namespace
                 static_cast<uint32_t>(state.displayMode->FrameDuration())};
             if (!SameRefreshSession(m_input,nextInput,
                 {m_applied.Numerator,m_applied.Denominator}, {observed.Numerator,observed.Denominator},
-                _wcsicmp(current.c_str(),requested.c_str()) == 0, fixed ? m_filmFiMode : FilmFiRefreshMode::Off))
+                _wcsicmp(current.c_str(),requested.c_str()) == 0, fixed ? m_filmFiRequest.mode : FilmFiRefreshMode::Off))
                 return false;
             m_input=nextInput;
             m_displayDeviceName = current;
@@ -4212,9 +4230,9 @@ namespace
 			const double contentRate = state.displayMode->RefreshRateHz();
 			const DISPLAYCONFIG_RATIONAL inputRefreshRate = targetRefreshRate;
 			const bool interlaced = state.displayMode->IsInterlaced();
-            m_filmFiMode=FilmFiDisplayMode(settings,state);
-            const auto preferred=FilmFiRefreshTarget({inputRefreshRate.Numerator,inputRefreshRate.Denominator},
-                interlaced,m_filmFiMode);
+            m_filmFiRequest=FilmFiDisplayMode(settings,state);
+            const auto preferred=m_filmFiRequest.Target({inputRefreshRate.Numerator,inputRefreshRate.Denominator},
+                interlaced);
             if (preferred.numerator)
                 targetRefreshRate={preferred.numerator,preferred.denominator};
 			else if (interlaced)
@@ -4224,7 +4242,10 @@ namespace
 			}
 			DebugLog::Log("libplacebo refresh-rate policy: input=%.6f Hz interlaced=%d policy=%s preferred=%.6f Hz",
 				contentRate, interlaced ? 1 : 0,
-				FixedFilmFiRefresh(m_filmFiMode) ? "filmfi-fixed" : preferred.numerator ? "filmfi-best" :
+				FixedFilmFiRefresh(m_filmFiRequest.mode) ? "filmfi-fixed" :
+                m_filmFiRequest.mode==FilmFiRefreshMode::PreferDouble ? "filmfi-prefer-2x" :
+                m_filmFiRequest.mode==FilmFiRefreshMode::Advanced ? "filmfi-advanced" :
+                preferred.numerator ? "filmfi-auto" :
                 interlaced ? "field-rate" : "native-first", RefreshRateHz(targetRefreshRate));
             if (settings.outputDisplayNative)
             {
@@ -4243,7 +4264,7 @@ namespace
                 }
                 DebugLog::Log("VP native output: preferred raster unavailable, keeping desktop resolution");
             }
-			if (!settings.outputDisplayAdvanced &&
+			if (!settings.outputDisplayAdvanced && m_filmFiRequest.mode!=FilmFiRefreshMode::Advanced &&
                 (preferred.numerator ?
                     DisplayRefreshRatesEquivalentForRestore({m_originalRefreshRate.Numerator,
                         m_originalRefreshRate.Denominator},preferred) :
@@ -4269,15 +4290,19 @@ namespace
 			}
 
 			std::vector<DISPLAYCONFIG_RATIONAL> supportedRates;
-			if (!QueryDxgiSupportedRefreshRates(m_displayDeviceName, supportedRates, preferred.numerator!=0))
+			DEVMODEW desktop{};
+            if (!QueryDxgiSupportedRefreshRates(m_displayDeviceName, supportedRates, preferred.numerator!=0, desktop))
 			{
 				DebugLog::Log(
 					"libplacebo refresh-rate switch: DXGI rational mode enumeration failed; retaining %.6f Hz",
 					RefreshRateHz(m_originalRefreshRate));
 				return;
 			}
+            auto desktopRequest=m_filmFiRequest;
+            for (auto* mode : {&desktopRequest.preferred,&desktopRequest.fallback})
+                if (mode->width!=desktop.dmPelsWidth || mode->height!=desktop.dmPelsHeight) *mode={};
 			const std::vector<RankedDisplayRefreshRate> rankedRates =
-				RankDisplayRefreshRates(inputRefreshRate, interlaced, supportedRates, m_filmFiMode);
+				RankDisplayRefreshRates(inputRefreshRate, interlaced, supportedRates, desktopRequest);
 			if (rankedRates.empty())
 			{
 				DebugLog::Log(
@@ -4290,6 +4315,9 @@ namespace
 			for (size_t attempt = 0; attempt < rankedRates.size(); ++attempt)
 			{
 				const RankedDisplayRefreshRate& candidate = rankedRates[attempt];
+                LogFilmChoice({desktop.dmPelsWidth,desktop.dmPelsHeight,
+                    {candidate.refreshRate.Numerator,candidate.refreshRate.Denominator}},
+                    {inputRefreshRate.Numerator,inputRefreshRate.Denominator},attempt);
 				DebugLog::Log(
 					"libplacebo refresh-rate candidate: input=%.6f Hz requested=%.6f Hz candidate=%.6f Hz path=%s attempt=%zu/%zu available=%zu policy=%s",
 					contentRate, candidate.requestedRateHz,
@@ -4342,7 +4370,7 @@ namespace
 				if (VerifyCurrentRefreshRate(candidate.refreshRate, actualRefreshRate))
 				{
 					m_changed = true;
-                    if (!interlaced || FixedFilmFiRefresh(m_filmFiMode)) {
+                    if (!interlaced || FixedFilmFiRefresh(m_filmFiRequest.mode)) {
                         m_input = {inputRefreshRate.Numerator,inputRefreshRate.Denominator};
                         m_applied = actualRefreshRate;
                     }
@@ -4465,7 +4493,7 @@ namespace
                 rankedModes = RankNativeDisplayModes(
                     {inputRefreshRate.Numerator, inputRefreshRate.Denominator}, interlaced,
                     {m_originalRefreshRate.Numerator, m_originalRefreshRate.Denominator},
-                    nativeWidth, nativeHeight, availableModes, m_filmFiMode);
+                    nativeWidth, nativeHeight, availableModes, m_filmFiRequest);
             }
             else
             {
@@ -4483,7 +4511,7 @@ namespace
 					DebugLog::Log("libplacebo output-mode DCI note: 4096x2160 source at %.6f Hz has no full 4096x2160 entry in the configured allowed-mode list; selection follows the remaining configured modes", contentRate);
 				rankedModes = RankDisplayOutputModesForInput(
 						{ inputRefreshRate.Numerator, inputRefreshRate.Denominator },
-						interlaced, settings.allowedDisplayModes, availableModes, m_filmFiMode);
+						interlaced, settings.allowedDisplayModes, availableModes, m_filmFiRequest);
             }
 			if (rankedModes.empty())
 			{
@@ -4515,6 +4543,7 @@ namespace
 			for (size_t attempt = 0; attempt < rankedModes.size(); ++attempt)
 			{
 				const DisplayOutputModeChoice& candidate = rankedModes[attempt];
+                LogFilmChoice(candidate.mode,{inputRefreshRate.Numerator,inputRefreshRate.Denominator},attempt);
 				DebugLog::Log("libplacebo output-mode candidate: input=%.6f Hz mode=%s rate_path=%s attempt=%zu/%zu available=%zu",
 					contentRate, FormatDisplayOutputMode(candidate.mode).c_str(),
 					candidate.exactCadenceRatio ? "exact-cadence-ratio" :
@@ -4526,7 +4555,7 @@ namespace
 					currentMode.sourceHeight == candidate.mode.height &&
 					currentMode.targetWidth == candidate.mode.width &&
 					currentMode.targetHeight == candidate.mode.height &&
-                    (settings.outputDisplayNative || FixedFilmFiRefresh(m_filmFiMode) ?
+                    (settings.outputDisplayNative || FixedFilmFiRefresh(m_filmFiRequest.mode) ?
                         DisplayRefreshRatesEquivalentForRestore(ModeState(currentMode).refreshRate, candidate.mode.refreshRate) :
                         RefreshRatesEqual(currentMode.refreshRate,
                             { candidate.mode.refreshRate.numerator, candidate.mode.refreshRate.denominator })))
@@ -4571,7 +4600,7 @@ namespace
 						m_hasOriginalDisplayMode = false;
 					}
 					m_restoreOnStop = settings.restorePreviousDisplayMode;
-                    if (m_changed && ((settings.outputDisplayNative && !interlaced) || FixedFilmFiRefresh(m_filmFiMode)))
+                    if (m_changed && ((settings.outputDisplayNative && !interlaced) || FixedFilmFiRefresh(m_filmFiRequest.mode)))
                     {
                         m_input = { inputRefreshRate.Numerator, inputRefreshRate.Denominator };
                         m_applied = actual.refreshRate;
@@ -10705,6 +10734,7 @@ struct LibplaceboVideoRenderer::Impl
         currentTransport.motion.filmFiSportsMode=next.motion.filmFiSportsMode;
         currentTransport.motion.filmFiStrength=next.motion.filmFiStrength;
         currentTransport.motion.filmFiRefreshRate=next.motion.filmFiRefreshRate;
+        currentTransport.motion.filmFiModes=next.motion.filmFiModes;
 		currentTransport.debandStrength = next.debandStrength;
 		currentTransport.deband = next.deband;
 		currentTransport.sigmoid = next.sigmoid;
@@ -11213,7 +11243,7 @@ struct LibplaceboVideoRenderer::Impl
             current.motion.filmFiSportsFps==next.motion.filmFiSportsFps &&
             current.motion.filmFiSportsMode==next.motion.filmFiSportsMode &&
             current.motion.filmFiStrength==next.motion.filmFiStrength &&
-            current.motion.filmFiRefreshRate==next.motion.filmFiRefreshRate) return false;
+            current.motion.RefreshFingerprint()==next.motion.RefreshFingerprint()) return false;
         RendererSettings candidate=current;
         candidate.motion.smoothMotion=next.motion.smoothMotion;
         candidate.motion.filmFi=next.motion.filmFi;
@@ -11222,6 +11252,7 @@ struct LibplaceboVideoRenderer::Impl
         candidate.motion.filmFiSportsMode=next.motion.filmFiSportsMode;
         candidate.motion.filmFiStrength=next.motion.filmFiStrength;
         candidate.motion.filmFiRefreshRate=next.motion.filmFiRefreshRate;
+        candidate.motion.filmFiModes=next.motion.filmFiModes;
         return EffectiveSettingsFingerprint(candidate)==EffectiveSettingsFingerprint(next);
     }
 

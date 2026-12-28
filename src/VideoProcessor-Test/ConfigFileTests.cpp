@@ -1141,6 +1141,38 @@ namespace VideoProcessorTest
             Assert::IsTrue(actual.count("vprenderer.input.chosen") == 1);
         }
 
+        TEST_METHOD(FilmFiAdvancedModesAreInheritedPerInputAndResetToAuto)
+        {
+            CachedConfigTestFile file;
+            std::ofstream(file.path) <<
+                "[vprenderer.motion.Default]\nfilmfi: true\nfilmfi_refresh_rate: advanced\n"
+                "filmfi_preferred_23976: 3840x2160p48000/1001\nfilmfi_fallback_23976: 3840x2160p59.94\n"
+                "filmfi_preferred_24: 1920x1080p48\n"
+                "[vprenderer.motion.Child]\nfilmfi_preferred_24: auto\n"
+                "[vprenderer.motion.Double]\nfilmfi_refresh_rate: prefer_2x\n";
+            ConfigFile config;
+            Assert::IsTrue(config.Load(file.path));
+            std::string error;
+            RendererProfileConfig::Model model;
+            Assert::IsTrue(RendererProfileConfig::Read(config,model,error));
+            MotionConfig::Settings base;
+            MotionConfig::Read(config,"vprenderer.motion.default",base);
+            const auto movie=base.FilmRequest({24000,1001});
+            Assert::IsTrue(DisplayRefreshRatesExactlyEqual(movie.preferred.refreshRate,{48000,1001}));
+            Assert::IsTrue(DisplayRefreshRatesExactlyEqual(movie.fallback.refreshRate,{60000,1001}));
+            auto child=base;
+            MotionConfig::Read(config,"vprenderer.motion.child",child);
+            Assert::IsTrue(child.Fingerprint()!=base.Fingerprint());
+            Assert::IsFalse(child.FilmRequest({24000,1001})!=movie);
+            Assert::IsTrue(child.FilmRequest({24,1}).mode==FilmFiRefreshMode::Best);
+            Assert::IsTrue(child.FilmRequest({24,1})!=base.FilmRequest({24,1}));
+            MotionConfig::Read(config,"vprenderer.motion.double",child);
+            Assert::IsTrue(child.FilmRequest({24,1}).mode==FilmFiRefreshMode::PreferDouble);
+            for(const char* value:{"48","1920x1080i60","1920x1080p120","1920x1080p24","1920x1080p0/0"})
+                Assert::IsFalse(RendererProfileConfig::ValidateProfileSetting("motion","filmfi_preferred_24",value,error));
+            Assert::IsFalse(RendererProfileConfig::ValidateProfileSetting("motion","filmfi_preferred_23","auto",error));
+        }
+
         TEST_METHOD(FilmFiRefreshPreferenceBelongsToTheMotionProfile)
         {
             CachedConfigTestFile file;

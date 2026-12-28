@@ -469,6 +469,7 @@ public:
         // Windows mode changes are handled by the host. An edit with
         // switching disabled must leave this same-rate packet history intact.
         settings.filmFiRefreshRate=requested.filmFiRefreshRate;
+        settings.filmFiModes=requested.filmFiModes;
         outputs.clear();skipOutput=false;currentPts=pts;subtitleFallbackSequence=0;
         if(!std::isfinite(sourceHz)||sourceHz<=0||!std::isfinite(pts)) {
             Bypass("Motion: source cadence unavailable");outputs.push_back(pts);outputPts=pts;return;

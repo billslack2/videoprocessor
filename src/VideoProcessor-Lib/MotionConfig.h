@@ -1,5 +1,7 @@
 #pragma once
 #include "ConfigFile.h"
+#include "DisplayRefreshRatePolicy.h"
+#include <array>
 #include <string>
 #include <cmath>
 #include <cstdlib>
@@ -38,8 +40,25 @@ inline bool ParseFilmFiRefreshRate(const std::string& value,std::string& rate) {
     // NormalizeName strips leading '-' and '/', which are invalid here.
     auto text=ConfigFile::Trim(value);
     for(char& c:text)c=static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    if(text!="best" && text!="59.94" && text!="60")return false;
+    if(text!="best" && text!="prefer_2x" && text!="advanced" && text!="59.94" && text!="60")return false;
     rate=text;
+    return true;
+}
+constexpr const char* FilmFiInputKeys[FilmFiInputCount]={"23976","24","25","2997","30"};
+inline std::string FilmFiModeKey(size_t index) {
+    return std::string(index%2 ? "filmfi_fallback_" : "filmfi_preferred_")+FilmFiInputKeys[index/2];
+}
+inline bool FilmFiModeSetting(const std::string& key) {
+    if (key.compare(0,7,"filmfi_")!=0) return false;
+    for(size_t i=0;i<2*FilmFiInputCount;++i) if(key==FilmFiModeKey(i))return true;
+    return false;
+}
+inline bool ParseFilmFiMode(const std::string& text,DisplayOutputMode& mode) {
+    if(ConfigFile::Trim(text)=="auto") { mode={};return true; }
+    DisplayOutputMode parsed;
+    std::string error;
+    if(!ParseDisplayOutputMode(text,parsed,error) || !FilmFiCompatibleMode(parsed))return false;
+    mode=parsed;
     return true;
 }
 struct Settings {
@@ -49,6 +68,24 @@ struct Settings {
     bool filmFi=false;
     int filmFiStrength=FilmFiStrengthDefault;
     std::string filmFiRefreshRate="best";
+    std::array<DisplayOutputMode,2*FilmFiInputCount> filmFiModes{};
+    FilmFiRefreshRequest FilmRequest(DisplayRefreshRational input) const {
+        if(filmFiRefreshRate=="prefer_2x")return FilmFiRefreshMode::PreferDouble;
+        FilmFiRefreshRequest request=FilmFiRefreshMode::Best;
+        const auto row=FilmFiInputIndex(input);
+        if(filmFiRefreshRate=="advanced" && row<FilmFiInputCount && filmFiModes[2*row].width) {
+            request.mode=FilmFiRefreshMode::Advanced;
+            request.preferred=filmFiModes[2*row];
+            request.fallback=filmFiModes[2*row+1];
+        }
+        return request;
+    }
+    std::string RefreshFingerprint() const {
+        std::string result=filmFiRefreshRate;
+        if(!filmFiSports && filmFiRefreshRate=="advanced")
+            for(const auto& mode:filmFiModes)result+=mode.width?"|"+FormatDisplayOutputMode(mode):"|";
+        return result;
+    }
     bool filmFiSports=false;
     int filmFiSportsFps=FilmFiSportsFpsDefault;
     std::string filmFiSportsMode="standard";
@@ -72,7 +109,7 @@ struct Settings {
     std::string Fingerprint() const {
         return smoothMotion+"|"+mixer+"|"+deinterlace+"|"+algorithm+"|"+fieldOrder+"|"+cadence+"|"+(skipSpatial?"1":"0")+
             "|"+(filmFi?"1":"0")+"|"+std::to_string(filmFiStrength)+
-            (filmFi?"|"+filmFiRefreshRate:"")+
+            (filmFi?"|"+RefreshFingerprint():"")+
             (filmFi && filmFiSports?(Native60()?"|60|"+SportsEffect():filmFiSportsFps==20?"|sports20":"|sports|"+SportsEffect()):"");
     }
 };
@@ -93,6 +130,9 @@ inline void Read(const ConfigFile& config,const std::string& section,Settings& s
     std::string rate;
     if(config.TryGetString(section,"filmfi_refresh_rate",rate))
         ParseFilmFiRefreshRate(rate,settings.filmFiRefreshRate);
+    for(size_t i=0;i<settings.filmFiModes.size();++i)
+        if(config.TryGetString(section,FilmFiModeKey(i),rate))
+            ParseFilmFiMode(rate,settings.filmFiModes[i]);
     read("deinterlace",settings.deinterlace);read("deinterlace_algorithm",settings.algorithm);
     read("field_order",settings.fieldOrder);read("deinterlace_cadence",settings.cadence);
     config.TryGetBool(section,"deinterlace_skip_spatial",settings.skipSpatial);

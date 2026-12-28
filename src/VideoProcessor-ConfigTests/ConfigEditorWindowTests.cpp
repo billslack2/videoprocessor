@@ -5,6 +5,7 @@
 #include <tlhelp32.h>
 
 #include "ConfigEditorWindow.h"
+#include "../VideoProcessor-Config/FilmFiModeEditor.h"
 #include "../VideoProcessor-Config/ToneChartPanel.h"
 #include <QElapsedTimer>
 #include <QImage>
@@ -9367,12 +9368,76 @@ void testConcreteVideoChoicesAndCanonicalScaling()
     }
 }
 
+void testFilmFiAdvancedRefresh()
+{
+    QTemporaryDir directory;
+    const QString path=copyFixture(directory);
+    QFile file(path);
+    require(file.open(QIODevice::Append),"Cannot add advanced fixture");
+    file.write("\n[vprenderer.motion.Default]\nfilmfi: true\nfilmfi_refresh_rate: prefer_2x\n"
+               "filmfi_preferred_24: 3840x2160p48\n"
+               "[vprenderer.motion.Child]\nlabel: Child\nfilmfi_refresh_rate: advanced\n"
+               "[output_display.Default]\nmode_policy: native\n");
+    file.close();
+    const auto original=readBytes(path);
+    ConfigEditorWindow window(path,0,true);
+    window.resize(1120,860);
+    window.selectPage(24);window.show();QApplication::processEvents();
+    auto* profiles=requireControl<QComboBox>(window,"config.filmfi.profile");
+    auto* editor=static_cast<FilmFiModeEditor*>(requireControl<QWidget>(window,"filmfi.modeEditor"));
+    auto* primary=requireControl<QComboBox>(window,"config.vprenderer.motion.filmfi_preferred_24");
+    auto* reset=requireControl<QPushButton>(window,"config.vprenderer.motion.filmfi_preferred_24.reset_override");
+    auto* backup=requireControl<QComboBox>(window,"config.vprenderer.motion.filmfi_fallback_24");
+    auto* output=requireControl<QLabel>(window,"filmfi.preview.24");
+    auto* fractional=requireControl<QLabel>(window,"filmfi.preview.23976");
+    const DisplayOutputMode fifty{3840,2160,{50,1}},sixty{3840,2160,{60,1}},doubleFilm{3840,2160,{48,1}};
+    const std::vector<DisplayOutputMode> all{fifty,sixty,doubleFilm,{3840,2160,{60000,1001}},
+        {3840,2160,{48000,1001}},{1920,1080,{48,1}},{3840,2160,{120,1}}};
+    profiles->setCurrentIndex(0);
+    editor->setInventory(all,{},false,QSize(3840,2160),true,"always");
+    require(!primary->isVisible() && output->text()=="48 Hz" && fractional->text()=="47.952 Hz",
+        "Prefer 2x preview did not follow the source timing family");
+    profiles->setCurrentIndex(1);
+    require(primary->isVisible() && primary->currentData()=="3840x2160p48" && !reset->isEnabled() &&
+        primary->findData("1920x1080p48")<0 && primary->findData("3840x2160p120")<0,
+        "FilmFI Advanced did not respect inherited resolution and rate constraints");
+    require(readBytes(path)==original,"Mode discovery wrote settings");
+    selectData(primary,"auto");
+    require(!backup->isEnabled() && output->text()=="60 Hz","Auto row failed to clear inherited preference");
+    reset->click();
+    require(primary->currentData()=="3840x2160p48" && backup->isEnabled(),"Reset lost preferred mode");
+    selectData(primary,"3840x2160p50");
+    selectData(backup,"3840x2160p48");
+    require(output->text()=="50 Hz" && primary->currentText()=="50 Hz" && backup->currentText()=="48 Hz" &&
+        primary->toolTip()=="3840x2160p50","Advanced view must expose both timings and the full selected mode");
+    editor->setInventory(all,{sixty,doubleFilm},true,{},true,"always");
+    require(primary->currentText().contains("unavailable") && output->text()=="48 Hz (Fallback)",
+        "Custom list failed to exclude a saved mode or show fallback");
+    editor->setInventory({sixty},{},false,QSize(3840,2160),true,"always");
+    require(backup->currentText().contains("unavailable") && output->text()=="60 Hz (Auto)",
+        "Disconnect lost the backup preference or Auto path");
+    editor->setInventory(all,{},false,QSize(3840,2160),true,"never");
+    require(output->text()=="Current","Switch Never preview promised a mode switch");
+    editor->setInventory(all,{},false,QSize(3840,2160),true,"always");
+    require(output->text()=="50 Hz" && backup->currentData()=="3840x2160p48","Reconnect lost saved modes");
+    const auto images=qEnvironmentVariable("VP_CONFIG_REVIEW_IMAGES");
+    if(!images.isEmpty()) {QApplication::processEvents();window.grab().save(images+"/filmfi-advanced.png");}
+    save(window);
+    ConfigEditorWindow reopened(path,0,true);
+    reopened.selectPage(24);
+    requireControl<QComboBox>(reopened,"config.filmfi.profile")->setCurrentIndex(1);
+    require(requireControl<QComboBox>(reopened,"config.vprenderer.motion.filmfi_preferred_24")->currentData()=="3840x2160p50" &&
+        requireControl<QComboBox>(reopened,"config.vprenderer.motion.filmfi_fallback_24")->currentData()=="3840x2160p48" &&
+        !readBytes(path).contains("filmfi_preferred_25:") && !readBytes(path).contains("allowed_modes:"),
+        "Save/reopen lost overrides or wrote unrelated defaults");
+}
+
 void testFilmFiMotionProfileSettings()
 {
     std::string expected;
     require(!RendererProfileConfig::ValidateProfileSetting("motion","filmfi","maybe",expected),
         "FilmFI accepted a non-boolean switch");
-    for(const char* rate:{"best","59.94","60"})
+    for(const char* rate:{"best","prefer_2x","advanced","59.94","60"})
         require(RendererProfileConfig::ValidateProfileSetting("motion","filmfi_refresh_rate",rate,expected),
             "FilmFI rejected a supported refresh policy");
     for(const char* bad:{"","auto","50","59.95","60Hz"})
@@ -9425,8 +9490,8 @@ void testFilmFiMotionProfileSettings()
         "FilmFI does not explain automatic and fixed rates or Display limits");
     require(!reset->isEnabled() && !resetStrength->isEnabled() && !resetRate->isEnabled(),
         "Inherited FilmFI values appear overridden");
-    require(rate->isVisible() && rate->isEnabled() && rate->currentData()=="59.94" && rate->count()==3 &&
-        rate->itemText(rate->findData("best"))=="Best match (default)" &&
+    require(rate->isVisible() && rate->isEnabled() && rate->currentData()=="59.94" && rate->count()==5 &&
+        rate->itemText(rate->findData("best"))=="Auto (default)" &&
         rate->itemText(rate->findData("59.94"))=="Fixed 59.94 Hz" &&
         rate->itemText(rate->findData("60"))=="Fixed 60 Hz","Invalid FilmFI refresh menu or inherited rate");
     require(enabled->isEnabled() && enabled->currentData()=="true" &&
@@ -9843,6 +9908,7 @@ int main(int argc, char** argv)
     failures += run("preset resolution precedes editor section migration", testPresetResolutionPrecedesEditorSectionMigration);
     failures += run("subtitle surrounding fill round trip", testSubtitleSurroundFillRoundTrip);
     failures += run("subtitle retired temporal fill preserves saved profiles", testSubtitleRetiredTemporalFillPreservesSavedProfiles);
+    failures += run("FilmFI advanced refresh",testFilmFiAdvancedRefresh);
     failures += run("FilmFI motion profile settings",testFilmFiMotionProfileSettings);
     failures += run("Motion and chroma controls persist and expose new tab",testMotionAndChromaControlsPersistAndExposeNewTab);
     failures += run("integrated updates respect local package", testIntegratedUpdatesRespectLocalPackage);

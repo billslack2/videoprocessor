@@ -703,9 +703,14 @@ namespace RendererProfileConfig
                 return MotionConfig::ParseFilmFiStrength(value,strength);
             }
             if(key=="filmfi_refresh_rate") {
-                expected="best, 59.94, or 60";
+                expected="best, prefer_2x, advanced, 59.94, or 60";
                 std::string rate;
                 return MotionConfig::ParseFilmFiRefreshRate(value,rate);
+            }
+            if(MotionConfig::FilmFiModeSetting(key)) {
+                expected="auto or a progressive output mode from 47 to 61 Hz";
+                DisplayOutputMode mode;
+                return MotionConfig::ParseFilmFiMode(value,mode);
             }
             if(key=="deinterlace")return IsChoice(value,{"auto","off","force"});
             if(key=="deinterlace_algorithm")return IsChoice(value,{"weave","bob","yadif","bwdif"});

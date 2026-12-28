@@ -16,6 +16,7 @@
 
 struct ProfileChoiceGroup;
 class QLabel;
+class FilmFiModeEditor;
 class QAction;
 class QCheckBox;
 class QComboBox;
@@ -305,6 +306,7 @@ private:
     QWidget* navigation_ = nullptr;
     QLabel* status_ = nullptr;
 	QLabel* effectSummary_ = nullptr;
+    FilmFiModeEditor* filmFiModes_ = nullptr;
     QComboBox* monitorChoice_ = nullptr;
     QComboBox* rendererChoice_ = nullptr;
     QThread* monitorDiscoveryThread_ = nullptr;
