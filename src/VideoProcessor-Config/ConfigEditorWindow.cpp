@@ -7531,32 +7531,41 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
     }
 
     else if(sectionPrefix==QStringLiteral("vprenderer.motion")) {
-        // The primary selector edits the two existing profile values. Reading
-        // a profile never rewrites its saved Smooth Motion fallback.
+        // Both buttons bind to the existing profile boolean. Switching FilmFI
+        // never changes Smooth Motion or its inherited fallback.
         form=addPlainForm();
-        auto* primaryRow=new QWidget;
-        auto* primaryLayout=new QHBoxLayout(primaryRow);
-        primaryLayout->setContentsMargins(0,0,0,0);
-        auto* primary=new QComboBox;
-        primary->setObjectName("config.motion.primary");
-        primary->setAccessibleName(tr("Primary processing"));
-        primary->addItem(tr("Off"),"off");
-        primary->addItem(tr("Smooth Motion"),"smooth");
-        primary->addItem(tr("FilmFI"),"filmfi");
-        primary->setToolTip(tr("FilmFI takes priority on supported signals. Off disables both interpolation and blending."));
-        auto* primaryReset=new QPushButton(tr("Reset"));
-        primaryReset->setObjectName("config.motion.primary.reset");
-        primaryReset->setToolTip(tr("Restore inherited primary processing and Smooth Motion fallback."));
-        primaryLayout->setSpacing(6);
-        primaryReset->setStyleSheet(QStringLiteral("QPushButton { padding: 0 6px; }"));
-        primaryReset->setMinimumWidth(56);
-        primaryLayout->addWidget(primary,1);
-        primaryLayout->addWidget(primaryReset);
-        form->addRow(tr("Primary processing"),primaryRow);
-        const int motionLabelWidth=form->labelForField(primaryRow)->sizeHint().width();
         auto* filmFi=addChoice(tr("FilmFI"),QStringLiteral("filmfi"),{"false","true"});
-        form->setRowVisible(filmFi->parentWidget(),false);
-        auto* filmReset=filmFi->parentWidget()->findChild<QPushButton*>();
+        auto* switchRow=filmFi->parentWidget();
+        const int motionLabelWidth=filmFi->fontMetrics().horizontalAdvance(tr("Smooth Motion"))+4;
+        auto* switchLabel=form->labelForField(switchRow);
+        switchLabel->setMinimumWidth(motionLabelWidth);
+        switchLabel->setStyleSheet(QStringLiteral("font-weight: 700;"));
+        auto* switchLayout=qobject_cast<QHBoxLayout*>(switchRow->layout());
+        auto* switchGroup=new QButtonGroup(switchRow);
+        filmFi->hide();
+        auto makeSwitch=[&](bool enabled) {
+            auto* button=new QPushButton(enabled?tr("On"):tr("Off"),switchRow);
+            button->setObjectName(enabled?"config.motion.filmfi.on":"config.motion.filmfi.off");
+            button->setAccessibleName(enabled?tr("FilmFI on"):tr("FilmFI off"));
+            button->setCheckable(true);
+            button->setAutoDefault(false);
+            button->setToolTip(enabled?tr("Use FilmFI first on supported signals."):
+                tr("Disable FilmFI and keep the Smooth Motion choice below."));
+            switchGroup->addButton(button);
+            switchLayout->insertWidget(enabled?1:0,button,1);
+            button->setStyleSheet(QStringLiteral(
+                "QPushButton { color: #b9c9d9; background: #0b1520; border: 1px solid #3a5368; border-radius: 5px; }"
+                "QPushButton:hover { border-color: #62c6ff; }"
+                "QPushButton:checked { background: %1; border-color: %2; color: white; font-weight: 700; }"
+                "QPushButton:focus { border: 2px solid #f4faff; }")
+                .arg(enabled?"#10694f":"#285176",enabled?"#63d6ab":"#73b9ec"));
+            connect(button,&QPushButton::clicked,filmFi,[filmFi,enabled]{
+                filmFi->setCurrentIndex(filmFi->findData(enabled?"true":"false"));
+            });
+            return button;
+        };
+        auto* filmOff=makeSwitch(false);
+        auto* filmOn=makeSwitch(true);
         auto* filmPanel=new QWidget(profileFields);
         profileFieldsLayout->addWidget(filmPanel);
         form=createForm(filmPanel);
@@ -7617,7 +7626,6 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         profileFieldsLayout->addWidget(smoothPanel);
         form=createForm(smoothPanel);
         auto* smoothMotion=addChoice(tr("Smooth Motion"),QStringLiteral("smooth_motion"),{"off","auto","always"});
-        auto* smoothReset=smoothMotion->parentWidget()->findChild<QPushButton*>();
         auto* smoothLabel=qobject_cast<QLabel*>(form->labelForField(smoothMotion->parentWidget()));
         auto* frameMixer=addChoice(tr("Mixing filter"),QStringLiteral("frame_mixer"),
             {"oversample","linear","hermite","mitchell_clamp"});
@@ -7628,19 +7636,6 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         form->addRow(fallbackHelp);
         // Keep both processing choices together even with a tall mode table.
         profileFieldsLayout->addWidget(filmFiModes_);
-        connect(primary,qOverload<int>(&QComboBox::currentIndexChanged),this,
-            [primary,filmFi,smoothMotion,state](int index) {
-                if(index<0 || state->loading || state->section.isEmpty())return;
-                const auto choice=primary->itemData(index).toString();
-                if(choice=="off")smoothMotion->setCurrentIndex(smoothMotion->findData("off"));
-                else if(choice=="smooth" && smoothMotion->currentData()=="off")
-                    smoothMotion->setCurrentIndex(smoothMotion->findData("auto"));
-                filmFi->setCurrentIndex(filmFi->findData(choice=="filmfi"?"true":"false"));
-            });
-        connect(primaryReset,&QPushButton::clicked,this,[filmReset,smoothReset] {
-            if(filmReset->isEnabled())filmReset->click();
-            if(smoothReset->isEnabled())smoothReset->click();
-        });
         auto* helpForm=addCollapsibleSection("motionHelp",tr("How FilmFI works"),{},false);
         auto* guide = new QWidget;
         auto* layout = new QVBoxLayout(guide);
@@ -7729,16 +7724,16 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         setMotionHelp(spatialCheck,QStringLiteral("Applies only to YADIF. False keeps its spatial check enabled (default). True skips that check. Leave False unless you specifically need this YADIF option."));
         updateToneControls=[smoothMotion,frameMixer,filmFi,filmFiSports,filmFiRefresh,filmFiStrength,strengthHelp,
                             deinterlacing,deinterlaceAlgorithm,fieldOrder,fieldCadence,spatialCheck,
-                            primary,primaryReset,filmReset,smoothReset,smoothPanel,smoothLabel,
+                            filmOff,filmOn,smoothLabel,
                             fallbackHelp,filmPanel,editor=filmFiModes_,state] {
-            const QSignalBlocker sync(primary);
             const bool mixing=smoothMotion->currentData().toString()!="off";
             frameMixer->setEnabled(mixing);
             const bool filmFiOn=filmFi->currentData().toString()=="true";
-            primary->setCurrentIndex(primary->findData(filmFiOn?"filmfi":mixing?"smooth":"off"));
-            primaryReset->setEnabled(filmReset->isEnabled() || smoothReset->isEnabled());
+            filmOff->setChecked(!filmFiOn);
+            filmOn->setChecked(filmFiOn);
+            filmOff->setText(filmFiOn?tr("Off"):tr("\u2713  Off"));
+            filmOn->setText(filmFiOn?tr("\u2713  On"):tr("On"));
             filmPanel->setVisible(filmFiOn);
-            smoothPanel->setVisible(filmFiOn || mixing);
             smoothLabel->setText(filmFiOn ? tr("Fallback") : tr("Smooth Motion"));
             smoothMotion->setItemText(smoothMotion->findData("auto"),
                 filmFiOn ? tr("Smooth Motion Auto") : tr("Auto (cadence mismatch)"));
@@ -7785,8 +7780,6 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             deinterlaceAlgorithm->setEnabled(enabled);fieldOrder->setEnabled(enabled);fieldCadence->setEnabled(enabled);
             spatialCheck->setEnabled(enabled&&deinterlaceAlgorithm->currentData().toString()=="yadif");
         };
-        for(auto* button:{filmReset,smoothReset})
-            connect(button,&QPushButton::clicked,this,[updateToneControls]{updateToneControls();});
         for(auto* combo:{smoothMotion,frameMixer,filmFi,filmFiSports,filmFiRefresh,filmFiStrength,deinterlacing,deinterlaceAlgorithm})connect(combo,qOverload<int>(&QComboBox::currentIndexChanged),this,[updateToneControls]{updateToneControls();});
 
     }
@@ -9397,7 +9390,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
     auto* detailsCard=createCard(QStringLiteral("Profile details"),
         sectionPrefix == QStringLiteral("lldv") ?
         QStringLiteral("Choose this profile's input mode, shortcut, and rule.") :
-        sectionPrefix==QStringLiteral("vprenderer.motion") ? QStringLiteral("Choose a primary method and how to handle other input rates.") :
+        sectionPrefix==QStringLiteral("vprenderer.motion") ? QStringLiteral("FilmFI takes priority when enabled. Turn both methods off to keep the original frames.") :
         QStringLiteral("Shortcut and rule come first, followed by profile-specific settings."), detail);
     if(sectionPrefix==QStringLiteral("vprenderer.subtitles"))
         detailsCard->layout()->setSizeConstraint(QLayout::SetMinimumSize);

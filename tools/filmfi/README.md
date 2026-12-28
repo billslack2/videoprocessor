@@ -82,7 +82,7 @@ completed exposures, pan corrections, analysis width and retries.
 
 ## Trying it
 
-In Config, open **VP Renderer → Motion** and select a profile. Choose **FilmFI** under **Primary processing** to set the mode, refresh rate and strength. Strength defaults to 60% and accepts 5–100% in steps of five. Choose Off, Auto or Always for the Smooth Motion fallback. It applies to unsupported signals. Late or unavailable FilmFI results keep original pictures. Primary Off disables both methods. Deinterlacing has its own collapsible section.
+In Config, open **VP Renderer → Motion** and select a profile. Turn **FilmFI** on to set the mode, refresh rate and strength. Strength defaults to 60% and accepts 5–100% in steps of five. Choose Off, Auto or Always for the Smooth Motion fallback. It applies to unsupported signals. Late or unavailable FilmFI results keep original pictures. Turning FilmFI off restores the saved Smooth Motion choice. Turn both off to disable interpolation and blending. Deinterlacing has its own collapsible section.
 
 The live banner follows submitted pictures from the player even when editing another profile. FilmFI active requires at least one generated or blended output within the last second. Original-only, unavailable, Smooth Motion fallback and bypass states distinguish actual processing from saved preferences. Status expires after two seconds without an update and is read on the next Config poll. The display rate is VP's display timing, not a measurement of panel scanout.
 
