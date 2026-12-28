@@ -692,6 +692,32 @@ public:
             Assert::AreEqual(169.-(preferred==169 ? 0. : 1000./f.i.displayRateHz),f.policy.Baseline(),0.001);
         }
     }
+    TEST_METHOD(MatchedMotionSeparatesExtraPresentFromTheIntentionalTwoFrameDelay)
+    {
+        for (bool recovered : {false,true}) {
+            Feed f;
+            f.Motion();
+            f.s.frame.leadMs=44.591;
+            // Settled Native 60 Ultra measurements, normal post-dequeue stock.
+            f.Hold(255,170.528);
+            Assert::AreEqual(170.528-1000./f.i.displayRateHz,f.policy.Baseline(),0.001);
+            f.Hold(4,170.528);
+            f.Step(170.528,true);
+            f.Hold(1,170.528);
+            Assert::IsTrue(f.Step(170.528).action==AlphaCadenceAction::Drop);
+            if (recovered) f.s.frame.leadMs=26.745;
+            Assert::AreEqual(!recovered,f.Recheck());
+        }
+        Feed normal;
+        normal.Motion();
+        normal.s.frame.leadMs=26.745;
+        normal.Hold(155,152.385);
+        Assert::AreEqual(152.385,normal.policy.Baseline(),0.001);
+        normal.Hold(4,170.528);
+        normal.Step(170.528,true);
+        normal.Hold(1,170.528);
+        Assert::IsTrue(normal.Step(170.528).blockReason==AlphaCadenceBlockReason::DropPresentationDebtMissing);
+    }
     TEST_METHOD(MatchedMotionUsesExactCutPacketAndVerifiesDisplayedStepInBothDirections)
     {
         for (unsigned frames : {2U,3U}) for(int sign : {-1,1}) {

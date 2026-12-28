@@ -89,7 +89,7 @@ public:
         if (eligible && sameForecast &&
             WithinCorrectionRange(residual / actedPeriod, f, s.frequency, actedWindow!=0) &&
             (std::abs(actedPhase)<=3.5 || std::abs(residual / actedPeriod - std::abs(actedPhase)) <= 0.25) &&
-            (pending != AlphaCadenceAction::Drop || f.leadMs >= MinimumDropLead(actedPeriod))) {
+            (pending != AlphaCadenceAction::Drop || f.leadMs >= actedDropLead)) {
             adjustment={static_cast<int>(pending),SceneAdjustment::Checking,actedSource};
             return true;
         }
@@ -331,13 +331,13 @@ public:
             }
             if (!fresh) return d;
             // Motion dequeues at target depth, without the extra protected
-            // input used by the direct uploader. A raised plateau must also
-            // prove a full extra queued source and enough presentation lead.
+            // input used by the direct uploader. An extra refresh can be
+            // upstream in that FIFO or downstream between Present and scanout.
+            // Require a sustained full step in addition to the high total.
             const bool normal=i.queueDepth==reserve-1;
-            const bool excess=i.queueDepth==reserve &&
-                i.oldestQueuedAgeMs>=(reserve-1.25)*period &&
-                f.totalMs>=(reserve+motionFrames+1.75)*period &&
-                f.leadMs>=MinimumDropLead(period);
+            const bool queued=i.queueDepth==reserve && i.oldestQueuedAgeMs>=(reserve-1.25)*period;
+            const bool excess=(normal || queued) && f.totalMs>=(reserve+motionFrames+1.75)*period &&
+                f.leadMs>=DropLead(period,normal);
             if (!normal && !excess) {
                 learn=0;
                 return d;
@@ -589,8 +589,13 @@ public:
         d.blockReason = missedUpload ? AlphaCadenceBlockReason::SceneUploadMissed :
             AlphaCadenceBlockReason::WaitingForFreshScene;
         if (!cut) return d;
+        // With ordinary motion stock the next capture can cost a refresh.
+        // The remaining scanout lead must still cover the normal drop guard,
+        // both here and on the final observer recheck.
+        const bool waitForCapture=motionFrames && i.queueDepth==reserve-1;
+        const double requiredLead=DropLead(period,waitForCapture);
         if (direction == AlphaCadenceAction::Drop &&
-            (i.queueDepth < reserve || f.leadMs < MinimumDropLead(period))) {
+            ((!waitForCapture && i.queueDepth < reserve) || f.leadMs < requiredLead)) {
             d.blockReason = AlphaCadenceBlockReason::DropPresentationDebtMissing;
             return d;
         }
@@ -620,6 +625,7 @@ public:
         actedEpoch = f.epoch;
         actedFrequency = s.frequency;
         actedPeriod = period;
+        actedDropLead = requiredLead;
         actedSource = selected;
         actedTracked=f.progress.tracked;
         actedSerial=f.progress.serial;
@@ -682,6 +688,9 @@ private:
         return std::abs((f.screen-f.swapEnd)*1000.0/frequency - f.leadMs)<0.1;
     }
     static double MinimumDropLead(double period) { return 1.25 * period; }
+    static double DropLead(double period, bool waitForCapture) {
+        return MinimumDropLead(period)+(waitForCapture ? period : 0.);
+    }
 
     double referenceHz = 0;
     uint64_t generation = 0, revision = 0, viewport = 0, lastInput = 0, lastCut = 0;
@@ -694,7 +703,7 @@ private:
     bool preparingEarlyDrop=false;
     int64_t votingWindow=0, actedWindow=0;
     int64_t actedFrequency = 0;
-    double actedPeriod = 0;
+    double actedPeriod = 0, actedDropLead = 0;
     uint64_t lastObserved = 0, actedSource = 0;
     uint64_t lastSerial=0, actedSerial=0;
     bool actedTracked=false;
