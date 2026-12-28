@@ -1409,6 +1409,77 @@ namespace Tests
             Assert::IsFalse(Credit::DirectSubmission(59.94,60.0,false,false));
         }
 
+        TEST_METHOD(Native60LateCreditRequiresAnActualMatchedProgressiveSingleOutput)
+        {
+            using Credit = DxgiFlipQueue::LateCredit;
+            MotionConfig::Settings motion;
+            motion.filmFi = motion.filmFiSports = true;
+            motion.filmFiSportsFps = 60;
+            const auto eligible = [&](double source, double display) {
+                return Credit::Native60Submission(source, display, motion, true, true, 1, false);
+            };
+            for (const char* mode : {"standard", "native_ultra", "native_five",
+                                    "native_adaptive", "native_five_adaptive"}) {
+                motion.filmFiSportsMode = mode;
+                Assert::IsTrue(eligible(60000.0/1001, 59.951));
+                Assert::IsTrue(eligible(60.0, 60.0));
+            }
+            for (double hz : {0.0, 24.0, 30.0, 50.0, 120.0})
+                Assert::IsFalse(eligible(hz, hz));
+            Assert::IsFalse(eligible(0, 60)); // repeat, failed draw or interlaced input
+            Assert::IsFalse(eligible(60, 0));
+            Assert::IsFalse(eligible(59.94, 60));
+            Assert::IsFalse(eligible(60, 59.94));
+            Assert::IsFalse(Credit::Native60Submission(60, 60, motion, false, true, 1, false));
+            Assert::IsFalse(Credit::Native60Submission(60, 60, motion, true, false, 1, false));
+            Assert::IsFalse(Credit::Native60Submission(60, 60, motion, true, true, 0, false));
+            Assert::IsFalse(Credit::Native60Submission(60, 60, motion, true, true, 2, false));
+            Assert::IsFalse(Credit::Native60Submission(60, 60, motion, true, true, 1, true));
+            motion.filmFi = false;
+            Assert::IsFalse(eligible(60, 60));
+            motion.filmFi = true;
+            motion.filmFiSports = false;
+            Assert::IsFalse(eligible(60, 60));
+            motion.filmFiSports = true;
+            for (int fps : {20, 30}) {
+                motion.filmFiSportsFps = fps;
+                Assert::IsFalse(eligible(60, 60));
+            }
+        }
+
+        TEST_METHOD(Native60ReconcilesOneSuccessfulTimeoutWithoutChainingFallbacks)
+        {
+            using Credit = DxgiFlipQueue::LateCredit;
+            MotionConfig::Settings motion;
+            motion.filmFi = motion.filmFiSports = true;
+            motion.filmFiSportsFps = 60;
+            const bool native = Credit::Native60Submission(59.94, 59.94, motion, true, true, 1, false);
+            Assert::IsTrue(native);
+            Assert::IsFalse(Credit::DirectSubmission(59.94, 59.94, true, false));
+            Credit credit;
+            credit.Submitted(native, false, S_OK);
+            Assert::IsFalse(credit.Consume(WAIT_OBJECT_0));
+            for (HRESULT failed : {HRESULT(DXGI_STATUS_OCCLUDED), HRESULT(DXGI_ERROR_DEVICE_REMOVED)}) {
+                credit.Submitted(native, true, failed);
+                Assert::IsFalse(credit.Consume(WAIT_OBJECT_0));
+            }
+            credit.Submitted(native, true, S_OK);
+            Assert::IsFalse(credit.Consume(WAIT_TIMEOUT));
+            Assert::IsFalse(credit.Consume(WAIT_OBJECT_0 + 1)); // upload notification
+            Assert::IsTrue(credit.Consume(WAIT_OBJECT_0));
+            Assert::IsFalse(credit.Consume(WAIT_OBJECT_0));
+            // No new slot by the original watchdog deadline. The fallback
+            // used during recovery cannot start another repayment cycle.
+            credit.Submitted(native, true, S_OK);
+            Assert::IsFalse(credit.owed || credit.recovering);
+            Assert::IsFalse(credit.Consume(WAIT_OBJECT_0));
+            credit.Submitted(native, false, S_OK);
+            credit.Submitted(native, true, S_OK);
+            Assert::IsTrue(credit.Consume(WAIT_OBJECT_0));
+            credit.Submitted(native, false, S_OK);
+            Assert::IsFalse(credit.owed || credit.recovering);
+        }
+
         TEST_METHOD(LateSlotSettlementRequiresMatchedOutputAndPersistentSurplus)
         {
             using Credit = DxgiFlipQueue::LateCredit;

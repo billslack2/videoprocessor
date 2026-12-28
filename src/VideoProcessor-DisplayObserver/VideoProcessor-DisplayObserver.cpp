@@ -25,6 +25,7 @@
 #include "PresentMonTraceConsumer.hpp"
 #include "PresentMonTraceSession.hpp"
 #include "../VideoProcessor-Lib/vprenderer/DisplayQueueWait.h"
+#include "../VideoProcessor-Lib/vprenderer/PassiveDisplayProtocol.h"
 
 namespace
 {
@@ -38,6 +39,7 @@ struct Options
     uint32_t targetPid = 0;
     uint64_t seconds = 0;
     uint64_t packetTime = 0;
+    uint64_t vsyncDpc = 0;
     HANDLE parentHandle = nullptr;
     HANDLE externalStopHandle = nullptr;
     std::wstring sessionName;
@@ -100,6 +102,8 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
     if (!ReadIntegerOption(argc, argv, L"--pid", pid, 10, true) ||
         !ReadIntegerOption(argc, argv, L"--seconds", options.seconds, 10, true) ||
         !ReadIntegerOption(argc, argv, L"--packet-time", options.packetTime, 10, false) || options.packetTime > 3 ||
+        !ReadIntegerOption(argc, argv, L"--vsync-dpc", options.vsyncDpc, 10, false) ||
+        options.vsyncDpc > 1 || (options.vsyncDpc && options.packetTime != 3) ||
         !ReadIntegerOption(argc, argv, L"--parent-handle", parentHandleValue, 0, false) ||
         !ReadIntegerOption(argc, argv, L"--stop-handle", stopHandleValue, 0, false) ||
         !ReadIntegerOption(argc, argv, L"--parent-pid", parentPid, 10, false) ||
@@ -266,7 +270,11 @@ void EmitEvents(HANDLE stopEvent, PMTraceConsumer& consumer, const Options& opti
         if (!event || event->ProcessId != options.targetPid) continue;
         const auto flags = (event->IsLost ? 1u : 0u) |
                            (event->PresentFailed ? 2u : 0u);
+        const auto dpc = options.vsyncDpc && !flags && event->FinalState == PresentResult::Presented &&
+            event->PresentMode == PresentMode::Hardware_Independent_Flip && event->ScreenTime &&
+            event->ScreenSourceId != UINT32_MAX ? event->ScreenDpc : VSyncDpcStamp{};
         if (!EmitLine(stopEvent,
+            options.vsyncDpc ? "EVENT5 %u %u 0x%llX %llu %llu %u %u 0x%02X %llu %llu %llu %u %u %u %u %u %llu\n" :
             options.packetTime == 3 ? "EVENT4 %u %u 0x%llX %llu %llu %u %u 0x%02X %llu %llu %llu %u\n" :
             options.packetTime == 2 ? "EVENT3 %u %u 0x%llX %llu %llu %u %u 0x%02X %llu %llu %llu\n" :
             options.packetTime ? "EVENT2 %u %u 0x%llX %llu %llu %u %u 0x%02X %llu\n"
@@ -280,7 +288,8 @@ void EmitEvents(HANDLE stopEvent, PMTraceConsumer& consumer, const Options& opti
             static_cast<unsigned>(event->PresentMode),
             flags, static_cast<unsigned long long>(event->PresentPacketEnd),
             static_cast<unsigned long long>(event->WaitBegin),
-            static_cast<unsigned long long>(event->WaitEnd), event->ScreenSourceId))
+            static_cast<unsigned long long>(event->WaitEnd), event->ScreenSourceId,
+            dpc.stream, dpc.ordinal, dpc.frame, dpc.priorScan, static_cast<unsigned long long>(dpc.prior)))
         {
             break;
         }
@@ -334,7 +343,7 @@ int wmain(int argc, wchar_t** argv)
     {
         std::fprintf(stderr,
             "usage: VideoProcessorDisplayObserver --pid N --seconds N "
-            "[--packet-time 0|1|2|3] [--parent-handle H --stop-handle H --session-name NAME]\n"
+            "[--packet-time 0|1|2|3] [--vsync-dpc 0|1] [--parent-handle H --stop-handle H --session-name NAME]\n"
             "       seconds=0 requires parent, stop, and session-name handles/options\n");
         return 2;
     }
@@ -399,6 +408,14 @@ int wmain(int argc, wchar_t** argv)
             const auto interval = waits.Present(event.PresentStartTime,event.ThreadId);
             event.WaitBegin=interval.begin;
             event.WaitEnd=interval.end;
+        };
+    }
+    if (options.vsyncDpc) {
+        static PassiveDisplayProtocol::VSyncHistory history;
+        consumer.OnVSyncDpc = [](uint64_t at, uint64_t adapter, uint32_t source, uint32_t targetId,
+                                 uint32_t frame, uint64_t scan, bool multi) {
+            const auto d = history.Record(at,adapter,source,targetId,frame,scan,multi);
+            return VSyncDpcStamp{d.stream,d.ordinal,d.frame,d.priorScan,d.prior};
         };
     }
     consumer.mTrackDisplay = true;
@@ -466,7 +483,7 @@ int wmain(int argc, wchar_t** argv)
         inputThread = std::thread(WatchInputPipe, input, localStopEvent);
     }
 
-    EmitLine(localStopEvent, "HELLO %u %llu\n", static_cast<unsigned>(options.packetTime)+1u,
+    EmitLine(localStopEvent, "HELLO %u %llu\n", options.vsyncDpc ? 5u : static_cast<unsigned>(options.packetTime)+1u,
         static_cast<unsigned long long>(session.mTimestampFrequency.QuadPart));
 
     HANDLE waitHandles[3]{};

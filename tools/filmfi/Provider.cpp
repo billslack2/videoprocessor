@@ -251,9 +251,11 @@ struct Worker {
         width=w;height=h;rootPath=root;
         get(normal,.1875);
     }
-    Result run(const Job& job,Report& report) {
+    Result run(const Job& job,Report& report,unsigned outputIndex) {
         const bool dual=job.effect==Effect::Subframe || job.effect==Effect::Pan;
         if(job.slot>=Slots || !job.count || job.count>MaxOutputs ||
+           (outputIndex && (outputIndex>1 || job.count!=1 || job.phase[0]!=.5 || job.strength!=100 ||
+                            (job.effect!=Effect::Standard && !NativeExposure(job.effect)))) ||
            (NativeExposure(job.effect) && (job.count!=1 || job.phase[0]!=.5 || job.strength!=100)) ||
            (dual && (job.count!=2 || job.phase[0]!=.5 || job.phase[1]!=1.)))
             throw CoreError("Invalid FilmFI job");
@@ -294,7 +296,7 @@ struct Worker {
         auto& n=*network;
         n.fit();
         if(NativeExposure(effect)) {
-            n.nativeExposure(effect,a,b,slot.output);
+            n.nativeExposure(effect,a,b,slot.output+outputIndex);
         } else if(effect==Effect::Subframe) {
             n.exposure(a,b,slot.output);
         } else if(effect==Effect::Pan) {
@@ -311,7 +313,7 @@ struct Worker {
             } else pan={};
             PanRgb(a,b,slot.output[0].surface,slot.output[1].surface,n.g,n.pair.get(),
                    fit.valid?n.scratch.get()+8*size_t(n.g.pw)*n.g.ph:nullptr,center,end,stream);
-        } else n.interpolate(job,a,b,slot.output);
+        } else n.interpolate(job,a,b,slot.output+outputIndex);
         FILMFI_CUDA(cudaStreamSynchronize(stream));
         return Result::Generated;
     }
@@ -324,10 +326,13 @@ void* create(ID3D11Device* device,unsigned w,unsigned h,const wchar_t* dir,
         return worker.release();
     } catch(const std::exception& e) {snprintf(error,cap,"%s",e.what());return nullptr;}
 }
-Result process(void* handle,const Job* job,Report* out,char* error,unsigned cap) {
+Result processAt(void* handle,const Job* job,unsigned outputIndex,Report* out,char* error,unsigned cap) {
     Report discard{};
-    try {return static_cast<Worker*>(handle)->run(*job,out?*out:discard);}
+    try {return static_cast<Worker*>(handle)->run(*job,out?*out:discard,outputIndex);}
     catch(const std::exception& e) {snprintf(error,cap,"%s",e.what());return Result::Error;}
+}
+Result process(void* handle,const Job* job,Report* out,char* error,unsigned cap) {
+    return processAt(handle,job,0,out,error,cap);
 }
 void destroy(void* handle) {delete static_cast<Worker*>(handle);}
 }
@@ -338,3 +343,8 @@ extern "C" __declspec(dllexport) const VpFilmFi::Api* VpFilmFiV2() {
 
 // V3 adds native exposure effects. Older V2 hosts still use the original jobs.
 extern "C" __declspec(dllexport) const VpFilmFi::Api* VpFilmFiV3() {return VpFilmFiV2();}
+
+extern "C" __declspec(dllexport) const VpFilmFi::ApiV4* VpFilmFiV4() {
+    static const VpFilmFi::ApiV4 api={{create,process,destroy},processAt};
+    return &api;
+}

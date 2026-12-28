@@ -202,6 +202,14 @@ public:
                 DebugLog::Log("VP hold timing: id=%lld refreshes=%u predicted_present_margin_ms=%.3f predicted_packet_margin_ms=%.3f",
                     event.start,f.cycles,1000./i.hz+(f.previousScreen-i.end)*1000./hz,
                     1000./i.hz+(f.previousScreen-f.packet)*1000./hz);
+            if (event.held && f.mode==3) {
+                const auto& d=f.dpc;
+                DebugLog::Log("VP hold vsync: id=%lld vidpn_source=%u family=%s intervening_dpcs=%lld"
+                    " dpc_frame_delta=%lld previous_dpc_qpc=%llu previous_screen_qpc=%lld intermediate_scan=%s",
+                    event.start,i.screenSourceId,!d.stream ? "unknown" : (d.stream&1) ? "mpo" : "single",
+                    event.interveningDpcs,event.dpcFrameDelta,d.prior,f.previousScreen,
+                    event.intermediateScan==1 ? "same_address" : event.intermediateScan==2 ? "changed_address" : "unknown");
+            }
             DebugLog::Log("VP display incident: id=%lld generation=%llu epoch=%llu source=%llu previous=%llu"
                 " held=%u skipped=%llu reused=%d discarded=%d observer_gaps=%llu suppressed=%llu"
                 " qpc_hz=%lld display_hz=%.6f observer_age_ms=%.3f coverage=matched",
@@ -361,7 +369,7 @@ struct PassiveDisplayObserver::State {
         using PassiveDisplayProtocol::Kind;
         if(message.kind==Kind::Hello) {
             LARGE_INTEGER nativeHz{}; QueryPerformanceFrequency(&nativeHz);
-            if(hello || (message.version!=1 && message.version!=2 && message.version!=3 && message.version!=4) || message.frequency!=static_cast<uint64_t>(nativeHz.QuadPart)) return false;
+            if(hello || (message.version<1 || message.version>5) || message.frequency!=static_cast<uint64_t>(nativeHz.QuadPart)) return false;
             frequency=nativeHz.QuadPart; hello=true; error=ERROR_NOT_READY;
             return true;
         }
@@ -478,7 +486,7 @@ struct PassiveDisplayObserver::State {
         if(!parent.value) { error=GetLastError(); IdleUnavailable(); return; }
         const auto session=L"VPDisplay_"+std::to_wstring(GetCurrentProcessId())+L"_"+std::to_wstring(ObserverQpc());
         std::wstring command=L"\""+executable+L"\" --pid "+std::to_wstring(GetCurrentProcessId())+
-            L" --seconds 0 --packet-time 3 --parent-handle "+std::to_wstring(reinterpret_cast<uintptr_t>(parent.value))+
+            L" --seconds 0 --packet-time 3 --vsync-dpc 1 --parent-handle "+std::to_wstring(reinterpret_cast<uintptr_t>(parent.value))+
             L" --stop-handle "+std::to_wstring(reinterpret_cast<uintptr_t>(childStop.value))+L" --session-name "+session;
         HANDLE inherited[]={inputRead.value,outputWrite.value,childStop.value,parent.value};
         SIZE_T attributeBytes=0;

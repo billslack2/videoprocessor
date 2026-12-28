@@ -150,6 +150,12 @@ struct ProcessEvent {
     bool IsStartEvent;          // Whether this is a start event (true) or a stop event (false).
 };
 
+// VP: optional diagnostics copied with the DPC supplying ScreenTime.
+struct VSyncDpcStamp {
+    uint32_t stream=0, ordinal=0, frame=0, priorScan=0;
+    uint64_t prior=0;
+};
+
 struct PresentEvent {
     uint64_t PresentStartTime;  // QPC value of the first event related to the Present (D3D9, DXGI, or DXGK Present_Start)
     uint32_t ProcessId;         // ID of the process that presented
@@ -164,6 +170,7 @@ struct PresentEvent {
     uint64_t GPUVideoDuration;  // QPC duration during which a frame's DMA packet was running on a video node (if mTrackGPUVideo==true)
     // VP: provenance belongs to the DPC that actually supplied ScreenTime.
     uint32_t ScreenSourceId = UINT32_MAX;
+    VSyncDpcStamp ScreenDpc{};
     uint64_t ScreenTime;        // QPC value when the present was displayed on screen
     uint64_t InputTime;         // Earliest QPC value when the keyboard/mouse was clicked and used by this frame
 
@@ -248,6 +255,7 @@ struct PMTraceConsumer
     void (*OnQueuePacket)(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, bool) = nullptr;
     void (*OnQueueComplete)(uint64_t, uint64_t, uint32_t) = nullptr;
     void (*OnRuntimePresent)(PresentEvent&) = nullptr;
+    VSyncDpcStamp (*OnVSyncDpc)(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint64_t, bool) = nullptr;
     bool mTrackDisplay = true;    // ... presents to the display.
     bool mTrackGPU = false;       // ... GPU work.
     bool mTrackGPUVideo = false;  // ... GPU video work (separately from non-video GPU work).
@@ -431,7 +439,8 @@ struct PMTraceConsumer
     void HandleDxgkQueueSubmit(EVENT_HEADER const& hdr, uint64_t hContext, uint32_t submitSequence, uint32_t packetType, bool isPresentPacket, bool isWin7);
     void HandleDxgkQueueComplete(uint64_t timestamp, uint64_t hContext, uint32_t submitSequence);
     void HandleDxgkMMIOFlip(uint64_t timestamp, uint32_t submitSequence, uint32_t flags);
-    void HandleDxgkSyncDPC(uint64_t timestamp, uint32_t submitSequence, uint32_t sourceId = UINT32_MAX);
+    void HandleDxgkSyncDPC(uint64_t timestamp, uint32_t submitSequence, uint32_t sourceId = UINT32_MAX,
+                           VSyncDpcStamp dpc = {});
     void HandleDxgkPresentHistory(EVENT_HEADER const& hdr, uint64_t token, uint64_t tokenData, Microsoft_Windows_DxgKrnl::PresentModel presentModel);
     void HandleDxgkPresentHistoryInfo(EVENT_HEADER const& hdr, uint64_t token);
 

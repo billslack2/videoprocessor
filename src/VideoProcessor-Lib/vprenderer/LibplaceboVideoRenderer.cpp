@@ -22385,6 +22385,17 @@ releaseDriftBaseRetention =
             DebugLog::Log("VP FilmFI window: source=%llu jobs=%u fence_peak_us=%u process_peak_us=%u worker_peak_us=%u peak_selected=%llu peak_processed=%llu draw_peak_ms=%.3f current_ms=%.3f prepare_ms=%.3f submit_ms=%.3f present_ms=%.3f",
                 sourceSequence,worker.jobs,worker.fenceUs,worker.processUs,worker.totalUs,
                 peak.selected,peak.processed,peak.totalMs,peak.currentMs,peak.prepareMs,peak.submitMs,peak.presentMs);
+            DebugLog::Log("VP FilmFI dispatch: source=%llu provider=%u submitted=%u early=%u conflicts=%u busy=%u duplicates=%u rejected=%u generated=%u policy=%u on_time=%u late=%u last_submitted=%llu last_completed=%llu",
+                sourceSequence,worker.providerLevel,worker.submitted,worker.earlySubmitted,worker.earlyConflicts,
+                worker.busy,worker.duplicates,worker.rejected,worker.completedGenerated,worker.completedPolicy,
+                worker.onTime,worker.late,worker.lastSubmittedTicket,worker.lastCompletedTicket);
+            if(activeSettings.motion.Native60()) {
+                const auto& l=worker.nativeLeft;
+                const auto& r=worker.nativeRight;
+                DebugLog::Log("VP FilmFI lookup: source=%llu centers=%u both=%u missed=%u blend_failed=%u left_hit=%u left_missing=%u left_pending=%u left_policy=%u left_other=%u right_hit=%u right_missing=%u right_pending=%u right_policy=%u right_other=%u",
+                    sourceSequence,worker.nativeLookups,worker.nativeBoth,worker.nativeMissed,worker.nativeBlendFailed,
+                    l.hit,l.missing,l.pending,l.policy,l.other,r.hit,r.missing,r.pending,r.policy,r.other);
+            }
         }
         const bool usedEarlyHdr=earlyHdr.Committed();
         earlyHdr.Observe(d3d11->gpu,hdrContext,sourceSequence,directHdr && rendered && !hookRender.retried,
@@ -24471,8 +24482,12 @@ releaseDriftBaseRetention =
         // settlement is disabled (e.g. Auto currently bypassing mixing).
         const bool timeout = flipQueue.Active() && flipQueue.TimedOut();
         const double displayHz = timeout ? QueueDisplayRefreshHz() : 0.0;
-        const bool reconcile = timeout && DxgiFlipQueue::LateCredit::DirectSubmission(
-            timeoutSourceHz, displayHz, temporalRenderer.Active(), displayVsyncClock.Active());
+        const bool reconcile = timeout && (
+            DxgiFlipQueue::LateCredit::DirectSubmission(timeoutSourceHz, displayHz,
+                temporalRenderer.Active(), displayVsyncClock.Active()) ||
+            (!finishMotionOff && DxgiFlipQueue::LateCredit::Native60Submission(
+                timeoutSourceHz, displayHz, activeSettings.motion, temporalRenderer.FilmFiActive(),
+                temporalRenderer.ProgressiveMix(), temporalRenderer.outputs.size(), displayVsyncClock.Active())));
         const HRESULT result = flipQueue.Present(chain,reconcile);
         if (timeout)
             DebugLog::Log("VP flip slot: serial=%llu event=timeout_present result=0x%08X wait_ms=%.3f source_hz=%.6f display_hz=%.6f reconcile=%d",

@@ -686,6 +686,58 @@ public:
         Assert::IsTrue(p.serial==3 && p.skipped==2);
     }
 
+    TEST_METHOD(IndependentFlipHoldUsesOnlyMatchingVSyncDpcs)
+    {
+        for (int fault=0;fault<8;++fault) {
+            CapturedIncident captured;
+            History history(captured);
+            PassiveDisplayProtocol::VSyncHistory dpcs;
+            auto record=[&](uint64_t at, uint32_t frame, uint64_t scan) {
+                return dpcs.Record(at,11,0,7,frame,scan,false);
+            };
+            auto i=Frame(960000);
+            i.screenSourceId=0; i.source=10; i.hz=60;
+            auto e=Present(i.start,1000000);
+            e.mode=3; e.screenSourceId=0; e.dpc=record(e.screen,80,100);
+            history.Matched(i,e,1000000,{},0,0,{});
+            // Other adapter, target, source and MPO on the same refresh.
+            dpcs.Record(1016667,12,0,7,81,100,false);
+            dpcs.Record(1016667,11,0,8,81,100,false);
+            dpcs.Record(1016667,11,1,7,81,100,false);
+            dpcs.Record(1016667,11,0,UINT32_MAX,81,0,true);
+            if (fault!=1) record(1016667,81,fault==2 ? 200 : 100);
+            if (fault==3) record(1015000,81,100); // reordered
+            i.start+=16667; i.source=11;
+            e=Present(i.start,1033333); e.mode=3; e.screenSourceId=0;
+            e.dpc=record(e.screen,82,300);
+            if (fault==4) e.dpc={}; // old helper or HSync
+            if (fault==5) e.screenSourceId=1;
+            if (fault==6) e.mode=4;
+            history.Matched(i,e,1000000,{},2,fault==7 ? 0 : 10,{});
+            const auto& result=captured.trigger;
+            Assert::IsTrue(result.held==1);
+            Assert::IsTrue(result.interveningDpcs==(fault>=3 ? -1 : fault==1 ? 0 : 1));
+            Assert::IsTrue(result.dpcFrameDelta==(fault>=3 ? -1 : 2));
+            Assert::IsTrue(result.intermediateScan==(fault==0 ? 1u : fault==2 ? 2u : 0u));
+        }
+    }
+
+    TEST_METHOD(VSyncProtocolPreservesOlderMessagesAndRejectsInvalidProvenance)
+    {
+        using namespace PassiveDisplayProtocol;
+        Message e{};
+        const std::string prefix="EVENT5 4 45 0x7b 1192 1700 1 3 0x00 1205 1010 1100 ";
+        Assert::IsTrue(Parse((prefix+"0 2 4 12 1 1500").c_str(),e));
+        Assert::IsTrue(e.screenSourceId==0 && e.dpc.stream==2 && e.dpc.ordinal==4 &&
+            e.dpc.frame==12 && e.dpc.priorScan==1 && e.dpc.prior==1500);
+        Assert::IsTrue(Parse((prefix+"4294967295 0 0 0 0 0").c_str(),e));
+        for (const auto* bad : {"0 2 4 12 1","0 2 4 12 1 1700","0 0 4 12 1 1500",
+            "0 2 4 12 3 1500","4294967295 2 4 12 1 1500","0 2 0 12 1 1500"})
+            Assert::IsFalse(Parse((prefix+bad).c_str(),e));
+        Assert::IsTrue(Parse("EVENT4 4 45 0x7b 1192 1700 1 3 0x00 1205 1010 1100 0",e));
+        Assert::IsTrue(!e.dpc.stream && e.screenSourceId==0);
+    }
+
     TEST_METHOD(ScreenClockProtocolDistinguishesZeroFromUnavailable)
     {
         using namespace PassiveDisplayProtocol;

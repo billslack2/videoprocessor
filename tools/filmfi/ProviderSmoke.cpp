@@ -144,7 +144,22 @@ struct Test {
         if (!valid || std::abs(best-expected)>2 || !(error[expected]<std::min({error.front(),error.back(),blend})))
             throw std::runtime_error("Output does not track the known pan better than either original and a linear blend");
     }
-    void run(const Api* api, const wchar_t* root) {
+    // Read a grid of raw FP16 samples, including the adaptive confidence channel.
+    std::vector<uint16_t> sample(ID3D11Texture2D* texture) {
+        std::vector<uint16_t> pixels;
+        pixels.reserve(4ull*((Width+63)/64)*((Height+63)/64));
+        context->CopyResource(staging.Get(),texture);
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        check(context->Map(staging.Get(),0,D3D11_MAP_READ,0,&mapped),"Map mailbox");
+        for(unsigned y=0;y<Height;y+=64) {
+            const auto row=reinterpret_cast<const Pixel*>(static_cast<const unsigned char*>(mapped.pData)+y*mapped.RowPitch);
+            for(unsigned x=0;x<Width;x+=64)
+                pixels.insert(pixels.end(),{row[x].x,row[x].y,row[x].z,row[x].w});
+        }
+        context->Unmap(staging.Get(),0);
+        return pixels;
+    }
+    void run(const Api* api,const Api* v3,const ApiV4* v4,const wchar_t* root) {
         char error[1024]{};
         const auto initTime=Clock::now();
         std::unique_ptr<void,decltype(api->destroy)> worker(
@@ -222,6 +237,34 @@ struct Test {
             if(effect==Effect::Pan && !corrected)throw std::runtime_error("No pan correction");
             if(effect==Effect::Adaptive && !back)throw std::runtime_error("No fast resolution recovery");
         }
+        // A previous frame can still read the other surface in this slot.
+        // Compare both directions and the old ABI against the same mailbox.
+        for(auto effect:{Effect::Standard,Effect::NativeFive,Effect::NativeAdaptive,Effect::NativeFiveAdaptive}) {
+            Job job{};
+            job.a=id+=100;job.b=id+1;job.count=1;job.effect=effect;job.phase[0]=.5;job.strength=100;
+            prepare(0,0,false);
+            if(v3->process(worker.get(),&job,nullptr,error,sizeof(error))!=Result::Generated)
+                throw std::runtime_error("Legacy midpoint failed");
+            const auto original=sample(boxes[0].output[0]);
+            job.a+=2;job.b+=2;
+            prepare(0,10*Pan,false);
+            if(v4->processAt(worker.get(),&job,1,nullptr,error,sizeof(error))!=Result::Generated)
+                throw std::runtime_error("V4 midpoint failed");
+            const auto alternate=sample(boxes[0].output[1]);
+            if(original!=sample(boxes[0].output[0]) || original==alternate)
+                throw std::runtime_error("V4 output alias or stale alternate");
+            job.a+=2;job.b+=2;
+            prepare(0,20*Pan,false);
+            if(v4->base.process(worker.get(),&job,nullptr,error,sizeof(error))!=Result::Generated ||
+               alternate!=sample(boxes[0].output[1]) || original==sample(boxes[0].output[0]))
+                throw std::runtime_error("V4 primary output overwrote alternate or was stale");
+            if(v4->processAt(worker.get(),&job,MaxOutputs,nullptr,error,sizeof(error))!=Result::Error)
+                throw std::runtime_error("Invalid destination accepted");
+            job.count=2;
+            if(v4->processAt(worker.get(),&job,1,nullptr,error,sizeof(error))!=Result::Error)
+                throw std::runtime_error("Multiple outputs accepted for alternate");
+            std::printf("V4 midpoint effect=%u primary and alternate isolation passed\n",unsigned(effect));
+        }
     }
 };
 } // namespace
@@ -244,7 +287,13 @@ int wmain(int argc,wchar_t** argv) {
         if (!api || !api->create || !api->process || !api->destroy) throw std::runtime_error("Invalid VpFilmFiV2");
         Test test;
         test.init();
-        test.run(api,path.c_str());
+        const auto load3=reinterpret_cast<LoadApi>(GetProcAddress(module,"VpFilmFiV3"));
+        const auto load4=reinterpret_cast<LoadApiV4>(GetProcAddress(module,"VpFilmFiV4"));
+        const auto v3=load3?load3():nullptr;
+        const auto v4=load4?load4():nullptr;
+        if(!v3 || !v3->process || !v4 || !v4->base.process || !v4->processAt)
+            throw std::runtime_error("Missing V3 or V4 entry point");
+        test.run(api,v3,v4,path.c_str());
         return 0;
     } catch(const std::exception& e) {
         std::fprintf(stderr,"FilmFI smoke failed: %s\n",e.what());

@@ -38,4 +38,13 @@ struct Api {
     void (*destroy)(void*);
 };
 using LoadApi=const Api* (*)();
+
+// Optional VpFilmFiV4 export. Existing V2/V3 jobs and the surface layout
+// stay unchanged. For one full-strength midpoint, processAt writes only
+// output[outputIndex] in job.slot. The other outputs may still be sampled.
+struct ApiV4 {
+    Api base;
+    Result (*processAt)(void*,const Job*,unsigned outputIndex,Report*,char*,unsigned);
+};
+using LoadApiV4=const ApiV4* (*)();
 }

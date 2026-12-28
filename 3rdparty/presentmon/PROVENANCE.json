@@ -33,13 +33,13 @@
     {
       "path": "v2.1.0/PresentData/PresentMonTraceConsumer.cpp",
       "upstreamSha256": "6BD43BC09B8CD143E9CB8136787EFE1278093C7AA045585712788E9835193B0E",
-      "copiedSha256": "E1A0CD0B4D37BC032C43582E33BB1717E2CF6B02F7AEF03447F499D1712BFA66",
+      "copiedSha256": "F489D223CD8F7ACF86145E408114953A1CBB259C992D2BE16A76B916C4546137",
       "localModification": true
     },
     {
       "path": "v2.1.0/PresentData/PresentMonTraceConsumer.hpp",
       "upstreamSha256": "F9FE69ED0511C79CF388EB2C18917B3D216534B24CCDEE6ACDEB75560375C07C",
-      "copiedSha256": "878A5F939D560DEA26C50B38E2E601FA1A0324E478E19F9FB97D821EDB79A221",
+      "copiedSha256": "1F644B7A003686BDE46AF5F093486D6B43868EB00D5DEF0D3AEC3F2F17FDB3E7",
       "localModification": true
     },
     {
@@ -134,6 +134,7 @@
     }
   ],
   "localChanges": [
+    "PresentMonTraceConsumer.hpp/.cpp: retain VP packet, wait and source attribution and optional VSync DPC diagnostics. Consumer copiedSha256 uses LF.",
     "PresentMonTraceConsumer.hpp/.cpp: add atomic completed-present ring overflow counter; increment once for each completed record dropped or evicted at ring capacity.",
     "PresentMonTraceSession.hpp/.cpp: preserve final ControlTraceW QUERY and STOP status; retain loss counters only after a successful query."
   ]

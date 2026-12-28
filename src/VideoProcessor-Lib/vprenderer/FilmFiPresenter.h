@@ -12,10 +12,47 @@
 
 namespace VpFilmFi {
 enum class Lookup { Hit, Missing, Pending, Policy, Phase, Strength };
-struct WorkerWindow {
+struct WorkerMeasurements {
     unsigned jobs=0,fenceUs=0,processUs=0,totalUs=0;
     unsigned width=0,retries=0,fast=0,subframePairs=0,panCorrections=0;
     float maxCorrection=0;
+};
+struct LookupCounts {
+    unsigned hit=0,missing=0,pending=0,policy=0,other=0;
+    void Observe(Lookup result) {
+        switch(result) {
+            case Lookup::Hit: ++hit;break;
+            case Lookup::Missing: ++missing;break;
+            case Lookup::Pending: ++pending;break;
+            case Lookup::Policy: ++policy;break;
+            default: ++other;break;
+        }
+    }
+};
+struct WorkerWindow : WorkerMeasurements {
+    // Render-thread event counts. A single ticket can be submitted, first
+    // requested and collected in three different reporting intervals.
+    unsigned submitted=0,busy=0,duplicates=0,rejected=0;
+    unsigned providerLevel=0,earlySubmitted=0,earlyConflicts=0;
+    unsigned completedGenerated=0,completedPolicy=0,onTime=0,late=0;
+    uint64_t lastSubmittedTicket=0,lastCompletedTicket=0;
+    unsigned nativeLookups=0,nativeBoth=0,nativeMissed=0,nativeBlendFailed=0;
+    LookupCounts nativeLeft{},nativeRight{};
+
+    void ObserveNative(Lookup left,Lookup right,bool blended) {
+        ++nativeLookups;
+        nativeLeft.Observe(left);
+        nativeRight.Observe(right);
+        if(left==Lookup::Hit && right==Lookup::Hit) {
+            ++nativeBoth;
+            if(!blended)++nativeBlendFailed;
+        } else if(left==Lookup::Missing || left==Lookup::Pending ||
+                  right==Lookup::Missing || right==Lookup::Pending)++nativeMissed;
+    }
+};
+struct NativeOutput {
+    unsigned index=0;
+    bool early=false;
 };
 // One job outstanding, zero pending. The render thread never waits for a
 // fence, CUDA or model construction. The two mailboxes alternate so a new
@@ -31,12 +68,13 @@ class Presenter {
         HANDLE wake=CreateEventW(nullptr,FALSE,FALSE,nullptr);
         HANDLE done=CreateEventW(nullptr,FALSE,FALSE,nullptr);
         unsigned w=0,h=0;
-        bool nativeExposure=false;
+        unsigned providerLevel=0;
+        unsigned outputIndex[Slots]{};
         uint64_t ticket=0;
         Surfaces images[Slots]{};
         Job jobs[Slots]{};
         std::atomic<Lookup> results[Slots]{Lookup::Missing,Lookup::Missing};
-        WorkerWindow latest{};
+        WorkerMeasurements latest{};
         unsigned current=0;
         std::atomic<State> state{State::Starting};
         std::atomic<bool> stop{false};
@@ -66,10 +104,19 @@ class Presenter {
                         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
                     return mod;
                 }();
-                auto load=module?reinterpret_cast<LoadApi>(GetProcAddress(module,"VpFilmFiV3")):nullptr;
-                nativeExposure=load!=nullptr;
-                if(!load && module)load=reinterpret_cast<LoadApi>(GetProcAddress(module,"VpFilmFiV2"));
-                if(!load || !(api=load()))throw "provider or dependency unavailable";
+                if(!module)throw "provider or dependency unavailable";
+                const auto load4=reinterpret_cast<LoadApiV4>(GetProcAddress(module,"VpFilmFiV4"));
+                const ApiV4* extended=load4?load4():nullptr;
+                if(extended && extended->processAt && extended->base.create &&
+                   extended->base.process && extended->base.destroy) {
+                    api=&extended->base;
+                    providerLevel=4;
+                } else {
+                    auto load=reinterpret_cast<LoadApi>(GetProcAddress(module,"VpFilmFiV3"));
+                    providerLevel=load?3:2;
+                    if(!load)load=reinterpret_cast<LoadApi>(GetProcAddress(module,"VpFilmFiV2"));
+                    if(!load || !(api=load()))throw "provider or dependency unavailable";
+                }
                 provider=api->create(device.Get(),w,h,path.c_str(),images,error,sizeof(error));
                 if(!provider)throw "provider initialization failed";
                 state=State::Ready;
@@ -83,7 +130,10 @@ class Presenter {
                     if(stop.load())break;
                     const auto processing=Clock::now();
                     Report report{};
-                    const auto result=api->process(provider,&jobs[current],&report,error,sizeof(error));
+                    const auto index=outputIndex[current];
+                    const auto result=index?
+                        extended->processAt(provider,&jobs[current],index,&report,error,sizeof(error)):
+                        api->process(provider,&jobs[current],&report,error,sizeof(error));
                     if(result==Result::Error)throw "GPU inference failed";
                     const auto end=Clock::now();
                     const auto us=[](Clock::duration elapsed) {
@@ -113,6 +163,10 @@ class Presenter {
     };
     std::unique_ptr<Session> worker;
     WorkerWindow window{};
+    // Diagnostic IDs survive a worker restart. Keep them independent of the
+    // session's D3D fence values. Only one ticket can be outstanding.
+    uint64_t ticketSerial=0;
+    bool demanded[Slots]{};
     // Ready publishes one complete sample. Only this render thread can
     // start the next job, so drain it before reuse or on a reporting tick.
     void collect() {
@@ -122,6 +176,9 @@ class Presenter {
         auto& sample=worker->latest;
         if(!sample.jobs)return;
         ++window.jobs;
+        window.lastCompletedTicket=ticketSerial;
+        if(worker->results[worker->current].load()==Lookup::Hit)++window.completedGenerated;
+        else ++window.completedPolicy;
         window.width=sample.width;
         window.retries+=sample.retries;
         window.fast+=sample.fast;
@@ -150,6 +207,22 @@ class Presenter {
             tex=pl_d3d11_wrap(gpu,&p);
             return tex && (input?tex->params.blit_dst:tex->params.sampleable);
         };
+        // Distinct libplacebo views can wrap the same D3D texture. Check
+        // V4's resource identity contract once, before permitting overlap.
+        if(worker->providerLevel>=4) {
+            ID3D11Texture2D* seen[Slots*(2+MaxOutputs)]{};
+            unsigned count=0;
+            const auto unique=[&](ID3D11Texture2D* image) {
+                if(!image)return false;
+                for(unsigned n=0;n<count;++n)if(seen[n]==image)return false;
+                seen[count++]=image;
+                return true;
+            };
+            for(const auto& images:worker->images) {
+                for(auto* image:images.input)if(!unique(image))return false;
+                for(auto* image:images.output)if(!unique(image))return false;
+            }
+        }
         for(unsigned i=0;i<Slots;++i) {
             auto& src=worker->images[i];auto& dst=views[i];
             for(unsigned j=0;j<2;++j)if(!bind(dst.input[j],src.input[j],true))return false;
@@ -174,8 +247,12 @@ public:
     }
     const char* Status() const {return message;}
     unsigned WorstUs() const {return worker?worker->worstUs.load():0;}
+    void ObserveNative(Lookup left,Lookup right,bool blended) {
+        window.ObserveNative(left,right,blended);
+    }
     WorkerWindow TakeWindow() {
         collect();
+        window.providerLevel=wrapped?worker->providerLevel:0;
         const auto result=window;
         window={};
         return result;
@@ -219,52 +296,95 @@ public:
         message=state==State::Ready?"ready":"processing";
         return true;
     }
+    bool ViewsAvailable() const { return wrapped && !failed; }
+    NativeOutput NextNativeOutput(pl_tex left,pl_tex right) {
+        if(!ViewsAvailable() || worker->providerLevel<4)return {};
+        static_assert(MaxOutputs>=2,"Native overlap requires two outputs per slot");
+        // Alternate within each input slot. Rejected submissions never
+        // change the mapping. Only the render thread can advance current.
+        const unsigned slot=(worker->current+1)%Slots;
+        const unsigned index=worker->jobs[slot].count?1u-worker->outputIndex[slot]:0u;
+        if(!left || !right || worker->state.load()!=State::Ready)return {index,false};
+        const auto target=views[slot].output[index];
+        if(target==left || target==right) {
+            ++window.earlyConflicts;
+            return {index,false};
+        }
+        return {index,true};
+    }
     // Only the next pair, already in VP's ordinary two-source history.
     // Predict its phases on the existing display grid. A changed schedule
     // cannot reuse a result at a different phase.
-    bool Submit(pl_tex a,pl_tex b,Job job) {
-        if(!wrapped||failed||!job.count||job.count>MaxOutputs||
-           worker->state.load()!=State::Ready)return false;
+    bool Submit(pl_tex a,pl_tex b,Job job,NativeOutput destination={}) {
+        const auto reject=[&](const char* failure=nullptr) {
+            ++window.rejected;
+            return failure?fail(failure):false;
+        };
+        if(!wrapped||failed||!job.count||job.count>MaxOutputs)return reject();
         auto& s=*worker;
-        if(NativeExposure(job.effect) && !s.nativeExposure)return false;
-        for(const auto& old:s.jobs)if(old.a==job.a && old.b==job.b)return false;
+        const auto state=s.state.load();
+        if(state!=State::Ready && state!=State::Busy)return reject();
+        if(NativeExposure(job.effect) && s.providerLevel<3)return reject();
+        if((destination.index || destination.early) &&
+           (s.providerLevel<4 || destination.index>1 || job.count!=1 ||
+            job.phase[0]!=.5 || job.strength!=100 ||
+            (job.effect!=Effect::Standard && !NativeExposure(job.effect))))return reject();
+        // Film interpolation requests the same pair on several display
+        // ticks. Classify these as duplicates even while CUDA is busy.
+        for(const auto& old:s.jobs)if(old.a==job.a && old.b==job.b) {
+            ++window.duplicates;
+            return false;
+        }
+        if(state==State::Busy) {++window.busy;return false;}
         job.slot=(s.current+1)%Slots;
         auto& slot=views[job.slot];
         if(!a->params.blit_src||!b->params.blit_src||
            a->params.format!=slot.input[0]->params.format||b->params.format!=a->params.format)
-            return fail("processed surface format mismatch");
+            return reject("processed surface format mismatch");
         pl_tex_blit_params copy{};
         copy.src=a;copy.dst=slot.input[0];pl_tex_blit(gpu,&copy);
         copy.src=b;copy.dst=slot.input[1];pl_tex_blit(gpu,&copy);
-        // Also fences any previous sampling of this output mailbox.
-        if(FAILED(s.context->Signal(s.fence.Get(),++s.ticket)))return fail("D3D11 signal failed");
+        // Also fences all previous draws sampling the output destination.
+        // An early V4 launch writes a different surface from both reads
+        // the render thread is about to enqueue for this center.
+        if(FAILED(s.context->Signal(s.fence.Get(),++s.ticket)))return reject("D3D11 signal failed");
         s.context->Flush();
+        collect(); // Complete the previous ticket before replacing its slot identity.
         s.current=job.slot;s.jobs[job.slot]=job;
-        collect();
+        s.outputIndex[job.slot]=destination.index;
+        demanded[job.slot]=false;
         s.results[job.slot]=Lookup::Pending;
         s.state=State::Busy;
-        if(!SetEvent(s.wake))return fail("worker notification failed");
+        if(!SetEvent(s.wake))return reject("worker notification failed");
+        ++window.submitted;
+        if(destination.early)++window.earlySubmitted;
+        window.lastSubmittedTicket=++ticketSerial;
         return true;
     }
     pl_tex Find(uint64_t a,uint64_t b,double phase,int strength,Lookup* reason=nullptr,
-                const Effect* expected=nullptr) const {
+                const Effect* expected=nullptr) {
         if(reason)*reason=Lookup::Missing;
         if(!wrapped||failed||phase<=1e-6||phase>1.0)return nullptr;
         for(unsigned i=0;i<Slots;++i) {
             const auto& job=worker->jobs[i];
             if(job.a!=a||job.b!=b||(expected && job.effect!=*expected))continue;
             const auto result=job.strength==strength?worker->results[i].load():Lookup::Strength;
-            if(result!=Lookup::Hit) {
-                if(reason)*reason=result;
-                return nullptr;
-            }
             for(unsigned j=0;j<job.count;++j)
                 // Sub-0.05 ms grid drift can occur between measured refresh updates.
                 if(std::abs(phase-job.phase[j])<1e-3) {
-                    if(reason)*reason=Lookup::Hit;
-                    return views[i].output[j];
+                    // Use the same atomic sample as presentation. At the first
+                    // exact lookup, a policy veto is a completed decision. A
+                    // pending result missed this deadline even if later reused.
+                    if(!demanded[i] && result!=Lookup::Strength && result!=Lookup::Missing) {
+                        demanded[i]=true;
+                        if(result==Lookup::Pending)++window.late;
+                        else ++window.onTime;
+                    }
+                    if(reason)*reason=result;
+                    return result==Lookup::Hit?views[i].output[worker->outputIndex[i]+j]:nullptr;
                 }
-            if(reason)*reason=Lookup::Phase;
+            if(reason)*reason=result==Lookup::Hit?Lookup::Phase:result;
+            if(result!=Lookup::Hit)return nullptr;
         }
         return nullptr;
     }

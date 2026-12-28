@@ -2,7 +2,22 @@
 
 This trial targets Windows x64, an RTX 3080 (sm_86), D3D11 and API 388. VP loads the optional provider from `filmfi\VpFilmFi.dll` beside the player. The ordinary VP build has no CUDA, Python or TensorRT dependency. The integration uses the [FilmFI v0.9.6 source](https://github.com/FoLLgoTT/FilmFI/tree/9fb8556ab66f8b7520217175a7447c7361b8c300) and [matching model and runtime package](https://github.com/FoLLgoTT/FilmFI/releases/tag/v0.9.6). Leave DirectShow filters and registration unchanged.
 
-## Native 60 comparison profiles (private V3 provider)
+## Native 60 scheduling
+
+The optional V4 provider rotates between two existing outputs per mailbox.
+VP resolves both neighbors of the current center before handing the next pair
+to the worker. It queues that work before drawing the center only when the
+destination is independent of both reads. V2 and V3 retain the original order.
+The number of inputs, queued jobs and frames of lookahead stays the same.
+
+The dispatch log separates busy rejections from duplicate requests and policy
+vetoes. First demand counts each ticket once. The lookup log counts both sides
+of every eligible center, so a single late pair can affect two centers.
+The five-second intervals can cross ticket boundaries. The display-slot
+timeout path reconciles a late signal only for a successful matched-rate
+progressive Native 60 submission or the existing direct path.
+
+## Native 60 comparison profiles (private V3 or newer provider)
 
 Keep matched 59.94p or 60p input and output. Enable filmfi and filmfi_sports,
 select filmfi_sports_fps 60 and use the following filmfi_sports_mode values.
@@ -30,7 +45,7 @@ Run --native-shot to check a ball crossing the pan and a static score graphic.
 A V2-only plug-in supports the previous modes and Ultra. The other variants
 require V3 and fall back to the real frame when unavailable.
 
-## Original Native 60 profiles (private V2 or V3 provider)
+## Original Native 60 profiles (private V2 or newer provider)
 
 Set filmfi and filmfi_sports to true and filmfi_sports_fps to 60. Input
 and output must be matched 59.94p or 60p. Each output keeps the source

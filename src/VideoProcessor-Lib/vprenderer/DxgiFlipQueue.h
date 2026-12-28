@@ -6,6 +6,8 @@
 #include <cmath>
 #include <atomic>
 #include <memory>
+#include <cstddef>
+#include <MotionConfig.h>
 #include <PresentationRates.h>
 
 // DXGI owns the FIFO of immutable submitted backbuffers. Only the render thread
@@ -38,6 +40,17 @@ public:
                                      bool temporalActive, bool refreshClockActive)
         {
             return !temporalActive && !refreshClockActive && Eligible(sourceHz, displayHz);
+        }
+        // Native 60 emits exactly one progressive output per input. The
+        // caller supplies zero Hz for a repeat, interlaced or failed draw.
+        // Test the actual path too, since a configured mode can be bypassed.
+        static bool Native60Submission(double sourceHz, double displayHz,
+                                       const MotionConfig::Settings& motion, bool filmFiActive,
+                                       bool progressiveMix, std::size_t outputs, bool refreshClockActive)
+        {
+            return filmFiActive && progressiveMix && motion.Native60() && outputs == 1 &&
+                !refreshClockActive && MotionConfig::SportsRate(sourceHz) &&
+                MotionConfig::SportsRate(displayHz) && Eligible(sourceHz, displayHz);
         }
         bool recovering = false;
         bool owed = false;

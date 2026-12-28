@@ -1640,7 +1640,7 @@ public:
         if(trace)trace->AddCandidate(sequence);
         uint64_t processed=processingStatistics.sourceRenders!=before?sequence:0;
         const auto currentEnd=Clock::now();
-        const bool ready=filmFi.Start(gpu,width,height);
+        bool ready=filmFi.Start(gpu,width,height);
         const auto guard=CheckFilmFiPair(floor,source);
         const bool pair=ready && guard==FilmFiGuard::Clear;
         const bool sports=settings.filmFiSports;
@@ -1680,32 +1680,46 @@ public:
             const auto effect=settings.FiveSamples()?
                 (settings.AdaptiveExposure()?Effect::NativeFiveAdaptive:Effect::NativeFive):
                 (settings.AdaptiveExposure()?Effect::NativeAdaptive:Effect::Standard);
-            // Read both adjacent pair averages BEFORE Submit reuses a mailbox.
-            // Each contributes one midpoint or two quarter phases. Their
-            // mean is centered on this exact input, including on odd ticks.
-            // The signal after the two input copies fences these reads too.
+            // Resolve both adjacent averages before changing either slot.
+            // Each contributes one midpoint or two quarter phases centered
+            // on this exact input, including on odd ticks.
             if(!floor)reason=FilmFiGuard::Continuity;
             else if(reason==FilmFiGuard::Clear)reason=CheckFilmFiPair(floor-1,source);
-            if(ready && reason==FilmFiGuard::Clear && b) {
+            const bool eligible=ready && reason==FilmFiGuard::Clear && b;
+            pl_tex left=nullptr,right=nullptr;
+            VpFilmFi::Lookup leftResult{},rightResult{};
+            if(eligible) {
                 // Donation of an old texture preserves its unique signature.
                 // A rebuilt source or a gap cannot match an earlier midpoint.
                 const auto prior=history[floor-1]->processed[0].signature;
-                auto left=filmFi.Find(prior,current->signature,.5,100,&lookup,&effect);
-                if(left) {
-                    auto right=filmFi.Find(current->signature,b->signature,.5,100,&lookup,&effect);
-                    if(right)generated=SportsPicture(current->texture,left,right,b->texture);
-                    if(!generated && right)lookup=VpFilmFi::Lookup::Missing;
-                }
+                // The right pair has its own deadline even if left is missing.
+                left=filmFi.Find(prior,current->signature,.5,100,&leftResult,&effect);
+                right=filmFi.Find(current->signature,b->signature,.5,100,&rightResult,&effect);
+                lookup=left?rightResult:leftResult; // Existing first-failure priority.
             }
-            if(prepared==2) {
+            const bool both=left && right;
+            const auto destination=prepared==2?filmFi.NextNativeOutput(left,right):VpFilmFi::NativeOutput{};
+            const auto submitNative=[&] {
                 VpFilmFi::Job job{};
                 job.a=b->signature;job.b=frames[2]->signature;
                 job.phase[0]=.5;job.count=1;job.strength=100;job.effect=effect;
-                if(filmFi.Submit(b->texture,frames[2]->texture,job)) {
+                if(filmFi.Submit(b->texture,frames[2]->texture,job,destination)) {
                     ++processingStatistics.filmFiQueued;
                     ++processingStatistics.nativePairs;
                 }
+            };
+            // V4 can populate an independent output while the current center
+            // is blended. Submission failure can release all wrapped views.
+            if(destination.early) {
+                submitNative();
+                ready=filmFi.ViewsAvailable();
             }
+            if(both && ready)generated=SportsPicture(current->texture,left,right,b->texture);
+            if(eligible)filmFi.ObserveNative(leftResult,rightResult,generated!=nullptr);
+            if(both && !generated)lookup=VpFilmFi::Lookup::Missing;
+            // Older providers overwrite a sampled output, so their fence
+            // must remain after this center's last read.
+            if(prepared==2 && !destination.early)submitNative();
         } else if(prepared==stride && sports && !middle) {
             // One flow estimate per pair of real anchors. Ask for both
             // thirds together so the second output needs no extra inference.
