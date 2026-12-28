@@ -18430,7 +18430,7 @@ struct LibplaceboVideoRenderer::Impl
 		auto configureViewport =
 			[this, &alignmentPicture, &image, &subtitleComposedImage, &relocatedSubtitle, subtitleCompositionSucceeded, &analysisSource, width, height, frameGeneration, sourceSequence,
              &heldCaptionCropAdmitted, viewportRequestSerial, captureRateHz, nominalSourceRateHz,
-             sceneDetectionEnabled && !evaluateAfterCapture, retainFullRasterAtDarknessBoundary, activePictureIdentity,
+             sceneDetectionEnabled, evaluateAfterCapture, retainFullRasterAtDarknessBoundary, activePictureIdentity,
 			 analysisValid = analysisSource.IsValid(),
              &movieInput, sceneVerificationHoldActive, useSceneVerificationGeometry,
              sceneResult, cadenceRepeat, subtitleShiftSourcePixels, queuedAnalysisDomainKey,
