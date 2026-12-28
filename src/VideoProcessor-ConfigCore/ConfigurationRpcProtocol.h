@@ -232,12 +232,14 @@ namespace ConfigurationRpcProtocol
         std::string subtitles;
         std::string outputDisplay;
         std::string motion;
+        std::string motionPlayback;
 		bool shaderAvailable = false;
 		std::vector<std::string> shaders;
         std::vector<std::string> profiles;
 	};
 
-	constexpr uint8_t LiveProfileStatusVersion = 5;
+	constexpr uint8_t LiveProfileStatusVersion = 6;
+    constexpr size_t MaximumMotionPlaybackBytes=256;
 	constexpr size_t MaximumProfileSectionBytes = 96;
 	constexpr size_t MaximumProfileShaders = 16;
     constexpr size_t MaximumActiveProfiles = 32;
@@ -245,7 +247,7 @@ namespace ConfigurationRpcProtocol
 	inline bool BuildLiveProfileStatus(const LiveProfileStatus& status,
 		std::vector<uint8_t>& payload)
 	{
-		payload = { LiveProfileStatusVersion,
+		payload = { status.motionPlayback.empty() ? uint8_t(5) : LiveProfileStatusVersion,
 			static_cast<uint8_t>(status.available ? 1 : 0) };
 		if (!status.available) return true;
 		const std::string* const sections[] = { &status.queue,
@@ -266,6 +268,8 @@ namespace ConfigurationRpcProtocol
         for (const auto& profile : status.profiles)
             if (profile.size() > MaximumProfileSectionBytes ||
                 !WriteString(payload, profile)) return false;
+        if(!status.motionPlayback.empty() && (status.motionPlayback.size()>MaximumMotionPlaybackBytes ||
+            !WriteString(payload,status.motionPlayback)))return false;
         return true;
 	}
 
@@ -318,6 +322,8 @@ namespace ConfigurationRpcProtocol
                     section.size() > MaximumProfileSectionBytes) return false;
                 parsed.profiles.push_back(std::move(section));
             }
+            if(payload[0]>=6 && (!ReadString(payload,cursor,parsed.motionPlayback) ||
+                parsed.motionPlayback.size()>MaximumMotionPlaybackBytes))return false;
         }
         else
         {

@@ -87,6 +87,7 @@
 #include <vprenderer/AutoPictureAlignment.h>
 #include <vprenderer/NlsHookRecovery.h>
 #include <MotionConfig.h>
+#include <MotionPlaybackStatus.h>
 #include <vprenderer/DisplayVsyncClock.h>
 #include <vprenderer/SwapchainOutputProbe.h>
 #include <vprenderer/DisplayCadenceHealth.h>
@@ -6044,6 +6045,7 @@ struct LibplaceboVideoRenderer::Impl
 	struct pl_render_params renderParams{};
     int lastOutputPassMatte = -1;
     TemporalRenderer temporalRenderer;
+    MotionPlaybackStatus::Writer motionPlayback;
     const bool motionPeakAvailable=temporalRenderer.motionPeak.BindRuntime();
     MotionPeakPreparation::Context MotionPeakContext(uint64_t generation) const {
         const auto ctx=HdrContext(generation);
@@ -22164,6 +22166,9 @@ releaseDriftBaseRetention =
 		}
 		};
 		assembleOverlays();
+        const auto& motionCounts=temporalRenderer.ProcessingSnapshot();
+        const auto generatedBefore=motionCounts.filmFiGenerated;
+        const auto unavailableBefore=motionCounts.filmFiReasons.unavailable;
         if(lastMotionStatus!=temporalRenderer.status) {
             lastMotionStatus=temporalRenderer.status;
             DebugLog::Log("VP motion: %s delay_ms=%.3f source_hz=%.6f display_hz=%.6f",lastMotionStatus.c_str(),temporalRenderer.DelayMs(),captureRateHz,renderLoadDisplayRefreshHz.load());
@@ -22638,6 +22643,14 @@ releaseDriftBaseRetention =
 		}
 		if (rendered && submitted)
 		{
+            // Inserted temporal outputs can be the only generated pictures at exact 2x.
+            if(!cadenceRepeat) {
+                motionPlayback.Submit(frameGeneration,activeSettings.motion,
+                    captureRateHz>0.?captureRateHz:nominalSourceRateHz,renderLoadDisplayRefreshHz.load(),
+                    temporalRenderer.FilmFiActive(),temporalRenderer.Mixing(),
+                    motionCounts.filmFiGenerated>generatedBefore,
+                    motionCounts.filmFiReasons.unavailable>unavailableBefore);
+            }
             const bool submittedGeometryChanged=submittedOutputGeometryTrace.Observe(true,frameGeneration,viewportRequestSerial,
                 {renderImage.crop.x0,renderImage.crop.y0,renderImage.crop.x1,renderImage.crop.y1},
                 {target.crop.x0,target.crop.y0,target.crop.x1,target.crop.y1});

@@ -87,6 +87,7 @@ public:
         const QString& renderer, const QString& color, bool hdrSource = false);
     void setRendererDiscoveryForTesting(const QStringList& allRenderers,
         const QStringList& filteredRenderers);
+    void setMotionPlaybackForTesting(const QString& playback) { updateMotionPlayback(playback); }
     void setApplyNotificationEventForTesting(const QString& eventName);
 
 protected:
@@ -124,13 +125,13 @@ private:
     void attachVariableButton(QWidget* editor, bool toneMapping,
         QListWidget* events = nullptr, QCheckBox* startup = nullptr);
     int statePageIndex_ = -1;
-    int filmFiPageIndex_ = -1;
-    QWidget* createFilmFiPage(QWidget* settings);
+    QLabel* motionPlayback_ = nullptr;
+    void updateMotionPlayback(const QString& playback);
     QWidget* createShortcutsSetupPage();
     QWidget* createShortcutsPage();
     QWidget* createLogsPage();
     QWidget* createProfilePage(const QString& title, const QString& description,
-        const QString& sectionPrefix, QWidget* filmFiSettings = nullptr);
+        const QString& sectionPrefix);
     QWidget* createCard(const QString& title, const QString& description, QWidget* content);
     QWidget* createPage(const QString& title, const QString& description, QWidget* body);
     QPushButton* addNavigationButton(const QString& text, int pageIndex);

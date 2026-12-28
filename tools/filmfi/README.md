@@ -82,7 +82,9 @@ completed exposures, pan corrections, analysis width and retries.
 
 ## Trying it
 
-In Config, open **VP Renderer → FilmFI** and select a Motion profile. Enable FilmFI and choose a refresh rate. Strength defaults to 60% and accepts 5–100% in steps of five. The saved Smooth Motion mode and mixer remain independent.
+In Config, open **VP Renderer → Motion** and select a profile. Choose **FilmFI** under **Primary processing** to set the mode, refresh rate and strength. Strength defaults to 60% and accepts 5–100% in steps of five. Choose Off, Auto or Always for the Smooth Motion fallback. It applies to unsupported signals. Late or unavailable FilmFI results keep original pictures. Primary Off disables both methods. Deinterlacing has its own collapsible section.
+
+The live banner follows submitted pictures from the player even when editing another profile. FilmFI active requires at least one generated or blended output within the last second. Original-only, unavailable, Smooth Motion fallback and bypass states distinguish actual processing from saved preferences. Status expires after two seconds without an update and is read on the next Config poll. The display rate is VP's display timing, not a measurement of panel scanout.
 
 - **Auto** is the default and retains the existing `best` setting. For progressive film inputs VP prefers 59.94 Hz for 23.976 or 29.97 fps, 60 Hz for 24 or 30 fps, and 50 Hz for 25 fps. It can choose another compatible advertised rate such as 48 Hz, then falls back to ordinary rate matching.
 - **Prefer 2×** tries the matching double first. The 23.976 and 24 fps families use 47.952 and 48 Hz respectively. A display offering 48.000 Hz and 59.94 Hz without 47.952 Hz will use Auto for 23.976 fps. The other doubles are 25 → 50, 29.97 → 59.94 and 30 → 60. Driver rounding is allowed within the normal close-match tolerance.

@@ -2096,22 +2096,20 @@ void testRendererSectionTabsRemainSynchronizedDuringRapidClicks()
     requireTabs({ QStringLiteral("Tone Mapping"), QStringLiteral("Color / Output"),
         QStringLiteral("Scaling / Quality"),
         QStringLiteral("Screen"), QStringLiteral("Zoom"), QStringLiteral("Subtitles"),
-        QStringLiteral("Motion"), QStringLiteral("FilmFI"), QStringLiteral("Input Processing") });
+        QStringLiteral("Motion"), QStringLiteral("Input Processing") });
     runSequence({
         { 1, 16, "Color / Output", "config.vprenderer.color.profiles" },
         { 3, 4, "Screen", "config.vprenderer.viewport.profiles" },
         { 4, 18, "Zoom", "config.vprenderer.zoom.crop_narrower_content_to_fill_screen" },
         { 5, 19, "Subtitles", "config.vprenderer.subtitles.profiles" },
         { 6, 21, "Motion", "config.vprenderer.motion.profiles" },
-        { 7, 24, "FilmFI", "config.filmfi.profile" },
-        { 8, 11, "Input processing", "config.vprenderer.input_processing.video_conversion" },
+        { 7, 11, "Input processing", "config.vprenderer.input_processing.video_conversion" },
         { 1, 16, "Color / Output", "config.vprenderer.color.profiles" },
         { 2, 17, "Scaling / Quality", "config.vprenderer.scaling.profiles" },
         { 0, 2, "Tone Mapping", "config.vprenderer.profiles" },
         { 5, 19, "Subtitles", "config.vprenderer.subtitles.profiles" },
         { 6, 21, "Motion", "config.vprenderer.motion.profiles" },
-        { 7, 24, "FilmFI", "config.filmfi.profile" },
-        { 8, 11, "Input processing", "config.vprenderer.input_processing.video_conversion" },
+        { 7, 11, "Input processing", "config.vprenderer.input_processing.video_conversion" },
         { 4, 18, "Zoom", "config.vprenderer.zoom.crop_narrower_content_to_fill_screen" },
         { 3, 4, "Screen", "config.vprenderer.viewport.profiles" },
         { 1, 16, "Color / Output", "config.vprenderer.color.profiles" },
@@ -9383,7 +9381,7 @@ void testFilmFiAdvancedRefresh()
     ConfigEditorWindow window(path,0,true);
     window.resize(1120,860);
     window.selectPage(24);window.show();QApplication::processEvents();
-    auto* profiles=requireControl<QComboBox>(window,"config.filmfi.profile");
+    auto* profiles=requireControl<QListWidget>(window,"config.vprenderer.motion.profiles");
     auto* editor=static_cast<FilmFiModeEditor*>(requireControl<QWidget>(window,"filmfi.modeEditor"));
     auto* primary=requireControl<QComboBox>(window,"config.vprenderer.motion.filmfi_preferred_24");
     auto* reset=requireControl<QPushButton>(window,"config.vprenderer.motion.filmfi_preferred_24.reset_override");
@@ -9393,11 +9391,11 @@ void testFilmFiAdvancedRefresh()
     const DisplayOutputMode fifty{3840,2160,{50,1}},sixty{3840,2160,{60,1}},doubleFilm{3840,2160,{48,1}};
     const std::vector<DisplayOutputMode> all{fifty,sixty,doubleFilm,{3840,2160,{60000,1001}},
         {3840,2160,{48000,1001}},{1920,1080,{48,1}},{3840,2160,{120,1}}};
-    profiles->setCurrentIndex(0);
+    profiles->setCurrentRow(0);
     editor->setInventory(all,{},false,QSize(3840,2160),true,"always");
     require(!primary->isVisible() && output->text()=="48 Hz" && fractional->text()=="47.952 Hz",
         "Prefer 2x preview did not follow the source timing family");
-    profiles->setCurrentIndex(1);
+    profiles->setCurrentRow(1);
     require(primary->isVisible() && primary->currentData()=="3840x2160p48" && !reset->isEnabled() &&
         primary->findData("1920x1080p48")<0 && primary->findData("3840x2160p120")<0,
         "FilmFI Advanced did not respect inherited resolution and rate constraints");
@@ -9419,13 +9417,24 @@ void testFilmFiAdvancedRefresh()
     editor->setInventory(all,{},false,QSize(3840,2160),true,"never");
     require(output->text()=="Current","Switch Never preview promised a mode switch");
     editor->setInventory(all,{},false,QSize(3840,2160),true,"always");
+    auto* live=window.findChild<QStackedWidget*>("settingsPages")->currentWidget()->findChild<QLabel*>("pageDescription");
+    require(live && live->text().contains("unavailable"),"Offline editor invented active playback");
+    window.setMotionPlaybackForTesting("FilmFI active \u00b7 24 fps \u2192 50 Hz \u00b7 Film \u00b7 60% strength");
+    require(live->text().contains("FilmFI active"),"Missing live banner");
     require(output->text()=="50 Hz" && backup->currentData()=="3840x2160p48","Reconnect lost saved modes");
     const auto images=qEnvironmentVariable("VP_CONFIG_REVIEW_IMAGES");
     if(!images.isEmpty()) {QApplication::processEvents();window.grab().save(images+"/filmfi-advanced.png");}
+    profiles->setCurrentRow(0);
+    require(live->text().contains("FilmFI active"),"Selecting an editor profile changed the runtime status");
+    profiles->setCurrentRow(1);
+    window.setMotionPlaybackForTesting("Smooth Motion fallback");
+    require(live->text().contains("fallback"),"Fallback is missing from Motion");
+    window.setMotionPlaybackForTesting({});
+    require(live->text().contains("unavailable"),"Stale live status survived disconnect");
     save(window);
     ConfigEditorWindow reopened(path,0,true);
     reopened.selectPage(24);
-    requireControl<QComboBox>(reopened,"config.filmfi.profile")->setCurrentIndex(1);
+    requireControl<QListWidget>(reopened,"config.vprenderer.motion.profiles")->setCurrentRow(1);
     require(requireControl<QComboBox>(reopened,"config.vprenderer.motion.filmfi_preferred_24")->currentData()=="3840x2160p50" &&
         requireControl<QComboBox>(reopened,"config.vprenderer.motion.filmfi_fallback_24")->currentData()=="3840x2160p48" &&
         !readBytes(path).contains("filmfi_preferred_25:") && !readBytes(path).contains("allowed_modes:"),
@@ -9463,7 +9472,7 @@ void testFilmFiMotionProfileSettings()
     ConfigEditorWindow window(path,0,true);
     window.selectPage(21);window.show();QApplication::processEvents();
     auto* profiles=requireControl<QListWidget>(window,"config.vprenderer.motion.profiles");
-    auto* selector=requireControl<QComboBox>(window,"config.filmfi.profile");
+    auto* primary=requireControl<QComboBox>(window,"config.motion.primary");
     auto* enabled=requireControl<QComboBox>(window,"config.vprenderer.motion.filmfi");
     auto* sports=requireControl<QComboBox>(window,"config.vprenderer.motion.filmfi_sports");
     auto* resetSports=requireControl<QPushButton>(window,"config.vprenderer.motion.filmfi_sports.reset_override");
@@ -9472,11 +9481,12 @@ void testFilmFiMotionProfileSettings()
     auto* resetStrength=requireControl<QPushButton>(window,"config.vprenderer.motion.filmfi_strength.reset_override");
     auto* rate=requireControl<QComboBox>(window,"config.vprenderer.motion.filmfi_refresh_rate");
     auto* resetRate=requireControl<QPushButton>(window,"config.vprenderer.motion.filmfi_refresh_rate.reset_override");
-    require(!enabled->isVisible() && !strength->isVisible() && !rate->isVisible(),"FilmFI controls are still on Motion");
+    require(!enabled->isVisible() && strength->isVisible() && rate->isVisible(),"Motion should own FilmFI controls");
     profiles->setCurrentRow(1);
     window.selectPage(24);QApplication::processEvents();
-    require(selector->isVisible() && selector->count()==2 && selector->currentIndex()==1 &&
-        enabled->isVisible() && strength->isVisible(),"FilmFI did not follow the selected Motion profile");
+    require(primary->isVisible() && primary->currentData()=="filmfi" && profiles->currentRow()==1 &&
+        !enabled->isVisible() && strength->isVisible(),"FilmFI did not follow the selected Motion profile");
+    requireControl<QToolButton>(window,"rendererSection.motionHelp")->setChecked(true);
     QStringList visibleHelp;
     auto* page=requireControl<QStackedWidget>(window,"settingsPages")->currentWidget();
     for(auto* label:page->findChildren<QLabel*>())
@@ -9519,11 +9529,16 @@ void testFilmFiMotionProfileSettings()
         strength->accessibleDescription().contains("film cadence"),"Sports reset lost Film defaults");
     auto* refresh=requireControl<QComboBox>(window,"config.general.switch_refresh_rate");
     selectData(refresh,"never");
-    selectData(enabled,"false");
+    selectData(primary,"off");
     require(!sports->isEnabled() && !strength->isEnabled() && !rate->isEnabled() && rate->currentData()=="59.94",
         "Disabled FilmFI changed the saved rate or left controls enabled");
-    require(reset->isEnabled(),"FilmFI override cannot be reset");
-    reset->click();
+    auto* resetPrimary=requireControl<QPushButton>(window,"config.motion.primary.reset");
+    require(resetPrimary->isEnabled(),"Primary override cannot be reset");
+    resetPrimary->click();
+    auto* fallback=requireControl<QComboBox>(window,"config.vprenderer.motion.smooth_motion");
+    require(fallback->currentData()=="auto" && fallback->currentText()=="Smooth Motion Auto" && fallback->accessibleName()=="Fallback",
+        "Primary reset did not restore inherited fallback");
+    selectData(fallback,"off");
     require(enabled->currentData()=="true" && strength->isEnabled() && rate->isEnabled(),
         "Reset lost inherited FilmFI mode");
     selectData(rate,"best");
@@ -9536,18 +9551,18 @@ void testFilmFiMotionProfileSettings()
     require(sports->currentText().contains("Sports 20") &&
         strength->accessibleDescription().contains("two of every three"),"Sports 20 timing is not explained");
     selectData(strength,"35");
-    selector->setCurrentIndex(0);QApplication::processEvents();
+    profiles->setCurrentRow(0);QApplication::processEvents();
     require(profiles->currentRow()==0 && sports->currentData()=="false" && strength->currentData()=="75" && reset->isEnabled() &&
         rate->currentData()=="59.94" && resetRate->isEnabled(),
         "FilmFI selected the wrong Motion profile or changed its parent");
-    selector->setCurrentIndex(1);QApplication::processEvents();
+    profiles->setCurrentRow(1);QApplication::processEvents();
     require(profiles->currentRow()==1 && sports->currentData()=="20" && strength->currentData()=="35" &&
         rate->currentData()=="60" && resetRate->isEnabled() && !reset->isEnabled() && resetStrength->isEnabled(),
         "Revisiting the child lost its FilmFI override");
     resetStrength->click();
     require(strength->currentData()=="75" && !resetStrength->isEnabled(),"Strength reset lost inheritance");
-    selectData(enabled,"false");
-    selectData(enabled,"true");
+    selectData(primary,"off");
+    selectData(primary,"filmfi");
     require(strength->isEnabled() && rate->isEnabled() && rate->currentData()=="60",
         "Toggling FilmFI lost its fixed rate or required Smooth Motion");
     require(refresh->currentData()=="never","Enabling FilmFI overrode the display switching policy");
@@ -9578,7 +9593,7 @@ void testFilmFiMotionProfileSettings()
 
     ConfigEditorWindow reopened(path,0,true);
     reopened.selectPage(24);
-    requireControl<QComboBox>(reopened,"config.filmfi.profile")->setCurrentIndex(1);
+    requireControl<QListWidget>(reopened,"config.vprenderer.motion.profiles")->setCurrentRow(1);
     auto* savedMode=requireControl<QComboBox>(reopened,"config.vprenderer.motion.smooth_motion");
     auto* savedMixer=requireControl<QComboBox>(reopened,"config.vprenderer.motion.frame_mixer");
     require(requireControl<QComboBox>(reopened,"config.general.switch_refresh_rate")->currentData()=="never",
@@ -9607,8 +9622,8 @@ void testFilmFiMotionProfileSettings()
             readBytes(path).contains("filmfi_sports_fps: 60") &&
             savedStrength->accessibleDescription().contains(QString::fromLatin1(mode)=="native_five"?"50%":"35%"),
             "Native variant selection or strength is wrong");
-        auto* profile=requireControl<QComboBox>(reopened,"config.filmfi.profile");
-        profile->setCurrentIndex(0);profile->setCurrentIndex(1);
+        auto* profile=requireControl<QListWidget>(reopened,"config.vprenderer.motion.profiles");
+        profile->setCurrentRow(0);profile->setCurrentRow(1);
         require(restored->currentData().toString()==QString::fromLatin1(mode),"Native variant lost on reload");
     }
     selectData(restored,"60");
@@ -9636,8 +9651,8 @@ void testMotionAndChromaControlsPersistAndExposeNewTab()
     file.write("\n[vprenderer.scaling.Default]\nchroma_upscaler: bicubic\n[vprenderer.motion]\nsmooth_motion: off\nframe_mixer: oversample\ndeinterlace: auto\ndeinterlace_algorithm: bwdif\nfield_order: auto\ndeinterlace_cadence: field\ndeinterlace_skip_spatial: false\n");file.close();
     ConfigEditorWindow window(path,0,true);window.selectPage(21);window.show();QApplication::processEvents();
     auto* tabs=requireControl<QTabBar>(window,"settingsSectionTabs");
-    require(tabs->count()==9 && tabs->tabText(6)=="Motion" && tabs->currentIndex()==6 &&
-        tabs->tabText(7)=="FilmFI" && tabs->tabData(7).toInt()==24,"Motion or FilmFI tab is missing");
+    require(tabs->count()==8 && tabs->tabText(6)=="Motion" && tabs->currentIndex()==6 &&
+        tabs->tabData(7).toInt()==11,"Motion should replace the separate FilmFI tab");
     auto* mode=requireControl<QComboBox>(window,"config.vprenderer.motion.smooth_motion");
     auto* mixer=requireControl<QComboBox>(window,"config.vprenderer.motion.frame_mixer");
     require(mode->currentData()=="off"&&mixer->currentData()=="oversample","Motion defaults changed");
@@ -9647,9 +9662,10 @@ void testMotionAndChromaControlsPersistAndExposeNewTab()
     require(filmFi->isEnabled() && filmFi->currentData()=="false" &&
         !rate->isEnabled() && rate->currentData()=="best" &&
         !strength->isEnabled() && strength->currentData()=="60","Legacy profile changed FilmFI defaults");
-    require(requireControl<QLabel>(window,"motionSection.smoothMotion")->isVisible(),"Smooth motion section is not expanded");
-    require(requireControl<QLabel>(window,"motionSection.deinterlacing")->isVisible(),"Deinterlacing section is not expanded");
-    auto* advanced=requireControl<QToolButton>(window,"rendererSection.deinterlacingAdvanced");
+    auto* primary=requireControl<QComboBox>(window,"config.motion.primary");
+    require(primary->isVisible() && primary->currentData()=="off" && !mode->isVisible() &&
+        !strength->isVisible(),"Off must collapse unused controls");
+    auto* advanced=requireControl<QToolButton>(window,"rendererSection.deinterlacing");
     require(!advanced->isChecked(),"Advanced deinterlacing should start collapsed");
     advanced->setChecked(true);
     for(const char* key:{"smooth_motion","frame_mixer","deinterlace","deinterlace_algorithm","field_order","deinterlace_cadence","deinterlace_skip_spatial"}) {
@@ -9659,9 +9675,9 @@ void testMotionAndChromaControlsPersistAndExposeNewTab()
     require(mixer->toolTip().contains("Applies only to smooth motion"),"Mixer relationship is not explained");
 
     window.selectPage(24);QApplication::processEvents();
-    require(tabs->currentIndex()==7 && filmFi->isVisible() && filmFi->isEnabled(),
+    require(tabs->currentIndex()==6 && !filmFi->isVisible() && primary->isEnabled(),
         "FilmFI is unavailable with Smooth Motion off");
-    selectData(filmFi,"true");
+    selectData(primary,"filmfi");
     require(strength->isEnabled() && mode->currentData()=="off" && mixer->currentData()=="oversample",
         "Turning on FilmFI altered a legacy Motion profile");
     for(int width:{1040,1280}) {
@@ -9671,14 +9687,17 @@ void testMotionAndChromaControlsPersistAndExposeNewTab()
             rate->fontMetrics().horizontalAdvance(rate->currentText())+24<=rate->width(),
             "The FilmFI refresh rate is clipped");
     }
-    selectData(filmFi,"false");
+    selectData(primary,"off");
     require(!strength->isEnabled() && mode->currentData()=="off" && mixer->currentData()=="oversample",
         "Turning off FilmFI changed Smooth Motion or left strength enabled");
     window.selectPage(21);
+    selectData(primary,"smooth");
+    require(mode->isVisible() && mode->currentData()=="auto" && !strength->isVisible(),
+        "Smooth Motion should start in Auto when previously off");
     selectData(mode,"always");selectData(mixer,"mitchell_clamp");
     window.selectPage(24);QApplication::processEvents();
     require(filmFi->isEnabled() && !strength->isEnabled(),"FilmFI depends on the mixing filter");
-    selectData(filmFi,"true");
+    selectData(primary,"filmfi");
     require(strength->isEnabled(),"A non-linear mixer blocked FilmFI strength");
     selectData(strength,"85");
     require(mode->currentData()=="always" && mixer->currentData()=="mitchell_clamp",
