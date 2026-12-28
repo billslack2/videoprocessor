@@ -620,6 +620,7 @@ TEST_CLASS(SceneCutCorrectionTests)
             ctx.now+=frameTicks;
             if(sample) {
                 s.frame.source=i.sourceSequence-6; s.frame.screen=ctx.now-60000;
+                if (ctx.motionFrames) s.frame.swapEnd=s.frame.screen-std::llround(s.frame.leadMs*1000);
                 if (s.window.id) s.window.screen=s.frame.screen;
                 s.frame.totalMs=ms;
                 ++s.counts.displayed;
@@ -632,12 +633,119 @@ TEST_CLASS(SceneCutCorrectionTests)
         void Hold(int n,double ms,bool cut=false) {
             for(int j=0;j<n;++j) Assert::IsTrue(Step(ms,cut).action==AlphaCadenceAction::None);
         }
+        void Motion(unsigned frames=2) {
+            ctx.motionFrames=frames;
+            ctx.monitor=9; ctx.format=17;
+            i.desiredQueueDepth=6;
+            i.queueDepth=5;
+            i.oldestQueuedAgeMs=67;
+            s.frame.leadMs=25;
+            s.frame.progress.tracked=s.frame.progress.paired=true;
+        }
         void Learn() {
             Hold(20,116);
             Assert::IsTrue(std::abs(policy.Baseline()-116)<0.001);
         }
     };
 public:
+    TEST_METHOD(MatchedMotionLearnsDisplayedTotalOnceAndReacquiresAfterSwitch)
+    {
+        Feed f;
+        f.Learn();
+        f.Motion();
+        f.Hold(12,116,true); // old reports in flight
+        Assert::AreEqual(0.,f.policy.Baseline());
+        f.Hold(155,152,true);
+        Assert::AreEqual(152.,f.policy.Baseline(),0.001);
+        const auto d=f.Step(152,true);
+        Assert::IsTrue(d.ratesCompatible && !d.due && d.phaseFrames==0.);
+        int64_t cutoff=0;
+        Assert::AreEqual(152.,f.policy.ReferenceForDisplay(7,1,1,4,123,9,f.i.displayRateHz,cutoff),0.001);
+        f.Motion(3);
+        f.Hold(8,152,true);
+        Assert::AreEqual(0.,f.policy.Baseline());
+        f.Hold(150,168.7,true);
+        Assert::AreEqual(168.7,f.policy.Baseline(),0.001);
+        f.ctx.motionFrames=0;
+        f.i.queueDepth=f.i.desiredQueueDepth;
+        f.Hold(15,119);
+        Assert::AreEqual(119.,f.policy.Baseline(),0.001);
+    }
+    TEST_METHOD(MatchedMotionNeedsIndependentPairedEvidenceAndRealExcessAtStartup)
+    {
+        for (int preferred : {0,119,169}) {
+            Feed f;
+            f.Motion();
+            f.ctx.expectedMs=preferred;
+            f.s.frame.progress.tracked=false;
+            f.Hold(155,152,true);
+            f.s.frame.progress.tracked=true;
+            f.s.frame.mode=4;
+            f.Hold(155,152,true);
+            Assert::AreEqual(0.,f.policy.Baseline());
+            f.s.frame.mode=3;
+            f.i.queueDepth=6;
+            f.Hold(330,169,true); // queue age still too young
+            Assert::AreEqual(0.,f.policy.Baseline());
+            f.i.oldestQueuedAgeMs=84;
+            f.Hold(130,169);
+            Assert::AreEqual(169.-(preferred==169 ? 0. : 1000./f.i.displayRateHz),f.policy.Baseline(),0.001);
+        }
+    }
+    TEST_METHOD(MatchedMotionUsesExactCutPacketAndVerifiesDisplayedStepInBothDirections)
+    {
+        for (unsigned frames : {2U,3U}) for(int sign : {-1,1}) {
+            Feed f;
+            f.Motion(frames);
+            const double period=1000./f.i.displayRateHz;
+            const double base=119.+frames*period;
+            f.Hold(155,base);
+            const auto action=sign>0 ? AlphaCadenceAction::Drop : AlphaCadenceAction::Repeat;
+            if (sign>0) f.i.queueDepth=6;
+            const auto age=base+sign*period;
+            f.Hold(4,age);
+            f.ctx.eventFramesBack=1;
+            auto detected=f.Step(age,true);
+            Assert::IsTrue(detected.due && !detected.diagnostic.sceneEventFresh &&
+                detected.action==AlphaCadenceAction::None);
+            const auto cut=f.i.sourceSequence-1;
+            f.ctx.eventFramesBack=0;
+            f.Hold(frames-2,age);
+            const auto decision=f.Step(age);
+            Assert::IsTrue(decision.action==action && decision.diagnostic.sceneEventFresh &&
+                decision.diagnostic.sourceSequence==cut && f.Recheck());
+            Assert::AreEqual(cut,f.policy.Adjustment().source);
+            f.i.queueDepth=5;
+            f.Hold(6-frames,age);
+            auto& p=f.s.frame.progress;
+            p.serial=1; p.screen=f.s.frame.screen+f.frameTicks; p.refreshes=1;
+            p.plannedRepeat=sign<0;
+            p.priorSource=sign>0 ? cut-1 : cut;
+            p.source=sign>0 ? cut+1 : cut;
+            const auto checked=f.Step(base);
+            Assert::IsTrue(checked.verificationCompleted && checked.lastVerificationSucceeded);
+        }
+    }
+    TEST_METHOD(MatchedMotionCannotSpendMissedOrStaleCuts)
+    {
+        Feed f;
+        f.Motion();
+        f.Hold(155,152);
+        f.i.queueDepth=6;
+        f.Hold(4,169);
+        f.Step(169,true);
+        f.Hold(1,169);
+        f.ctx.dropPrepared=false;
+        Assert::IsTrue(f.Step(169).blockReason==AlphaCadenceBlockReason::SceneUploadMissed);
+        f.ctx.dropPrepared=true;
+        f.Hold(4,169);
+        f.Step(169,true);
+        ++f.ctx.revision;
+        f.Hold(4,169);
+        Assert::AreEqual(0.,f.policy.Baseline());
+        f.i.captureRateHz=24.;
+        Assert::IsFalse(f.Step(169,true).ratesCompatible);
+    }
     TEST_METHOD(PhaseWindowRequiresThreeFreshMeasurementsAndOneNewCutInBothDirections)
     {
         for (const double hz : {59.95055,24000.0/1001}) for(int sign : {-1,1}) {

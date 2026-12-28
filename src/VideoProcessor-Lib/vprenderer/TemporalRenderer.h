@@ -370,6 +370,22 @@ public:
     bool Active() const{return mixing||interlaced;}
     bool Mixing() const{return mixing;}
     bool ProgressiveMix() const{return mixing && !interlaced;}
+    // Only a single progressive output backed by the original timeline can
+    // participate in matched-rate scanout verification. Begin has already
+    // advanced the clock. An omitted output must still retain its input.
+    unsigned MatchedHistoryFrames(uint64_t input) const {
+        if (!ProgressiveMix() || outputs.size()!=1 || skipOutput || SubtitleFallbackActive() ||
+            !HasCurrentFrame(input) || delay<1) return 0;
+        const auto selected=SelectedPacketSequence();
+        if (!selected || selected>=input) return 0;
+        const auto frames=input-selected;
+        // A blending clock can straddle a source timestamp. The policy
+        // starts a new measurement whenever the actual offset changes.
+        if (frames!=unsigned(delay) && (FilmFiActive() || frames+1!=unsigned(delay))) return 0;
+        if (frames>=history.size() || history[history.size()-1-frames]->sequence!=selected ||
+            history[history.size()-frames]->sequence!=selected+1) return 0;
+        return static_cast<unsigned>(frames);
+    }
     EOTF InputEotf() const {return inputEotf;}
     ColorSpace InputColor() const {return inputColor;}
     static bool WillDeinterlace(const MotionConfig::Settings& requested,

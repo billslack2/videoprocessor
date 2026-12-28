@@ -4987,6 +4987,7 @@ struct LibplaceboVideoRenderer::Impl
 	SceneDetector sceneDetector;
 #if defined(VP_SCENE_CORRECTION)
     SceneCutCorrection sceneCut;
+    int64_t motionSceneCutoff=0;
     SmoothMotionCutRecovery motionCut;
     uint64_t dropTraceGeneration=0, dropTraceSource=0;
 #else
@@ -11454,6 +11455,14 @@ struct LibplaceboVideoRenderer::Impl
                 SmoothMotionStartup::Rates(observerSourceHz,renderLoadDisplayRefreshHz.load());
             if (finishMotionOff) deferredMotionOff=pending.settings.motion;
             else activeSettings.motion=pending.settings.motion;
+#if defined(VP_SCENE_CORRECTION)
+            // Motion-only switches keep the same viewport. Older Windows
+            // reports can still arrive against that same output for a while.
+            motionSceneCutoff=PerformanceCounterNow();
+            sceneCut.Reset();
+            cadencePendingActionId=0;
+            cadencePendingAction=AlphaCadenceAction::None;
+#endif
             displayRepeatValid=false;
             displayVsyncClock.Reset();
             PublishSettingsState(pending.settings);
@@ -15727,8 +15736,11 @@ struct LibplaceboVideoRenderer::Impl
 					? 1 : 0,
 				sceneDecision.reason.c_str());
 		}
-		if (!cadenceRepeat)
-		{
+        // The direct path can retire before upload. Motion must first retain
+        // the new source and resolve the exact packet it would display.
+        const bool evaluateAfterCapture = temporalRenderer.Active() && sceneDetectionEnabled;
+        auto evaluateSceneCorrection = [&](unsigned historyFrames, bool successorReady) {
+            if (cadenceRepeat) return false;
 			AlphaCadenceCorrectionInput correctionInput;
 #if defined(VP_SCENE_CORRECTION)
             // Matched-rate correction must never fall through to
@@ -15737,8 +15749,8 @@ struct LibplaceboVideoRenderer::Impl
             correctionInput.enabled = sceneDetectionEnabled && analysisSource.IsValid() &&
                 !(startupFlip.Verifying() && startupFlip.Ticket() == liveStartCutoff.load()) &&
                 !(activeSettings.delay.startup && settledQueue.Watching(liveStartCutoff.load(),PerformanceCounterNow())) &&
-                reserveEnabled && flipQueue.Depth() == 3 &&
-                !temporalRenderer.Active() && !displayCadenceRecovery.Pending() &&
+                (temporalRenderer.Active() ? historyFrames && !finishMotionOff && desiredQueueDepth>=2 : reserveEnabled) &&
+                flipQueue.Depth() == 3 && !displayCadenceRecovery.Pending() &&
                 !displayCadenceRecovery.Fallback() && statePtr->displayMode && !statePtr->displayMode->IsInterlaced() &&
                 !displayVsyncClock.Active() &&
 #else
@@ -15780,14 +15792,19 @@ struct LibplaceboVideoRenderer::Impl
             // The observer publishes a bounded snapshot. No sampling thread
             // catches up on the render path and there is no frame timer.
             SceneCutCorrection::Sample observation{};
-            if (correctionInput.enabled)
+            if (correctionInput.enabled) {
                 displayObserver.TrySample(observation.frame, observation.counts, observation.frequency, &observation.window);
+                if (observation.frame.swapEnd<=motionSceneCutoff) observation={};
+            }
             const bool wasReacquiring = sceneCut.Reacquiring();
             const double priorBase = sceneCut.Baseline();
             const bool credit = flipQueue.HasCredit() && !flipQueue.Bypassed();
             bool dropPrepared=false, repeatPrepared=false;
             D3D11PlanarStage::Source cutCurrent{};
-            if (correctionInput.safeSceneBoundary && correctionInput.enabled && credit && cutReady &&
+            if (historyFrames) {
+                dropPrepared=successorReady;
+                repeatPrepared=true; // the selected packet is already retained
+            } else if (correctionInput.safeSceneBoundary && correctionInput.enabled && credit && cutReady &&
                 !resizePending.load() && !outputRenegotiationPending.load() &&
                 stagedPlanes.textures[0] && stagedPlanes.textures[1] && convertedPayload) {
                 cutCurrent={frameGeneration,sourceSequence,convertedPayload,
@@ -15796,20 +15813,22 @@ struct LibplaceboVideoRenderer::Impl
                 repeatPrepared=transfer.Ready(cutCurrent);
             }
             const auto sceneStartTicket = liveStartCutoff.load(std::memory_order_acquire);
-            const bool settledLate = !priorBase && correctionInput.enabled && activeSettings.delay.startup &&
+            const bool settledLate = !historyFrames && !priorBase && correctionInput.enabled && activeSettings.delay.startup &&
                 settledQueue.LateReference(sceneStartTicket,FlipOutput(desiredQueueDepth),
                     correctionInput.displayRateHz,dequeueQpc,observation.frequency,
                     observation.frame,observation.counts,activeSettings.delay.expectedMs);
             correctionDecision = sceneCut.Evaluate(correctionInput, observation,
                 {frameGeneration, startupReadinessRevision.load(std::memory_order_acquire),
-                 viewportRequestSerial, submittedChain, dequeueQpc, credit && cutReady, credit && cutSpace,
+                 viewportRequestSerial, submittedChain, historyFrames ? PerformanceCounterNow() : dequeueQpc,
+                 credit && cutReady, credit && cutSpace,
                  dropPrepared, repeatPrepared, reinterpret_cast<uintptr_t>(negotiatedMonitor),
                  activePictureIdentity.sourceFormatGeneration, sceneStartTicket,
-                 !activeSettings.delay.startup || startupFlip.AllowsLearning(
+                 historyFrames || !activeSettings.delay.startup || startupFlip.AllowsLearning(
                      sceneStartTicket, observation.frame, correctionInput.displayRateHz, desiredQueueDepth),
                  activeSettings.delay.startup && startupFlip.Active(sceneStartTicket),
                  activeSettings.delay.startup ? lateRefillSince.load(std::memory_order_acquire) : 0,
-                 activeSettings.delay.expectedMs, settledLate});
+                 activeSettings.delay.expectedMs, settledLate, historyFrames,
+                 sceneResult.nearBlackEntry ? 0U : unsigned(sceneResult.eventFramesBack)});
             if (settledLate && sceneCut.Baseline()>0)
                 DebugLog::Log("VP settled delay reference: source=%llu observed=%llu base_ms=%.3f age_ms=%.3f",
                     sourceSequence, observation.frame.source, sceneCut.Baseline(), observation.frame.totalMs);
@@ -15821,7 +15840,7 @@ struct LibplaceboVideoRenderer::Impl
                 observation.frame.offTargetSince==lateRefillSince.load(std::memory_order_acquire))
                 DebugLog::Log("VP late refill reference: source=%llu observed=%llu base_ms=%.3f age_ms=%.3f",
                     sourceSequence, observation.frame.source, sceneCut.Baseline(), observation.frame.totalMs);
-            if (correctionDecision.due && correctionDecision.diagnostic.sceneEventFresh &&
+            if (!historyFrames && correctionDecision.due && correctionDecision.diagnostic.sceneEventFresh &&
                 correctionDecision.blockReason==AlphaCadenceBlockReason::SceneUploadMissed) {
                 const bool drop=correctionDecision.predictedAction==AlphaCadenceAction::Drop;
                 const auto& target=drop ? cutNext : cutCurrent;
@@ -15846,7 +15865,7 @@ struct LibplaceboVideoRenderer::Impl
                     DebugLog::Log("VP scene drop cancelled before retirement: source=%llu",sourceSequence);
                 }
             }
-            if (correctionDecision.action == AlphaCadenceAction::Drop) {
+            if (!historyFrames && correctionDecision.action == AlphaCadenceAction::Drop) {
                 dropTraceGeneration=frameGeneration;
                 dropTraceSource=sourceSequence;
             }
@@ -15854,7 +15873,7 @@ struct LibplaceboVideoRenderer::Impl
                 std::abs(correctionDecision.phaseFrames)<PresentationConfig::SceneCorrectionFrames)
                 DebugLog::Log("VP phase cut: id=%lld source=%llu scene=%llu action=%d phase=%.5f predicted=%.5f"
                     " since_entry_ms=%.3f depth=%zu reserve=%zu drop_ready=%d repeat_ready=%d",
-                    observation.window.id,sourceSequence,sceneResult.eventId,static_cast<int>(correctionDecision.action),
+                    observation.window.id,correctionDecision.diagnostic.sourceSequence,correctionDecision.diagnostic.sceneEventId,static_cast<int>(correctionDecision.action),
                     correctionDecision.phaseFrames,observation.window.projectedFrames,
                     (observation.frame.screen-observation.window.entry)*1000.0/observation.frequency,
                     queueDepthAfterDequeue,desiredQueueDepth,int(dropPrepared),int(repeatPrepared));
@@ -15881,22 +15900,21 @@ struct LibplaceboVideoRenderer::Impl
                     sceneCut.Baseline(), observation.frame.totalMs);
             if (sceneCut.Baseline() != priorBase || correctionDecision.action != AlphaCadenceAction::None ||
                 correctionDecision.verificationCompleted)
-                DebugLog::Log("VP scene correction: source=%llu observed=%llu base_ms=%.3f age_ms=%.3f phase=%.5f action=%d scene=%llu frames_back=%u checked=%d verified=%d",
-                    sourceSequence, observation.frame.source, sceneCut.Baseline(), observation.frame.totalMs,
+                DebugLog::Log("VP scene correction: source=%llu observed=%llu base_ms=%.3f age_ms=%.3f phase=%.5f action=%d scene=%llu frames_back=%u checked=%d verified=%d input=%llu motion_frames=%u",
+                    correctionDecision.diagnostic.sourceSequence, observation.frame.source, sceneCut.Baseline(), observation.frame.totalMs,
                     correctionDecision.phaseFrames, static_cast<int>(correctionDecision.action),
-                    sceneResult.eventId, static_cast<unsigned>(sceneResult.eventFramesBack),
-                    int(correctionDecision.verificationCompleted), int(correctionDecision.lastVerificationSucceeded));
+                    correctionDecision.diagnostic.sceneEventId, historyFrames ? historyFrames : unsigned(sceneResult.eventFramesBack),
+                    int(correctionDecision.verificationCompleted), int(correctionDecision.lastVerificationSucceeded),
+                    sourceSequence, historyFrames);
 #else
 			correctionDecision =
 				cadenceCorrectionPolicy.Evaluate(correctionInput);
 #endif
 			UpdateCadenceDiagnostics(
 				correctionDecision, frameGeneration);
-			if (correctionDecision.action == AlphaCadenceAction::Drop)
-			{
-				return true;
-			}
-		}
+            return correctionDecision.action == AlphaCadenceAction::Drop;
+        };
+        if (!evaluateAfterCapture && evaluateSceneCorrection(0,false)) return true;
 		const bool ambiguityOverlayHoldActive =
 			activePictureAmbiguityHold.IsActive(
 				GetTickCount64(), frameGeneration);
@@ -18411,7 +18429,8 @@ struct LibplaceboVideoRenderer::Impl
         bool heldCaptionCropAdmitted = false;
 		auto configureViewport =
 			[this, &alignmentPicture, &image, &subtitleComposedImage, &relocatedSubtitle, subtitleCompositionSucceeded, &analysisSource, width, height, frameGeneration, sourceSequence,
-             &heldCaptionCropAdmitted, viewportRequestSerial, captureRateHz, nominalSourceRateHz, sceneDetectionEnabled, retainFullRasterAtDarknessBoundary, activePictureIdentity,
+             &heldCaptionCropAdmitted, viewportRequestSerial, captureRateHz, nominalSourceRateHz,
+             sceneDetectionEnabled && !evaluateAfterCapture, retainFullRasterAtDarknessBoundary, activePictureIdentity,
 			 analysisValid = analysisSource.IsValid(),
              &movieInput, sceneVerificationHoldActive, useSceneVerificationGeometry,
              sceneResult, cadenceRepeat, subtitleShiftSourcePixels, queuedAnalysisDomainKey,
@@ -19091,7 +19110,7 @@ releaseDriftBaseRetention =
 			AlphaSourceCrop::KnownFullRasterRetentionInput fullRetentionInput;
 			fullRetentionInput.previous = knownFullRasterRetention;
 			fullRetentionInput.analysisValid = analysisValid &&
-				(sceneDetectionEnabled || automaticSourceCrop) && committedFullStillAvailable;
+				((sceneDetectionEnabled && !evaluateAfterCapture) || automaticSourceCrop) && committedFullStillAvailable;
 			fullRetentionInput.measurementCurrent = latestRawPictureEvidenceSequence == sourceSequence;
 			fullRetentionInput.cadenceRepeat = cadenceRepeat;
 			fullRetentionInput.nearBlackEvaluated = latestActivePictureArNearBlackEvaluated;
@@ -21607,6 +21626,19 @@ releaseDriftBaseRetention =
                 frameGpuTiming.EndRender();
                 return true;
             }
+#if defined(VP_SCENE_CORRECTION)
+            if (evaluateAfterCapture && !cadenceRepeat) {
+                const auto frames=temporalRenderer.MatchedHistoryFrames(sourceSequence);
+                const bool nextReady=frames && temporalPresentations.Find(
+                    {frameGeneration,selected+1,viewportRequestSerial,temporalOutputContract});
+                if (evaluateSceneCorrection(frames,nextReady)) {
+                    // Spend only this output. Current source, geometry and
+                    // caption evidence remain available to the next draw.
+                    frameGpuTiming.EndRender();
+                    return true;
+                }
+            }
+#endif
             selectedPresentationForCommit=*selectedSnapshot;
             if (selectedPresentationForCommit.cropAdmission.optionalFillRetained) {
                 auto& selectedFill=selectedPresentationForCommit;
@@ -24356,7 +24388,11 @@ releaseDriftBaseRetention =
             settledReserve || startupReserve ? record.dequeueQpc : 0,
             screenSourceId, !SwapchainOutputProbe::HasTargetStatistics(statisticsScope),
             matchedCapture ? startupReserve : 0,
-            matchedCapture && !record.temporalActive, timing,
+            matchedCapture && (!record.temporalActive
+#if defined(VP_SCENE_CORRECTION)
+                || temporalRenderer.MatchedHistoryFrames(record.sourceSequence)!=0
+#endif
+                ), timing,
             osdMix ? record.sourceSequence : 0, osdMix ? sourceHz : 0,
             osdMix && outputKind == SourceRepeatKind::NewSource,
             !record.temporalActive && !perRefresh ? observerSourceHz : 0.0});
@@ -29776,6 +29812,8 @@ void LibplaceboVideoRenderer::RenderLoop()
                 repeatToCheck = 0;
                 SceneCutCorrection::Sample latest{};
                 output.displayObserver.TrySample(latest.frame,latest.counts,latest.frequency,&latest.window);
+                if (output.pendingProfileIntent.HasPending() || !m_sceneDetectionEnabled.load())
+                    output.sceneCut.Reset();
                 if (action != output.cadencePendingActionId || !output.sceneCut.RepeatQueued() ||
                     !output.sceneCut.Recheck(latest, PerformanceCounterNow(),
                         m_measuredFrameRate.load(std::memory_order_relaxed),
@@ -31170,7 +31208,14 @@ void LibplaceboVideoRenderer::RenderLoop()
 					m_impl->renderConfiguredScreenActive,
 					m_impl->renderViewportRequestSerial,
 					m_impl->renderViewportRequestNs,
-					m_sceneDetectionEnabled.load(std::memory_order_acquire) && !m_impl->temporalRenderer.Active(),
+                    m_sceneDetectionEnabled.load(std::memory_order_acquire) &&
+                        (!m_impl->temporalRenderer.Active()
+#if defined(VP_SCENE_CORRECTION)
+                        || (!m_embeddedPreview && !m_impl->finishMotionOff &&
+                            m_impl->temporalRenderer.ProgressiveMix() && motionOutputs.size()==1 &&
+                            PresentationConfig::MatchedCaptureRate(captureRateHz,motionDisplayHz))
+#endif
+                        ),
 					m_videoConversionOverride,
 					m_sceneDetectorGeneration.load(std::memory_order_acquire),
 					m_sceneDetectedCount,

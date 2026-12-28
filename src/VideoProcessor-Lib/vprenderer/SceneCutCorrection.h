@@ -30,6 +30,9 @@ public:
         int64_t lateRefillSince=0;
         int expectedMs=0;
         bool settledLate=false;
+        // Zero for direct presentation. Otherwise this is the actual distance
+        // from the incoming source to the selected packet on a single tick.
+        unsigned motionFrames=0, eventFramesBack=0;
     };
     void Reset() { *this = {}; }
     // Only the queue owner can account for a hole in input sequence. Preserve
@@ -71,6 +74,7 @@ public:
         const auto& f = s.frame;
         const bool eligible = pending != AlphaCadenceAction::None && s.frequency > 0 &&
             c.fresh && !c.error && c.cutoff == counts.cutoff &&
+            (!motionFrames || (f.mode==3 && f.progress.tracked && f.progress.paired)) &&
             DisplayEventsUnchanged(counts, c) && counts.dxgiHeld==c.dxgiHeld &&
             (!actedTracked || (f.progress.tracked && f.progress.paired && f.progress.serial==actedSerial)) &&
             f.screen >= lastScreen && f.Recent(now, s.frequency / 2) &&
@@ -132,7 +136,8 @@ public:
         diag.policyGeneration = i.generation;
         diag.detectorGeneration = i.detectorGeneration;
         diag.presentationGeneration = i.presentationGeneration;
-        diag.sourceSequence = i.sourceSequence;
+        const uint64_t selected = i.sourceSequence>ctx.motionFrames ? i.sourceSequence-ctx.motionFrames : 0;
+        diag.sourceSequence = selected;
         diag.lastPresentId = i.lastPresentId;
         diag.queueDepth = i.queueDepth;
         diag.desiredQueueDepth = i.desiredQueueDepth;
@@ -143,14 +148,14 @@ public:
         diag.safeSceneBoundary = i.safeSceneBoundary;
         diag.sceneEventId = i.sceneEventId;
         if (!i.enabled || i.presentationEvidence != AlphaPresentationEvidence::Stable ||
-            !i.generation || !ctx.generation || !ctx.chain || !i.sourceSequence ||
+            !i.generation || !ctx.generation || !ctx.chain || !selected ||
             !i.desiredQueueDepth || !PresentationConfig::MatchedCaptureRate(i.captureRateHz, i.displayRateHz)) {
             Reset();
             return d;
         }
         const bool sameStream = generation == i.generation && queueGeneration == ctx.generation &&
             epoch == i.presentationGeneration && monitor == ctx.monitor && format == ctx.format &&
-            chain == ctx.chain && reserve == i.desiredQueueDepth &&
+            chain == ctx.chain && reserve == i.desiredQueueDepth && motionFrames == ctx.motionFrames &&
             PresentationConfig::MatchedSourceRate(referenceHz, i.displayRateHz) &&
             lastInput && i.sourceSequence == lastInput + 1;
         // ApplyViewportTarget advances both serials, including for a live
@@ -162,6 +167,7 @@ public:
             revision=ctx.revision;
             gapStart=0;
             viewportSource=i.sourceSequence;
+            boundarySource=boundaryEvent=0;
             viewport=ctx.viewport;
             candidate=AlphaCadenceAction::None;
             streak=0;
@@ -177,6 +183,7 @@ public:
             viewport = ctx.viewport;
             chain = ctx.chain;
             reserve = i.desiredQueueDepth;
+            motionFrames = ctx.motionFrames;
             // Baseline delay is in milliseconds. Never spend a previous
             // refresh rate's delay or armed cut in a new mode.
             referenceHz = i.displayRateHz;
@@ -188,8 +195,21 @@ public:
         d.timingStatus = AlphaCadenceTimingStatus::Measuring;
         // A cut is consumable on this source only. Missing evidence never
         // leaves a cut cached for use in some later shot.
-        const bool cut = i.safeSceneBoundary && i.sceneEventId && i.sceneEventId > lastCut;
-        if (cut) lastCut = i.sceneEventId;
+        if (motionFrames) {
+            // The detector sees incoming pixels before they reach the screen.
+            // Its cooldown exceeds the bounded packet history. Keep one event
+            // only, never a frame, and spend it on the exact cut packet.
+            if (i.safeSceneBoundary && i.sceneEventId>lastCut &&
+                ctx.eventFramesBack<=1 && ctx.eventFramesBack<=motionFrames) {
+                boundarySource=i.sourceSequence-ctx.eventFramesBack;
+                boundaryEvent=i.sceneEventId;
+            }
+            diag.sceneEventId=selected==boundarySource ? boundaryEvent : 0;
+            diag.safeSceneBoundary=diag.sceneEventId!=0;
+            if (selected>=boundarySource) boundaryEvent=boundarySource=0;
+        }
+        const bool cut = diag.safeSceneBoundary && diag.sceneEventId>lastCut;
+        if (cut) lastCut = diag.sceneEventId;
         diag.sceneEventFresh = cut;
         const auto& f = s.frame;
         const auto& c = s.counts;
@@ -201,7 +221,8 @@ public:
         }
         if (!c.fresh || c.error || !c.intervals || c.cutoff <= 0 || s.frequency <= 0 ||
             !f.MatchesOutput(ctx.generation, i.presentationGeneration, revision, viewport, chain) ||
-            !f.mode || !f.source || f.source >= i.sourceSequence ||
+            !f.mode || !f.source || f.source >= selected ||
+            (motionFrames && (f.swapEnd<=streamAt || !f.progress.tracked)) ||
             f.screen <= c.cutoff || !f.Recent(ctx.now, s.frequency) || !ValidDelay(f)) {
             streak = 0;
             stableStart = 0;
@@ -297,6 +318,33 @@ public:
         }
         // Learn the resting delay after the OSD warm-up. No absolute
         // millisecond threshold assumes a particular driver or display queue.
+        if (!base && motionFrames) {
+            // Windows already timed the selected packet, including lookahead.
+            // Do not add it again, or use callback/dequeue times belonging to
+            // the newer input. Learn only on a continuous independent flip.
+            if (!monitor || !format || reserve<2 || f.mode!=3 || !f.progress.paired ||
+                ctx.startupActive || !ctx.allowLearning || natural || ctx.now<quietUntil ||
+                f.screen-(std::max)(streamAt,c.cutoff)<2*s.frequency ||
+                !f.Recent(ctx.now,s.frequency/2)) {
+                learn=0;
+                return d;
+            }
+            if (!fresh) return d;
+            // Motion dequeues at target depth, without the extra protected
+            // input used by the direct uploader. A raised plateau must also
+            // prove a full extra queued source and enough presentation lead.
+            const bool normal=i.queueDepth==reserve-1;
+            const bool excess=i.queueDepth==reserve &&
+                i.oldestQueuedAgeMs>=(reserve-1.25)*period &&
+                f.totalMs>=(reserve+motionFrames+1.75)*period &&
+                f.leadMs>=MinimumDropLead(period);
+            if (!normal && !excess) {
+                learn=0;
+                return d;
+            }
+            LearnRestingAge(f,period,s.frequency,excess,ctx.expectedMs);
+            return d;
+        }
         if (!base) {
             // A measured hold can precede startup classification. The raised
             // plateau may itself pass the normal startup band. Recover only
@@ -405,15 +453,7 @@ public:
                     learn = 0;
                     return d;
                 }
-                if (learn && (excess != learningExtra || std::abs(f.totalMs - mean) > 0.20 * period))
-                    learn = 0;
-                if (!learn) {
-                    learningExtra = excess;
-                    learningStart = f.screen;
-                }
-                mean += (f.totalMs - mean) / ++learn;
-                if (learn >= 10 && (!excess || f.screen - learningStart >= 2 * s.frequency))
-                    base = mean - (excess ? period : 0);
+                LearnRestingAge(f,period,s.frequency,excess,0);
             }
             return d;
         }
@@ -554,7 +594,8 @@ public:
             d.blockReason = AlphaCadenceBlockReason::DropPresentationDebtMissing;
             return d;
         }
-        if (direction == AlphaCadenceAction::Repeat && (!ctx.spaceForRepeat || i.queueDepth > reserve)) {
+        if (direction == AlphaCadenceAction::Repeat &&
+            (!ctx.spaceForRepeat || i.queueDepth > reserve || (motionFrames && i.queueDepth==reserve))) {
             d.blockReason = AlphaCadenceBlockReason::RepeatQueueNotBelowDesired;
             return d;
         }
@@ -579,7 +620,7 @@ public:
         actedEpoch = f.epoch;
         actedFrequency = s.frequency;
         actedPeriod = period;
-        actedSource = i.sourceSequence;
+        actedSource = selected;
         actedTracked=f.progress.tracked;
         actedSerial=f.progress.serial;
         quietUntil = ctx.now + 5 * s.frequency;
@@ -587,7 +628,24 @@ public:
         return d;
     }
 private:
+    void LearnRestingAge(const PassiveDisplayStatistics::DisplayDelay& f, double period,
+        int64_t frequency, bool excess, int expectedMs) {
+        if (learn && (excess != learningExtra || std::abs(f.totalMs - mean) > 0.20 * period))
+            learn = 0;
+        if (!learn) {
+            learningExtra = excess;
+            learningStart = f.screen;
+        }
+        mean += (f.totalMs - mean) / ++learn;
+        if (learn >= 10 && (!excess || f.screen - learningStart >= 2 * frequency)) {
+            // A manual preference is an end-to-end total. It can retain an
+            // already matching plateau, never demand more queued video.
+            const bool preferred=expectedMs>0 && std::abs(mean-expectedMs)<=0.5*period;
+            base=mean-(excess && !preferred ? period : 0);
+        }
+    }
     void PauseForEvidence() {
+        boundarySource=boundaryEvent=0;
         preparingEarlyDrop=false;
         gapStart = 0;
         stableStart = 0;
@@ -627,6 +685,8 @@ private:
 
     double referenceHz = 0;
     uint64_t generation = 0, revision = 0, viewport = 0, lastInput = 0, lastCut = 0;
+    unsigned motionFrames=0;
+    uint64_t boundarySource=0, boundaryEvent=0;
     uint64_t viewportSource = 0;
     uint64_t queueGeneration = 0, epoch = 0, format = 0, recoveryFloor = 0;
     uintptr_t monitor = 0;

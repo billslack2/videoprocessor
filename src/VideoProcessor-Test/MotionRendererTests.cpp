@@ -1285,6 +1285,37 @@ TEST_CLASS(MotionRendererTests){public:
         cfg.filmFiSports=false;cfg.deinterlace="off";
         Assert::IsTrue(enabled(24,60) && !enabled(60,60));
     }
+    TEST_METHOD(MatchedMotionCutRetainsIncomingPacketAndRepeatsOnlySelectedOutput) {
+        GpuFixture g;
+        auto& t=g.temporal;
+        constexpr double hz=60000./1001;
+        for (bool film : {true,false}) {
+            MotionConfig::Settings cfg{};
+            cfg.filmFi=cfg.filmFiSports=film;
+            cfg.filmFiSportsFps=60;
+            cfg.smoothMotion="always"; cfg.mixer="linear";
+            for (uint64_t seq=1;seq<=11;++seq) {
+                t.Begin(cfg,hz,hz,false,0,1,seq,seq/hz,false);
+                Assert::IsTrue(t.Capture(g.device->gpu,g.cleanInput,seq));
+                Assert::AreEqual(seq>2 ? 2U : 0U,t.MatchedHistoryFrames(seq));
+                if (seq<=2 || seq==5) continue; // retire output 3, retain input 5
+                Assert::AreEqual(seq-2,t.SelectedPacketSequence());
+                auto params=pl_render_fast_params;
+                Assert::IsTrue(t.Render(g.renderer,g.cleanInput,g.output,params));
+                t.MarkSubmitted();
+                if (seq==7) {
+                    const auto depth=t.HistoryDepth();
+                    t.Begin(cfg,hz,hz,false,0,1,seq,seq/hz,false,false,true);
+                    Assert::IsTrue(t.Capture(g.device->gpu,g.cleanInput,seq));
+                    Assert::AreEqual(depth,t.HistoryDepth());
+                    Assert::AreEqual(uint64_t(5),t.SelectedPacketSequence());
+                    Assert::AreEqual(2U,t.MatchedHistoryFrames(seq));
+                    Assert::IsTrue(t.Render(g.renderer,g.cleanInput,g.output,params));
+                    t.MarkSubmitted();
+                }
+            }
+        }
+    }
     TEST_METHOD(FilmFiNative60MissingProviderAndModeChangeKeepCurrentOriginal) {
         GpuFixture g;
         auto& t=g.temporal;
