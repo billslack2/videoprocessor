@@ -9401,6 +9401,16 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         for (QPushButton* button : { add, remove, up, down })
             connect(button, &QPushButton::pressed, this,
                 markEditSelection);
+        if(sectionPrefix=="vprenderer.motion") {
+            // An operator can switch FilmFI on the default row before the first
+            // live snapshot arrives, without ever touching the list itself.
+            for(auto* button:detail->findChildren<QAbstractButton*>())
+                connect(button,&QAbstractButton::pressed,list,markEditSelection);
+            for(auto* combo:detail->findChildren<QComboBox*>())
+                connect(combo,qOverload<int>(&QComboBox::activated),list,markEditSelection);
+            for(auto* edit:detail->findChildren<QLineEdit*>())
+                connect(edit,&QLineEdit::textEdited,list,markEditSelection);
+        }
     }
 
     splitter->addWidget(createCard(QStringLiteral("Profiles"),

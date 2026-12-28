@@ -9451,7 +9451,11 @@ void testMotionPreviewWithLivePlayback()
         if(!folder.isEmpty())window.grab().save(folder+"/"+title+".png");
     };
     list->setCurrentRow(0);
+    off->click();
     window.setActiveProfileSectionsForTesting({list->item(2)->data(Qt::UserRole).toString()});
+    require(list->currentRow()==0 && off->isChecked() && list->item(2)->data(Qt::UserRole+12).toBool(),
+        "First live snapshot changed the profile while editing FilmFI Off");
+    requireControl<QPushButton>(window,"config.motion.filmfi.on")->click();
     const QString status=QStringLiteral("FilmFI active \u00b7 59.94 fps \u2192 59.94 Hz \u00b7 Native 60 Ultra \u00b7 100% strength");
     window.setMotionPlaybackForTesting(status);
     const std::vector<DisplayOutputMode> epson={{3840,2160,{60000,1001}},{3840,2160,{60,1}},{3840,2160,{50,1}}};
@@ -9459,7 +9463,8 @@ void testMotionPreviewWithLivePlayback()
     require(live && live->text().contains(status) && input->count()==8 && preview->isHidden() &&
         display->text().contains("EPSON PJ"),"Initial live/sample display is incorrect");
     input->setCurrentIndex(1);
-    require(preview->text().contains("59.94 Hz") && preview->text().contains("FilmFI on"),"Missing Epson Auto fallback");
+    require(preview->text().contains("59.94 Hz") && preview->text().contains("FilmFI on"),
+        ("Missing Epson Auto fallback: "+preview->text()).toStdString().c_str());
     auto dbl=epson;dbl.push_back({3840,2160,{48000,1001}});
     modes->setInventory(dbl,{},false,QSize(3840,2160),true,"always");
     require(preview->text().contains("47.952 Hz"),"Display change did not recalculate sample");
