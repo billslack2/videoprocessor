@@ -28,19 +28,48 @@ inline void Configure(pl_cache_params& params)
 // Copy at initialization, outside worker lifetimes. Concurrent readers never
 // touch the primary cache or wait for another device to finish compilation.
 class StartupObjects {
-    std::unordered_map<uint64_t,std::vector<unsigned char>> copies;
-    mutable std::atomic<unsigned> reuses{0};
+    struct Copy {
+        std::vector<unsigned char> bytes;
+        bool bundled;
+    };
+    std::unordered_map<uint64_t,Copy> copies;
+    mutable std::atomic<unsigned> reuses{0}, programHits{0};
     bool full=false;
 public:
     // Only after destruction or reset of the attached cache and its users.
-    void Clear() { copies.clear(); full=false; reuses.store(0,std::memory_order_relaxed); }
+    void Clear() {
+        copies.clear();
+        full=false;
+        reuses.store(0,std::memory_order_relaxed);
+        programHits.store(0,std::memory_order_relaxed);
+    }
+    // Install the shipped programs first, before Include copies local objects.
+    // The primary cache wins before its get callback, so remove only matching
+    // keys. A first request (or concurrent checkout) now sees the shipped bytes.
+    // Other keys, including LUTs and machine-specific variants, remain local.
+    bool InstallPrograms(pl_cache primary, pl_cache programs) {
+        if (!primary || !programs || !copies.empty()) return false;
+        Include(programs);
+        if (full || copies.empty() || copies.size()!=size_t(pl_cache_objects(programs))) {
+            Clear();
+            return false;
+        }
+        for (auto& entry : copies) {
+            entry.second.bundled=true;
+            pl_cache_obj erase{};
+            erase.key=entry.first;
+            pl_cache_set(primary,&erase); // API 388: zero size deletes the key.
+        }
+        return true;
+    }
+    unsigned ProgramHits() const { return programHits.load(std::memory_order_relaxed); }
     void Include(pl_cache cache) {
         pl_cache_iterate(cache,[](void* context,pl_cache_obj obj) {
             auto& self=*static_cast<StartupObjects*>(context);
             if (self.full || !obj.size || self.copies.count(obj.key)) return;
             const auto* bytes=static_cast<const unsigned char*>(obj.data);
             try {
-                self.copies.emplace(obj.key,std::vector<unsigned char>(bytes,bytes+obj.size));
+                self.copies.emplace(obj.key,Copy{{bytes,bytes+obj.size},false});
             } catch (...) {
                 // Backing store is optional. Never throw through the C ABI.
                 self.full=true;
@@ -52,7 +81,8 @@ public:
     pl_cache_obj Lookup(uint64_t key) const {
         const auto it=copies.find(key);
         if (it==copies.end()) return {};
-        const auto& data=it->second;
+        const auto& data=it->second.bytes;
+        if (it->second.bundled) programHits.fetch_add(1,std::memory_order_relaxed);
         // API 388 allows externally owned storage with null free. D3D11
         // reads the bytes, and LUT resize allocates its own storage for
         // externally owned objects. The vectors outlive the attached cache.

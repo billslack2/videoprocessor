@@ -101,7 +101,10 @@ private:
         // Records an actual successful output of this complete packet. It is
         // not a processed texture or a claim about libplacebo's internal cache.
         OutputContract completeOutput;
-        bool completeComposition=false,filmFiProtected=false;
+        bool completeComposition=false;
+        // This packet owns the original raster while subtitle shaders prepare.
+        // The scheduler and presentation ledger still follow the requested policy.
+        bool rawSubtitleFallback=false;
         // Each replacement keeps the identities of the entire processed
         // span, even after the earlier packets donate their texture storage.
         struct SportsRequest {
@@ -217,7 +220,8 @@ private:
         if(gpu)pl_tex_destroy(gpu,&compositionSurface);
         pl_dispatch_destroy(&sportsBlend);
         sportsOrigin=0;
-        nativeMode=false;initialized=false;lastSequence=0;lastSubtitleSequence=0;lastSourceDiscontinuity=false;outputs.clear();
+        nativeMode=false;initialized=false;pendingComposition=false;
+        lastSequence=0;lastSubtitleSequence=0;lastSourceDiscontinuity=false;outputs.clear();
     }
 public:
     std::vector<double> outputs;
@@ -227,6 +231,7 @@ public:
     uint64_t lastSubtitleSequence=0;
     size_t HistoryDepth() const { return history.size(); }
     bool CompositionEnabled() const { return composition; }
+    bool RawSubtitleFallback() const { return composition && ProgressiveMix() && pendingComposition; }
     bool HdrStatusSnapshot(RendererHdrStatus& result) const {
         result=lastHdrStatus;return lastHdrStatusAvailable;
     }
@@ -310,12 +315,14 @@ public:
     }
     const char* CueBoundaryDecisionName() const { return cueBoundaryDecision; }
     // A packet's evidence is immutable once recorded. The caller must annotate
-    // only after a successful NEW or explicitly revised complete capture.
+    // only after a NEW original packet or a NEW/revised complete capture.
+    // A raw packet can carry exact scan results, never a reconstructed layer.
     bool AnnotateCueMixEvidence(uint64_t sequence,const CueMixEvidence& evidence) {
         if(!cueBoundaryEnabled||!mixing||!composition||interlaced||history.empty())return false;
         auto& packet=*history.back();
         if(packet.sequence!=sequence||packet.sequence!=lastSequence||packet.pts!=currentPts||
-            !packet.completeComposition||!packet.signature||packet.cueMixEvidenceAnnotated)return false;
+            (!packet.completeComposition&&!packet.rawSubtitleFallback)||
+            !packet.signature||packet.cueMixEvidenceAnnotated)return false;
         using Status=CueMixEvidence::Status;
         if(evidence.status!=Status::Unknown && evidence.status!=Status::ConfirmedAbsent &&
             evidence.status!=Status::Present && evidence.status!=Status::MixClear &&
@@ -435,37 +442,54 @@ public:
         const double unit = sourceDuration / (interlaced && settings.cadence == "field" ? 2.0 : 1.0);
         return mixing && unit > 0.0 ? displayDuration / unit : 1.0;
     }
-    // NLS runs on each source BEFORE output mixing on the current pipeline.
-    // Only metadata is copied; no history texture crosses the worker boundary.
-    pl_frame NlsPreparationInput(const pl_frame& source, pl_render_params& params) const {
-        pl_frame input = source;
-        if (composition && Active()) {
-            if (history.empty()) return {};
-            const Stored* packet = history.back().get();
-            if (nativeMode) {
-                bool available = false;
-                // The newest lookahead packet need not have been prepared yet.
-                for (auto candidate = history.rbegin(); candidate != history.rend() && !available; ++candidate) {
-                    for (const auto& field : (*candidate)->prepared) if (field.valid) {
-                        input = field.frame; available = true; break;
-                    }
-                }
-                if (!available) return {};
-            } else input = packet->frame;
-            input.crop = source.crop; input.rotation = source.rotation;
-            input.overlays = nullptr; input.num_overlays = 0;
-            params.deinterlace_params = nullptr;
-            params.deband_params = nullptr;
-        } else if (Active()) {
+    pl_frame SubtitlePreparationInput(pl_frame input, pl_render_params& params) const {
+        if (Active()) {
             params.deinterlace_params = interlaced ? &deinterlace : nullptr;
             if (interlaced) input.field = input.first_field = topFirst ? PL_FIELD_TOP : PL_FIELD_BOTTOM;
         }
+        params.frame_mixer = nullptr;
+        return input;
+    }
+private:
+    // At either edge of a preparation interval the newest packet can have
+    // a different source layout from the one due for presentation.
+    const Stored* PreparationPacket() const {
+        const auto selected=SelectedPacketSequence();
+        for(const auto& packet:history)if(packet->sequence==selected)return packet.get();
+        return history.empty()?nullptr:history.back().get();
+    }
+public:
+    // NLS runs on each source BEFORE output mixing on the current pipeline.
+    // Only metadata is copied; no history texture crosses the worker boundary.
+    pl_frame NlsPreparationInput(const pl_frame& source, pl_render_params& params) const {
+        if (!composition || !Active()) return SubtitlePreparationInput(source,params);
+        const Stored* packet = PreparationPacket();
+        if (!packet) return {};
+        pl_frame input = packet->frame;
+        if (nativeMode) {
+            bool available = false;
+            // The newest lookahead packet need not have been prepared yet.
+            for (auto candidate = history.rbegin(); candidate != history.rend() && !available; ++candidate) {
+                for (const auto& field : (*candidate)->prepared) if (field.valid) {
+                    input = field.frame; available = true; break;
+                }
+            }
+            if (!available) return {};
+        }
+        input.crop = source.crop; input.rotation = source.rotation;
+        input.overlays = nullptr; input.num_overlays = 0;
+        params.deinterlace_params = nullptr;
+        if (!packet->rawSubtitleFallback) params.deband_params = nullptr;
         params.frame_mixer = nullptr; // Mixing consumes already-processed frames.
         return input;
     }
-    bool PreparesComposedSources() const { return composition && Active(); }
+    bool PreparesComposedSources() const {
+        if(!composition || !Active())return false;
+        const auto* packet=PreparationPacket();
+        return packet ? !packet->rawSubtitleFallback : !pendingComposition;
+    }
     const pl_filter_config* CompleteSubtitlePreparationMixer() const {
-        // Preparation is requested before the composition policy is active.
+        // FilmFI always processes sources individually, including during preparation.
         return mixing && !interlaced && !FilmFiActive() ? mixer : nullptr;
     }
     double ScheduledOutputRateHz() const {
@@ -478,7 +502,6 @@ public:
         bool sourceSubtitleComposition=false,bool cadenceRepeat=false,
         EOTF eotf=EOTF::UNKNOWN,ColorSpace color=ColorSpace::UNKNOWN,
         bool subtitlePreparationPending=false,double filmFiPaceHz=0.) {
-        pendingComposition=subtitlePreparationPending;
         // Strength is applied at synthesis and checked on presentation.
         // It cannot invalidate existing source pixels or restart the clock.
         settings.filmFiStrength=requested.filmFiStrength;
@@ -525,6 +548,8 @@ public:
             if(forwardGap)ResetHistoryAfterSourceGap();
             else Clear();
         }
+        // A cadence repeat above keeps its first immutable packet and kind.
+        pendingComposition=subtitlePreparationPending;
         inputEotf=eotf;inputColor=color;
         settings=requested;generation=epoch;interlaced=newInterlaced;mixing=newMix;composition=sourceSubtitleComposition;
         topFirst=newTopFirst;measuredDisplayHz=displayHz;
@@ -585,7 +610,7 @@ public:
             mixing?"Smooth motion: "+requested.mixer:"Smooth motion: bypassed")+
             (interlaced?"; deinterlacing: "+requested.algorithm+(topFirst?" TFF":" BFF"):"; progressive")+
             "; buffer "+std::to_string(delay)+" frame(s)"+
-            (composition?"; subtitles synchronized":"");
+            (RawSubtitleFallback()?"; subtitles using original pixels":composition?"; subtitles synchronized":"");
         previousPts=pts;lastSequence=sequence;lastSourceDiscontinuity=discontinuity;
     }
     bool Capture(pl_gpu device,const pl_frame& source,uint64_t sequence,pl_tex subtitleLayer=nullptr,pl_rect2d layerBounds={},bool* capturedNew=nullptr) {
@@ -615,8 +640,8 @@ public:
         stored->completeComposition=false;stored->completeOutput.valid=false;
         for(auto& field:stored->prepared)field.valid=false;
         for(auto& field:stored->processed)field.valid=false;
-        if(FilmFiActive())stored->presentation={};
-        stored->filmFiProtected=pendingComposition;
+        if(FilmFiActive() || pendingComposition || stored->rawSubtitleFallback)stored->presentation={};
+        stored->rawSubtitleFallback=pendingComposition;
         stored->sports={};
         stored->subtitleBounds={};
         stored->frame=source;stored->frame.overlays=nullptr;stored->frame.num_overlays=0;
@@ -682,7 +707,7 @@ public:
     bool CaptureComposition(pl_gpu device,const pl_frame& cleanRgbFullRaster,
         pl_tex subtitleRgbaFullRaster,uint64_t sequence,pl_rect2d layerBounds={},bool* capturedNew=nullptr) {
         if(capturedNew)*capturedNew=false;
-        if(!composition||NativeCompositionRequired())return false;
+        if(!composition||NativeCompositionRequired()||RawSubtitleFallback())return false;
         if(nativeMode){Clear();nativeMode=false;}
         const bool normalized=cleanRgbFullRaster.num_planes==1 &&
             cleanRgbFullRaster.planes[0].texture &&
@@ -991,6 +1016,21 @@ public:
                 selected.push_back(nearest);
             }
         }
+        if(composition && !interlaced) {
+            // A wide mixer must not reach across a raw/RGB boundary. Until
+            // both original packets have exact clear evidence, use only the
+            // scheduled floor, including when the filter omits that floor.
+            const auto sequence=SelectedPacketSequence();
+            size_t floor=0;
+            while(floor<history.size() && history[floor]->sequence!=sequence)++floor;
+            if(floor==history.size())return {};
+            const auto& a=*history[floor];
+            for(const auto& entry:selected) {
+                const auto& b=*history[entry.index];
+                if(a.rawSubtitleFallback!=b.rawSubtitleFallback ||
+                    (a.rawSubtitleFallback && !ClearCuePair(a,b)))return {{floor,0,0.0}};
+            }
+        }
         return selected;
     }
     bool PreflightCompositionOutput() {
@@ -1145,7 +1185,7 @@ public:
         pl_frame_clear(gpu,&destination,black);
         processing.frame_mixer=nullptr;
         processing.deinterlace_params=interlaced&&!nativeMode?&algorithm:nullptr;
-        if(composition)processing.deband_params=nullptr; // Already done during normalization.
+        if(composition && !packet.rawSubtitleFallback)processing.deband_params=nullptr; // Already normalized.
         processing.dither_params=nullptr;processing.error_diffusion=nullptr;
         processing.blend_params=nullptr;
         const uint64_t priorTraceSource=trace?trace->currentSource:0;
@@ -1417,26 +1457,30 @@ public:
         lastHdrStatusAvailable=true;
         return true;
     }
+    static bool ClearCuePair(const Stored& a,const Stored& b) {
+        using Status=CueMixEvidence::Status;
+        return !a.hasSubtitle && !b.hasSubtitle && !a.subtitle && !b.subtitle &&
+            (a.cueMixEvidence.status==Status::ConfirmedAbsent||a.cueMixEvidence.status==Status::MixClear) &&
+            CompareCueMixEvidence(a.cueMixEvidence,b.cueMixEvidence)==CueMixRelation::Compatible;
+    }
     enum class FilmFiGuard { Clear, Continuity, Geometry, Protected };
     FilmFiGuard CheckFilmFiPair(size_t index,const pl_frame& source) const {
         if(index+1>=history.size())return FilmFiGuard::Continuity;
         const auto& a=*history[index];const auto& b=*history[index+1];
-        if(a.filmFiProtected||b.filmFiProtected)return FilmFiGuard::Protected;
+        // Same-geometry raw and normalized packets are still different
+        // processing contracts. Never interpolate across that boundary.
+        if(a.rawSubtitleFallback!=b.rawSubtitleFallback)return FilmFiGuard::Protected;
         if(b.sequence!=a.sequence+1||std::abs((b.pts-a.pts)/sourceDuration-1.0)>.02)
             return FilmFiGuard::Continuity;
         if(a.presentation.valid!=b.presentation.valid||
            a.presentation.outputContract!=b.presentation.outputContract||
            !SameRect(a.presentation.sourceCrop,b.presentation.sourceCrop)||
            !CompatiblePresentation(a,b,source.crop))return FilmFiGuard::Geometry;
-        if(!composition)return FilmFiGuard::Clear;
-        using Status=CueMixEvidence::Status;
-        // A reconstructed layer is already in this RGB surface. Until a
-        // separate protected layer exists, never warp known text or infer
-        // permission from a late/missing cue decision.
-        const bool clear=a.completeComposition && b.completeComposition &&
-            !a.hasSubtitle && !b.hasSubtitle &&
-            (a.cueMixEvidence.status==Status::ConfirmedAbsent||a.cueMixEvidence.status==Status::MixClear) &&
-            CompareCueMixEvidence(a.cueMixEvidence,b.cueMixEvidence)==CueMixRelation::Compatible;
+        if(!composition && !a.rawSubtitleFallback)return FilmFiGuard::Clear;
+        // Permit original pictures only with the same exact clear evidence
+        // as complete RGB packets. Unknown, native and composed text stay sharp.
+        const bool clear=(a.rawSubtitleFallback || (a.completeComposition && b.completeComposition)) &&
+            ClearCuePair(a,b);
         return clear?FilmFiGuard::Clear:FilmFiGuard::Protected;
     }
     bool FilmFiPair(size_t index,const pl_frame& source) const {

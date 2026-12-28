@@ -68,6 +68,7 @@
 #include <vprenderer/VpGeometryWarmup.h>
 #include <vprenderer/FilmFiCadence.h>
 #include <vprenderer/VpShaderCache.h>
+#include <vprenderer/VpPrecompiledPrograms.h>
 #include "DxgiFlipQueue.h"
 #include <vprenderer/LibplaceboDisplayLut.h>
 #include <vprenderer/LibplaceboCalibrationLutPolicy.h>
@@ -147,7 +148,7 @@
 #include <dxgi1_6.h>
 #include <nvapi.h>
 #include <wincodec.h>
-#include <bcrypt.h>
+#include <vprenderer/VpSha256.h>
 
 #include <algorithm>
 #include <array>
@@ -434,50 +435,7 @@ namespace
 		return stem;
 	}
 
-	std::string Sha256Hex(const void* data, size_t size)
-	{
-		BCRYPT_ALG_HANDLE algorithm = nullptr;
-		BCRYPT_HASH_HANDLE hash = nullptr;
-		DWORD objectBytes = 0;
-		DWORD hashBytes = 0;
-		DWORD resultBytes = 0;
-		std::vector<uint8_t> object;
-		std::vector<uint8_t> digest;
-		NTSTATUS status = BCryptOpenAlgorithmProvider(&algorithm,
-			BCRYPT_SHA256_ALGORITHM, nullptr, 0);
-		if (status >= 0) status = BCryptGetProperty(algorithm,
-			BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&objectBytes),
-			sizeof(objectBytes), &resultBytes, 0);
-		if (status >= 0) status = BCryptGetProperty(algorithm,
-			BCRYPT_HASH_LENGTH, reinterpret_cast<PUCHAR>(&hashBytes),
-			sizeof(hashBytes), &resultBytes, 0);
-		if (status >= 0)
-		{
-			object.resize(objectBytes);
-			digest.resize(hashBytes);
-			status = BCryptCreateHash(algorithm, &hash, object.data(),
-				static_cast<ULONG>(object.size()), nullptr, 0, 0);
-		}
-		const uint8_t* bytes = static_cast<const uint8_t*>(data);
-		while (status >= 0 && size > 0)
-		{
-			const ULONG chunk = static_cast<ULONG>(std::min<size_t>(
-				size, std::numeric_limits<ULONG>::max()));
-			status = BCryptHashData(hash, const_cast<PUCHAR>(bytes), chunk, 0);
-			bytes += chunk;
-			size -= chunk;
-		}
-		if (status >= 0) status = BCryptFinishHash(hash, digest.data(),
-			static_cast<ULONG>(digest.size()), 0);
-		if (hash) BCryptDestroyHash(hash);
-		if (algorithm) BCryptCloseAlgorithmProvider(algorithm, 0);
-		if (status < 0) return {};
-		std::ostringstream result;
-		result << std::hex << std::setfill('0');
-		for (const uint8_t byte : digest)
-			result << std::setw(2) << static_cast<unsigned int>(byte);
-		return result.str();
-	}
+	using VpDigest::Sha256Hex;
 
 	bool WriteR10Png16(const std::wstring& filename,
 		const std::vector<uint32_t>& pixels, unsigned int width,
@@ -7000,8 +6958,8 @@ struct LibplaceboVideoRenderer::Impl
 			pl_d3d11_destroy(&d3d11);
 			pl_cache_destroy(&cache);
             if (startupObjects.Size()) {
-                DebugLog::Log("VP startup cache retired: objects=%zu recovered=%u",
-                    startupObjects.Size(),startupObjects.Reuses());
+                DebugLog::Log("VP startup cache retired: objects=%zu recovered=%u bundle_lookups=%u",
+                    startupObjects.Size(),startupObjects.Reuses(),startupObjects.ProgramHits());
                 startupObjects.Clear();
             }
 			pl_log_destroy(&log);
@@ -10298,6 +10256,11 @@ struct LibplaceboVideoRenderer::Impl
 		if (shaderCacheEnabled)
 		{
 			LoadShaderCache();
+            const auto bundleStart = SteadyClock::now();
+            const char* bundle = VpProgramBundle::Install(cache, startupObjects, Sha256Hex);
+            DebugLog::Log("VP precompiled shaders: version=%s status=%s programs=%zu feature_level=0x%x load_ms=%.3f",
+                VpProgramBundle::Version, bundle, startupObjects.Size(),
+                unsigned(d3d11->device->GetFeatureLevel()), VpGeometryWarmup::Ms(bundleStart));
 			pl_gpu_set_cache(d3d11->gpu, cache);
 			DebugLog::Log(
 				"libplacebo GPU shader cache enabled: memory limit=%zu MiB object limit=%zu MiB path=%s",
@@ -10525,8 +10488,9 @@ struct LibplaceboVideoRenderer::Impl
         if (shaderCacheEnabled) {
             const auto start=SteadyClock::now();
             startupObjects.Include(cache);
-            DebugLog::Log("VP startup cache snapshot: objects=%zu primary=%d recovered=%u elapsed_ms=%.3f",
-                startupObjects.Size(),pl_cache_objects(cache),startupObjects.Reuses(),VpGeometryWarmup::Ms(start));
+            DebugLog::Log("VP startup cache snapshot: objects=%zu primary=%d recovered=%u elapsed_ms=%.3f bundle_lookups=%u",
+                startupObjects.Size(),pl_cache_objects(cache),startupObjects.Reuses(),VpGeometryWarmup::Ms(start),
+                startupObjects.ProgramHits());
         }
 
 		DebugLog::Log(
@@ -11703,9 +11667,12 @@ struct LibplaceboVideoRenderer::Impl
             motion.deinterlace != "off" && motion.algorithm != "weave" &&
             knownOrder && (inputInterlaced || motion.deinterlace == "force");
         const bool mixing = TemporalRenderer::WillMix(motion, sourceHz, displayHz, inputInterlaced, inputOrder);
+        // The same saved settings can select a different presentation graph
+        // at the FilmFI rate boundary, even when both routes are mixing.
+        const bool film = TemporalRenderer::WillFilmFi(motion, sourceHz, displayHz, inputInterlaced, inputOrder);
         subtitlePipelinePreparationKey = std::to_string(generation) + "|" +
             std::to_string(sourceFormat) + "|" + std::to_string(deinterlacing) + "|" +
-            std::to_string(mixing) + "|" + std::to_string(inputOrder) + "|" +
+            std::to_string(mixing) + "|" + std::to_string(film) + "|" + std::to_string(inputOrder) + "|" +
             EffectiveSettingsFingerprint(activeSettings, false, false);
         auto state = subtitlePipelinePreparation.Get(subtitlePipelinePreparationKey);
         if (!previouslyRequested && state == NlsPipelinePreparation::Status::Failed) {
@@ -11717,7 +11684,12 @@ struct LibplaceboVideoRenderer::Impl
             std::memory_order_release);
         subtitlePipelinePreparationPending.store(state == NlsPipelinePreparation::Status::Missing ||
             state == NlsPipelinePreparation::Status::Pending, std::memory_order_release);
-        return subtitlePreparationFallback ? SubtitlePreviewMode::None : requested;
+        // Progressive mixing can retain an original packet with its own
+        // exact cue evidence. Keep the requested mode in the capture epoch,
+        // presentation ledger and output contract. Changing those at worker
+        // completion would discard the queued movie and restart FilmFI.
+        const bool packetFallback=mixing && !inputInterlaced && !deinterlacing;
+        return subtitlePreparationFallback && !packetFallback ? SubtitlePreviewMode::None : requested;
     }
 
     void PrepareSubtitlePipeline(const pl_frame& source, const pl_frame& target) {
@@ -11728,7 +11700,7 @@ struct LibplaceboVideoRenderer::Impl
             auto params = renderParams;
             // Preparation occurs while the batch still uses the raw-source
             // contract. This describes the actual field/deinterlace settings.
-            const auto input = temporalRenderer.NlsPreparationInput(source, params);
+            const auto input = temporalRenderer.SubtitlePreparationInput(source, params);
             params.frame_mixer = temporalRenderer.CompleteSubtitlePreparationMixer();
             auto request = std::make_shared<SubtitlePipelinePreparationRequest>(input, params,
                 temporalRenderer.Active(), activeSettings.subtitleGeneratedGray,
@@ -14943,15 +14915,20 @@ struct LibplaceboVideoRenderer::Impl
 			sourceSubtitleMode;
 		const bool subtitleBoxTest =
 			subtitlePreviewMode == SubtitlePreviewMode::GreenBox;
-		const bool subtitleCutPasteTest =
+        // Continue bounded cue measurement even when the GPU hook is not
+        // ready. Only a new packet can take up a newly prepared shader.
+        const bool rawSubtitleFallback = temporalRenderer.RawSubtitleFallback();
+		// Begin can bypass motion if timestamps become unavailable after
+        // mode selection. Never run a pending hook inline in that case.
+		const bool subtitleCutPasteTest = !subtitlePreparationFallback && !rawSubtitleFallback && (
 			subtitlePreviewMode == SubtitlePreviewMode::BlackBackground ||
-			subtitlePreviewMode == SubtitlePreviewMode::GeneratedGrayBackground;
+			subtitlePreviewMode == SubtitlePreviewMode::GeneratedGrayBackground);
 		const int subtitleCutPasteBackground =
 			subtitlePreviewMode == SubtitlePreviewMode::BlackBackground ? 3 :
 			subtitlePreviewMode == SubtitlePreviewMode::GeneratedGrayBackground ? 5 :
 			activeSettings.subtitleCutPasteBackground;
 		const bool subtitlePreviewEnabled =
-			subtitleBoxTest || subtitleCutPasteTest;
+			subtitleBoxTest || subtitleCutPasteTest || rawSubtitleFallback;
         const bool coldCaptionArAnalysis = AlphaSourceCrop::ScopeCaptionArAnalysisEligible(
             automaticSourceCrop, configuredScreenActive, nlsRequested,
             fixedCropAspectConfigured, nearBlackPresentationEpisode.mode, scopeSubtitleFit);
@@ -16728,7 +16705,9 @@ struct LibplaceboVideoRenderer::Impl
             return false;
         };
         if(temporalRenderer.Active() && !temporalSubtitleComposition) {
-            if(!temporalRenderer.Capture(d3d11->gpu,image,sourceSequence))temporalRenderer.Bypass(temporalRenderer.status);
+            if(!temporalRenderer.Capture(d3d11->gpu,image,sourceSequence,nullptr,{},
+                rawSubtitleFallback ? &capturedSubtitlePacketNew : nullptr))
+                temporalRenderer.Bypass(temporalRenderer.status);
             // Ingest source geometry even when this cadence produces no output.
         }
         // Keep one outward display margin for the combined subtitle bounds.
@@ -17888,7 +17867,7 @@ struct LibplaceboVideoRenderer::Impl
             // Only an actual new/revised packet can seal the new conclusion.
             subtitleSourcePreparation.completeForRepeat=currentSubtitleComplete &&
                 (!temporalSubtitleComposition || capturedSubtitlePacketNew);
-            if(completeSubtitleComposition && capturedSubtitlePacketNew) {
+            if((completeSubtitleComposition || rawSubtitleFallback) && capturedSubtitlePacketNew) {
                 const auto evidenceStart=SteadyClock::now();
                 const auto evidence=TemporalCueEvidence::Build<TemporalRenderer::CueMixEvidence>(
                     currentSubtitlePreview,subtitleBoxResult,relocatedSubtitle,sourcePreparationContext,
@@ -21791,7 +21770,7 @@ releaseDriftBaseRetention =
             }
         };
         applyAutoPictureAlignment();
-        if(temporalSubtitleComposition) {
+        if(temporalSubtitleComposition || rawSubtitleFallback) {
             const auto selected=temporalRenderer.SelectedPacketSequence();
             const auto& packet=subtitlePresentationPackets[selected%subtitlePresentationPackets.size()];
             // Selected output uses its own delayed cue geometry.
@@ -30897,6 +30876,15 @@ void LibplaceboVideoRenderer::RenderLoop()
                 const bool useRepeatCadence = m_impl->UseMatchedRefresh(state);
                 const double sourcePts=m_impl->displaySourceClock.Select(useRepeatCadence,
                     rawSourcePts,sourceSequence,captureRateHz,frameGeneration,frame.IsSourceDiscontinuity());
+                // A cancelled motion-off tail must prepare the direct graph
+                // and keep cold composition off this capture's draw path.
+                const bool finishLinear=m_impl->finishMotionOff && !cadenceRepeat &&
+                    !frame.IsSourceDiscontinuity() && state && state->displayMode &&
+                    !state->displayMode->IsInterlaced() && sourceSequence>3 &&
+                    SmoothMotionStartup::Rates(captureRateHz,motionDisplayHz) &&
+                    m_impl->temporalRenderer.SelectedPacketSequence()==sourceSequence-3;
+                if (m_impl->finishMotionOff && !finishLinear)
+                    m_impl->activeSettings.motion=m_impl->deferredMotionOff;
                 const auto sourceSubtitleMode=m_impl->SelectPreparedSubtitleMode(
                     m_impl->CurrentSubtitlePreviewMode(), frameGeneration,
                     activePictureIdentity.sourceFormatGeneration,captureRateHz,motionDisplayHz,
@@ -30906,13 +30894,6 @@ void LibplaceboVideoRenderer::RenderLoop()
                     sourceSubtitleMode==SubtitlePreviewMode::GeneratedGrayBackground;
                 const uint64_t temporalCaptureEpoch=frameGeneration*1315423911ULL+
                     static_cast<uint64_t>(sourceSubtitleMode)+1ULL;
-                const bool finishLinear=m_impl->finishMotionOff && !cadenceRepeat &&
-                    !frame.IsSourceDiscontinuity() && state && state->displayMode &&
-                    !state->displayMode->IsInterlaced() && sourceSequence>3 &&
-                    SmoothMotionStartup::Rates(captureRateHz,motionDisplayHz) &&
-                    m_impl->temporalRenderer.SelectedPacketSequence()==sourceSequence-3;
-                if (m_impl->finishMotionOff && !finishLinear)
-                    m_impl->activeSettings.motion=m_impl->deferredMotionOff;
                 const auto inputEotf=state ? state->eotf : EOTF::UNKNOWN;
                 const auto inputColor=state ? state->colorspace : ColorSpace::UNKNOWN;
                 const auto priorEotf=m_impl->temporalRenderer.InputEotf();

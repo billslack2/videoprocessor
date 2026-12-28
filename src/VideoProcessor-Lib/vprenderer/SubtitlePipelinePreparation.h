@@ -120,8 +120,8 @@ struct SubtitlePipelinePreparationRequest {
         if (fields) source.value.prev = source.value.next = &neighbor;
 
         // Normalization, full composition, cleanup, and independent-alpha
-        // layers are distinct graphs. Warm blur on/off for both selectable
-        // backgrounds; geometry and styling remain dynamic shader uniforms.
+        // layers are distinct graphs. Only generated gray (5) can enable
+        // the Gaussian passes. Geometry and styling remain dynamic uniforms.
         for (int field = 0; field < (fields ? 2 : 1); ++field) {
             if (field) source.value.field = pl_field_other(source.value.field);
             pl_deinterlace_params deinterlace = options->params.deinterlace_params ?
@@ -133,6 +133,7 @@ struct SubtitlePipelinePreparationRequest {
                 if (!RenderSubtitleFullRaster(owned.renderer, gpu, source.value, nullptr,
                     &owned.surface, composed, temporal, false, false, deinterlacePtr, processingPtr)) return false;
                 for (int background : {3, 5}) for (bool blur : {false, true}) {
+                    if (background != 5 && blur) continue;
                     auto generated = style;
                     generated.blurPixels = blur ? (std::max)(1.0f, style.blurPixels) : 0.0f;
                     for (auto phase : {SubtitleCompositionPhase::All, SubtitleCompositionPhase::CleanupOnly}) {
@@ -143,6 +144,9 @@ struct SubtitlePipelinePreparationRequest {
                                 deinterlacePtr, processingPtr)) return false;
                         pl_gpu_finish(gpu);
                     }
+                    // Layer-only inputs strip both field parity and temporal
+                    // neighbors. Repeating them for every algorithm adds no keys.
+                    if (field || algorithm) continue;
                     auto glyphs = source.value;
                     glyphs.field = glyphs.first_field = PL_FIELD_NONE;
                     glyphs.prev = glyphs.next = nullptr;

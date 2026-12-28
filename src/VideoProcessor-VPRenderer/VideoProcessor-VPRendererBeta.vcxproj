@@ -119,6 +119,12 @@
     </ClCompile>
   </ItemDefinitionGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Target Name="StageShaderPrograms" AfterTargets="Build" Condition="'$(VPSceneCorrection)' != 'true'">
+    <ItemGroup>
+      <ShaderBundle Include="$(SolutionDir)shaders\precompiled\api388-v1\Programs.bin;$(SolutionDir)shaders\precompiled\api388-v1\Programs.json" />
+    </ItemGroup>
+    <Copy SourceFiles="@(ShaderBundle)" DestinationFolder="$(OutDir)precompiled\api388-v1\" SkipUnchangedFiles="true" />
+  </Target>
   <Target Name="BuildSceneCorrectionVariant" AfterTargets="Build"
           Condition="'$(VPSceneCorrection)' != 'true' and '$(DesignTimeBuild)' != 'true'">
     <MSBuild Projects="$(MSBuildProjectFullPath)" Targets="Build"

@@ -1,0 +1,29 @@
+{
+  "bundle": "api388-v1",
+  "programs": 832,
+  "bytes": 13040608,
+  "sha256": "67582d4a9721e763404b2ea42c3438b1ecb031d3b14b98e034ce423b8a8c9ec7",
+  "runtime": {
+    "libplacebo-388.dll": "582fd35b5934680b0713c98b84b68a4f982f3320251ea59768a7fc6a20bc80ec",
+    "libshaderc_shared.dll": "0a2146b2a200e32b28333a67b6a0bc652060b8c2032745b5ee287cbdefa19348",
+    "libspirv-cross-c-shared.dll": "8855b4db816f817d4cd084fa3d332a0e357d6b738938e7aad7e93de61e8df52d"
+  },
+  "core": [
+    "25d1449b716f8faf",
+    "2c568ab90b610bdc",
+    "2d116e70ef24c66c",
+    "544858603842a038",
+    "6139c08b3e83a16b",
+    "63cd18b825559d9c",
+    "65a4dedaf1597660",
+    "912162adec9f6d3f",
+    "9b1b3b52c98f4ab7",
+    "b71f78d388b4994d",
+    "ba5fbdf674c0cff5",
+    "c7be5a241b07adf4",
+    "d59190ecc1b1efff",
+    "e550fbaf6af9c16c",
+    "f73fb6bd40fad884",
+    "fbe0ef09b3711393"
+  ]
+}
