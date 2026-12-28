@@ -434,8 +434,14 @@ namespace VideoProcessorTest
             Assert::IsTrue(tick(1080,false,false,false)==Path::Bypass);
             settings.filmFi=false;
             Assert::IsTrue(tick(1090,false,true,false)==Path::Smooth);
+            Assert::IsTrue(Describe(s,1091).find("FilmFI off")==0 &&
+                Describe(s,1091).find("Smooth Motion active")!=std::string::npos);
+            Assert::IsTrue(tick(1100,false,false,false)==Path::Bypass);
+            Assert::IsTrue(Describe(s,1101).find("FilmFI off")==0 &&
+                Describe(s,1101).find("Original frames")!=std::string::npos);
             settings.smoothMotion="off";
             Assert::IsTrue(tick(1110,false,false,false)==Path::Off);
+            Assert::IsTrue(Describe(s,1111).find("Smooth Motion off")!=std::string::npos);
             Assert::IsTrue(Describe(s,4110).empty());
             settings.filmFi=settings.filmFiSports=true;
             settings.filmFiSportsFps=60;

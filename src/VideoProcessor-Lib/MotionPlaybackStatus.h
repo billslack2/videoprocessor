@@ -57,18 +57,20 @@ inline std::string Rate(double hz) {
 }
 inline std::string Describe(const Sample& s,uint64_t now) {
     if(!s.tick || now<s.tick || now-s.tick>2000)return {};
+    const char* sep=" \xc2\xb7 ";
     std::string text;
     switch(s.path) {
-    case Path::Off:text="Motion off";break;
-    case Path::Bypass:text="Original frames";break;
-    case Path::Smooth:text="Smooth Motion active";break;
+    case Path::Off:text=std::string("FilmFI off")+sep+"Smooth Motion off"+sep+"Original frames";break;
+    case Path::Bypass:
+        text=s.strength ? "Original frames" : std::string("FilmFI off")+sep+"Original frames";
+        break;
+    case Path::Smooth:text=std::string("FilmFI off")+sep+"Smooth Motion active";break;
     case Path::SmoothFallback:text="Smooth Motion fallback";break;
     case Path::FilmGenerated:text="FilmFI active";break;
     case Path::ProviderUnavailable:text="FilmFI unavailable (original frames)";break;
     case Path::FilmOriginal:text="FilmFI (original frames only)";break;
     default:return {};
     }
-    const char* sep=" \xc2\xb7 ";
     text+=sep+Rate(s.inputHz)+" fps \xe2\x86\x92 "+Rate(s.displayHz)+" Hz";
     if(s.strength) {
         if(s.path==Path::SmoothFallback || s.path==Path::Bypass)text+=std::string(sep)+"FilmFI bypassed";

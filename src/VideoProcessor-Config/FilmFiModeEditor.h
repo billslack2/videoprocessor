@@ -1,6 +1,7 @@
 #pragma once
 
 #include "MotionConfig.h"
+#include "PresentationConfig.h"
 #include <QComboBox>
 #include <QGridLayout>
 #include <QLabel>
@@ -36,6 +37,28 @@ public:
         grid->addWidget(hint_,int(FilmFiInputCount)+1,0,1,4);
     }
 
+    // A sample is local to the editor. It never writes a display preference,
+    // selects a live profile or replaces the renderer's status.
+    void attachPreview(QComboBox* input,QLabel* result,QPushButton* display)
+    {
+        input_=input;
+        result_=result;
+        display_=display;
+        input->addItem(tr("Preview input\u2026"));
+        for(const auto rate : FilmFiInputs)input->addItem(hz(rate)+tr(" fps"));
+        input->addItems({tr("59.94 fps"),tr("60 fps")});
+        connect(input,qOverload<int>(&QComboBox::currentIndexChanged),this,
+            [this]{updateSample();});
+        updateSample();
+    }
+
+    void setProcessing(const QString& smooth,const QString& strength,bool forced)
+    {
+        smooth_=smooth;
+        strength_=strength;
+        forced_=forced;
+    }
+
     void addSelector(size_t index,QWidget* cell,QComboBox* choice)
     {
         cells_[index]=cell;
@@ -57,20 +80,27 @@ public:
 
     void setInventory(const std::vector<DisplayOutputMode>& available,
         const std::vector<DisplayOutputMode>& allowed, bool custom, QSize raster,
-        bool known, const QString& switching)
+        bool known, const QString& switching, const QString& monitor={})
     {
+        if(display_) {
+            const auto name=monitor.trimmed();
+            display_->setText(name.isEmpty()?tr("Display\u2026"):
+                tr("Display \u00b7 %1").arg(display_->fontMetrics().elidedText(name,Qt::ElideRight,118)));
+            display_->setToolTip(tr("Open Display settings for %1").arg(name.isEmpty()?tr("the selected monitor"):name));
+        }
         switching_=switching;
+        displayModes_.clear();
         known_=known;
         available_.clear();
         // Custom ordering breaks ties at the same rate, as in playback.
         for(const auto& mode : custom ? allowed : available) {
-            if(!FilmFiCompatibleMode(mode))continue;
             if(custom && std::none_of(available.begin(),available.end(),[&](const auto& m) {
                 return DisplayOutputModesExactlyEqual(mode,m);
             }))continue;
             if(!custom && raster.isValid() &&
                (int(mode.width)!=raster.width() || int(mode.height)!=raster.height()))continue;
-            available_.push_back(mode);
+            displayModes_.push_back(mode);
+            if(FilmFiCompatibleMode(mode))available_.push_back(mode);
         }
         commonRaster_={};
         if(!available_.empty()) {
@@ -119,6 +149,7 @@ public:
 
     void updatePreview()
     {
+        updateSample();
         const bool film=sports_->currentData()=="false";
         const auto rate=refresh_->currentData().toString();
         const bool advanced=rate=="advanced";
@@ -174,6 +205,61 @@ public:
     }
 
 private:
+    void updateSample()
+    {
+        if(!input_)return;
+        const int index=input_->currentIndex()-1;
+        result_->setVisible(index>=0);
+        if(index<0){result_->clear();return;}
+        const bool movieRate=index<int(FilmFiInputCount);
+        const auto source=movieRate?FilmFiInputs[index]:
+            (index==int(FilmFiInputCount)?DisplayRefreshRational{60000,1001}:DisplayRefreshRational{60,1});
+        const auto prefix=tr("Preview \u00b7 %1 fps \u2192 ").arg(hz(source));
+        if(switching_=="never"){result_->setText(prefix+tr("Current display rate (switching off)"));return;}
+        if(!known_ || !rasterKnown_){result_->setText(prefix+tr("Unverified display modes"));return;}
+        if(forced_){result_->setText(prefix+tr("Forced deinterlacing depends on field timing"));return;}
+
+        MotionConfig::Settings settings;
+        settings.filmFi=enabled_->currentData()=="true";
+        settings.filmFiSports=sports_->currentData()!="false";
+        settings.filmFiRefreshRate=refresh_->currentData().toString().toStdString();
+        settings.smoothMotion=smooth_.toStdString();
+        FilmFiRefreshRequest request;
+        if(settings.filmFi) {
+            if(settings.filmFiSports)
+                request=FilmFiSportsRefreshMode(source,false,settings.filmFiRefreshRate);
+            else if(settings.filmFiRefreshRate=="59.94")request=FilmFiRefreshMode::Fixed5994;
+            else if(settings.filmFiRefreshRate=="60")request=FilmFiRefreshMode::Fixed60;
+            else if(movieRate) {
+                for(int slot:{2*index,2*index+1})
+                    MotionConfig::ParseFilmFiMode(choices_[slot]->currentData().toString().toStdString(),
+                        settings.filmFiModes[slot]);
+                request=settings.FilmRequest(source);
+            }
+        }
+        const auto& modes=request.mode==FilmFiRefreshMode::Off?displayModes_:available_;
+        const auto ranked=RankDisplayOutputModesForInput(source,false,modes,modes,request);
+        if(ranked.empty()){result_->setText(prefix+tr("No matching display mode"));return;}
+        const auto output=ranked.front().mode.refreshRate;
+        const auto src=DisplayRefreshRateHz(source),dst=DisplayRefreshRateHz(output);
+        const bool eligible=settings.filmFi && (settings.filmFiSports ?
+            MotionConfig::SportsRate(src) && MotionConfig::SportsRate(dst) &&
+                PresentationConfig::MatchedSourceRate(src,dst) :
+            movieRate && FilmFiCompatibleMode(ranked.front().mode));
+        const QString sep=QStringLiteral(" \u00b7 ");
+        const auto method=eligible ?
+            tr("FilmFI on")+sep+sports_->currentText()+sep+strength_+tr("% strength") :
+            (settings.filmFi?tr("FilmFI bypassed"):tr("FilmFI off"))+sep+
+                (MotionConfig::Mix(settings,src,dst)?tr("Smooth Motion"):tr("Original frames"));
+        result_->setText(prefix+hz(output)+tr(" Hz")+sep+method+
+            (switching_=="fullscreen_only"?tr(" (full screen only)"):QString()));
+    }
+    QComboBox* input_=nullptr;
+    QLabel* result_=nullptr;
+    QPushButton* display_=nullptr;
+    QString smooth_,strength_;
+    bool forced_=false;
+    std::vector<DisplayOutputMode> displayModes_;
     QGridLayout* grid() const {return static_cast<QGridLayout*>(layout());}
     static QString hz(DisplayRefreshRational rate) {
         QString value=QString::number(DisplayRefreshRateHz(rate),'f',3);

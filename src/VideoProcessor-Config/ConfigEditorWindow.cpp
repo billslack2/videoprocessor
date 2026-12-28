@@ -2615,10 +2615,11 @@ void ConfigEditorWindow::runTargetCommand(const QString& group,
 void ConfigEditorWindow::updateMotionPlayback(const QString& playback)
 {
     if(!motionPlayback_)return;
-    const bool active=playback.startsWith("FilmFI active") || playback.startsWith("Smooth Motion active");
+    const bool off=playback.startsWith("FilmFI off");
+    const bool active=playback.startsWith("FilmFI active") || playback.contains("Smooth Motion active");
     const bool fallback=playback.contains("fallback") || playback.contains("original frames") ||
         playback.contains("bypassed");
-    const auto color=active ? "#74dcb4" : fallback ? "#f4c779" : "#a9bfce";
+    const auto color=active ? "#74dcb4" : off ? "#94cdff" : fallback ? "#f4c779" : "#a9bfce";
     const auto text=playback.isEmpty()?tr("Live playback unavailable"):tr("Live  \u00b7  %1").arg(playback);
     if(motionPlayback_->text()!=text)motionPlayback_->setText(text);
     if(motionPlayback_->property("liveColor").toString()!=color) {
@@ -4356,6 +4357,8 @@ QWidget* ConfigEditorWindow::createShell()
         QStringLiteral("Live playback unavailable"),
         QStringLiteral("vprenderer.motion")));
     const int displayPageIndex = pages_->addWidget(createDisplayPage());
+    auto* motionDisplay=pages_->findChild<QPushButton*>("config.motion.display");
+    connect(motionDisplay,&QPushButton::clicked,this,[this,displayPageIndex]{ selectPage(displayPageIndex); });
     statePageIndex_ = pages_->addWidget(createStatePage());
     auto* navGroup = new QButtonGroup(root);
     navGroup->setExclusive(true);
@@ -5278,8 +5281,9 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         QStringLiteral("Optional. Activates this profile in addition to its rule.")));
     auto* cycleShortcut = new QLineEdit;
     cycleShortcut->setObjectName(controlName(sectionPrefix, QStringLiteral("cycle_shortcut")));
-    detailLayout->addWidget(fieldWithHelp(QStringLiteral("Cycle shortcut key"), cycleShortcut,
-        QStringLiteral("Optional. Cycles through profiles that use the same key, in list order.")));
+    auto* cycleField=fieldWithHelp(QStringLiteral("Cycle shortcut key"), cycleShortcut,
+        QStringLiteral("Optional. Cycles through profiles that use the same key, in list order."));
+    detailLayout->addWidget(cycleField);
     auto* useRule = new QCheckBox(QStringLiteral("Use rule"));
     useRule->setObjectName(controlName(sectionPrefix, QStringLiteral("use_rule")));
     detailLayout->addWidget(useRule);
@@ -5963,7 +5967,8 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                 const QSize raster=policy=="native" && outputDisplayPreferredResolution->isValid() ?
                     *outputDisplayPreferredResolution : *desktopResolution;
                 filmFiModes_->setInventory(*outputDisplayAvailableModes,configured,custom,raster,
-                    *outputDisplayAvailabilityKnown && (!custom || parsed),switchRate->currentData().toString());
+                    *outputDisplayAvailabilityKnown && (!custom || parsed),switchRate->currentData().toString(),
+                    monitorChoice_->currentText());
             }
             form->setRowVisible(outputDisplayPolicy, expanded);
             form->setRowVisible(fullscreen->parentWidget(), expanded);
@@ -7543,6 +7548,8 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         auto* switchLayout=qobject_cast<QHBoxLayout*>(switchRow->layout());
         auto* switchGroup=new QButtonGroup(switchRow);
         filmFi->hide();
+        selectedTitle->setProperty("editingProfile",true);
+        selectedTitle->setTextFormat(Qt::PlainText);
         auto makeSwitch=[&](bool enabled) {
             auto* button=new QPushButton(enabled?tr("On"):tr("Off"),switchRow);
             button->setObjectName(enabled?"config.motion.filmfi.on":"config.motion.filmfi.off");
@@ -7632,7 +7639,8 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         frameMixer->setItemText(frameMixer->findData("oversample"),tr("Oversample (default)"));
         for(auto* combo:{smoothMotion,frameMixer})
             form->labelForField(combo->parentWidget())->setMinimumWidth(motionLabelWidth);
-        auto* fallbackHelp=helpLabel(tr("Smooth Motion can handle unsupported signals. Late FilmFI results keep the original picture."));
+        auto* fallbackHelp=helpLabel({});
+        fallbackHelp->setObjectName(QStringLiteral("config.motion.processingHelp"));
         form->addRow(fallbackHelp);
         // Keep both processing choices together even with a tall mode table.
         profileFieldsLayout->addWidget(filmFiModes_);
@@ -7740,7 +7748,12 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             smoothMotion->setItemText(smoothMotion->findData("always"),
                 filmFiOn ? tr("Smooth Motion Always") : tr("Always"));
             smoothMotion->setAccessibleName(smoothLabel->text());
-            fallbackHelp->setVisible(filmFiOn);
+            fallbackHelp->setText(filmFiOn ?
+                tr("Smooth Motion can handle unsupported signals. Late FilmFI results keep the original picture.") :
+                !mixing ? tr("Both methods are off. Original frames pass through. Your FilmFI settings are kept.") :
+                smoothMotion->currentData()=="always" ?
+                    tr("FilmFI is off. Smooth Motion is set to Always. Your FilmFI settings are kept.") :
+                    tr("FilmFI is off. Smooth Motion blends frames only on a cadence mismatch. Your FilmFI settings are kept."));
             filmFiSports->setEnabled(filmFiOn);
             const auto mode=filmFiSports->currentData().toString();
             if(MotionConfig::NativeVariant(mode.toStdString())) {
@@ -7774,13 +7787,18 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                 strengthHelp->setText(tr("Lower strength keeps more of the film cadence. Choose 100% for full interpolation."));
             filmFiStrength->setAccessibleDescription(strengthHelp->text());
             filmFiRefresh->setEnabled(filmFiOn);
-            if(!state->loading)editor->updatePreview();
+            if(!state->loading) {
+                editor->setProcessing(smoothMotion->currentData().toString(),filmFiStrength->currentData().toString(),
+                    deinterlacing->currentData()=="force" && fieldOrder->currentData()!="auto" &&
+                    deinterlaceAlgorithm->currentData()!="weave");
+                editor->updatePreview();
+            }
             filmFiStrength->setEnabled(filmFiOn);
             const bool enabled=deinterlacing->currentData().toString()!="off";
             deinterlaceAlgorithm->setEnabled(enabled);fieldOrder->setEnabled(enabled);fieldCadence->setEnabled(enabled);
             spatialCheck->setEnabled(enabled&&deinterlaceAlgorithm->currentData().toString()=="yadif");
         };
-        for(auto* combo:{smoothMotion,frameMixer,filmFi,filmFiSports,filmFiRefresh,filmFiStrength,deinterlacing,deinterlaceAlgorithm})connect(combo,qOverload<int>(&QComboBox::currentIndexChanged),this,[updateToneControls]{updateToneControls();});
+        for(auto* combo:{smoothMotion,frameMixer,filmFi,filmFiSports,filmFiRefresh,filmFiStrength,deinterlacing,deinterlaceAlgorithm,fieldOrder})connect(combo,qOverload<int>(&QComboBox::currentIndexChanged),this,[updateToneControls]{updateToneControls();});
 
     }
     else if (sectionPrefix == QStringLiteral("vprenderer.subtitles"))
@@ -9406,6 +9424,77 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         motionPlayback_->setToolTip(tr("Reports the running player, including when editing a different profile. "
             "FilmFI active means a generated or blended picture was submitted in the last second."));
         updateMotionPlayback({});
+
+        auto* heading=page->findChild<QLabel*>("pageTitle");
+        auto* layout=qobject_cast<QVBoxLayout*>(heading->parentWidget()->layout());
+        layout->removeWidget(heading);
+        auto* tools=new QHBoxLayout;
+        tools->setSpacing(6);
+        tools->addWidget(heading,1);
+        auto* input=new QComboBox;
+        input->setObjectName("config.motion.previewInput");
+        input->setAccessibleName(tr("Preview progressive input"));
+        input->setToolTip(tr("Estimate playback for this edit using the selected Display profile. The live player is unchanged."));
+        tools->addWidget(input);
+        auto* display=new QPushButton(tr("Display\u2026"));
+        display->setObjectName("config.motion.display");
+        tools->addWidget(display);
+        auto* cycle=new QPushButton;
+        cycle->setObjectName("config.motion.cycle");
+        tools->addWidget(cycle);
+        layout->insertLayout(0,tools);
+        auto* sample=helpLabel({});
+        sample->setTextFormat(Qt::PlainText);
+        sample->setObjectName("config.motion.previewResult");
+        layout->insertWidget(layout->indexOf(motionPlayback_)+1,sample);
+        filmFiModes_->attachPreview(input,sample,display);
+
+        auto* here=new QPushButton(tr("Preview cycle"));
+        here->setObjectName("config.motion.previewCycle");
+        auto* line=qobject_cast<QVBoxLayout*>(cycleField->layout());
+        line->removeWidget(cycleShortcut);
+        auto* row=new QHBoxLayout;
+        row->addWidget(cycleShortcut,1);
+        row->addWidget(here);
+        line->insertLayout(1,row);
+        for(auto* button:{cycle,here})
+            button->setToolTip(tr("Select the next profile in this shortcut group for editing. Playback stays unchanged."));
+
+        // Use the actual user-defined shortcuts in the pending document. The
+        // largest group has a one-click shortcut beside the preview selector.
+        const auto groups=[this,list] {
+            QMap<QString,QList<int>> byKey;
+            for(int i=0;i<list->count();++i) {
+                const auto section=list->item(i)->data(Qt::UserRole).toString();
+                std::string key;
+                if(RendererProfileConfig::CanonicalizeKeyChord(value(section,"cycle_shortcut").trimmed().toStdString(),key)
+                    && !key.empty())byKey[QString::fromStdString(key)].append(i);
+            }
+            return byKey;
+        };
+        const auto updateCycles=[groups,cycle,here,cycleShortcut] {
+            const auto keys=groups();
+            QString largest;
+            qsizetype count=1;
+            for(auto it=keys.cbegin();it!=keys.cend();++it)
+                if(it.value().size()>count){largest=it.key();count=it.value().size();}
+            cycle->setVisible(!largest.isEmpty());
+            cycle->setProperty("cycleKey",largest);
+            cycle->setText(tr("Cycle %1").arg(largest));
+            here->setEnabled(keys.value(canonicalShortcutText(cycleShortcut->text())).size()>1);
+        };
+        const auto advance=[groups,list](const QString& key) {
+            const auto rows=groups().value(key);
+            if(rows.size()<2)return;
+            list->setCurrentRow(rows.at((rows.indexOf(list->currentRow())+1)%rows.size()));
+        };
+        connect(cycle,&QPushButton::clicked,page,[cycle,advance]{advance(cycle->property("cycleKey").toString());});
+        connect(here,&QPushButton::clicked,page,[cycleShortcut,advance]{advance(canonicalShortcutText(cycleShortcut->text()));});
+        connect(cycleShortcut,&QLineEdit::textChanged,page,updateCycles);
+        connect(list,&QListWidget::currentRowChanged,page,updateCycles);
+        connect(list->model(),&QAbstractItemModel::rowsRemoved,page,updateCycles);
+        connect(list->model(),&QAbstractItemModel::rowsInserted,page,updateCycles);
+        updateCycles();
     }
     if (noInheritanceNote)
         if (auto* subtitle = page->findChild<QLabel*>(QStringLiteral("pageDescription")))
@@ -11422,6 +11511,7 @@ void ConfigEditorWindow::hideEvent(QHideEvent* event)
     scopedTopmostEligible_ = false;
     removeScopedTopmost();
     clearNativeOwner();
+    updateMotionPlayback({});
     QMainWindow::hideEvent(event);
     if (returnFocusAfterHide_)
     {

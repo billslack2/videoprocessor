@@ -9416,6 +9416,84 @@ void testMotionFilmFiSwitch()
     require(on->isChecked(),"Sports profile did not restore On");
 }
 
+void testMotionPreviewWithLivePlayback()
+{
+    QTemporaryDir directory;
+    const QString path=directory.filePath("VideoProcessor.cfg");
+    QFile file(path);
+    require(file.open(QIODevice::WriteOnly),"Cannot add motion preview fixture");
+    file.write("[general]\nswitch_refresh_rate: always\n"
+        "[vprenderer.motion.Movies]\nlabel: FilmFI\nfilmfi: true\nfilmfi_strength: 60\n"
+        "filmfi_refresh_rate: prefer_2x\nsmooth_motion: off\ncycle_shortcut: Ctrl+Alt+M\n"
+        "[vprenderer.motion.Auto]\nlabel: Auto\nfilmfi: false\nsmooth_motion: auto\ncycle_shortcut: Ctrl+Alt+M\n"
+        "[vprenderer.motion.Ultra]\nlabel: Native 60 Ultra\nfilmfi: true\nfilmfi_sports: true\n"
+        "filmfi_sports_fps: 60\nfilmfi_sports_mode: native_ultra\nfilmfi_strength: 100\ncycle_shortcut: Ctrl+Shift+M\n"
+        "[vprenderer.motion.Original]\nlabel: Original\nfilmfi: false\nsmooth_motion: off\ncycle_shortcut: Ctrl+Shift+M\n"
+        "[vprenderer.motion.Five]\nlabel: Five\nfilmfi: true\ncycle_shortcut: Ctrl+Shift+M\n");
+    file.close();
+    const auto original=readBytes(path);
+    ConfigEditorWindow window(path,0,true);
+    window.resize(1280,980);window.selectPage(21);window.show();QApplication::processEvents();
+    auto* list=requireControl<QListWidget>(window,"config.vprenderer.motion.profiles");
+    auto* modes=static_cast<FilmFiModeEditor*>(requireControl<QWidget>(window,"filmfi.modeEditor"));
+    auto* input=requireControl<QComboBox>(window,"config.motion.previewInput");
+    auto* preview=requireControl<QLabel>(window,"config.motion.previewResult");
+    auto* cycles=requireControl<QPushButton>(window,"config.motion.cycle");
+    auto* here=requireControl<QPushButton>(window,"config.motion.previewCycle");
+    auto* display=requireControl<QPushButton>(window,"config.motion.display");
+    auto* off=requireControl<QPushButton>(window,"config.motion.filmfi.off");
+    auto* help=requireControl<QLabel>(window,"config.motion.processingHelp");
+    auto* pages=requireControl<QStackedWidget>(window,"settingsPages");
+    auto* live=pages->currentWidget()->findChild<QLabel*>("pageDescription");
+    const auto shot=[&](const QString& title) {
+        QApplication::processEvents();
+        const auto folder=qEnvironmentVariable("VP_CONFIG_REVIEW_IMAGES");
+        if(!folder.isEmpty())window.grab().save(folder+"/"+title+".png");
+    };
+    list->setCurrentRow(0);
+    window.setActiveProfileSectionsForTesting({list->item(2)->data(Qt::UserRole).toString()});
+    const QString status=QStringLiteral("FilmFI active \u00b7 59.94 fps \u2192 59.94 Hz \u00b7 Native 60 Ultra \u00b7 100% strength");
+    window.setMotionPlaybackForTesting(status);
+    const std::vector<DisplayOutputMode> epson={{3840,2160,{60000,1001}},{3840,2160,{60,1}},{3840,2160,{50,1}}};
+    modes->setInventory(epson,{},false,QSize(3840,2160),true,"always","EPSON PJ");
+    require(live && live->text().contains(status) && input->count()==8 && preview->isHidden() &&
+        display->text().contains("EPSON PJ"),"Initial live/sample display is incorrect");
+    input->setCurrentIndex(1);
+    require(preview->text().contains("59.94 Hz") && preview->text().contains("FilmFI on"),"Missing Epson Auto fallback");
+    auto dbl=epson;dbl.push_back({3840,2160,{48000,1001}});
+    modes->setInventory(dbl,{},false,QSize(3840,2160),true,"always");
+    require(preview->text().contains("47.952 Hz"),"Display change did not recalculate sample");
+    modes->setInventory(epson,{},false,QSize(3840,2160),true,"always","EPSON PJ");
+    here->click();
+    require(list->currentRow()==1 && off->isChecked() && help->text().contains("cadence mismatch"),
+        "Selected shortcut group or Auto setting was lost");
+    cycles->click();
+    require(list->currentRow()==2 && preview->text().contains("bypassed"),"Film-rate sample incorrectly activated sports");
+    input->setCurrentIndex(6);
+    require(preview->text().contains("Native 60 Ultra") && preview->text().contains("100%"),"Missing native sample");
+    shot("Motion-Ultra");
+    cycles->click();
+    require(list->currentRow()==3 && off->isChecked() && help->text().contains("Both methods are off") &&
+        preview->text().contains("Original frames") && live->text().contains(status) &&
+        list->item(2)->data(Qt::UserRole+12).toBool(),"Off edit changed live status or activation");
+    shot("Motion-Editing-Off");
+    cycles->click();cycles->click();
+    require(list->currentRow()==2 && readBytes(path)==original,"Cycle failed to wrap or wrote the profile");
+    modes->setInventory({}, {}, false,{},false,"always");
+    require(preview->text().contains("Unverified"),"Stale output survived disconnect");
+    modes->setInventory(epson,{},false,QSize(3840,2160),true,"never");
+    require(preview->text().contains("Current"),"Preview ignored Switch Never");
+    window.setMotionPlaybackForTesting("FilmFI off \u00b7 Smooth Motion active");
+    require(live->text().contains("FilmFI off") && live->text().contains("Smooth Motion active"),
+        "Status hid the FilmFI switch when Smooth Motion was active");
+    window.setMotionPlaybackForTesting({});
+    require(live->text().contains("unavailable") && !preview->isHidden(),"Stale playback or missing preview");
+    input->setCurrentIndex(0);
+    require(preview->isHidden(),"Preview cannot be dismissed");
+    display->click();
+    require(pages->currentIndex()==22,"Motion did not open Display");
+}
+
 void testFilmFiAdvancedRefresh()
 {
     QTemporaryDir directory;
@@ -9978,6 +10056,7 @@ int main(int argc, char** argv)
     failures += run("subtitle surrounding fill round trip", testSubtitleSurroundFillRoundTrip);
     failures += run("subtitle retired temporal fill preserves saved profiles", testSubtitleRetiredTemporalFillPreservesSavedProfiles);
     failures += run("FilmFI switch preserves fallback",testMotionFilmFiSwitch);
+    failures += run("Motion preview and live playback",testMotionPreviewWithLivePlayback);
     failures += run("FilmFI advanced refresh",testFilmFiAdvancedRefresh);
     failures += run("FilmFI motion profile settings",testFilmFiMotionProfileSettings);
     failures += run("Motion and chroma controls persist and expose new tab",testMotionAndChromaControlsPersistAndExposeNewTab);
