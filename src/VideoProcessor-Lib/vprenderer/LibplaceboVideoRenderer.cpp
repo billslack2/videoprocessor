@@ -5933,6 +5933,7 @@ struct LibplaceboVideoRenderer::Impl
         bool trustedActivePicture=false;
         bool nlsGeometryAvailable=false;
         bool nlsHookActive=false;
+        uint64_t shaderRevision=0;
         double nlsTargetAspect=0.0;
     };
     TemporalSourceEvidenceLedger<TemporalPresentationSnapshot> temporalSourceEvidence;
@@ -6130,6 +6131,7 @@ struct LibplaceboVideoRenderer::Impl
 	std::string activeShaderStatus = "None";
 	uint64_t activeShaderStatusSerial = 0;
 	uint64_t nlsRendererGeneration = 0;
+    uint64_t nlsSelectionRevision=0;
 	uint64_t nlsGeometryGeneration = 0;
 	bool nlsRequested = false;
 	uint64_t nativeRgbAnalysisLoggedGeneration = 0;
@@ -11580,8 +11582,9 @@ struct LibplaceboVideoRenderer::Impl
 		renderLoadMeter.ResetForPipelineChange();
 		coreRenderLoadMeter.ResetForPipelineChange();
 		originalPrRenderLoadMeter.ResetForPipelineChange();
-		requestedShaderSelector =
-			MadVRShaderLoader::CanonicalizeRuleSelector(selector);
+        const auto canonical=MadVRShaderLoader::CanonicalizeRuleSelector(selector);
+        if (requestedShaderSelector!=canonical) ++nlsSelectionRevision;
+        requestedShaderSelector=canonical;
 		nlsRendererGeneration = rendererGeneration;
 		nlsRequested = false;
 		nlsRule = {};
@@ -17989,9 +17992,10 @@ struct LibplaceboVideoRenderer::Impl
         } else temporalLedgerWasActive=false;
         int temporalOutputWidth=0, temporalOutputHeight=0;
         uint64_t temporalOutputContract=0, temporalContractPrefix=0;
-        const auto modeContract=[&](SubtitlePreviewMode mode) {
+        const auto modeContract=[&](SubtitlePreviewMode mode,uint64_t shaderRevision) {
             uint64_t value=temporalContractPrefix;
             const auto fold=[&](uint64_t v){value^=v;value*=1099511628211ULL;};
+            fold(shaderRevision);
             fold(static_cast<uint64_t>(mode));
             fold(configuredScreenActive ? 1ULL : 0ULL);
             fold(autoPictureAlignment ? 1ULL : 0ULL);
@@ -18002,7 +18006,7 @@ struct LibplaceboVideoRenderer::Impl
         const auto selectedContract=[&](uint64_t seq) {
             if(temporalRenderer.NativeSubtitleTail(seq)) {
                 const auto* frozen=temporalSourceEvidence.Find({frameGeneration,seq});
-                if(frozen)return modeContract(frozen->subtitleMode);
+                if(frozen)return modeContract(frozen->subtitleMode,nlsSelectionRevision);
             }
             return temporalOutputContract;
         };
@@ -18037,7 +18041,7 @@ struct LibplaceboVideoRenderer::Impl
             foldContract(nlsRendererGeneration);
             foldContract(static_cast<uint64_t>(actualOutput.encoding));
             temporalContractPrefix=temporalOutputContract;
-            temporalOutputContract=modeContract(subtitlePreviewMode);
+            temporalOutputContract=modeContract(subtitlePreviewMode,nlsSelectionRevision);
         }
         StartupPresentation::Context startupContext;
         startupContext.rendererGeneration=startupRendererGeneration;
@@ -18058,16 +18062,37 @@ struct LibplaceboVideoRenderer::Impl
         auto ensureFrozenPresentation=[&](uint64_t sequence) {
             if (!temporalRenderer.Active() || !sequence) return;
             const TemporalPresentationKey mappingKey{frameGeneration,sequence,
-                viewportRequestSerial,temporalOutputContract};
+                viewportRequestSerial,selectedContract(sequence)};
             if (temporalPresentations.Find(mappingKey)) return;
             const auto* frozen=temporalSourceEvidence.Find({frameGeneration,sequence});
             if (!frozen) return;
             if (frozen->viewportEpoch!=viewportRequestSerial ||
-                frozen->subtitleMode!=subtitlePreviewMode) return;
+                frozen->startupFormatKey!=startupContext.sourceFormatKey) return;
+            // Shader switches leave the captured picture, fill and cue proof
+            // intact. Bind the packet's own linear destination when the old
+            // shader no longer applies. Never stretch it with a missing hook.
+            const bool shaderOnly=frozen->shaderRevision!=nlsSelectionRevision &&
+                frozen->presentation.outputContract==modeContract(frozen->subtitleMode,frozen->shaderRevision);
+            if (frozen->subtitleMode!=subtitlePreviewMode &&
+                !(shaderOnly && temporalRenderer.NativeSubtitleTail(sequence))) return;
             temporalPresentations.Ensure(mappingKey,
                 [&](TemporalPresentationSnapshot& mapped) {
                     mapped=*frozen;
+                    mapped.shaderRevision=nlsSelectionRevision;
                     mapped.viewportEpoch=viewportRequestSerial;
+                    if (shaderOnly && (!nlsRequested || !frozen->nlsHookActive)) {
+                        mapped.nlsHookActive=false;
+                        mapped.nlsDecision={};
+                        mapped.nlsDecision.mode=nlsRequested ? NlsMappingMode::WAITING : NlsMappingMode::OFF;
+                        mapped.nlsGeometryAvailable=false;
+                        mapped.nlsGeometry={};
+                        mapped.targetCrop=frozen->linearFallbackCrop;
+                        mapped.startupOutputContract=startupContext.outputContract;
+                        DebugLog::Log("VP temporal shader switch: selected=%llu revision=%llu requested=%d linear_target=%.2f,%.2f-%.2f,%.2f",
+                            sequence,nlsSelectionRevision,int(nlsRequested),mapped.targetCrop.x0,
+                            mapped.targetCrop.y0,mapped.targetCrop.x1,mapped.targetCrop.y1);
+                        return true;
+                    }
                     mapped.captionCandidate={};
                     mapped.captionHoldCandidate={};
                     const AlphaSourceCrop::PresentationRect available{
@@ -21592,6 +21617,7 @@ releaseDriftBaseRetention =
                     sourceSnapshot.hdrTrustedPicture=hdrTrustedPicture;
                     sourceSnapshot.captionCandidate=renderedCaptionCandidate;
                     sourceSnapshot.captionHoldCandidate=renderedCaptionHoldCandidate;
+                    sourceSnapshot.shaderRevision=nlsSelectionRevision;
                     sourceSnapshot.nlsDecision=nlsDecision;
                     sourceSnapshot.nlsGeometry=temporalRuntimeNlsGeometry;
                     sourceSnapshot.trustedActivePicture=trustedActivePicture;
@@ -25827,7 +25853,8 @@ bool LibplaceboVideoRenderer::ApplyApplicationState(
 	// not advance the viewport serial or restart FilmFI in that case.
 	// OnVideoState still receives the actual block and reevaluates rules.
 	const bool reuseViewport = profileCommitted && !anyRendererSettingChanged &&
-		next == m_manualUnifiedProfiles && !currentEffectiveFingerprint.empty();
+		!currentEffectiveFingerprint.empty() && (next == m_manualUnifiedProfiles ||
+            IsNlsSelectionOnlyUpdate(m_manualUnifiedProfiles,next));
 	if (!rendererRestartRequired && m_impl && reuseViewport)
 		DebugLog::Log("VP application snapshot reused viewport: generation=%llu request=%llu",
 			static_cast<unsigned long long>(snapshot.generation),

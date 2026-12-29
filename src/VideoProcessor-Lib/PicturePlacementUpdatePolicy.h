@@ -1,6 +1,25 @@
 #pragma once
 #include "ConfigFile.h"
 #include <sstream>
+#include <map>
+
+// The shader intent has its own render-thread mailbox. A committed NLS
+// selection by itself must not manufacture a new viewport epoch.
+inline bool IsNlsSelectionOnlyUpdate(
+    const std::map<std::string,std::string>& current,
+    const std::map<std::string,std::string>& next)
+{
+    const auto before=current.find("nls"), after=next.find("nls");
+    if (before==current.end() || after==next.end() || before->second==after->second ||
+        current.size()!=next.size()) return false;
+    auto other=next.begin();
+    for (const auto& selection:current) {
+        if (selection.first!=other->first ||
+            (selection.first!="nls" && selection.second!=other->second)) return false;
+        ++other;
+    }
+    return true;
+}
 
 // Compare all parsed configuration, including unmodeled detector/shader keys,
 // except the two destination-only Screen controls. Length prefixes avoid
