@@ -3706,11 +3706,17 @@ public:
         for(int chromaHeight:{32,64}) {
             D3D11PlanarStage stage;
             GpuFixture g;
-            if(!D3D11PlanarStage::SupportsHistoryViews(g.device->device)) {
-                Assert::Inconclusive(L"Hardware lacks the optional history texture views");
-                return;
-            }
             Assert::IsTrue(stage.Start(g.device->device,64,64,chromaHeight,false,true));
+            if(!D3D11PlanarStage::SupportsHistoryViews(g.device->device)) {
+                for(int p=0;p<2;++p) {
+                    D3D11_TEXTURE2D_DESC desc{};
+                    stage.Plane(p)->GetDesc(&desc);
+                    Assert::IsTrue((desc.BindFlags&D3D11_BIND_UNORDERED_ACCESS)==0);
+                }
+                Logger::WriteMessage("Checked sampling-only fallback on this adapter");
+                continue;
+            }
+            Logger::WriteMessage("Checking two-plane GPU history readback");
             const auto gpu=g.device->gpu;
             auto input=g.input;
             input.num_planes=2;
