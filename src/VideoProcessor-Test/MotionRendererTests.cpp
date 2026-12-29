@@ -3732,26 +3732,33 @@ public:
                 input.planes[i].component_mapping[0]=i;
                 if(i)input.planes[i].component_mapping[1]=2;
             }
+            auto initial=std::make_shared<std::vector<uint16_t>>(64*(64+chromaHeight),0);
+            D3D11PlanarStage::Source head{1,1,initial,
+                reinterpret_cast<const uint8_t*>(initial->data()),initial->size()*sizeof(uint16_t)};
             auto upload=[&](uint64_t seq) {
                 auto data=std::make_shared<std::vector<uint16_t>>(64*(64+chromaHeight));
                 for(size_t k=0;k<data->size();++k)(*data)[k]=uint16_t(((k*31+seq*113)%1024)<<6);
                 D3D11PlanarStage::Source src{1,seq,data,
                     reinterpret_cast<const uint8_t*>(data->data()),data->size()*sizeof(uint16_t)};
-                stage.Advance({},src,false);
+                // Advance accepts only a real queue head with a successor.
+                stage.Advance(head,src,false);
+                Assert::IsTrue(stage.Describe(src).offer!=0,L"Successor was not offered");
                 // Only the offscreen test waits for completion to force a hit.
                 const auto deadline=GetTickCount64()+2000;
                 while(!stage.Ready(src) && GetTickCount64()<deadline)Sleep(1);
+                Assert::IsTrue(stage.Ready(src),L"Worker did not finish the offered source");
                 stage.Advance(src,{},false);
-                Assert::IsTrue(stage.Resident(src));
+                Assert::IsTrue(stage.Resident(src),L"Source was not issued");
+                head=src;
                 return data;
             };
-            const auto first=upload(1);
+            const auto first=upload(2);
             MotionConfig::Settings cfg{};
             cfg.filmFi=true;cfg.filmFiSports=true;cfg.filmFiSportsFps=60;
-            g.temporal.Begin(cfg,60.,60.,false,0,1,1,1./60.,false,true,false,
+            g.temporal.Begin(cfg,60.,60.,false,0,1,2,2./60.,false,true,false,
                 EOTF::SDR,ColorSpace::REC_709,true);
-            Assert::IsTrue(g.temporal.FilmFiActive() && g.temporal.Capture(gpu,input,1));
-            upload(2);
+            Assert::IsTrue(g.temporal.FilmFiActive() && g.temporal.Capture(gpu,input,2));
+            upload(3);
             auto params=pl_render_fast_params;
             const auto kept=g.temporal.NlsPreparationInput(input,params);
             Assert::AreEqual(2,kept.num_planes);
