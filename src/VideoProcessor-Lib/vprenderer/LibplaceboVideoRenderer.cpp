@@ -5750,6 +5750,7 @@ struct LibplaceboVideoRenderer::Impl
     uint64_t cueEvidenceClear=0,cueEvidenceNative=0;
     struct NativeMixWindow {
         uint64_t clear=0,text=0,absent=0,present=0,missing=0,ineligible=0,invalid=0,limited=0,unverified=0;
+        uint64_t localCaption=0,retainedClear=0,held=0,unprovedComposition=0,weakPlanes=0;
     } nativeMixWindow;
     double cueEvidenceTotalMs=0,cueEvidencePeakMs=0;
     uint64_t incidentAttemptSerial=0;
@@ -6873,7 +6874,7 @@ struct LibplaceboVideoRenderer::Impl
         displayRepeatValid = false;
         displayVsyncClock.Reset();
         const bool preserved=temporalRenderer.RecoverAfterQueueTrim(submitted,removed,retained);
-        if (activeSettings.motion.Native60())
+        if (activeSettings.motion.filmFi)
             DebugLog::Log("VP FilmFI queue recovery: submitted=%llu removed=%zu retained=%llu recovery_armed=%d",
                 submitted,removed,retained,int(preserved));
 #if defined(VP_SCENE_CORRECTION)
@@ -17938,7 +17939,8 @@ struct LibplaceboVideoRenderer::Impl
                 const auto evidenceStart=SteadyClock::now();
                 auto evidence=TemporalCueEvidence::Build<TemporalRenderer::CueMixEvidence>(
                     currentSubtitlePreview,subtitleBoxResult,relocatedSubtitle,sourcePreparationContext,
-                    currentNoCaptionConfirmed,subtitleCompositionSucceeded,currentSubtitleComplete);
+                    currentNoCaptionConfirmed,subtitleCompositionSucceeded,currentSubtitleComplete,
+                    temporalRenderer.FilmFiActive() && !currentSubtitleWorkIncomplete);
                 if(evidence.status==TemporalRenderer::CueMixEvidence::Status::Present)
                     evidence.captionBounds=ComputeSubtitleLayerBounds(relocatedSubtitle,width,height);
                 const double evidenceMs=std::chrono::duration<double,std::milli>(SteadyClock::now()-evidenceStart).count();
@@ -17958,6 +17960,17 @@ struct LibplaceboVideoRenderer::Impl
                     temporalRenderer.FilmFiActive()) {
                     auto& stats=nativeMixWindow;
                     using Scan=SubtitleNativeMix::Scan;
+                    const auto& o=currentSubtitlePreview.current;
+                    if (annotated && evidence.status==EvidenceStatus::Present &&
+                        (!currentSubtitleComplete || o.inspectionCandidateUsed)) ++stats.localCaption;
+                    if (annotated && evidence.status==EvidenceStatus::MixClear && o.sharedNativeGeometry)
+                        ++stats.retainedClear;
+                    if (evidence.status==EvidenceStatus::Unknown) {
+                        if (subtitleBoxResult.held || o.text.held) ++stats.held;
+                        else if (subtitleCompositionSucceeded) ++stats.unprovedComposition;
+                        else if (o.sharedNativeGeometry && (!o.barAuthority || o.inspectionCandidateUsed))
+                            ++stats.weakPlanes;
+                    }
                     if (!annotated) ++stats.unverified;
                     else if (evidence.status==EvidenceStatus::MixClear) ++stats.clear;
                     else if (evidence.status==EvidenceStatus::NativeText) ++stats.text;
@@ -23839,9 +23852,10 @@ releaseDriftBaseRetention =
                 const auto& mix=nativeMixWindow;
                 if (mix.clear || mix.text || mix.absent || mix.present || mix.missing ||
                     mix.ineligible || mix.invalid || mix.limited || mix.unverified) {
-                    DebugLog::Log("VP FilmFI Reconstruction evidence: source=%llu clear=%llu native_text=%llu absent=%llu caption=%llu missing=%llu ineligible=%llu invalid=%llu work_limit=%llu unverified=%llu",
+                    DebugLog::Log("VP FilmFI Reconstruction evidence: source=%llu clear=%llu native_text=%llu absent=%llu caption=%llu missing=%llu ineligible=%llu invalid=%llu work_limit=%llu unverified=%llu local_caption=%llu retained_clear=%llu unknown_held=%llu unknown_composed=%llu unknown_weak_planes=%llu",
                         sourceSequence,mix.clear,mix.text,mix.absent,mix.present,mix.missing,
-                        mix.ineligible,mix.invalid,mix.limited,mix.unverified);
+                        mix.ineligible,mix.invalid,mix.limited,mix.unverified,
+                        mix.localCaption,mix.retainedClear,mix.held,mix.unprovedComposition,mix.weakPlanes);
                     nativeMixWindow={};
                 }
                 lastPictureProcessingStatistics=processed;

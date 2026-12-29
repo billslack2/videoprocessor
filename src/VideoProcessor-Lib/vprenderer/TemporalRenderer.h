@@ -415,11 +415,18 @@ public:
     // rather than assuming that the last input is always selected + 2.
     bool RecoverAfterQueueTrim(uint64_t submitted,size_t removed,uint64_t retained) {
         const size_t n=history.size();
-        if(initialized && filmFiActive && settings.Native60() && ProgressiveMix() &&
+        // A movie batch ends on a display tick inside the selected picture,
+        // not necessarily on its source PTS. Require the last tick to have
+        // been submitted. Decimated sports still has different anchor rules.
+        const bool completeMovieBatch=!settings.filmFiSports && !outputs.empty() &&
+            outputs.size()<=3 && outputs.back()==submittedOutputPts;
+        if(initialized && filmFiActive && ProgressiveMix() &&
            !expectedAfterTrim && removed && retained>submitted && retained-submitted-1==removed &&
-           submitted==lastSequence && !lastSourceDiscontinuity && !skipOutput && outputs.size()==1 &&
+           submitted==lastSequence && !lastSourceDiscontinuity && !skipOutput &&
            submittedOutputAvailable && submittedOutputPts==outputPts && n>=3 &&
-           history[n-3]->pts==submittedOutputPts && history[n-3]->sequence==SelectedPacketSequence() &&
+           (completeMovieBatch || (settings.Native60() && outputs.size()==1 &&
+               history[n-3]->pts==submittedOutputPts)) &&
+           history[n-3]->sequence==SelectedPacketSequence() &&
            history[n-3]->sequence<history[n-2]->sequence && history[n-2]->sequence<submitted &&
            history[n-2]->pts>submittedOutputPts && history[n-2]->pts<previousPts &&
            history.back()->sequence==submitted && history.back()->pts==previousPts) {
@@ -672,9 +679,25 @@ public:
             filmFiPaceHz<=displayHz && filmFiPaceHz>=displayHz*0.998;
         const double outputHz = corrected ? filmFiPaceHz : mixing ? displayHz : nominalHz;
         displayDuration=1.0/outputHz;
-        const double start=pts-delay*sourceDuration;
+        double start=pts-delay*sourceDuration;
+        double end=start+sourceDuration;
+        // A certified trim advances capture before the two owned movie
+        // pictures are displayed. Give each its own normal interval. At the
+        // first retained picture skip only the retired display ticks, never
+        // backfill the hole with stale repeats or synthesize across it.
+        if(filmFiActive && nativeSegment && history.size()>=2) {
+            const auto& center=*history[history.size()-2];
+            if(center.sequence<=nativeSegment) {
+                start=center.pts;
+                end=(std::min)(start+sourceDuration,history.back()->pts);
+                if(center.sequence==center.nativeSegment && nextOutput<start-1e-8)
+                    nextOutput+=std::ceil((start-nextOutput-1e-8)/displayDuration)*displayDuration;
+                // Small capture timestamp jitter must not reselect the
+                // already submitted picture at the leading edge.
+                nextOutput=(std::max)(start,nextOutput);
+            }
+        }
         if(!initialized){nextOutput=start;initialized=true;}
-        const double end=start+sourceDuration;
         while(nextOutput<end-1e-8&&outputs.size()<16){outputs.push_back(nextOutput);nextOutput+=displayDuration;}
         if(outputs.size()==16&&nextOutput<end-1e-8){Clear();outputs.push_back(pts);mixing=false;interlaced=false;status="Motion: output cadence exceeds bounded live budget";return;}
         skipOutput=outputs.empty();
@@ -1770,6 +1793,40 @@ public:
         run.shader=&shader;run.target=compositionSurface;
         return pl_dispatch_finish(sportsBlend,&run)?compositionSurface:nullptr;
     }
+    // Movie draws look up A/B while queuing B/C. A subtitle change can
+    // forbid blending one pair without invalidating either packet's own
+    // source processing. Keep the existing one-new-surface-per-draw limit
+    // so a cue change does not force all three renders onto the next input.
+    struct FilmFiPreparationPlan {
+        size_t ahead=0;
+        bool dispatch=false;
+    };
+    FilmFiPreparationPlan PlanFilmFiPreparation(size_t floor,const pl_frame& source,
+        FilmFiGuard first,bool unwarped) const {
+        FilmFiPreparationPlan plan{};
+        const size_t stride=FilmFiStride();
+        for(size_t i=1;i<=stride && floor+i<history.size();++i) {
+            const auto edge=i==1?first:CheckFilmFiPair(floor+i-1,source);
+            if(edge!=FilmFiGuard::Clear) {
+                if(edge!=FilmFiGuard::Protected || settings.filmFiSports || !unwarped ||
+                   !composition || !ProgressiveMix())break;
+                const auto& a=*history[floor+i-1];
+                const auto& b=*history[floor+i];
+                // Exclude the early protection cases that precede the pair's
+                // continuity and geometry checks. Prime only verified changes
+                // within one presentation, never missing evidence or a reset.
+                if(a.rawSubtitleFallback || b.rawSubtitleFallback ||
+                   NativeSubtitleTail(a.sequence) || NativeSubtitleTail(b.sequence) ||
+                   !a.completeComposition || !b.completeComposition ||
+                   !a.presentation.valid || !b.presentation.valid ||
+                   !a.presentation.cleaned || !b.presentation.cleaned ||
+                   CompareCueMixEvidence(a.cueMixEvidence,b.cueMixEvidence)!=CueMixRelation::Changed)break;
+            }
+            plan.ahead=i;
+            plan.dispatch=i==stride && edge==FilmFiGuard::Clear;
+        }
+        return plan;
+    }
     bool RenderFilmFi(pl_renderer renderer,const pl_frame& source,const pl_frame& target,
         pl_render_params& params,uint64_t epoch,DeadlineDispatchTrace* trace) {
         const auto sequence=SelectedPacketSequence();
@@ -1824,9 +1881,12 @@ public:
             if(processingStatistics.sourceRenders!=prior)processed=history[i]->sequence;
             return ok;
         };
+        const auto plan=ready?PlanFilmFiPreparation(floor,source,guard,
+            current->sourceRotation==PL_ROTATION_0 && current->targetRotation==PL_ROTATION_0 &&
+            current->hooks.empty()):FilmFiPreparationPlan{};
         size_t prepared=0;
-        if(pair)for(size_t i=1;i<=stride;++i) {
-            if((i>1 && !FilmFiPair(floor+i-1,source)) || !prepare(floor+i,frames[i]))break;
+        for(size_t i=1;i<=plan.ahead;++i) {
+            if(!prepare(floor+i,frames[i]))break;
             prepared=i;
         }
         const auto prepEnd=Clock::now();
@@ -1895,7 +1955,7 @@ public:
                 for(size_t i=0;i<=stride;++i)request.signatures[i]=frames[i]->signature;
                 for(size_t i=1;i<=job.count;++i)history[floor+i]->sports=request;
             }
-        } else if(!sports && prepared==stride) {
+        } else if(!sports && plan.dispatch && prepared==stride) {
             auto* c=frames[2];
             const double from=history[floor+1]->pts,to=history[floor+2]->pts;
             VpFilmFi::Job job{};
@@ -1930,7 +1990,7 @@ public:
                     request.signatures[stride],double(position)/stride,100,&lookup));
             }
             request.decided=true;request.used=generated!=nullptr;
-        } else if(!sports && b) {
+        } else if(!sports && pair && b) {
             generated=filmFi.Find(current->signature,b->signature,phase,settings.filmFiStrength,&lookup);
         }
         if(generated && selected.hasSubtitle) {

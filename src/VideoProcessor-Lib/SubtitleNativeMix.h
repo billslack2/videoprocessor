@@ -5,7 +5,7 @@
 #include <array>
 #include <cstring>
 
-// Mixing unmodified full-height pictures does not require clean bar evidence.
+// Mixing unmodified pixels does not require physical bar authority.
 // This worker-only sample describes high-contrast strokes, not glyph ownership,
 // caption absence, or a right to clean, crop or reuse any source pixels.
 struct SubtitleNativeMix {
@@ -22,22 +22,25 @@ struct SubtitleNativeMix {
     }
 
     template<class Observation>
-    static bool Eligible(const Observation& o) {
-        return o.analyzed && !o.discontinuity && !o.cadenceSkipped &&
+    static bool Eligible(const Observation& o, bool verifiedPlanes=false) {
+        // A retained plane can nominate a search, never certify an empty
+        // picture. Check the same bounded raster as a full-height picture.
+        const bool fullHeight=!o.inspectionCandidateUsed && !o.barAuthority &&
+            !o.barEvidence.available && o.pictureTop==0 && o.pictureBottom==o.height &&
+            o.barEvidence.top==0 && o.barEvidence.bottom==o.height;
+        return (fullHeight || verifiedPlanes) && o.analyzed && !o.discontinuity && !o.cadenceSkipped &&
             !o.pendingRefresh && !o.analysisRefresh && !o.interveningGlyphs &&
-            !o.inspectionCandidateUsed && !o.barAuthority && !o.barTrackingAuthority &&
+            !o.barTrackingAuthority &&
             !o.currentAnchorUsesTrackedEdge && !o.sharedProbeDetected && !o.sharedProbeWorkLimit &&
             !o.pendingBarGlyphsVerified && !o.glyphLocalTop && !o.glyphLocalBottom &&
             !o.text.detected && !o.text.held && !o.text.confirmationPending && !o.text.workLimit &&
-            !o.text.lineCount && !o.workerContinuation && !o.barEvidence.available &&
-            o.width>=320 && o.height>=180 && o.width<=4096 && o.height<=2160 &&
-            o.pictureTop==0 && o.pictureBottom==o.height &&
-            o.barEvidence.samples && o.barEvidence.top==0 && o.barEvidence.bottom==o.height;
+            !o.text.lineCount && !o.workerContinuation && o.barEvidence.samples &&
+            o.width>=320 && o.height>=180 && o.width<=4096 && o.height<=2160;
     }
 
     template<class Observation>
-    static SubtitleNativeMix Measure(const AnalysisLumaSource& s,const Observation& o) {
-        if(!Eligible(o))return Unverified(Scan::Ineligible);
+    static SubtitleNativeMix Measure(const AnalysisLumaSource& s,const Observation& o,bool verifiedPlanes=false) {
+        if(!Eligible(o,verifiedPlanes))return Unverified(Scan::Ineligible);
         if(!s.IsValid() || s.width!=o.width || s.height!=o.height ||
             !o.identity.acceptedSequence || !o.identity.transportGeneration || !o.identity.sourceFormatGeneration ||
             !o.policyGeneration || !o.continuityGeneration ||

@@ -1482,6 +1482,98 @@ TEST_CLASS(MotionRendererTests){public:
             }
         }
     }
+    TEST_METHOD(FilmFiMovieTrimKeepsPendingPicturesAndSkipsOnlyRetiredTicks) {
+        GpuFixture g;
+        auto& t=g.temporal;
+        MotionConfig::Settings cfg{};cfg.filmFi=true;
+        // The live failure trimmed 5016 after the final output selecting
+        // 5013. Trim again before that hole reaches the delayed timeline,
+        // then retire two more at once with a full eight-packet history.
+        constexpr uint64_t ids[]={5011,5012,5013,5014,5015,5017,5019,5020,
+            5021,5024,5025,5026,5027,5028,5029};
+        constexpr size_t count=sizeof(ids)/sizeof(ids[0]);
+        const auto run=[&](double hz,double display,bool complete) {
+            t.Clear();
+            const auto pts=[&](uint64_t id){return 685000.0+double(id-ids[0])/hz;};
+            const auto tick=[&](uint64_t id){
+                return int(std::ceil((double(id-ids[0])+2.)*display/hz-1e-7));
+            };
+            const auto caption=[](uint64_t id){return id==5014 || id==5015;};
+            for(size_t i=0;i<count;++i) {
+                const auto id=ids[i];
+                t.Begin(cfg,hz,display,false,0,1,id,pts(id),false,complete);
+                Assert::IsTrue(t.FilmFiActive() && !t.skipOutput && t.outputs.size()<=3);
+                Assert::AreEqual(2000./hz,t.DelayMs(),1e-7);
+                const float color[]={float(id%3==0),float(id%3==1),float(id%3==2),1};
+                pl_tex_clear(g.device->gpu,g.clean,color);
+                if(complete) {
+                    Assert::IsTrue(t.CaptureCompleteComposition(g.device->gpu,g.cleanInput,id,caption(id)));
+                    TemporalRenderer::CueMixEvidence e{};
+                    e.contextFingerprint=1;
+                    e.status=caption(id)?decltype(e.status)::Present:decltype(e.status)::ConfirmedAbsent;
+                    e.cue=1;e.glyphFingerprint=2;e.placementFingerprint=3;e.captionBounds={4,4,12,12};
+                    Assert::IsTrue(t.AnnotateCueMixEvidence(id,e));
+                } else Assert::IsTrue(t.Capture(g.device->gpu,g.cleanInput,id));
+                if(i && id!=ids[i-1]+1)
+                    Assert::IsFalse(t.FilmFiPair(t.HistoryDepth()-2,g.cleanInput));
+                if(i<2)continue;
+                const auto anchor=ids[i-2];
+                int slot=tick(anchor);
+                Assert::AreEqual(size_t(tick(anchor+1)-slot),t.outputs.size());
+                for(double output:t.outputs) {
+                    Assert::AreEqual(pts(ids[0])-2./hz+slot++/display,output,1e-7);
+                    t.outputPts=output;
+                    Assert::AreEqual(anchor,t.SelectedPacketSequence());
+                    Assert::AreEqual(pts(anchor),t.SelectedPacketPts(),1e-8);
+                    if(complete) {
+                        auto params=pl_render_fast_params;
+                        Assert::IsTrue(t.Render(g.renderer,g.cleanInput,g.output,params));
+                        Assert::AreEqual(caption(anchor)?anchor:uint64_t(0),t.LastSubtitleSequence());
+                        RendererHdrStatus hdr{};
+                        Assert::IsTrue(t.HdrStatusSnapshot(hdr) && hdr.sourceSequence==anchor);
+                        const auto pixels=g.Read(20,20);
+                        for(unsigned c=0;c<3;++c)
+                            Assert::IsTrue(c==anchor%3?pixels[c]>230:pixels[c]<20);
+                    }
+                    t.MarkSubmitted();
+                }
+                if(i+1<count && ids[i+1]!=id+1)
+                    Assert::IsTrue(t.RecoverAfterQueueTrim(id,size_t(ids[i+1]-id-1),ids[i+1]));
+            }
+        };
+        run(24000./1001.,60000./1001.,true);
+        run(24000./1001.,59.941,false);
+        run(24.,48.,false);
+        run(25.,50.,false);
+        run(30.,59.94,false);
+    }
+    TEST_METHOD(FilmFiMovieTrimRejectsPartialBatchAndInvalidatesStaleProof) {
+        GpuFixture g;
+        auto& t=g.temporal;
+        MotionConfig::Settings cfg{};cfg.filmFi=true;
+        enum Fault { Partial, WrongCount, MissingInput, WrongPts, Discontinuity,
+            Generation, Format, Composition, Rate, Repeat };
+        for(auto fault:{Partial,WrongCount,MissingInput,WrongPts,Discontinuity,
+                        Generation,Format,Composition,Rate,Repeat}) {
+            t.Clear();
+            for(uint64_t id=1;id<=3;++id) {
+                t.Begin(cfg,24.,60.,false,0,1,id,id/24.,false);
+                Assert::IsTrue(t.Capture(g.device->gpu,g.cleanInput,id));
+            }
+            Assert::IsTrue(t.outputs.size()>1);
+            t.outputPts=fault==Partial?t.outputs.front():t.outputs.back();
+            t.MarkSubmitted();
+            const bool arm=t.RecoverAfterQueueTrim(3,fault==WrongCount?2:1,5);
+            Assert::AreEqual(fault!=Partial && fault!=WrongCount,arm);
+            if(arm) {
+                const uint64_t id=fault==MissingInput?6:5;
+                t.Begin(cfg,24.,fault==Rate?48.:60.,false,0,1+(fault==Generation),
+                    id,(id+(fault==WrongPts))/24.,fault==Discontinuity,
+                    fault==Composition,fault==Repeat,fault==Format?EOTF::PQ:EOTF::UNKNOWN);
+            }
+            Assert::IsTrue(!t.HistoryDepth() && !t.SelectedPacketSequence());
+        }
+    }
     TEST_METHOD(FilmFiNative60MissingProviderAndModeChangeKeepCurrentOriginal) {
         GpuFixture g;
         auto& t=g.temporal;
@@ -2170,6 +2262,58 @@ TEST_CLASS(MotionRendererTests){public:
         Assert::IsTrue(nested.candidateDetails[1].status==DeadlineDispatchTrace::CandidateStatus::IncompatibleGeometry);
         TemporalRenderer empty;
         Assert::IsFalse(empty.DescribePacket(1).found);
+    }
+    TEST_METHOD(FilmFiMoviePrimesCompletePicturesAcrossCueChangesWithoutMixingThem) {
+        using Cue=TemporalRenderer::CueMixEvidence;
+        using Guard=TemporalRenderer::FilmFiGuard;
+        GpuFixture g;
+        auto& t=g.temporal;
+        MotionConfig::Settings settings;
+        settings.smoothMotion="off";settings.filmFi=true;settings.deinterlace="off";
+        const Cue text{Cue::Status::Present,7,101,201,301,{24,24,40,40}};
+        const Cue clear{Cue::Status::ConfirmedAbsent,0,0,0,301};
+        auto next=text;++next.cue;++next.glyphFingerprint;
+        TemporalRenderer::PresentationGeometry movie{};
+        movie.valid=movie.cleaned=true;movie.outputContract=99;
+        movie.sourceCrop=movie.familyBase={0,0,64,64};
+        const auto check=[&](Cue a,Cue b,Cue c,bool lookup,bool dispatch,size_t ahead,
+                             bool warped=false,bool cropChange=false,bool clean=true) {
+            t.ResetHistoryAfterSourceGap();
+            const Cue cues[]={a,b,c};
+            for(uint64_t seq=1;seq<=3;++seq) {
+                const auto& cue=cues[seq-1];
+                const bool caption=cue.status==Cue::Status::Present;
+                g.UploadComposition(caption,0);
+                const double hz=settings.filmFiSports?60000./1001.:24000./1001.;
+                t.Begin(settings,hz,60000./1001.,false,0,1,seq,(seq-1)/hz,false,true);
+                Assert::IsTrue(t.CaptureCompleteComposition(g.device->gpu,g.cleanInput,seq,caption));
+                Assert::IsTrue(t.AnnotateCueMixEvidence(seq,cue));
+                auto geometry=movie;
+                if(cropChange && seq==3)geometry.sourceCrop.y0=1;
+                if(!clean && seq==3)geometry.cleaned=false;
+                Assert::IsTrue(t.AnnotatePresentation(seq,geometry));
+            }
+            const auto first=t.CheckFilmFiPair(0,g.cleanInput);
+            const auto plan=t.PlanFilmFiPreparation(0,g.cleanInput,first,!warped);
+            Assert::AreEqual(lookup,first==Guard::Clear);
+            Assert::AreEqual(ahead,plan.ahead);
+            Assert::AreEqual(dispatch,plan.dispatch);
+            Assert::AreEqual(uint64_t(1),t.SelectedPacketSequence());
+        };
+        check(clear,text,text,false,true,2);
+        check(text,clear,clear,false,true,2);
+        check(text,text,next,true,false,2);
+        check(text,next,clear,false,false,2);
+        check(text,text,text,true,true,2);
+        check(clear,{},text,false,false,0);
+        check(text,text,{},true,false,1);
+        auto reset=next;++reset.contextFingerprint;
+        check(text,text,reset,true,false,1);
+        check(text,text,next,true,false,1,true);
+        check(text,text,next,true,false,1,false,true);
+        check(text,text,next,true,false,1,false,false,false);
+        settings.filmFiSports=true;settings.filmFiSportsFps=60;settings.filmFiSportsMode="native_five_adaptive";
+        check(clear,text,text,false,false,0);
     }
     TEST_METHOD(FilmFiPeakDetectionRunsOnlyOncePerSourceForFiveOutputTicks) {
         for(bool complete:{false,true}) {

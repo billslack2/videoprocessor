@@ -175,6 +175,105 @@ public:
         Assert::IsTrue(source.Build().status==Status::Unknown);
     }
 
+    TEST_METHOD(FilmFiUsesVerifiedCurrentDarkCaptionWithoutFitOrRepeatAuthority) {
+        auto a=std::make_unique<Source>(40), b=std::make_unique<Source>(41);
+        for(auto* s:{a.get(),b.get()}) {
+            auto& o=s->preview.current;
+            o.sharedPicture.required=true;
+            o.sharedPicture.identity=o.identity;
+            o.sharedPicture.bounds={0,45,640,315,640,360};
+            o.sharedNativeGeometry=o.sharedProbeAttempted=o.sharedProbeDetected=true;
+            o.barAuthority=false;
+            o.glyphLocalBottom=true;
+            o.glyphLocalVerifiedBounds=o.text.bounds;
+            o.glyphSupportIdentity=o.identity;
+            o.glyphSupportTop=o.pictureTop;o.glyphSupportBottom=o.pictureBottom;
+            o.glyphSupportPolicy=o.policyGeneration;o.glyphSupportContinuity=o.continuityGeneration;
+            s->complete=false;
+            Assert::IsTrue(s->Build().status==Status::Unknown);
+            const auto fit=MeasureCurrentCaptionForPresentation(o,s->accepted,o.identity,false,640,360);
+            Assert::IsTrue(fit.left==fit.right);
+        }
+        auto film=[](const Source& s) {
+            return TemporalCueEvidence::Build<Evidence>(s.preview,s.accepted,s.placement,
+                s.context,false,true,false,true);
+        };
+        auto& o=b->preview.current;
+        const auto first=film(*a);
+        Assert::IsTrue(first.status==Status::Present);
+        Assert::IsTrue(TemporalRenderer::CompareCueMixEvidence(first,film(*b))==Relation::Compatible);
+        ++o.text.lineSignatures[0][45];
+        Assert::IsTrue(TemporalRenderer::CompareCueMixEvidence(first,film(*b))==Relation::Changed);
+        ++o.glyphSupportIdentity.acceptedSequence;
+        Assert::IsTrue(film(*b).status==Status::Unknown);
+        o.glyphSupportIdentity=o.identity;
+        ++o.glyphSupportContinuity;
+        Assert::IsTrue(film(*b).status==Status::Unknown);
+        o.glyphSupportContinuity=o.continuityGeneration;
+        o.pendingRefresh=true;Assert::IsTrue(film(*b).status==Status::Unknown);o.pendingRefresh=false;
+        o.text.held=true;Assert::IsTrue(film(*b).status==Status::Unknown);o.text.held=false;
+        b->accepted.held=true;Assert::IsTrue(film(*b).status==Status::Unknown);b->accepted.held=false;
+        b->placement.pendingGlyphsOnly=true;
+        Assert::IsTrue(film(*b).status==Status::Unknown);b->placement.pendingGlyphsOnly=false;
+        o.sharedProbeWorkLimit=true;
+        Assert::IsTrue(film(*b).status==Status::Unknown);o.sharedProbeWorkLimit=false;
+        ++o.pictureBottom;
+        Assert::IsTrue(film(*b).status==Status::Unknown);
+    }
+
+    TEST_METHOD(DarkSharedPlanesAllowOnlyBoundedCurrentRasterMixing) {
+        constexpr int w=640,h=360;
+        std::vector<uint16_t> image(w*h*2,512<<6);
+        std::fill_n(image.begin(),w*h,uint16_t(64<<6));
+        AnalysisLumaSource pixels{reinterpret_cast<const uint8_t*>(image.data()),image.size()*2,
+            w,h,w*2,w*2,AnalysisLumaFormat::P210,VideoFrameEncoding::V210,ColorSpace::BT_2020,3};
+        auto worker=std::make_unique<SubtitleMeasurementSampler>();
+        auto s=std::make_unique<Source>();
+        s->ConfirmAbsent();s->placement={};s->absent=false;s->complete=false;
+        auto& ctx=s->context;
+        auto sample=[&](bool inspection) {
+            ++ctx.identity.acceptedSequence;++ctx.identity.sourceFrameNumber;ctx.identity.captureTimestamp+=41708;
+            SubtitleBoxObservation k;
+            k.identity=ctx.identity;k.width=w;k.height=h;k.measureNativeMix=true;
+            k.policyGeneration=ctx.policyGeneration;k.continuityGeneration=ctx.continuityGeneration;
+            k.sharedPicture.required=true;k.sharedPicture.identity=k.identity;
+            if(!inspection)k.sharedPicture.bounds={0,45,w,315,w,h};
+            else {
+                auto& hint=k.sharedPicture.inspectionCandidate;
+                hint.valid=true;hint.nativeGeometryRevision=1;hint.originIdentity=k.identity;
+                hint.policyGeneration=k.policyGeneration;hint.continuityGeneration=k.continuityGeneration;
+                hint.bounds={0,45,w,315,w,h};
+            }
+            const auto frame=worker->MeasureForPresentation(pixels,k,{},24,{},false,[](const auto&){});
+            SubtitleBoxLookahead::ResolveInto(s->preview,&frame,1,k.policyGeneration,k.continuityGeneration);
+            Assert::IsFalse(ConfirmedSubtitleAbsentForPresentation(frame,s->accepted,k.identity));
+        };
+        auto mix=[&] {
+            return TemporalCueEvidence::Build<Evidence>(s->preview,s->accepted,s->placement,ctx,
+                false,false,false,true);
+        };
+        sample(false);
+        auto& o=s->preview.current;
+        Assert::IsTrue(o.nativeMix.scan==SubtitleNativeMix::Scan::Complete);
+        Assert::IsTrue(mix().status==Status::MixClear);
+        Assert::IsTrue(s->Build().status==Status::Unknown);
+        ++o.nativeMix.identity.captureTimestamp;
+        Assert::IsTrue(mix().status==Status::Unknown);
+        sample(true);
+        Assert::IsTrue(mix().status==Status::MixClear);
+        o.sharedPicture.inspectionCandidate.discardedBottomOnly=true;
+        Assert::IsTrue(mix().status==Status::Unknown);
+        o.sharedPicture.inspectionCandidate.discardedBottomOnly=false;
+        o.text.topSearchComplete=false;Assert::IsTrue(mix().status==Status::Unknown);
+        o.text.topSearchComplete=true;o.sharedProbeDetected=true;
+        Assert::IsTrue(mix().status==Status::Unknown);
+        o.sharedProbeDetected=false;o.nativeMix.scan=SubtitleNativeMix::Scan::WorkLimit;
+        Assert::IsTrue(mix().status==Status::Unknown);
+        for(int y=174;y<192;++y)std::fill_n(image.begin()+y*w+300,12,uint16_t(520<<6));
+        sample(false);
+        Assert::IsTrue(mix().status==Status::NativeText);
+    }
+
     TEST_METHOD(FullHeightWorkerProtectsNativeTextWithoutGrantingAbsence) {
         constexpr int width=3840,height=2160;
         std::vector<uint16_t> image(size_t(width)*height*2,512<<6);
