@@ -17936,9 +17936,11 @@ struct LibplaceboVideoRenderer::Impl
                 (!temporalSubtitleComposition || capturedSubtitlePacketNew);
             if((completeSubtitleComposition || rawSubtitleFallback) && capturedSubtitlePacketNew) {
                 const auto evidenceStart=SteadyClock::now();
-                const auto evidence=TemporalCueEvidence::Build<TemporalRenderer::CueMixEvidence>(
+                auto evidence=TemporalCueEvidence::Build<TemporalRenderer::CueMixEvidence>(
                     currentSubtitlePreview,subtitleBoxResult,relocatedSubtitle,sourcePreparationContext,
                     currentNoCaptionConfirmed,subtitleCompositionSucceeded,currentSubtitleComplete);
+                if(evidence.status==TemporalRenderer::CueMixEvidence::Status::Present)
+                    evidence.captionBounds=ComputeSubtitleLayerBounds(relocatedSubtitle,width,height);
                 const double evidenceMs=std::chrono::duration<double,std::milli>(SteadyClock::now()-evidenceStart).count();
                 cueEvidenceTotalMs+=evidenceMs;
                 cueEvidencePeakMs=std::max(cueEvidencePeakMs,evidenceMs);
@@ -22530,6 +22532,9 @@ releaseDriftBaseRetention =
             DebugLog::Log("VP FilmFI fallback totals: source=%llu unavailable=%llu geometry=%llu protected=%llu continuity=%llu missing=%llu pending=%llu policy=%llu phase=%llu strength_changed=%llu fresh_surfaces=%llu recycled_surfaces=%llu",
                 sourceSequence,f.unavailable,f.geometry,f.protectedCue,f.continuity,f.missing,
                 f.pending,f.policy,f.phase,f.strength,counts.filmFiFreshSurfaces,counts.filmFiRecycledSurfaces);
+            if(counts.filmFiCaptionBlends || counts.filmFiCaptionFallbacks)
+                DebugLog::Log("VP FilmFI composed captions: source=%llu blended_total=%llu preservation_fallback_total=%llu",
+                    sourceSequence,counts.filmFiCaptionBlends,counts.filmFiCaptionFallbacks);
             DebugLog::Log("VP FilmFI window: source=%llu jobs=%u fence_peak_us=%u process_peak_us=%u worker_peak_us=%u peak_selected=%llu peak_processed=%llu draw_peak_ms=%.3f current_ms=%.3f prepare_ms=%.3f submit_ms=%.3f present_ms=%.3f",
                 sourceSequence,worker.jobs,worker.fenceUs,worker.processUs,worker.totalUs,
                 peak.selected,peak.processed,peak.totalMs,peak.currentMs,peak.prepareMs,peak.submitMs,peak.presentMs);

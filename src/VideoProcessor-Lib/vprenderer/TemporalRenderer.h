@@ -33,6 +33,9 @@ public:
         enum class Status { Unknown, ConfirmedAbsent, Present, MixClear, NativeText };
         Status status=Status::Unknown;
         uint64_t cue=0,glyphFingerprint=0,placementFingerprint=0,contextFingerprint=0;
+        // Complete RGB source coordinates including backing and AA. Used only
+        // to preserve this scheduled packet's own pixels after optical flow.
+        pl_rect2d captionBounds{};
     };
     struct PresentationGeometry {
         pl_rect2d familyBase{};
@@ -191,6 +194,7 @@ public:
         // Distinguish a late first third from a successful second third.
         uint64_t sportsFirstThird=0,sportsSecondThird=0;
         uint64_t nativeBlends=0,nativeFallbacks=0,nativePairs=0;
+        uint64_t filmFiCaptionBlends=0,filmFiCaptionFallbacks=0;
         FilmFiFallbacks filmFiReasons;
         uint64_t filmFiFreshSurfaces=0,filmFiRecycledSurfaces=0;
         // Successful renderer draws, not necessarily successful presentations.
@@ -1542,6 +1546,19 @@ public:
             (a.cueMixEvidence.status==Status::ConfirmedAbsent||a.cueMixEvidence.status==Status::MixClear) &&
             CompareCueMixEvidence(a.cueMixEvidence,b.cueMixEvidence)==CueMixRelation::Compatible;
     }
+    static bool MatchingFilmFiCaption(const Stored& a,const Stored& b) {
+        if(!a.completeComposition || !b.completeComposition || a.rawSubtitleFallback ||
+           b.rawSubtitleFallback || !a.hasSubtitle || !b.hasSubtitle || a.subtitle || b.subtitle ||
+           a.cueMixEvidence.status!=CueMixEvidence::Status::Present ||
+           CompareCueMixEvidence(a.cueMixEvidence,b.cueMixEvidence)!=CueMixRelation::Compatible)
+            return false;
+        const auto& r=a.cueMixEvidence.captionBounds;
+        const auto x=a.frame.planes[0].texture,y=b.frame.planes[0].texture;
+        return x && y && x->params.w==y->params.w && x->params.h==y->params.h &&
+            SameRect(r,b.cueMixEvidence.captionBounds) &&
+            r.x0>=0 && r.y0>=0 && r.x0<r.x1 && r.y0<r.y1 &&
+            r.x1<=x->params.w && r.y1<=x->params.h;
+    }
     enum class FilmFiGuard { Clear, Continuity, Geometry, Protected };
     FilmFiGuard CheckFilmFiPair(size_t index,const pl_frame& source) const {
         if(index+1>=history.size())return FilmFiGuard::Continuity;
@@ -1560,8 +1577,9 @@ public:
            !SameRect(a.presentation.sourceCrop,b.presentation.sourceCrop)||
            !CompatiblePresentation(a,b,source.crop))return FilmFiGuard::Geometry;
         if(!composition && !a.rawSubtitleFallback)return FilmFiGuard::Clear;
-        // Permit original pictures only with the same exact clear evidence
-        // as complete RGB packets. Unknown, native and composed text stay sharp.
+        // Match Smooth Motion's stable-cue rule only for fully composed
+        // sources. Raw strokes cannot establish ownership or placement.
+        if(MatchingFilmFiCaption(a,b))return FilmFiGuard::Clear;
         const bool clear=(a.rawSubtitleFallback || (a.completeComposition && b.completeComposition)) &&
             ClearCuePair(a,b);
         return clear?FilmFiGuard::Clear:FilmFiGuard::Protected;
@@ -1635,17 +1653,63 @@ public:
         warm.Clear();
         return ok;
     }
+    bool EnsureFilmFiSurface(pl_tex original) {
+        pl_tex_params storage{};
+        storage.w=original->params.w;storage.h=original->params.h;
+        storage.format=original->params.format;
+        storage.renderable=true;storage.sampleable=true;storage.blit_dst=true;
+        return pl_tex_recreate(gpu,&compositionSurface,&storage);
+    }
+    // ProcessSource has already scaled and tone-mapped the complete RGB
+    // picture. Map the subtitle support into that FP16 surface, accounting
+    // for source cropping and letterboxing. An unspecified crop is full.
+    static bool MapFilmFiCaption(pl_rect2d bounds,int w,int h,pl_rect2df s,
+                                 int width,int height,pl_rect2df d,pl_rect2d& dst) {
+        auto axis=[](int start,int end,int size,float s0,float s1,float d0,float d1,
+                     int limit,int& lo,int& hi) {
+            if(s0==0 && s1==0)s1=float(size);
+            if(d0==0 && d1==0)d1=float(limit);
+            if(!(s1>s0 && d1>d0) || !std::isfinite(s1-s0) || !std::isfinite(d1-d0) ||
+               start<0 || end<=start || end>size || limit<=0 || start>=s1 || end<=s0)return false;
+            const double scale=double(d1-d0)/(s1-s0);
+            // Round outwards and include the scaled edge filter footprint.
+            const double pad=2.0*(std::max)(1.0,scale);
+            const double a=d0+(start-double(s0))*scale-pad,b=d0+(end-double(s0))*scale+pad;
+            if(!(a<limit && b>0))return false;
+            lo=int(std::floor((std::max)(0.0,a)));
+            hi=int(std::ceil((std::min)(double(limit),b)));
+            return hi>lo;
+        };
+        return axis(bounds.x0,bounds.x1,w,s.x0,s.x1,d.x0,d.x1,width,dst.x0,dst.x1) &&
+               axis(bounds.y0,bounds.y1,h,s.y0,s.y1,d.y0,d.y1,height,dst.y0,dst.y1);
+    }
+    pl_tex PreserveFilmFiCaption(pl_tex generated,pl_tex original,pl_rect2d dst) {
+        if(!generated || !original || !original->params.blit_src ||
+           generated->params.format!=original->params.format ||
+           generated->params.w!=original->params.w || generated->params.h!=original->params.h)
+            return nullptr;
+        // Native 60 has already drawn into our private surface. Other
+        // modes can return a shared provider slot. Never write into a slot,
+        // history, or a surface still needed by a subsequent output tick.
+        if(generated!=compositionSurface) {
+            if(!generated->params.blit_src || !EnsureFilmFiSurface(original))return nullptr;
+            pl_tex_blit_params copy{};
+            copy.src=generated;copy.dst=compositionSurface;
+            pl_tex_blit(gpu,&copy);
+        }
+        pl_tex_blit_params region{};
+        region.src=original;region.dst=compositionSurface;
+        region.src_rc=region.dst_rc={dst.x0,dst.y0,0,dst.x1,dst.y1,1};
+        pl_tex_blit(gpu,&region);
+        return compositionSurface;
+    }
     // Strength controls same-time pixel influence, never motion phase.
     // A full-strength replacement bypasses mixing. Native always keeps its center.
     pl_tex SportsPicture(pl_tex original,pl_tex generated,pl_tex following=nullptr,pl_tex nextReal=nullptr) {
         if(!generated || (!following && settings.filmFiStrength==100))return generated;
         if(!sportsBlend)sportsBlend=pl_dispatch_create(gpu->log,gpu);
         if(!sportsBlend)return nullptr;
-        pl_tex_params storage{};
-        storage.w=original->params.w;storage.h=original->params.h;
-        storage.format=original->params.format;
-        storage.renderable=true;storage.sampleable=true;
-        if(!pl_tex_recreate(gpu,&compositionSurface,&storage))return nullptr;
+        if(!EnsureFilmFiSurface(original))return nullptr;
         pl_dispatch_reset_frame(sportsBlend);
         auto shader=pl_dispatch_begin(sportsBlend);
         if(!shader)return nullptr;
@@ -1724,7 +1788,19 @@ public:
         uint64_t processed=processingStatistics.sourceRenders!=before?sequence:0;
         const auto currentEnd=Clock::now();
         bool ready=filmFi.Start(gpu,width,height);
-        const auto guard=CheckFilmFiPair(floor,source);
+        auto guard=CheckFilmFiPair(floor,source);
+        const auto& selected=*history[floor];
+        pl_rect2d caption{};
+        if(guard==FilmFiGuard::Clear && selected.hasSubtitle) {
+            const auto src=selected.frame.planes[0].texture;
+            // A custom warp or rotation needs its own coordinate proof.
+            if(!src || current->sourceRotation!=PL_ROTATION_0 || current->targetRotation!=PL_ROTATION_0 ||
+               !current->hooks.empty() || !MapFilmFiCaption(selected.cueMixEvidence.captionBounds,
+                src->params.w,src->params.h,current->sourceCrop,width,height,current->targetCrop,caption)) {
+                guard=FilmFiGuard::Protected;
+                ++processingStatistics.filmFiCaptionFallbacks;
+            }
+        }
         const bool pair=ready && guard==FilmFiGuard::Clear;
         const bool sports=settings.filmFiSports;
         const size_t stride=FilmFiStride();
@@ -1857,7 +1933,15 @@ public:
         } else if(!sports && b) {
             generated=filmFi.Find(current->signature,b->signature,phase,settings.filmFiStrength,&lookup);
         }
-        cueBoundaryDecision=generated?(sports?"filmfi-sports":"filmfi"):pair?"filmfi-source":"filmfi-guard";
+        if(generated && selected.hasSubtitle) {
+            generated=PreserveFilmFiCaption(generated,current->texture,caption);
+            if(!generated) {
+                ++processingStatistics.filmFiCaptionFallbacks;
+                reason=FilmFiGuard::Protected;
+            }
+        }
+        cueBoundaryDecision=generated?(selected.hasSubtitle?"filmfi-caption":sports?"filmfi-sports":"filmfi"):
+            reason==FilmFiGuard::Clear?"filmfi-source":"filmfi-guard";
         if(generated) {
             picture.planes[0].texture=generated;
             if(trace && native)trace->AddCandidate(history[floor-1]->sequence);
@@ -1873,6 +1957,7 @@ public:
             }
             if(generated) {
                 ++processingStatistics.filmFiGenerated;
+                if(selected.hasSubtitle)++processingStatistics.filmFiCaptionBlends;
                 if(sports && stride==3) {
                     if(offset==1)++processingStatistics.sportsFirstThird;
                     else ++processingStatistics.sportsSecondThird;

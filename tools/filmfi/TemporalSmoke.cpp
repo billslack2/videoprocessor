@@ -162,7 +162,10 @@ struct Fixture {
             require(t.CaptureCompleteComposition(gpu,in,seq,caption),"Complete capture failed");
             Cue proof{};proof.contextFingerprint=epoch;
             proof.status=caption ? Cue::Status::Present : Cue::Status::ConfirmedAbsent;
-            if(caption) { proof.cue=1;proof.glyphFingerprint=2;proof.placementFingerprint=3; }
+            if(caption) {
+                proof.cue=1;proof.glyphFingerprint=2;proof.placementFingerprint=3;
+                proof.captionBounds={W/2-32,H/2-16,W/2+32,H/2+16};
+            }
             require(t.AnnotateCueMixEvidence(seq,proof),"Cue annotation failed");
         } else require(t.Capture(gpu,in,seq),"Source capture failed");
         require(t.HistoryDepth()<=8 && t.HasCurrentFrame(seq),"History lost the current source");
@@ -535,7 +538,10 @@ struct Fixture {
             // the independent bar-absence contract at exact 60 Hz as well.
             proof.status=caption?Cue::Status::Present:
                 (native && hz<60.0?Cue::Status::MixClear:Cue::Status::ConfirmedAbsent);
-            if(caption) { proof.cue=1;proof.glyphFingerprint=2;proof.placementFingerprint=3; }
+            if(caption) {
+                proof.cue=1;proof.glyphFingerprint=2;proof.placementFingerprint=3;
+                proof.captionBounds={W/2-32,H/2-16,W/2+32,H/2+16};
+            }
             require(t.AnnotateCueMixEvidence(seq,proof) && t.HasCurrentFrame(seq) && t.HistoryDepth()<=8,
                 "Sports lost its current input or cue");
             if(tick<0)continue;
@@ -667,7 +673,10 @@ struct Fixture {
             if(complete) {
                 Cue evidence{};evidence.contextFingerprint=epoch;
                 evidence.status=caption?Cue::Status::Present:Cue::Status::ConfirmedAbsent;
-                if(caption) {evidence.cue=1;evidence.glyphFingerprint=2;evidence.placementFingerprint=3;}
+                if(caption) {
+                    evidence.cue=1;evidence.glyphFingerprint=2;evidence.placementFingerprint=3;
+                    evidence.captionBounds={W/2-32,H/2-16,W/2+32,H/2+16};
+                }
                 require(t.AnnotateCueMixEvidence(seq,evidence),"Native cue evidence lost");
             }
             if(i && seq!=ids[i-1]+1)
@@ -798,6 +807,178 @@ struct Fixture {
             require(!t.HistoryDepth() && !t.SelectedPacketSequence(),"Unverified recovery retained old pixels");
         }
     }
+    // Exercise complete, already composed Reconstruction packets. Record GPU
+    // output tiles during playback and download only after the timed loop.
+    // Every output is checked against the scheduled source, including the
+    // first and last transition pictures, independently of fallback counters.
+    void checkStableCaptions(double hz,bool native,int epoch) {
+        constexpr int first=120,change=140,release=160;
+        constexpr int w=128,h=48,x0=(W-w)/2,y0=H-380;
+        constexpr int movieX=x0-900,columns=8,rows=14;
+        const int step=native?SportsPan:Pan;
+        const double fps=native?hz:24.;
+        const auto text=[=](int i){return i<first||i>=release?0:i<change?1:2;};
+        // Two stable lines differ by punctuation only. Partial coverage
+        // around each stroke makes subpixel shifts and blur observable.
+        const auto coverage=[](int x,int y,int word) {
+            constexpr unsigned glyphs[][7]={{17,17,17,31,17,17,17},{31,4,4,4,4,4,31},
+                {4,4,4,4,4,0,4},{14,17,1,2,4,0,4}};
+            const auto on=[&](int u,int v) {
+                if(u<14||u>=116||v<6||v>=41)return 0;
+                const int letter=(u-14)/34,col=(u-14)%34/5;
+                return col<5?int((glyphs[letter==2?word+1:letter][(v-6)/5]>>(4-col))&1):0;
+            };
+            return .125f*(4*on(x,y)+on(x-1,y)+on(x+1,y)+on(x,y-1)+on(x,y+1));
+        };
+        const auto pixel=[&](int i,int x,int y) {
+            const auto& pan=pixels[(y0+y)*Stride+x0+x+i*step];
+            const int word=text(i);
+            if(!word)return pan;
+            const float a=coverage(x,y,word);
+            // A fixed dark panel followed by a translucent, changing one.
+            const float base=word==1?.07f:.05f+.27f*XMConvertHalfToFloat(pan.y);
+            const float value=base*(1-a)+.97f*a;
+            return XMHALF4(value,value,value,1.f);
+        };
+        std::vector<XMHALF4> images((release-first)*w*h);
+        for(int i=first;i<release;++i)for(int y=0;y<h;++y)for(int x=0;x<w;++x)
+            images[((i-first)*h+y)*w+x]=pixel(i,x,y);
+        pl_tex_params p{};
+        p.w=w;p.h=h*(release-first);p.format=source->params.format;
+        p.sampleable=p.blit_src=true;
+        std::vector<DirectX::XMFLOAT4> full;
+        if(p.format->texel_size==16) {
+            full.resize(images.size());
+            for(size_t i=0;i<images.size();++i)DirectX::XMStoreFloat4(&full[i],XMLoadHalf4(&images[i]));
+            p.initial_data=full.data();
+        } else p.initial_data=images.data();
+        struct TileCache {
+            pl_gpu gpu;
+            pl_tex lines=nullptr,sheet=nullptr;
+            ~TileCache(){pl_tex_destroy(gpu,&sheet);pl_tex_destroy(gpu,&lines);}
+        } cacheTiles{gpu};
+        cacheTiles.lines=pl_tex_create(gpu,&p);
+        p={};p.w=columns*w*2;p.h=rows*h;p.format=target->params.format;
+        p.host_readable=p.renderable=p.sampleable=p.blit_dst=true;
+        cacheTiles.sheet=pl_tex_create(gpu,&p);
+        require(cacheTiles.sheet && cacheTiles.lines,"Caption sample textures missing");
+        struct Tile { int tick,index;bool generated; };
+        std::vector<Tile> tiles;
+        tiles.reserve(columns*rows);
+        settings.filmFiSports=native;settings.filmFiSportsFps=60;
+        settings.filmFiSportsMode=native?"native_five_adaptive":"standard";
+        settings.filmFiStrength=100;
+        in.color=pl_color_space_srgb;
+        int tick=0,boundaries=0;
+        double peakMs=0;
+        auto origin=Clock::now();
+        for(int i=0;i<=release+Preroll;++i) {
+            timer.until(origin+std::chrono::microseconds(int64_t(i*1000000./fps)));
+            const auto start=Clock::now();
+            const uint64_t seq=i+1;
+            t.Begin(settings,fps,hz,false,0,epoch,seq,i/fps,false,true);
+            require(t.FilmFiActive() && std::abs(t.DelayMs()-2000./fps)<1e-6,"Caption lab clock changed");
+            pl_tex_blit_params b{};b.src=panorama;b.dst=source;
+            b.src_rc={i*step,0,0,i*step+W,H,1};pl_tex_blit(gpu,&b);
+            Cue proof{};proof.contextFingerprint=epoch;
+            proof.status=Cue::Status::ConfirmedAbsent;
+            if(text(i)) {
+                b={};b.src=cacheTiles.lines;b.dst=source;
+                b.src_rc={0,(i-first)*h,0,w,(i-first+1)*h,1};
+                b.dst_rc={x0,y0,0,x0+w,y0+h,1};pl_tex_blit(gpu,&b);
+                proof.status=Cue::Status::Present;
+                proof.cue=1;proof.glyphFingerprint=text(i);proof.placementFingerprint=3;
+                proof.captionBounds={x0,y0,x0+w,y0+h};
+            }
+            require(t.CaptureCompleteComposition(gpu,in,seq,text(i)!=0) &&
+                t.AnnotateCueMixEvidence(seq,proof),"Caption packet rejected");
+            if(i>=first)require(t.FilmFiPair(t.HistoryDepth()-2,in)==(text(i-1)==text(i)),
+                "Wrong caption pair admission");
+            double capture=ms(Clock::now()-start);
+            if(i<Preroll)continue;
+            for(double pts:t.outputs) {
+                if(!native)timer.until(origin+std::chrono::microseconds(int64_t((tick+5)*1000000./hz)));
+                const auto begin=Clock::now();
+                const int index=native?tick:tick*2/5;
+                t.outputPts=pts;
+                require(std::abs(pts-tick/hz)<1e-7 && t.SelectedPacketSequence()==uint64_t(index+1),
+                        "Caption lab skipped a scheduled picture");
+                const auto before=t.ProcessingSnapshot();
+                auto params=pl_render_fast_params;
+                require(t.Render(renderer,in,out,params,epoch),"Caption lab render failed");
+                t.MarkSubmitted();
+                pl_gpu_flush(gpu);
+                if(index>=first-1) {
+                    peakMs=std::max(peakMs,capture+ms(Clock::now()-begin));
+                    const auto& after=t.ProcessingSnapshot();
+                    const bool generated=after.filmFiGenerated>before.filmFiGenerated;
+                    require(after.outputRenders==before.outputRenders+1 &&
+                        t.LastSubtitleSequence()==(text(index)?uint64_t(index+1):0),"Wrong selected cue");
+                    require(after.filmFiCaptionBlends==before.filmFiCaptionBlends+(generated && text(index)) &&
+                        after.filmFiCaptionFallbacks==before.filmFiCaptionFallbacks,
+                        "Caption preservation failed or counted the wrong frame");
+                    const bool boundary=text(index)!=text(index+1) || (native && text(index-1)!=text(index));
+                    if(boundary) {
+                        require(!generated,"Blended across a caption change");
+                        ++boundaries;
+                    }
+                    const int n=int(tiles.size()),x=n%columns*w*2,y=n/columns*h;
+                    require(n<columns*rows,"Too many caption samples");
+                    for(int c=0;c<2;++c) {
+                        const int from=c?movieX:x0;
+                        b={};b.src=target;b.dst=cacheTiles.sheet;
+                        b.src_rc={from,y0,0,from+w,y0+h,1};
+                        b.dst_rc={x+c*w,y,0,x+(c+1)*w,y+h,1};pl_tex_blit(gpu,&b);
+                    }
+                    tiles.push_back({tick,index,generated});
+                }
+                capture=0.;++tick;
+            }
+        }
+        require(tick==(native?release+1:((release+1)*5+1)/2) && boundaries>=3,"Missing caption transition");
+        std::vector<unsigned char> sheet(size_t(p.w)*p.h*4);
+        pl_tex_transfer_params tx{};tx.tex=cacheTiles.sheet;tx.ptr=sheet.data();
+        require(pl_tex_download(gpu,&tx),"Caption sheet download failed");
+        int blends[3]={},peak[4]={};
+        double sharp=0.,warped=0.;
+        for(size_t n=0;n<tiles.size();++n) {
+            const auto& tile=tiles[n];
+            const int i=tile.index,word=text(i);
+            if(tile.generated)++blends[word];
+            for(int y=0;y<h;++y)for(int x=0;x<w;++x) {
+                const size_t idx=(n/columns*h+y)*p.w+n%columns*2*w+x;
+                if(word || !tile.generated) {
+                    const auto ref=pixel(i,x,y);
+                    const float a=word?coverage(x,y,word):0.f;
+                    const int bin=!word?3:a==1.f?0:a>0.f?1:2;
+                    int c=0;
+                    for(auto component:{ref.x,ref.y,ref.z}) {
+                        const int delta=int(sheet[4*idx+c++])-int(std::lround(XMConvertHalfToFloat(component)*255));
+                        peak[bin]=std::max(peak[bin],std::abs(delta));
+                    }
+                }
+                if(!tile.generated || !word)continue;
+                // Independent background check. A sharp whole-frame bypass
+                // must fail even if a counter incorrectly labels it generated.
+                const auto* src=&pixels[(y0+y)*Stride+movieX+x+i*step];
+                auto value=[&](int d){return double(XMConvertHalfToFloat(src[d].y));};
+                const double targetValue=native?.35*value(0)+.65*.125*(value(-8)+value(-7)+value(-3)+
+                    value(-2)+value(2)+value(3)+value(7)+value(8)):value(tile.tick*10-i*Pan);
+                const double observed=sheet[4*(idx+w)+1]/255.;
+                sharp+=std::abs(observed-value(0));
+                warped+=std::abs(observed-targetValue);
+            }
+        }
+        const int samples=(blends[1]+blends[2])*w*h;
+        std::printf("caption_hz=%.6f->%.6f output_tiles=%zu boundaries=%d fixed_blends=%d moving_blends=%d "
+            "max_rgb_delta8(core,edge,panel,absent)=%d,%d,%d,%d movie_mae(motion,sharp)=%.6f,%.6f peak_cpu_ms=%.3f\n",
+            fps,hz,tiles.size(),boundaries,blends[1],blends[2],peak[0],peak[1],peak[2],peak[3],
+            warped/std::max(samples,1),sharp/std::max(samples,1),peakMs);
+        std::fflush(stdout);
+        require(blends[1]>=8 && blends[2]>=8,"Stable captions suppressed FilmFI");
+        require(peak[0]<=2 && peak[1]<=2 && peak[2]<=2 && peak[3]<=2,"Glyph, backing or transition pixels changed");
+        require(warped<sharp*.75 && warped/samples<.015,"Moving background lost FilmFI interpolation");
+    }
     void checkCuesAndReset() {
         int tick=(Warm+Measure)*5/2,vetoes=0;
         for(int i=Sources;i<Sources+4;++i) {
@@ -840,16 +1021,25 @@ struct Fixture {
 
 int main(int argc,char** argv) {
     try {
+        const bool captions=argc==2 && std::string(argv[1])=="--caption-lab";
         const bool sportsOnly=argc==2 && std::string(argv[1])=="--sports-only";
         const bool sports20Only=argc==2 && std::string(argv[1])=="--sports20-only";
         const bool lab=argc==2 && std::string(argv[1])=="--lab";
         const bool variants=argc==2 && std::string(argv[1])=="--native-lab";
         const bool shot=argc==2 && std::string(argv[1])=="--native-shot";
         const bool native=shot || variants || (argc==2 && std::string(argv[1])=="--native60");
-        require(argc==1 || lab || native || sportsOnly || sports20Only,
-            "Usage: TemporalSmoke [--sports-only|--sports20-only|--lab|--native60|--native-lab|--native-shot]");
+        require(argc==1 || captions || lab || native || sportsOnly || sports20Only,
+            "Usage: TemporalSmoke [--caption-lab|--sports-only|--sports20-only|--lab|--native60|--native-lab|--native-shot]");
         Fixture f;
         f.init();
+        if(captions) {
+            f.checkStableCaptions(60000./1001.,true,100);
+            f.checkStableCaptions(60.,true,101);
+            f.checkStableCaptions(60.,false,102);
+            require(!f.errors.load(),"Caption lab libplacebo error");
+            std::puts("PASS 4K FilmFI stationary captions, moving background and cue boundaries");
+            return 0;
+        }
         if(!native && !lab && !sportsOnly && !sports20Only) {
             f.checkStartupPrograms();
             f.run(false);

@@ -1726,6 +1726,78 @@ TEST_CLASS(MotionRendererTests){public:
         t.Begin(settings,24,60,false,0,1,19,18./24,false,true,false,EOTF::PQ,ColorSpace::BT_2020,true);
         Assert::AreEqual(size_t(0),t.HistoryDepth(),L"A real format transition must retire the queue");
     }
+    TEST_METHOD(FilmFiCaptionProjectionUsesCurrentCropAndTargetWithoutChangingMovieGeometry) {
+        const pl_rect2df source{0,280,3840,1880},target{240,140,2160,940};
+        pl_rect2d result{};
+        auto map=[&](pl_rect2d bounds) {
+            return TemporalRenderer::MapFilmFiCaption(bounds,3840,2160,source,2400,1080,target,result);
+        };
+        Assert::IsTrue(map({801,1599,3039,1801}));
+        Assert::IsTrue(result.x0==638 && result.y0==797 && result.x1==1762 && result.y1==903);
+        Assert::IsFalse(map({800,1880,3040,1900}));
+        Assert::IsFalse(map({0,0,3840,280}));
+        Assert::IsFalse(map({0,200,3841,1900}));
+        Assert::IsTrue(TemporalRenderer::MapFilmFiCaption({0,1000,600,1080},1920,1080,{},
+            3840,2160,{},result));
+        Assert::IsTrue(result.x0==0 && result.y0==1996 && result.x1==1204 && result.y1==2160);
+        Assert::IsFalse(TemporalRenderer::MapFilmFiCaption({1,2,40,50},64,64,{64,0,0,64},64,64,{},result));
+    }
+    TEST_METHOD(FilmFiCompleteCaptionPairsRequireStableCueAndValidPixelBounds) {
+        using Cue=TemporalRenderer::CueMixEvidence;
+        using Status=Cue::Status;
+        GpuFixture g;
+        auto& t=g.temporal;
+        MotionConfig::Settings settings;
+        settings.smoothMotion="off";settings.filmFi=true;settings.deinterlace="off";
+        settings.filmFiSportsFps=60;settings.filmFiSportsMode="native_five_adaptive";
+        const Cue stable{Status::Present,7,101,201,301,{24,24,40,40}};
+        const Cue clear{Status::ConfirmedAbsent,0,0,0,301};
+        for(bool native:{false,true}) {
+            settings.filmFiSports=native;
+            const double hz=native?60000./1001.:24.;
+            const auto check=[&](Cue first,Cue second,bool expected) {
+                t.ResetHistoryAfterSourceGap();
+                for(uint64_t seq=1;seq<=2;++seq) {
+                    const auto& proof=seq==1?first:second;
+                    const bool caption=proof.status!=Status::ConfirmedAbsent;
+                    // Change only the background between complete RGB packets.
+                    std::vector<float> picture(64*64*4,1.f);
+                    for(int y=0;y<64;++y)for(int x=0;x<64;++x) {
+                        if(caption && x>=24 && x<40 && y>=24 && y<40)continue;
+                        picture[(y*64+x)*4+(seq==1?0:2)]=0.f;
+                    }
+                    g.UploadFloatPixels(g.clean,picture);
+                    t.Begin(settings,hz,native?hz:60.,false,0,1,seq,(seq-1)/hz,false,true);
+                    Assert::IsTrue(t.FilmFiActive() && t.CompositionEnabled());
+                    Assert::IsTrue(t.CaptureCompleteComposition(g.device->gpu,g.cleanInput,seq,caption));
+                    Assert::IsTrue(t.AnnotateCueMixEvidence(seq,proof));
+                }
+                Assert::AreEqual(expected,t.FilmFiPair(0,g.cleanInput));
+            };
+            check(stable,stable,true);
+            check(clear,clear,true);
+            check(stable,clear,false);
+            check(clear,stable,false);
+            check(stable,{},false);
+            check({},stable,false);
+            for(auto member:{&Cue::cue,&Cue::glyphFingerprint,&Cue::placementFingerprint,&Cue::contextFingerprint}) {
+                Cue changed=stable;
+                ++(changed.*member);
+                check(stable,changed,false);
+            }
+            Cue shifted=stable;
+            shifted.captionBounds={25,24,41,40};
+            check(stable,shifted,false);
+            const pl_rect2d invalid[]={{},{24,24,24,40},{24,40,40,24},
+                {-1,24,40,40},{24,-1,40,40},{24,24,65,40},{24,24,40,65}};
+            for(const auto& bounds:invalid) {
+                Cue unsafe=stable;
+                unsafe.captionBounds=bounds;
+                // Two identical bad rectangles still cannot identify pixels to protect.
+                check(unsafe,unsafe,false);
+            }
+        }
+    }
     TEST_METHOD(FilmFiRawSubtitleFallbackRequiresImmutableExactClearEvidence) {
         using Cue=TemporalRenderer::CueMixEvidence;
         GpuFixture g;
