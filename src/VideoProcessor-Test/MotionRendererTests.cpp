@@ -619,25 +619,35 @@ TEST_CLASS(MotionRendererTests){public:
         Assert::IsTrue(worker.Get("99") == NlsPipelinePreparation::Status::Missing);
     }
     TEST_METHOD(NlsPreparedProfilesSurviveOffAndOtherSelections) {
+        using Status = NlsPipelinePreparation::Status;
+        std::atomic<int> compilations{0};
         NlsPipelinePreparation worker;
-        int compilations = 0;
-        for (const auto* key : {"standard", "plus"}) {
-            Assert::IsTrue(worker.Submit(key, [&] { ++compilations; return true; }));
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-            while (worker.Get(key) == NlsPipelinePreparation::Status::Pending &&
-                std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
-            Assert::IsTrue(worker.Get(key) == NlsPipelinePreparation::Status::Ready);
-            worker.Invalidate(false); // Off, followed by another selection.
+        // Exercise the handoff back to the waiting worker many times. The
+        // production mailbox intentionally declines admission on contention.
+        // Retry only admission, under the same deadline as completion. A
+        // failed or superseded job must still fail this test.
+        for (int cycle = 0; cycle < 64; ++cycle) {
+            for (const auto* key : {"standard", "plus"}) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (!worker.Submit(key, [&] { ++compilations; return true; })) {
+                    Assert::IsTrue(std::chrono::steady_clock::now() < deadline);
+                    std::this_thread::yield();
+                }
+                while (worker.Get(key) == Status::Pending &&
+                    std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+                Assert::IsTrue(worker.Get(key) == Status::Ready);
+                worker.Invalidate(false); // Off, followed by another selection.
+            }
+            for (int toggle = 0; toggle < 20; ++toggle) {
+                worker.Invalidate(false);
+                Assert::IsTrue(worker.Get(toggle % 2 ? "plus" : "standard") == Status::Ready);
+            }
+            Assert::AreEqual(2 * (cycle + 1), compilations.load());
+            Assert::IsTrue(worker.Get("changed-shader-or-source") == Status::Missing);
+            worker.Invalidate();
+            Assert::IsTrue(worker.Get("plus") == Status::Missing);
+            Assert::IsTrue(worker.Get("standard") == Status::Missing);
         }
-        for (int toggle = 0; toggle < 20; ++toggle) {
-            worker.Invalidate(false);
-            Assert::IsTrue(worker.Get(toggle % 2 ? "plus" : "standard") == NlsPipelinePreparation::Status::Ready);
-        }
-        Assert::AreEqual(2, compilations);
-        Assert::IsTrue(worker.Get("changed-shader-or-source") == NlsPipelinePreparation::Status::Missing);
-        worker.Invalidate();
-        Assert::IsTrue(worker.Get("plus") == NlsPipelinePreparation::Status::Missing);
-        Assert::IsTrue(worker.Get("standard") == NlsPipelinePreparation::Status::Missing);
     }
     TEST_METHOD(NlsPreparationRetainsAllExactProfilesUntilDeviceReset) {
         using Status = NlsPipelinePreparation::Status;
@@ -754,7 +764,10 @@ TEST_CLASS(MotionRendererTests){public:
             std::this_thread::yield();
         Assert::IsTrue(worker.Get("bad") == NlsPipelinePreparation::Status::Failed);
         worker.Invalidate();
-        Assert::IsTrue(worker.Submit("bad", [] {return true;}));
+        while (!worker.Submit("bad", [] {return true;})) {
+            Assert::IsTrue(std::chrono::steady_clock::now() < end);
+            std::this_thread::yield();
+        }
         while(worker.Get("bad") == NlsPipelinePreparation::Status::Pending && std::chrono::steady_clock::now() < end)
             std::this_thread::yield();
         Assert::IsTrue(worker.Get("bad") == NlsPipelinePreparation::Status::Ready);
