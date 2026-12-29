@@ -5748,6 +5748,9 @@ struct LibplaceboVideoRenderer::Impl
     bool smActiveTraceAnnounced=false;
     uint64_t cueEvidencePresent=0,cueEvidenceAbsent=0,cueEvidenceUnknown=0,cueEvidenceRejected=0;
     uint64_t cueEvidenceClear=0,cueEvidenceNative=0;
+    struct NativeMixWindow {
+        uint64_t clear=0,text=0,absent=0,present=0,missing=0,ineligible=0,invalid=0,limited=0,unverified=0;
+    } nativeMixWindow;
     double cueEvidenceTotalMs=0,cueEvidencePeakMs=0;
     uint64_t incidentAttemptSerial=0;
     AnalysisPerformanceWindow analysisPerformance;
@@ -17940,12 +17943,32 @@ struct LibplaceboVideoRenderer::Impl
                 cueEvidenceTotalMs+=evidenceMs;
                 cueEvidencePeakMs=std::max(cueEvidencePeakMs,evidenceMs);
                 using EvidenceStatus=TemporalRenderer::CueMixEvidence::Status;
-                if(!temporalRenderer.AnnotateCueMixEvidence(sourceSequence,evidence))++cueEvidenceRejected;
+                const bool annotated=temporalRenderer.AnnotateCueMixEvidence(sourceSequence,evidence);
+                if(!annotated)++cueEvidenceRejected;
                 else if(evidence.status==EvidenceStatus::Present)++cueEvidencePresent;
                 else if(evidence.status==EvidenceStatus::ConfirmedAbsent)++cueEvidenceAbsent;
                 else if(evidence.status==EvidenceStatus::MixClear)++cueEvidenceClear;
                 else if(evidence.status==EvidenceStatus::NativeText)++cueEvidenceNative;
                 else ++cueEvidenceUnknown;
+                // Only count newly captured Reconstruction packets. No pixel
+                // reads, waiting or per-frame logging on the presentation path.
+                if (sourcePreparationContext.subtitleMode==static_cast<int>(SubtitlePreviewMode::GeneratedGrayBackground) &&
+                    temporalRenderer.FilmFiActive()) {
+                    auto& stats=nativeMixWindow;
+                    using Scan=SubtitleNativeMix::Scan;
+                    if (!annotated) ++stats.unverified;
+                    else if (evidence.status==EvidenceStatus::MixClear) ++stats.clear;
+                    else if (evidence.status==EvidenceStatus::NativeText) ++stats.text;
+                    else if (evidence.status==EvidenceStatus::Present) ++stats.present;
+                    else if (evidence.status==EvidenceStatus::ConfirmedAbsent) ++stats.absent;
+                    else switch(currentSubtitlePreview.current.nativeMix.scan) {
+                    case Scan::NotRequested: ++stats.missing; break;
+                    case Scan::Ineligible: ++stats.ineligible; break;
+                    case Scan::InvalidInput: ++stats.invalid; break;
+                    case Scan::WorkLimit: ++stats.limited; break;
+                    case Scan::Complete: ++stats.unverified; break;
+                    }
+                }
             }
         }
         sourcePreparationReceipt.Commit(sourcePreparationContext,true,
@@ -23808,6 +23831,14 @@ releaseDriftBaseRetention =
                     processed.cueTrialAvoidedFallback-oldProcessing.cueTrialAvoidedFallback,
                     temporalRenderer.CueBoundaryDecisionName(),cueEvidencePresent,cueEvidenceAbsent,
                     cueEvidenceUnknown,cueEvidenceRejected,cueEvidenceTotalMs,cueEvidencePeakMs,cueEvidenceClear,cueEvidenceNative);
+                const auto& mix=nativeMixWindow;
+                if (mix.clear || mix.text || mix.absent || mix.present || mix.missing ||
+                    mix.ineligible || mix.invalid || mix.limited || mix.unverified) {
+                    DebugLog::Log("VP FilmFI Reconstruction evidence: source=%llu clear=%llu native_text=%llu absent=%llu caption=%llu missing=%llu ineligible=%llu invalid=%llu work_limit=%llu unverified=%llu",
+                        sourceSequence,mix.clear,mix.text,mix.absent,mix.present,mix.missing,
+                        mix.ineligible,mix.invalid,mix.limited,mix.unverified);
+                    nativeMixWindow={};
+                }
                 lastPictureProcessingStatistics=processed;
                 const auto worker=lookaheadMeasurementWorker.Snapshot();
                 const auto& old=previousWorkerMetrics;

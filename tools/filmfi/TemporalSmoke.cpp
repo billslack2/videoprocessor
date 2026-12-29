@@ -531,7 +531,10 @@ struct Fixture {
             }
             require(t.CaptureCompleteComposition(gpu,in,seq,caption),"Sports capture failed");
             Cue proof{};proof.contextFingerprint=epoch;
-            proof.status=caption?Cue::Status::Present:Cue::Status::ConfirmedAbsent;
+            // The full-height 59.94 path only proves mixing safety. Exercise
+            // the independent bar-absence contract at exact 60 Hz as well.
+            proof.status=caption?Cue::Status::Present:
+                (native && hz<60.0?Cue::Status::MixClear:Cue::Status::ConfirmedAbsent);
             if(caption) { proof.cue=1;proof.glyphFingerprint=2;proof.placementFingerprint=3; }
             require(t.AnnotateCueMixEvidence(seq,proof) && t.HasCurrentFrame(seq) && t.HistoryDepth()<=8,
                 "Sports lost its current input or cue");

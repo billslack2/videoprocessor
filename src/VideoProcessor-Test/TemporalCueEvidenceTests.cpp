@@ -245,6 +245,55 @@ public:
         Assert::IsTrue(scan(700,0).status==Status::Unknown);
     }
 
+    TEST_METHOD(UhdReconstructionSeparatesDenseTextureFromLateTextAndIncompleteScans) {
+        using Scan=SubtitleNativeMix::Scan;
+        constexpr int w=3840,h=2160;
+        auto worker=std::make_unique<SubtitleMeasurementSampler>();
+        auto input=std::make_unique<Source>();
+        std::vector<uint16_t> image(size_t(w)*h*2,512<<6);
+        AnalysisLumaSource pixels{reinterpret_cast<const uint8_t*>(image.data()),image.size()*2,
+            w,h,w*2,w*2,AnalysisLumaFormat::P210,VideoFrameEncoding::V210,ColorSpace::BT_2020,3};
+        input->composed=false;input->complete=false;input->placement={};input->accepted={};
+        auto& context=input->context;
+        auto scan=[&](int phase,bool text,bool overload) {
+            // 16,200 low-contrast crossings at 4K. None is ink. A single
+            // caption near the last row must still be seen after all of them.
+            for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
+                const int v=overload?(((x/4)%3)*200+80):(((x+phase+y/8)%64)<32 ? 255 : 321);
+                image[size_t(y)*w+x]=uint16_t(v<<6);
+            }
+            if (text) for(int y=h-48;y<h-24;++y) {
+                std::fill_n(image.begin()+y*w+1472,128,uint16_t(112<<6));
+                std::fill_n(image.begin()+y*w+1500,48,uint16_t(500<<6));
+            }
+            ++context.identity.acceptedSequence;++context.identity.sourceFrameNumber;
+            context.identity.captureTimestamp+=16683;
+            SubtitleBoxObservation key;
+            key.width=w;key.height=h;key.identity=context.identity;key.analysisStride=1;
+            key.policyGeneration=context.policyGeneration;key.continuityGeneration=context.continuityGeneration;
+            key.sharedPicture.required=true;key.sharedPicture.identity=key.identity;key.measureNativeMix=true;
+            const auto frame=worker->MeasureForPresentation(pixels,key,{},59.94,{},false,[](const auto&){});
+            SubtitleBoxLookahead::ResolveInto(input->preview,&frame,1,key.policyGeneration,key.continuityGeneration);
+            Assert::IsFalse(ConfirmedSubtitleAbsentForPresentation(frame,input->accepted,key.identity));
+            Assert::IsFalse(frame.barAuthority);
+            return input->Build();
+        };
+        const auto a=scan(0,false,false),b=scan(5,false,false);
+        Assert::IsTrue(a.status==Status::MixClear && b.status==Status::MixClear);
+        Assert::IsTrue(TemporalRenderer::CompareCueMixEvidence(a,b)==Relation::Compatible);
+        auto& native=input->preview.current.nativeMix;
+        Assert::IsTrue(native.scan==Scan::Complete);
+        native.scan=Scan::WorkLimit;
+        Assert::IsTrue(input->Build().status==Status::Unknown);
+        const auto caption=scan(10,true,false);
+        Assert::IsTrue(caption.status==Status::NativeText);
+        Assert::IsTrue(TemporalRenderer::CompareCueMixEvidence(b,caption)==Relation::Changed);
+        Assert::IsTrue(scan(15,false,false).status==Status::MixClear);
+        Assert::IsTrue(scan(20,false,true).status==Status::Unknown);
+        Assert::IsTrue(native.scan==Scan::WorkLimit && !native.policy && !native.identity.acceptedSequence);
+        Assert::IsTrue(scan(25,false,false).status==Status::MixClear);
+    }
+
     TEST_METHOD(AbsenceRequiresExactCompletedEmptyScanAndUncomposedPixels) {
         const Source present;
         Source blank(41),nextBlank(42);

@@ -11,6 +11,15 @@
 struct SubtitleNativeMix {
     ActivePictureFrameIdentity identity{};
     uint64_t policy=0,continuity=0,strokes=0;
+    // A diagnostic only. A partial scan has no identity and can never
+    // authorize mixing, caption absence or cleanup.
+    enum class Scan { NotRequested, Ineligible, InvalidInput, WorkLimit, Complete };
+    Scan scan=Scan::NotRequested;
+    static SubtitleNativeMix Unverified(Scan reason) {
+        SubtitleNativeMix result;
+        result.scan=reason;
+        return result;
+    }
 
     template<class Observation>
     static bool Eligible(const Observation& o) {
@@ -28,11 +37,12 @@ struct SubtitleNativeMix {
 
     template<class Observation>
     static SubtitleNativeMix Measure(const AnalysisLumaSource& s,const Observation& o) {
-        if(!Eligible(o) || !s.IsValid() || s.width!=o.width || s.height!=o.height ||
+        if(!Eligible(o))return Unverified(Scan::Ineligible);
+        if(!s.IsValid() || s.width!=o.width || s.height!=o.height ||
             !o.identity.acceptedSequence || !o.identity.transportGeneration || !o.identity.sourceFormatGeneration ||
             !o.policyGeneration || !o.continuityGeneration ||
             (s.generation!=o.identity.sourceFormatGeneration && s.generation!=o.identity.transportGeneration))
-            return {};
+            return Unverified(Scan::InvalidInput);
 
         // At most 1024 x 270 samples, including centered HDMI text. Bound
         // processing of dense patterns and fail closed on incomplete reads.
@@ -48,14 +58,19 @@ struct SubtitleNativeMix {
         struct Cluster { unsigned last=0,run=0;uint64_t start=0; };
         std::array<Cluster,1024> ink{};
         uint64_t signature=14695981039346656037ull;
-        unsigned edges=0,strokesFound=0;
+        // Budget the extra work, not the number of brightness crossings.
+        // A fine texture can cross 280 thousands of times without a single
+        // high-contrast stroke. The base pass reads at most 1024 x 270
+        // samples. Allow two more passes' worth of probes in aggregate.
+        constexpr unsigned maxProbes=2*1024*270;
+        unsigned probes=0,strokesFound=0;
         auto add=[&](uint64_t value) {
             signature=(signature^value)*1099511628211ull;
             ++strokesFound;
         };
         for(int y=0;y<s.height;y+=dy) {
             const auto* data=s.data+size_t(y)*s.rowBytes;
-            if(!planar && !s.SampleRow(y,0,dx,row.data(),columns))return {};
+            if(!planar && !s.SampleRow(y,0,dx,row.data(),columns))return Unverified(Scan::InvalidInput);
             auto sample=[&](int x) -> int {
                 if(!planar)return row[x].luma;
                 uint16_t word;
@@ -69,12 +84,16 @@ struct SubtitleNativeMix {
                 const int value=sample(x),before=previous;
                 previous=value;
                 if(value<280 || (before>=280 && value-before<144))continue;
-                if(++edges>4096)return {};
+                // The two fixed look-behind reads are bounded per grid
+                // sample. Count them together with variable-width probes.
+                probes+=2;
+                if(probes>maxProbes)return Unverified(Scan::WorkLimit);
                 int low=before;
                 for(int d=2;d<=3 && d<=x;++d)low=(std::min)(low,sample(x-d));
                 if(low>208 && value-low<180)continue;
                 int end=x+1,peak=value;
                 while(end<columns && end-x<=span) {
+                    if(++probes>maxProbes)return Unverified(Scan::WorkLimit);
                     const int level=sample(end);
                     if(level<=208 || peak-level>=180)break;
                     peak=(std::max)(peak,level);
@@ -94,7 +113,8 @@ struct SubtitleNativeMix {
                         // remove a stroke from an otherwise stable cue.
                         for(int xx:{x,(x+end-1)/2,end-1}) {
                             AnalysisLumaSample probe;
-                            if(!s.Sample(xx*dx,yy,probe))return {};
+                            if(++probes>maxProbes)return Unverified(Scan::WorkLimit);
+                            if(!s.Sample(xx*dx,yy,probe))return Unverified(Scan::InvalidInput);
                             if(int(probe.luma)!=peak){column=false;break;}
                         }
                         if(!column)break;
@@ -124,6 +144,7 @@ struct SubtitleNativeMix {
                 ++c.run;
             }
         }
-        return {o.identity,o.policyGeneration,o.continuityGeneration,strokesFound?(signature?signature:1):0};
+        return {o.identity,o.policyGeneration,o.continuityGeneration,
+            strokesFound?(signature?signature:1):0,Scan::Complete};
     }
 };

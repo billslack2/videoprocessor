@@ -106,6 +106,7 @@ Evidence Build(const SubtitleBoxPreview& preview,const SubtitleBoxResult& accept
         if(context.subtitleMode==static_cast<int>(SubtitlePreviewMode::GeneratedGrayBackground) &&
             !absenceConfirmed && !accepted.detected && !accepted.held && !accepted.confirmationPending &&
             !accepted.workLimit && !accepted.lineCount && !placement.valid &&
+            native.scan==SubtitleNativeMix::Scan::Complete &&
             native.policy==context.policyGeneration && native.continuity==context.continuityGeneration &&
             SameAnalysisFrameIdentity(native.identity,id) && SubtitleNativeMix::Eligible(current))
             return {native.strokes?Status::NativeText:Status::MixClear,0,native.strokes,0,
