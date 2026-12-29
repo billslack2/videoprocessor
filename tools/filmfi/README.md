@@ -15,7 +15,10 @@ vetoes. First demand counts each ticket once. The lookup log counts both sides
 of every eligible center, so a single late pair can affect two centers.
 The five-second intervals can cross ticket boundaries. The display-slot
 timeout path reconciles a late signal only for a successful matched-rate
-progressive Native 60 submission or the existing direct path.
+progressive Native 60 submission or the existing direct path. If the
+recovery submission also times out in Native 60, VP checks once for an
+already available signal before the next dequeue. A miss does not arm another
+wait. The flip log separates eligibility, a signal owed and a one-shot probe.
 
 ## Native 60 comparison profiles (private V3 or newer provider)
 

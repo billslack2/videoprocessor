@@ -1480,6 +1480,42 @@ namespace Tests
             Assert::IsFalse(credit.owed || credit.recovering);
         }
 
+        TEST_METHOD(Native60DoubleTimeoutOnlyRetiresAnImmediateSignalOnce)
+        {
+            using Credit = DxgiFlipQueue::LateCredit;
+            // 3080 trace, submissions 11926 and 11927: 30.201 and 22.785 ms
+            // watchdogs, with a ready signal (0.002 ms) on the following wait.
+            for (auto probe : {DWORD(WAIT_OBJECT_0), DWORD(WAIT_TIMEOUT), DWORD(WAIT_FAILED)}) {
+                Credit c;
+                c.Submitted(true, true, S_OK, true);
+                Assert::IsTrue(c.Consume(WAIT_OBJECT_0));
+                c.Submitted(true, true, S_OK, true);
+                Assert::IsTrue(c.immediateOnly && !c.owed && !c.recovering);
+                Assert::IsFalse(c.Consume(WAIT_OBJECT_0));
+                Assert::IsTrue(c.ProbeResult(probe) == (probe == WAIT_OBJECT_0));
+                Assert::IsFalse(c.ProbeResult(WAIT_OBJECT_0));
+                Assert::IsFalse(c.immediateOnly || c.owed);
+                c.Submitted(true, probe == WAIT_OBJECT_0, S_OK, true);
+                Assert::IsFalse(c.immediateOnly || c.owed || c.recovering);
+            }
+        }
+
+        TEST_METHOD(Native60DoubleTimeoutCannotCrossModesFailuresOrNormalPresents)
+        {
+            using Credit = DxgiFlipQueue::LateCredit;
+            for (bool first : {false,true}) for (bool second : {false,true})
+            for (auto hr : {HRESULT(S_OK), HRESULT(DXGI_STATUS_OCCLUDED), HRESULT(DXGI_ERROR_DEVICE_REMOVED)})
+            for (bool timeout : {false,true}) {
+                Credit c;
+                c.Submitted(true, true, S_OK, first);
+                Assert::IsTrue(c.Consume(WAIT_OBJECT_0));
+                c.Submitted(true, timeout, hr, second);
+                Assert::IsTrue(c.immediateOnly == (first && second && timeout && hr == S_OK));
+                c = {};
+                Assert::IsFalse(c.ProbeResult(WAIT_OBJECT_0));
+            }
+        }
+
         TEST_METHOD(LateSlotSettlementRequiresMatchedOutputAndPersistentSurplus)
         {
             using Credit = DxgiFlipQueue::LateCredit;

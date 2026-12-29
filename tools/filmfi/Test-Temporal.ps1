@@ -39,7 +39,7 @@ $report=Join-Path $root ("$program-"+(Get-Date -Format 'yyyyMMdd-HHmmss-fff')+'.
 call "$vc" -vcvars_ver=14.44.35207 >nul
 if errorlevel 1 exit /b 1
 if not "%VCToolsVersion%"=="14.44.35207" exit /b 2
-cl /nologo /MD /EHsc /std:c++17 /O2 /DNDEBUG /D_AFXDLL /D_UNICODE /DUNICODE /I"$repo\src\VideoProcessor-Lib" /I"$runtime\include" "$PSScriptRoot\$program.cpp" /link "$runtime\lib\libplacebo-388.lib" d3d11.lib dxgi.lib
+cl /nologo /MD /EHsc /std:c++17 /O2 /DNDEBUG /D_AFXDLL /D_UNICODE /DUNICODE /I"$repo\src\VideoProcessor-Lib" /I"$runtime\include" "$PSScriptRoot\$program.cpp" "$repo\src\VideoProcessor-Lib\DisplayRefreshRatePolicy.cpp" /link "$runtime\lib\libplacebo-388.lib" d3d11.lib dxgi.lib
 exit /b %errorlevel%
 "@ | Set-Content -LiteralPath $cmd -Encoding ascii
 $oldPath=$env:PATH

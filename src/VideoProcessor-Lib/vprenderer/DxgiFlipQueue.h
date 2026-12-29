@@ -23,8 +23,8 @@ public:
     using Lease = std::shared_ptr<Signal>;
 
     // Only a successful timeout fallback can leave an unmatched signal.
-    // One subsequent signal belongs to that submitted frame. Never carry a
-    // balance across replacement, failure or a second bypass.
+    // One subsequent signal belongs to that submitted frame. Clear on
+    // replacement or failure. A second bypass never arms another wait.
     struct LateCredit
     {
         // A slow display can take longer than the watchdog on a healthy
@@ -54,10 +54,24 @@ public:
         }
         bool recovering = false;
         bool owed = false;
-        void Submitted(bool reconcile, bool timeout, HRESULT result)
+        bool nativeDebt = false, immediateOnly = false;
+        void Submitted(bool reconcile, bool timeout, HRESULT result, bool native60 = false)
         {
-            owed = reconcile && timeout && result == S_OK && !recovering;
+            const bool accepted = reconcile && timeout && result == S_OK;
+            // A second Native 60 watchdog Present can itself leave a signal.
+            // The next dequeue may retire it ONLY if it is already signalled.
+            // Clear nativeDebt here so that a third timeout cannot chain.
+            immediateOnly = accepted && native60 && recovering && nativeDebt;
+            owed = accepted && !recovering;
+            nativeDebt = owed && native60;
             recovering = false;
+        }
+        bool ProbeResult(DWORD result)
+        {
+            if (!immediateOnly) return false;
+            immediateOnly = false;
+            recovering = result == WAIT_OBJECT_0;
+            return recovering;
         }
         bool Consume(DWORD result)
         {
@@ -183,11 +197,21 @@ public:
         return Same(lease) && !reserved && lateCredit.Consume(result);
     }
 
+    bool LateSignalOwed() const { return lateCredit.owed; }
+    bool ImmediateProbePending() const { return lateCredit.immediateOnly; }
+    // Called at most once before the pre-dequeue wait, under renderMutex.
+    // No waiting for the optional probe. The regular watchdog is unchanged.
+    bool ProbeImmediateSignal(const Lease& lease)
+    {
+        if (!lateCredit.immediateOnly || !Same(lease) || reserved || waitStart) return false;
+        return lateCredit.ProbeResult(Wait(lease, 0));
+    }
+
     // Only after a proven timeout surplus and a normal third-slot wait.
     // The following source must acquire its own slot in the ordinary way.
     bool RetireReservedMotionCredit()
     {
-        if (!HasCredit() || TimedOut() || lateCredit.owed || lateCredit.recovering) return false;
+        if (!HasCredit() || TimedOut() || lateCredit.owed || lateCredit.recovering || lateCredit.immediateOnly) return false;
         reserved=false;
         eligible.store(false,std::memory_order_release);
         return true;
@@ -199,7 +223,7 @@ public:
     bool ReserveReadySlot()
     {
         auto pending = Pending();
-        if (!pending || waitStart || lateCredit.owed || lateCredit.recovering ||
+        if (!pending || waitStart || lateCredit.owed || lateCredit.recovering || lateCredit.immediateOnly ||
             bypass || Wait(pending, 0) != WAIT_OBJECT_0) return false;
         BeginWait();
         return Complete(pending, WAIT_OBJECT_0);
@@ -210,10 +234,10 @@ public:
     bool TryRetireSpare()
     {
         auto pending = Pending();
-        return pending && !lateCredit.owed && Wait(pending, 0) == WAIT_OBJECT_0;
+        return pending && !lateCredit.owed && !lateCredit.immediateOnly && Wait(pending, 0) == WAIT_OBJECT_0;
     }
 
-    HRESULT Present(IDXGISwapChain* chain, bool reconcileLateCredit = false)
+    HRESULT Present(IDXGISwapChain* chain, bool reconcileLateCredit = false, bool native60 = false)
     {
         const bool async = HasCredit();
         const bool timedOut = reserved && TimedOut();
@@ -230,7 +254,7 @@ public:
             ++busyRetries;
             hr = chain->Present(1, 0);
         }
-        lateCredit.Submitted(reconcileLateCredit && Active(), timedOut, hr);
+        lateCredit.Submitted(reconcileLateCredit && Active(), timedOut, hr, native60);
         return hr;
     }
 
