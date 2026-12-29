@@ -159,7 +159,7 @@ private:
     uint64_t sportsOrigin=0;
     // A verified trim is a hole in the input timeline, not a change of GPU
     // or format. Pending centers still own their exact source and presentation.
-    uint64_t expectedAfterTrim=0, nativeSegment=0, processedSegment=0;
+    uint64_t expectedAfterTrim=0, nativeSegment=0, processedSegment=0, nativeSubtitleBoundary=0;
     bool pendingComposition=false;
     EOTF inputEotf=EOTF::UNKNOWN;
     ColorSpace inputColor=ColorSpace::UNKNOWN;
@@ -223,7 +223,7 @@ private:
         if(gpu)pl_tex_destroy(gpu,&compositionSurface);
         pl_dispatch_destroy(&sportsBlend);
         sportsOrigin=0;
-        expectedAfterTrim=nativeSegment=processedSegment=0;
+        expectedAfterTrim=nativeSegment=processedSegment=nativeSubtitleBoundary=0;
         nativeMode=false;initialized=false;pendingComposition=false;
         lastSequence=0;lastSubtitleSequence=0;lastSourceDiscontinuity=false;outputs.clear();
     }
@@ -377,6 +377,34 @@ public:
     // Same-device queue recovery drops every packet and HDR/mix observation.
     // Keeping compiled programs prevents recovery from recompiling each frame.
     void ResetHistoryAfterSourceGap(){ResetHistory(true);}
+    // The host has both immutable presentation records and certified a
+    // subtitle-only edit. Retain the last two unshown centers in order.
+    // Begin still checks the signal, cadence, motion settings and device.
+    bool CarryNativeSubtitleChange(uint64_t previousEpoch,uint64_t nextEpoch,
+                                   uint64_t nextSequence,bool nextComposition) {
+        const size_t n=history.size();
+        if(!initialized || !filmFiActive || !settings.Native60() || !ProgressiveMix() ||
+           generation!=previousEpoch || previousEpoch==nextEpoch || nativeMode ||
+           expectedAfterTrim || nextSequence<4 || lastSequence+1!=nextSequence ||
+           lastSourceDiscontinuity || skipOutput || outputs.size()!=1 ||
+           !submittedOutputAvailable || submittedOutputPts!=outputPts || n<3 ||
+           history[n-3]->pts!=submittedOutputPts || history[n-3]->sequence!=nextSequence-3 ||
+           history[n-2]->sequence!=nextSequence-2 || history.back()->sequence!=lastSequence ||
+           history.back()->pts!=previousPts || history[n-2]->pts<=submittedOutputPts ||
+           history[n-2]->pts>=previousPts)return false;
+        // An original remains raw. It does not acquire either normalized
+        // pixels or proof of caption absence just because the mode changed.
+        for(size_t i=n-2;i<n;++i)
+            if(!history[i]->completeComposition)history[i]->rawSubtitleFallback=true;
+        nativeSubtitleBoundary=nativeSegment=nextSequence;
+        generation=nextEpoch;
+        composition=nextComposition;
+        return true;
+    }
+    bool NativeSubtitleTail(uint64_t selected) const {
+        return selected && selected<nativeSubtitleBoundary && nativeSubtitleBoundary-selected<=2;
+    }
+
     // The host certifies that only these contiguous, unsubmitted queue
     // entries were retired. Verify both already-owned, not-yet-shown centers.
     // They can straddle an earlier trim, so compare the actual ordered packets
@@ -1234,7 +1262,9 @@ public:
         pl_frame_clear(gpu,&destination,black);
         processing.frame_mixer=nullptr;
         processing.deinterlace_params=interlaced&&!nativeMode?&algorithm:nullptr;
-        if(composition && !packet.rawSubtitleFallback)processing.deband_params=nullptr; // Already normalized.
+        // Two retiring Native 60 packets can still belong to the previous mode.
+        if(packet.completeComposition || (composition && !packet.rawSubtitleFallback))
+            processing.deband_params=nullptr; // Already normalized.
         processing.dither_params=nullptr;processing.error_diffusion=nullptr;
         processing.blend_params=nullptr;
         const uint64_t priorTraceSource=trace?trace->currentSource:0;
@@ -1518,7 +1548,10 @@ public:
         const auto& a=*history[index];const auto& b=*history[index+1];
         // Same-geometry raw and normalized packets are still different
         // processing contracts. Never interpolate across that boundary.
-        if(a.rawSubtitleFallback!=b.rawSubtitleFallback)return FilmFiGuard::Protected;
+        // Present a retiring center exactly once without blending it into
+        // either the previous or the new subtitle treatment.
+        if(NativeSubtitleTail(a.sequence) || NativeSubtitleTail(b.sequence) ||
+           a.rawSubtitleFallback!=b.rawSubtitleFallback)return FilmFiGuard::Protected;
         if(a.nativeSegment!=b.nativeSegment || b.sequence!=a.sequence+1 ||
            std::abs((b.pts-a.pts)/sourceDuration-1.0)>.02)
             return FilmFiGuard::Continuity;

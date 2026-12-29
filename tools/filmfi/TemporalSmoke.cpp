@@ -709,6 +709,64 @@ struct Fixture {
         std::printf("native_trim mode=%s inputs=%zu outputs=%zu trims=3 retired=4\n",
             settings.filmFiSportsMode.c_str(),count,count-2);
     }
+    void checkNativeSubtitleChanges(int epoch) {
+        t.Clear();
+        const double hz=60000./1001.;
+        settings.filmFiSports=true;settings.filmFiSportsFps=60;
+        settings.filmFiSportsMode="native_five_adaptive";settings.filmFiStrength=100;
+        in.color=pl_color_space_srgb;
+        auto before=t.ProcessingSnapshot();
+        for(uint64_t seq=1;seq<=24;++seq) {
+            const bool composed=seq>=7 && seq<15;
+            const bool pending=seq==7 || seq==8;
+            if(seq==7 || seq==15) {
+                require(!t.CarryNativeSubtitleChange(epoch+1,epoch+2,seq,composed),
+                    "Accepted a stale subtitle epoch");
+                require(!t.CarryNativeSubtitleChange(epoch,epoch+1,seq+1,composed),
+                    "Accepted an unverified source gap");
+                require(t.CarryNativeSubtitleChange(epoch,epoch+1,seq,composed),
+                    "Rejected intact pending pictures");
+                ++epoch;
+            }
+            t.Begin(settings,hz,hz,false,0,epoch,seq,seq/hz,false,composed,false,
+                EOTF::SDR,ColorSpace::REC_709,pending);
+            const unsigned value=unsigned(seq%6)+1;
+            const float color[]={float(value&1),float((value>>1)&1),float((value>>2)&1),1};
+            pl_tex_clear(gpu,source,color);
+            const bool caption=seq==14;
+            if(caption) {
+                pl_tex_blit_params b{};b.src=cue;b.dst=source;
+                b.dst_rc={W/2-32,H/2-16,0,W/2+32,H/2+16,1};pl_tex_blit(gpu,&b);
+            }
+            if(composed && !pending)require(t.CaptureCompleteComposition(gpu,in,seq,caption),"Capture subtitle");
+            else require(t.Capture(gpu,in,seq),"Capture original");
+            if(seq<3)continue;
+            const auto center=seq-2;
+            const bool retiring=seq==7 || seq==8 || seq==15 || seq==16;
+            require(t.NativeSubtitleTail(center)==retiring && t.SelectedPacketSequence()==center &&
+                std::abs(t.SelectedPacketPts()-center/hz)<1e-7,"Subtitle switch skipped or replayed source");
+            auto params=pl_render_fast_params;
+            const auto previous=t.ProcessingSnapshot();
+            require(t.Render(renderer,in,out,params,epoch),"Subtitle switch draw");
+            t.MarkSubmitted();
+            if(!retiring)continue;
+            RendererHdrStatus hdr{};
+            require(t.HdrStatusSnapshot(hdr) && hdr.sourceSequence==center &&
+                t.LastSubtitleSequence()==(center==14?center:0),"Wrong source metadata or cue");
+            require(t.ProcessingSnapshot().nativeBlends==previous.nativeBlends,
+                "Interpolated across subtitle change");
+            saveCenter();read();
+            const int pixel=(SampleH/2*SampleW+SampleW/2)*4;
+            for(unsigned c=0;c<3;++c) {
+                const bool high=((center%6+1)>>c)&1;
+                require(high?readback[c]>245:readback[c]<10,"Lost original on switch");
+                require((high || center==14)?readback[pixel+c]>245:readback[pixel+c]<10,
+                    "Lost delayed cue on switch");
+            }
+        }
+        require(t.ProcessingSnapshot().outputRenders==before.outputRenders+22,"Subtitle switch re-primed");
+        std::puts("PASS Native 60 subtitle changes both directions, four pending originals and cue");
+    }
     void checkTrimInvalidation() {
         // Begin must consume a trim proof exactly once. Any new context, raw
         // signal break, unexpected source or timestamp starts a fresh queue.
@@ -822,6 +880,7 @@ int main(int argc,char** argv) {
                 for(double hz:{60000./1001.,60.})f.runSports(hz,100,epoch++,60,mode);
             f.checkNativeRecovery(false,epoch++);
             f.checkNativeRecovery(true,epoch++);
+            f.checkNativeSubtitleChanges(epoch+10);
             f.checkTrimInvalidation();
             require(f.errors.load()==0,"Native variants libplacebo error");
             std::puts("PASS Native 60 Ultra, Five-Sample, Adaptive, Five-Sample Adaptive");

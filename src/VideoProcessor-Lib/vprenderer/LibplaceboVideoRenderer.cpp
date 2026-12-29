@@ -5940,6 +5940,7 @@ struct LibplaceboVideoRenderer::Impl
     uint64_t temporalLedgerGeneration=0,temporalLedgerViewportEpoch=0;
     SubtitlePreviewMode temporalLedgerMode=SubtitlePreviewMode::None;
     bool temporalLedgerWasActive=false;
+    bool nativeSubtitleEdit=false;
     uint64_t temporalLastLogSelected=0,temporalLastLogTick=0;
     SubmittedOutputGeometryTrace submittedOutputGeometryTrace;
     FramingIncident::Detector framingIncidentDetector;
@@ -11513,6 +11514,7 @@ struct LibplaceboVideoRenderer::Impl
 			coreRenderLoadMeter.ResetForPipelineChange();
 			originalPrRenderLoadMeter.ResetForPipelineChange();
 			ApplyViewportSettingsLocked(pending.settings, subtitleOnly);
+            nativeSubtitleEdit=subtitleOnly;
             if (subtitleOnly)
             {
                 ClearScopeSubtitleEvidence();
@@ -17960,6 +17962,15 @@ struct LibplaceboVideoRenderer::Impl
         bool incidentFloorMapping=false;
         bool temporalSkipPresentation = temporalRenderer.Active() && temporalRenderer.skipOutput;
         if (temporalRenderer.Active()) {
+            if (temporalLedgerWasActive && temporalLedgerGeneration==frameGeneration &&
+                temporalLedgerViewportEpoch==viewportRequestSerial && temporalLedgerMode!=subtitlePreviewMode &&
+                temporalRenderer.NativeSubtitleTail(temporalRenderer.SelectedPacketSequence())) {
+                DebugLog::Log("VP FilmFI subtitle change: source=%llu first_pending=%llu from=%d to=%d",
+                    static_cast<unsigned long long>(sourceSequence),
+                    static_cast<unsigned long long>(temporalRenderer.SelectedPacketSequence()),
+                    int(temporalLedgerMode),int(subtitlePreviewMode));
+                temporalLedgerMode=subtitlePreviewMode;
+            }
             if (!temporalLedgerWasActive || temporalLedgerGeneration!=frameGeneration ||
                 temporalLedgerViewportEpoch!=viewportRequestSerial ||
                 temporalLedgerMode!=subtitlePreviewMode) {
@@ -17977,7 +17988,24 @@ struct LibplaceboVideoRenderer::Impl
             temporalLedgerWasActive=true;
         } else temporalLedgerWasActive=false;
         int temporalOutputWidth=0, temporalOutputHeight=0;
-        uint64_t temporalOutputContract=0;
+        uint64_t temporalOutputContract=0, temporalContractPrefix=0;
+        const auto modeContract=[&](SubtitlePreviewMode mode) {
+            uint64_t value=temporalContractPrefix;
+            const auto fold=[&](uint64_t v){value^=v;value*=1099511628211ULL;};
+            fold(static_cast<uint64_t>(mode));
+            fold(configuredScreenActive ? 1ULL : 0ULL);
+            fold(autoPictureAlignment ? 1ULL : 0ULL);
+            return value ? value : uint64_t(1);
+        };
+        // Only the mode comes from the old packet. Every other part of the
+        // mapping key still comes from the active output and swap chain.
+        const auto selectedContract=[&](uint64_t seq) {
+            if(temporalRenderer.NativeSubtitleTail(seq)) {
+                const auto* frozen=temporalSourceEvidence.Find({frameGeneration,seq});
+                if(frozen)return modeContract(frozen->subtitleMode);
+            }
+            return temporalOutputContract;
+        };
         if (temporalRenderer.Active()) {
             if (vpOwnedSwapchain) {
                 DXGI_SWAP_CHAIN_DESC1 description{};
@@ -18008,10 +18036,8 @@ struct LibplaceboVideoRenderer::Impl
             foldContract(vpOwnedSwapchainGeneration);
             foldContract(nlsRendererGeneration);
             foldContract(static_cast<uint64_t>(actualOutput.encoding));
-            foldContract(static_cast<uint64_t>(subtitlePreviewMode));
-            foldContract(configuredScreenActive ? 1ULL : 0ULL);
-            foldContract(autoPictureAlignment ? 1ULL : 0ULL);
-            if(!temporalOutputContract)temporalOutputContract=1;
+            temporalContractPrefix=temporalOutputContract;
+            temporalOutputContract=modeContract(subtitlePreviewMode);
         }
         StartupPresentation::Context startupContext;
         startupContext.rendererGeneration=startupRendererGeneration;
@@ -18103,7 +18129,7 @@ struct LibplaceboVideoRenderer::Impl
             const uint64_t selected=temporalRenderer.SelectedPacketSequence();
             if (!selected || (selected!=sourceSequence &&
                 !temporalPresentations.Find({frameGeneration,selected,viewportRequestSerial,
-                    temporalOutputContract})))
+                    selectedContract(selected)})))
                 temporalSkipPresentation=true;
         }
         // The initial clock starts before retained history. Do not show a
@@ -21639,7 +21665,7 @@ releaseDriftBaseRetention =
             if (incidentTraceEnabled && preFallbackSource) {
                 incidentFloorFact=temporalSourceEvidence.Find({frameGeneration,preFallbackSource});
                 const auto* mapped=temporalPresentations.Find({frameGeneration,preFallbackSource,
-                    viewportRequestSerial,temporalOutputContract});
+                    viewportRequestSerial,selectedContract(preFallbackSource)});
                 incidentFloorMapping=mapped && incidentFloorFact &&
                     mapped->sourceGeneration==incidentFloorFact->sourceGeneration &&
                     mapped->sourceSequence==incidentFloorFact->sourceSequence &&
@@ -21653,7 +21679,7 @@ releaseDriftBaseRetention =
             ensureFrozenPresentation(selected);
             const TemporalPresentationSnapshot* selectedSnapshot=
                 temporalPresentations.Find({frameGeneration,selected,
-                    viewportRequestSerial,temporalOutputContract});
+                    viewportRequestSerial,selectedContract(selected)});
             if (!selectedSnapshot) {
                 if (incidentTraceEnabled) outputIncidentTrace.ObserveUnsubmitted(frameGeneration,viewportRequestSerial,
                         sourceSequence,videoFrame.GetCounter(),incidentAttempt,4,8,0,GetTickCount64());
@@ -21668,7 +21694,7 @@ releaseDriftBaseRetention =
             if (evaluateAfterCapture && !cadenceRepeat) {
                 const auto frames=temporalRenderer.MatchedHistoryFrames(sourceSequence);
                 const bool nextReady=frames && temporalPresentations.Find(
-                    {frameGeneration,selected+1,viewportRequestSerial,temporalOutputContract});
+                    {frameGeneration,selected+1,viewportRequestSerial,selectedContract(selected+1)});
                 if (evaluateSceneCorrection(frames,nextReady)) {
                     // Spend only this output. Current source, geometry and
                     // caption evidence remain available to the next draw.
@@ -21678,6 +21704,12 @@ releaseDriftBaseRetention =
             }
 #endif
             selectedPresentationForCommit=*selectedSnapshot;
+            if(temporalRenderer.NativeSubtitleTail(selected)) {
+                // Keep the original pose and cue pixels without authorizing
+                // the old subtitle policy to renew a hold in the new mode.
+                selectedPresentationForCommit.captionCandidate={};
+                selectedPresentationForCommit.captionHoldCandidate={};
+            }
             if (selectedPresentationForCommit.cropAdmission.optionalFillRetained) {
                 auto& selectedFill=selectedPresentationForCommit;
                 AlphaSourceCrop::SubmittedNativeScopeAnchorUpdateInput selection;
@@ -21829,7 +21861,8 @@ releaseDriftBaseRetention =
             }
         };
         applyAutoPictureAlignment();
-        if(temporalSubtitleComposition || rawSubtitleFallback) {
+        if(temporalSubtitleComposition || rawSubtitleFallback ||
+           temporalRenderer.NativeSubtitleTail(temporalRenderer.SelectedPacketSequence())) {
             const auto selected=temporalRenderer.SelectedPacketSequence();
             const auto& packet=subtitlePresentationPackets[selected%subtitlePresentationPackets.size()];
             // Selected output uses its own delayed cue geometry.
@@ -31003,6 +31036,37 @@ void LibplaceboVideoRenderer::RenderLoop()
                 m_impl->filmFiDisplayHz=(estimateFilmFi || m_impl->activeSettings.motion.filmFiSports) ? motionDisplayHz : 0.;
                 const double filmFiPaceHz=estimateFilmFi ? m_impl->filmFiCadence.Hz(
                     motionDisplayHz,frameGeneration,m_impl->displayCadenceOutputEpoch) : 0.;
+                // A pure subtitle edit does not retire already owned, unshown
+                // Native 60 pictures. Require both exact records from this same
+                // raster and viewport before allowing the epoch to change.
+                const bool subtitleEdit=m_impl->nativeSubtitleEdit;
+                m_impl->nativeSubtitleEdit=false;
+                const auto oldMode=m_impl->temporalLedgerMode;
+                const auto normalMode=[](SubtitlePreviewMode mode) {
+                    return mode==SubtitlePreviewMode::None ||
+                        mode==SubtitlePreviewMode::GeneratedGrayBackground ||
+                        mode==SubtitlePreviewMode::BlackBackground;
+                };
+                if(subtitleEdit && oldMode!=sourceSubtitleMode && normalMode(oldMode) &&
+                   normalMode(sourceSubtitleMode) && !fields && !cadenceRepeat && state &&
+                   !frame.IsSourceDiscontinuity() && sourceSequence>=4 && m_impl->temporalLedgerWasActive &&
+                   m_impl->temporalLedgerGeneration==frameGeneration &&
+                   m_impl->temporalLedgerViewportEpoch==m_impl->renderViewportRequestSerial &&
+                   m_impl->activeSettings.motion.Native60() &&
+                   PresentationConfig::MatchedCaptureRate(captureRateHz,motionDisplayHz)) {
+                    const auto exact=[&](uint64_t seq) {
+                        const auto* saved=m_impl->temporalSourceEvidence.Find({frameGeneration,seq});
+                        return saved && saved->sourceSequence==seq && saved->subtitleMode==oldMode &&
+                            saved->viewportEpoch==m_impl->renderViewportRequestSerial &&
+                            saved->startupFormatKey==AlphaSourceFormatKey(*state) &&
+                            m_impl->temporalPresentations.Find({frameGeneration,seq,
+                                saved->viewportEpoch,saved->presentation.outputContract});
+                    };
+                    if(exact(sourceSequence-2) && exact(sourceSequence-1))
+                        m_impl->temporalRenderer.CarryNativeSubtitleChange(
+                            frameGeneration*1315423911ULL+static_cast<uint64_t>(oldMode)+1ULL,
+                            temporalCaptureEpoch,sourceSequence,sourceSubtitleComposition);
+                }
                 m_impl->temporalRenderer.Begin(m_impl->activeSettings.motion,captureRateHz,motionDisplayHz,
                     fields,fieldOrder,temporalCaptureEpoch,sourceSequence,sourcePts,frame.IsSourceDiscontinuity(),
                     sourceSubtitleComposition,cadenceRepeat,inputEotf,inputColor,m_impl->subtitlePreparationFallback,
