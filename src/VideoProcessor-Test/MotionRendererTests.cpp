@@ -434,7 +434,9 @@ TEST_CLASS(MotionRendererTests){public:
             Assert::IsTrue(SUCCEEDED(dxgi->GetAdapter(&adapter))&&SUCCEEDED(adapter->GetDesc(&description)));
             request->adapter=description.AdapterLuid;request->featureLevel=g.device->device->GetFeatureLevel();
             NlsPipelinePreparation worker;
-            Assert::IsTrue(worker.Submit("subtitles",[request,&cache]{return request->Compile(cache.value);}));
+            Assert::IsTrue(worker.Submit("subtitles", [request, &cache](NlsPipelinePreparation::Compiler& compiler) {
+                return request->Compile(cache.value, compiler) && compiler.creates == 1;
+            }));
             const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(300);
             while(worker.Get("subtitles")==NlsPipelinePreparation::Status::Pending && std::chrono::steady_clock::now()<deadline) {
                 // The live GPU remains available while the independent worker
@@ -618,6 +620,96 @@ TEST_CLASS(MotionRendererTests){public:
         Assert::IsTrue(worker.Get("plus") == NlsPipelinePreparation::Status::Missing);
         Assert::IsTrue(worker.Get("standard") == NlsPipelinePreparation::Status::Missing);
     }
+    TEST_METHOD(NlsPreparationRetainsAllExactProfilesUntilDeviceReset) {
+        using Status = NlsPipelinePreparation::Status;
+        std::atomic<int> attempts{0};
+        NlsPipelinePreparation worker;
+        for (int i = 0; i < 128; ++i) {
+            const auto key = "processing|graph|" + std::to_string(i);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!worker.Submit(key, [&] { ++attempts; return true; }) &&
+                std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+            while (worker.Get(key) == Status::Pending && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::yield();
+            Assert::IsTrue(worker.Get(key) == Status::Ready);
+            worker.Invalidate(false);
+        }
+        for (int i = 0; i < 128; ++i) {
+            const auto key = "processing|graph|" + std::to_string(i);
+            Assert::IsTrue(worker.Get(key) == Status::Ready);
+            Assert::IsTrue(worker.Get(key + "|another-output") == Status::Missing);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!worker.Submit(key, [&] { ++attempts; return false; }))
+                Assert::IsTrue(std::chrono::steady_clock::now() < deadline);
+            Assert::IsTrue(worker.Get(key) == Status::Ready);
+        }
+        Assert::AreEqual(128, attempts.load());
+        worker.Invalidate();
+        for (int i = 0; i < 128; ++i)
+            Assert::IsTrue(worker.Get("processing|graph|" + std::to_string(i)) == Status::Missing);
+    }
+    TEST_METHOD(NlsPreparationReusesOnlyCompatibleWorkerDevices) {
+        using Prep = NlsPipelinePreparation;
+        GpuFixture g;
+        CComPtr<IDXGIDevice> dxgi;
+        CComPtr<IDXGIAdapter> adapter;
+        DXGI_ADAPTER_DESC description{};
+        Assert::IsTrue(SUCCEEDED(g.device->device->QueryInterface(IID_PPV_ARGS(&dxgi))));
+        Assert::IsTrue(SUCCEEDED(dxgi->GetAdapter(&adapter)) && SUCCEEDED(adapter->GetDesc(&description)));
+        const int level = g.device->device->GetFeatureLevel();
+        const auto luid = description.AdapterLuid;
+        const auto liveGpu = g.device->gpu;
+        struct Cache { pl_cache value=pl_cache_create(nullptr); ~Cache(){pl_cache_destroy(&value);} } first, second;
+        Assert::IsTrue(first.value && second.value);
+        Prep worker;
+        const auto prepare = [&](const char* key, pl_cache cache, bool noCompute, bool reuse) {
+            const auto job = [=](Prep::Compiler& compiler) {
+                auto gpu = compiler.Acquire(cache, luid, level, noCompute);
+                return gpu && gpu != liveGpu && compiler.creates == (reuse ? 0u : 1u) &&
+                    compiler.reuses == (reuse ? 1u : 0u);
+            };
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            while (!worker.Submit(key, job) && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::yield();
+            while (worker.Get(key) == Prep::Status::Pending && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            Assert::IsTrue(worker.Get(key) == Prep::Status::Ready);
+        };
+        prepare("one", first.value, false, false);
+        worker.Invalidate(false);
+        prepare("two", first.value, false, true);
+        prepare("three", second.value, false, false);
+        prepare("four", second.value, true, false);
+        worker.Invalidate();
+        prepare("four", second.value, true, false);
+        worker.Stop();
+    }
+    TEST_METHOD(SubtitlePreparationOwnsPresentationOptions) {
+        GpuFixture g;
+        auto params=pl_render_fast_params;
+        pl_custom_lut lut{};
+        float data[] = { 0.25f, 0.5f, 0.75f };
+        lut.data = data;
+        lut.size[0] = 1;
+        pl_blend_params blend{};
+        pl_error_diffusion_kernel diffusion{};
+        char name[] = "original";
+        diffusion.name = name;
+        diffusion.description = name;
+        diffusion.divisor = 1;
+        params.lut = &lut;
+        params.blend_params = &blend;
+        params.error_diffusion = &diffusion;
+        SubtitlePipelinePreparationRequest request(g.input, params, true, {}, 3, &g.output);
+        data[0] = 1.0f;
+        name[0] = 'X';
+        Assert::IsTrue(request.options->params.lut == &request.lut.value);
+        Assert::IsTrue(request.options->params.lut->data[0] == 0.25f);
+        Assert::IsTrue(request.options->params.blend_params == &request.blend);
+        Assert::IsTrue(request.options->params.error_diffusion == &request.diffusion);
+        Assert::IsTrue(std::string(request.diffusion.name) == "original");
+        Assert::IsTrue(std::string(request.diffusion.description) == "original");
+    }
     TEST_METHOD(NlsSelectionCancellationNeverRemembersSupersededCompletion) {
         NlsPipelinePreparation worker;
         struct Gate { std::promise<void> release; ~Gate(){try{release.set_value();}catch(...){}} } gate;
@@ -684,7 +776,9 @@ TEST_CLASS(MotionRendererTests){public:
                 request->adapter=description.AdapterLuid;request->featureLevel=g.device->device->GetFeatureLevel();
                 request->stretch=1.25f; request->processedSource=processed;
                 NlsPipelinePreparation worker;
-                Assert::IsTrue(worker.Submit("gpu", [request,&cache]{return request->Compile(cache.value);}));
+                Assert::IsTrue(worker.Submit("gpu", [request, &cache](NlsPipelinePreparation::Compiler& compiler) {
+                    return request->Compile(cache.value, compiler) && compiler.creates == 1;
+                }));
                 const auto end = std::chrono::steady_clock::now()+std::chrono::seconds(60);
                 while(worker.Get("gpu")==NlsPipelinePreparation::Status::Pending && std::chrono::steady_clock::now()<end)
                     std::this_thread::sleep_for(std::chrono::milliseconds(10));

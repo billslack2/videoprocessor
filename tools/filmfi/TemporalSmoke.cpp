@@ -631,6 +631,112 @@ struct Fixture {
             }
         }
     }
+    // Force the same one-input trim, then a second trim before both retained
+    // centers are shown. An independent later trim straddles a composed cue
+    // and a frame whose preparation is pending. Readbacks are outside the
+    // throughput samples in runSports.
+    void checkNativeRecovery(bool complete,int epoch) {
+        const double hz=60000./1001.;
+        settings.filmFiSports=true;settings.filmFiSportsFps=60;
+        settings.filmFiSportsMode=complete?"native_five_adaptive":"native_ultra";
+        settings.filmFiStrength=100;
+        in.color=pl_color_space_srgb;
+        const uint64_t ids[]={1,2,3,4,5,6,7,8,10,13,14,15,16,17,18,19,20,22,23,24,25};
+        constexpr size_t count=sizeof(ids)/sizeof(ids[0]);
+        const auto before=t.ProcessingSnapshot();
+        for(size_t i=0;i<count;++i) {
+            const auto seq=ids[i];
+            const bool pending=complete && seq==22;
+            const bool caption=complete && seq==20;
+            t.Begin(settings,hz,hz,false,0,epoch,seq,seq/hz,false,complete,false,
+                EOTF::SDR,ColorSpace::REC_709,pending);
+            require(t.FilmFiActive() && t.outputs.size()==1 && !t.skipOutput,
+                "Native recovery changed output cadence");
+            const unsigned value=unsigned(seq%6)+1;
+            const float color[]={float(value&1),float((value>>1)&1),float((value>>2)&1),1};
+            pl_tex_clear(gpu,source,color);
+            if(caption) {
+                pl_tex_blit_params b{};b.src=cue;b.dst=source;
+                b.dst_rc={W/2-32,H/2-16,0,W/2+32,H/2+16,1};pl_tex_blit(gpu,&b);
+            }
+            if(!complete || pending) require(t.Capture(gpu,in,seq),"Native raw capture");
+            else require(t.CaptureCompleteComposition(gpu,in,seq,caption),"Native composed capture");
+            if(complete) {
+                Cue evidence{};evidence.contextFingerprint=epoch;
+                evidence.status=caption?Cue::Status::Present:Cue::Status::ConfirmedAbsent;
+                if(caption) {evidence.cue=1;evidence.glyphFingerprint=2;evidence.placementFingerprint=3;}
+                require(t.AnnotateCueMixEvidence(seq,evidence),"Native cue evidence lost");
+            }
+            if(i && seq!=ids[i-1]+1)
+                require(t.HistoryDepth()>=3 && !t.FilmFiPair(t.HistoryDepth()-2,in),
+                    "Gap accepted as a valid neighbor pair");
+            if(i<2)continue;
+            const auto center=ids[i-2];
+            require(t.SelectedPacketSequence()==center && std::abs(t.SelectedPacketPts()-center/hz)<1e-7 &&
+                t.CompleteCompositionSelected()==(complete && center!=22),"Wrong retained source, PTS or kind");
+            const auto prior=t.ProcessingSnapshot();
+            auto params=pl_render_fast_params;
+            require(t.Render(renderer,in,out,params,epoch),"Native recovery draw failed");
+            t.MarkSubmitted();
+            RendererHdrStatus hdr{};
+            require(t.HdrStatusSnapshot(hdr) && hdr.sourceSequence==center &&
+                t.LastSubtitleSequence()==(complete && center==20?center:0),"Stale metadata after trim");
+            const auto after=t.ProcessingSnapshot();
+            require(after.outputRenders==prior.outputRenders+1 && after.sourceRenders<=prior.sourceRenders+2,
+                "Re-primed under a single slot");
+            if(seq!=ids[i-1]+1 || ids[i-1]!=center+1)
+                require(after.nativePairs==prior.nativePairs,"Submitted an inference job across a gap");
+            if((i>2 && center!=ids[i-3]+1) || ids[i-1]!=center+1) {
+                require(after.nativeBlends==prior.nativeBlends,"Blended across a retired source");
+                saveCenter();read();
+                const int pixel=(SampleH/2*SampleW+SampleW/2)*4;
+                const unsigned expected=unsigned(center%6)+1;
+                for(int c=0;c<3;++c) {
+                    const bool high=(expected>>c)&1;
+                    require(high?readback[c]>245:readback[c]<10,"Stale picture after trim");
+                    require((high || (complete && center==20))?readback[pixel+c]>245:readback[pixel+c]<10,
+                        "Stale or missing caption after trim");
+                }
+            }
+            if(i+1<count && ids[i+1]!=seq+1)
+                require(t.RecoverAfterQueueTrim(seq,size_t(ids[i+1]-seq-1),ids[i+1]),
+                    "Rejected verified Native 60 trim");
+        }
+        const auto after=t.ProcessingSnapshot();
+        require(after.sourceRendererHistoryFlushes==before.sourceRendererHistoryFlushes+3,
+            "Missing or repeated source peak reset at a recovery boundary");
+        require(after.outputRenders==before.outputRenders+count-2,"Extra source lost during recovery");
+        std::printf("native_trim mode=%s inputs=%zu outputs=%zu trims=3 retired=4\n",
+            settings.filmFiSportsMode.c_str(),count,count-2);
+    }
+    void checkTrimInvalidation() {
+        // Begin must consume a trim proof exactly once. Any new context, raw
+        // signal break, unexpected source or timestamp starts a fresh queue.
+        enum Fault { Unguarded, WrongCount, MissingInput, Discontinuity, WrongPts,
+            Generation, Format, Profile, Composition, Cadence, NoSubmission };
+        for(const Fault fault:{Unguarded,WrongCount,MissingInput,Discontinuity,WrongPts,
+                Generation,Format,Profile,Composition,Cadence,NoSubmission}) {
+            auto cfg=settings;
+            cfg.filmFiSportsMode="native_ultra";
+            if(fault==Cadence)cfg.filmFiSportsFps=30;
+            const int epoch=200+int(fault);
+            for(uint64_t seq=1;seq<=3;++seq) {
+                t.Begin(cfg,60.,60.,false,0,epoch,seq,seq/60.,false);
+                require(t.Capture(gpu,in,seq),"Invalidation setup failed");
+            }
+            if(fault!=NoSubmission)t.MarkSubmitted();
+            if(fault!=Unguarded) {
+                const bool carried=t.RecoverAfterQueueTrim(3,fault==WrongCount?2:1,5);
+                require(carried==(fault!=WrongCount && fault!=Cadence && fault!=NoSubmission),
+                    "Invalid trim certification");
+            }
+            const uint64_t seq=fault==MissingInput?6:5;
+            if(fault==Profile)cfg.filmFiSportsMode="native_adaptive";
+            t.Begin(cfg,60.,60.,false,0,epoch+(fault==Generation),seq,(seq+(fault==WrongPts))/60.,
+                fault==Discontinuity,fault==Composition,false,fault==Format?EOTF::PQ:EOTF::UNKNOWN);
+            require(!t.HistoryDepth() && !t.SelectedPacketSequence(),"Unverified recovery retained old pixels");
+        }
+    }
     void checkCuesAndReset() {
         int tick=(Warm+Measure)*5/2,vetoes=0;
         for(int i=Sources;i<Sources+4;++i) {
@@ -714,6 +820,9 @@ int main(int argc,char** argv) {
             int epoch=40;
             for(const char* mode:{"native_five_adaptive","native_ultra","native_five","native_adaptive"})
                 for(double hz:{60000./1001.,60.})f.runSports(hz,100,epoch++,60,mode);
+            f.checkNativeRecovery(false,epoch++);
+            f.checkNativeRecovery(true,epoch++);
+            f.checkTrimInvalidation();
             require(f.errors.load()==0,"Native variants libplacebo error");
             std::puts("PASS Native 60 Ultra, Five-Sample, Adaptive, Five-Sample Adaptive");
         }

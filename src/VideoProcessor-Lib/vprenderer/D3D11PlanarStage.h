@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include "DxgiFlipQueue.h"
+#include <PresentationRates.h>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -116,7 +117,26 @@ public:
     D3D11PlanarStage& operator=(const D3D11PlanarStage&) = delete;
     ~D3D11PlanarStage() { Stop(); }
 
-    bool Start(ID3D11Device* device, int width, int height, int chromaHeight, bool sceneSpare=false) {
+    // Upload staging is independent of queue reserve, scene corrections and
+    // early HDR. Only 1:1 progressive Native 60 can borrow the planes until
+    // Capture has queued its own copies into immutable history textures.
+    static bool NativeHistoryEligible(bool native60, bool filmActive, bool canCopy,
+                                      double inputHz, double displayHz) {
+        return native60 && filmActive && canCopy &&
+            PresentationConfig::MatchedCaptureRate(inputHz,displayHz);
+    }
+    static bool SupportsHistoryViews(ID3D11Device* device) {
+        if (!device || device->GetFeatureLevel()<D3D_FEATURE_LEVEL_11_0) return false;
+        for (const auto format : {DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM}) {
+            UINT flags=0;
+            if (FAILED(device->CheckFormatSupport(format,&flags)) ||
+                !(flags & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW)) return false;
+        }
+        return true;
+    }
+
+    bool Start(ID3D11Device* device, int width, int height, int chromaHeight,
+               bool sceneSpare=false, bool historyViews=false) {
         if (!device || context || width <= 0 || width % 2 || height <= 0 ||
             width > 4096 || height > 2160 ||
             (chromaHeight != height && chromaHeight != (height+1)/2)) return false;
@@ -125,6 +145,9 @@ public:
         rowBytes = static_cast<unsigned>(width)*2;
         rows[0] = height;
         rows[1] = chromaHeight;
+        // On FL11+ libplacebo exposes blit_src for wrapped SRV+UAV resources.
+        // Never bind the staging pool itself as shader or compute output.
+        const bool history=historyViews && SupportsHistoryViews(device);
         D3D11_TEXTURE2D_DESC staging[2]{};
         for (int i=0; i<2; ++i) {
             auto& desc=staging[i];
@@ -134,6 +157,7 @@ public:
             desc.Format = i ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R16_UNORM;
             desc.Usage = D3D11_USAGE_DEFAULT;
             desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            if (history) desc.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
             if (FAILED(device->CreateTexture2D(&desc,nullptr,output[i].GetAddressOf()))) {
                 Stop(); return false;
             }

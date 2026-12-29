@@ -123,7 +123,7 @@ private:
         pl_frame frame{};
         pl_tex subtitle=nullptr;
         pl_rect2d subtitleBounds{};
-        uint64_t sequence=0;
+        uint64_t sequence=0, nativeSegment=0;
         PresentationGeometry presentation{};
         uint64_t signature=0;
         double pts=0;
@@ -157,6 +157,9 @@ private:
     VpFilmFi::Presenter filmFi;
     pl_dispatch sportsBlend=nullptr;
     uint64_t sportsOrigin=0;
+    // A verified trim is a hole in the input timeline, not a change of GPU
+    // or format. Pending centers still own their exact source and presentation.
+    uint64_t expectedAfterTrim=0, nativeSegment=0, processedSegment=0;
     bool pendingComposition=false;
     EOTF inputEotf=EOTF::UNKNOWN;
     ColorSpace inputColor=ColorSpace::UNKNOWN;
@@ -220,6 +223,7 @@ private:
         if(gpu)pl_tex_destroy(gpu,&compositionSurface);
         pl_dispatch_destroy(&sportsBlend);
         sportsOrigin=0;
+        expectedAfterTrim=nativeSegment=processedSegment=0;
         nativeMode=false;initialized=false;pendingComposition=false;
         lastSequence=0;lastSubtitleSequence=0;lastSourceDiscontinuity=false;outputs.clear();
     }
@@ -373,6 +377,26 @@ public:
     // Same-device queue recovery drops every packet and HDR/mix observation.
     // Keeping compiled programs prevents recovery from recompiling each frame.
     void ResetHistoryAfterSourceGap(){ResetHistory(true);}
+    // The host certifies that only these contiguous, unsubmitted queue
+    // entries were retired. Verify both already-owned, not-yet-shown centers.
+    // They can straddle an earlier trim, so compare the actual ordered packets
+    // rather than assuming that the last input is always selected + 2.
+    bool RecoverAfterQueueTrim(uint64_t submitted,size_t removed,uint64_t retained) {
+        const size_t n=history.size();
+        if(initialized && filmFiActive && settings.Native60() && ProgressiveMix() &&
+           !expectedAfterTrim && removed && retained>submitted && retained-submitted-1==removed &&
+           submitted==lastSequence && !lastSourceDiscontinuity && !skipOutput && outputs.size()==1 &&
+           submittedOutputAvailable && submittedOutputPts==outputPts && n>=3 &&
+           history[n-3]->pts==submittedOutputPts && history[n-3]->sequence==SelectedPacketSequence() &&
+           history[n-3]->sequence<history[n-2]->sequence && history[n-2]->sequence<submitted &&
+           history[n-2]->pts>submittedOutputPts && history[n-2]->pts<previousPts &&
+           history.back()->sequence==submitted && history.back()->pts==previousPts) {
+            expectedAfterTrim=retained;
+            return true;
+        }
+        ResetHistoryAfterSourceGap();
+        return false;
+    }
     void Bypass(const std::string& reason){Clear();mixing=false;interlaced=false;skipOutput=false;status=reason;}
     bool Active() const{return mixing||interlaced;}
     bool Mixing() const{return mixing;}
@@ -534,7 +558,11 @@ public:
             interlaced!=newInterlaced||mixing!=newMix||composition!=sourceSubtitleComposition||(newInterlaced&&topFirst!=newTopFirst)||
             (sourceDuration>0&&std::abs(1.0/sourceDuration-sourceHz)>(std::max)(0.05,sourceHz*0.001))||
             (std::abs(measuredDisplayHz-displayHz)>(std::max)(0.1,displayHz*0.001));
-        if(cadenceRepeat && initialized && !changed && discontinuity==lastSourceDiscontinuity &&
+        // One-shot queue proof. A reset, mismatched timestamp or another
+        // source missing before the retained head still requires re-priming.
+        const auto retained=expectedAfterTrim;
+        expectedAfterTrim=0;
+        if(!retained && cadenceRepeat && initialized && !changed && discontinuity==lastSourceDiscontinuity &&
             sequence==lastSequence && pts==previousPts && Active()) {
             if(submittedOutputAvailable && !history.empty()) {
                 outputPts=submittedOutputPts;
@@ -542,7 +570,10 @@ public:
             } else skipOutput=true;
             return; // No new source fact, cadence tick, or history reset.
         }
-        if(changed||discontinuity||(initialized&&(sequence!=lastSequence+1||pts<=previousPts||pts-previousPts>2.5/sourceHz))) {
+        if(retained && sequence==retained && !changed && !discontinuity && !cadenceRepeat &&
+           std::abs((pts-previousPts)*sourceHz-double(sequence-lastSequence))<=.02) {
+            nativeSegment=sequence;
+        } else if(retained||changed||discontinuity||(initialized&&(sequence!=lastSequence+1||pts<=previousPts||pts-previousPts>2.5/sourceHz))) {
             const bool forwardGap=!changed && !discontinuity && initialized &&
                 sequence>lastSequence && sequence-lastSequence>1 && pts>previousPts;
             if(forwardGap)ResetHistoryAfterSourceGap();
@@ -635,6 +666,7 @@ public:
         }
         else stored=std::make_unique<Stored>();
         stored->gpu=device;stored->pts=currentPts;stored->sequence=sequence;
+        stored->nativeSegment=nativeSegment;
         stored->nativePrepare={};stored->hasSubtitle=false;stored->hdrSourceAvailable=false;
         stored->cueMixEvidence={};stored->cueMixEvidenceAnnotated=false;
         stored->completeComposition=false;stored->completeOutput.valid=false;
@@ -800,6 +832,7 @@ public:
         try { replacement=std::make_unique<Stored>(); }
         catch(...) { return false; }
         replacement->gpu=device;replacement->pts=prior.pts;replacement->sequence=prior.sequence;
+        replacement->nativeSegment=prior.nativeSegment;
         replacement->frame=completeRgb;
         replacement->hdrSource=prior.hdrSource;
         replacement->hdrSourceAvailable=prior.hdrSourceAvailable;
@@ -1163,9 +1196,12 @@ public:
         // Float storage defers only output-depth dithering to presentation.
         ProcessingRenderer(renderer);
         if(!sourceRenderer)return false;
-        if(sourceRendererCompleteMode) {
+        // Retire peak state when processing actually reaches the new segment.
+        // Earlier pending packets can still be drawn or prepared after a trim.
+        if(sourceRendererCompleteMode || processedSegment!=packet.nativeSegment) {
             motionPeak.Reset(sourceRenderer);
-            if(trace)trace->rendererFlushReasons|=DeadlineDispatchTrace::FlushExitCompleteMode;
+            if(trace && sourceRendererCompleteMode)trace->rendererFlushReasons|=DeadlineDispatchTrace::FlushExitCompleteMode;
+            processedSegment=packet.nativeSegment;
             pl_renderer_flush_cache(sourceRenderer);
             pl_renderer_reset_errors(sourceRenderer,nullptr);
             ++processingStatistics.sourceRendererHistoryFlushes;
@@ -1470,7 +1506,8 @@ public:
         // Same-geometry raw and normalized packets are still different
         // processing contracts. Never interpolate across that boundary.
         if(a.rawSubtitleFallback!=b.rawSubtitleFallback)return FilmFiGuard::Protected;
-        if(b.sequence!=a.sequence+1||std::abs((b.pts-a.pts)/sourceDuration-1.0)>.02)
+        if(a.nativeSegment!=b.nativeSegment || b.sequence!=a.sequence+1 ||
+           std::abs((b.pts-a.pts)/sourceDuration-1.0)>.02)
             return FilmFiGuard::Continuity;
         if(a.presentation.valid!=b.presentation.valid||
            a.presentation.outputContract!=b.presentation.outputContract||

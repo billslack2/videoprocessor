@@ -6,10 +6,9 @@
 // Reuses the generation-aware worker and CPU-only frame snapshot. Subtitle
 // hooks are private to this device; live nativePrepare callbacks never cross
 // the thread boundary.
-struct SubtitlePipelinePreparationRequest {
+struct SubtitlePipelinePreparationRequest : NlsPipelinePreparation::Options {
     NlsPipelinePreparation::Frame source, target;
     bool warmPresentation = false;
-    pl_options options = nullptr;
     LUID adapter{};
     int featureLevel = 0;
     bool noCompute = false;
@@ -21,66 +20,59 @@ struct SubtitlePipelinePreparationRequest {
     SubtitlePipelinePreparationRequest(const pl_frame& input,
         const pl_render_params& params, bool temporalComposition,
         const SubtitleGeneratedGrayStyle& generated, int fill, const pl_frame* output = nullptr)
-        : temporal(temporalComposition), style(generated), spatialFill(fill) {
+        : Options(params), temporal(temporalComposition), style(generated), spatialFill(fill) {
         source.Copy(input);
         if (output) { target.Copy(*output); warmPresentation = true; }
-        options = pl_options_alloc(nullptr);
-        if (!options) throw std::bad_alloc();
-        pl_options_reset(options, &params);
-        // Only owned filter/deband/deinterlace options are used below.
-        options->params.hooks = nullptr;
-        options->params.num_hooks = 0;
-        options->params.info_callback = nullptr;
-        options->params.info_priv = nullptr;
     }
-    ~SubtitlePipelinePreparationRequest() { pl_options_free(&options); }
     SubtitlePipelinePreparationRequest(const SubtitlePipelinePreparationRequest&) = delete;
     SubtitlePipelinePreparationRequest& operator=(const SubtitlePipelinePreparationRequest&) = delete;
 
     bool CompilePresentation(pl_cache cache, const pl_frame& normalized, const pl_frame& output) const {
+        NlsPipelinePreparation::Compiler compiler(false);
+        const auto gpu = compiler.Acquire(cache, adapter, featureLevel, noCompute);
+        return gpu && CompilePresentationOnDevice(gpu, normalized, output);
+    }
+    bool CompilePresentationOnDevice(pl_gpu gpu, const pl_frame& normalized, const pl_frame& output) const {
         auto finalParams = options->params;
         finalParams.deinterlace_params = nullptr;
         if (temporal) finalParams.deband_params = nullptr;
         NlsPipelinePreparation::Request final(normalized, output, finalParams, "");
-        final.adapter = adapter; final.featureLevel = featureLevel; final.noCompute = noCompute;
         // Progressive Smooth Motion mixes complete RGB packets directly
         // into the output. Its captions are already in the packet pixels.
         const bool mixesCompletePackets = finalParams.frame_mixer != nullptr;
         final.processedSource = temporal && !mixesCompletePackets;
         final.subtitleOverlay = final.processedSource;
         final.mixDuration = mixDuration;
-        return final.Compile(cache);
+        // The final pass uses the same worker-owned GPU. Its fresh renderer
+        // cannot carry hooks, disabled passes or temporal pixels across jobs.
+        return final.CompileOnDevice(gpu);
     }
 
     bool Compile(pl_cache cache) {
+        NlsPipelinePreparation::Compiler compiler(false);
+        return Compile(cache, compiler);
+    }
+    bool Compile(pl_cache cache, NlsPipelinePreparation::Compiler& compiler) {
+        const auto gpu = compiler.Acquire(cache, adapter, featureLevel, noCompute);
+        if (!gpu) return false;
         struct Resources {
-            pl_d3d11 device = nullptr;
+            pl_gpu gpu;
             SubtitlePreparationRenderer renderer;
             const pl_hook* hook = nullptr;
             pl_tex surface = nullptr, layer = nullptr;
             NlsPipelinePreparation::Frame& source;
             NlsPipelinePreparation::Frame& target;
-            Resources(NlsPipelinePreparation::Frame& input, NlsPipelinePreparation::Frame& output) : source(input), target(output) {}
+            Resources(pl_gpu g, NlsPipelinePreparation::Frame& input, NlsPipelinePreparation::Frame& output)
+                : gpu(g), source(input), target(output) {}
             ~Resources() {
-                if (!device) return;
-                source.Destroy(device->gpu);
-                target.Destroy(device->gpu);
-                pl_tex_destroy(device->gpu, &surface);
-                pl_tex_destroy(device->gpu, &layer);
+                source.Destroy(gpu);
+                target.Destroy(gpu);
+                pl_tex_destroy(gpu, &surface);
+                pl_tex_destroy(gpu, &layer);
                 pl_mpv_user_shader_destroy(&hook);
                 renderer.Reset();
-                pl_d3d11_destroy(&device);
             }
-        } owned(source, target);
-        pl_d3d11_params deviceParams{};
-        deviceParams.adapter_luid = adapter;
-        deviceParams.min_feature_level = deviceParams.max_feature_level = featureLevel;
-        deviceParams.no_compute = noCompute;
-        owned.device = pl_d3d11_create(nullptr, &deviceParams);
-        if (!owned.device) return false;
-        const auto gpu = owned.device->gpu;
-        pl_gpu_set_cache(gpu, cache);
-
+        } owned(gpu, source, target);
         owned.hook = CreateSubtitleCutPasteHook(gpu);
         if (!owned.renderer.Get(gpu) || !owned.hook || !source.Create(gpu)) return false;
 
@@ -166,8 +158,8 @@ struct SubtitlePipelinePreparationRequest {
             input.prev = input.next = nullptr;
             if (!RenderSubtitleFullRaster(owned.renderer, gpu, input, nullptr,
                 &owned.surface, normalized, temporal, false, false, nullptr, processingPtr)) return false;
-            if (!CompilePresentation(cache, normalized, target.value)) return false;
+            if (!CompilePresentationOnDevice(gpu, normalized, target.value)) return false;
         }
-        return true;
+        return !pl_gpu_is_failed(gpu);
     }
 };

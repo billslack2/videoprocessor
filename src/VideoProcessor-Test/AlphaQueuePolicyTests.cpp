@@ -27,6 +27,21 @@ namespace Tests
 	TEST_CLASS(AlphaQueuePolicyTests)
 	{
 	public:
+        TEST_METHOD(NativeHistoryUploadsRequireMatchedFilmAndRetainablePlanes)
+        {
+            using Stage=D3D11PlanarStage;
+            const double hz=60000./1001;
+            Assert::IsTrue(Stage::NativeHistoryEligible(true,true,true,hz,59.941));
+            Assert::IsTrue(Stage::NativeHistoryEligible(true,true,true,60.,60.));
+            Assert::IsFalse(Stage::NativeHistoryEligible(false,true,true,hz,hz));
+            Assert::IsFalse(Stage::NativeHistoryEligible(true,false,true,hz,hz));
+            Assert::IsFalse(Stage::NativeHistoryEligible(true,true,false,hz,hz));
+            Assert::IsFalse(Stage::NativeHistoryEligible(true,true,true,hz,60.));
+            Assert::IsFalse(Stage::NativeHistoryEligible(true,true,true,24.,hz));
+            Assert::IsFalse(Stage::NativeHistoryEligible(true,true,true,0.,0.));
+            Assert::IsFalse(Stage::SupportsHistoryViews(nullptr));
+        }
+
         TEST_METHOD(RefillSameDisplayEdgeDespiteDifferentFirstDrawCosts)
         {
             // Two identical phase observations with a 1 ms margin on either
@@ -558,7 +573,15 @@ namespace Tests
             for (int run=0; run<3; ++run) {
                 const int h=run==0 ? 8 : 512;
                 const int ch=run==0 ? h : h/2;
-                Assert::IsTrue(stage.Start(device.Get(),510,h,ch,true));
+                const bool historyViews=run==1;
+                Assert::IsTrue(stage.Start(device.Get(),510,h,ch,true,historyViews));
+                for(int i=0;i<2;++i) {
+                    D3D11_TEXTURE2D_DESC desc{};
+                    stage.Plane(i)->GetDesc(&desc);
+                    Assert::IsTrue((desc.BindFlags & D3D11_BIND_SHADER_RESOURCE)!=0);
+                    Assert::IsTrue(((desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS)!=0)==
+                        (historyViews && Stage::SupportsHistoryViews(device.Get())));
+                }
                 if (run==2) { stage.Stop(); continue; }
                 const auto data=std::make_shared<std::vector<uint8_t>>(1020*(h+ch),0xab);
                 const Stage::Source head{2,1,data,data->data(),data->size()};
