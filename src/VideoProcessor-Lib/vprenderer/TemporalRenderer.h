@@ -398,6 +398,16 @@ public:
         return false;
     }
     void Bypass(const std::string& reason){Clear();mixing=false;interlaced=false;skipOutput=false;status=reason;}
+    // D3D11 wrapping infers blit_src from bind flags. History needs to
+    // recreate this plane through libplacebo, which also checks format caps
+    // (notably when compute is disabled or typed stores are unavailable).
+    static bool CanRetainStagedPlane(pl_tex plane) {
+        if(!plane || !plane->params.blit_src || !plane->params.sampleable || !plane->params.format)
+            return false;
+        const auto caps=plane->params.format->caps;
+        return (caps & PL_FMT_CAP_SAMPLEABLE) && (caps & PL_FMT_CAP_BLITTABLE) &&
+            (!plane->params.storable || (caps & PL_FMT_CAP_STORABLE));
+    }
     bool Active() const{return mixing||interlaced;}
     bool Mixing() const{return mixing;}
     bool ProgressiveMix() const{return mixing && !interlaced;}
@@ -687,6 +697,9 @@ public:
             pl_tex_params params=original->params;params.initial_data=nullptr;params.user_data=nullptr;
             params.import_handle=static_cast<pl_handle_type>(0);params.export_handle=static_cast<pl_handle_type>(0);
             params.blit_src=true;params.blit_dst=true;params.sampleable=true;
+            // Only GPU copies populate history. A direct-upload fallback must
+            // not turn an existing GPU-only slot into a host upload texture.
+            params.host_writable=false;
             if(!pl_tex_recreate(device,&stored->textures[p],&params)){return fail("Motion: history texture allocation failed");}
             stored->frame.planes[p].texture=stored->textures[p];
             if(!stored->frame.planes[p].texture){return fail("Motion: history texture allocation failed");}

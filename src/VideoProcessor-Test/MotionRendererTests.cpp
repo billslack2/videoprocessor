@@ -21,6 +21,7 @@
 #include <SubtitleCutPasteShader.h>
 #include <vprenderer/LibplaceboRenderParameters.h>
 #include <libplacebo/d3d11.h>
+#include <vprenderer/D3D11PlanarStage.h>
 #include <libplacebo/utils/upload.h>
 #include <array>
 #include <fstream>
@@ -240,6 +241,24 @@ struct SubtitlePacketHoldFixture {
 };
 }
 TEST_CLASS(MotionRendererTests){public:
+    TEST_METHOD(WrappedHistoryViewsRequireActualFormatSupport) {
+        pl_fmt_t format{};
+        pl_tex_t plane{};
+        plane.params.format=&format;
+        plane.params.blit_src=plane.params.sampleable=plane.params.storable=true;
+        format.caps=PL_FMT_CAP_SAMPLEABLE;
+        Assert::IsFalse(TemporalRenderer::CanRetainStagedPlane(&plane));
+        format.caps=static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE|PL_FMT_CAP_BLITTABLE);
+        Assert::IsFalse(TemporalRenderer::CanRetainStagedPlane(&plane));
+        plane.params.storable=false;
+        Assert::IsTrue(TemporalRenderer::CanRetainStagedPlane(&plane));
+        plane.params.storable=true;
+        format.caps=static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE|PL_FMT_CAP_BLITTABLE|PL_FMT_CAP_STORABLE);
+        Assert::IsTrue(TemporalRenderer::CanRetainStagedPlane(&plane));
+        plane.params.blit_src=false;
+        Assert::IsFalse(TemporalRenderer::CanRetainStagedPlane(&plane));
+        Assert::IsFalse(TemporalRenderer::CanRetainStagedPlane(nullptr));
+    }
     TEST_METHOD(PrecompiledProgramsTakePriorityWithoutEvictingLocalVariants) {
         VpShaderCache::StartupObjects snapshot;
         pl_cache_params params{};
@@ -3683,6 +3702,71 @@ TEST_CLASS(MotionRendererTests){public:
 namespace VideoProcessorTest {
 TEST_CLASS(SourceUploadBatchTests) {
 public:
+    TEST_METHOD(NativeHistoryRetainsBothPlanesWhenWorkerOutputIsOverwritten) {
+        for(int chromaHeight:{32,64}) {
+            D3D11PlanarStage stage;
+            GpuFixture g;
+            if(!D3D11PlanarStage::SupportsHistoryViews(g.device->device)) {
+                Assert::Inconclusive(L"Hardware lacks the optional history texture views");
+                return;
+            }
+            Assert::IsTrue(stage.Start(g.device->device,64,64,chromaHeight,false,true));
+            const auto gpu=g.device->gpu;
+            auto input=g.input;
+            input.num_planes=2;
+            input.repr=pl_color_repr_hdtv;
+            for(int i=0;i<2;++i) {
+                pl_d3d11_wrap_params wrap{};wrap.tex=stage.Plane(i);
+                auto& tex=i?g.chroma:g.luma;
+                tex=pl_d3d11_wrap(gpu,&wrap);
+                Assert::IsTrue(TemporalRenderer::CanRetainStagedPlane(tex));
+                input.planes[i]={};
+                input.planes[i].texture=tex;
+                input.planes[i].components=i+1;
+                input.planes[i].component_mapping[0]=i;
+                if(i)input.planes[i].component_mapping[1]=2;
+            }
+            auto upload=[&](uint64_t seq) {
+                auto data=std::make_shared<std::vector<uint16_t>>(64*(64+chromaHeight));
+                for(size_t k=0;k<data->size();++k)(*data)[k]=uint16_t(((k*31+seq*113)%1024)<<6);
+                D3D11PlanarStage::Source src{1,seq,data,
+                    reinterpret_cast<const uint8_t*>(data->data()),data->size()*sizeof(uint16_t)};
+                stage.Advance({},src,false);
+                // Only the offscreen test waits for completion to force a hit.
+                const auto deadline=GetTickCount64()+2000;
+                while(!stage.Ready(src) && GetTickCount64()<deadline)Sleep(1);
+                stage.Advance(src,{},false);
+                Assert::IsTrue(stage.Resident(src));
+                return data;
+            };
+            const auto first=upload(1);
+            MotionConfig::Settings cfg{};
+            cfg.filmFi=true;cfg.filmFiSports=true;cfg.filmFiSportsFps=60;
+            g.temporal.Begin(cfg,60.,60.,false,0,1,1,1./60.,false,true,false,
+                EOTF::SDR,ColorSpace::REC_709,true);
+            Assert::IsTrue(g.temporal.FilmFiActive() && g.temporal.Capture(gpu,input,1));
+            upload(2);
+            auto params=pl_render_fast_params;
+            const auto kept=g.temporal.NlsPreparationInput(input,params);
+            Assert::AreEqual(2,kept.num_planes);
+            for(int i=0;i<2;++i) {
+                auto saved=kept.planes[i].texture;
+                Assert::IsTrue(saved && saved!=input.planes[i].texture && !saved->params.host_writable);
+                pl_tex_params out{};
+                out.w=saved->params.w;out.h=saved->params.h;out.format=saved->params.format;
+                out.host_readable=out.blit_dst=true;
+                auto staging=pl_tex_create(gpu,&out);
+                Assert::IsTrue(staging!=nullptr);
+                pl_tex_blit_params copy{};copy.src=saved;copy.dst=staging;
+                pl_tex_blit(gpu,&copy);
+                std::vector<uint16_t> actual(64*(i?chromaHeight:64));
+                pl_tex_transfer_params read{};read.tex=staging;read.ptr=actual.data();
+                const bool ok=pl_tex_download(gpu,&read);
+                pl_tex_destroy(gpu,&staging);
+                Assert::IsTrue(ok && std::equal(actual.begin(),actual.end(),first->begin()+i*64*64));
+            }
+        }
+    }
     TEST_METHOD(DirectPlanarFallbackUploadsCurrentPixelsAcrossP010AndP210Changes) {
         GpuFixture g;
         const auto gpu = g.device->gpu;

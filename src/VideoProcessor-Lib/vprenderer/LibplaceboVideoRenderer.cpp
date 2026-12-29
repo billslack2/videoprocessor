@@ -5502,12 +5502,16 @@ struct LibplaceboVideoRenderer::Impl
             renderParams);
     }
 
+    bool CanRetainStagedPlanes() const
+    {
+        return TemporalRenderer::CanRetainStagedPlane(stagedPlanes.textures[0]) &&
+            TemporalRenderer::CanRetainStagedPlane(stagedPlanes.textures[1]);
+    }
+
     bool CanStageNativeHistory(double inputHz, double displayHz) const
     {
-        const auto* y=stagedPlanes.textures[0];
-        const auto* uv=stagedPlanes.textures[1];
         return D3D11PlanarStage::NativeHistoryEligible(activeSettings.motion.Native60(),
-            temporalRenderer.FilmFiActive(), y && uv && y->params.blit_src && uv->params.blit_src,
+            temporalRenderer.FilmFiActive(), CanRetainStagedPlanes(),
             inputHz, displayHz);
     }
 
@@ -5607,7 +5611,7 @@ struct LibplaceboVideoRenderer::Impl
         PublishTransferPolicy(QueueDisplayRefreshHz(),false);
         DebugLog::Log("VP transfer worker: enabled=%d width=%d height=%d chroma=%d lead=1 settle_reserve=%d scene_spare=%d history_copy=%d",
             int(ok),width,height,chroma,int(settleReserve.load()),int(transfer.HasSpare()),
-            int(ok && stagedPlanes.textures[0]->params.blit_src && stagedPlanes.textures[1]->params.blit_src));
+            int(ok && CanRetainStagedPlanes()));
     }
 
     void ReportTransfer()
