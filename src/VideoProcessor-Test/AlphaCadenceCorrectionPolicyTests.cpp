@@ -1619,6 +1619,100 @@ public:
         f.Hold(600,133,true);
         Assert::IsFalse(f.policy.PreparingDrop());
     }
+    TEST_METHOD(EpsonFilmGapUsesDistinctPreparedCutsAndVerifiesBothDisplayedSteps) {
+        // HDMI replay of the 263.5 -> 347 ms shell interruption. Cover both
+        // an already learned reference and an interruption during acquisition.
+        for (const bool learned : {true,false}) {
+            Feed f;
+            StartupFlipRecovery startup;
+            f.SetRate(23.976491);
+            f.ctx.monitor=11; f.ctx.format=2;
+            auto& seen=f.s.frame;
+            auto& progress=seen.progress;
+            progress.tracked=progress.paired=true;
+            const double period=1000./f.i.displayRateHz;
+            const double high=347.046, low=high-2*period;
+            seen.reserve=4;
+            seen.stableSince=seen.phaseSince=f.ctx.now-1000000;
+            seen.screen=f.ctx.now-60000;
+            seen.leadMs=90.209;
+            seen.totalMs=seen.stableTotalMs=263.525;
+            seen.callbackToScreenMs=259.60; seen.callbackToDequeueMs=167.320;
+            f.ctx.allowLearning=startup.AllowsLearning(0,seen,f.i.displayRateHz,4);
+            Assert::IsTrue(f.ctx.allowLearning);
+            f.Hold(learned ? 24 : 5,263.525);
+            Assert::AreEqual(learned ? 263.525 : 0., f.policy.Baseline(),0.001);
+            ++f.s.counts.gaps;
+            seen.offTargetSince=seen.phaseSince=seen.stableSince=f.ctx.now;
+            seen.leadMs=173.580;
+            seen.totalMs=seen.stableTotalMs=high;
+            seen.callbackToScreenMs=343.120; seen.callbackToDequeueMs=167.305;
+            seen.needsReprime=true;
+            f.ctx.allowLearning=startup.AllowsLearning(0,seen,f.i.displayRateHz,4);
+            Assert::IsFalse(f.ctx.allowLearning);
+            f.Hold(6,high,true); // no cut at the interruption
+            f.Hold(86,high);
+            Assert::AreEqual(learned ? 263.525 : low,f.policy.Baseline(),0.002);
+            f.ctx.dropPrepared=false;
+            f.Hold(1,high,true);
+            f.ctx.dropPrepared=true;
+            f.Hold(5,high);
+            for(int n=0;n<2;++n) {
+                const double before=high-n*period;
+                Assert::IsTrue(f.policy.PreparingDrop());
+                const auto step=f.Step(before,true);
+                Assert::IsTrue(step.action==AlphaCadenceAction::Drop && f.Recheck());
+                const uint64_t cut=f.i.sourceSequence;
+                f.Hold(6,before,true); // reports in flight cannot authorize another step
+                ++progress.serial;
+                progress.screen=f.ctx.now-20000;
+                progress.priorSource=cut-1;
+                progress.source=cut+1; progress.refreshes=1;
+                seen.leadMs-=period;
+                seen.callbackToScreenMs-=period;
+                const auto done=f.Step(before-period,true);
+                Assert::IsTrue(done.verificationCompleted && done.lastVerificationSucceeded);
+                f.Hold(130,before-period);
+            }
+            f.Hold(60,low,true);
+            Assert::IsFalse(f.policy.PreparingDrop());
+        }
+    }
+
+    TEST_METHOD(FilmInterruptionCannotSeedFromAnUnpairedOrUnstablePlateau) {
+        for (int fault=0;fault<15;++fault) {
+            Feed f;
+            f.SetRate(24000./1001);
+            f.ctx.monitor=11; f.ctx.format=2; f.ctx.allowLearning=false;
+            auto& seen=f.s.frame;
+            seen.reserve=4; seen.leadMs=174.320;
+            seen.offTargetSince=seen.phaseSince=seen.stableSince=f.ctx.now;
+            seen.stableTotalMs=347.728;
+            seen.callbackToScreenMs=343.737; seen.callbackToDequeueMs=167.366;
+            seen.progress.tracked=seen.progress.paired=true;
+            f.s.counts.gaps=4;
+            switch(fault) {
+            case 0: f.s.counts.gaps=0; break;
+            case 1: seen.callbackToScreenMs=0; break;
+            case 2: seen.callbackToDequeueMs+=41.7; break;
+            case 3: f.ctx.startupActive=true; break;
+            case 4: --f.i.queueDepth; break;
+            case 5: seen.progress.paired=false; break;
+            case 6: seen.uncertainPhase=true; break;
+            case 7: seen.stableTotalMs-=41.7; break;
+            case 8: seen.heldAt=f.ctx.now; break;
+            case 9: seen.phaseSince=0; break;
+            case 10: ++seen.viewport; break;
+            case 11: f.ctx.monitor=0; break;
+            case 12: seen.leadMs=195; break;
+            case 13: f.SetRate(25); break;
+            case 14: seen.offTargetSince=0; break;
+            }
+            f.Hold(120,347.728,true);
+            Assert::AreEqual(0.,f.policy.Baseline());
+        }
+    }
+
     TEST_METHOD(InterruptedOutputNeedsPairedLateEvidenceBeforePreparedDrop) {
         for (int fault=0;fault<5;++fault) {
             Feed f; f.ctx.monitor=11; f.ctx.format=2; f.ctx.allowLearning=false;

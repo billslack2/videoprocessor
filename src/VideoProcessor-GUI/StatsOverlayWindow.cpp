@@ -640,18 +640,21 @@ void StatsData::UpdateFrameHistory(FrameHistory& saved, uint64_t now, double hz)
 
     const bool live = displayCounters.fresh && !displayCounters.error && headroom.frameSamples;
     const double rate = hz > 0 ? hz : saved.hz;
+    // Store the same per-draw cost shown live, including the legacy fallback.
+    const auto& average = headroom.OsdAverage();
+    const auto& peak = headroom.OsdPeak();
     // Allow endpoint rounding. A handful of new samples after a gap
     // must not overwrite the previous complete five-second measurement.
     if (live && rate >= 10 && rate <= 500 && headroom.frameSamples + 2 >= 5*rate) {
         if (displayCounters.lastPresent > saved.present)
-            saved = {now,displayCounters.lastPresent,displayCounters.cutoff,rate,headroom.average.usedMs,headroom.peak.usedMs};
+            saved = {now,displayCounters.lastPresent,displayCounters.cutoff,rate,average.usedMs,peak.usedMs};
         return;
     }
     if (saved.present && now-saved.tick <= ObservationHistoryMs)
         frameHistoryText.Format(L"%.0f s ago   avg %.2f ms   max %.2f ms",
             (now-saved.tick)/1000.0,saved.average,saved.peak);
     else if (live && rate >= 10 && rate <= 500)
-        frameHistoryText.Format(L"Partial   avg %.2f ms   max %.2f ms",headroom.average.usedMs,headroom.peak.usedMs);
+        frameHistoryText.Format(L"Partial   avg %.2f ms   max %.2f ms",average.usedMs,peak.usedMs);
 }
 
 CString StatsData::DriftRateText() const
@@ -946,12 +949,15 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
             return format(L"avg %.2f ms (%.0f%%)   max %.2f ms (%.0f%%)",
                 avg.usedMs, avg.usedPercent, peak.usedMs, peak.usedPercent);
         };
+        // Match the submission metric in the timing log. The raw packet tail
+        // may overlap later draws. Source measures a complete input batch.
+        const auto outputCost = cost(h.OsdAverage(), h.OsdPeak(), h.frameSamples);
         if (h.smoothMotion) {
             add(L"Source (5s):", cost(h.sourceAverage, h.sourcePeak, h.sourceSamples), false);
-            add(L"Output (5s):", cost(h.average, h.peak, h.frameSamples), false);
+            add(L"Output (5s):", outputCost, false);
         } else {
             add(L"Frame (5s):", counting && !stats.frameHistoryText.IsEmpty()
-                ? stats.frameHistoryText : cost(h.average, h.peak, h.frameSamples), false);
+                ? stats.frameHistoryText : outputCost, false);
         }
 
         CString drift, correction;

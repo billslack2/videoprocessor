@@ -325,6 +325,22 @@ public:
         const double submitted = (f.totalMs - f.leadMs) * scale - reserve;
         const double age = f.totalMs * scale - reserve;
         const bool normalLead = windows >= 2.25 && windows <= 3.25;
+        // In matched 24p, Present can have just over two periods left
+        // even when the same source met the full FIFO and scanout target.
+        // Admit only the early half of the automatic target on a stable
+        // independent flip. Keep the measured age, including delivery.
+        if (windows >= 2.0 && windows < 2.25 && hz < 30 && f.mode == 3 &&
+            f.reserve == reserve && !f.needsReprime && !f.uncertainPhase &&
+            !f.heldAt && !f.offTargetSince && f.phaseSince > 0 && f.phaseSince < f.screen &&
+            f.stableSince > 0 && f.stableSince < f.screen &&
+            std::abs(f.stableTotalMs - f.totalMs) * scale <= 0.05) {
+            const auto target = RefillPhase::Target(f.totalMs, f.callbackToScreenMs,
+                f.callbackToDequeueMs, reserve, hz, 0);
+            const double queued = f.callbackToDequeueMs * scale - reserve;
+            if (target && !target.retry && target.error <= 0 && target.error * scale >= -0.5 &&
+                std::abs(queued) < 0.125 && f.callbackToScreenMs - f.callbackToDequeueMs >= f.leadMs)
+                return 1;
+        }
         // The capture clock starts before VP receives the frame. A settled
         // queue can therefore straddle the upper edge of the normal band.
         // Only admit that edge when the SAME displayed source left the FIFO

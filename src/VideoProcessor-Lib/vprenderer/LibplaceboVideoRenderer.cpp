@@ -15872,6 +15872,11 @@ struct LibplaceboVideoRenderer::Impl
                  activeSettings.delay.startup ? lateRefillSince.load(std::memory_order_acquire) : 0,
                  activeSettings.delay.expectedMs, settledLate, historyFrames,
                  sceneResult.nearBlackEntry ? 0U : unsigned(sceneResult.eventFramesBack)});
+            if (!priorBase && sceneCut.Baseline()>0 && !historyFrames)
+                DebugLog::Log("VP direct delay reference: source=%llu observed=%llu base_ms=%.3f age_ms=%.3f lead_ms=%.3f callback_ms=%.3f dequeue_ms=%.3f gaps=%llu",
+                    sourceSequence, observation.frame.source, sceneCut.Baseline(), observation.frame.totalMs,
+                    observation.frame.leadMs, observation.frame.callbackToScreenMs,
+                    observation.frame.callbackToDequeueMs,static_cast<unsigned long long>(observation.counts.gaps));
             if (settledLate && sceneCut.Baseline()>0)
                 DebugLog::Log("VP settled delay reference: source=%llu observed=%llu base_ms=%.3f age_ms=%.3f",
                     sourceSequence, observation.frame.source, sceneCut.Baseline(), observation.frame.totalMs);

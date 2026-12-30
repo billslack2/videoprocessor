@@ -394,6 +394,24 @@ public:
                     return d;
                 }
             }
+            // If a film output changed before a reference was established,
+            // recover only the phase proven by the current uninterrupted run.
+            // Seed no votes and never spend the cut that supplied the proof.
+            if (!ctx.allowLearning && !ctx.startupActive && !ctx.lateRefillSince &&
+                !natural && fresh && !locked && ctx.now>=quietUntil && c.gaps &&
+                monitor && format && i.queueDepth==reserve && f.reserve==reserve &&
+                f.mode==3 && f.progress.tracked && f.progress.paired && !f.uncertainPhase &&
+                !f.heldAt && f.offTargetSince>c.cutoff && f.phaseSince>0 && f.stableSince>0 &&
+                f.Recent(ctx.now,s.frequency/2) && i.displayRateHz<30 &&
+                f.screen-(std::max)((std::max)(streamAt,f.phaseSince),
+                    (std::max)(f.stableSince,f.offTargetSince))>=3*s.frequency) {
+                const double reference=InterruptedFilmReference(f,i.displayRateHz,reserve,ctx.expectedMs);
+                if (reference>0) {
+                    base=reference;
+                    learn=streak=0;
+                    return d;
+                }
+            }
             // A post-startup output interruption can also leave a full
             // FIFO one edge late before a baseline was learned. Require
             // fresh, uninterrupted paired evidence independent of the gap.
@@ -634,6 +652,32 @@ public:
         return d;
     }
 private:
+    // A full direct FIFO can retain one or two additional display periods
+    // after a shell/flip interruption. Find the first admissible earlier
+    // scanout of this same source. A preference alone cannot imply a skip.
+    static double InterruptedFilmReference(const PassiveDisplayStatistics::DisplayDelay& f,
+        double hz, size_t reserve, int preference) {
+        if (!RefillPhase::Supported(hz)) return 0;
+        const double period=1000.0/hz;
+        const double queued=f.callbackToDequeueMs;
+        const double inFlight=f.callbackToScreenMs-queued-f.leadMs;
+        if (!(std::abs(queued/period-reserve)<0.125 && inFlight>=0 && inFlight<=period &&
+              std::abs(f.totalMs-f.stableTotalMs)<=0.10*period)) return 0;
+        for (int steps=1; steps<=2; ++steps) {
+            const double current=f.totalMs-(steps-1)*period;
+            const double callback=f.callbackToScreenMs-(steps-1)*period;
+            const auto t=RefillPhase::Target(current,callback,queued,reserve,hz,preference);
+            if (!t || t.preferCurrent || !RefillPhase::Outside(callback,queued,reserve,hz)) return 0;
+            const double age=current-period, lead=f.leadMs-steps*period;
+            if (RefillPhase::Outside(callback-period,queued,reserve,hz)) continue;
+            const auto candidate=RefillPhase::Target(age,callback-period,queued,reserve,hz,preference);
+            if (candidate && !candidate.retry && std::abs(candidate.error)<=candidate.tolerance &&
+                lead>=2*period && lead<=3.25*period)
+                return age;
+            return 0;
+        }
+        return 0;
+    }
     void LearnRestingAge(const PassiveDisplayStatistics::DisplayDelay& f, double period,
         int64_t frequency, bool excess, int expectedMs) {
         if (learn && (excess != learningExtra || std::abs(f.totalMs - mean) > 0.20 * period))

@@ -1292,6 +1292,86 @@ namespace Tests
                 Assert::IsTrue(a.Step()==Result::Waiting);
             }
         }
+        TEST_METHOD(MatchedFilmShortPresentLeadCanLearnOnlyTheProvenFullReserve) {
+            for (double hz : {24000.0/1001, 23.97649, 24.0}) {
+                Feed a;
+                a.i.captureHz=a.i.displayHz=hz;
+                a.f.reserve=4;
+                a.f.stableSince=a.f.phaseSince=a.counts.cutoff;
+                a.f.stableTotalMs=263.525;
+                a.f.callbackToDequeueMs=167.319;
+                a.f.callbackToScreenMs=259.597;
+                Assert::IsTrue(a.Run(24,90.209,263.525)==Result::Waiting);
+                Assert::IsFalse(a.policy.AllowsLearning(a.counts.cutoff,a.f,hz,4));
+                Assert::IsTrue(a.Run(25,90.209,263.525)==Result::Normal);
+                Assert::IsTrue(a.policy.AllowsLearning(a.counts.cutoff,a.f,hz,4));
+                Assert::IsFalse(a.policy.Pending() || a.policy.SourcePending());
+                // The same direct path can then jump two display refreshes.
+                a.f.leadMs=174.324;
+                a.f.stableTotalMs=a.f.totalMs=347.691;
+                a.f.callbackToDequeueMs=167.366;
+                a.f.callbackToScreenMs=343.737;
+                Assert::IsFalse(a.policy.AllowsLearning(a.counts.cutoff,a.f,hz,4));
+            }
+        }
+        TEST_METHOD(LateFullFilmProofCanRecoverAnInconclusiveStartWithoutOpeningASecondTicket) {
+            Feed a;
+            a.i.captureHz=a.i.displayHz=23.97649;
+            a.f.reserve=4;
+            a.f.stableSince=a.f.phaseSince=a.counts.cutoff;
+            a.f.stableTotalMs=263.525;
+            a.f.callbackToDequeueMs=167.319;
+            a.f.callbackToScreenMs=259.597;
+            a.f.mode=8; // composed presentation cannot establish the independent-flip phase
+            Assert::IsTrue(a.Run(180,90.209,263.525)==Result::Inconclusive);
+            Assert::IsTrue(Policy::DelayBand(a.f,a.i.displayHz,4)==0);
+            a.f.mode=3;
+            a.f.phaseSince=a.f.stableSince=a.f.screen;
+            Assert::IsFalse(a.policy.AllowsLearning(a.counts.cutoff,a.f,a.i.displayHz,4));
+            a.Step(90.209,263.525);
+            Assert::IsTrue(a.policy.AllowsLearning(a.counts.cutoff,a.f,a.i.displayHz,4));
+            Assert::IsFalse(a.policy.Active(a.counts.cutoff));
+            // Similar phase at a non-film rate still uses the prior policy.
+            for (double hz : {25.0, 29.97, 50.0, 59.94, 60.0}) {
+                auto f=a.f;
+                const double scale=a.i.displayHz/hz;
+                f.leadMs*=scale; f.totalMs*=scale; f.stableTotalMs*=scale;
+                f.callbackToDequeueMs*=scale; f.callbackToScreenMs*=scale;
+                Assert::IsFalse(a.policy.AllowsLearning(a.counts.cutoff,f,hz,4));
+            }
+        }
+        TEST_METHOD(ShortFilmLeadRejectsMissingNoisyAndUnpairedEvidence) {
+            for (int kind=0;kind<15;++kind) {
+                Feed a;
+                a.i.captureHz=a.i.displayHz=24000.0/1001;
+                a.f.reserve=4;
+                a.f.stableSince=a.f.phaseSince=a.counts.cutoff;
+                double lead=90.209,total=263.525;
+                a.f.callbackToDequeueMs=167.319;
+                a.f.callbackToScreenMs=259.597;
+                switch (kind) {
+                case 0: a.f.reserve=5; break;
+                case 1: a.f.stableSince=0; break;
+                case 2: a.f.phaseSince=0; break;
+                case 3: a.f.needsReprime=true; break;
+                case 4: a.f.uncertainPhase=true; break;
+                case 5: a.f.heldAt=1; break;
+                case 6: a.f.offTargetSince=1; break;
+                case 7: a.f.callbackToDequeueMs=160; break;
+                case 8: a.f.callbackToScreenMs=0; break;
+                case 9: a.f.callbackToScreenMs=266; break;
+                case 10: a.f.callbackToDequeueMs=170; break; // Present before dequeue
+                case 11: break; // unstable age below
+                case 12: total+=1001.0/24; a.f.callbackToScreenMs+=1001.0/24; break;
+                case 13: lead=82.0; break;
+                case 14: lead=86.0; total=258.0; a.f.callbackToScreenMs=254.0; break;
+                }
+                a.f.stableTotalMs=total+(kind==11 ? 4.0 : 0.0);
+                Assert::IsTrue(a.Run(180,lead,total)==Result::Inconclusive);
+                Assert::IsFalse(a.policy.SourcePending() || a.policy.Pending() ||
+                    a.policy.AllowsLearning(a.counts.cutoff,a.f,a.i.displayHz,4));
+            }
+        }
         TEST_METHOD(EpsonLateCapturePhaseDoesNotBecomeAQueueCorrection) {
             for (double hz : {24000.0/1001, 24.0, 25.0, 29.97, 30.0, 50.0, 59.94, 60.0}) {
                 Feed a;

@@ -1606,6 +1606,46 @@ public:
         Assert::IsTrue(!saved.present && s.frameHistoryText.IsEmpty());
     }
 
+    TEST_METHOD(FrameHistoryKeepsSubmissionTimesWhenPacketCompletionTrailsTheNextDraw)
+    {
+        auto s=Example(true);
+        Graphics g;
+        const auto frame=[&] {
+            const auto rows=StatsOverlayLayout::Arrange(g.dc,StatsOverlayWindow::BuildStatsRows(s));
+            return Find(rows,L"Frame (5s):").value;
+        };
+        StatsData::FrameHistory saved;
+        s.displayCounters.fresh=true;
+        s.displayCounters.cutoff=10;
+        s.displayCounters.lastPresent=600;
+        auto& h=s.headroom;
+        h.frameSamples=120;
+        h.average={55.70,133.55,-13.99};
+        h.peak={56.28,134.94,-14.57};
+        h.hasSubmission=true;
+        h.submitAverage={2.87,6.88,38.84};
+        h.submitPeak={3.34,8.01,38.37};
+        h.packetLagAverageMs=52.83;
+        s.UpdateFrameHistory(saved,1000,23.976);
+        Assert::IsTrue(frame()==L"avg 2.87 ms (7%)   max 3.34 ms (8%)");
+        VerifyNative(s);
+
+        s.displayCounters.fresh=false;
+        s.UpdateFrameHistory(saved,3000,23.976);
+        Assert::IsTrue(frame()==L"2 s ago   avg 2.87 ms   max 3.34 ms");
+        s.displayCounters.fresh=true;
+        h.frameSamples=4;
+        h.submitAverage={2.15,5.15,39.56};
+        s.UpdateFrameHistory(saved,17000,23.976);
+        Assert::IsTrue(frame()==L"Partial   avg 2.15 ms   max 3.34 ms");
+        Assert::IsTrue(h.average.usedMs==55.70 && h.peak.usedMs==56.28 && h.packetLagAverageMs==52.83);
+
+        // Older observers lack a separate submission measurement.
+        h.hasSubmission=false;
+        s.UpdateFrameHistory(saved,18000,23.976);
+        Assert::IsTrue(frame()==L"Partial   avg 55.70 ms   max 56.28 ms");
+    }
+
     TEST_METHOD(SmoothMotionCostsUseCompleteInputsAndIndividualOutputs)
     {
         auto w=std::make_unique<PassiveDisplayStatistics::HeadroomWindow>();
@@ -1639,6 +1679,14 @@ public:
         Assert::AreEqual(42.0/7,h.average.usedMs,0.00001);
         Assert::AreEqual(18.0,h.peak.usedMs,0.00001);
         Assert::AreEqual(108.0,h.peak.usedPercent,0.00001);
+        auto stats=Example(true);
+        stats.headroom=h;
+        stats.displayCounters.fresh=true;
+        Graphics g;
+        const auto rows=StatsOverlayLayout::Arrange(g.dc,StatsOverlayWindow::BuildStatsRows(stats));
+        Assert::IsTrue(Find(rows,L"Source (5s):").value==L"avg 17.00 ms (41%)   max 20.00 ms (48%)");
+        Assert::IsTrue(Find(rows,L"Output (5s):").value==L"avg 5.00 ms (30%)   max 17.00 ms (102%)");
+        VerifyNative(stats);
         push(14,true,4,0,25);
         Assert::IsTrue(!w->Snapshot().sourceSamples && w->Snapshot().frameSamples==1);
         push(15,true,5,0,25);
@@ -1696,7 +1744,7 @@ public:
         Assert::IsTrue(Find(rows(),L"Frame (5s):").value==L"warming...");
     }
 
-    TEST_METHOD(FrameKeepsFiveSecondCompletionAndMaxWithoutSubmitOrHeadroomRows)
+    TEST_METHOD(FrameUsesSubmissionWhenAvailableAndFallsBackToLegacyCompletion)
     {
         auto s=Example(true);
         Graphics g;
@@ -1725,11 +1773,11 @@ public:
             if (windowed) s.surfaceMode=L"Windowed / LG HDR QHD";
             const auto layout=rows();
             const auto& total=Find(layout,L"Frame (5s):");
-            Assert::IsTrue(total.value==L"avg 42.00 ms (101%)   max 61.00 ms (146%)" && !total.wrap);
+            Assert::IsTrue(total.value==L"avg 4.00 ms (10%)   max 43.71 ms (105%)" && !total.wrap);
             Assert::AreEqual(height,StatsOverlayLayout::Height(layout));
             VerifyNative(s);
         }
-        s.headroom.peak={12345.67,123456.7,-12345.67};
+        s.headroom.submitPeak={12345.67,123456.7,-12345.67};
         Assert::AreEqual(height,StatsOverlayLayout::Height(rows()));
         s.isAlphaRenderer=false;
         for (const auto& r : rows())
@@ -2047,6 +2095,32 @@ public:
             const auto d=meter.LatestDelay();
             Assert::IsTrue(d.stableSince && d.screen-d.stableSince>=24000);
             Assert::IsTrue(d.needsReprime == (lead==2070 || lead>=3500));
+        }
+    }
+
+    TEST_METHOD(FilmExcessPreservesPairedTimesAcrossTheLegacyAgeBoundary)
+    {
+        for (const bool shortQueue : {false,true}) {
+            Meter meter;
+            for (int n=0;n<100;++n) {
+                const int64_t t=1000000+n*41708;
+                auto i=Frame(t);
+                i.hz=24000.0/1001; i.source=n+1; i.settledReserve=4;
+                i.clock={1,t-20,1000000,t-20,t-20};
+                // 4.27 periods after the four-frame reserve. Previously
+                // the direct scanout was classified late but lost both times.
+                i.capture=t-173500; i.callback=t-169500;
+                i.dequeue=i.callback+(shortQueue ? 155000 : 167320);
+                auto e=Present(t,t+175500); e.mode=3;
+                Assert::IsTrue(meter.SubmitIntent(i));
+                meter.ObserveEvent(e); meter.Drain(1000000);
+            }
+            const auto d=meter.LatestDelay();
+            Assert::IsTrue(d.needsReprime && d.reserve==4);
+            Assert::AreEqual(shortQueue ? 0. : 345.,d.callbackToScreenMs,0.001);
+            Assert::AreEqual(shortQueue ? 0. : 167.320,d.callbackToDequeueMs,0.001);
+            Assert::IsTrue(shortQueue ? !d.offTargetSince :
+                d.offTargetSince && d.screen-d.offTargetSince>=3000000);
         }
     }
 
