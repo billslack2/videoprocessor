@@ -243,7 +243,19 @@ public:
         Settings initial;
         initial.filmFi=true;
         if(mode!="advanced" && read("filmfi_cadence").isEmpty())initial=presetSettings();
-        seed(initial,read);
+        if(mode.isEmpty() && legacy) {
+            // Some older presets ignored stored controls (e.g. a fixed width
+            // in Sports 30 Adaptive). Do not silently enable these on edit.
+            for(const auto* key:MotionConfig::AdvancedKeys) {
+                const auto v=read(QString::fromLatin1(key)).trimmed();
+                if(!v.isEmpty())initial.SetAdvanced(key,v.toStdString());
+            }
+            seed(initial,[&](const QString& key) {
+                if(key=="filmfi_analysis" || (key=="filmfi_graphics" && initial.Native60()))
+                    return QString::fromStdString(initial.AdvancedValue(key.toStdString()));
+                return read(key);
+            });
+        } else seed(initial,read);
         normalize();
     }
 
@@ -267,6 +279,7 @@ public:
         top_->setRowVisible(preset_->parentWidget(),!direct);
         top_->setRowVisible(cadence_,direct);
         form_->parentWidget()->setVisible(enabled && direct);
+        strengthHelp->setVisible(!direct);
         if(!enabled)return;
         auto s=effective();
         s.filmFiStrength=strength;
@@ -294,10 +307,10 @@ public:
         allow(graphics_,"off",!needsGuard());
         analysisHelp_->setText(adaptive ?
             tr("At 4K, analysis switches between 960 and 480 px. Retry checks fast motion again at 480 px.") :
-            requiresFixedWidth()?tr("This timing uses a fixed analysis width. Adaptive analysis and retry are available for film or single midpoints at 30 fps.") :
+            requiresFixedWidth()?tr("Adaptive analysis and retry are available for film and single midpoints at 30 fps.") :
             tr("Width controls motion detail and GPU cost. Adaptive analysis enables retry on fast motion."));
-        nativeHelp_->setText(!native?tr("Use 60 fps cadence to center samples on every original frame.") :
-            needsGuard()?tr("Five samples or camera weighting require static graphics protection. Camera weighting enables pan sensitivity.") :
+        nativeHelp_->setText(!native?tr("Select 60 fps cadence to adjust the samples around each original frame.") :
+            needsGuard()?tr("Five samples or camera weighting require static graphics protection. Pan sensitivity controls camera weighting.") :
             tr("Camera weighting enables pan sensitivity. The generated limit sets the maximum mix at full strength."));
         pairHelp_->setText(!alternate?tr("Use 30 fps cadence to adjust the frames between references.") :
             s.Sports30("pan")?tr("Pan correction limits the shift as a fraction of picture width.") :
@@ -314,9 +327,9 @@ public:
             }
             strengthHelp->setText(tr("Each output retains at least %1% of the original. The %2 motion samples contribute up to %3% each (%4% total).")
                 .arg(100.-total).arg(count).arg(total/count).arg(total));
-            mix_->setText(tr("Maximum mix at this strength is %1% original and %2 samples of %3% each.")
+            mix_->setText(tr("At least %1% original, plus up to %3% from each of %2 motion samples.")
                 .arg(100.-total).arg(count).arg(total/count) +
-                (s.AdaptiveExposure()?tr(" Camera weighting reduces this away from the pan."):QString()));
+                (s.AdaptiveExposure()?tr(" Camera weighting reduces the mix outside a pan."):QString()));
             weights_->parentWidget()->setAccessibleDescription(mix_->text());
         } else if(!s.filmFiSports) {
             mix_->setText(tr("At %1% Strength, a midpoint moves %2% of the way to the next source frame.")

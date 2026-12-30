@@ -7744,8 +7744,6 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             const bool filmFiOn=filmFi->currentData().toString()=="true";
             filmOff->setChecked(!filmFiOn);
             filmOn->setChecked(filmFiOn);
-            filmOff->setText(filmFiOn?tr("Off"):tr("\u2713  Off"));
-            filmOn->setText(filmFiOn?tr("\u2713  On"):tr("On"));
             filmPanel->setVisible(filmFiOn);
             smoothLabel->setText(filmFiOn ? tr("Fallback") : tr("Smooth Motion"));
             smoothMotion->setItemText(smoothMotion->findData("auto"),

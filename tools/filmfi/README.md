@@ -4,22 +4,27 @@ This trial targets Windows x64, an RTX 3080 (sm_86), D3D11 and API 388. VP loads
 
 ## Advanced processing
 
-Open **VP Renderer → Motion**, enable FilmFI in the desired profile, and expand **Advanced processing**. The selected mode supplies all defaults. Each explicit override belongs only to the edited profile, including overrides on the first profile. Changing mode preserves dormant overrides. **Reset to preset** clears this profile's advanced overrides across modes and keeps Strength, refresh and Smooth Motion settings. An omitted key or the literal value `preset` follows the current mode.
+Open **VP Renderer → Motion**, select a profile and turn FilmFI on. **Presets** keeps the original modes. **Advanced** replaces the preset picker with cadence, analysis and sampling controls. The first switch copies the effective settings of the selected preset. No profile is edited by simply opening it. Existing profiles with individual overrides open in Advanced using the previous renderer's effective values.
 
-| Key | Choices | Effect |
+Each Motion profile stores its own Advanced choices. Returning to Presets keeps those choices for later. To start over from another preset, choose it, select Advanced and click **Reset advanced settings**. This keeps Strength, refresh and fallback. A profile with no processing keys retains the original preset behavior. In a legacy configuration without filmfi_processing, a per-control value of preset or an omitted value follows the existing preset.
+
+| Control | Stored choices | What it changes |
 | --- | --- | --- |
-| filmfi_samples | 3, 5 | Native 60 center plus two half-frame estimates or four quarter and three-quarter estimates |
-| filmfi_camera | off, on | Native camera weighting. Enabling it alone leaves the preset's generated limit unchanged |
-| filmfi_limit | 50, 65 | Native maximum generated percentage at full Strength. Strength scales this limit |
-| filmfi_sensitivity | 50, 100, 200 | Native adaptive camera speed multiplier in percent. Higher responds to slower pans |
-| filmfi_ghost | low, normal, high | Native RGB disagreement suppression. High reduces generated influence sooner |
-| filmfi_graphics | low, normal, high | Native static graphic protection on guarded blends. High requires more change to apply the effect |
-| filmfi_analysis | 480, 720, 960, adaptive | Analysis width in UHD equivalents. Film can switch between 960 and 480. Sports 30 Adaptive always switches. Other presets default to 720 |
-| filmfi_retry | on, off | Allow another analysis of a fast pair at 480 in adaptive analysis modes |
-| filmfi_pan_limit | 5, 10, 15 | Sports 30 Pan Smooth bound in hundredths of a percent of width. Default 15 |
-| filmfi_spacing | 8, 16 | Sports 30 Subframe spacing in eighths or sixteenths of the anchor interval. Default 8 |
+| filmfi_processing | preset, advanced | Use the profile's saved preset or the independent controls below |
+| filmfi_cadence | film, 60, 30, 20 | Interpolate film to a higher display rate, or center processing on every frame, every second frame or every third frame of a 59.94/60 fps input |
+| filmfi_analysis | 480, 720, 960, adaptive | Analysis width at 4K. Film and single midpoints at 30 fps can switch between 960 and 480 |
+| filmfi_retry | on, off | Retry a fast pair at 480 during adaptive analysis |
+| filmfi_samples | 3, 5 | Center frame plus two half-frame estimates or four quarter and three-quarter estimates |
+| filmfi_camera | off, on | Weight the centered estimates according to camera motion |
+| filmfi_sensitivity | 50, 100, 200 | Camera speed multiplier in percent. Higher values respond to slower pans |
+| filmfi_limit | 50, 65 | Maximum generated share at full Strength. Strength scales this limit |
+| filmfi_ghost | low, normal, high | Higher suppression retains more original pixels where estimates disagree |
+| filmfi_graphics | off, low, normal, high | Protect static graphics. Five samples or camera weighting need at least the low setting |
+| filmfi_midpoint | single, subframe, pan | At 30 fps use a single estimate, average several exposure samples or correct changes in pan speed |
+| filmfi_pan_limit | 5, 10, 15 | Maximum pan correction in hundredths of a percent of picture width |
+| filmfi_spacing | 8, 16 | Distance from center to each side sample as 1/8 or 1/16 of the reference interval |
 
-For a controlled comparison start with Native 60 Five-Sample. Set Camera weighting to Adaptive and leave the generated limit at Preset. The original contributes at least 50% at full Strength in both cases. Selecting the separate Five-Sample Adaptive **preset** still uses its previous 65% maximum generated contribution. Sample weights are upper bounds. A protected region, rejected flow, cut or missed deadline can use the entire scheduled original.
+For a controlled comparison choose Native 60 Five-Sample and switch to Advanced. Turn Camera weighting on and leave Generated limit at 50%. At full Strength the original still contributes at least half, and the four estimates contribute up to 12.5% each. The separate Native 60 Five-Sample Adaptive preset retains its 65% limit. Protected regions, cuts and missed estimation deadlines can use the entire scheduled original.
 
 The optional V5 provider keeps the V2–V4 entry points. New analysis and motion parameters are compared at GPU result lookup. An earlier provider can still run its supported presets. When a required capability is missing VP keeps submitting current originals. The worker loads additional engine sizes on demand. Higher detail or a retry can cost more GPU time. Resolution changes do not change the HDMI output raster. Native blend controls use dynamic shader values, with all three blend layouts prepared during FilmFI startup. For the GPU checks, run the provider smoke and TemporalSmoke.exe --advanced in the isolated build. The latter includes pixel readbacks and is a correctness check.
 
@@ -121,7 +126,7 @@ completed exposures, pan corrections, analysis width and retries.
 
 ## Trying it
 
-In Config, open **VP Renderer → Motion** and select a profile. Turn **FilmFI** on to set the mode, refresh rate and strength. Strength defaults to 60% and accepts 5–100% in steps of five. Choose Off, Auto or Always for the Smooth Motion fallback. It applies to unsupported signals. Late or unavailable FilmFI results keep original pictures. Turning FilmFI off restores the saved Smooth Motion choice. Turn both off to disable interpolation and blending. Deinterlacing has its own collapsible section.
+In Config, open **VP Renderer → Motion** and select a profile. Turn **FilmFI** on and choose **Presets** or **Advanced**. Both use the same refresh rate and strength controls. Strength defaults to 60% and accepts 5–100% in steps of five. Choose Off, Auto or Always for the Smooth Motion fallback. It applies to unsupported signals. Late or unavailable FilmFI results keep original pictures. Turning FilmFI off restores the saved Smooth Motion choice. Turn both off to disable interpolation and blending. Deinterlacing has its own collapsible section.
 
 The live banner follows submitted pictures from the player even when editing another profile. FilmFI active requires at least one generated or blended output within the last second. Original-only, unavailable, Smooth Motion fallback and bypass states distinguish actual processing from saved preferences. Status expires after two seconds without an update and is read on the next Config poll. The display rate is VP's display timing, not a measurement of panel scanout.
 

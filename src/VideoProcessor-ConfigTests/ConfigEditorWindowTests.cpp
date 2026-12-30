@@ -9588,7 +9588,9 @@ void testFilmFiAdvancedProcessing()
                "filmfi_strength: 100\nfilmfi_sports_fps: 60\nfilmfi_sports_mode: native_five\n"
                "filmfi_camera: on\nfilmfi_analysis: 960\n"
                "[vprenderer.motion.Second]\nlabel: Second\nfilmfi_refresh_rate: 59.94\n"
-               "# keep the second profile\n");
+               "# keep the second profile\n"
+               "[vprenderer.motion.LegacyAdaptive]\nfilmfi_sports_fps: 30\nfilmfi_sports_mode: adaptive\nfilmfi_analysis: 480\n"
+               "[vprenderer.motion.LegacyNative]\nfilmfi_sports_fps: 60\nfilmfi_sports_mode: standard\nfilmfi_graphics: high\n");
     file.close();
     const auto original=readBytes(path);
     ConfigEditorWindow window(path,0,true);
@@ -9644,6 +9646,12 @@ void testFilmFiAdvancedProcessing()
     require(cadence->currentData()=="60" && field("camera")->currentData()=="on" &&
         field("analysis")->currentData()=="960" && field("samples")->currentData()=="5" &&
         field("sensitivity")->isEnabled(),"Legacy processing choices were not resolved");
+    list->setCurrentRow(2);
+    require(cadence->currentData()=="30" && field("analysis")->currentData()=="adaptive",
+        "Dormant legacy width replaced adaptive analysis");
+    list->setCurrentRow(3);
+    require(cadence->currentData()=="60" && field("graphics")->currentData()=="off",
+        "Unrelated legacy graphics setting activated a new guard");
     list->setCurrentRow(1);
     require(processing(window,"preset")->isVisible() && processing(window,"preset")->isChecked() &&
         processing(window,"advanced")->isVisible() && !processing(window,"advanced")->isChecked() &&
@@ -9687,6 +9695,7 @@ void testFilmFiAdvancedProcessing()
     require(preview->text().contains("16.25%") && preview->text().contains("35%"),
         "Native five-sample preview lost the 65% ceiling");
     choose(field("samples"),"3");
+    shot("direct-only");
     choose(field("strength"),"60");
     require(preview->text().contains("19.5%") && preview->text().contains("61%"),
         "Three-sample preview does not reflect Strength");
@@ -9737,8 +9746,9 @@ void testFilmFiAdvancedProcessing()
     save(window);
     const auto saved=readBytes(path);
     const auto start=saved.indexOf("[vprenderer.motion.Second]");
-    require(start>=0,"Missing second Motion profile");
-    const auto second=saved.mid(start);
+    const auto end=saved.indexOf("[vprenderer.motion.LegacyAdaptive]",start);
+    require(start>=0 && end>start,"Missing second Motion profile");
+    const auto second=saved.mid(start,end-start);
     for(const char* entry:{"filmfi_processing: advanced","filmfi_cadence: 60","filmfi_midpoint: single",
                           "filmfi_samples: 3","filmfi_limit: 65","filmfi_camera: on","filmfi_sensitivity: 200",
                           "filmfi_ghost: high","filmfi_graphics: low","filmfi_pan_limit: 10",

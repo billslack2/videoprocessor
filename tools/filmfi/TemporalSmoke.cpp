@@ -488,7 +488,8 @@ struct Fixture {
             (caption || (amount==0.?sharp/(SampleW*SampleH)<.002:exposed<sharp)),"Wrong Native 60 samples, exposure or strength");
     }
     void runSports(double hz,int strength,int epoch,int fps=30,const std::string& effect="standard",bool advanced=false) {
-        // One uninterrupted source, same preset and strength. Check weights
+        // One uninterrupted source, switching from a preset to direct
+        // processing and back at the same cadence and strength. Check weights
         // independently of the renderer's own NativeSideWeight calculation.
         struct Edit {const char *key,*value;bool five,camera;double share;};
         constexpr Edit edits[]={
@@ -525,11 +526,18 @@ struct Fixture {
             const bool edit=stage>=0 && (tick-SportsWarm)%period==0;
             if(edit) {
                 const auto& e=edits[stage];
+                if(stage==1) {
+                    // Copy the effective centered pattern before removing the
+                    // preset. The renderer must not throw away either neighbor.
+                    require(settings.SetAdvanced("filmfi_samples","5") &&
+                        settings.SetAdvanced("filmfi_graphics","normal") &&
+                        settings.SetProcessing("60","single"),"Cannot enter direct processing");
+                }
                 if(e.key)require(settings.SetAdvanced(e.key,e.value),"Rejected native override");
-                else if(stage)for(const auto* key:MotionConfig::AdvancedKeys)
-                    require(settings.SetAdvanced(key,"preset"),"Cannot restore native preset");
+                else if(stage)settings.BeginMotionProfile();
                 require(settings.FiveSamples()==e.five && settings.AdaptiveExposure()==e.camera &&
-                    settings.filmFiStrength==100 && settings.filmFiSportsMode=="native_five" &&
+                    settings.filmFiStrength==100 && settings.DirectProcessing()==bool(e.key) &&
+                    settings.filmFiSportsMode==(e.key?"standard":"native_five") &&
                     settings.AdvancedFingerprint().empty()==(!e.key),"Wrong effective native settings");
                 std::printf("advanced_step=%d key=%s value=%s samples=%d camera=%d share=%.2f\n",
                     stage,e.key?e.key:"preset",e.value?e.value:"default",e.five?5:3,int(e.camera),e.share);
