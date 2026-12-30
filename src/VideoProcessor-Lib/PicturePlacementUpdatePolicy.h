@@ -54,7 +54,7 @@ inline std::string FilmFiProcessingContract(const ConfigFile& config)
 {
     return FilteredProfileContract(config,[](const std::string& section,const std::string& key) {
         return (section=="vprenderer.motion" || section.find("vprenderer.motion.")==0) &&
-            MotionConfig::AdvancedSetting(key);
+            (MotionConfig::AdvancedSetting(key) || MotionConfig::ProcessingSetting(key));
     });
 }
 
@@ -65,7 +65,14 @@ bool IsFilmFiProcessingOnlyUpdate(const Settings& current, const Settings& next,
     if (current.motion.advanced==next.motion.advanced &&
         current.configurationIdentity==next.configurationIdentity) return false;
     if (current.processingContract!=next.processingContract) return false;
+    if(current.motion.filmFiSports!=next.motion.filmFiSports ||
+       (current.motion.filmFiSports && current.motion.filmFiSportsFps!=next.motion.filmFiSportsFps))
+        return false;
     auto normalized=next;
+    // All native variants consume the same centered source sequence. Only
+    // this case may also replace a preset-specific effect with direct controls.
+    if(MotionConfig::SameNativeProcessingPath(current.motion,next.motion))
+        normalized.motion.filmFiSportsMode=current.motion.filmFiSportsMode;
     normalized.motion.advanced=current.motion.advanced;
     normalized.configurationIdentity=current.configurationIdentity;
     return fingerprint(current)==fingerprint(normalized);

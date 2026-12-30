@@ -5207,6 +5207,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
     auto fields = std::make_shared<std::vector<Field>>();
     std::function<void()> updateOutputCompatibility = [] {};
     std::function<void()> updateToneControls = [] {};
+    FilmFiProcessingEditor* motionProcessing=nullptr;
     std::function<void()> updateDvModeControls = [] {};
     QWidget* dvModeControls = nullptr;
     QRadioButton* dvLldvMode = nullptr;
@@ -5566,7 +5567,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                         selected == "20" || selected == "30" || selected == "60" ? "standard" : selected);
                 }
             }
-            if (selected.empty() || (selected=="preset" && MotionConfig::AdvancedSetting(key.toStdString())))
+            if (selected.empty())
                 document_->RemoveKnown(section, key.toStdString().c_str());
             else
                 document_->SetKnown(section, key.toStdString().c_str(),
@@ -7578,12 +7579,12 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         profileFieldsLayout->addWidget(filmPanel);
         form=createForm(filmPanel);
         form->setRowWrapPolicy(QFormLayout::WrapLongRows);
-        auto* filmFiSports=addChoice(tr("FilmFI mode"),QStringLiteral("filmfi_sports"),
+        auto* filmFiSports=addChoice(tr("Preset"),QStringLiteral("filmfi_sports"),
             {QStringLiteral("false"),QStringLiteral("60"),QStringLiteral("native_ultra"),
              QStringLiteral("native_five"),QStringLiteral("native_adaptive"),QStringLiteral("native_five_adaptive"),
              QStringLiteral("30"),QStringLiteral("subframe"),
              QStringLiteral("adaptive"),QStringLiteral("pan"),QStringLiteral("20")});
-        filmFiSports->setAccessibleName(tr("FilmFI mode"));
+        filmFiSports->setAccessibleName(tr("FilmFI preset"));
         filmFiSports->setItemText(filmFiSports->findData("false"),tr("Film (default)"));
         filmFiSports->setItemText(filmFiSports->findData("60"),tr("Native 60"));
         filmFiSports->setItemText(filmFiSports->findData("native_ultra"),tr("Native 60 Ultra"));
@@ -7607,7 +7608,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         filmFiRefresh->setItemText(filmFiRefresh->findData("60"),tr("Fixed 60 Hz"));
         filmFiRefresh->setMinimumWidth(filmFiRefresh->fontMetrics().horizontalAdvance(
             filmFiRefresh->itemText(filmFiRefresh->findData("59.94")))+36);
-        filmFiModes_=new FilmFiModeEditor(filmFiRefresh,filmFiSports,filmFi);
+        filmFiModes_=new FilmFiModeEditor(filmFiRefresh,filmFi);
         filmFiModes_->setObjectName(QStringLiteral("filmfi.modeEditor"));
         auto* filmForm=form;
         for(size_t i=0;i<2*FilmFiInputCount;++i) {
@@ -7630,6 +7631,9 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         form->addRow(strengthHelp);
         for(auto* combo:{filmFiSports,filmFiRefresh,filmFiStrength})
             form->labelForField(combo->parentWidget())->setMinimumWidth(motionLabelWidth);
+        form=addPlainForm();
+        auto* processing=new FilmFiProcessingEditor(filmForm,filmFiSports,form);
+        motionProcessing=processing;
         auto* smoothPanel=new QWidget(profileFields);
         profileFieldsLayout->addWidget(smoothPanel);
         form=createForm(smoothPanel);
@@ -7645,10 +7649,6 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         form->addRow(fallbackHelp);
         // Keep both processing choices together even with a tall mode table.
         profileFieldsLayout->addWidget(filmFiModes_);
-        form=addCollapsibleSection("filmFiProcessing",tr("Advanced processing"),
-            tr("Overrides apply only to this Motion profile. Preset follows the selected mode. Changing modes keeps inactive overrides."),false);
-        auto* processing=new FilmFiProcessingEditor(form,
-            profileFields->findChild<QToolButton*>("rendererSection.filmFiProcessing"),addChoice);
         auto* helpForm=addCollapsibleSection("motionHelp",tr("How FilmFI works"),{},false);
         auto* guide = new QWidget;
         auto* layout = new QVBoxLayout(guide);
@@ -7760,7 +7760,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                     tr("FilmFI is off. Smooth Motion is set to Always. Your FilmFI settings are kept.") :
                     tr("FilmFI is off. Smooth Motion blends frames only on a cadence mismatch. Your FilmFI settings are kept."));
             filmFiSports->setEnabled(filmFiOn);
-            const auto mode=filmFiSports->currentData().toString();
+            const auto mode=processing->mode();
             if(mode=="20")
                 strengthHelp->setText(tr("At 100%, Sports 20 replaces two of every three frames when available. "
                     "Lower values blend each generated frame with its original."));
@@ -7778,13 +7778,14 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                     "when available. Lower values blend in the original frame."));
             else if(mode=="false")
                 strengthHelp->setText(tr("Lower strength keeps more of the film cadence. Choose 100% for full interpolation."));
-            processing->refresh(filmFiOn,mode,filmFiStrength->currentData().toInt(),strengthHelp);
+            processing->refresh(filmFiOn,filmFiStrength->currentData().toInt(),strengthHelp);
             filmFiStrength->setAccessibleDescription(strengthHelp->text());
             filmFiRefresh->setEnabled(filmFiOn);
             if(!state->loading) {
                 editor->setProcessing(smoothMotion->currentData().toString(),filmFiStrength->currentData().toString(),
                     deinterlacing->currentData()=="force" && fieldOrder->currentData()!="auto" &&
-                    deinterlaceAlgorithm->currentData()!="weave");
+                    deinterlaceAlgorithm->currentData()!="weave",
+                    mode=="false",processing->cadenceLabel());
                 editor->updatePreview();
             }
             filmFiStrength->setEnabled(filmFiOn);
@@ -7793,7 +7794,15 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             spatialCheck->setEnabled(enabled&&deinterlaceAlgorithm->currentData().toString()=="yadif");
         };
         for(auto* combo:{smoothMotion,frameMixer,filmFi,filmFiSports,filmFiRefresh,filmFiStrength,deinterlacing,deinterlaceAlgorithm,fieldOrder})connect(combo,qOverload<int>(&QComboBox::currentIndexChanged),this,[updateToneControls]{updateToneControls();});
-        processing->onEdited(updateToneControls);
+        processing->bind([this,state](const char* key,const std::string& selected) {
+            if(state->loading || state->section.isEmpty() || !document_)return;
+            if(value(state->section,QString::fromLatin1(key)).trimmed().toStdString()!=selected)
+                document_->SetKnown(state->section.toStdString(),key,selected);
+        },[this,state,updateToneControls] {
+            if(state->loading || state->section.isEmpty() || !document_)return;
+            markDirty();
+            updateToneControls();
+        });
 
     }
     else if (sectionPrefix == QStringLiteral("vprenderer.subtitles"))
@@ -8203,7 +8212,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
 		profileFields, sectionPrefix, anamorphicEnabled, anamorphicValue,
 		hdrAnalysisMode, pictureOnlyHdrAnalysis,
 		motionCompensatedHdrAnalysis, hdrAnalysisHeight, hdrAnalysisPosition,
-        deprecatedViewportAlias, updateOutputCompatibility, updateToneControls, dvModeControls, dvLldvMode, updateDvModeControls,
+        deprecatedViewportAlias, updateOutputCompatibility, updateToneControls, motionProcessing, dvModeControls, dvLldvMode, updateDvModeControls,
         outputDisplayPolicy, outputDisplayNative, outputDisplayAdvanced, outputDisplayAdvancedFields,
         outputDisplayModesList, outputDisplayRestore, refreshOutputDisplayPresentation, requestOutputDisplayAvailability](QListWidgetItem* current)
     {
@@ -8437,7 +8446,6 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                 if(key=="filmfi_refresh_rate")return "best";
                 if(MotionConfig::FilmFiModeSetting(key.toStdString()))return "auto";
                 if(key=="filmfi_strength")return QString::number(MotionConfig::FilmFiStrengthDefault);
-                if(MotionConfig::AdvancedSetting(key.toStdString()))return "preset";
                 if(key=="deinterlace")return "auto";
                 if(key=="deinterlace_algorithm")return "bwdif";
                 if(key=="field_order")return "auto";
@@ -8529,8 +8537,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             const bool ownDefault = (sectionPrefix == QStringLiteral("queue") &&
                 (field.key == QStringLiteral("optimize_startup_delay") || field.key == QStringLiteral("correct_presentation_delay") ||
                  field.key == QStringLiteral("expected_delay_ms"))) ||
-                (sectionPrefix == QStringLiteral("output_display") && field.key == QStringLiteral("fullscreen_presentation")) ||
-                (sectionPrefix == QStringLiteral("vprenderer.motion") && MotionConfig::AdvancedSetting(field.key.toStdString()));
+                (sectionPrefix == QStringLiteral("output_display") && field.key == QStringLiteral("fullscreen_presentation"));
             const bool useDefault = defaultProfile || ownDefault;
             QString configured = raw;
 			if (!requiresExplicitValue && configured.isEmpty() && list->count() > 0)
@@ -8868,6 +8875,8 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                     preset->setToolTip("Derived from the effective diagnostic flags. Selecting a preset writes those flags; a saved preset name alone does not enable them.");
                 }
             }
+        if(motionProcessing)
+            motionProcessing->load([&](const QString& key){return profileValue(section,key);});
         state->loading = false;
         if (sectionPrefix == QStringLiteral("output_display")) requestOutputDisplayAvailability();
         if (sectionPrefix=="vprenderer.motion" && filmFiModes_) filmFiModes_->rebuildChoices();

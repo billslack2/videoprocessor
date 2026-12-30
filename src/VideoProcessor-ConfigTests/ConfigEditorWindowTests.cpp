@@ -9592,106 +9592,195 @@ void testFilmFiAdvancedProcessing()
     file.close();
     const auto original=readBytes(path);
     ConfigEditorWindow window(path,0,true);
-    window.resize(1200,1050);
+    window.resize(1240,1250);
     window.selectPage(21);window.show();QApplication::processEvents();
-    const auto field=[&](const QString& key) {
-        return requireControl<QComboBox>(window,"config.vprenderer.motion.filmfi_"+key);
+    const auto control=[](ConfigEditorWindow& editor,const QString& key) {
+        return requireControl<QComboBox>(editor,"config.vprenderer.motion.filmfi_"+key);
+    };
+    const auto field=[&](const QString& key) {return control(window,key);};
+    // selectData can add an unknown value. A manual choice must actually be
+    // offered to someone using the editor, with its dependencies satisfied.
+    const auto choose=[](QComboBox* box,const QString& value) {
+        const int index=box->findData(value);
+        require(box->isVisible() && box->isEnabled() && index>=0 &&
+            box->model()->flags(box->model()->index(index,0)).testFlag(Qt::ItemIsEnabled),
+            ("Unavailable FilmFI choice "+box->objectName()+" = "+value).toStdString().c_str());
+        selectData(box,value);
+    };
+    const auto processing=[](ConfigEditorWindow& editor,const QString& key) {
+        return requireControl<QPushButton>(editor,"config.motion.processing."+key);
+    };
+    const auto checkAdvanced=[&](ConfigEditorWindow& editor) {
+        require(processing(editor,"advanced")->isVisible() && processing(editor,"advanced")->isChecked() &&
+            !processing(editor,"preset")->isChecked() &&
+            !control(editor,"sports")->isVisible() &&
+            !requireControl<QPushButton>(editor,"config.vprenderer.motion.filmfi_sports.reset_override")->isVisible(),
+            "The preset picker or its reset is still visible in Advanced");
+        for(const char* key:{"cadence","midpoint","samples","camera","limit","analysis","retry",
+                              "pan_limit","spacing","sensitivity","ghost","graphics"}) {
+            auto* box=control(editor,key);
+            require(box->isVisible() && !box->currentData().toString().isEmpty() &&
+                box->findData("preset")==-1,
+                ("Advanced needs a visible, concrete value for "+box->objectName()).toStdString().c_str());
+        }
     };
     auto* list=requireControl<QListWidget>(window,"config.vprenderer.motion.profiles");
-    auto* expand=requireControl<QToolButton>(window,"rendererSection.filmFiProcessing");
     auto* reset=requireControl<QPushButton>(window,"config.motion.processingReset");
     auto* preview=requireControl<QLabel>(window,"config.motion.processingPreview");
-    auto* mode=field("sports");
+    auto* preset=field("sports");
+    auto* cadence=field("cadence");
+    auto* midpoint=field("midpoint");
+    const auto images=qEnvironmentVariable("VP_CONFIG_REVIEW_IMAGES");
+    const auto shot=[&](const QString& suffix) {
+        if(images.isEmpty())return;
+        QApplication::processEvents();
+        require(window.grab().save(images+"/filmfi-"+suffix+".png"),"Cannot save FilmFI review image");
+    };
+
+    // Partial overrides predate the editor switch. Show them without
+    // materializing missing controls, dirtying the file or inheriting them.
     list->setCurrentRow(0);
-    require(readBytes(path)==original && !hasPendingConfigurationChanges(window),
-        (QStringLiteral("Motion fixture dirty before opening Advanced processing. %1")
-            .arg(requireControl<QLabel>(window,"configurationEffectSummary")->text()).toStdString()).c_str());
-    require(expand->isVisible() && !expand->isChecked() && !preview->isVisible(),
-        "Advanced processing should start collapsed");
-    expand->click();
-    require(field("camera")->currentData()=="on" && field("analysis")->currentData()=="960" &&
-        field("sensitivity")->isVisible() && reset->isEnabled(),"Motion profile overrides were not loaded");
+    checkAdvanced(window);
+    require(cadence->currentData()=="60" && field("camera")->currentData()=="on" &&
+        field("analysis")->currentData()=="960" && field("samples")->currentData()=="5" &&
+        field("sensitivity")->isEnabled(),"Legacy processing choices were not resolved");
     list->setCurrentRow(1);
-    require(mode->currentData()=="native_five" && field("strength")->currentData()=="100" &&
-        field("camera")->currentData()=="preset" && field("analysis")->currentText().contains("720") &&
-        field("samples")->currentText().contains("5 samples") && field("limit")->currentText().contains("50%") &&
-        !field("sensitivity")->isVisible() && !reset->isEnabled() && preview->text().contains("12.5%"),
-        "Advanced overrides leaked into the child profile or changed the original five-sample preset");
+    require(processing(window,"preset")->isVisible() && processing(window,"preset")->isChecked() &&
+        processing(window,"advanced")->isVisible() && !processing(window,"advanced")->isChecked() &&
+        preset->isVisible() && preset->currentData()=="native_five" &&
+        field("strength")->currentData()=="100" && !cadence->isVisible() && !reset->isVisible(),
+        "A child profile inherited its parent's manual processing");
+    require(readBytes(path)==original && !hasPendingConfigurationChanges(window),
+        "Reading legacy overrides or switching Motion profiles changed the document");
+    shot("preset");
+
+    processing(window,"advanced")->click();
+    checkAdvanced(window);
+    require(cadence->currentData()=="60" && field("camera")->currentData()=="off" &&
+        field("analysis")->currentData()=="720" && field("samples")->currentData()=="5" &&
+        field("limit")->currentData()=="50" && !field("sensitivity")->isEnabled() &&
+        !midpoint->isEnabled() && !field("retry")->isEnabled() && preview->text().contains("12.5%"),
+        "Advanced did not start with the inherited Five-Sample preset's actual values");
     for(size_t i=0;i<MotionConfig::ControlCount;++i) {
         auto* choice=requireControl<QComboBox>(window,
             "config.vprenderer.motion."+QString::fromLatin1(MotionConfig::AdvancedKeys[i]));
-        require(choice->currentData()=="preset","Missing advanced setting must follow the preset");
         for(const char* key:MotionConfig::AdvancedChoices[i])
-            if(key)require(choice->findData(key)>=0,"Missing advanced processing choice");
+            if(key)require(choice->findData(key)>=0,"Missing direct processing choice");
     }
-    require(readBytes(path)==original && !hasPendingConfigurationChanges(window),
-        "Opening Advanced processing dirtied the profile");
-    selectData(field("camera"),"on");
+    choose(field("samples"),"3");
+    choose(field("graphics"),"off");
+    choose(field("samples"),"5");
+    require(field("graphics")->currentData()!="off","Five samples left required graphic protection off");
+    choose(field("samples"),"3");
+    choose(field("graphics"),"off");
+    choose(field("camera"),"on");
+    require(field("graphics")->currentData()!="off","Camera weighting left required graphic protection off");
+    choose(field("samples"),"5");
     window.setActiveProfileSectionsForTesting({list->item(0)->data(Qt::UserRole).toString()});
-    require(list->currentRow()==1 && field("sensitivity")->isVisible() &&
+    require(list->currentRow()==1 && field("sensitivity")->isEnabled() &&
         preview->text().contains("12.5%") && preview->text().contains("50%"),
         "Camera weighting changed the ceiling or live status interrupted an edit");
-    selectData(field("sensitivity"),"200");
-    selectData(field("ghost"),"high");
-    selectData(field("graphics"),"low");
-    selectData(field("limit"),"65");
+    choose(field("sensitivity"),"200");
+    choose(field("ghost"),"high");
+    choose(field("graphics"),"low");
+    choose(field("limit"),"65");
     require(preview->text().contains("16.25%") && preview->text().contains("35%"),
         "Native five-sample preview lost the 65% ceiling");
-    selectData(field("samples"),"3");
-    selectData(field("strength"),"60");
+    choose(field("samples"),"3");
+    choose(field("strength"),"60");
     require(preview->text().contains("19.5%") && preview->text().contains("61%"),
         "Three-sample preview does not reflect Strength");
-    const auto images=qEnvironmentVariable("VP_CONFIG_REVIEW_IMAGES");
-    if(!images.isEmpty())window.grab().save(images+"/filmfi-processing.png");
-    selectData(mode,"pan");
-    require(field("pan_limit")->isVisible() && !field("samples")->isVisible() &&
-        !field("retry")->isVisible(),"Pan Smooth shows controls from another mode");
-    selectData(field("pan_limit"),"10");
-    selectData(mode,"subframe");
-    require(!field("pan_limit")->isVisible() && field("spacing")->isVisible(),"Exposure spacing missing");
-    selectData(field("spacing"),"16");
-    selectData(mode,"adaptive");
-    require(!field("analysis")->isVisible() && field("retry")->isVisible() &&
-        !field("spacing")->isVisible(),"Sports Adaptive should always use its two network widths");
-    selectData(mode,"false");
-    require(field("analysis")->isVisible() && !field("retry")->isVisible(),"Film analysis default changed");
-    selectData(field("analysis"),"adaptive");
-    require(field("retry")->isVisible() && preview->text().contains("30%"),"Film analysis preview is incorrect");
-    selectData(field("retry"),"off");
-    selectData(mode,"native_five");
-    require(!field("retry")->isVisible() && field("analysis")->currentText().contains("720") &&
-        field("camera")->currentData()=="on","Film adaptive width was applied to Native or lost saved camera choice");
+    shot("processing");
+
+    choose(cadence,"30");
+    choose(midpoint,"pan");
+    checkAdvanced(window);
+    require(!field("samples")->isEnabled() && !field("spacing")->isEnabled(),
+        "30 fps pan correction enabled unrelated sample controls");
+    choose(field("pan_limit"),"10");
+    choose(midpoint,"subframe");
+    require(!field("pan_limit")->isEnabled(),"Exposure still enables pan correction");
+    choose(field("spacing"),"16");
+    choose(midpoint,"single");
+    choose(field("analysis"),"adaptive");
+    choose(field("retry"),"off");
+    require(!field("spacing")->isEnabled(),"Adaptive 30 fps left exposure spacing active");
+    choose(cadence,"20");
+    require(!midpoint->isEnabled() && !field("retry")->isEnabled(),"20 fps exposed unsupported controls");
+    choose(cadence,"film");
+    choose(field("analysis"),"adaptive");
+    checkAdvanced(window);
+    require(!midpoint->isEnabled() && !field("samples")->isEnabled() &&
+        field("retry")->isEnabled() && preview->text().contains("30%"),
+        "Film analysis or strength preview is incorrect");
+    auto* inputs=requireControl<QComboBox>(window,"config.motion.previewInput");
+    auto* verdict=requireControl<QLabel>(window,"config.motion.previewResult");
+    auto* display=static_cast<FilmFiModeEditor*>(requireControl<QWidget>(window,"filmfi.modeEditor"));
+    display->setInventory({{3840,2160,{60000,1001}},{3840,2160,{60,1}}},{},false,QSize(3840,2160),true,"always");
+    inputs->setCurrentIndex(1); // 23.976 fps
+    require(verdict->text().contains("FilmFI on") && !verdict->text().contains("Native 60"),
+        "Film input preview still follows the hidden Native 60 preset");
+    shot("processing-film");
+    choose(field("analysis"),"480");
+    choose(cadence,"60");
+    require(verdict->text().contains("bypassed"),"Changing manual cadence left the old film eligibility visible");
+    inputs->setCurrentIndex(6); // 59.94 fps
+    require(verdict->text().contains("FilmFI on") && !verdict->text().contains("Five-Sample"),
+        "Three-sample input preview still describes the dormant five-sample preset");
+    inputs->setCurrentIndex(0);
+    require(!field("retry")->isEnabled() && field("camera")->currentData()=="on" &&
+        field("samples")->currentData()=="3","Changing cadence lost the manual sample settings");
     requireControl<QPushButton>(window,"config.motion.filmfi.off")->click();
-    require(!expand->isVisible(),"FilmFI Off left processing overrides visible");
+    require(!cadence->isVisible() && !reset->isVisible(),"FilmFI Off left processing controls visible");
     requireControl<QPushButton>(window,"config.motion.filmfi.on")->click();
-    require(expand->isVisible() && reset->isEnabled(),"Re-enabling FilmFI lost advanced settings");
+    checkAdvanced(window);
     save(window);
     const auto saved=readBytes(path);
-    for(const char* entry:{"filmfi_samples: 3","filmfi_limit: 65","filmfi_sensitivity: 200",
+    const auto start=saved.indexOf("[vprenderer.motion.Second]");
+    require(start>=0,"Missing second Motion profile");
+    const auto second=saved.mid(start);
+    for(const char* entry:{"filmfi_processing: advanced","filmfi_cadence: 60","filmfi_midpoint: single",
+                          "filmfi_samples: 3","filmfi_limit: 65","filmfi_camera: on","filmfi_sensitivity: 200",
                           "filmfi_ghost: high","filmfi_graphics: low","filmfi_pan_limit: 10",
-                          "filmfi_spacing: 16","filmfi_analysis: adaptive","filmfi_retry: off"})
-        require(saved.contains(entry),"Missing saved FilmFI override");
+                          "filmfi_spacing: 16","filmfi_analysis: 480","filmfi_retry: off"})
+        require(second.contains(entry),(std::string("Missing explicit FilmFI choice ")+entry).c_str());
+    require(!second.contains("filmfi_sports") && saved.left(start)==original.left(original.indexOf("[vprenderer.motion.Second]")),
+        "An Advanced edit rewrote the parent profile or the inherited preset");
+
+    processing(window,"preset")->click();
+    require(preset->isVisible() && preset->currentData()=="native_five" && !cadence->isVisible(),
+        "Returning to Preset lost the inherited mode");
+    choose(preset,"pan");
+    save(window);
+    require(readBytes(path).contains("filmfi_processing: preset") &&
+        readBytes(path).contains("filmfi_analysis: 480"),"Preset discarded the saved manual settings");
+    window.hide();
     ConfigEditorWindow reopened(path,0,true);
-    reopened.selectPage(21);
+    reopened.selectPage(21);reopened.show();QApplication::processEvents();
     auto* again=requireControl<QListWidget>(reopened,"config.vprenderer.motion.profiles");
     again->setCurrentRow(1);
-    auto* camera=requireControl<QComboBox>(reopened,"config.vprenderer.motion.filmfi_camera");
-    require(camera->currentData()=="on" && requireControl<QLabel>(reopened,"config.motion.processingPreview")
-        ->text().contains("19.5%"),"Reopening lost profile-local processing values");
-    selectData(camera,"preset");
-    save(reopened);
-    require(readBytes(path).count("filmfi_camera:")==1 && readBytes(path).contains("filmfi_samples: 3"),
-        "Returning one control to its preset changed other overrides");
+    require(processing(reopened,"preset")->isChecked() && control(reopened,"sports")->currentData()=="pan" &&
+        !hasPendingConfigurationChanges(reopened),"Reopening dormant controls enabled manual processing");
+    processing(reopened,"advanced")->click();
+    checkAdvanced(reopened);
+    require(control(reopened,"cadence")->currentData()=="60" &&
+        control(reopened,"camera")->currentData()=="on" && control(reopened,"analysis")->currentData()=="480" &&
+        requireControl<QLabel>(reopened,"config.motion.processingPreview")->text().contains("19.5%"),
+        "Switching back to Advanced loaded the new preset instead of the saved direct controls");
+    again->setCurrentRow(0);
+    require(control(reopened,"analysis")->currentData()=="960","Manual width leaked to another profile");
+    again->setCurrentRow(1);
+    require(control(reopened,"analysis")->currentData()=="480","Profile switch discarded pending edits");
     requireControl<QPushButton>(reopened,"config.motion.processingReset")->click();
+    checkAdvanced(reopened);
+    require(control(reopened,"cadence")->currentData()=="30" && control(reopened,"midpoint")->currentData()=="pan" &&
+        control(reopened,"analysis")->currentData()=="720" && control(reopened,"pan_limit")->currentData()=="15",
+        "Advanced reset did not load the selected preset's processing values");
     save(reopened);
     const auto finalText=readBytes(path);
     require(finalText.contains("# keep the second profile") && finalText.contains("filmfi_strength: 60") &&
         finalText.contains("filmfi_refresh_rate: 59.94") && finalText.contains("filmfi_analysis: 960") &&
         finalText.contains("filmfi_camera: on"),"Reset disturbed the first profile, Strength or refresh preferences");
-    const auto second=finalText.mid(finalText.indexOf("[vprenderer.motion.Second]"));
-    require(second.contains("filmfi_strength: 60"),"Second Motion profile not found");
-    for(const auto* key:MotionConfig::AdvancedKeys)
-        require(!second.contains(QByteArray(key)+":"),"Reset left an active or dormant override in the profile");
 }
 
 void testFilmFiMotionProfileSettings()

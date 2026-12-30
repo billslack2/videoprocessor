@@ -10,7 +10,8 @@
 // are entirely on the reader side. A stalled or stopped player expires.
 namespace MotionPlaybackStatus {
 enum class Path : unsigned { Off, Bypass, Smooth, SmoothFallback, FilmOriginal, FilmGenerated, ProviderUnavailable };
-enum class Effect : unsigned { Film, Sports20, Sports30, Native, Ultra, Five, Adaptive, FiveAdaptive, Pan, Subframe, SportsAdaptive };
+enum class Effect : unsigned { Film, Sports20, Sports30, Native, Ultra, Five, Adaptive, FiveAdaptive, Pan, Subframe, SportsAdaptive,
+                               DirectFilm, Direct60, Direct30, Direct20 };
 struct Sample {
     uint64_t tick=0;
     Path path=Path::Off;
@@ -19,6 +20,10 @@ struct Sample {
     double inputHz=0, displayHz=0;
 };
 inline Effect SelectedEffect(const MotionConfig::Settings& m) {
+    if(m.DirectProcessing()) {
+        if(!m.filmFiSports)return Effect::DirectFilm;
+        return m.filmFiSportsFps==60?Effect::Direct60:m.filmFiSportsFps==20?Effect::Direct20:Effect::Direct30;
+    }
     if(!m.filmFiSports)return Effect::Film;
     if(m.filmFiSportsFps==20)return Effect::Sports20;
     if(m.filmFiSportsFps==30) {
@@ -33,6 +38,10 @@ inline Effect SelectedEffect(const MotionConfig::Settings& m) {
 }
 inline const char* Name(Effect effect) {
     switch(effect) {
+    case Effect::DirectFilm:return "Advanced (film)";
+    case Effect::Direct60:return "Advanced (60 fps)";
+    case Effect::Direct30:return "Advanced (30 fps)";
+    case Effect::Direct20:return "Advanced (20 fps)";
     case Effect::Sports20:return "Sports 20";
     case Effect::Sports30:return "Sports 30";
     case Effect::Pan:return "Sports 30 Pan Smooth";

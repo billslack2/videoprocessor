@@ -11488,7 +11488,7 @@ struct LibplaceboVideoRenderer::Impl
         if (pending.viewportRequestSerial==renderViewportRequestSerial &&
             IsFilmFiProcessingOnlyUpdate(activeSettings,pending.settings,
                 [](const RendererSettings& value){return EffectiveSettingsFingerprint(value);})) {
-            activeSettings.motion.advanced=pending.settings.motion.advanced;
+            activeSettings.motion=pending.settings.motion;
             activeSettings.configurationIdentity=pending.settings.configurationIdentity;
             activeSettings.placementConfigurationContract=pending.settings.placementConfigurationContract;
             PublishSettingsState(pending.settings);

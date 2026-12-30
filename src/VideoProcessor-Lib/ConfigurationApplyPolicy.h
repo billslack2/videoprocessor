@@ -276,10 +276,11 @@ namespace ConfigurationApplyPolicy
 		if (IsOutputExperimentChange(change)) return Action::RestartCapture;
 		const std::string section = NormalizeSection(change.section);
 		const std::string key = NormalizeSection(change.key);
-        // Advanced processing is a per-profile change with a render-thread
-        // application point. Keep transport and other motion edits on their
-        // existing path. ClassifyChanges still takes the strongest action.
-        if (HasPrefix(section,"vprenderer.motion") && MotionConfig::AdvancedSetting(key))
+        // Let the renderer compare resolved cadence and display requests.
+        // Moving between equivalent presets and direct controls can stay live.
+        // ClassifyChanges still takes the strongest action for mixed edits.
+        if (HasPrefix(section,"vprenderer.motion") &&
+            (MotionConfig::AdvancedSetting(key) || MotionConfig::ProcessingSetting(key)))
             return Action::ApplyProfiles;
         // Compatibility input overrides formerly lived in the renderer root.
         // Keep actual root rendering parameters eligible for live application.

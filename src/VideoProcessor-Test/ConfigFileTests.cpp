@@ -1,6 +1,7 @@
 #include "pch.h"
 #include <set>
 #include <PicturePlacementUpdatePolicy.h>
+#include <MotionPlaybackStatus.h>
 #include "BackendInputConfig.h"
 
 #include <ApplicationInterface.h>
@@ -1330,6 +1331,116 @@ namespace VideoProcessorTest
             Assert::AreEqual(child.Fingerprint(),tuned.Fingerprint());
         }
 
+        TEST_METHOD(FilmFiDirectControlsDoNotInheritOrModifyTheSavedPreset)
+        {
+            CachedConfigTestFile file;
+            std::ofstream(file.path) <<
+                "[vprenderer.motion.Default]\nfilmfi: true\nfilmfi_sports: true\nfilmfi_strength: 100\n"
+                "filmfi_sports_fps: 60\nfilmfi_sports_mode: native_five_adaptive\n"
+                "filmfi_processing: advanced\nfilmfi_cadence: 30\nfilmfi_midpoint: pan\n"
+                "filmfi_pan_limit: 5\nfilmfi_analysis: 480\n"
+                "[vprenderer.motion.Inherit]\nfilmfi_strength: 80\n"
+                "[vprenderer.motion.Direct]\nfilmfi_processing: advanced\nfilmfi_cadence: 60\n"
+                "[vprenderer.motion.Film]\nfilmfi_processing: advanced\n"
+                "[vprenderer.motion.Saved]\nfilmfi_processing: preset\nfilmfi_cadence: 20\n"
+                "filmfi_samples: 3\nfilmfi_camera: off\nfilmfi_limit: 50\nfilmfi_analysis: 960\n";
+            ConfigFile cfg;
+            Assert::IsTrue(cfg.Load(file.path));
+            RendererProfileConfig::Model model;
+            std::string error;
+            Assert::IsTrue(RendererProfileConfig::Read(cfg,model,error));
+            const auto& inherited=model.profiles.at("motion.inherit").settings;
+            for(const auto* key:MotionConfig::ProcessingKeys)Assert::IsTrue(!inherited.count(key));
+            for(const auto* key:MotionConfig::AdvancedKeys)Assert::IsTrue(!inherited.count(key));
+            Assert::AreEqual(std::string("native_five_adaptive"),inherited.at("filmfi_sports_mode"));
+            MotionConfig::Settings parent;
+            MotionConfig::Read(cfg,"vprenderer.motion.default",parent);
+            Assert::IsTrue(parent.DirectProcessing() && parent.Sports30("pan"));
+            Assert::IsTrue(parent.PanLimitBps()==5 && parent.AnalysisWidth()==480);
+            MotionConfig::Read(cfg,"vprenderer.display.default",parent);
+            Assert::IsTrue(parent.DirectProcessing() && parent.Sports30("pan"));
+            for(const auto* section:{"vprenderer.motion.inherit","vprenderer.motion.saved"}) {
+                auto child=parent;
+                MotionConfig::Read(cfg,section,child);
+                Assert::IsFalse(child.DirectProcessing());
+                Assert::IsTrue(child.FiveSamples() && child.AdaptiveExposure() && child.BoostedLimit());
+                Assert::IsTrue(child.AnalysisWidth()==720 && child.AdvancedFingerprint().empty());
+            }
+            auto native=parent;
+            MotionConfig::Read(cfg,"vprenderer.motion.direct",native);
+            Assert::IsTrue(native.DirectProcessing() && native.Native60() && native.AnalysisWidth()==720);
+            Assert::IsFalse(native.FiveSamples() || native.AdaptiveExposure() || native.GuardGraphics());
+            Assert::AreEqual(.25f,native.NativeSideWeight(),.00001f);
+            Assert::IsTrue(MotionPlaybackStatus::SelectedEffect(native)==MotionPlaybackStatus::Effect::Direct60);
+            auto film=parent;
+            MotionConfig::Read(cfg,"vprenderer.motion.film",film);
+            Assert::IsTrue(film.DirectProcessing() && !film.filmFiSports && film.AnalysisWidth()==720);
+            Assert::IsTrue(film.AdvancedFingerprint().find("filmfi_processing=advanced")!=std::string::npos);
+        }
+
+        TEST_METHOD(FilmFiDirectControlsMatchEachPresetAndAllowIndependentGraphics)
+        {
+            using MotionConfig::Settings;
+            for(const std::string effect:{"standard","native_ultra","native_five","native_adaptive","native_five_adaptive"}) {
+                Settings preset;
+                preset.filmFi=preset.filmFiSports=true;
+                preset.filmFiSportsFps=60;
+                preset.filmFiSportsMode=effect;
+                Settings direct;
+                direct.filmFi=true;
+                for(const auto* key:MotionConfig::AdvancedKeys)
+                    Assert::IsTrue(direct.SetAdvanced(key,preset.AdvancedValue(key)));
+                Assert::IsTrue(direct.SetProcessing("60","single"));
+                Assert::IsTrue(preset.FiveSamples()==direct.FiveSamples());
+                Assert::IsTrue(preset.AdaptiveExposure()==direct.AdaptiveExposure());
+                Assert::IsTrue(preset.GuardGraphics()==direct.GuardGraphics());
+                Assert::AreEqual(preset.NativeSideWeight(),direct.NativeSideWeight(),.00001f);
+            }
+            Settings native;
+            native.filmFi=true;
+            Assert::IsTrue(native.SetProcessing("60","single"));
+            Assert::IsTrue(native.SetAdvanced("filmfi_graphics","high"));
+            Assert::IsTrue(native.GuardGraphics() && native.GraphicsGain()<1.f && !native.BoostedLimit());
+            Assert::IsTrue(native.SetAdvanced("filmfi_graphics","off"));
+            Assert::IsTrue(native.SetAdvanced("filmfi_limit","65"));
+            Assert::IsTrue(!native.GuardGraphics() && native.BoostedLimit());
+            Assert::IsTrue(native.SetAdvanced("filmfi_samples","5") && native.GuardGraphics());
+            Assert::AreEqual(std::string("normal"),native.AdvancedValue("filmfi_graphics"));
+            Assert::IsTrue(native.SetAdvanced("filmfi_samples","3") && !native.GuardGraphics());
+            Assert::IsTrue(native.SetAdvanced("filmfi_camera","on") && native.GuardGraphics());
+        }
+
+        TEST_METHOD(FilmFiDirectControlsValidateAndResolveCadence)
+        {
+            std::string error;
+            for(const auto* key:MotionConfig::ProcessingKeys) {
+                Assert::IsTrue(MotionConfig::ProcessingSetting(key) && !MotionConfig::AdvancedSetting(key));
+                for(const auto* bad:{"","native_five","/30","true","ADVANCED","auto"})
+                    Assert::IsFalse(RendererProfileConfig::ValidateProfileSetting("motion",key,bad,error));
+                Assert::IsTrue(ConfigurationApplyPolicy::ClassifyChange({"vprenderer.motion.Active",key},false)==
+                    ConfigurationApplyPolicy::Action::ApplyProfiles);
+            }
+            MotionConfig::Settings m;
+            m.filmFi=true;
+            Assert::IsFalse(m.SetProcessing("30","bad") || m.SetProcessing("24","single") || m.DirectProcessing());
+            Assert::IsTrue(m.SetAdvanced("filmfi_analysis","adaptive") && m.SetAdvanced("filmfi_retry","off"));
+            for(const auto* rate:{"film","60","30","20"}) {
+                Assert::IsTrue(RendererProfileConfig::ValidateProfileSetting("motion","filmfi_cadence",rate,error));
+                for(const auto* midpoint:{"single","subframe","pan"}) {
+                    Assert::IsTrue(RendererProfileConfig::ValidateProfileSetting("motion","filmfi_midpoint",midpoint,error));
+                    Assert::IsTrue(m.SetProcessing(rate,midpoint));
+                    const bool film=std::string(rate)=="film",thirty=std::string(rate)=="30";
+                    const bool automatic=film || (thirty && std::string(midpoint)=="single");
+                    Assert::IsTrue(m.filmFiSports!=film && (film || m.filmFiSportsFps==std::atoi(rate)));
+                    Assert::IsTrue(m.AnalysisWidth()==(automatic?0u:720u) && m.RetryFast()!=automatic);
+                    if(thirty)Assert::AreEqual(std::string(automatic?"adaptive":midpoint),m.SportsEffect());
+                }
+            }
+            Assert::IsTrue(m.SetProcessing("30","single") && m.Sports30("adaptive"));
+            Assert::IsTrue(m.SetAdvanced("filmfi_analysis","960") && m.Sports30("standard") && m.AnalysisWidth()==960);
+            Assert::IsTrue(m.SetAdvanced("filmfi_analysis","adaptive") && m.Sports30("adaptive"));
+        }
+
         TEST_METHOD(FilmFiLiveEditsRequireUnchangedPictureAndTimingSettings)
         {
             struct Live {
@@ -1356,6 +1467,21 @@ namespace VideoProcessorTest
             auto next=parse("filmfi_strength: 60\nfilmfi_analysis: 960\n");
             Assert::IsTrue(IsFilmFiProcessingOnlyUpdate(before,next,fingerprint));
             Assert::IsTrue(IsFilmFiProcessingOnlyUpdate(next,before,fingerprint));
+            auto film=parse("filmfi_strength: 60\nfilmfi_processing: advanced\nfilmfi_cadence: film\n"
+                            "filmfi_midpoint: single\nfilmfi_analysis: 480\n");
+            Assert::IsTrue(IsFilmFiProcessingOnlyUpdate(before,film,fingerprint));
+            Assert::IsTrue(IsFilmFiProcessingOnlyUpdate(film,before,fingerprint));
+            auto native=parse("filmfi_sports: true\nfilmfi_sports_fps: 60\nfilmfi_sports_mode: native_five\n");
+            auto direct=parse("filmfi_sports: true\nfilmfi_sports_fps: 60\nfilmfi_sports_mode: native_five\n"
+                              "filmfi_processing: advanced\nfilmfi_cadence: 60\nfilmfi_samples: 3\nfilmfi_graphics: off\n");
+            Assert::IsTrue(IsFilmFiProcessingOnlyUpdate(native,direct,fingerprint));
+            Assert::IsTrue(IsFilmFiProcessingOnlyUpdate(direct,native,fingerprint));
+            auto otherCadence=parse("filmfi_sports: true\nfilmfi_sports_fps: 60\nfilmfi_sports_mode: native_five\n"
+                                    "filmfi_processing: advanced\nfilmfi_cadence: 30\nfilmfi_midpoint: pan\n");
+            Assert::IsFalse(IsFilmFiProcessingOnlyUpdate(direct,otherCadence,fingerprint));
+            auto otherEffect=parse("filmfi_sports: true\nfilmfi_sports_fps: 60\nfilmfi_sports_mode: native_five\n"
+                                   "filmfi_processing: advanced\nfilmfi_cadence: 30\nfilmfi_midpoint: subframe\n");
+            Assert::IsFalse(IsFilmFiProcessingOnlyUpdate(otherCadence,otherEffect,fingerprint));
             next.crop=1;
             Assert::IsFalse(IsFilmFiProcessingOnlyUpdate(before,next,fingerprint));
             auto mixed=parse("filmfi_strength: 60\nfilmfi_analysis: 960\n[unmodeled]\nfilmfi_camera: on\n");

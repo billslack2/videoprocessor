@@ -580,6 +580,8 @@ public:
         settings.filmFiStrength=requested.filmFiStrength;
         // Provider results carry their own processing identity. Neither these
         // edits nor the final blend uniforms change source pixels or cadence.
+        if(MotionConfig::SameNativeProcessingPath(settings,requested))
+            settings.filmFiSportsMode=requested.filmFiSportsMode;
         settings.advanced=requested.advanced;
         // Windows mode changes are handled by the host. An edit with
         // switching disabled must leave this same-rate packet history intact.

@@ -15,8 +15,8 @@
 class FilmFiModeEditor final : public QWidget
 {
 public:
-    FilmFiModeEditor(QComboBox* refresh, QComboBox* sports, QComboBox* enabled)
-        : refresh_(refresh), sports_(sports), enabled_(enabled)
+    FilmFiModeEditor(QComboBox* refresh, QComboBox* enabled)
+        : refresh_(refresh), enabled_(enabled)
     {
         auto* grid=new QGridLayout(this);
         grid->setContentsMargins(0,0,0,0);
@@ -52,11 +52,13 @@ public:
         updateSample();
     }
 
-    void setProcessing(const QString& smooth,const QString& strength,bool forced)
+    void setProcessing(const QString& smooth,const QString& strength,bool forced,bool film,const QString& label)
     {
         smooth_=smooth;
         strength_=strength;
         forced_=forced;
+        film_=film;
+        processingLabel_=label;
     }
 
     void addSelector(size_t index,QWidget* cell,QComboBox* choice)
@@ -150,7 +152,7 @@ public:
     void updatePreview()
     {
         updateSample();
-        const bool film=sports_->currentData()=="false";
+        const bool film=film_;
         const auto rate=refresh_->currentData().toString();
         const bool advanced=rate=="advanced";
         if(auto* model=qobject_cast<QStandardItemModel*>(refresh_->model()))
@@ -221,7 +223,7 @@ private:
 
         MotionConfig::Settings settings;
         settings.filmFi=enabled_->currentData()=="true";
-        settings.filmFiSports=sports_->currentData()!="false";
+        settings.filmFiSports=!film_;
         settings.filmFiRefreshRate=refresh_->currentData().toString().toStdString();
         settings.smoothMotion=smooth_.toStdString();
         FilmFiRefreshRequest request;
@@ -248,7 +250,7 @@ private:
             movieRate && FilmFiCompatibleMode(ranked.front().mode));
         const QString sep=QStringLiteral(" \u00b7 ");
         const auto method=eligible ?
-            tr("FilmFI on")+sep+sports_->currentText()+sep+strength_+tr("% strength") :
+            tr("FilmFI on")+sep+processingLabel_+sep+strength_+tr("% strength") :
             (settings.filmFi?tr("FilmFI bypassed"):tr("FilmFI off"))+sep+
                 (MotionConfig::Mix(settings,src,dst)?tr("Smooth Motion"):tr("Original frames"));
         result_->setText(prefix+hz(output)+tr(" Hz")+sep+method+
@@ -257,7 +259,8 @@ private:
     QComboBox* input_=nullptr;
     QLabel* result_=nullptr;
     QPushButton* display_=nullptr;
-    QString smooth_,strength_;
+    QString smooth_,strength_,processingLabel_;
+    bool film_=true;
     bool forced_=false;
     std::vector<DisplayOutputMode> displayModes_;
     QGridLayout* grid() const {return static_cast<QGridLayout*>(layout());}
@@ -270,7 +273,7 @@ private:
     static QString label(const DisplayOutputMode& mode) {
         return QStringLiteral("%1x%2  %3 Hz").arg(mode.width).arg(mode.height).arg(hz(mode.refreshRate));
     }
-    QComboBox *refresh_, *sports_, *enabled_;
+    QComboBox *refresh_, *enabled_;
     QLabel *preferred_, *fallback_, *hint_;
     std::array<QComboBox*,2*FilmFiInputCount> choices_{};
     std::array<QWidget*,2*FilmFiInputCount> cells_{};
