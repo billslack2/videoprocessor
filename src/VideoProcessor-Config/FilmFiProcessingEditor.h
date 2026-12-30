@@ -4,6 +4,7 @@
 
 #include <QComboBox>
 #include <QFormLayout>
+#include <QHBoxLayout>
 #include <QLabel>
 #include <QPushButton>
 #include <QSignalBlocker>
@@ -65,6 +66,18 @@ public:
         add(MotionConfig::Spacing,tr("Exposure spacing"),
             {tr("Standard (1/8)"),tr("Narrow (1/16)")},
             tr("Distance from the center to either side sample as a fraction of the interval between anchors."));
+        auto* bar=new QWidget;
+        bar->setAccessibleName(tr("Maximum sample contributions"));
+        weights_=new QHBoxLayout(bar);
+        weights_->setContentsMargins(0,0,0,0);
+        weights_->setSpacing(2);
+        for(int i=0;i<5;++i) {
+            auto* part=new QWidget;
+            part->setFixedHeight(8);
+            part->setStyleSheet(i==2?"background-color: #63d6ab;":"background-color: #62c6ff;");
+            weights_->addWidget(part);
+        }
+        form->addRow(bar);
         mix_=new QLabel;
         mix_->setObjectName("config.motion.processingPreview");
         mix_->setWordWrap(true);
@@ -129,19 +142,27 @@ public:
         // adaptive network on the fixed-width Sports / Native paths.
         const int automatic=analysis_->findData("adaptive");
         if(auto* model=qobject_cast<QStandardItemModel*>(analysis_->model())) {
+            const QSignalBlocker block(analysis_);
             model->item(automatic)->setEnabled(!effective.filmFiSports);
             analysis_->setItemText(automatic,effective.filmFiSports?tr("720 px (Adaptive in Film)"):tr("Adaptive"));
         }
         heading_->setText(custom ? tr("Advanced processing \u00b7 Custom") : tr("Advanced processing"));
         reset_->setEnabled(custom);
+        form_->setRowVisible(weights_->parentWidget(),native);
         if(native) {
-            const double total=std::round(effective.NativeSideWeight()*20000.)/100.;
+            const int generated=qRound(effective.NativeSideWeight()*20000.);
+            const double total=generated/100.;
             const int count=effective.FiveSamples()?4:2;
+            for(int i=0;i<5;++i) {
+                weights_->itemAt(i)->widget()->setVisible(count==4 || (i>=1 && i<=3));
+                weights_->setStretch(i,i==2?(10000-generated)*count:generated);
+            }
             strengthHelp->setText(tr("Each output retains at least %1% of the original frame. Up to %2% comes from %3 motion samples.")
                 .arg(100.-total).arg(total).arg(count));
             mix_->setText(tr("At maximum effect, the center contributes %1% and each of the %2 samples contributes %3%.")
                 .arg(100.-total).arg(count).arg(total/count) +
                 (effective.AdaptiveExposure()?tr(" Camera weighting reduces this away from the pan."):QString()));
+            weights_->parentWidget()->setAccessibleDescription(mix_->text());
         } else if(!effective.filmFiSports) {
             mix_->setText(tr("At %1% Strength, a midpoint moves %2% of the way to the next source frame.")
                 .arg(strength).arg(strength*.5));
@@ -158,6 +179,7 @@ private:
     QFormLayout* form_;
     QToolButton* heading_;
     QComboBox* analysis_;
+    QHBoxLayout* weights_;
     QLabel* mix_;
     QPushButton* reset_;
 };

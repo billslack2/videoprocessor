@@ -1150,7 +1150,7 @@ namespace
         std::string hdrToneMapTargetGamma;
         std::string sdrLutInputGamma = "passthrough";
         uint64_t configurationIdentity = 0;
-        std::string placementConfigurationContract;
+        std::string placementConfigurationContract, processingContract;
         std::string configurationPath;
 		std::string sdrTargetPrimaries = "rec709";
 		bool reportBt2020ToDisplay = false;
@@ -2558,6 +2558,7 @@ namespace
 
         settings.configurationIdentity = config.GetContentIdentity();
         settings.placementConfigurationContract = PicturePlacementConfigurationContract(config);
+        settings.processingContract = FilmFiProcessingContract(config);
         settings.configurationPath = config.GetLoadedPath();
 		DebugLog::Log(
 			"libplacebo configuration snapshot evaluated: path=%s",
@@ -10116,6 +10117,10 @@ struct LibplaceboVideoRenderer::Impl
             if ((mixer || warmFilm) && GetEnvironmentVariableA("VP_SM_WARM_WORKERS",count,3)==1 &&
                 (count[0]=='0'||count[0]=='1'||count[0]=='2'||count[0]=='4'))
                 workers=count[0]-'0';
+            if(filmFi && !control) {
+                const bool ready=TemporalRenderer::WarmFilmFiBlends(d3d11->gpu);
+                DebugLog::Log("VP FilmFI blend warmup: programs=3 ready=%d",int(ready));
+            }
             ProgramSample sample(log);
             warmed=VpGeometryWarmup::Run(d3d11->gpu,log,cache,plan,w,h,ow,oh,!p210,
                 ten?"rgb10a2":"rgba8",src,dst,renderParams,
@@ -10674,6 +10679,7 @@ struct LibplaceboVideoRenderer::Impl
         activeSettings.autoPictureAlignment = settings.autoPictureAlignment;
         activeSettings.configurationIdentity = settings.configurationIdentity;
         activeSettings.placementConfigurationContract = settings.placementConfigurationContract;
+        activeSettings.processingContract = settings.processingContract;
 		activeSettings.anamorphicScale = settings.anamorphicScale;
 		activeSettings.automaticSourceCropRequested = settings.automaticSourceCropRequested;
 		activeSettings.automaticSourceCrop = settings.automaticSourceCrop;
@@ -11294,7 +11300,9 @@ struct LibplaceboVideoRenderer::Impl
         std::lock_guard<std::mutex> guard(publishedSettingsMutex);
         return publishedSettingsAvailable &&
             SubtitleUpdateHasCommittedContext(false, publishedViewportRequestSerial, requestedSerial) &&
-            (MotionSelectorOnly(publishedActiveSettings, settings) ||
+            (IsFilmFiProcessingOnlyUpdate(publishedActiveSettings,settings,
+                 [](const RendererSettings& value){return EffectiveSettingsFingerprint(value);}) ||
+             MotionSelectorOnly(publishedActiveSettings, settings) ||
              IsSubtitlePresentationOnlyUpdate(publishedActiveSettings, settings,
                 [](const RendererSettings& value) { return EffectiveSettingsFingerprint(value); }) ||
              IsPicturePlacementOnlyUpdate(publishedActiveSettings, settings,
@@ -11474,6 +11482,20 @@ struct LibplaceboVideoRenderer::Impl
 		ViewportIntentMailbox<RendererSettings>::Intent pending;
 		if (!pendingProfileIntent.Consume(pending))
 			return;
+        // A processing edit may also update the on-disk configuration identity.
+        // Require an exact match for every unrelated setting. The temporal
+        // worker checks option identity at lookup without resetting scanout.
+        if (pending.viewportRequestSerial==renderViewportRequestSerial &&
+            IsFilmFiProcessingOnlyUpdate(activeSettings,pending.settings,
+                [](const RendererSettings& value){return EffectiveSettingsFingerprint(value);})) {
+            activeSettings.motion.advanced=pending.settings.motion.advanced;
+            activeSettings.configurationIdentity=pending.settings.configurationIdentity;
+            activeSettings.placementConfigurationContract=pending.settings.placementConfigurationContract;
+            PublishSettingsState(pending.settings);
+            pendingProfileIntent.MarkApplied();
+            DebugLog::Log("VP FilmFI processing updated: preserved viewport=%llu",renderViewportRequestSerial);
+            return;
+        }
         // Selecting motion alone changes neither the viewport nor the pixel
         // processing policy. Preserve the accepted picture and caption state.
         if (pending.viewportRequestSerial==renderViewportRequestSerial &&

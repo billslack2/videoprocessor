@@ -82,15 +82,17 @@ class Tracker {
     Sample latest{};
     uint64_t lastGenerated=0,lastUnavailable=0,epoch=0;
     bool film=false;
+    MotionConfig::AdvancedOverrides advanced{};
 public:
     bool Submit(uint64_t now,uint64_t generation,const MotionConfig::Settings& m,
         double source,double display,bool eligible,bool mixing,bool generated,bool unavailable,Sample& out) {
         const auto effect=eligible?SelectedEffect(m):Effect::Film;
         const auto strength=m.filmFi?unsigned(m.filmFiStrength):0u;
         if(!latest.tick || now-latest.tick>2000 || epoch!=generation || eligible!=film ||
-           effect!=latest.effect || strength!=latest.strength ||
+           effect!=latest.effect || strength!=latest.strength || advanced!=m.advanced ||
            std::fabs(source-latest.inputHz)>.02 || std::fabs(display-latest.displayHz)>.04)
             lastGenerated=lastUnavailable=0;
+        advanced=m.advanced;
         film=eligible;
         epoch=generation;
         if(eligible && unavailable)lastUnavailable=now;

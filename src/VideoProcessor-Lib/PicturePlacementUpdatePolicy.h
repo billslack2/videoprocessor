@@ -1,5 +1,6 @@
 #pragma once
 #include "ConfigFile.h"
+#include "MotionConfig.h"
 #include <sstream>
 #include <map>
 
@@ -22,23 +23,52 @@ inline bool IsNlsSelectionOnlyUpdate(
 }
 
 // Compare all parsed configuration, including unmodeled detector/shader keys,
-// except the two destination-only Screen controls. Length prefixes avoid
-// delimiter ambiguity; retain section order because default profiles use it.
-inline std::string PicturePlacementConfigurationContract(const ConfigFile& config)
+// except the specified controls. Length prefixes avoid delimiter ambiguity.
+// Keep section order because default profiles use it.
+template<class Skip>
+inline std::string FilteredProfileContract(const ConfigFile& config,Skip skip)
 {
     std::ostringstream out;
     for (const auto& section : config.GetSectionNames()) {
         out << 'S' << section.size() << ':' << section;
         const auto* values=config.GetSectionValues(section);
         if (!values) continue;
-        const bool screen=section=="vprenderer.viewport" || section.find("vprenderer.viewport.")==0;
         for (const auto& value : *values) {
-            if (screen && (value.first=="picture_alignment_mode" || value.first=="screen_edge_padding")) continue;
+            if (skip(section,value.first)) continue;
             out << 'K' << value.first.size() << ':' << value.first << value.second.size() << ':' << value.second;
         }
         out << 'E';
     }
     return out.str();
+}
+
+inline std::string PicturePlacementConfigurationContract(const ConfigFile& config)
+{
+    return FilteredProfileContract(config,[](const std::string& section,const std::string& key) {
+        return (section=="vprenderer.viewport" || section.find("vprenderer.viewport.")==0) &&
+            (key=="picture_alignment_mode" || key=="screen_edge_padding");
+    });
+}
+
+inline std::string FilmFiProcessingContract(const ConfigFile& config)
+{
+    return FilteredProfileContract(config,[](const std::string& section,const std::string& key) {
+        return (section=="vprenderer.motion" || section.find("vprenderer.motion.")==0) &&
+            MotionConfig::AdvancedSetting(key);
+    });
+}
+
+template<class Settings, class Fingerprint>
+bool IsFilmFiProcessingOnlyUpdate(const Settings& current, const Settings& next,
+    Fingerprint fingerprint)
+{
+    if (current.motion.advanced==next.motion.advanced &&
+        current.configurationIdentity==next.configurationIdentity) return false;
+    if (current.processingContract!=next.processingContract) return false;
+    auto normalized=next;
+    normalized.motion.advanced=current.motion.advanced;
+    normalized.configurationIdentity=current.configurationIdentity;
+    return fingerprint(current)==fingerprint(normalized);
 }
 
 template<class Settings, class Fingerprint>

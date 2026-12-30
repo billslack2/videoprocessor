@@ -1330,6 +1330,40 @@ namespace VideoProcessorTest
             Assert::AreEqual(child.Fingerprint(),tuned.Fingerprint());
         }
 
+        TEST_METHOD(FilmFiLiveEditsRequireUnchangedPictureAndTimingSettings)
+        {
+            struct Live {
+                MotionConfig::Settings motion;
+                uint64_t configurationIdentity=0;
+                std::string processingContract;
+                int crop=0;
+            };
+            const auto parse=[](const char* settings) {
+                CachedConfigTestFile file;
+                std::ofstream(file.path) << "[vprenderer.motion.Default]\nfilmfi: true\n" << settings;
+                ConfigFile cfg;
+                Assert::IsTrue(cfg.Load(file.path));
+                Live value;
+                MotionConfig::Read(cfg,"vprenderer.motion.default",value.motion);
+                value.configurationIdentity=cfg.GetContentIdentity();
+                value.processingContract=FilmFiProcessingContract(cfg);
+                return value;
+            };
+            const auto fingerprint=[](const Live& s) {
+                return std::to_string(s.configurationIdentity)+"|"+s.motion.Fingerprint()+"|"+std::to_string(s.crop);
+            };
+            auto before=parse("filmfi_strength: 60\n");
+            auto next=parse("filmfi_strength: 60\nfilmfi_analysis: 960\n");
+            Assert::IsTrue(IsFilmFiProcessingOnlyUpdate(before,next,fingerprint));
+            Assert::IsTrue(IsFilmFiProcessingOnlyUpdate(next,before,fingerprint));
+            next.crop=1;
+            Assert::IsFalse(IsFilmFiProcessingOnlyUpdate(before,next,fingerprint));
+            auto mixed=parse("filmfi_strength: 60\nfilmfi_analysis: 960\n[unmodeled]\nfilmfi_camera: on\n");
+            Assert::IsFalse(IsFilmFiProcessingOnlyUpdate(before,mixed,fingerprint));
+            auto refresh=parse("filmfi_strength: 60\nfilmfi_analysis: 960\nfilmfi_refresh_rate: 60\n");
+            Assert::IsFalse(IsFilmFiProcessingOnlyUpdate(before,refresh,fingerprint));
+        }
+
         TEST_METHOD(FilmFiAdvancedSettingsValidateExactlyAndIgnoreDormantChoices)
         {
             std::string error;

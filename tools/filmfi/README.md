@@ -2,6 +2,27 @@
 
 This trial targets Windows x64, an RTX 3080 (sm_86), D3D11 and API 388. VP loads the optional provider from `filmfi\VpFilmFi.dll` beside the player. The ordinary VP build has no CUDA, Python or TensorRT dependency. The integration uses the [FilmFI v0.9.6 source](https://github.com/FoLLgoTT/FilmFI/tree/9fb8556ab66f8b7520217175a7447c7361b8c300) and [matching model and runtime package](https://github.com/FoLLgoTT/FilmFI/releases/tag/v0.9.6). Leave DirectShow filters and registration unchanged.
 
+## Advanced processing
+
+Open **VP Renderer → Motion**, enable FilmFI in the desired profile, and expand **Advanced processing**. The selected mode supplies all defaults. Each explicit override belongs only to the edited profile, including overrides on the first profile. Changing mode preserves dormant overrides. **Reset to preset** clears this profile's advanced overrides across modes and keeps Strength, refresh and Smooth Motion settings. An omitted key or the literal value `preset` follows the current mode.
+
+| Key | Choices | Effect |
+| --- | --- | --- |
+| filmfi_samples | 3, 5 | Native 60 center plus two half-frame estimates or four quarter and three-quarter estimates |
+| filmfi_camera | off, on | Native camera weighting. Enabling it alone leaves the preset's generated limit unchanged |
+| filmfi_limit | 50, 65 | Native maximum generated percentage at full Strength. Strength scales this limit |
+| filmfi_sensitivity | 50, 100, 200 | Native adaptive camera speed multiplier in percent. Higher responds to slower pans |
+| filmfi_ghost | low, normal, high | Native RGB disagreement suppression. High reduces generated influence sooner |
+| filmfi_graphics | low, normal, high | Native static graphic protection on guarded blends. High requires more change to apply the effect |
+| filmfi_analysis | 480, 720, 960, adaptive | Analysis width in UHD equivalents. Film can switch between 960 and 480. Sports 30 Adaptive always switches. Other presets default to 720 |
+| filmfi_retry | on, off | Allow another analysis of a fast pair at 480 in adaptive analysis modes |
+| filmfi_pan_limit | 5, 10, 15 | Sports 30 Pan Smooth bound in hundredths of a percent of width. Default 15 |
+| filmfi_spacing | 8, 16 | Sports 30 Subframe spacing in eighths or sixteenths of the anchor interval. Default 8 |
+
+For a controlled comparison start with Native 60 Five-Sample. Set Camera weighting to Adaptive and leave the generated limit at Preset. The original contributes at least 50% at full Strength in both cases. Selecting the separate Five-Sample Adaptive **preset** still uses its previous 65% maximum generated contribution. Sample weights are upper bounds. A protected region, rejected flow, cut or missed deadline can use the entire scheduled original.
+
+The optional V5 provider keeps the V2–V4 entry points. New analysis and motion parameters are compared at GPU result lookup. An earlier provider can still run its supported presets. When a required capability is missing VP keeps submitting current originals. The worker loads additional engine sizes on demand. Higher detail or a retry can cost more GPU time. Resolution changes do not change the HDMI output raster. Native blend controls use dynamic shader values, with all three blend layouts prepared during FilmFI startup. For the GPU checks, run the provider smoke and TemporalSmoke.exe --advanced in the isolated build. The latter includes pixel readbacks and is a correctness check.
+
 ## Native 60 scheduling
 
 The optional V4 provider rotates between two existing outputs per mailbox.
@@ -144,7 +165,7 @@ The five-second reports separate display scheduling from GPU work.
 
 - VP retains ownership of HDMI timing, crop, composition, HDR and presentation. FilmFI schedules its own display ticks and uses two source frames of history (about 83 ms at 24 fps). There is no additional source queue.
 - ProcessSource caches full-range FP16 RGB after VP scaling, tone mapping and LUT processing. Changing the processing contract can invalidate the cache. Final output conversion, dithering and OSD stay on the display clock.
-- One worker uses the pinned FilmFI IFRNet-L encoder and flow models, pair statistics, cut and shot policy, camera fit and flow derivation. The 0.1875 network setting gives 720×405 padded to 720×416 for UHD. VP-specific CUDA kernels sample the RGB inputs and warp RGB at full output resolution. This avoids a 4:2:0 round trip. Only Sports Adaptive changes resolution. VP omits DirectShow clock correction and cut extrapolation.
+- One worker uses the pinned FilmFI IFRNet-L encoder and flow models, pair statistics, cut and shot policy, camera fit and flow derivation. The 0.1875 network setting gives 720×405 padded to 720×416 for UHD. VP-specific CUDA kernels sample the RGB inputs and warp RGB at full output resolution. This avoids a 4:2:0 round trip. Sports 30 Adaptive and Film with adaptive analysis can switch resolution. VP omits DirectShow clock correction and cut extrapolation.
 - D3D11 signals a fence after copying the two processed pictures. CUDA waits only on the worker. A single in-flight pair produces up to three phases. The render thread accepts only matching processed signatures, strength and timing. The two shared surface sets use about 633 MiB at UHD, in addition to network and VP resources. The first model load or engine build can take several seconds.
 - Cuts, flow vetoes, fast-scene vetoes, changed geometry, missing runtime and late results keep VP on its scheduled source. Reconstruction allows FilmFi across complete pictures when Smooth Motion verifies the same cue, glyphs, layout and context. Each pair must also agree on the caption rectangle. The renderer restores that rectangle from the scheduled processed source on the private output before dithering. The surrounding picture can use optical flow. Cue changes, incomplete evidence, native text, rotation and unverified warp mappings keep the scheduled source. Run `TemporalSmoke.exe --caption-lab` to check stable lettering over motion and cue changes. Classic and Off can still expose burned-in text or UI to interpolation. Inspect these cases during live trials.
 - A local test build should retain its own configuration, state, shader cache, engine cache and logs. Use trusted private model and cache folders. Keep the accompanying license files with the local runtime. The provider and third-party payload are outside the standard installer and portable release.

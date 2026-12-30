@@ -453,12 +453,12 @@ struct Fixture {
           settings.SportsEffect().c_str(),tick,found,count[0],ghost,dist,rgb[0]/count[0],rgb[1]/count[1],rgb[2]/count[2],rgb[3]/count[3]);
         require(found>count[0]*.9 && dist<1. && ghost<10 && rgb[1]/count[1]<(MotionConfig::NativeVariant(settings.filmFiSportsMode)?1.:3.),"lost ball, trail or damaged score");
     }
-    void verifyNative(int tick,int strength,bool caption) {
+    void verifyNative(int tick,int strength,bool caption,double expected=-1.) {
         read(tick%2==0);
         double sharp=0,exposed=0,slope=0,energy=0;
         static_assert(SportsPan==10,"Reference offsets require the 10px pan");
         const bool five=settings.FiveSamples(),adaptive=settings.AdaptiveExposure();
-        const double amount=strength*(adaptive || settings.filmFiSportsMode=="native_ultra"?.0065:.005);
+        const double amount=expected>=0.?expected:strength*(adaptive || settings.filmFiSportsMode=="native_ultra"?.0065:.005);
         double wrong=0;
         for(int y=0;y<SampleH;++y)for(int x=0;x<SampleW;++x) {
             const double actual=readback[4*(y*SampleW+x)+1]/255.;
@@ -485,9 +485,24 @@ struct Fixture {
         std::printf("native_variant=%s alternate_mae=%.6f\n",settings.SportsEffect().c_str(),wrong/(SampleW*SampleH));
         if(!caption && strength==100)require(exposed<wrong,"Native sample locations wrong");
         require(exposed/(SampleW*SampleH)<.003 && std::abs(measured-amount)<(adaptive?.10:.035) &&
-            (caption || exposed<sharp),"Wrong Native 60 samples, exposure or strength");
+            (caption || (amount==0.?sharp/(SampleW*SampleH)<.002:exposed<sharp)),"Wrong Native 60 samples, exposure or strength");
     }
-    void runSports(double hz,int strength,int epoch,int fps=30,const std::string& effect="standard") {
+    void runSports(double hz,int strength,int epoch,int fps=30,const std::string& effect="standard",bool advanced=false) {
+        // One uninterrupted source, same preset and strength. Check weights
+        // independently of the renderer's own NativeSideWeight calculation.
+        struct Edit {const char *key,*value;bool five,camera;double share;};
+        constexpr Edit edits[]={
+            {nullptr,nullptr,true,false,.50},
+            {"filmfi_limit","65",true,false,.65},
+            {"filmfi_camera","on",true,true,.65},
+            {"filmfi_sensitivity","50",true,true,.65},
+            {"filmfi_samples","3",false,true,.65},
+            {nullptr,nullptr,true,false,.50}
+        };
+        constexpr int stages=int(sizeof(edits)/sizeof(edits[0]));
+        static_assert(SportsMeasure%stages==0);
+        constexpr int period=SportsMeasure/stages;
+        bool checked[stages]{};
         settings.filmFiSportsMode=effect;
         const bool native=fps==60;
         const bool dual=native || effect=="subframe" || effect=="pan";
@@ -506,6 +521,19 @@ struct Fixture {
         for(int i=0;i<=lastCaption+delay;++i) {
             const int tick=i-delay;
             const bool settled=tick>=SportsWarm && tick<SettledEnd;
+            const int stage=advanced && settled?(tick-SportsWarm)/period:-1;
+            const bool edit=stage>=0 && (tick-SportsWarm)%period==0;
+            if(edit) {
+                const auto& e=edits[stage];
+                if(e.key)require(settings.SetAdvanced(e.key,e.value),"Rejected native override");
+                else if(stage)for(const auto* key:MotionConfig::AdvancedKeys)
+                    require(settings.SetAdvanced(key,"preset"),"Cannot restore native preset");
+                require(settings.FiveSamples()==e.five && settings.AdaptiveExposure()==e.camera &&
+                    settings.filmFiStrength==100 && settings.filmFiSportsMode=="native_five" &&
+                    settings.AdvancedFingerprint().empty()==(!e.key),"Wrong effective native settings");
+                std::printf("advanced_step=%d key=%s value=%s samples=%d camera=%d share=%.2f\n",
+                    stage,e.key?e.key:"preset",e.value?e.value:"default",e.five?5:3,int(e.camera),e.share);
+            }
             timer.until(origin+std::chrono::microseconds(int64_t(i*1000000./hz)));
             if(tick==SportsWarm) {
                 before=t.ProcessingSnapshot();
@@ -576,9 +604,22 @@ struct Fixture {
                 if(ms(end-start)>1000./hz)++overBudget;
                 if(previous!=Clock::time_point{})maxGap=std::max(maxGap,ms(end-previous));
                 previous=end;
-                if(generated && !phaseHits[phase]++) {
+                if(generated && !phaseHits[phase]++ && !advanced) {
                     saveCenter(phase==2 || phase==0);
                     sampleTick[phase]=tick;
+                }
+                // A blend-limit edit can reuse the same worker results. A
+                // camera, sensitivity or sample change must reject both old
+                // neighbors and immediately submit this center unmodified.
+                // Synchronous pixel checks make --advanced a correctness run.
+                if(advanced && edit && stage>=2) {
+                    require(fallback && !generated,"Stale native result at processing switch");
+                    saveCenter(tick%2==0);
+                    verifyNative(tick,0,false,0.);
+                } else if(advanced && generated && !checked[stage]) {
+                    saveCenter(tick%2==0);
+                    verifyNative(tick,strength,false,edits[stage].share);
+                    checked[stage]=true;
                 }
             }
             if(tick==SettledEnd-1) {
@@ -608,7 +649,9 @@ struct Fixture {
                         n,kept,after.nativePairs-before.nativePairs);
                     require(n+kept==SportsMeasure && n==after.filmFiGenerated-before.filmFiGenerated,
                         "Native 60 lost a real center");
-                    for(int sample: {sampleTick[0],sampleTick[1]}) {
+                    if(advanced) {
+                        for(bool hit:checked)require(hit,"A native edit never produced a verified blend");
+                    } else for(int sample: {sampleTick[0],sampleTick[1]}) {
                         if(atlas)checkShot(sample);
                         else verifyNative(sample,strength,false);
                     }
@@ -621,7 +664,7 @@ struct Fixture {
                     verifyExposure(sampleTick[1]);
                 }
                 // Separate samples avoid CPU readback between the two outputs.
-                for(int j=1;j<stride;++j) {
+                if(!advanced)for(int j=1;j<stride;++j) {
                     require(sampleTick[j]>=0,"No generated output at a required Sports phase");
                     if(!native && effect!="subframe")verifySportsPixels(sampleTick[j],stride,strength,false);
                 }
@@ -1028,10 +1071,18 @@ int main(int argc,char** argv) {
         const bool variants=argc==2 && std::string(argv[1])=="--native-lab";
         const bool shot=argc==2 && std::string(argv[1])=="--native-shot";
         const bool native=shot || variants || (argc==2 && std::string(argv[1])=="--native60");
-        require(argc==1 || captions || lab || native || sportsOnly || sports20Only,
-            "Usage: TemporalSmoke [--caption-lab|--sports-only|--sports20-only|--lab|--native60|--native-lab|--native-shot]");
+        const bool advanced=argc==2 && std::string(argv[1])=="--advanced";
+        require(argc==1 || advanced || captions || lab || native || sportsOnly || sports20Only,
+            "Usage: TemporalSmoke [--advanced|--caption-lab|--sports-only|--sports20-only|--lab|--native60|--native-lab|--native-shot]");
         Fixture f;
         f.init();
+        if(advanced) {
+            require(TemporalRenderer::WarmFilmFiBlends(f.gpu),"Advanced shader warmup failed");
+            f.runSports(60.,100,110,60,"native_five",true);
+            require(!f.errors.load(),"Advanced processing libplacebo error");
+            std::puts("PASS Native 60 advanced weights, camera, sensitivity, sample changes and preset restore");
+            return 0;
+        }
         if(captions) {
             f.checkStableCaptions(60000./1001.,true,100);
             f.checkStableCaptions(60.,true,101);

@@ -266,7 +266,7 @@ public:
         window={};
         return result;
     }
-    bool Start(pl_gpu device,int width,int height) {
+    bool Start(pl_gpu device,int width,int height,const Processing& policy={}) {
         if(failed)return false;
         if(worker && worker->stop.load()) {
             // A failure may be published before CUDA has retired. Reap only
@@ -301,6 +301,10 @@ public:
         if(!wrapped) {
             if(!wrap())return fail("D3D11 texture wrapping failed");
             wrapped=true;
+        }
+        if(worker->providerLevel<5 && policy!=Processing{}) {
+            message="advanced processing requires a compatible V5 provider";
+            return false;
         }
         message=state==State::Ready?"ready":"processing";
         return true;

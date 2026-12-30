@@ -1679,6 +1679,31 @@ public:
         warm.Clear();
         return ok;
     }
+    // Exercise each descriptor layout once with a tiny FP16 input, before
+    // capture. All processing sliders use uniforms on the same three paths.
+    static bool WarmFilmFiBlends(pl_gpu device) {
+        pl_tex_params p{};
+        p.w=p.h=64;
+        p.format=pl_find_fmt(device,PL_FMT_FLOAT,4,16,0,
+            static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE|PL_FMT_CAP_RENDERABLE|PL_FMT_CAP_BLITTABLE));
+        p.sampleable=p.renderable=p.blit_dst=true;
+        if(!p.format)return false;
+        auto input=pl_tex_create(device,&p);
+        if(!input)return false;
+        const float black[4]={0,0,0,1};
+        pl_tex_clear(device,input,black);
+        TemporalRenderer warm;
+        warm.gpu=device;
+        warm.settings.filmFi=warm.settings.filmFiSports=true;
+        const bool sports=warm.SportsPicture(input,input)!=nullptr;
+        warm.settings.filmFiSportsFps=60;
+        const bool native=warm.SportsPicture(input,input,input)!=nullptr;
+        warm.settings.filmFiSportsMode="native_five";
+        const bool guarded=warm.SportsPicture(input,input,input,input)!=nullptr;
+        warm.Clear();
+        pl_tex_destroy(device,&input);
+        return sports && native && guarded;
+    }
     bool EnsureFilmFiSurface(pl_tex original) {
         pl_tex_params storage{};
         storage.w=original->params.w;storage.h=original->params.h;
@@ -1850,7 +1875,12 @@ public:
         if(trace)trace->AddCandidate(sequence);
         uint64_t processed=processingStatistics.sourceRenders!=before?sequence:0;
         const auto currentEnd=Clock::now();
-        bool ready=filmFi.Start(gpu,width,height);
+        // Adaptive Sports already selects its own two networks on V4.
+        // Keep its default job compatible with that provider.
+        const VpFilmFi::Processing policy{
+            settings.Sports30("adaptive")?720u:settings.AnalysisWidth(),settings.RetryFast()?1u:0u,
+            settings.PanLimitBps(),settings.ExposureSpacing(),settings.CameraSensitivity()};
+        bool ready=filmFi.Start(gpu,width,height,policy);
         auto guard=CheckFilmFiPair(floor,source);
         const auto& selected=*history[floor];
         pl_rect2d caption{};
@@ -1870,11 +1900,6 @@ public:
         const size_t offset=sports ? (sequence-sportsOrigin)%stride : 0;
         const bool middle=offset!=0;
         const auto mode=settings.SportsEffect();
-        // Adaptive Sports already selects its own two networks on V4.
-        // Keep its default job compatible with that provider.
-        const VpFilmFi::Processing policy{
-            mode=="adaptive"?720u:settings.AnalysisWidth(),settings.RetryFast()?1u:0u,
-            settings.PanLimitBps(),settings.ExposureSpacing(),settings.CameraSensitivity()};
         const bool native=settings.Native60();
         const bool dual=mode=="subframe" || mode=="pan";
         // A dual job owns its midpoint and closing tick. The next job
