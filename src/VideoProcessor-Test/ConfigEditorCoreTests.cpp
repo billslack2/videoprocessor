@@ -50,6 +50,18 @@ namespace VideoProcessorTest
 	{
 	public:
 
+        TEST_METHOD(FilmFiAdvancedEditsApplyWithoutRestartingTheRenderer)
+        {
+            using namespace ConfigurationApplyPolicy;
+            for(const auto* key:MotionConfig::AdvancedKeys)
+                Assert::IsTrue(ClassifyChange({"vprenderer.motion.Film",key},false)==Action::ApplyProfiles);
+            Assert::IsTrue(ClassifyChanges({{"vprenderer.motion.Native","filmfi_analysis"},
+                {"vprenderer.motion.Native","filmfi_ghost"}},false)==Action::ApplyProfiles);
+            Assert::IsTrue(ClassifyChanges({{"vprenderer.motion.Native","filmfi_limit"},
+                {"general","capture_device"}},false)==Action::RestartCapture);
+            Assert::IsTrue(ClassifyChange({"vprenderer.motion.Native","filmfi_unknown"},false)==Action::RestartRenderer);
+        }
+
         TEST_METHOD(DisplayRefreshPresentationRoundTripsAndValidatesWithoutChangingComments)
         {
             const std::wstring path = MakeTemporaryConfigPath(L"vpv");

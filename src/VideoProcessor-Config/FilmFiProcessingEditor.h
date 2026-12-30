@@ -157,8 +157,8 @@ public:
                 weights_->itemAt(i)->widget()->setVisible(count==4 || (i>=1 && i<=3));
                 weights_->setStretch(i,i==2?(10000-generated)*count:generated);
             }
-            strengthHelp->setText(tr("Each output retains at least %1% of the original frame. Up to %2% comes from %3 motion samples.")
-                .arg(100.-total).arg(total).arg(count));
+            strengthHelp->setText(tr("Each output retains at least %1% of the original. The %2 motion samples contribute up to %3% each (%4% total).")
+                .arg(100.-total).arg(count).arg(total/count).arg(total));
             mix_->setText(tr("At maximum effect, the center contributes %1% and each of the %2 samples contributes %3%.")
                 .arg(100.-total).arg(count).arg(total/count) +
                 (effective.AdaptiveExposure()?tr(" Camera weighting reduces this away from the pan."):QString()));
