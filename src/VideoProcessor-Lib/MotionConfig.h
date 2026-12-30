@@ -61,6 +61,35 @@ inline bool ParseFilmFiMode(const std::string& text,DisplayOutputMode& mode) {
     mode=parsed;
     return true;
 }
+// Advanced processing belongs to a single Motion profile. Zero means
+// "follow this preset". The stored indices are validated before use.
+enum Control : size_t { Samples, Camera, Limit, Analysis, Retry, PanLimit, Spacing,
+                        Sensitivity, Ghost, Graphics, ControlCount };
+constexpr const char* AdvancedKeys[]={
+    "filmfi_samples","filmfi_camera","filmfi_limit","filmfi_analysis","filmfi_retry",
+    "filmfi_pan_limit","filmfi_spacing","filmfi_sensitivity","filmfi_ghost","filmfi_graphics"
+};
+static_assert(sizeof(AdvancedKeys)/sizeof(*AdvancedKeys)==ControlCount,"Missing FilmFI key");
+constexpr const char* AdvancedChoices[ControlCount][4]={
+    {"3","5"},{"off","on"},{"50","65"},{"480","720","960","adaptive"},{"off","on"},
+    {"5","10","15"},{"8","16"},{"50","100","200"},{"low","normal","high"},{"low","normal","high"}
+};
+inline size_t ControlIndex(const std::string& key) {
+    for(size_t i=0;i<ControlCount;++i)if(key==AdvancedKeys[i])return i;
+    return ControlCount;
+}
+inline bool AdvancedSetting(const std::string& key) {return ControlIndex(key)!=ControlCount;}
+inline int ChoiceIndex(size_t index,const std::string& value) {
+    if(index>=ControlCount)return -1;
+    if(value=="preset")return 0;
+    for(int j=0;j<4 && AdvancedChoices[index][j];++j)
+        if(value==AdvancedChoices[index][j])return j+1;
+    return -1;
+}
+inline bool ValidAdvanced(const std::string& key,const std::string& value) {
+    return ChoiceIndex(ControlIndex(key),value)>=0;
+}
+using AdvancedOverrides=std::array<unsigned char,ControlCount>;
 struct Settings {
     std::string smoothMotion="off", mixer="oversample", deinterlace="auto";
     std::string algorithm="bwdif", fieldOrder="auto", cadence="field";
@@ -90,32 +119,107 @@ struct Settings {
     int filmFiSportsFps=FilmFiSportsFpsDefault;
     std::string filmFiSportsMode="standard";
     bool Native60() const {return filmFi && filmFiSports && filmFiSportsFps==60;}
+    AdvancedOverrides advanced{};
+    bool SetAdvanced(const std::string& key,const std::string& value) {
+        const size_t i=ControlIndex(key);
+        const int choice=ChoiceIndex(i,value);
+        if(choice<0)return false;
+        advanced[i]=static_cast<unsigned char>(choice);
+        return true;
+    }
+    bool Sports30(const char* mode) const {
+        return filmFi && filmFiSports && filmFiSportsFps==30 && filmFiSportsMode==mode;
+    }
     bool FiveSamples() const {
-        return Native60() && (filmFiSportsMode=="native_five" || filmFiSportsMode=="native_five_adaptive");
+        return Native60() && (advanced[Samples]?advanced[Samples]==2:
+            filmFiSportsMode=="native_five" || filmFiSportsMode=="native_five_adaptive");
     }
     bool AdaptiveExposure() const {
-        return Native60() && (filmFiSportsMode=="native_adaptive" || filmFiSportsMode=="native_five_adaptive");
+        return Native60() && (advanced[Camera]?advanced[Camera]==2:
+            filmFiSportsMode=="native_adaptive" || filmFiSportsMode=="native_five_adaptive");
     }
-    // Total budget for one side. A five-sample pair splits this equally.
+    bool GuardGraphics() const {
+        return Native60() && (NativeVariant(filmFiSportsMode) || FiveSamples() || AdaptiveExposure());
+    }
+    // Never raise the ceiling merely because camera weighting was toggled.
+    bool BoostedLimit() const {
+        return Native60() && (advanced[Limit]?advanced[Limit]==2:filmFiSportsMode=="native_ultra" ||
+            filmFiSportsMode=="native_adaptive" || filmFiSportsMode=="native_five_adaptive");
+    }
     float NativeSideWeight() const {
-        const bool boost=AdaptiveExposure() || (Native60() && filmFiSportsMode=="native_ultra");
-        return (filmFiStrength<0?0:filmFiStrength>100?100:filmFiStrength)*(boost?.00325f:.0025f);
+        return (filmFiStrength<0?0:filmFiStrength>100?100:filmFiStrength)*(BoostedLimit()?.00325f:.0025f);
+    }
+    unsigned AnalysisWidth() const {
+        if(Sports30("adaptive") || (!filmFiSports && advanced[Analysis]==4))return 0;
+        return advanced[Analysis]==1?480:advanced[Analysis]==3?960:720;
+    }
+    bool RetryFast() const {return AnalysisWidth()!=0 || advanced[Retry]!=1;}
+    unsigned PanLimitBps() const {
+        return Sports30("pan") && advanced[PanLimit]?advanced[PanLimit]*5u:15u;
+    }
+    unsigned ExposureSpacing() const {return Sports30("subframe") && advanced[Spacing]==2?16:8;}
+    unsigned CameraSensitivity() const {
+        if(!AdaptiveExposure())return 100;
+        return advanced[Sensitivity]==1?50:advanced[Sensitivity]==3?200:100;
+    }
+    // Gain on RGB disagreement. A high graphics setting requires more
+    // between-frame movement before permitting displaced samples.
+    float GhostGain() const {
+        return !Native60()?1.f:advanced[Ghost]==1?.75f:advanced[Ghost]==3?1.5f:1.f;
+    }
+    float GraphicsGain() const {
+        return !GuardGraphics()?1.f:advanced[Graphics]==1?2.f:advanced[Graphics]==3?.5f:1.f;
+    }
+    std::string AdvancedValue(const std::string& key) const {
+        switch(ControlIndex(key)) {
+        case Samples:return FiveSamples()?"5":"3";
+        case Camera:return AdaptiveExposure()?"on":"off";
+        case Limit:return BoostedLimit()?"65":"50";
+        case Analysis:return AnalysisWidth()?std::to_string(AnalysisWidth()):"adaptive";
+        case Retry:return RetryFast()?"on":"off";
+        case PanLimit:return std::to_string(PanLimitBps());
+        case Spacing:return std::to_string(ExposureSpacing());
+        case Sensitivity:return std::to_string(CameraSensitivity());
+        case Ghost:return GhostGain()==1.f?"normal":GhostGain()<1.f?"low":"high";
+        case Graphics:return GraphicsGain()==1.f?"normal":GraphicsGain()>1.f?"low":"high";
+        default:return {};
+        }
+    }
+    std::string AdvancedFingerprint() const {
+        if(!filmFi || advanced==AdvancedOverrides{})return {};
+        Settings preset=*this;
+        preset.advanced={};
+        std::string result;
+        for(size_t i=0;i<ControlCount;++i)if(advanced[i]) {
+            const auto value=AdvancedValue(AdvancedKeys[i]);
+            if(value!=preset.AdvancedValue(AdvancedKeys[i]))
+                result+="|"+std::string(AdvancedKeys[i])+"="+value;
+        }
+        return result;
     }
     std::string SportsEffect() const {
         if(Native60())return NativeVariant(filmFiSportsMode)?filmFiSportsMode:"native60";
         return filmFi && filmFiSports && filmFiSportsFps==30 && !NativeVariant(filmFiSportsMode) ?
             filmFiSportsMode : "standard";
     }
-    std::string Fingerprint() const {
+    std::string Fingerprint(bool includeAdvanced=true) const {
         return smoothMotion+"|"+mixer+"|"+deinterlace+"|"+algorithm+"|"+fieldOrder+"|"+cadence+"|"+(skipSpatial?"1":"0")+
             "|"+(filmFi?"1":"0")+"|"+std::to_string(filmFiStrength)+
             (filmFi?"|"+RefreshFingerprint():"")+
-            (filmFi && filmFiSports?(Native60()?"|60|"+SportsEffect():filmFiSportsFps==20?"|sports20":"|sports|"+SportsEffect()):"");
+            (filmFi && filmFiSports?(Native60()?"|60|"+SportsEffect():filmFiSportsFps==20?"|sports20":"|sports|"+SportsEffect()):"")+(includeAdvanced?AdvancedFingerprint():"");
     }
 };
 inline void Read(const ConfigFile& config,const std::string& section,Settings& settings) {
     auto read=[&](const char* key,std::string& dst){std::string text;if(config.TryGetString(section,key,text))dst=ConfigFile::NormalizeName(text);};
     read("smooth_motion",settings.smoothMotion);read("frame_mixer",settings.mixer);
+    // Read is also called for unrelated display rules. Only entering a
+    // Motion profile resets its local overrides, including a child with none.
+    const auto name=ConfigFile::NormalizeName(section);
+    if(name=="vprenderer.motion" || name.find("vprenderer.motion.")==0)settings.advanced={};
+    for(const auto* key:AdvancedKeys) {
+        std::string value;
+        if(config.TryGetString(section,key,value))settings.SetAdvanced(key,ConfigFile::Trim(value));
+    }
     config.TryGetBool(section,"filmfi",settings.filmFi);
     config.TryGetBool(section,"filmfi_sports",settings.filmFiSports);
     std::string sportsFps;

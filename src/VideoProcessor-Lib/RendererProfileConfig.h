@@ -691,6 +691,12 @@ namespace RendererProfileConfig
             if(key=="smooth_motion")return IsChoice(value,{"off","auto","always"});
             if(key=="frame_mixer")return IsChoice(value,{"oversample","hermite","linear","cubic","mitchell_clamp"});
             if(key=="filmfi" || key=="filmfi_sports")return IsBoolean(value);
+            if(MotionConfig::AdvancedSetting(key)) {
+                expected="preset";
+                for(const auto* choice:MotionConfig::AdvancedChoices[MotionConfig::ControlIndex(key)])
+                    if(choice)expected+=", "+std::string(choice);
+                return MotionConfig::ValidAdvanced(key,value);
+            }
             if(key=="filmfi_sports_mode")return MotionConfig::SportsMode(value);
             if(key=="filmfi_sports_fps") {
                 expected="20, 30 or 60";
@@ -1950,6 +1956,8 @@ namespace RendererProfileConfig
 				const std::string variantSection = prefix + variant;
 				const auto* values = config.GetSectionValues(variantSection);
 				Profile profile = base;
+                if(group.name=="motion")
+                    for(const auto* key:MotionConfig::AdvancedKeys)profile.settings.erase(key);
 				// Opting out on the first profile must not opt out other queues or displays.
 				if (group.name == "queue") {
 					profile.settings.erase("optimize_startup_delay");

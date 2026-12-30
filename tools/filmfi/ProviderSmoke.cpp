@@ -28,6 +28,7 @@ constexpr unsigned Stride = Width + Pan * Pairs;
 constexpr double BudgetMs = 1000.0 / 24;
 using Pixel = XMHALF4;
 static_assert(sizeof(Pixel) == 8);
+static_assert(sizeof(Job)==56 && sizeof(Report)==12,"Do not grow the V2-V4 job or report");
 
 double elapsed(Clock::time_point t) {
     return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
@@ -83,7 +84,8 @@ struct Test {
         d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
         check(device->CreateTexture2D(&d,nullptr,&staging), "Create readback");
     }
-    void prepare(unsigned slot, unsigned x, bool cut, unsigned span=Pan) {
+    void prepare(unsigned slot, unsigned x, bool cut, unsigned span=Pan,
+                 unsigned w=Width,unsigned h=Height) {
         for (unsigned i=0;i<2;++i) {
             auto* texture=boxes[slot].input[i];
             if (cut && i==1) {
@@ -93,7 +95,7 @@ struct Test {
                 context->ClearRenderTargetView(black.Get(),rgba);
             } else {
                 const unsigned left=x+i*span;
-                D3D11_BOX crop{left,0,0,left+Width,Height,1};
+                D3D11_BOX crop{left,0,0,left+w,h,1};
                 context->CopySubresourceRegion(texture,0,0,0,0,panorama.Get(),0,&crop);
             }
         }
@@ -159,7 +161,132 @@ struct Test {
         context->Unmap(staging.Get(),0);
         return pixels;
     }
-    void run(const Api* api,const Api* v3,const ApiV4* v4,const wchar_t* root) {
+    void advanced(const ApiV5& api,void* worker) {
+        char error[1024]{};
+        Processing settings{};
+        Job job{};
+        job.a=10000;job.b=10001;job.count=1;job.strength=100;job.phase[0]=.5;
+        Report report{};
+        auto submit=[&](unsigned output=0) {
+            const auto result=api.processAdvanced(worker,&job,output,&settings,&report,error,sizeof(error));
+            if(result==Result::Error)throw std::runtime_error(error);
+            return result;
+        };
+        auto generate=[&](unsigned span,unsigned output=0) {
+            job.a+=2;job.b=job.a+1;
+            prepare(0,0,false,span);
+            if(submit(output)!=Result::Generated)throw std::runtime_error("V5 missed known pan");
+        };
+        auto reject=[&](Processing invalid) {
+            if(api.processAdvanced(worker,&job,0,&invalid,&report,error,sizeof(error))!=Result::Error)
+                throw std::runtime_error("Invalid V5 settings accepted");
+        };
+        reject({800});reject({720,2});reject({720,1,1});reject({720,1,15,0});reject({720,1,15,8,0});
+
+        // V5 defaults reproduce the V4 midpoint and keep the primary untouched.
+        prepare(0,0,false);
+        if(api.v4.processAt(worker,&job,0,&report,error,sizeof(error))!=Result::Generated)
+            throw std::runtime_error("V4 reference failed");
+        const auto ref=sample(boxes[0].output[0]);
+        generate(Pan,1);
+        const auto compat=sample(boxes[0].output[1]);
+        double diff=0;
+        for(size_t i=0;i<ref.size();++i)
+            diff+=std::abs(XMConvertHalfToFloat(ref[i])-XMConvertHalfToFloat(compat[i]));
+        if(!(diff/ref.size()<.0001) || ref!=sample(boxes[0].output[0]) || report.analysisWidth!=720)
+            throw std::runtime_error("V5 default or mailbox isolation mismatch");
+        job.phase[0]=.4;
+        for(unsigned w:{480u,960u,720u}) {
+            settings.analysisWidth=w;
+            generate(Pan);
+            if(report.analysisWidth!=w || report.retry)throw std::runtime_error("Fixed analysis width ignored");
+            verify(boxes[0].output[0],0,.4,100);
+        }
+        job.phase[0]=.5;
+
+        // Compare the same moving picture at both spacings, including the
+        // projected real anchor. A change to the midpoint alone is insufficient.
+        job.effect=Effect::Subframe;job.count=2;job.phase[1]=1.;
+        generate(Pan);
+        auto mid=sample(boxes[0].output[0]),end=sample(boxes[0].output[1]);
+        settings.spacing=16;
+        generate(Pan);
+        if(mid==sample(boxes[0].output[0]) || end==sample(boxes[0].output[1]))
+            throw std::runtime_error("V5 subframe spacing ignored");
+        settings={};settings.panLimit=5;job.effect=Effect::Pan;
+        generate(20);
+        job.a=job.b;++job.b;
+        prepare(0,20,false,28);
+        if(submit()!=Result::Generated || report.correctionPixels<.25f ||
+           report.correctionPixels>Width*.0005f+.001f)
+            throw std::runtime_error("V5 pan limit mismatch");
+
+        settings={};job.count=1;job.effect=Effect::NativeFiveAdaptive;
+        auto confidence=[&](unsigned sensitivity) {
+            settings.sensitivity=sensitivity;
+            generate(3,1);
+            const auto pixels=sample(boxes[0].output[1]);
+            double alpha=0;
+            for(size_t i=3;i<pixels.size();i+=4)alpha+=XMConvertHalfToFloat(pixels[i]);
+            return 4*alpha/pixels.size();
+        };
+        const double low=confidence(50),high=confidence(200);
+        if(!(high>low && low>=0 && high<=1))throw std::runtime_error("Camera sensitivity ignored");
+        std::printf("V5 known pan confidence low=%.4f high=%.4f\n",low,high);
+
+        // Measure real adjacent pairs at each fixed width with the most
+        // expensive native effect. This excludes scanout and VP composition.
+        for(unsigned w:{480u,720u,960u}) {
+            settings={w};job.b+=100;
+            constexpr unsigned samples=30;
+            double sum=0,peak=0,pathPeak=0;
+            unsigned over=0;
+            for(unsigned i=0;i<=samples;++i) {
+                job.a=job.b;++job.b;
+                job.slot=i%Slots;
+                const auto begin=Clock::now();
+                prepare(job.slot,i*Pan,false);
+                const auto process=Clock::now();
+                if(submit((i/Slots)%2)!=Result::Generated || report.analysisWidth!=w)
+                    throw std::runtime_error("V5 missed adjacent native pair");
+                const double ms=elapsed(process),path=elapsed(begin);
+                if(i==0)continue; // first pair encodes two pictures
+                sum+=ms;peak=std::max(peak,ms);pathPeak=std::max(pathPeak,path);
+                if(path>1000./60)++over;
+            }
+            std::printf("V5 native_five_adaptive width=%u adjacent_pairs=%u process_mean_ms=%.3f "
+                        "process_max_ms=%.3f copy_fence_and_process_max_ms=%.3f over_60fps_budget=%u\n",
+                        w,samples,sum/samples,peak,pathPeak,over);
+        }
+        job.slot=0;
+
+        // Film uses the regular interpolation job with a different analysis
+        // policy. Sports Adaptive retains the V4 effect and default selector.
+        for(auto effect:{Effect::Standard,Effect::Adaptive})for(unsigned retry:{0u,1u}) {
+            settings={};settings.retry=retry;
+            settings.analysisWidth=effect==Effect::Standard?0:720;
+            job.effect=effect;
+            job.strength=effect==Effect::Standard?60:100;
+            unsigned pos=0;
+            job.b+=100;
+            bool retried=false,fast=false,recovered=false;
+            for(unsigned span:{20u,20u,26u,20u,24u,120u,110u,20u,20u,20u,20u,20u,0u}) {
+                job.a=job.b;++job.b;
+                prepare(0,pos,!span,span);
+                const auto result=submit();
+                if(!span && result!=Result::Original)throw std::runtime_error("V5 crossed a cut");
+                if(!pos && report.analysisWidth!=960)throw std::runtime_error("V5 carried adaptive history");
+                if(report.retry)retried=true;
+                if(report.analysisWidth==480)fast=true;
+                if(span && fast && report.analysisWidth==960)recovered=true;
+                pos+=span;
+            }
+            std::printf("V5 effect=%u retry=%u retried=%d fast=%d recovered=%d\n",
+                        unsigned(effect),retry,int(retried),int(fast),int(recovered));
+            if(retried!=bool(retry) || !recovered)throw std::runtime_error("V5 adaptive policy mismatch");
+        }
+    }
+    void run(const Api* api,const Api* v3,const ApiV4* v4,const ApiV5* v5,const wchar_t* root) {
         char error[1024]{};
         const auto initTime=Clock::now();
         std::unique_ptr<void,decltype(api->destroy)> worker(
@@ -265,6 +392,22 @@ struct Test {
                 throw std::runtime_error("Multiple outputs accepted for alternate");
             std::printf("V4 midpoint effect=%u primary and alternate isolation passed\n",unsigned(effect));
         }
+        advanced(*v5,worker.get());
+        // Recreate the worker for a different input geometry. At 16:9 FHD the
+        // existing double-FHD policy should select the same three network widths.
+        worker.reset();
+        worker.reset(api->create(device.Get(),Width/2,Height/2,root,boxes,error,sizeof(error)));
+        if(!worker)throw std::runtime_error(error);
+        Job fhd{};fhd.count=1;fhd.phase[0]=.5;fhd.strength=100;
+        for(unsigned width:{480u,720u,960u}) {
+            Processing settings{width};Report report{};
+            fhd.a=width;fhd.b=width+1;
+            prepare(0,0,false,12,Width/2,Height/2);
+            if(v5->processAdvanced(worker.get(),&fhd,0,&settings,&report,error,sizeof(error))!=Result::Generated ||
+               report.analysisWidth!=width)
+                throw std::runtime_error("FHD analysis width mismatch");
+        }
+        std::printf("V5 advanced processing and UHD to FHD reset passed\n");
     }
 };
 } // namespace
@@ -289,11 +432,16 @@ int wmain(int argc,wchar_t** argv) {
         test.init();
         const auto load3=reinterpret_cast<LoadApi>(GetProcAddress(module,"VpFilmFiV3"));
         const auto load4=reinterpret_cast<LoadApiV4>(GetProcAddress(module,"VpFilmFiV4"));
+        const auto load5=reinterpret_cast<LoadApiV5>(GetProcAddress(module,"VpFilmFiV5"));
         const auto v3=load3?load3():nullptr;
         const auto v4=load4?load4():nullptr;
         if(!v3 || !v3->process || !v4 || !v4->base.process || !v4->processAt)
             throw std::runtime_error("Missing V3 or V4 entry point");
-        test.run(api,v3,v4,path.c_str());
+        const auto v5=load5?load5():nullptr;
+        if(!v5 || !v5->processAdvanced || !v5->v4.processAt || !v5->v4.base.create ||
+           !v5->v4.base.process || !v5->v4.base.destroy)
+            throw std::runtime_error("Missing V5 entry point");
+        test.run(api,v3,v4,v5,path.c_str());
         return 0;
     } catch(const std::exception& e) {
         std::fprintf(stderr,"FilmFI smoke failed: %s\n",e.what());

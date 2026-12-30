@@ -73,6 +73,7 @@ class Presenter {
         uint64_t ticket=0;
         Surfaces images[Slots]{};
         Job jobs[Slots]{};
+        Processing policies[Slots]{};
         std::atomic<Lookup> results[Slots]{Lookup::Missing,Lookup::Missing};
         WorkerMeasurements latest{};
         unsigned current=0;
@@ -105,12 +106,17 @@ class Presenter {
                     return mod;
                 }();
                 if(!module)throw "provider or dependency unavailable";
+                const auto load5=reinterpret_cast<LoadApiV5>(GetProcAddress(module,"VpFilmFiV5"));
+                const ApiV5* advanced=load5?load5():nullptr;
+                if(advanced && (!advanced->processAdvanced || !advanced->v4.processAt ||
+                   !advanced->v4.base.create || !advanced->v4.base.process || !advanced->v4.base.destroy))
+                    advanced=nullptr;
                 const auto load4=reinterpret_cast<LoadApiV4>(GetProcAddress(module,"VpFilmFiV4"));
-                const ApiV4* extended=load4?load4():nullptr;
+                const ApiV4* extended=advanced?&advanced->v4:load4?load4():nullptr;
                 if(extended && extended->processAt && extended->base.create &&
                    extended->base.process && extended->base.destroy) {
                     api=&extended->base;
-                    providerLevel=4;
+                    providerLevel=advanced?5:4;
                 } else {
                     auto load=reinterpret_cast<LoadApi>(GetProcAddress(module,"VpFilmFiV3"));
                     providerLevel=load?3:2;
@@ -131,7 +137,9 @@ class Presenter {
                     const auto processing=Clock::now();
                     Report report{};
                     const auto index=outputIndex[current];
-                    const auto result=index?
+                    const auto result=advanced?
+                        advanced->processAdvanced(provider,&jobs[current],index,&policies[current],&report,error,sizeof(error)):
+                        index?
                         extended->processAt(provider,&jobs[current],index,&report,error,sizeof(error)):
                         api->process(provider,&jobs[current],&report,error,sizeof(error));
                     if(result==Result::Error)throw "GPU inference failed";
@@ -142,7 +150,8 @@ class Presenter {
                     latest={1,us(processing-start),us(end-processing),us(end-start)};
                     latest.width=report.analysisWidth;
                     latest.retries=report.retry;
-                    latest.fast=jobs[current].effect==Effect::Adaptive && report.analysisWidth<=512;
+                    latest.fast=(jobs[current].effect==Effect::Adaptive || !policies[current].analysisWidth)
+                                && report.analysisWidth<=512;
                     latest.subframePairs=result==Result::Generated && jobs[current].effect==Effect::Subframe;
                     latest.maxCorrection=report.correctionPixels;
                     latest.panCorrections=report.correctionPixels>.01f;
@@ -315,7 +324,7 @@ public:
     // Only the next pair, already in VP's ordinary two-source history.
     // Predict its phases on the existing display grid. A changed schedule
     // cannot reuse a result at a different phase.
-    bool Submit(pl_tex a,pl_tex b,Job job,NativeOutput destination={}) {
+    bool Submit(pl_tex a,pl_tex b,Job job,NativeOutput destination={},const Processing& policy={}) {
         const auto reject=[&](const char* failure=nullptr) {
             ++window.rejected;
             return failure?fail(failure):false;
@@ -324,6 +333,10 @@ public:
         auto& s=*worker;
         const auto state=s.state.load();
         if(state!=State::Ready && state!=State::Busy)return reject();
+        if(!policy.valid() || (s.providerLevel<5 && policy!=Processing{})) {
+            message="advanced processing requires a compatible V5 provider";
+            return reject();
+        }
         if(NativeExposure(job.effect) && s.providerLevel<3)return reject();
         if((destination.index || destination.early) &&
            (s.providerLevel<4 || destination.index>1 || job.count!=1 ||
@@ -331,7 +344,8 @@ public:
             (job.effect!=Effect::Standard && !NativeExposure(job.effect))))return reject();
         // Film interpolation requests the same pair on several display
         // ticks. Classify these as duplicates even while CUDA is busy.
-        for(const auto& old:s.jobs)if(old.a==job.a && old.b==job.b) {
+        for(const auto& old:s.jobs)if(old.a==job.a && old.b==job.b &&
+            old.effect==job.effect && s.policies[old.slot]==policy) {
             ++window.duplicates;
             return false;
         }
@@ -351,6 +365,7 @@ public:
         s.context->Flush();
         collect(); // Complete the previous ticket before replacing its slot identity.
         s.current=job.slot;s.jobs[job.slot]=job;
+        s.policies[job.slot]=policy;
         s.outputIndex[job.slot]=destination.index;
         demanded[job.slot]=false;
         s.results[job.slot]=Lookup::Pending;
@@ -362,12 +377,13 @@ public:
         return true;
     }
     pl_tex Find(uint64_t a,uint64_t b,double phase,int strength,Lookup* reason=nullptr,
-                const Effect* expected=nullptr) {
+                const Effect* expected=nullptr,const Processing& policy={}) {
         if(reason)*reason=Lookup::Missing;
         if(!wrapped||failed||phase<=1e-6||phase>1.0)return nullptr;
         for(unsigned i=0;i<Slots;++i) {
             const auto& job=worker->jobs[i];
-            if(job.a!=a||job.b!=b||(expected && job.effect!=*expected))continue;
+            if(job.a!=a||job.b!=b||(expected && job.effect!=*expected)||
+               worker->policies[i]!=policy)continue;
             const auto result=job.strength==strength?worker->results[i].load():Lookup::Strength;
             for(unsigned j=0;j<job.count;++j)
                 // Sub-0.05 ms grid drift can occur between measured refresh updates.

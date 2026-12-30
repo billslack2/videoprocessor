@@ -64,26 +64,27 @@ __global__ void warpRgb(cudaTextureObject_t a,cudaTextureObject_t b,cudaSurfaceO
     if(x>=g.width || y>=g.height)return;
     storeRgb(out,x,y,sampleFlow(a,b,g,fm,x,y));
 }
-// Symmetric 1:2:1 exposure on a 120 Hz grid. Use true FilmFI phases for
+// Symmetric 1:2:1 exposure. Use true FilmFI phases for
 // the midpoint. At an anchor keep the real center and project its own
-// pixels in both directions by 1/8 of the measured 30 Hz displacement.
+// pixels by the same fraction of the measured anchor displacement.
 // No future source, previous composed frame or queue extension is needed.
 __global__ void exposure(cudaTextureObject_t a,cudaTextureObject_t b,cudaSurfaceObject_t mid,
                         cudaSurfaceObject_t end,NetGeometry g,const float* early,const float* pair,
-                        const float* late,const float* endpoint) {
+                        const float* late,const float* endpoint,float offset) {
     int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
     if(x>=g.width || y>=g.height)return;
     const auto sides=mixRgb(sampleFlow(a,b,g,early,x,y),sampleFlow(a,b,g,late,x,y),.5f);
     storeRgb(mid,x,y,mixRgb(sampleFlow(a,b,g,pair,x,y),sides,.5f));
     float r[2];field(endpoint,g,x,y,r);
-    const float dx=.125f*r[0]*g.width/g.nw,dy=.125f*r[1]*g.height/g.nh;
+    const float dx=offset*r[0]*g.width/g.nw,dy=offset*r[1]*g.height/g.nh;
     const auto sideB=mixRgb(tex2D<float4>(b,x+.5f-dx,y+.5f-dy),tex2D<float4>(b,x+.5f+dx,y+.5f+dy),.5f);
     storeRgb(end,x,y,mixRgb(tex2D<float4>(b,x+.5f,y+.5f),sideB,.5f));
 }
 // A pair contributes to both adjacent real centers. Keep the reduction
 // local so the renderer reads two FP16 surfaces even for five samples.
 __global__ void nativeRgb(cudaTextureObject_t a,cudaTextureObject_t b,cudaSurfaceObject_t out,
-        NetGeometry g,const float* first,const float* second,const float* use,const filmfi::CamState* camera) {
+        NetGeometry g,const float* first,const float* second,const float* use,const filmfi::CamState* camera,
+        float sensitivity) {
     const int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
     if(x>=g.width || y>=g.height)return;
     float4 color=sampleFlow(a,b,g,first,x,y);
@@ -97,7 +98,7 @@ __global__ void nativeRgb(cudaTextureObject_t a,cudaTextureObject_t b,cudaSurfac
             const float vy=float(camera->coef[6])*g.height/g.nh;
             // Fade up on camera motion, down where the scene does not
             // follow it. Screen edges have no reliable exterior samples.
-            const float speed=__saturatef((sqrtf(vx*vx+vy*vy)-.5f)/3.f);
+            const float speed=__saturatef((sqrtf(vx*vx+vy*vy)*sensitivity-.5f)/3.f);
             const float edge=float(min(min(x,g.width-1-x),min(y,g.height-1-y)));
             confidence=__saturatef(w[0])*speed*__saturatef(edge/16.f);
         }
@@ -131,8 +132,8 @@ void WarpRgb(cudaTextureObject_t a,cudaTextureObject_t b,cudaSurfaceObject_t out
 }
 
 void ExposeRgb(cudaTextureObject_t a,cudaTextureObject_t b,cudaSurfaceObject_t mid,cudaSurfaceObject_t end,
-               NetGeometry g,const float* early,const float* pair,const float* late,const float* endpoint,cudaStream_t s) {
-    exposure<<<dim3((g.width+15)/16,(g.height+15)/16),dim3(16,16),0,s>>>(a,b,mid,end,g,early,pair,late,endpoint);
+               NetGeometry g,const float* early,const float* pair,const float* late,const float* endpoint,float offset,cudaStream_t s) {
+    exposure<<<dim3((g.width+15)/16,(g.height+15)/16),dim3(16,16),0,s>>>(a,b,mid,end,g,early,pair,late,endpoint,offset);
     FILMFI_CUDA(cudaGetLastError());
 }
 void PanRgb(cudaTextureObject_t a,cudaTextureObject_t b,cudaSurfaceObject_t mid,cudaSurfaceObject_t end,
@@ -143,8 +144,8 @@ void PanRgb(cudaTextureObject_t a,cudaTextureObject_t b,cudaSurfaceObject_t mid,
 
 void NativeRgb(cudaTextureObject_t a,cudaTextureObject_t b,cudaSurfaceObject_t out,
                filmfi::NetGeometry g,const float* first,const float* second,const float* use,
-               const filmfi::CamState* camera,cudaStream_t stream) {
+               const filmfi::CamState* camera,float sensitivity,cudaStream_t stream) {
     nativeRgb<<<dim3((g.width+15)/16,(g.height+15)/16),dim3(16,16),0,stream>>>(
-        a,b,out,g,first,second,use,camera);
+        a,b,out,g,first,second,use,camera,sensitivity);
     FILMFI_CUDA(cudaGetLastError());
 }

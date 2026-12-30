@@ -12,6 +12,7 @@
 #include "SettingsNavigationIcons.h"
 #include "DisplayMonitorInventory.h"
 #include "FilmFiModeEditor.h"
+#include "FilmFiProcessingEditor.h"
 #include "UpdatePanel.h"
 #include "ColorOutputProfileMigration.h"
 #include "QualityProfileMigration.h"
@@ -5565,7 +5566,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                         selected == "20" || selected == "30" || selected == "60" ? "standard" : selected);
                 }
             }
-            if (selected.empty())
+            if (selected.empty() || (selected=="preset" && MotionConfig::AdvancedSetting(key.toStdString())))
                 document_->RemoveKnown(section, key.toStdString().c_str());
             else
                 document_->SetKnown(section, key.toStdString().c_str(),
@@ -7644,6 +7645,10 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         form->addRow(fallbackHelp);
         // Keep both processing choices together even with a tall mode table.
         profileFieldsLayout->addWidget(filmFiModes_);
+        form=addCollapsibleSection("filmFiProcessing",tr("Advanced processing"),
+            tr("Overrides apply only to this Motion profile. Preset follows the selected mode. Changing modes keeps inactive overrides."),false);
+        auto* processing=new FilmFiProcessingEditor(form,
+            profileFields->findChild<QToolButton*>("rendererSection.filmFiProcessing"),addChoice);
         auto* helpForm=addCollapsibleSection("motionHelp",tr("How FilmFI works"),{},false);
         auto* guide = new QWidget;
         auto* layout = new QVBoxLayout(guide);
@@ -7733,7 +7738,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
         updateToneControls=[smoothMotion,frameMixer,filmFi,filmFiSports,filmFiRefresh,filmFiStrength,strengthHelp,
                             deinterlacing,deinterlaceAlgorithm,fieldOrder,fieldCadence,spatialCheck,
                             filmOff,filmOn,smoothLabel,
-                            fallbackHelp,filmPanel,editor=filmFiModes_,state] {
+                            fallbackHelp,filmPanel,editor=filmFiModes_,state,processing] {
             const bool mixing=smoothMotion->currentData().toString()!="off";
             frameMixer->setEnabled(mixing);
             const bool filmFiOn=filmFi->currentData().toString()=="true";
@@ -7756,19 +7761,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                     tr("FilmFI is off. Smooth Motion blends frames only on a cadence mismatch. Your FilmFI settings are kept."));
             filmFiSports->setEnabled(filmFiOn);
             const auto mode=filmFiSports->currentData().toString();
-            if(MotionConfig::NativeVariant(mode.toStdString())) {
-                const bool five=mode.contains("five"),adaptive=mode.contains("adaptive");
-                const double total=filmFiStrength->currentData().toDouble()*(mode=="native_five"?.50:.65);
-                const QString phases=five?tr("four samples at quarter and three-quarter frames"):
-                    tr("two half-frame samples");
-                strengthHelp->setText(tr("Retains at least %1% of each real frame. Adds up to %2% from %3.")
-                    .arg(100.-total).arg(total).arg(phases) +
-                    (adaptive?tr(" Blending follows the camera pan and fades around independent motion."):QString()));
-            } else if(mode=="60") {
-                const double strength=filmFiStrength->currentData().toDouble();
-                strengthHelp->setText(tr("Native 60 keeps at least %1% of each real frame and adds up to %2% from each neighboring midpoint. "
-                    "Missing samples leave the original unchanged.").arg(100.-strength*.5).arg(strength*.25));
-            } else if(mode=="20")
+            if(mode=="20")
                 strengthHelp->setText(tr("At 100%, Sports 20 replaces two of every three frames when available. "
                     "Lower values blend each generated frame with its original."));
             else if(mode=="subframe")
@@ -7783,8 +7776,9 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             else if(mode=="30")
                 strengthHelp->setText(tr("At 100%, Sports 30 replaces every other frame with a generated midpoint "
                     "when available. Lower values blend in the original frame."));
-            else
+            else if(mode=="false")
                 strengthHelp->setText(tr("Lower strength keeps more of the film cadence. Choose 100% for full interpolation."));
+            processing->refresh(filmFiOn,mode,filmFiStrength->currentData().toInt(),strengthHelp);
             filmFiStrength->setAccessibleDescription(strengthHelp->text());
             filmFiRefresh->setEnabled(filmFiOn);
             if(!state->loading) {
@@ -7799,6 +7793,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             spatialCheck->setEnabled(enabled&&deinterlaceAlgorithm->currentData().toString()=="yadif");
         };
         for(auto* combo:{smoothMotion,frameMixer,filmFi,filmFiSports,filmFiRefresh,filmFiStrength,deinterlacing,deinterlaceAlgorithm,fieldOrder})connect(combo,qOverload<int>(&QComboBox::currentIndexChanged),this,[updateToneControls]{updateToneControls();});
+        processing->onEdited(updateToneControls);
 
     }
     else if (sectionPrefix == QStringLiteral("vprenderer.subtitles"))
@@ -8442,6 +8437,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
                 if(key=="filmfi_refresh_rate")return "best";
                 if(MotionConfig::FilmFiModeSetting(key.toStdString()))return "auto";
                 if(key=="filmfi_strength")return QString::number(MotionConfig::FilmFiStrengthDefault);
+                if(MotionConfig::AdvancedSetting(key.toStdString()))return "preset";
                 if(key=="deinterlace")return "auto";
                 if(key=="deinterlace_algorithm")return "bwdif";
                 if(key=="field_order")return "auto";
@@ -8533,7 +8529,8 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             const bool ownDefault = (sectionPrefix == QStringLiteral("queue") &&
                 (field.key == QStringLiteral("optimize_startup_delay") || field.key == QStringLiteral("correct_presentation_delay") ||
                  field.key == QStringLiteral("expected_delay_ms"))) ||
-                (sectionPrefix == QStringLiteral("output_display") && field.key == QStringLiteral("fullscreen_presentation"));
+                (sectionPrefix == QStringLiteral("output_display") && field.key == QStringLiteral("fullscreen_presentation")) ||
+                (sectionPrefix == QStringLiteral("vprenderer.motion") && MotionConfig::AdvancedSetting(field.key.toStdString()));
             const bool useDefault = defaultProfile || ownDefault;
             QString configured = raw;
 			if (!requiresExplicitValue && configured.isEmpty() && list->count() > 0)

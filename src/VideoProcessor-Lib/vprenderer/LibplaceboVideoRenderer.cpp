@@ -1261,7 +1261,10 @@ namespace
         bool shaderOnly = false)
 	{
         auto motion=settings.motion;
-        if(!includeMotionStrength)motion.filmFiStrength=MotionConfig::FilmFiStrengthDefault;
+        if(!includeMotionStrength) {
+            motion.filmFiStrength=MotionConfig::FilmFiStrengthDefault;
+            motion.advanced={};
+        }
         // MotionSelectorOnly can change these without reconfiguring the
         // renderer. Key the actual route and mixer at the preparation site.
         if (shaderOnly) {
@@ -10758,6 +10761,7 @@ struct LibplaceboVideoRenderer::Impl
         currentTransport.motion.filmFiSportsFps=next.motion.filmFiSportsFps;
         currentTransport.motion.filmFiSportsMode=next.motion.filmFiSportsMode;
         currentTransport.motion.filmFiStrength=next.motion.filmFiStrength;
+        currentTransport.motion.advanced=next.motion.advanced;
         currentTransport.motion.filmFiRefreshRate=next.motion.filmFiRefreshRate;
         currentTransport.motion.filmFiModes=next.motion.filmFiModes;
 		currentTransport.debandStrength = next.debandStrength;
@@ -11268,6 +11272,7 @@ struct LibplaceboVideoRenderer::Impl
             current.motion.filmFiSportsFps==next.motion.filmFiSportsFps &&
             current.motion.filmFiSportsMode==next.motion.filmFiSportsMode &&
             current.motion.filmFiStrength==next.motion.filmFiStrength &&
+            current.motion.AdvancedFingerprint()==next.motion.AdvancedFingerprint() &&
             current.motion.RefreshFingerprint()==next.motion.RefreshFingerprint()) return false;
         RendererSettings candidate=current;
         candidate.motion.smoothMotion=next.motion.smoothMotion;
@@ -11276,6 +11281,7 @@ struct LibplaceboVideoRenderer::Impl
         candidate.motion.filmFiSportsFps=next.motion.filmFiSportsFps;
         candidate.motion.filmFiSportsMode=next.motion.filmFiSportsMode;
         candidate.motion.filmFiStrength=next.motion.filmFiStrength;
+        candidate.motion.advanced=next.motion.advanced;
         candidate.motion.filmFiRefreshRate=next.motion.filmFiRefreshRate;
         candidate.motion.filmFiModes=next.motion.filmFiModes;
         return EffectiveSettingsFingerprint(candidate)==EffectiveSettingsFingerprint(next);
@@ -22537,6 +22543,11 @@ releaseDriftBaseRetention =
             const auto& f=counts.filmFiReasons;
             const auto peak=temporalRenderer.TakeFilmFiPeak();
             const auto worker=temporalRenderer.TakeFilmFiWorkerWindow();
+            if(temporalRenderer.FilmFiActive()) {
+                const auto overrides=activeSettings.motion.AdvancedFingerprint();
+                DebugLog::Log("VP FilmFI processing: source=%llu provider=%u analysis_width=%u settings=%s",
+                    sourceSequence,worker.providerLevel,worker.width,overrides.empty()?"preset":overrides.c_str()+1);
+            }
             if(activeSettings.motion.Native60())
                 DebugLog::Log("VP FilmFI Native 60: source=%llu pairs=%llu blended=%llu passthrough=%llu original_min_pct=%.1f each_side_max_pct=%.2f samples=%d adaptive=%d effect=%s",
                     sourceSequence,counts.nativePairs,counts.nativeBlends,counts.nativeFallbacks,

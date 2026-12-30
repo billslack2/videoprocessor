@@ -9574,6 +9574,120 @@ void testFilmFiAdvancedRefresh()
         "Save/reopen lost overrides or wrote unrelated defaults");
 }
 
+void testFilmFiAdvancedProcessing()
+{
+    QTemporaryDir directory;
+    const QString path=directory.filePath("VideoProcessor.cfg");
+    QFile file(path);
+    require(file.open(QIODevice::WriteOnly),"Cannot create Motion processing fixture");
+    file.write("[general]\nswitch_refresh_rate: always\n"
+               "[vprenderer.motion.BaseMotion]\nfilmfi: true\nfilmfi_sports: true\n"
+               "filmfi_strength: 100\nfilmfi_sports_fps: 60\nfilmfi_sports_mode: native_five\n"
+               "filmfi_camera: on\nfilmfi_analysis: 960\n"
+               "[vprenderer.motion.Second]\nlabel: Second\nfilmfi_refresh_rate: 59.94\n"
+               "# keep the second profile\n");
+    file.close();
+    const auto original=readBytes(path);
+    ConfigEditorWindow window(path,0,true);
+    window.resize(1200,1050);
+    window.selectPage(21);window.show();QApplication::processEvents();
+    const auto field=[&](const QString& key) {
+        return requireControl<QComboBox>(window,"config.vprenderer.motion.filmfi_"+key);
+    };
+    auto* list=requireControl<QListWidget>(window,"config.vprenderer.motion.profiles");
+    auto* expand=requireControl<QToolButton>(window,"rendererSection.filmFiProcessing");
+    auto* reset=requireControl<QPushButton>(window,"config.motion.processingReset");
+    auto* preview=requireControl<QLabel>(window,"config.motion.processingPreview");
+    auto* mode=field("sports");
+    list->setCurrentRow(0);
+    require(expand->isVisible() && !expand->isChecked() && !preview->isVisible(),
+        "Advanced processing should start collapsed");
+    expand->click();
+    require(field("camera")->currentData()=="on" && field("analysis")->currentData()=="960" &&
+        field("sensitivity")->isVisible() && reset->isEnabled(),"Motion profile overrides were not loaded");
+    list->setCurrentRow(1);
+    require(mode->currentData()=="native_five" && field("strength")->currentData()=="100" &&
+        field("camera")->currentData()=="preset" && field("analysis")->currentText().contains("720") &&
+        field("samples")->currentText().contains("5 samples") && field("limit")->currentText().contains("50%") &&
+        !field("sensitivity")->isVisible() && !reset->isEnabled() && preview->text().contains("12.5%"),
+        "Advanced overrides leaked into the child profile or changed the original five-sample preset");
+    for(size_t i=0;i<MotionConfig::ControlCount;++i) {
+        auto* choice=requireControl<QComboBox>(window,
+            "config.vprenderer.motion."+QString::fromLatin1(MotionConfig::AdvancedKeys[i]));
+        require(choice->currentData()=="preset","Missing advanced setting must follow the preset");
+        for(const char* key:MotionConfig::AdvancedChoices[i])
+            if(key)require(choice->findData(key)>=0,"Missing advanced processing choice");
+    }
+    require(readBytes(path)==original && !hasPendingConfigurationChanges(window),
+        "Opening Advanced processing dirtied the profile");
+    selectData(field("camera"),"on");
+    window.setActiveProfileSectionsForTesting({list->item(0)->data(Qt::UserRole).toString()});
+    require(list->currentRow()==1 && field("sensitivity")->isVisible() &&
+        preview->text().contains("12.5%") && preview->text().contains("50%"),
+        "Camera weighting changed the ceiling or live status interrupted an edit");
+    selectData(field("sensitivity"),"200");
+    selectData(field("ghost"),"high");
+    selectData(field("graphics"),"low");
+    selectData(field("limit"),"65");
+    require(preview->text().contains("16.25%") && preview->text().contains("35%"),
+        "Native five-sample preview lost the 65% ceiling");
+    selectData(field("samples"),"3");
+    selectData(field("strength"),"60");
+    require(preview->text().contains("19.5%") && preview->text().contains("61%"),
+        "Three-sample preview does not reflect Strength");
+    const auto images=qEnvironmentVariable("VP_CONFIG_REVIEW_IMAGES");
+    if(!images.isEmpty())window.grab().save(images+"/filmfi-processing.png");
+    selectData(mode,"pan");
+    require(field("pan_limit")->isVisible() && !field("samples")->isVisible() &&
+        !field("retry")->isVisible(),"Pan Smooth shows controls from another mode");
+    selectData(field("pan_limit"),"10");
+    selectData(mode,"subframe");
+    require(!field("pan_limit")->isVisible() && field("spacing")->isVisible(),"Exposure spacing missing");
+    selectData(field("spacing"),"16");
+    selectData(mode,"adaptive");
+    require(!field("analysis")->isVisible() && field("retry")->isVisible() &&
+        !field("spacing")->isVisible(),"Sports Adaptive should always use its two network widths");
+    selectData(mode,"false");
+    require(field("analysis")->isVisible() && !field("retry")->isVisible(),"Film analysis default changed");
+    selectData(field("analysis"),"adaptive");
+    require(field("retry")->isVisible() && preview->text().contains("30%"),"Film analysis preview is incorrect");
+    selectData(field("retry"),"off");
+    selectData(mode,"native_five");
+    require(!field("retry")->isVisible() && field("analysis")->currentText().contains("720") &&
+        field("camera")->currentData()=="on","Film adaptive width was applied to Native or lost saved camera choice");
+    requireControl<QPushButton>(window,"config.motion.filmfi.off")->click();
+    require(!expand->isVisible(),"FilmFI Off left processing overrides visible");
+    requireControl<QPushButton>(window,"config.motion.filmfi.on")->click();
+    require(expand->isVisible() && reset->isEnabled(),"Re-enabling FilmFI lost advanced settings");
+    save(window);
+    const auto saved=readBytes(path);
+    for(const char* entry:{"filmfi_samples: 3","filmfi_limit: 65","filmfi_sensitivity: 200",
+                          "filmfi_ghost: high","filmfi_graphics: low","filmfi_pan_limit: 10",
+                          "filmfi_spacing: 16","filmfi_analysis: adaptive","filmfi_retry: off"})
+        require(saved.contains(entry),"Missing saved FilmFI override");
+    ConfigEditorWindow reopened(path,0,true);
+    reopened.selectPage(21);
+    auto* again=requireControl<QListWidget>(reopened,"config.vprenderer.motion.profiles");
+    again->setCurrentRow(1);
+    auto* camera=requireControl<QComboBox>(reopened,"config.vprenderer.motion.filmfi_camera");
+    require(camera->currentData()=="on" && requireControl<QLabel>(reopened,"config.motion.processingPreview")
+        ->text().contains("19.5%"),"Reopening lost profile-local processing values");
+    selectData(camera,"preset");
+    save(reopened);
+    require(readBytes(path).count("filmfi_camera:")==1 && readBytes(path).contains("filmfi_samples: 3"),
+        "Returning one control to its preset changed other overrides");
+    requireControl<QPushButton>(reopened,"config.motion.processingReset")->click();
+    save(reopened);
+    const auto finalText=readBytes(path);
+    require(finalText.contains("# keep the second profile") && finalText.contains("filmfi_strength: 60") &&
+        finalText.contains("filmfi_refresh_rate: 59.94") && finalText.contains("filmfi_analysis: 960") &&
+        finalText.contains("filmfi_camera: on"),"Reset disturbed the first profile, Strength or refresh preferences");
+    const auto second=finalText.mid(finalText.indexOf("[vprenderer.motion.Second]"));
+    require(second.contains("filmfi_strength: 60"),"Second Motion profile not found");
+    for(const auto* key:MotionConfig::AdvancedKeys)
+        require(!second.contains(QByteArray(key)+":"),"Reset left an active or dormant override in the profile");
+}
+
 void testFilmFiMotionProfileSettings()
 {
     std::string expected;
@@ -10063,6 +10177,7 @@ int main(int argc, char** argv)
     failures += run("FilmFI switch preserves fallback",testMotionFilmFiSwitch);
     failures += run("Motion preview and live playback",testMotionPreviewWithLivePlayback);
     failures += run("FilmFI advanced refresh",testFilmFiAdvancedRefresh);
+    failures += run("FilmFI advanced processing",testFilmFiAdvancedProcessing);
     failures += run("FilmFI motion profile settings",testFilmFiMotionProfileSettings);
     failures += run("Motion and chroma controls persist and expose new tab",testMotionAndChromaControlsPersistAndExposeNewTab);
     failures += run("integrated updates respect local package", testIntegratedUpdatesRespectLocalPackage);

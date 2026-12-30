@@ -15,14 +15,14 @@
 #include "policy.h"
 
 void NativeRgb(cudaTextureObject_t,cudaTextureObject_t,cudaSurfaceObject_t,filmfi::NetGeometry,
-               const float*,const float*,const float*,const filmfi::CamState*,cudaStream_t);
+               const float*,const float*,const float*,const filmfi::CamState*,float,cudaStream_t);
 void PrepareRgb(cudaTextureObject_t,filmfi::NetGeometry,float*,cudaStream_t);
 void WarpRgb(cudaTextureObject_t,cudaTextureObject_t,cudaSurfaceObject_t,
              filmfi::NetGeometry,const float*,cudaStream_t);
 
 // Both outputs are centered on their own 60 Hz timestamp.
 void ExposeRgb(cudaTextureObject_t,cudaTextureObject_t,cudaSurfaceObject_t,cudaSurfaceObject_t,
-               filmfi::NetGeometry,const float*,const float*,const float*,const float*,cudaStream_t);
+               filmfi::NetGeometry,const float*,const float*,const float*,const float*,float,cudaStream_t);
 void PanRgb(cudaTextureObject_t,cudaTextureObject_t,cudaSurfaceObject_t,cudaSurfaceObject_t,
             filmfi::NetGeometry,const float*,const float*,float2,float2,cudaStream_t);
 
@@ -153,17 +153,17 @@ struct Network {
         LaunchCameraFit(a.rgb.get(),b.rgb.get(),pair.get(),g,params,camera.get(),scratch.get(),mask.get(),stream);
         LaunchMotion(pair.get(),g,motion.get(),stream);
     }
-    void exposure(cudaTextureObject_t a,cudaTextureObject_t b,SharedImage* outputs) {
+    void exposure(cudaTextureObject_t a,cudaTextureObject_t b,SharedImage* outputs,float offset) {
         const size_t len=size_t(g.pw)*g.ph*5;
         if(!early.get()){early.Alloc(len);late.Alloc(len);}
         // Integrate a centered exposure. Reuse this pair's motion, with
         // separate occlusion masks on both sides of the midpoint.
-        LaunchDeriveFlowMask(pair.get(),motion.get(),g,.375,2,early.get(),stream);
-        LaunchDeriveFlowMask(pair.get(),motion.get(),g,.625,2,late.get(),stream);
+        LaunchDeriveFlowMask(pair.get(),motion.get(),g,.5-offset,2,early.get(),stream);
+        LaunchDeriveFlowMask(pair.get(),motion.get(),g,.5+offset,2,late.get(),stream);
         LaunchDeriveFlowMask(pair.get(),motion.get(),g,1.,2,phase.get(),stream);
-        ExposeRgb(a,b,outputs[0].surface,outputs[1].surface,g,early.get(),pair.get(),late.get(),phase.get(),stream);
+        ExposeRgb(a,b,outputs[0].surface,outputs[1].surface,g,early.get(),pair.get(),late.get(),phase.get(),offset,stream);
     }
-    void nativeExposure(Effect effect,cudaTextureObject_t a,cudaTextureObject_t b,SharedImage* outputs) {
+    void nativeExposure(Effect effect,cudaTextureObject_t a,cudaTextureObject_t b,SharedImage* outputs,float sensitivity) {
         const bool five=effect!=Effect::NativeAdaptive,adaptive=effect!=Effect::NativeFive;
         if(five) {
             // Use the existing midpoint and its derived motion. No second
@@ -176,7 +176,7 @@ struct Network {
         // FilmFI 0.9.6 LaunchCameraFit leaves the smoothed background
         // weight in scratch plane 8. Never read it when the fit failed.
         NativeRgb(a,b,outputs[0].surface,g,five?phase.get():pair.get(),five?early.get():nullptr,
-            adaptive?scratch.get()+8*size_t(g.pw)*g.ph:nullptr,camera.get(),stream);
+            adaptive?scratch.get()+8*size_t(g.pw)*g.ph:nullptr,camera.get(),sensitivity,stream);
     }
     void interpolate(const Job& job,cudaTextureObject_t first,cudaTextureObject_t second,SharedImage* outputs) {
         for(unsigned i=0;i<job.count;++i) {
@@ -217,6 +217,7 @@ struct Worker {
     ResolutionSwitch resolution;
     PanFilter pan;
     Effect effect=Effect::Standard;
+    Processing processing{};
     Network& get(std::unique_ptr<Network>& n,double factor) {
         if(!n) {
             auto fresh=std::make_unique<Network>();
@@ -251,7 +252,11 @@ struct Worker {
         width=w;height=h;rootPath=root;
         get(normal,.1875);
     }
-    Result run(const Job& job,Report& report,unsigned outputIndex) {
+    Result run(const Job& job,Report& report,unsigned outputIndex,const Processing& settings) {
+        report={};
+        if(!settings.valid() ||
+           (!settings.analysisWidth && job.effect!=Effect::Standard && job.effect!=Effect::Adaptive))
+            throw CoreError("Invalid FilmFI processing settings");
         const bool dual=job.effect==Effect::Subframe || job.effect==Effect::Pan;
         if(job.slot>=Slots || !job.count || job.count>MaxOutputs ||
            (outputIndex && (outputIndex>1 || job.count!=1 || job.phase[0]!=.5 || job.strength!=100 ||
@@ -261,20 +266,24 @@ struct Worker {
             throw CoreError("Invalid FilmFI job");
         auto& slot=slots[job.slot];
         const auto a=slot.input[0].tex,b=slot.input[1].tex;
-        if(last!=job.a || effect!=job.effect) {
+        if(last!=job.a || effect!=job.effect || processing!=settings) {
             cuts.Reset();policy.Reset();resolution.Reset();pan={};
             for(auto* n:{normal.get(),detail.get(),fast.get()})if(n)n->last=0;
         }
         effect=job.effect;
+        processing=settings;
         last=job.b;
+        // Widths are UHD equivalents. Network::init applies the existing
+        // FHD, non-16:9 and padding rules before loading a geometry-specific engine.
+        const bool adaptive=effect==Effect::Adaptive || processing.analysisWidth==0;
         Network* network=normal.get();
-        if(effect==Effect::Adaptive) {
-            // Only allocate these models when Adaptive is actually requested.
+        if(adaptive) {
             get(detail,.25);get(fast,.125);
             network=resolution.fast()?fast.get():detail.get();
-        }
+        } else if(processing.analysisWidth==480)network=&get(fast,.125);
+        else if(processing.analysisWidth==960)network=&get(detail,.25);
         auto st=network->analyze(job,a,b);
-        if(effect==Effect::Adaptive && !resolution.fast()) {
+        if(adaptive && processing.retry && !resolution.fast()) {
             auto probe=cuts;
             if(resolution.Retry(st,probe.Push(st))) {
                 report.retry=true;
@@ -284,7 +293,7 @@ struct Worker {
         }
         report.analysisWidth=network->g.nw;
         const bool cut=cuts.Push(st);
-        if(effect==Effect::Adaptive)resolution.Push(st,cut);
+        if(adaptive)resolution.Push(st,cut);
         policy.Push(st,cut,cuts.jump());
         const auto count=policy.Ready();
         const auto decision=policy.At(count-1);
@@ -296,9 +305,9 @@ struct Worker {
         auto& n=*network;
         n.fit();
         if(NativeExposure(effect)) {
-            n.nativeExposure(effect,a,b,slot.output+outputIndex);
+            n.nativeExposure(effect,a,b,slot.output+outputIndex,processing.sensitivity/100.f);
         } else if(effect==Effect::Subframe) {
-            n.exposure(a,b,slot.output);
+            n.exposure(a,b,slot.output,1.f/processing.spacing);
         } else if(effect==Effect::Pan) {
             CamState fit{};
             FILMFI_CUDA(cudaMemcpyAsync(&fit,n.camera.get(),sizeof(fit),cudaMemcpyDeviceToHost,stream));
@@ -307,7 +316,7 @@ struct Worker {
             if(fit.valid && std::isfinite(fit.coef[0]) && std::isfinite(fit.coef[6])) {
                 const float sx=float(width)/n.g.nw,sy=float(height)/n.g.nh;
                 auto prev=pan.offset;
-                end=pan.update({float(fit.coef[0])*sx,float(fit.coef[6])*sy},width*.0015f);
+                end=pan.update({float(fit.coef[0])*sx,float(fit.coef[6])*sy},width*(processing.panLimit/10000.f));
                 center={(prev.x+end.x)*.5f,(prev.y+end.y)*.5f};
                 report.correctionPixels=std::hypot(end.x,end.y);
             } else pan={};
@@ -326,10 +335,18 @@ void* create(ID3D11Device* device,unsigned w,unsigned h,const wchar_t* dir,
         return worker.release();
     } catch(const std::exception& e) {snprintf(error,cap,"%s",e.what());return nullptr;}
 }
-Result processAt(void* handle,const Job* job,unsigned outputIndex,Report* out,char* error,unsigned cap) {
+Result processAdvanced(void* handle,const Job* job,unsigned outputIndex,const Processing* settings,
+                       Report* out,char* error,unsigned cap) {
     Report discard{};
-    try {return static_cast<Worker*>(handle)->run(*job,out?*out:discard,outputIndex);}
+    try {
+        if(!handle || !job || !settings)throw CoreError("Missing FilmFI processing request");
+        return static_cast<Worker*>(handle)->run(*job,out?*out:discard,outputIndex,*settings);
+    }
     catch(const std::exception& e) {snprintf(error,cap,"%s",e.what());return Result::Error;}
+}
+Result processAt(void* handle,const Job* job,unsigned outputIndex,Report* out,char* error,unsigned cap) {
+    const Processing defaults{};
+    return processAdvanced(handle,job,outputIndex,&defaults,out,error,cap);
 }
 Result process(void* handle,const Job* job,Report* out,char* error,unsigned cap) {
     return processAt(handle,job,0,out,error,cap);
@@ -346,5 +363,10 @@ extern "C" __declspec(dllexport) const VpFilmFi::Api* VpFilmFiV3() {return VpFil
 
 extern "C" __declspec(dllexport) const VpFilmFi::ApiV4* VpFilmFiV4() {
     static const VpFilmFi::ApiV4 api={{create,process,destroy},processAt};
+    return &api;
+}
+
+extern "C" __declspec(dllexport) const VpFilmFi::ApiV5* VpFilmFiV5() {
+    static const VpFilmFi::ApiV5 api={*VpFilmFiV4(),processAdvanced};
     return &api;
 }

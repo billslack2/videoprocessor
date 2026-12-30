@@ -578,6 +578,9 @@ public:
         // Strength is applied at synthesis and checked on presentation.
         // It cannot invalidate existing source pixels or restart the clock.
         settings.filmFiStrength=requested.filmFiStrength;
+        // Provider results carry their own processing identity. Neither these
+        // edits nor the final blend uniforms change source pixels or cadence.
+        settings.advanced=requested.advanced;
         // Windows mode changes are handled by the host. An edit with
         // switching disabled must leave this same-rate packet history intact.
         settings.filmFiRefreshRate=requested.filmFiRefreshRate;
@@ -603,7 +606,7 @@ public:
         // invalidates history once, before scheduling any of its draws.
         const bool changed=inputEotf!=eotf || inputColor!=color ||
             filmFiActive!=newFilmFi || (requested.filmFi && previousInputInterlaced!=inputInterlaced) ||
-            settings.Fingerprint()!=requested.Fingerprint()||generation!=epoch||
+            settings.Fingerprint(false)!=requested.Fingerprint(false)||generation!=epoch||
             interlaced!=newInterlaced||mixing!=newMix||composition!=sourceSubtitleComposition||(newInterlaced&&topFirst!=newTopFirst)||
             (sourceDuration>0&&std::abs(1.0/sourceDuration-sourceHz)>(std::max)(0.05,sourceHz*0.001))||
             (std::abs(measuredDisplayHz-displayHz)>(std::max)(0.1,displayHz*0.001));
@@ -1736,7 +1739,7 @@ public:
         pl_dispatch_reset_frame(sportsBlend);
         auto shader=pl_dispatch_begin(sportsBlend);
         if(!shader)return nullptr;
-        const bool variant=following && MotionConfig::NativeVariant(settings.filmFiSportsMode);
+        const bool variant=following && settings.GuardGraphics();
         if(variant && !nextReal) {
             pl_dispatch_abort(sportsBlend,&shader);
             return nullptr;
@@ -1749,12 +1752,15 @@ public:
             images[i].binding.object=i==3?nextReal:i==2?following:i?generated:original;
         }
         const float weight=following?settings.NativeSideWeight():settings.filmFiStrength*.01f;
-        pl_shader_var amount{pl_var_float("amount"),&weight,true};
+        // Keep sensitivity edits out of the shader source and pass cache key.
+        const float riskGain=settings.GhostGain(),motionGain=settings.GraphicsGain();
+        pl_shader_var values[]={{pl_var_float("amount"),&weight,true},
+            {pl_var_float("riskGain"),&riskGain,true},{pl_var_float("motionGain"),&motionGain,true}};
         pl_custom_shader blend{};
         blend.description="FilmFI Sports influence";
         blend.output=PL_SHADER_SIG_COLOR;
         blend.descriptors=images;blend.num_descriptors=count;
-        blend.variables=&amount;blend.num_variables=1;
+        blend.variables=values;blend.num_variables=count-1;
         // Generated samples are symmetric about the actual captured frame.
         // Attenuate both equally where their average disagrees strongly
         // with that frame, e.g. a small ball against the crowd. This is
@@ -1771,17 +1777,17 @@ public:
                        "vec4 a=texelFetch(midpoint,p,0);"
                        "vec4 b=texelFetch(following,p,0);"
                        "vec3 change=abs(texelFetch(nextReal,p,0).rgb-center.rgb);"
-                       "float moving=smoothstep(0.001,0.006,max(change.r,max(change.g,change.b)));"
+                       "float moving=smoothstep(0.001,0.006,motionGain*max(change.r,max(change.g,change.b)));"
                        "vec3 delta=max(abs(a.rgb-center.rgb),abs(b.rgb-center.rgb));"
                        "float risk=max(delta.r,max(delta.g,delta.b));"
-                       "float trust=clamp(min(a.a,b.a),0.0,1.0)*(1.0-smoothstep(0.12,0.32,risk));"
+                       "float trust=clamp(min(a.a,b.a),0.0,1.0)*(1.0-smoothstep(0.12,0.32,riskGain*risk));"
                        "color=vec4(mix(center.rgb,0.5*(a.rgb+b.rgb),2.0*amount*trust*moving),center.a);";
             else blend.body="ivec2 p=ivec2(gl_FragCoord.xy);"
                        "vec4 center=texelFetch(original,p,0);"
                        "vec3 side=0.5*(texelFetch(midpoint,p,0).rgb+texelFetch(following,p,0).rgb);"
                        "vec3 delta=abs(side-center.rgb);"
                        "float risk=max(delta.r,max(delta.g,delta.b));"
-                       "float exposure=2.0*amount*(1.0-smoothstep(0.12,0.32,risk));"
+                       "float exposure=2.0*amount*(1.0-smoothstep(0.12,0.32,riskGain*risk));"
                        "color=vec4(mix(center.rgb,side,exposure),center.a);";
         } else blend.body="ivec2 p=ivec2(gl_FragCoord.xy);"
                    "color=mix(texelFetch(original,p,0),texelFetch(midpoint,p,0),amount);";
@@ -1864,6 +1870,11 @@ public:
         const size_t offset=sports ? (sequence-sportsOrigin)%stride : 0;
         const bool middle=offset!=0;
         const auto mode=settings.SportsEffect();
+        // Adaptive Sports already selects its own two networks on V4.
+        // Keep its default job compatible with that provider.
+        const VpFilmFi::Processing policy{
+            mode=="adaptive"?720u:settings.AnalysisWidth(),settings.RetryFast()?1u:0u,
+            settings.PanLimitBps(),settings.ExposureSpacing(),settings.CameraSensitivity()};
         const bool native=settings.Native60();
         const bool dual=mode=="subframe" || mode=="pan";
         // A dual job owns its midpoint and closing tick. The next job
@@ -1912,8 +1923,8 @@ public:
                 // A rebuilt source or a gap cannot match an earlier midpoint.
                 const auto prior=history[floor-1]->processed[0].signature;
                 // The right pair has its own deadline even if left is missing.
-                left=filmFi.Find(prior,current->signature,.5,100,&leftResult,&effect);
-                right=filmFi.Find(current->signature,b->signature,.5,100,&rightResult,&effect);
+                left=filmFi.Find(prior,current->signature,.5,100,&leftResult,&effect,policy);
+                right=filmFi.Find(current->signature,b->signature,.5,100,&rightResult,&effect,policy);
                 lookup=left?rightResult:leftResult; // Existing first-failure priority.
             }
             const bool both=left && right;
@@ -1922,7 +1933,7 @@ public:
                 VpFilmFi::Job job{};
                 job.a=b->signature;job.b=frames[2]->signature;
                 job.phase[0]=.5;job.count=1;job.strength=100;job.effect=effect;
-                if(filmFi.Submit(b->texture,frames[2]->texture,job,destination)) {
+                if(filmFi.Submit(b->texture,frames[2]->texture,job,destination,policy)) {
                     ++processingStatistics.filmFiQueued;
                     ++processingStatistics.nativePairs;
                 }
@@ -1949,7 +1960,7 @@ public:
                 mode=="adaptive"?Effect::Adaptive:Effect::Standard;
             job.count=unsigned(stride-1+dual);job.strength=100;
             for(unsigned i=0;i<job.count;++i)job.phase[i]=double(i+1)/stride;
-            if(filmFi.Submit(current->texture,frames[stride]->texture,job)) {
+            if(filmFi.Submit(current->texture,frames[stride]->texture,job,{},policy)) {
                 ++processingStatistics.filmFiQueued;
                 Stored::SportsRequest request{};
                 for(size_t i=0;i<=stride;++i)request.signatures[i]=frames[i]->signature;
@@ -1965,7 +1976,7 @@ public:
                 if(tick>=to-1e-8)break;
                 if(tick>from+1e-8)job.phase[job.count++]=(tick-from)/(to-from);
             }
-            if(filmFi.Submit(b->texture,c->texture,job))++processingStatistics.filmFiQueued;
+            if(filmFi.Submit(b->texture,c->texture,job,{},policy))++processingStatistics.filmFiQueued;
         }
         const auto submitEnd=Clock::now();
         auto picture=current->frame;
@@ -1987,11 +1998,11 @@ public:
             if(ready && reason==FilmFiGuard::Clear && exact && prepared>=ahead &&
                (!request.decided || request.used)) {
                 generated=SportsPicture(current->texture,filmFi.Find(request.signatures[0],
-                    request.signatures[stride],double(position)/stride,100,&lookup));
+                    request.signatures[stride],double(position)/stride,100,&lookup,nullptr,policy));
             }
             request.decided=true;request.used=generated!=nullptr;
         } else if(!sports && pair && b) {
-            generated=filmFi.Find(current->signature,b->signature,phase,settings.filmFiStrength,&lookup);
+            generated=filmFi.Find(current->signature,b->signature,phase,settings.filmFiStrength,&lookup,nullptr,policy);
         }
         if(generated && selected.hasSubtitle) {
             generated=PreserveFilmFiCaption(generated,current->texture,caption);

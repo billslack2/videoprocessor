@@ -47,4 +47,30 @@ struct ApiV4 {
     Result (*processAt)(void*,const Job*,unsigned outputIndex,Report*,char*,unsigned);
 };
 using LoadApiV4=const ApiV4* (*)();
+
+// V5 passes a worker policy separately, so older callers still provide exactly
+// the V2 Job and Report layouts. Processing{} reproduces the V4 policy,
+// including the two-size network for Effect::Adaptive.
+struct Processing {
+    unsigned analysisWidth=720; // 480, 720 or 960 at UHD, zero for adaptive film
+    unsigned retry=1;           // re-analyze a fast pair immediately
+    unsigned panLimit=15;       // basis points of picture width
+    unsigned spacing=8;         // denominator of the subframe anchor interval
+    unsigned sensitivity=100;   // camera speed multiplier, percent
+    bool operator==(const Processing& other) const {
+        return analysisWidth==other.analysisWidth && retry==other.retry &&
+               panLimit==other.panLimit && spacing==other.spacing && sensitivity==other.sensitivity;
+    }
+    bool operator!=(const Processing& other) const {return !(*this==other);}
+    bool valid() const {
+        return (analysisWidth==0 || analysisWidth==480 || analysisWidth==720 || analysisWidth==960) &&
+               retry<=1 && (panLimit==5 || panLimit==10 || panLimit==15) &&
+               (spacing==8 || spacing==16) && (sensitivity==50 || sensitivity==100 || sensitivity==200);
+    }
+};
+struct ApiV5 {
+    ApiV4 v4;
+    Result (*processAdvanced)(void*,const Job*,unsigned outputIndex,const Processing*,Report*,char*,unsigned);
+};
+using LoadApiV5=const ApiV5* (*)();
 }
