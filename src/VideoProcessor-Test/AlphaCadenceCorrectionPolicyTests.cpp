@@ -1679,6 +1679,32 @@ public:
         }
     }
 
+    TEST_METHOD(OneLateFilmRefreshInsideTheLegacyLeadBandRequiresAProvenStep) {
+        for (int fault=0;fault<4;++fault) {
+            Feed f;
+            f.SetRate(23.976491);
+            f.ctx.monitor=11; f.ctx.format=2;
+            auto& seen=f.s.frame;
+            seen.reserve=4;
+            seen.progress.tracked=seen.progress.paired=true;
+            const double late=305.983, low=late-1000./f.i.displayRateHz;
+            f.Hold(5,fault==1 ? low+10 : low);
+            if(fault!=2) ++f.s.counts.gaps;
+            if(fault==3) f.ctx.expectedMs=300; // already within preferred band
+            seen.offTargetSince=seen.phaseSince=seen.stableSince=f.ctx.now;
+            seen.leadMs=132.616;
+            seen.totalMs=seen.stableTotalMs=late;
+            seen.callbackToScreenMs=302.029; seen.callbackToDequeueMs=167.366;
+            StartupFlipRecovery startup;
+            f.ctx.allowLearning=startup.AllowsLearning(0,seen,f.i.displayRateHz,4);
+            Assert::IsTrue(f.ctx.allowLearning);
+            f.Hold(100,late);
+            Assert::AreEqual(fault ? late : low,f.policy.Baseline(),0.002);
+            const auto step=f.Step(late,true);
+            Assert::IsTrue(step.action==(fault ? AlphaCadenceAction::None : AlphaCadenceAction::Drop));
+        }
+    }
+
     TEST_METHOD(FilmInterruptionCannotSeedFromAnUnpairedOrUnstablePlateau) {
         for (int fault=0;fault<15;++fault) {
             Feed f;

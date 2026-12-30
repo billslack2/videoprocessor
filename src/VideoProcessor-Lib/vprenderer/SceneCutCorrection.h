@@ -290,6 +290,12 @@ public:
                 c.discarded == counts.discarded && c.dxgiHeld == counts.dxgiHeld &&
                 c.displayed > counts.displayed && c.intervals > counts.intervals &&
                 f.screen > lastScreen && f.source > lastObserved && f.Recent(ctx.now,s.frequency/2);
+            // A single extra film refresh can still fall inside the broad
+            // legacy Present band. Remember only a measured, partially
+            // learned pre-gap age, never its votes or its pending cut.
+            preGapAge = !base && !motionFrames && !learningExtra && learn>=3 &&
+                !interrupted && !detour && mode==3 && f.mode==3 &&
+                c.cutoff==counts.cutoff && c.gaps>counts.gaps ? mean : 0;
             if (reacquiring) stableStart = 0;
             PauseForEvidence();
             detour = 0;
@@ -397,18 +403,18 @@ public:
             // If a film output changed before a reference was established,
             // recover only the phase proven by the current uninterrupted run.
             // Seed no votes and never spend the cut that supplied the proof.
-            if (!ctx.allowLearning && !ctx.startupActive && !ctx.lateRefillSince &&
+            if ((!ctx.allowLearning || preGapAge>0) && !ctx.startupActive && !ctx.lateRefillSince &&
                 !natural && fresh && !locked && ctx.now>=quietUntil && c.gaps &&
                 monitor && format && i.queueDepth==reserve && f.reserve==reserve &&
                 f.mode==3 && f.progress.tracked && f.progress.paired && !f.uncertainPhase &&
                 !f.heldAt && f.offTargetSince>c.cutoff && f.phaseSince>0 && f.stableSince>0 &&
-                f.Recent(ctx.now,s.frequency/2) && i.displayRateHz<30 &&
-                f.screen-(std::max)((std::max)(streamAt,f.phaseSince),
-                    (std::max)(f.stableSince,f.offTargetSince))>=3*s.frequency) {
+                f.Recent(ctx.now,s.frequency/2) && i.displayRateHz<30) {
                 const double reference=InterruptedFilmReference(f,i.displayRateHz,reserve,ctx.expectedMs);
-                if (reference>0) {
-                    base=reference;
+                if (reference>0 && (!ctx.allowLearning || std::abs(reference-preGapAge)<=0.10*period)) {
                     learn=streak=0;
+                    const auto since=(std::max)((std::max)(streamAt,f.phaseSince),
+                        (std::max)(f.stableSince,f.offTargetSince));
+                    if (f.screen-since>=3*s.frequency) base=reference;
                     return d;
                 }
             }
@@ -667,7 +673,8 @@ private:
             const double current=f.totalMs-(steps-1)*period;
             const double callback=f.callbackToScreenMs-(steps-1)*period;
             const auto t=RefillPhase::Target(current,callback,queued,reserve,hz,preference);
-            if (!t || t.preferCurrent || !RefillPhase::Outside(callback,queued,reserve,hz)) return 0;
+            if (!t || (steps==1 && !t.retry) || t.preferCurrent ||
+                !RefillPhase::Outside(callback,queued,reserve,hz)) return 0;
             const double age=current-period, lead=f.leadMs-steps*period;
             if (RefillPhase::Outside(callback-period,queued,reserve,hz)) continue;
             const auto candidate=RefillPhase::Target(age,callback-period,queued,reserve,hz,preference);
@@ -757,7 +764,7 @@ private:
     uint32_t mode = 0, streak = 0, learn = 0;
     DisplayCountersV1 counts{};
     int64_t lastScreen = 0, gapStart = 0, quietUntil = 0, actedAt = 0, detour = 0, liveStart = 0;
-    double mean = 0, base = 0, actedPhase = 0, lastDrift = 0;
+    double mean = 0, base = 0, preGapAge = 0, actedPhase = 0, lastDrift = 0;
     // One independent rearm per unresolved episode.
     bool reacquiring = false, rearmSpent = false;
     int64_t stableStart = 0;

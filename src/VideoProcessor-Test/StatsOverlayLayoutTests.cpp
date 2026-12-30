@@ -1241,8 +1241,14 @@ public:
                 Assert::IsTrue(s.frameHistoryText.IsEmpty() && saved.present==900);
                 const auto rows=StatsOverlayWindow::BuildStatsRows(s);
                 const auto text=Find(rows,L"Frame (5s):").value;
-                Assert::IsTrue(text.find(L"avg 6.04 ms")!=std::wstring::npos &&
-                    text.find(L"max 11.00 ms (26%)")!=std::wstring::npos);
+                // The raw window above still includes both milliseconds
+                // of packet latency. The OSD and its saved history report
+                // only the per-source submission using the film budget.
+                Assert::IsTrue(h.hasSubmission);
+                Assert::AreEqual(4.+5./120,saved.average,.00001);
+                Assert::AreEqual(9.,saved.peak,.00001);
+                Assert::IsTrue(text.find(L"avg 4.04 ms")!=std::wstring::npos &&
+                    text.find(L"max 9.00 ms (22%)")!=std::wstring::npos);
             }
         }
     }
