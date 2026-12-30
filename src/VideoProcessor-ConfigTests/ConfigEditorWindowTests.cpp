@@ -9580,7 +9580,10 @@ void testFilmFiAdvancedProcessing()
     const QString path=directory.filePath("VideoProcessor.cfg");
     QFile file(path);
     require(file.open(QIODevice::WriteOnly),"Cannot create Motion processing fixture");
-    file.write("[general]\nswitch_refresh_rate: always\n"
+    // A missing output profile or monitor triggers a separate migration at
+    // startup. Begin clean so even a pending (unsaved) processing edit fails.
+    file.write("[general]\nrenderer: VP Renderer\nswitch_refresh_rate: fullscreen_only\n"
+               "[output_display.Default]\nmonitor: auto\nmode_policy: auto\nrestore_previous_mode: true\n"
                "[vprenderer.motion.BaseMotion]\nfilmfi: true\nfilmfi_sports: true\n"
                "filmfi_strength: 100\nfilmfi_sports_fps: 60\nfilmfi_sports_mode: native_five\n"
                "filmfi_camera: on\nfilmfi_analysis: 960\n"
@@ -9600,6 +9603,9 @@ void testFilmFiAdvancedProcessing()
     auto* preview=requireControl<QLabel>(window,"config.motion.processingPreview");
     auto* mode=field("sports");
     list->setCurrentRow(0);
+    require(readBytes(path)==original && !hasPendingConfigurationChanges(window),
+        (QStringLiteral("Motion fixture dirty before opening Advanced processing. %1")
+            .arg(requireControl<QLabel>(window,"configurationEffectSummary")->text()).toStdString()).c_str());
     require(expand->isVisible() && !expand->isChecked() && !preview->isVisible(),
         "Advanced processing should start collapsed");
     expand->click();

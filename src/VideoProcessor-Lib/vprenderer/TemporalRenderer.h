@@ -1688,20 +1688,27 @@ public:
             static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE|PL_FMT_CAP_RENDERABLE|PL_FMT_CAP_BLITTABLE));
         p.sampleable=p.renderable=p.blit_dst=true;
         if(!p.format)return false;
-        auto input=pl_tex_create(device,&p);
-        if(!input)return false;
+        // libplacebo requires distinct texture objects per descriptor.
+        pl_tex input[4]{};
         const float black[4]={0,0,0,1};
-        pl_tex_clear(device,input,black);
+        for(auto& texture:input) {
+            texture=pl_tex_create(device,&p);
+            if(!texture) {
+                for(auto& allocated:input)pl_tex_destroy(device,&allocated);
+                return false;
+            }
+            pl_tex_clear(device,texture,black);
+        }
         TemporalRenderer warm;
         warm.gpu=device;
         warm.settings.filmFi=warm.settings.filmFiSports=true;
-        const bool sports=warm.SportsPicture(input,input)!=nullptr;
+        const bool sports=warm.SportsPicture(input[0],input[1])!=nullptr;
         warm.settings.filmFiSportsFps=60;
-        const bool native=warm.SportsPicture(input,input,input)!=nullptr;
+        const bool native=warm.SportsPicture(input[0],input[1],input[2])!=nullptr;
         warm.settings.filmFiSportsMode="native_five";
-        const bool guarded=warm.SportsPicture(input,input,input,input)!=nullptr;
+        const bool guarded=warm.SportsPicture(input[0],input[1],input[2],input[3])!=nullptr;
         warm.Clear();
-        pl_tex_destroy(device,&input);
+        for(auto& texture:input)pl_tex_destroy(device,&texture);
         return sports && native && guarded;
     }
     bool EnsureFilmFiSurface(pl_tex original) {
