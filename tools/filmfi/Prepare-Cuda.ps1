@@ -10,6 +10,12 @@ $kit=Join-Path $sdk 'cuda-13.5'
 $null=New-Item -ItemType Directory -Force -Path $archives,$kit
 function Get-CudaPackage([string]$relative,[string]$sha256) {
     $path=Join-Path $archives (Split-Path -Leaf $relative)
+    if ($env:VP_FILMFI_DOWNLOADS -and !(Test-Path -LiteralPath $path)) {
+        $cached=Join-Path $env:VP_FILMFI_DOWNLOADS ('sdk\cuda-archives\'+[IO.Path]::GetFileName($path))
+        if (Test-Path -LiteralPath $cached -PathType Leaf) {
+            Copy-Item -LiteralPath $cached -Destination $path
+        }
+    }
     if(!(Test-Path -LiteralPath $path)){
         curl.exe --fail --silent --show-error --location "https://developer.download.nvidia.com/compute/cuda/redist/$relative" --output $path
         if($LASTEXITCODE){throw "Download failed for $relative"}

@@ -7681,7 +7681,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             "Film requests the same rate for every input. Sports requests it only for 59.94p "
             "or 60p. If the rate is unavailable, VP keeps the current display mode."));
         addTip(tr("Playback"), tr(
-            "Requires the optional NVIDIA RTX runtime. Film buffers two frames (83 ms at 24 fps). "
+            "Requires a compatible NVIDIA RTX GPU. The player includes the runtime. Film buffers two frames (83 ms at 24 fps). "
             "Sports 30 buffers two frames (33 ms), Sports 20 three (50 ms). "
             "Cuts, protected subtitles and late results use the original picture."));
         helpForm->addRow(guide);

@@ -109,6 +109,12 @@ silent prompts cancel safely. No process is force-terminated.
 Uninstall removes tracked application files, shortcuts and its one registration.
 It retains operator data and the small install manifest. Private runtime DLLs are removed with the application; no system runtime is changed. Reinstall into the preserved folder to retain settings.
 
+## FilmFI in the x64 player
+
+Full installs and portable ZIPs include FilmFI, its private GPU runtime and both motion models. The separate Config download edits profiles remotely and does not run video. To enable interpolation on a compatible RTX system, see [FilmFI setup](../tools/filmfi/README.txt). Keep the locally generated engine and shader caches on the machine that produced them.
+
+Player builds need PowerShell 7 on PATH and the [pinned FilmFI build inputs](../tools/filmfi/README.md#building-and-checking). The packager checks the provider build record, private runtime, models, notices and ownership manifest. A missing component or per-device engine in a distribution fails validation.
+
 ## Repeatable release build
 
 Use Windows 10/11 x64, Visual Studio with v143 / MSVC 14.44.35207 and matching

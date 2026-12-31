@@ -86,6 +86,8 @@ $copyPlan = foreach ($entry in $manifest.files) {
     }
 }
 
+$filmFiHashes = Get-VpFilmFiHashes -Manifest $manifest -BuildRoot $BuildRoot
+Assert-VpFilmFiPaths -Paths $copyPlan.RelativeDestination -Hashes $filmFiHashes
 $runtimeRequirement = Get-VpPackageRuntimeRequirement -CopyPlan $copyPlan `
     -Policy $manifest.vcRuntime -InstallerPath $VcRedistPath
 $runtimeMetadataPath = 'prerequisites\runtime-requirement.json'
@@ -245,5 +247,10 @@ foreach ($relativeDirectory in $expectedDirectories) {
     }
 }
 
+foreach ($path in $filmFiHashes.Keys) {
+    if ((Get-FileHash -LiteralPath (Join-Path $StageRoot $path)).Hash -ne $filmFiHashes[$path]) {
+        throw "FilmFI staging changed: $path"
+    }
+}
 Write-Host "Release staged and verified: $($actual.Count) files"
 Write-Host 'Active configuration was not read or modified; only VideoProcessor.cfg.example was staged.'

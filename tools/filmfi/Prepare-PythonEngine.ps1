@@ -1,5 +1,3 @@
-# Local trial only. Obtain the FilmFI archive independently and verify its
-# SHA-256 against the GitHub release before extracting to upstream\FilmFI-0.9.6.
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$BuildRoot)
 $ErrorActionPreference='Stop'
@@ -13,6 +11,12 @@ $null=New-Item -ItemType Directory -Force -Path $sdk,$python,$headers
 
 function Expand-CheckedPackage([string]$url,[string]$file,[string]$hash,[string]$target,[string[]]$members) {
     $path=Join-Path $sdk $file
+    if ($env:VP_FILMFI_DOWNLOADS -and !(Test-Path -LiteralPath $path)) {
+        $cached=Join-Path $env:VP_FILMFI_DOWNLOADS ('sdk\'+[IO.Path]::GetFileName($path))
+        if (Test-Path -LiteralPath $cached -PathType Leaf) {
+            Copy-Item -LiteralPath $cached -Destination $path
+        }
+    }
     if(!(Test-Path -LiteralPath $path)){
         curl.exe --fail --silent --show-error --location $url --output $path
         if($LASTEXITCODE){throw "Download failed for $url"}

@@ -9,13 +9,13 @@ param(
 $ErrorActionPreference='Stop'
 $repo=Split-Path (Split-Path $PSScriptRoot)
 if ((git -C $FilmFiSource rev-parse HEAD) -ne '9fb8556ab66f8b7520217175a7447c7361b8c300' -or
-    (git -C $FilmFiSource status --porcelain)) {throw 'Provide clean FilmFI v0.9.6 source.'}
+    (git --no-optional-locks -C $FilmFiSource status --porcelain)) {throw 'Provide clean FilmFI v0.9.6 source.'}
 $release=Join-Path $BuildRoot 'upstream\FilmFI-0.9.6'
 $package=Join-Path $BuildRoot 'FilmFI-0.9.6.zip'
 if ((Get-FileHash -LiteralPath $package).Hash -ne 'F0F3FFE553101556DE638F2D34EA4C2FC2ACE87B254BFCBB3D8433BC8A29A7AA') {
     throw 'FilmFI release hash mismatch'
 }
-if (!(Test-Path $release)) {Expand-Archive -LiteralPath $package -DestinationPath "$BuildRoot\upstream"}
+Expand-Archive -LiteralPath $package -DestinationPath "$BuildRoot\upstream" -Force
 $dest=Join-Path $BuildRoot 'filmfi'
 $obj=Join-Path $BuildRoot 'provider-obj'
 New-Item -ItemType Directory -Force -Path $dest,$obj | Out-Null
@@ -56,15 +56,17 @@ try {
         $engineInclude="/I`"$python\include`""
         $engineLib="/libpath:`"$python\libs`" python313.lib"
     }
+    # Turing, Ampere, Ada and Blackwell kernels plus PTX for newer devices.
+    # Compile both translation units together on every provider build. Timestamps
+    # alone cannot detect changes to headers, architectures or compiler flags.
+    $targets='-gencode=arch=compute_75,code=sm_75 -gencode=arch=compute_80,code=sm_80 -gencode=arch=compute_86,code=[sm_86,compute_86] -gencode=arch=compute_89,code=sm_89 -gencode=arch=compute_120,code=sm_120'
     foreach($cu in "$core\kernels.cu","$PSScriptRoot\Rgb.cu"){
         $name=[IO.Path]::GetFileNameWithoutExtension($cu)
-        if(!(Test-Path "$name.obj") -or (Get-Item $cu).LastWriteTimeUtc -gt (Get-Item "$name.obj").LastWriteTimeUtc){
-            Invoke-ProviderCommand $name "nvcc -std=c++17 -O3 -arch=sm_86 -Xcompiler=/MD -I`"$core`" -c `"$cu`" -o $name.obj"
-        }
+        Invoke-ProviderCommand $name "nvcc -std=c++17 -O3 $targets -Xcompiler=/MD -I`"$core`" -c `"$cu`" -o $name.obj"
     }
     $cpp=($sources | ForEach-Object {'"'+$_+'"'}) -join ' '
     Invoke-ProviderCommand 'provider' @"
-cl /nologo /LD /DNOMINMAX /MD /EHsc /std:c++17 /O2 /Gy /I"$CudaRoot\include" /I"$core" /I"$src" /I"$api" $engineInclude $cpp kernels.obj Rgb.obj /link /OPT:REF /libpath:"$CudaRoot\lib\x64" cudart_static.lib $engineLib d3d11.lib d3dcompiler.lib dxgi.lib dxguid.lib /out:"$dest\VpFilmFi.dll"
+cl /nologo /LD /DNOMINMAX /MD /EHsc /std:c++17 /O2 /Gy /I"$CudaRoot\include" /I"$core" /I"$src" /I"$api" $engineInclude $cpp kernels.obj Rgb.obj /link /OPT:REF /IMPLIB:VpFilmFi.lib /libpath:"$CudaRoot\lib\x64" cudart_static.lib $engineLib d3d11.lib d3dcompiler.lib dxgi.lib dxguid.lib /out:"$dest\VpFilmFi.dll"
 "@
     if($Smoke){
         Invoke-ProviderCommand 'smoke' "cl /nologo /MD /EHsc /std:c++17 /O2 /I`"$api`" `"$PSScriptRoot\ProviderSmoke.cpp`" /link d3d11.lib dxgi.lib"

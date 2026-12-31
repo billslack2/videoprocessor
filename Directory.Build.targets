@@ -8,4 +8,10 @@
           Condition="'$(Configuration)' == 'Release' and '$(Platform)' == 'x64' and ('$(ConfigurationType)' == 'Application' or '$(ConfigurationType)' == 'DynamicLibrary')">
     <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)tools\record_runtime_requirement.ps1&quot; -BinaryPath &quot;$(TargetPath)&quot; -ToolsetVersion &quot;$(VCToolsVersion)&quot;" />
   </Target>
+  <!-- Build and stage FilmFI for every x64 player, including direct solution
+       builds. Config and library targets do not need the CUDA toolchain. -->
+  <Target Name="BuildVpFilmFi" AfterTargets="Build"
+          Condition="'$(MSBuildProjectName)' == 'VideoProcessor-GUI' and '$(Platform)' == 'x64'">
+    <Exec Command="pwsh.exe -NoProfile -NonInteractive -File &quot;$(MSBuildThisFileDirectory)tools\filmfi\Stage-Player.ps1&quot; -OutputDirectory &quot;$(TargetDir).&quot; -BuildRoot &quot;$(MSBuildThisFileDirectory)artifacts\filmfi&quot;" />
+  </Target>
 </Project>

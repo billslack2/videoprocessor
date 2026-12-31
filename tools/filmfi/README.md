@@ -1,6 +1,6 @@
 # FilmFI for VP Renderer (experimental)
 
-This trial targets Windows x64, an RTX 3080 (sm_86), D3D11 and API 388. VP loads the optional provider from `filmfi\VpFilmFi.dll` beside the player. The ordinary VP build has no CUDA, Python or TensorRT dependency. The integration uses the [FilmFI v0.9.6 source](https://github.com/FoLLgoTT/FilmFI/tree/9fb8556ab66f8b7520217175a7447c7361b8c300) and [matching model and runtime package](https://github.com/FoLLgoTT/FilmFI/releases/tag/v0.9.6). Leave DirectShow filters and registration unchanged.
+The Windows x64 player ships with the FilmFI V5 provider, models and private runtime. VP Renderer (API 388) loads `filmfi\VpFilmFi.dll` on demand. No separate CUDA or Python installation is required. See [the included setup guide](README.txt). The integration uses the [FilmFI v0.9.6 source](https://github.com/FoLLgoTT/FilmFI/tree/9fb8556ab66f8b7520217175a7447c7361b8c300) and [matching model and runtime package](https://github.com/FoLLgoTT/FilmFI/releases/tag/v0.9.6). Leave DirectShow filters and registration unchanged.
 
 ## Advanced processing
 
@@ -26,7 +26,7 @@ Each Motion profile stores its own Advanced choices. Returning to Presets keeps 
 
 For a controlled comparison choose Native 60 Five-Sample and switch to Advanced. Turn Camera weighting on and leave Generated limit at 50%. At full Strength the original still contributes at least half, and the four estimates contribute up to 12.5% each. The separate Native 60 Five-Sample Adaptive preset retains its 65% limit. Protected regions, cuts and missed estimation deadlines can use the entire scheduled original.
 
-The optional V5 provider keeps the V2–V4 entry points. New analysis and motion parameters are compared at GPU result lookup. An earlier provider can still run its supported presets. When a required capability is missing VP keeps submitting current originals. The worker loads additional engine sizes on demand. Higher detail or a retry can cost more GPU time. Resolution changes do not change the HDMI output raster. Native blend controls use dynamic shader values, with all three blend layouts prepared during FilmFI startup. For the GPU checks, run the provider smoke and TemporalSmoke.exe --advanced in the isolated build. The latter includes pixel readbacks and is a correctness check.
+The bundled V5 provider keeps the V2–V4 entry points. New analysis and motion parameters are compared at GPU result lookup. An earlier provider can still run its supported presets. When a required capability is missing VP keeps submitting current originals. The worker loads additional engine sizes on demand. Higher detail or a retry can cost more GPU time. Resolution changes do not change the HDMI output raster. Native blend controls use dynamic shader values, with all three blend layouts prepared during FilmFI startup. For the GPU checks, run the provider smoke and TemporalSmoke.exe --advanced in the isolated build. The latter includes pixel readbacks and is a correctness check.
 
 ## Native 60 scheduling
 
@@ -173,11 +173,17 @@ The five-second reports separate display scheduling from GPU work.
 - One worker uses the pinned FilmFI IFRNet-L encoder and flow models, pair statistics, cut and shot policy, camera fit and flow derivation. The 0.1875 network setting gives 720×405 padded to 720×416 for UHD. VP-specific CUDA kernels sample the RGB inputs and warp RGB at full output resolution. This avoids a 4:2:0 round trip. Sports 30 Adaptive and Film with adaptive analysis can switch resolution. VP omits DirectShow clock correction and cut extrapolation.
 - D3D11 signals a fence after copying the two processed pictures. CUDA waits only on the worker. A single in-flight pair produces up to three phases. The render thread accepts only matching processed signatures, strength and timing. The two shared surface sets use about 633 MiB at UHD, in addition to network and VP resources. The first model load or engine build can take several seconds.
 - Cuts, flow vetoes, fast-scene vetoes, changed geometry, missing runtime and late results keep VP on its scheduled source. Reconstruction allows FilmFi across complete pictures when Smooth Motion verifies the same cue, glyphs, layout and context. Each pair must also agree on the caption rectangle. The renderer restores that rectangle from the scheduled processed source on the private output before dithering. The surrounding picture can use optical flow. Cue changes, incomplete evidence, native text, rotation and unverified warp mappings keep the scheduled source. Run `TemporalSmoke.exe --caption-lab` to check stable lettering over motion and cue changes. Classic and Off can still expose burned-in text or UI to interpolation. Inspect these cases during live trials.
-- A local test build should retain its own configuration, state, shader cache, engine cache and logs. Use trusted private model and cache folders. Keep the accompanying license files with the local runtime. The provider and third-party payload are outside the standard installer and portable release.
+- A local test build should retain its own configuration, state, shader cache, engine cache and logs. Use trusted private model and cache folders. Keep the accompanying license files with the local runtime. Each installation generates its own engine files and caches.
 
 ## Building and checking
 
-Build VP using `tools/build_release.ps1 -IncludeTests`. For a fresh private build root, run the following from the VP worktree with PowerShell 7. The preparation scripts unpack verified dependencies locally. The optional provider uses the same v143 14.44.35207 host toolset. NVIDIA's official TensorRT-RTX Python binding is embedded in the private runtime. It passes GPU pointers and a CUDA stream to the engines. A matching 1.8.2.18 C++ SDK can alternatively be supplied to Build-Provider with `-TensorRtRoot` in a separate build root.
+Every x64 player build runs `Stage-Player.ps1` through MSBuild. Use PowerShell 7 with `pwsh.exe` on PATH, Git, curl.exe, tar.exe, and the normal VP toolchain. Run `tools/build_release.ps1 -IncludeTests` for the full application. Config-only builds retain the editor controls and skip provider compilation.
+
+On the first build, `Prepare-Release.ps1` obtains FilmFI v0.9.6, the pinned CUDA command-line tools, CPython and TensorRT for RTX components. It checks package hashes, compiles the V5 provider with MSVC 14.44.35207, then stages the private files under `x64/Release/filmfi`. Native targets are SM 75, 80, 86, 89 and 120 with compute 86 PTX. This describes the compilation targets, not hardware qualification. An NVIDIA GPU is required for interpolation, not for compiling the package.
+
+For an offline build, set `VP_FILMFI_SOURCE` to a clean FilmFI checkout at the commit above and `VP_FILMFI_DOWNLOADS` to a mirror containing `FilmFI-0.9.6.zip`, the three archives named by `Prepare-PythonEngine.ps1` under `sdk/`, and the CUDA manifest and its five archives under `sdk/cuda-archives/`. These values apply only at build time. The cached provider in `artifacts/filmfi` is reused across identical inputs after hash checks. Keep SDKs, source mirrors and generated engines out of the distribution.
+
+The full installer and portable ZIP include the managed files in `packaging/release-manifest.json`. Validate with `tools/test_filmfi_package_contract.ps1` and `tools/test_filmfi_package.ps1 -ZipPath <archive>`. To exercise the provider separately on an idle test system, use a dedicated test directory and these commands.
 
 ```powershell
 $build = 'G:\codex-vp-builds\filmfi-local'
@@ -190,7 +196,7 @@ gh release download v0.9.6 --repo FoLLgoTT/FilmFI --pattern FilmFI-0.9.6.zip --d
 .\tools\filmfi\Test-Temporal.ps1 -BuildRoot $build
 ```
 
-The provider test checks a known 4K pan at two strengths and a cut to black. The offscreen temporal test exercises VP's source-rate cache, 24 to 60 timing, caption boundaries, generation reset and HDR peak dispatches at 23.976 to 59.94. It does not include physical HDMI capture, the full player, DXGI scanout or audio. Stage the verified `$build\filmfi` folder beside the player in the isolated test directory. The generated engines belong to the tested GPU/runtime combination.
+The provider test checks a known 4K pan at two strengths and a cut to black. The offscreen temporal test exercises VP's source-rate cache, 24 to 60 timing, caption boundaries, generation reset and HDR peak dispatches at 23.976 to 59.94. It does not include physical HDMI capture, the full player, DXGI scanout or audio. The generated engines belong to the tested GPU/runtime combination.
 
 ## Shader cache coverage
 
