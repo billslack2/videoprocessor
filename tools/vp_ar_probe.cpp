@@ -5,6 +5,7 @@
 #include <libplacebo/cache.h>
 #include <libplacebo/dispatch.h>
 #include <vprenderer/VpGeometryWarmup.h>
+#include <vprenderer/VpShaderCache.h>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -53,7 +54,7 @@ int main(int argc,char** argv){
     pl_log log=pl_log_create(PL_API_VER,&lp);
     struct pl_d3d11_params params{};pl_d3d11 dev=pl_d3d11_create(log,&params);CHECK(dev);
     pl_gpu gpu=dev->gpu;
-    struct pl_cache_params cp{};cp.max_total_size=256ull<<20;cp.max_object_size=64ull<<20;
+    struct pl_cache_params cp{};VpShaderCache::Configure(cp);
     pl_cache cache=pl_cache_create(&cp);CHECK(cache);
     if(strcmp(argv[1],"-")){
         std::ifstream file(argv[1],std::ios::binary);CHECK(file);

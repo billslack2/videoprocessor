@@ -128,6 +128,7 @@ private:
 	LONGLONG m_ignoredVideoEotf = BMD_EOTF_INVALID;
 	LONGLONG m_videoColorSpace = BMD_COLOR_SPACE_INVALID;
 	bool m_videoHasHdrData = false;
+	unsigned m_lastHdrReadStatus = 0;
 	HDRData m_videoHdrData;
 	std::atomic<uint64_t> m_capturedVideoFrameCount{0};
 	std::atomic<uint64_t> m_missedVideoFrameCount{0};

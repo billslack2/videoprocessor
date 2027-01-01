@@ -30,7 +30,7 @@ $minimum=[version]$requirement.minimumVersion
 $groups=@{'host'=@();'config'=@();'vprenderer'=@()}
 $mfcMinimum=[version]'14.0.0.0'
 foreach($file in Get-ChildItem -LiteralPath $PayloadRoot -File -Recurse){
- if($file.Extension -notin @('.exe','.dll')){continue}
+ if($file.Extension -notin @('.exe','.dll','.pyd')){continue}
  $relative=$file.FullName.Substring($PayloadRoot.TrimEnd('\').Length+1).Replace('\','/')
  if($relative -like 'prerequisites/*'){continue}
  $dependencies=@(Get-Dependencies $file.FullName | Where-Object {$_ -match $runtimeNames})

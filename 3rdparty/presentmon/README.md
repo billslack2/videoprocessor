@@ -31,6 +31,13 @@ Local changes to the pinned consumer and session include the following.
    event can follow the work by several refreshes. This additional field
    does not change ReadyTime, ETW providers or GPU tracking.
 
+4. With the optional VSync diagnostic enabled, the consumer reports every
+   VSyncDPC and VSyncDPCMultiPlane to an observer-local callback, including
+   events without a new fence. The matched screen event carries the resulting
+   stream identifier, ordinal, frame number, preceding timestamp and optional
+   scan comparison. Adapter and surface addresses stay inside the observer.
+   HSync is excluded. No providers or session settings change.
+
 The observer never calls StopNamedTraceSession; it stops only the session
 handle it successfully created. A unique parent-provided session name lets the
 parent clean up that exact session if the helper terminates unexpectedly.

@@ -260,6 +260,27 @@ namespace Tests
 			Assert::AreEqual<uint64_t>(2, consumedEpoch);
 		}
 
+		TEST_METHOD(RepeatedSourceSnapshotsOnlyReuseCommittedViewport)
+		{
+			ViewportIntentMailbox<int> mailbox;
+			ViewportIntentMailbox<int>::Intent intent;
+			Assert::IsTrue(mailbox.IsCommitted());
+			mailbox.Publish(235, true, 1, 100);
+			Assert::IsFalse(mailbox.IsCommitted());
+			Assert::IsTrue(mailbox.Consume(intent));
+			Assert::IsFalse(mailbox.HasPending());
+			Assert::IsFalse(mailbox.IsCommitted());
+			// A newer A can arrive while B is applying, even when their
+			// viewport serials match (motion or subtitle-only change).
+			mailbox.Publish(220, true, 1, 101);
+			mailbox.MarkApplied();
+			Assert::IsFalse(mailbox.IsCommitted());
+			Assert::IsTrue(mailbox.Consume(intent));
+			Assert::AreEqual(220, intent.settings);
+			mailbox.MarkApplied();
+			Assert::IsTrue(mailbox.IsCommitted());
+		}
+
 		TEST_METHOD(ViewportIntentCoalescingCannotSplitSettingsFromGeometry)
 		{
 			ViewportIntentMailbox<int> mailbox;

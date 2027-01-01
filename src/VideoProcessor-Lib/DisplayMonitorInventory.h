@@ -113,6 +113,7 @@ namespace DisplayMonitorInventory
         std::string diagnostic;
         std::vector<DisplayOutputMode> modes;
         uint32_t preferredWidth = 0, preferredHeight = 0;
+        uint32_t desktopWidth = 0, desktopHeight = 0;
     };
     inline void Append(std::vector<DisplayOutputMode>& modes, const DisplayOutputMode& candidate)
     {
@@ -146,6 +147,12 @@ namespace DisplayMonitorInventory
             return result;
         }
         result.monitor = monitor->label;
+        DEVMODEW desktop{};
+        desktop.dmSize=sizeof(desktop);
+        if (EnumDisplaySettingsW(monitor->gdiName.c_str(),ENUM_CURRENT_SETTINGS,&desktop)) {
+            result.desktopWidth=desktop.dmPelsWidth;
+            result.desktopHeight=desktop.dmPelsHeight;
+        }
         if (monitor->hasTarget)
         {
             PreferredResolution(monitor->targetAdapter, monitor->targetId,

@@ -12,7 +12,8 @@ using GetObservedPresentationV2Fn = bool (__cdecl *)(const IVideoRenderer*, Obse
 static constexpr const char* VP_OBSERVED_DELAY_EXPORT = "VideoProcessorGetObservedDelayV1";
 // Optional. Older plugins continue to restore on every retirement.
 static constexpr const char* VP_REFRESH_HANDOFF_EXPORT = "VideoProcessorRefreshHandoffV1";
-enum class RefreshHandoffOp : uint32_t { Prepare, Pending, Transfer };
+// Append only. An older V1 implementation declines an unknown operation.
+enum class RefreshHandoffOp : uint32_t { Prepare, Pending, Transfer, PrepareFixed };
 using RefreshHandoffFn = bool (__cdecl *)(IVideoRenderer*, RefreshHandoffOp, IVideoRenderer*);
 static constexpr const char* VP_QUERY_FULLSCREEN_QUEUE_EXPORT = "VideoProcessorQueryFullscreenQueueV1";
 using QueryFullscreenQueueFn = bool (__cdecl *)(const IVideoRenderer*, double*, bool*);
@@ -31,6 +32,9 @@ static constexpr const char* VP_DISPLAY_COUNTERS_V8_EXPORT = "VideoProcessorGetD
 using GetDisplayCountersV8Fn = bool (__cdecl *)(const IVideoRenderer*, DisplayCountersV2*, bool, bool, PresentationHeadroomV5*);
 static constexpr const char* VP_DISPLAY_COUNTERS_V9_EXPORT = "VideoProcessorGetDisplayCountersV9";
 using GetDisplayCountersV9Fn = bool (__cdecl *)(const IVideoRenderer*, DisplayCountersV2*, bool, bool, PresentationHeadroomV5*, DisplayCadenceV1*);
+// Optional V10 reports the active FilmFI schedule without changing V5 headroom.
+static constexpr const char* VP_DISPLAY_COUNTERS_V10_EXPORT = "VideoProcessorGetDisplayCountersV10";
+using GetDisplayCountersV10Fn = bool (__cdecl *)(const IVideoRenderer*, DisplayCountersV2*, bool, bool, PresentationHeadroomV5*, DisplayCadenceV1*, bool*);
 #include <StartupPresentationReadiness.h>
 #include <AnalysisDiagnosticTrace.h>
 #include <ITimingClock.h>

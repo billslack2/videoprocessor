@@ -10,6 +10,7 @@
 #include <DisplayRasterInfo.h>
 #include <OsdTimingPolicy.h>
 #include <PresentationRates.h>
+#include <MotionConfig.h>
 #include "StatsOverlayWindow.h"
 #include <algorithm>
 #include <cmath>
@@ -571,7 +572,12 @@ bool StatsData::HasFilmIntervals() const
 
 CString StatsData::CadenceText() const
 {
-    if (headroom.smoothMotion) return L"Smooth Motion";
+    if (headroom.smoothMotion) {
+        if (!filmFiActive) return L"Smooth Motion";
+        // Only Sports can activate FilmFI on 60p input. Neither a selected
+        // profile nor a 60 Hz display proves that this schedule is active.
+        return MotionConfig::SportsRate(refreshRate) ? L"FilmFI Sports" : L"FilmFI";
+    }
     if (!hasPlaybackCounters) return {};
     if (PresentationConfig::MatchedCaptureRate(refreshRate, displayRefreshRate)) return L"1:1";
     if (!PresentationConfig::FilmTo60(refreshRate, displayRefreshRate)) return {};
@@ -634,18 +640,21 @@ void StatsData::UpdateFrameHistory(FrameHistory& saved, uint64_t now, double hz)
 
     const bool live = displayCounters.fresh && !displayCounters.error && headroom.frameSamples;
     const double rate = hz > 0 ? hz : saved.hz;
+    // Store the same per-draw cost shown live, including the legacy fallback.
+    const auto& average = headroom.OsdAverage();
+    const auto& peak = headroom.OsdPeak();
     // Allow endpoint rounding. A handful of new samples after a gap
     // must not overwrite the previous complete five-second measurement.
     if (live && rate >= 10 && rate <= 500 && headroom.frameSamples + 2 >= 5*rate) {
         if (displayCounters.lastPresent > saved.present)
-            saved = {now,displayCounters.lastPresent,displayCounters.cutoff,rate,headroom.average.usedMs,headroom.peak.usedMs};
+            saved = {now,displayCounters.lastPresent,displayCounters.cutoff,rate,average.usedMs,peak.usedMs};
         return;
     }
     if (saved.present && now-saved.tick <= ObservationHistoryMs)
         frameHistoryText.Format(L"%.0f s ago   avg %.2f ms   max %.2f ms",
             (now-saved.tick)/1000.0,saved.average,saved.peak);
     else if (live && rate >= 10 && rate <= 500)
-        frameHistoryText.Format(L"Partial   avg %.2f ms   max %.2f ms",headroom.average.usedMs,headroom.peak.usedMs);
+        frameHistoryText.Format(L"Partial   avg %.2f ms   max %.2f ms",average.usedMs,peak.usedMs);
 }
 
 CString StatsData::DriftRateText() const
@@ -940,12 +949,15 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
             return format(L"avg %.2f ms (%.0f%%)   max %.2f ms (%.0f%%)",
                 avg.usedMs, avg.usedPercent, peak.usedMs, peak.usedPercent);
         };
+        // Match the submission metric in the timing log. The raw packet tail
+        // may overlap later draws. Source measures a complete input batch.
+        const auto outputCost = cost(h.OsdAverage(), h.OsdPeak(), h.frameSamples);
         if (h.smoothMotion) {
             add(L"Source (5s):", cost(h.sourceAverage, h.sourcePeak, h.sourceSamples), false);
-            add(L"Output (5s):", cost(h.average, h.peak, h.frameSamples), false);
+            add(L"Output (5s):", outputCost, false);
         } else {
             add(L"Frame (5s):", counting && !stats.frameHistoryText.IsEmpty()
-                ? stats.frameHistoryText : cost(h.average, h.peak, h.frameSamples), false);
+                ? stats.frameHistoryText : outputCost, false);
         }
 
         CString drift, correction;
@@ -965,7 +977,10 @@ std::vector<StatsOverlayLayout::Row> StatsOverlayWindow::BuildStatsRows(const St
         if (!pattern.IsEmpty()) add(L"Cadence:", pattern, false);
         // At 24 -> 60 the rate difference describes intentional conversion.
         // "Repeat every <1s" would imply an impending clock correction.
-        if (pattern.IsEmpty() || !PresentationConfig::FilmTo60(stats.refreshRate, stats.displayRefreshRate))
+        // Sports still consumes one original per refresh, so keep the
+        // normal interval estimate alongside the active schedule label.
+        if (!(h.smoothMotion && stats.filmFiActive && !MotionConfig::SportsRate(stats.refreshRate)) &&
+            (pattern.IsEmpty() || !PresentationConfig::FilmTo60(stats.refreshRate, stats.displayRefreshRate)))
             add(L"Frame interval:", cadence, false);
         add(L"Correction:", correction, false);
     }

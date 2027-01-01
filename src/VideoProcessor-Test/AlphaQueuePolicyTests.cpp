@@ -27,6 +27,21 @@ namespace Tests
 	TEST_CLASS(AlphaQueuePolicyTests)
 	{
 	public:
+        TEST_METHOD(NativeHistoryUploadsRequireMatchedFilmAndRetainablePlanes)
+        {
+            using Stage=D3D11PlanarStage;
+            const double hz=60000./1001;
+            Assert::IsTrue(Stage::NativeHistoryEligible(true,true,true,hz,59.941));
+            Assert::IsTrue(Stage::NativeHistoryEligible(true,true,true,60.,60.));
+            Assert::IsFalse(Stage::NativeHistoryEligible(false,true,true,hz,hz));
+            Assert::IsFalse(Stage::NativeHistoryEligible(true,false,true,hz,hz));
+            Assert::IsFalse(Stage::NativeHistoryEligible(true,true,false,hz,hz));
+            Assert::IsFalse(Stage::NativeHistoryEligible(true,true,true,hz,60.));
+            Assert::IsFalse(Stage::NativeHistoryEligible(true,true,true,24.,hz));
+            Assert::IsFalse(Stage::NativeHistoryEligible(true,true,true,0.,0.));
+            Assert::IsFalse(Stage::SupportsHistoryViews(nullptr));
+        }
+
         TEST_METHOD(RefillSameDisplayEdgeDespiteDifferentFirstDrawCosts)
         {
             // Two identical phase observations with a 1 ms margin on either
@@ -558,7 +573,15 @@ namespace Tests
             for (int run=0; run<3; ++run) {
                 const int h=run==0 ? 8 : 512;
                 const int ch=run==0 ? h : h/2;
-                Assert::IsTrue(stage.Start(device.Get(),510,h,ch,true));
+                const bool historyViews=run==1;
+                Assert::IsTrue(stage.Start(device.Get(),510,h,ch,true,historyViews));
+                for(int i=0;i<2;++i) {
+                    D3D11_TEXTURE2D_DESC desc{};
+                    stage.Plane(i)->GetDesc(&desc);
+                    Assert::IsTrue((desc.BindFlags & D3D11_BIND_SHADER_RESOURCE)!=0);
+                    Assert::IsTrue(((desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS)!=0)==
+                        (historyViews && Stage::SupportsHistoryViews(device.Get())));
+                }
                 if (run==2) { stage.Stop(); continue; }
                 const auto data=std::make_shared<std::vector<uint8_t>>(1020*(h+ch),0xab);
                 const Stage::Source head{2,1,data,data->data(),data->size()};
@@ -1407,6 +1430,113 @@ namespace Tests
             }
             Assert::IsFalse(Credit::DirectSubmission(23.976,24.0,false,false));
             Assert::IsFalse(Credit::DirectSubmission(59.94,60.0,false,false));
+        }
+
+        TEST_METHOD(Native60LateCreditRequiresAnActualMatchedProgressiveSingleOutput)
+        {
+            using Credit = DxgiFlipQueue::LateCredit;
+            MotionConfig::Settings motion;
+            motion.filmFi = motion.filmFiSports = true;
+            motion.filmFiSportsFps = 60;
+            const auto eligible = [&](double source, double display) {
+                return Credit::Native60Submission(source, display, motion, true, true, 1, false);
+            };
+            for (const char* mode : {"standard", "native_ultra", "native_five",
+                                    "native_adaptive", "native_five_adaptive"}) {
+                motion.filmFiSportsMode = mode;
+                Assert::IsTrue(eligible(60000.0/1001, 59.951));
+                Assert::IsTrue(eligible(60.0, 60.0));
+            }
+            for (double hz : {0.0, 24.0, 30.0, 50.0, 120.0})
+                Assert::IsFalse(eligible(hz, hz));
+            Assert::IsFalse(eligible(0, 60)); // repeat, failed draw or interlaced input
+            Assert::IsFalse(eligible(60, 0));
+            Assert::IsFalse(eligible(59.94, 60));
+            Assert::IsFalse(eligible(60, 59.94));
+            Assert::IsFalse(Credit::Native60Submission(60, 60, motion, false, true, 1, false));
+            Assert::IsFalse(Credit::Native60Submission(60, 60, motion, true, false, 1, false));
+            Assert::IsFalse(Credit::Native60Submission(60, 60, motion, true, true, 0, false));
+            Assert::IsFalse(Credit::Native60Submission(60, 60, motion, true, true, 2, false));
+            Assert::IsFalse(Credit::Native60Submission(60, 60, motion, true, true, 1, true));
+            motion.filmFi = false;
+            Assert::IsFalse(eligible(60, 60));
+            motion.filmFi = true;
+            motion.filmFiSports = false;
+            Assert::IsFalse(eligible(60, 60));
+            motion.filmFiSports = true;
+            for (int fps : {20, 30}) {
+                motion.filmFiSportsFps = fps;
+                Assert::IsFalse(eligible(60, 60));
+            }
+        }
+
+        TEST_METHOD(Native60ReconcilesOneSuccessfulTimeoutWithoutChainingFallbacks)
+        {
+            using Credit = DxgiFlipQueue::LateCredit;
+            MotionConfig::Settings motion;
+            motion.filmFi = motion.filmFiSports = true;
+            motion.filmFiSportsFps = 60;
+            const bool native = Credit::Native60Submission(59.94, 59.94, motion, true, true, 1, false);
+            Assert::IsTrue(native);
+            Assert::IsFalse(Credit::DirectSubmission(59.94, 59.94, true, false));
+            Credit credit;
+            credit.Submitted(native, false, S_OK);
+            Assert::IsFalse(credit.Consume(WAIT_OBJECT_0));
+            for (HRESULT failed : {HRESULT(DXGI_STATUS_OCCLUDED), HRESULT(DXGI_ERROR_DEVICE_REMOVED)}) {
+                credit.Submitted(native, true, failed);
+                Assert::IsFalse(credit.Consume(WAIT_OBJECT_0));
+            }
+            credit.Submitted(native, true, S_OK);
+            Assert::IsFalse(credit.Consume(WAIT_TIMEOUT));
+            Assert::IsFalse(credit.Consume(WAIT_OBJECT_0 + 1)); // upload notification
+            Assert::IsTrue(credit.Consume(WAIT_OBJECT_0));
+            Assert::IsFalse(credit.Consume(WAIT_OBJECT_0));
+            // No new slot by the original watchdog deadline. The fallback
+            // used during recovery cannot start another repayment cycle.
+            credit.Submitted(native, true, S_OK);
+            Assert::IsFalse(credit.owed || credit.recovering);
+            Assert::IsFalse(credit.Consume(WAIT_OBJECT_0));
+            credit.Submitted(native, false, S_OK);
+            credit.Submitted(native, true, S_OK);
+            Assert::IsTrue(credit.Consume(WAIT_OBJECT_0));
+            credit.Submitted(native, false, S_OK);
+            Assert::IsFalse(credit.owed || credit.recovering);
+        }
+
+        TEST_METHOD(Native60DoubleTimeoutOnlyRetiresAnImmediateSignalOnce)
+        {
+            using Credit = DxgiFlipQueue::LateCredit;
+            // 3080 trace, submissions 11926 and 11927: 30.201 and 22.785 ms
+            // watchdogs, with a ready signal (0.002 ms) on the following wait.
+            for (auto probe : {DWORD(WAIT_OBJECT_0), DWORD(WAIT_TIMEOUT), DWORD(WAIT_FAILED)}) {
+                Credit c;
+                c.Submitted(true, true, S_OK, true);
+                Assert::IsTrue(c.Consume(WAIT_OBJECT_0));
+                c.Submitted(true, true, S_OK, true);
+                Assert::IsTrue(c.immediateOnly && !c.owed && !c.recovering);
+                Assert::IsFalse(c.Consume(WAIT_OBJECT_0));
+                Assert::IsTrue(c.ProbeResult(probe) == (probe == WAIT_OBJECT_0));
+                Assert::IsFalse(c.ProbeResult(WAIT_OBJECT_0));
+                Assert::IsFalse(c.immediateOnly || c.owed);
+                c.Submitted(true, probe == WAIT_OBJECT_0, S_OK, true);
+                Assert::IsFalse(c.immediateOnly || c.owed || c.recovering);
+            }
+        }
+
+        TEST_METHOD(Native60DoubleTimeoutCannotCrossModesFailuresOrNormalPresents)
+        {
+            using Credit = DxgiFlipQueue::LateCredit;
+            for (bool first : {false,true}) for (bool second : {false,true})
+            for (auto hr : {HRESULT(S_OK), HRESULT(DXGI_STATUS_OCCLUDED), HRESULT(DXGI_ERROR_DEVICE_REMOVED)})
+            for (bool timeout : {false,true}) {
+                Credit c;
+                c.Submitted(true, true, S_OK, first);
+                Assert::IsTrue(c.Consume(WAIT_OBJECT_0));
+                c.Submitted(true, timeout, hr, second);
+                Assert::IsTrue(c.immediateOnly == (first && second && timeout && hr == S_OK));
+                c = {};
+                Assert::IsFalse(c.ProbeResult(WAIT_OBJECT_0));
+            }
         }
 
         TEST_METHOD(LateSlotSettlementRequiresMatchedOutputAndPersistentSurplus)

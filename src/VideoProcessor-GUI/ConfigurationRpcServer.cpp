@@ -4,6 +4,7 @@
 
 #include "ConfigurationRpcServer.h"
 #include "ActiveProfileStatus.h"
+#include "MotionPlaybackStatus.h"
 #include "DisplayMonitorInventory.h"
 
 #include <algorithm>
@@ -53,6 +54,7 @@ Frame ActiveProfileResponse(const Frame& request)
         status.subtitles = bounded(snapshot.subtitles);
         status.outputDisplay = bounded(snapshot.outputDisplay);
         status.motion = bounded(snapshot.motion);
+        status.motionPlayback=MotionPlaybackStatus::Read(snapshot.processId);
         if (snapshot.profileCount > ActiveProfileStatus::MaximumActiveProfiles)
             return ErrorResponse(request.operation, "Active-profile status is invalid.");
         for (uint32_t index = 0; index < snapshot.profileCount; ++index)

@@ -175,6 +175,105 @@ public:
         Assert::IsTrue(source.Build().status==Status::Unknown);
     }
 
+    TEST_METHOD(FilmFiUsesVerifiedCurrentDarkCaptionWithoutFitOrRepeatAuthority) {
+        auto a=std::make_unique<Source>(40), b=std::make_unique<Source>(41);
+        for(auto* s:{a.get(),b.get()}) {
+            auto& o=s->preview.current;
+            o.sharedPicture.required=true;
+            o.sharedPicture.identity=o.identity;
+            o.sharedPicture.bounds={0,45,640,315,640,360};
+            o.sharedNativeGeometry=o.sharedProbeAttempted=o.sharedProbeDetected=true;
+            o.barAuthority=false;
+            o.glyphLocalBottom=true;
+            o.glyphLocalVerifiedBounds=o.text.bounds;
+            o.glyphSupportIdentity=o.identity;
+            o.glyphSupportTop=o.pictureTop;o.glyphSupportBottom=o.pictureBottom;
+            o.glyphSupportPolicy=o.policyGeneration;o.glyphSupportContinuity=o.continuityGeneration;
+            s->complete=false;
+            Assert::IsTrue(s->Build().status==Status::Unknown);
+            const auto fit=MeasureCurrentCaptionForPresentation(o,s->accepted,o.identity,false,640,360);
+            Assert::IsTrue(fit.left==fit.right);
+        }
+        auto film=[](const Source& s) {
+            return TemporalCueEvidence::Build<Evidence>(s.preview,s.accepted,s.placement,
+                s.context,false,true,false,true);
+        };
+        auto& o=b->preview.current;
+        const auto first=film(*a);
+        Assert::IsTrue(first.status==Status::Present);
+        Assert::IsTrue(TemporalRenderer::CompareCueMixEvidence(first,film(*b))==Relation::Compatible);
+        ++o.text.lineSignatures[0][45];
+        Assert::IsTrue(TemporalRenderer::CompareCueMixEvidence(first,film(*b))==Relation::Changed);
+        ++o.glyphSupportIdentity.acceptedSequence;
+        Assert::IsTrue(film(*b).status==Status::Unknown);
+        o.glyphSupportIdentity=o.identity;
+        ++o.glyphSupportContinuity;
+        Assert::IsTrue(film(*b).status==Status::Unknown);
+        o.glyphSupportContinuity=o.continuityGeneration;
+        o.pendingRefresh=true;Assert::IsTrue(film(*b).status==Status::Unknown);o.pendingRefresh=false;
+        o.text.held=true;Assert::IsTrue(film(*b).status==Status::Unknown);o.text.held=false;
+        b->accepted.held=true;Assert::IsTrue(film(*b).status==Status::Unknown);b->accepted.held=false;
+        b->placement.pendingGlyphsOnly=true;
+        Assert::IsTrue(film(*b).status==Status::Unknown);b->placement.pendingGlyphsOnly=false;
+        o.sharedProbeWorkLimit=true;
+        Assert::IsTrue(film(*b).status==Status::Unknown);o.sharedProbeWorkLimit=false;
+        ++o.pictureBottom;
+        Assert::IsTrue(film(*b).status==Status::Unknown);
+    }
+
+    TEST_METHOD(DarkSharedPlanesAllowOnlyBoundedCurrentRasterMixing) {
+        constexpr int w=640,h=360;
+        std::vector<uint16_t> image(w*h*2,512<<6);
+        std::fill_n(image.begin(),w*h,uint16_t(64<<6));
+        AnalysisLumaSource pixels{reinterpret_cast<const uint8_t*>(image.data()),image.size()*2,
+            w,h,w*2,w*2,AnalysisLumaFormat::P210,VideoFrameEncoding::V210,ColorSpace::BT_2020,3};
+        auto worker=std::make_unique<SubtitleMeasurementSampler>();
+        auto s=std::make_unique<Source>();
+        s->ConfirmAbsent();s->placement={};s->absent=false;s->complete=false;
+        auto& ctx=s->context;
+        auto sample=[&](bool inspection) {
+            ++ctx.identity.acceptedSequence;++ctx.identity.sourceFrameNumber;ctx.identity.captureTimestamp+=41708;
+            SubtitleBoxObservation k;
+            k.identity=ctx.identity;k.width=w;k.height=h;k.measureNativeMix=true;
+            k.policyGeneration=ctx.policyGeneration;k.continuityGeneration=ctx.continuityGeneration;
+            k.sharedPicture.required=true;k.sharedPicture.identity=k.identity;
+            if(!inspection)k.sharedPicture.bounds={0,45,w,315,w,h};
+            else {
+                auto& hint=k.sharedPicture.inspectionCandidate;
+                hint.valid=true;hint.nativeGeometryRevision=1;hint.originIdentity=k.identity;
+                hint.policyGeneration=k.policyGeneration;hint.continuityGeneration=k.continuityGeneration;
+                hint.bounds={0,45,w,315,w,h};
+            }
+            const auto frame=worker->MeasureForPresentation(pixels,k,{},24,{},false,[](const auto&){});
+            SubtitleBoxLookahead::ResolveInto(s->preview,&frame,1,k.policyGeneration,k.continuityGeneration);
+            Assert::IsFalse(ConfirmedSubtitleAbsentForPresentation(frame,s->accepted,k.identity));
+        };
+        auto mix=[&] {
+            return TemporalCueEvidence::Build<Evidence>(s->preview,s->accepted,s->placement,ctx,
+                false,false,false,true);
+        };
+        sample(false);
+        auto& o=s->preview.current;
+        Assert::IsTrue(o.nativeMix.scan==SubtitleNativeMix::Scan::Complete);
+        Assert::IsTrue(mix().status==Status::MixClear);
+        Assert::IsTrue(s->Build().status==Status::Unknown);
+        ++o.nativeMix.identity.captureTimestamp;
+        Assert::IsTrue(mix().status==Status::Unknown);
+        sample(true);
+        Assert::IsTrue(mix().status==Status::MixClear);
+        o.sharedPicture.inspectionCandidate.discardedBottomOnly=true;
+        Assert::IsTrue(mix().status==Status::Unknown);
+        o.sharedPicture.inspectionCandidate.discardedBottomOnly=false;
+        o.text.topSearchComplete=false;Assert::IsTrue(mix().status==Status::Unknown);
+        o.text.topSearchComplete=true;o.sharedProbeDetected=true;
+        Assert::IsTrue(mix().status==Status::Unknown);
+        o.sharedProbeDetected=false;o.nativeMix.scan=SubtitleNativeMix::Scan::WorkLimit;
+        Assert::IsTrue(mix().status==Status::Unknown);
+        for(int y=174;y<192;++y)std::fill_n(image.begin()+y*w+300,12,uint16_t(520<<6));
+        sample(false);
+        Assert::IsTrue(mix().status==Status::NativeText);
+    }
+
     TEST_METHOD(FullHeightWorkerProtectsNativeTextWithoutGrantingAbsence) {
         constexpr int width=3840,height=2160;
         std::vector<uint16_t> image(size_t(width)*height*2,512<<6);
@@ -243,6 +342,55 @@ public:
         Assert::IsTrue(scan(640,0,false).status==Status::Unknown);
         pixels.generation=999;
         Assert::IsTrue(scan(700,0).status==Status::Unknown);
+    }
+
+    TEST_METHOD(UhdReconstructionSeparatesDenseTextureFromLateTextAndIncompleteScans) {
+        using Scan=SubtitleNativeMix::Scan;
+        constexpr int w=3840,h=2160;
+        auto worker=std::make_unique<SubtitleMeasurementSampler>();
+        auto input=std::make_unique<Source>();
+        std::vector<uint16_t> image(size_t(w)*h*2,512<<6);
+        AnalysisLumaSource pixels{reinterpret_cast<const uint8_t*>(image.data()),image.size()*2,
+            w,h,w*2,w*2,AnalysisLumaFormat::P210,VideoFrameEncoding::V210,ColorSpace::BT_2020,3};
+        input->composed=false;input->complete=false;input->placement={};input->accepted={};
+        auto& context=input->context;
+        auto scan=[&](int phase,bool text,bool overload) {
+            // 16,200 low-contrast crossings at 4K. None is ink. A single
+            // caption near the last row must still be seen after all of them.
+            for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
+                const int v=overload?(((x/4)%3)*200+80):(((x+phase+y/8)%64)<32 ? 255 : 321);
+                image[size_t(y)*w+x]=uint16_t(v<<6);
+            }
+            if (text) for(int y=h-48;y<h-24;++y) {
+                std::fill_n(image.begin()+y*w+1472,128,uint16_t(112<<6));
+                std::fill_n(image.begin()+y*w+1500,48,uint16_t(500<<6));
+            }
+            ++context.identity.acceptedSequence;++context.identity.sourceFrameNumber;
+            context.identity.captureTimestamp+=16683;
+            SubtitleBoxObservation key;
+            key.width=w;key.height=h;key.identity=context.identity;key.analysisStride=1;
+            key.policyGeneration=context.policyGeneration;key.continuityGeneration=context.continuityGeneration;
+            key.sharedPicture.required=true;key.sharedPicture.identity=key.identity;key.measureNativeMix=true;
+            const auto frame=worker->MeasureForPresentation(pixels,key,{},59.94,{},false,[](const auto&){});
+            SubtitleBoxLookahead::ResolveInto(input->preview,&frame,1,key.policyGeneration,key.continuityGeneration);
+            Assert::IsFalse(ConfirmedSubtitleAbsentForPresentation(frame,input->accepted,key.identity));
+            Assert::IsFalse(frame.barAuthority);
+            return input->Build();
+        };
+        const auto a=scan(0,false,false),b=scan(5,false,false);
+        Assert::IsTrue(a.status==Status::MixClear && b.status==Status::MixClear);
+        Assert::IsTrue(TemporalRenderer::CompareCueMixEvidence(a,b)==Relation::Compatible);
+        auto& native=input->preview.current.nativeMix;
+        Assert::IsTrue(native.scan==Scan::Complete);
+        native.scan=Scan::WorkLimit;
+        Assert::IsTrue(input->Build().status==Status::Unknown);
+        const auto caption=scan(10,true,false);
+        Assert::IsTrue(caption.status==Status::NativeText);
+        Assert::IsTrue(TemporalRenderer::CompareCueMixEvidence(b,caption)==Relation::Changed);
+        Assert::IsTrue(scan(15,false,false).status==Status::MixClear);
+        Assert::IsTrue(scan(20,false,true).status==Status::Unknown);
+        Assert::IsTrue(native.scan==Scan::WorkLimit && !native.policy && !native.identity.acceptedSequence);
+        Assert::IsTrue(scan(25,false,false).status==Status::MixClear);
     }
 
     TEST_METHOD(AbsenceRequiresExactCompletedEmptyScanAndUncomposedPixels) {

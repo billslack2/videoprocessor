@@ -61,11 +61,14 @@ public:
     {
         if (!current || !label) return;
         const QString display = current->data(Qt::UserRole + 1).toString();
+        const bool editing = label->property("editingProfile").toBool();
+        const QString name = editing ?
+            QStringLiteral("Editing profile \u201c%1\u201d").arg(display) : display;
         const QString title = !available ?
-            QStringLiteral("%1 (Live status unavailable)").arg(display) :
+            (editing ? name : QStringLiteral("%1 (Live status unavailable)").arg(name)) :
             current->data(ActiveProfileRole).toBool() ?
-                QStringLiteral("%1 (Active)").arg(display) :
-                QStringLiteral("%1 (Not active)").arg(display);
+                QStringLiteral("%1 (Active)").arg(name) :
+                QStringLiteral("%1 (Not active)").arg(name);
         if (label->text() != title) label->setText(title);
     }
 

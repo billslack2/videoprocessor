@@ -41,7 +41,7 @@ function Get-VpPackageRuntimeRequirement {
     # PE headers additionally prevent silently accepting a newer linker family.
     foreach ($entry in $CopyPlan) {
         if ($entry.RelativeDestination -eq 'prerequisites\vc_redist.x64.exe' -or
-            [IO.Path]::GetExtension($entry.Source) -notin @('.exe', '.dll')) { continue }
+            [IO.Path]::GetExtension($entry.Source) -notin @('.exe', '.dll', '.pyd')) { continue }
         $linker = Get-VpPeLinkerVersion $entry.Source
         if ($linker.Major -ge 14 -and $linker -gt $minimum) { $minimum = $linker }
     }
@@ -54,5 +54,73 @@ function Get-VpPackageRuntimeRequirement {
         installerSha256 = (Get-FileHash -LiteralPath $InstallerPath -Algorithm SHA256).Hash
         runtimeFiles = $Policy.runtimeFiles
         buildArtifacts = $buildRecords
+    }
+}
+
+# FilmFI's deployable files come from three places: the recorded Release
+# provider, two repository files and the pinned upstream redistributables.
+# Engine plans and their caches belong to the first machine that runs VP.
+function Get-VpFilmFiHashes {
+    param($Manifest, [string]$BuildRoot)
+    $provider = 'filmfi/VpFilmFi.dll'
+    $files = @($Manifest.files | Where-Object { $_.destination -like 'filmfi/*' })
+    if ($files.Count -ne 18 -or $Manifest.vcRuntime.buildArtifacts -cnotcontains $provider) {
+        throw 'The FilmFI release requires 18 files and the provider build record.'
+    }
+    $hashes = @{}
+    foreach ($entry in $files) {
+        $path = $entry.destination
+        if ($entry.sourceRoot -ne 'build' -or $entry.source -cne $path -or $hashes.ContainsKey($path) -or
+            $path -match '\\|:|(^|/)\.\.?(/|$)|/engines(/|$)|\.(engine|cache)$') {
+            throw "Invalid FilmFI release path: $path"
+        }
+        $file = Join-Path $BuildRoot $path
+        if ($path -eq $provider) {
+            $record = Get-Content -LiteralPath ($file + '.runtime.json') -Raw | ConvertFrom-Json
+            if ($record.architecture -ne 'x64' -or $record.configuration -ne 'Release') {
+                throw 'The FilmFI provider requires an x64 Release build.'
+            }
+            $hash = $record.sha256
+        } elseif ($path -in 'filmfi/README.txt', 'filmfi/python/vp_filmfi_engine.py') {
+            $hash = (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot ('filmfi/' + [IO.Path]::GetFileName($path)))).Hash
+        } else {
+            $hash = $entry.sha256
+        }
+        if ($hash -notmatch '^[a-f0-9]{64}$' -or (Get-FileHash -LiteralPath $file).Hash -ne $hash) {
+            throw "FilmFI release hash mismatch: $path"
+        }
+        $hashes[$path] = $hash
+    }
+    if (!$hashes.ContainsKey($provider)) { throw 'The FilmFI provider is missing.' }
+    return $hashes
+}
+
+function Assert-VpFilmFiPaths {
+    param([string[]]$Paths, [hashtable]$Hashes)
+    $seen = @{}
+    foreach ($path in $Paths) {
+        $key = $path.Replace('\','/')
+        if ($key -match '(^|/)engines(/|$)|\.(engine|cache)$|(^|/)VideoProcessorShaderCache\.bin$') {
+            throw "Machine-specific cache in package: $path"
+        }
+        if ($key -notlike 'filmfi/*') { continue }
+        if ($key.EndsWith('/') -and $key -in 'filmfi/','filmfi/models/','filmfi/licenses/','filmfi/python/') { continue }
+        if (!$Hashes.ContainsKey($key) -or $seen.ContainsKey($key)) {
+            throw "Unexpected or duplicate FilmFI file: $path"
+        }
+        $seen[$key] = $true
+    }
+    foreach ($path in $Hashes.Keys) {
+        if (!$seen.ContainsKey($path)) { throw "Missing FilmFI file: $path" }
+    }
+}
+
+function Assert-VpFilmFiOwnership {
+    param($Entries, [hashtable]$Hashes)
+    Assert-VpFilmFiPaths -Paths $Entries.path -Hashes $Hashes
+    foreach ($entry in $Entries | Where-Object { $_.path -match '^filmfi[\\/]' }) {
+        if ($entry.policy -ne 'managed' -or !$Hashes.ContainsKey($entry.path) -or $entry.sha256 -ne $Hashes[$entry.path]) {
+            throw "FilmFI install manifest mismatch: $($entry.path)"
+        }
     }
 }

@@ -69,6 +69,10 @@ $bytes[$offset + 26] = 99
 [IO.File]::WriteAllBytes($vendor, $bytes)
 $newerPlan = $copyPlan + [pscustomobject]@{ Source = $vendor; RelativeDestination = 'config\vendor.dll' }
 Assert-Throws { Get-VpPackageRuntimeRequirement $newerPlan $policy $VcRedistPath } 'older than' 'newer third-party linker family is included'
+$extension = Join-Path $fixtureRoot 'vendor.pyd'
+Copy-Item -LiteralPath $vendor -Destination $extension
+$extensionPlan = $copyPlan + [pscustomobject]@{ Source = $extension; RelativeDestination = 'filmfi\python\vendor.pyd' }
+Assert-Throws { Get-VpPackageRuntimeRequirement $extensionPlan $policy $VcRedistPath } 'older than' 'Python native extensions enforce the VC runtime floor'
 $bytes[$offset + 4] = 0x4c
 $bytes[$offset + 5] = 0x01
 [IO.File]::WriteAllBytes($vendor, $bytes)

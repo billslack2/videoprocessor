@@ -490,7 +490,8 @@ public:
         }
         if(key.measureNativeMix && key.width==source.width && key.height==source.height &&
             SameAnalysisFrameIdentity(key.identity,result.identity))
-            result.nativeMix=SubtitleNativeMix::Measure(source,result);
+            result.nativeMix=SubtitleNativeMix::Measure(source,result,
+                SubtitleBoxLookahead::NeedsRetainedPlaneMixScan(result));
         m_barMissTrace.Observe(source,result);
         AttachCanonicalSubtitleContinuityInk(result,source);
         result.analysisMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();

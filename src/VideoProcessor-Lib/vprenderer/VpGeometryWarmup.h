@@ -58,13 +58,53 @@ using Clock=std::chrono::steady_clock;
 inline double Ms(Clock::time_point start) {
     return std::chrono::duration<double,std::milli>(Clock::now()-start).count();
 }
+inline bool SupportsHdrTransitions(const pl_frame& src,const pl_frame& dst,const pl_render_params& params)
+{
+    return src.color.transfer==PL_COLOR_TRC_PQ && src.color.primaries==PL_COLOR_PRIM_BT_2020 &&
+        params.peak_detect_params && !pl_color_transfer_is_hdr(dst.color.transfer) &&
+        dst.color.hdr.max_luma>0.f;
+}
+
+// Black alone resets peak inference and a uniform dim frame can still
+// hit the histogram floor. Supply a below-target scene peak, keeping
+// scene_avg unset so the synthetic render still exercises peak detection.
+inline void SetDimScene(pl_frame& src,const pl_frame& dst)
+{
+    auto& hdr=src.color.hdr;
+    const auto target=dst.color.hdr.max_luma;
+    const float peak=target>0.f ? (std::min)(10.f,target*.5f) : 10.f;
+    hdr.min_luma=dst.color.hdr.min_luma;
+    hdr.scene_avg=0;
+    for(float& channel:hdr.scene_max)channel=peak;
+    hdr.max_pq_y=pl_hdr_rescale(PL_HDR_NITS,PL_HDR_PQ,peak);
+    hdr.avg_pq_y=pl_hdr_rescale(PL_HDR_NITS,PL_HDR_PQ,peak*.1f);
+}
+
 template<class Report>
 bool Run(pl_gpu gpu,pl_log log,pl_cache cache,const Plan& plan,
     int w,int h,int ow,int oh,bool is420,const char* format,
     pl_frame src,pl_frame dst,pl_render_params params,Report report,
-    const pl_filter_config* mixer=nullptr,double duration=0.,double aspect=0.,bool diagnostic=false,int variant=0)
+    const pl_filter_config* mixer=nullptr,double duration=0.,double aspect=0.,bool diagnostic=false,int variant=0,
+    bool (*filmFi)(pl_gpu,pl_renderer,const pl_frame&,const pl_frame&,pl_render_params&)=nullptr,
+    bool warmHdrTransitions=false)
 {
     if(!gpu || !cache || !plan.count || !format || !params.dynamic_constants) return false;
+    // A private FilmFI worker exercises the FP16 route only. Keep the
+    // input encoding, calibration and output contract from initialization.
+    // The mastering volume can change without a new HDMI mode or crop.
+    const auto initialHdr=src.color.hdr;
+    const bool privateFilm=filmFi && variant!=0;
+    if(privateFilm && variant!=1) {
+        const bool container=variant==3;
+        const bool low=variant==4;
+        auto& hdr=src.color.hdr;
+        hdr={};
+        hdr.prim=*pl_raw_primaries_get(container ? PL_COLOR_PRIM_BT_2020 : PL_COLOR_PRIM_DISPLAY_P3);
+        hdr.min_luma=low ? .05f : .005f;
+        hdr.max_luma=low ? 250.f : 4000.f;
+        hdr.max_cll=low ? 250.f : 1000.f;
+        hdr.max_fall=low ? 100.f : 400.f;
+    }
     Resources resources{gpu};
     resources.rr=pl_renderer_create(log,gpu);
     if(!resources.rr) return false;
@@ -78,6 +118,7 @@ bool Run(pl_gpu gpu,pl_log log,pl_cache cache,const Plan& plan,
             !(t.format->caps & PL_FMT_CAP_BLITTABLE) ||
             (i!=2 && !(t.format->caps & PL_FMT_CAP_SAMPLEABLE))) return false;
         t.sampleable=i!=2; t.renderable=true; t.blit_dst=true;
+        t.blit_src=filmFi && i!=2;
         resources.tex[i]=pl_tex_create(gpu,&t);
         if(!resources.tex[i]) return false;
         const float neutral[]={0.5f,0.5f,0.5f,1};
@@ -90,17 +131,82 @@ bool Run(pl_gpu gpu,pl_log log,pl_cache cache,const Plan& plan,
     const double allocationMs=Ms(start);
     params.info_callback=nullptr; params.info_priv=nullptr;
     params.hooks=nullptr; params.num_hooks=0;
-    // Independent synthetic histories for the optional startup workers.
-    // The ordinary geometry pass has already run on the startup device.
-    for(unsigned i=variant>1 ? plan.count-1 : 0;i<plan.count;++i) {
-        const auto& shape=plan.shapes[i];
+    const auto drawProgram=[&](const Shape& shape,const char* name,bool fp16,double allocation=0.) {
         src.crop=shape.source; dst.crop=shape.target;
         const int before=pl_cache_objects(cache);
         const auto begin=Clock::now();
-        const bool ok=pl_render_image(resources.rr,&src,&dst,&params);
-        report(shape.name,ok,Ms(begin),pl_cache_objects(cache)-before,i?0.0:allocationMs);
-        if(!ok) return false;
+        const bool ok=fp16 ? filmFi(gpu,resources.rr,src,dst,params)
+                           : pl_render_image(resources.rr,&src,&dst,&params);
+        report(name,ok,Ms(begin),pl_cache_objects(cache)-before,allocation);
+        return ok;
+    };
+    // Independent synthetic histories for the optional startup workers.
+    // The ordinary geometry pass has already run on the startup device.
+    for(unsigned i=variant>1 ? plan.count-1 : 0;!privateFilm && i<plan.count;++i) {
+        const auto& shape=plan.shapes[i];
+        if(!drawProgram(shape,shape.name,false,i ? 0. : allocationMs)) return false;
     }
+    if (filmFi) {
+        // FilmFI first maps into FP16 and dithers separately.
+        if(!drawProgram(plan.shapes[0],"filmfi_fit",true))return false;
+        if(plan.count>1 && !drawProgram(plan.shapes[1],"filmfi_cropped",true))return false;
+        if(src.color.transfer==PL_COLOR_TRC_PQ && params.peak_detect_params) {
+            const float black[4]={64.f/1024.f,0.f,0.f,1.f};
+            pl_tex_clear(gpu,resources.tex[0],black);
+            if(!drawProgram(plan.shapes[0],"filmfi_dark",true))return false;
+            if(privateFilm || warmHdrTransitions) {
+                SetDimScene(src,dst);
+                const float dim[4]={.25f,0.f,0.f,1.f};
+                pl_tex_clear(gpu,resources.tex[0],dim);
+                if(!drawProgram(plan.shapes[0],"filmfi_dim_fit",true) ||
+                    (plan.count>1 && !drawProgram(plan.shapes[1],"filmfi_dim_cropped",true)))return false;
+            }
+        }
+    }
+    // PQ can switch between untagged, container-mastered and P3-mastered
+    // pictures without a mode change. The peak pass and final pass both
+    // specialize for this. Exercise the two scaling paths on the actual
+    // output route, with private frames and no input or display history.
+    if (warmHdrTransitions && !variant && !mixer && plan.count>=2 &&
+        SupportsHdrTransitions(src,dst,params)) {
+        const auto exercise=[&](const pl_hdr_metadata& metadata,bool dim,
+                const char* fit,const char* crop,const char* direct) {
+            // Startup has already covered its own bright signal, plus the
+            // FilmFI dim pair. Different mastering data may still select a
+            // different graph even with an unchanged crop and container.
+            const bool same=pl_hdr_metadata_equal(&metadata,&initialHdr);
+            if (same && !dim) return true;
+            src.color.hdr=metadata;
+            if (dim) SetDimScene(src,dst);
+            const float level[]={dim ? .18f : .65f,0.f,0.f,1.f};
+            pl_tex_clear(gpu,resources.tex[0],level);
+            if (filmFi && !same && (!drawProgram(plan.shapes[0],fit,true) ||
+                !drawProgram(plan.shapes[1],crop,true))) return false;
+            // Also cover a return to direct output. Fit and near-unity
+            // exercise both fade paths. Bright adds planar scaler choices.
+            const unsigned count=dim ? 2u : plan.count;
+            for (unsigned i=0;i<count;++i)
+                if (!drawProgram(plan.shapes[i],filmFi || i>1 ? direct : i ? crop : fit,false))
+                    return false;
+            return true;
+        };
+        pl_hdr_metadata untagged{},container{};
+        container.prim=*pl_raw_primaries_get(PL_COLOR_PRIM_BT_2020);
+        container.max_luma=4000.f;
+        container.min_luma=.005f;
+        container.max_cll=1000.f;
+        container.max_fall=400.f;
+        auto p3=container;
+        p3.prim=*pl_raw_primaries_get(PL_COLOR_PRIM_DISPLAY_P3);
+        if (!exercise(untagged,false,"hdr_untagged_fit","hdr_untagged_cropped","direct_untagged") ||
+            !exercise(container,false,"hdr_2020_fit","hdr_2020_cropped","direct_2020") ||
+            !exercise(p3,false,"hdr_p3_fit","hdr_p3_cropped","direct_p3") ||
+            !exercise(p3,true,"fade_p3_fit","fade_p3_cropped","direct_dim_p3") ||
+            !exercise(container,true,"fade_2020_fit","fade_2020_cropped","direct_dim_2020") ||
+            !exercise(untagged,true,"fade_untagged_fit","fade_untagged_cropped","direct_dim_untagged"))
+            return false;
+    }
+    if (filmFi) return true;
     if (mixer && duration>0 && aspect>0 && plan.count>=2) {
         // Use only the startup renderer and neutral surfaces. Unique signatures
         // prevent the mixer reusing a picture processed for a different crop.

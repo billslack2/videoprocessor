@@ -9,6 +9,8 @@
 #include <SubtitleBackingPresentation.h>
 #include <SubtitleEstimatedCleanup.h>
 #include <libplacebo/d3d11.h>
+#include <vprenderer/VpPrecompiledPrograms.h>
+#include <vprenderer/VpSha256.h>
 #include <libplacebo/gpu.h>
 #include <cstdint>
 #include <algorithm>
@@ -2543,6 +2545,40 @@ public:
     }
 };
 namespace {
+// Opt-in package validation. Each fixture still owns its device, hook,
+// renderer and pixels. Only libplacebo program bytes live across devices.
+struct SubtitleProgramTestCache {
+    VpShaderCache::StartupObjects snapshot;
+    pl_cache cache=nullptr;
+    bool enabled=false;
+    void Start() {
+        char flag[2]{};
+        enabled=GetEnvironmentVariableA("VP_TEST_PACKAGED_PROGRAMS",flag,2)==1 && flag[0]=='1';
+        if(!enabled)return;
+        pl_cache_params params{};
+        VpShaderCache::Configure(params);
+        params.priv=&snapshot;
+        params.get=[](void* self,uint64_t key) {
+            return static_cast<VpShaderCache::StartupObjects*>(self)->Lookup(key);
+        };
+        cache=pl_cache_create(&params);
+        Assert::IsTrue(cache!=nullptr);
+        const auto status=VpProgramBundle::Install(cache,snapshot,VpDigest::Sha256Hex);
+        Logger::WriteMessage((std::string("Subtitle program bundle: ")+status).c_str());
+        Assert::IsTrue(std::strcmp(status,"ready")==0,L"Required shader package failed runtime or program validation");
+    }
+    void Stop() {
+        const auto hits=snapshot.ProgramHits();
+        if(cache)pl_cache_destroy(&cache);
+        snapshot.Clear();
+        if(enabled) {
+            Logger::WriteMessage(("Subtitle program hits="+std::to_string(hits)).c_str());
+            Assert::IsTrue(hits>0,L"Expected a shipped program hit during the shader suite");
+        }
+    }
+};
+SubtitleProgramTestCache subtitlePrograms;
+
 struct SubtitleShaderGpuFixture {
     SubtitlePreparationRenderer preparation;
     pl_d3d11 device=nullptr;
@@ -2555,6 +2591,7 @@ struct SubtitleShaderGpuFixture {
         pl_d3d11_params d{};d.allow_software=true;d.force_software=software;
         device=pl_d3d11_create(nullptr,&d);
         Assert::IsTrue(device!=nullptr,L"Subtitle shader D3D11 fixture unavailable");
+        if(subtitlePrograms.cache)pl_gpu_set_cache(device->gpu,subtitlePrograms.cache);
         renderer=pl_renderer_create(nullptr,device->gpu);
         Assert::IsTrue(renderer!=nullptr);
         hook=CreateSubtitleCutPasteHook(device->gpu);
@@ -4361,6 +4398,8 @@ struct SubtitleShaderGpuFixture {
 }
 TEST_CLASS(SubtitleCutPasteShaderTests) {
 public:
+    TEST_CLASS_INITIALIZE(PrepareTestPrograms) { subtitlePrograms.Start(); }
+    TEST_CLASS_CLEANUP(ReleaseTestPrograms) { subtitlePrograms.Stop(); }
     TEST_METHOD(HalfFloatReadbackPreservesSignedAndNonFiniteValues) {
         const auto read=[](uint16_t bits) {
             return SubtitleShaderGpuFixture::FloatChannel(reinterpret_cast<const uint8_t*>(&bits),16);

@@ -80,7 +80,7 @@ inline uint64_t ContextFingerprint(const SourcePreparationContext& context) {
 template<class Evidence>
 Evidence Build(const SubtitleBoxPreview& preview,const SubtitleBoxResult& accepted,
     const SubtitleCutPasteGeometry& placement,const SourcePreparationContext& context,
-    bool absenceConfirmed,bool composed,bool preparationComplete) {
+    bool absenceConfirmed,bool composed,bool preparationComplete,bool filmFiReconstruction=false) {
     using Status=typename Evidence::Status;
     const auto& id=context.identity;
     const auto& current=preview.current;
@@ -95,10 +95,20 @@ Evidence Build(const SubtitleBoxPreview& preview,const SubtitleBoxResult& accept
         current.continuityGeneration!=context.continuityGeneration ||
         !SameAnalysisFrameIdentity(current.identity,id) || !current.analyzed ||
         current.discontinuity || current.cadenceSkipped || current.pendingRefresh ||
-        current.analysisRefresh || current.inspectionCandidateUsed ||
-        current.barTrackingAuthority || current.currentAnchorUsesTrackedEdge)
+        current.analysisRefresh || current.barTrackingAuthority || current.currentAnchorUsesTrackedEdge)
         return {};
 
+    // FilmFi restores the current packet's caption rectangle after the blend.
+    // Require a complete, source-bound glyph proof when physical bar evidence
+    // is too weak to qualify for framing. Do not upgrade the preparation receipt.
+    const bool local=filmFiReconstruction &&
+        context.subtitleMode==static_cast<int>(SubtitlePreviewMode::GeneratedGrayBackground) &&
+        !current.interveningGlyphs && !current.sharedProbeWorkLimit &&
+        !(current.inspectionCandidateUsed && current.sharedPicture.inspectionCandidate.discardedBottomOnly);
+    const bool glyphProof=local && composed && current.sharedProbeDetected &&
+        SubtitleBoxLookahead::HasCurrentSharedGlyphSupport(current);
+    const bool scanPlanes=local && !composed && SubtitleBoxLookahead::NeedsRetainedPlaneMixScan(current);
+    if(current.inspectionCandidateUsed && !glyphProof && !scanPlanes)return {};
     if(!composed) {
         // A full-height scan can finish independently of subtitle preparation.
         // Never promote this result into a successful preparation or absence.
@@ -106,15 +116,16 @@ Evidence Build(const SubtitleBoxPreview& preview,const SubtitleBoxResult& accept
         if(context.subtitleMode==static_cast<int>(SubtitlePreviewMode::GeneratedGrayBackground) &&
             !absenceConfirmed && !accepted.detected && !accepted.held && !accepted.confirmationPending &&
             !accepted.workLimit && !accepted.lineCount && !placement.valid &&
+            native.scan==SubtitleNativeMix::Scan::Complete &&
             native.policy==context.policyGeneration && native.continuity==context.continuityGeneration &&
-            SameAnalysisFrameIdentity(native.identity,id) && SubtitleNativeMix::Eligible(current))
+            SameAnalysisFrameIdentity(native.identity,id) && SubtitleNativeMix::Eligible(current,scanPlanes))
             return {native.strokes?Status::NativeText:Status::MixClear,0,native.strokes,0,
                 Detail::ContextFingerprint(context)};
         if(preparationComplete && absenceConfirmed && ConfirmedSubtitleAbsentForPresentation(current,accepted,id))
             return {Status::ConfirmedAbsent,0,0,0,Detail::ContextFingerprint(context)};
         return {};
     }
-    if(!preparationComplete || absenceConfirmed || !placement.valid || placement.pendingGlyphsOnly ||
+    if((!preparationComplete && !glyphProof) || absenceConfirmed || !placement.valid || placement.pendingGlyphsOnly ||
         !placement.source.Valid() || !placement.destination.Valid() ||
         !std::isfinite(placement.glyphScale) || placement.glyphScale<=0.0f ||
         !std::isfinite(placement.glyphTranslateX) || !std::isfinite(placement.glyphTranslateY) ||

@@ -86,6 +86,8 @@ $copyPlan = foreach ($entry in $manifest.files) {
     }
 }
 
+$filmFiHashes = Get-VpFilmFiHashes -Manifest $manifest -BuildRoot $BuildRoot
+Assert-VpFilmFiPaths -Paths $copyPlan.RelativeDestination -Hashes $filmFiHashes
 $runtimeRequirement = Get-VpPackageRuntimeRequirement -CopyPlan $copyPlan `
     -Policy $manifest.vcRuntime -InstallerPath $VcRedistPath
 $runtimeMetadataPath = 'prerequisites\runtime-requirement.json'
@@ -149,6 +151,25 @@ if ($expected.Contains('CONFIGURATION.html') -or
     -not $expected.Contains('docs\VideoProcessor_NLS_Configuration_Guide.pdf')) {
     throw 'Release operator documentation must contain the configuration HTML and NLS PDF under docs only.'
 }
+$bundleDirectory = 'vprenderer-beta\precompiled\api388-v1'
+foreach ($file in 'Programs.bin','Programs.json') {
+    if (-not $expected.Contains("$bundleDirectory\$file")) { throw "Missing precompiled shader file: $file" }
+}
+$bundleSource = Join-Path $repositoryRoot 'shaders\precompiled\api388-v1'
+$programs = Get-Content -Raw -LiteralPath (Join-Path $bundleSource 'Programs.json') | ConvertFrom-Json
+$compiled = Get-Content -Raw -LiteralPath (Join-Path $repositoryRoot 'src\VideoProcessor-Lib\vprenderer\VpProgramBundleId.h')
+if ($programs.bundle -ne 'api388-v1' -or $programs.core.Count -ne 16 -or
+    $programs.sha256 -ne (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $bundleSource 'Programs.bin')).Hash -or
+    !$compiled.Contains([string]$programs.sha256)) {
+    throw 'Precompiled shader content differs from the pinned renderer identity.'
+}
+foreach ($dll in 'libplacebo-388.dll','libshaderc_shared.dll','libspirv-cross-c-shared.dll') {
+    $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $sourceRoots.libplaceboBeta "bin\$dll")).Hash
+    if ($programs.runtime.$dll -ne $digest -or !$compiled.Contains($digest.ToLowerInvariant())) {
+        throw "Incompatible shader bundle runtime: $dll"
+    }
+}
+
 $shaderDestinations = @($copyPlan | Where-Object {
     $_.RelativeDestination -like 'shaders\*'
 })
@@ -226,5 +247,10 @@ foreach ($relativeDirectory in $expectedDirectories) {
     }
 }
 
+foreach ($path in $filmFiHashes.Keys) {
+    if ((Get-FileHash -LiteralPath (Join-Path $StageRoot $path)).Hash -ne $filmFiHashes[$path]) {
+        throw "FilmFI staging changed: $path"
+    }
+}
 Write-Host "Release staged and verified: $($actual.Count) files"
 Write-Host 'Active configuration was not read or modified; only VideoProcessor.cfg.example was staged.'

@@ -686,6 +686,58 @@ public:
         Assert::IsTrue(p.serial==3 && p.skipped==2);
     }
 
+    TEST_METHOD(IndependentFlipHoldUsesOnlyMatchingVSyncDpcs)
+    {
+        for (int fault=0;fault<8;++fault) {
+            CapturedIncident captured;
+            History history(captured);
+            PassiveDisplayProtocol::VSyncHistory dpcs;
+            auto record=[&](uint64_t at, uint32_t frame, uint64_t scan) {
+                return dpcs.Record(at,11,0,7,frame,scan,false);
+            };
+            auto i=Frame(960000);
+            i.screenSourceId=0; i.source=10; i.hz=60;
+            auto e=Present(i.start,1000000);
+            e.mode=3; e.screenSourceId=0; e.dpc=record(e.screen,80,100);
+            history.Matched(i,e,1000000,{},0,0,{});
+            // Other adapter, target, source and MPO on the same refresh.
+            dpcs.Record(1016667,12,0,7,81,100,false);
+            dpcs.Record(1016667,11,0,8,81,100,false);
+            dpcs.Record(1016667,11,1,7,81,100,false);
+            dpcs.Record(1016667,11,0,UINT32_MAX,81,0,true);
+            if (fault!=1) record(1016667,81,fault==2 ? 200 : 100);
+            if (fault==3) record(1015000,81,100); // reordered
+            i.start+=16667; i.source=11;
+            e=Present(i.start,1033333); e.mode=3; e.screenSourceId=0;
+            e.dpc=record(e.screen,82,300);
+            if (fault==4) e.dpc={}; // old helper or HSync
+            if (fault==5) e.screenSourceId=1;
+            if (fault==6) e.mode=4;
+            history.Matched(i,e,1000000,{},2,fault==7 ? 0 : 10,{});
+            const auto& result=captured.trigger;
+            Assert::IsTrue(result.held==1);
+            Assert::IsTrue(result.interveningDpcs==(fault>=3 ? -1 : fault==1 ? 0 : 1));
+            Assert::IsTrue(result.dpcFrameDelta==(fault>=3 ? -1 : 2));
+            Assert::IsTrue(result.intermediateScan==(fault==0 ? 1u : fault==2 ? 2u : 0u));
+        }
+    }
+
+    TEST_METHOD(VSyncProtocolPreservesOlderMessagesAndRejectsInvalidProvenance)
+    {
+        using namespace PassiveDisplayProtocol;
+        Message e{};
+        const std::string prefix="EVENT5 4 45 0x7b 1192 1700 1 3 0x00 1205 1010 1100 ";
+        Assert::IsTrue(Parse((prefix+"0 2 4 12 1 1500").c_str(),e));
+        Assert::IsTrue(e.screenSourceId==0 && e.dpc.stream==2 && e.dpc.ordinal==4 &&
+            e.dpc.frame==12 && e.dpc.priorScan==1 && e.dpc.prior==1500);
+        Assert::IsTrue(Parse((prefix+"4294967295 0 0 0 0 0").c_str(),e));
+        for (const auto* bad : {"0 2 4 12 1","0 2 4 12 1 1700","0 0 4 12 1 1500",
+            "0 2 4 12 3 1500","4294967295 2 4 12 1 1500","0 2 0 12 1 1500"})
+            Assert::IsFalse(Parse((prefix+bad).c_str(),e));
+        Assert::IsTrue(Parse("EVENT4 4 45 0x7b 1192 1700 1 3 0x00 1205 1010 1100 0",e));
+        Assert::IsTrue(!e.dpc.stream && e.screenSourceId==0);
+    }
+
     TEST_METHOD(ScreenClockProtocolDistinguishesZeroFromUnavailable)
     {
         using namespace PassiveDisplayProtocol;
@@ -1189,8 +1241,14 @@ public:
                 Assert::IsTrue(s.frameHistoryText.IsEmpty() && saved.present==900);
                 const auto rows=StatsOverlayWindow::BuildStatsRows(s);
                 const auto text=Find(rows,L"Frame (5s):").value;
-                Assert::IsTrue(text.find(L"avg 6.04 ms")!=std::wstring::npos &&
-                    text.find(L"max 11.00 ms (26%)")!=std::wstring::npos);
+                // The raw window above still includes both milliseconds
+                // of packet latency. The OSD and its saved history report
+                // only the per-source submission using the film budget.
+                Assert::IsTrue(h.hasSubmission);
+                Assert::AreEqual(4.+5./120,saved.average,.00001);
+                Assert::AreEqual(9.,saved.peak,.00001);
+                Assert::IsTrue(text.find(L"avg 4.04 ms")!=std::wstring::npos &&
+                    text.find(L"max 9.00 ms (22%)")!=std::wstring::npos);
             }
         }
     }
@@ -1382,6 +1440,47 @@ public:
         Assert::IsTrue(s.CadenceText().Find(L"Measuring")>0);
     }
 
+    TEST_METHOD(FilmFiCadenceReportsOnlyAnActiveFilmFiSchedule)
+    {
+        auto s=Example(true);
+        s.hasPlaybackCounters=true;
+        s.refreshRate=24;
+        s.displayRefreshRate=48;
+        s.cadenceIntervalEstimate=L"Repeat every <1s";
+        s.headroom.smoothMotion=true;
+        Assert::IsTrue(s.CadenceText()==L"Smooth Motion"); // Older renderer.
+        s.filmFiActive=true;
+        for (double hz : {48.0,59.94,60.0}) {
+            s.displayRefreshRate=hz;
+            const auto rows=StatsOverlayWindow::BuildStatsRows(s);
+            Assert::IsTrue(Find(rows,L"Cadence:").value==L"FilmFI");
+            for (const auto& row:rows) Assert::IsFalse(row.label==L"Frame interval:");
+        }
+        s.headroom.smoothMotion=false;
+        s.displayRefreshRate=24;
+        Assert::IsTrue(s.CadenceText()==L"1:1");
+    }
+
+    TEST_METHOD(FilmFiSportsLabelRequiresAnActiveScheduleOnSportsInput)
+    {
+        auto s=Example(true);
+        s.hasPlaybackCounters=true;
+        s.cadenceIntervalEstimate=L"Measuring";
+        for (double input : {60000./1001.,60.}) {
+            s.refreshRate=input;
+            s.displayRefreshRate=input;
+            s.headroom.smoothMotion=true;
+            s.filmFiActive=false;
+            Assert::IsTrue(s.CadenceText()==L"Smooth Motion");
+            s.filmFiActive=true;
+            const auto rows=StatsOverlayWindow::BuildStatsRows(s);
+            Assert::IsTrue(Find(rows,L"Cadence:").value==L"FilmFI Sports");
+            Assert::IsTrue(Find(rows,L"Frame interval:").value==L"Measuring");
+            s.headroom.smoothMotion=false;
+            Assert::IsTrue(s.CadenceText()==L"1:1");
+        }
+    }
+
     TEST_METHOD(CadenceManualResetIsRelativeAndNewSessionClearsTheBaseline)
     {
         OsdOutputBaseline baseline;
@@ -1513,6 +1612,46 @@ public:
         Assert::IsTrue(!saved.present && s.frameHistoryText.IsEmpty());
     }
 
+    TEST_METHOD(FrameHistoryKeepsSubmissionTimesWhenPacketCompletionTrailsTheNextDraw)
+    {
+        auto s=Example(true);
+        Graphics g;
+        const auto frame=[&] {
+            const auto rows=StatsOverlayLayout::Arrange(g.dc,StatsOverlayWindow::BuildStatsRows(s));
+            return Find(rows,L"Frame (5s):").value;
+        };
+        StatsData::FrameHistory saved;
+        s.displayCounters.fresh=true;
+        s.displayCounters.cutoff=10;
+        s.displayCounters.lastPresent=600;
+        auto& h=s.headroom;
+        h.frameSamples=120;
+        h.average={55.70,133.55,-13.99};
+        h.peak={56.28,134.94,-14.57};
+        h.hasSubmission=true;
+        h.submitAverage={2.87,6.88,38.84};
+        h.submitPeak={3.34,8.01,38.37};
+        h.packetLagAverageMs=52.83;
+        s.UpdateFrameHistory(saved,1000,23.976);
+        Assert::IsTrue(frame()==L"avg 2.87 ms (7%)   max 3.34 ms (8%)");
+        VerifyNative(s);
+
+        s.displayCounters.fresh=false;
+        s.UpdateFrameHistory(saved,3000,23.976);
+        Assert::IsTrue(frame()==L"2 s ago   avg 2.87 ms   max 3.34 ms");
+        s.displayCounters.fresh=true;
+        h.frameSamples=4;
+        h.submitAverage={2.15,5.15,39.56};
+        s.UpdateFrameHistory(saved,17000,23.976);
+        Assert::IsTrue(frame()==L"Partial   avg 2.15 ms   max 3.34 ms");
+        Assert::IsTrue(h.average.usedMs==55.70 && h.peak.usedMs==56.28 && h.packetLagAverageMs==52.83);
+
+        // Older observers lack a separate submission measurement.
+        h.hasSubmission=false;
+        s.UpdateFrameHistory(saved,18000,23.976);
+        Assert::IsTrue(frame()==L"Partial   avg 55.70 ms   max 56.28 ms");
+    }
+
     TEST_METHOD(SmoothMotionCostsUseCompleteInputsAndIndividualOutputs)
     {
         auto w=std::make_unique<PassiveDisplayStatistics::HeadroomWindow>();
@@ -1546,6 +1685,14 @@ public:
         Assert::AreEqual(42.0/7,h.average.usedMs,0.00001);
         Assert::AreEqual(18.0,h.peak.usedMs,0.00001);
         Assert::AreEqual(108.0,h.peak.usedPercent,0.00001);
+        auto stats=Example(true);
+        stats.headroom=h;
+        stats.displayCounters.fresh=true;
+        Graphics g;
+        const auto rows=StatsOverlayLayout::Arrange(g.dc,StatsOverlayWindow::BuildStatsRows(stats));
+        Assert::IsTrue(Find(rows,L"Source (5s):").value==L"avg 17.00 ms (41%)   max 20.00 ms (48%)");
+        Assert::IsTrue(Find(rows,L"Output (5s):").value==L"avg 5.00 ms (30%)   max 17.00 ms (102%)");
+        VerifyNative(stats);
         push(14,true,4,0,25);
         Assert::IsTrue(!w->Snapshot().sourceSamples && w->Snapshot().frameSamples==1);
         push(15,true,5,0,25);
@@ -1603,7 +1750,7 @@ public:
         Assert::IsTrue(Find(rows(),L"Frame (5s):").value==L"warming...");
     }
 
-    TEST_METHOD(FrameKeepsFiveSecondCompletionAndMaxWithoutSubmitOrHeadroomRows)
+    TEST_METHOD(FrameUsesSubmissionWhenAvailableAndFallsBackToLegacyCompletion)
     {
         auto s=Example(true);
         Graphics g;
@@ -1632,11 +1779,11 @@ public:
             if (windowed) s.surfaceMode=L"Windowed / LG HDR QHD";
             const auto layout=rows();
             const auto& total=Find(layout,L"Frame (5s):");
-            Assert::IsTrue(total.value==L"avg 42.00 ms (101%)   max 61.00 ms (146%)" && !total.wrap);
+            Assert::IsTrue(total.value==L"avg 4.00 ms (10%)   max 43.71 ms (105%)" && !total.wrap);
             Assert::AreEqual(height,StatsOverlayLayout::Height(layout));
             VerifyNative(s);
         }
-        s.headroom.peak={12345.67,123456.7,-12345.67};
+        s.headroom.submitPeak={12345.67,123456.7,-12345.67};
         Assert::AreEqual(height,StatsOverlayLayout::Height(rows()));
         s.isAlphaRenderer=false;
         for (const auto& r : rows())
@@ -1954,6 +2101,32 @@ public:
             const auto d=meter.LatestDelay();
             Assert::IsTrue(d.stableSince && d.screen-d.stableSince>=24000);
             Assert::IsTrue(d.needsReprime == (lead==2070 || lead>=3500));
+        }
+    }
+
+    TEST_METHOD(FilmExcessPreservesPairedTimesAcrossTheLegacyAgeBoundary)
+    {
+        for (const bool shortQueue : {false,true}) {
+            Meter meter;
+            for (int n=0;n<100;++n) {
+                const int64_t t=1000000+n*41708;
+                auto i=Frame(t);
+                i.hz=24000.0/1001; i.source=n+1; i.settledReserve=4;
+                i.clock={1,t-20,1000000,t-20,t-20};
+                // 4.27 periods after the four-frame reserve. Previously
+                // the direct scanout was classified late but lost both times.
+                i.capture=t-173500; i.callback=t-169500;
+                i.dequeue=i.callback+(shortQueue ? 155000 : 167320);
+                auto e=Present(t,t+175500); e.mode=3;
+                Assert::IsTrue(meter.SubmitIntent(i));
+                meter.ObserveEvent(e); meter.Drain(1000000);
+            }
+            const auto d=meter.LatestDelay();
+            Assert::IsTrue(d.needsReprime && d.reserve==4);
+            Assert::AreEqual(shortQueue ? 0. : 345.,d.callbackToScreenMs,0.001);
+            Assert::AreEqual(shortQueue ? 0. : 167.320,d.callbackToDequeueMs,0.001);
+            Assert::IsTrue(shortQueue ? !d.offTargetSince :
+                d.offTargetSince && d.screen-d.offTargetSince>=3000000);
         }
     }
 

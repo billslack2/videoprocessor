@@ -8679,21 +8679,41 @@ void CVideoProcessorDlg::OnRendererActionEvent(const char* event,
 
 bool CVideoProcessorDlg::CanContinueRefreshHandoff()
 {
-    if (m_wantToTerminate || m_fullscreenMonitorName.IsEmpty()) return false;
-    const HWND preview = m_windowedVideoWindow.GetSafeHwnd();
-    const auto previewMonitor = DisplayWindowGeometry::PreviewMonitor(preview);
+    const bool fixed = m_refreshHandoffReason == RefreshHandoffReason::FixedResync;
+    if (m_wantToTerminate || (!fixed && m_fullscreenMonitorName.IsEmpty())) return false;
     const auto monitors = DisplayMonitorInventory::Enumerate();
     const auto* target = DisplayMonitorInventory::Resolve(monitors, m_fullscreenMonitorName.GetString());
+    const bool sameCapture = m_captureDevice && m_desiredCaptureDevice.IsEqualObject(m_captureDevice) &&
+        m_currentCaptureInputId == m_desiredCaptureInputId;
+    const bool sameRenderer = !m_activeRendererIsDirectShow &&
+        m_activeRendererSelectorIndex == m_rendererCombo.GetCurSel() + 1;
+    const bool leaving = m_wantToTerminate || m_wantToRestartCapture || m_queueLaunchContractTerminalFailure ||
+        m_rendererState == RendererState::RENDERSTATE_FAILED;
+    if (fixed)
+    {
+        // HDMI timing and validity can change during a resync. Keep the same
+        // capture run and fullscreen output. The renderer also checks the
+        // physical display path before accepting the previous owner's mode.
+        if (!sameCapture || !sameRenderer || leaving || m_alphaHostTransitionPending ||
+            m_captureDeviceState != CaptureDeviceState::CAPTUREDEVICESTATE_CAPTURING ||
+            !m_rendererFullscreenCheck.GetCheck() || !m_fullScreenVideoWindow ||
+            m_fullscreenModeChangePending || m_fullscreenRetargetPending ||
+            m_rendererTargetHwnd != m_fullScreenVideoWindow->GetHWND() || !::IsWindow(m_rendererTargetHwnd) ||
+            videoProcessorApp.OwnsDisplayTopology() || !m_refreshOutputMonitor ||
+            m_refreshOutputName.CompareNoCase(m_fullscreenMonitorName) != 0 ||
+            (!m_refreshOutputName.IsEmpty() && (!target || target->handle != m_refreshOutputMonitor)) ||
+            MonitorFromWindow(m_rendererTargetHwnd, MONITOR_DEFAULTTONULL) != m_refreshOutputMonitor)
+            return false;
+        std::lock_guard<std::mutex> sourceLock(m_captureVideoStateNotificationMutex);
+        return m_refreshCaptureEpoch && m_refreshCaptureEpoch == m_captureVideoStateSourceEpoch &&
+            m_captureVideoStateSource == m_captureDevice.p;
+    }
+    const auto previewMonitor = DisplayWindowGeometry::PreviewMonitor(m_windowedVideoWindow.GetSafeHwnd());
     const bool separate = target && previewMonitor &&
         previewMonitor != target->handle && !videoProcessorApp.OwnsDisplayTopology();
-    const bool sameInput = m_captureDevice && m_desiredCaptureDevice.IsEqualObject(m_captureDevice) &&
-        m_currentCaptureInputId == m_desiredCaptureInputId && m_captureDeviceVideoState &&
-        m_captureDeviceVideoState->valid && m_refreshCaptureSequence &&
-        m_refreshCaptureSequence == m_rendererIngressState->LatestCaptureSequence();
-    return IsTemporaryDisplayHandoff(m_alphaHostTransitionPending, separate, sameInput,
-        !m_activeRendererIsDirectShow && m_activeRendererSelectorIndex == m_rendererCombo.GetCurSel() + 1,
-        m_wantToTerminate || m_wantToRestartCapture || m_queueLaunchContractTerminalFailure ||
-        m_rendererState == RendererState::RENDERSTATE_FAILED);
+    const bool sameInput = sameCapture && m_captureDeviceVideoState && m_captureDeviceVideoState->valid &&
+        m_refreshCaptureSequence && m_refreshCaptureSequence == m_rendererIngressState->LatestCaptureSequence();
+    return IsTemporaryDisplayHandoff(m_alphaHostTransitionPending, separate, sameInput, sameRenderer, leaving);
 }
 
 void CVideoProcessorDlg::RestorePendingRefresh()
@@ -10278,12 +10298,27 @@ void CVideoProcessorDlg::DestroyVideoRenderer()
 	if (m_fullscreenRetargetPending)
 		ClearFullscreenRetarget(true);
 #if defined(_WIN64)
-    if (m_alphaHostTransitionPending && !m_refreshHandoff &&
+    // Only a rejected capture change or an expired signal-loss grace enters
+    // the fixed-rate path. Ordinary profile restarts restore the desktop.
+    const bool resync = !m_alphaHostTransitionPending && m_rendererCaptureVideoStateNotificationSequence &&
+        m_captureDeviceVideoState && (!m_captureDeviceVideoState->valid ||
+        m_rendererCaptureVideoStateNotificationSequence != m_appliedCaptureVideoStateNotificationSequence);
+    if ((m_alphaHostTransitionPending || resync) && !m_refreshHandoff &&
         m_rendererState == RendererState::RENDERSTATE_STOPPED)
     {
         m_refreshCaptureSequence = m_rendererCaptureVideoStateNotificationSequence;
+        m_refreshHandoffReason = resync ? RefreshHandoffReason::FixedResync : RefreshHandoffReason::HostChange;
+        if (resync)
+        {
+            m_refreshOutputName = m_fullscreenMonitorName;
+            m_refreshOutputMonitor = MonitorFromWindow(m_rendererTargetHwnd, MONITOR_DEFAULTTONULL);
+            std::lock_guard<std::mutex> sourceLock(m_captureVideoStateNotificationMutex);
+            m_refreshCaptureEpoch = m_captureVideoStateSourceEpoch;
+        }
         auto* vp = dynamic_cast<LibplaceboPluginVideoRenderer*>(m_videoRenderer.get());
-        if (vp && CanContinueRefreshHandoff() && vp->PrepareRefreshHandoff(m_sceneAwareTimingCorrection))
+        if (vp && CanContinueRefreshHandoff() && (resync ?
+            vp->PrepareFixedRefreshHandoff(m_sceneAwareTimingCorrection) :
+            vp->PrepareRefreshHandoff(m_sceneAwareTimingCorrection)))
             m_refreshHandoff = m_videoRenderer;
     }
 #endif
@@ -13053,7 +13088,17 @@ void CVideoProcessorDlg::ApplyUnifiedProfileSnapshot(
 	}
 
 	if (!m_videoRenderer)
+	{
+		// With no signal there may be no successor to recheck a changed
+		// profile. Let UpdateState restore after the retirement worker exits.
+		if (allowRestart && m_refreshHandoff && m_refreshHandoffReason == RefreshHandoffReason::FixedResync &&
+			(!m_captureDeviceVideoState || !m_captureDeviceVideoState->valid))
+		{
+			m_refreshCaptureEpoch = 0;
+			PostMessage(WM_MESSAGE_RENDERER_INTENT_READY, 0, 0);
+		}
 		return;
+	}
 	bool shaderRestartRequired = false;
 	CString activeRule;
 	if (m_hasRequestedShaderProfiles &&
@@ -17777,7 +17822,7 @@ void CVideoProcessorDlg::UpdateStatsOverlay(bool resetCounters)
 		stats.hasPlaybackCounters = libplaceboRenderer && libplaceboRenderer->GetPlaybackCounters(stats);
         if (stats.hasPlaybackCounters)
             libplaceboRenderer->GetDisplayCounters(stats.displayCounters, snapshotBaseline,
-                snapshotBaseline && finishingWarmup, &stats.headroom, &stats.filmCadence);
+                snapshotBaseline && finishingWarmup, &stats.headroom, &stats.filmCadence, &stats.filmFiActive);
         if (observedDisplay && !snapshotBaseline && presentedLiveFrame)
         {
             // A qualified short fit or a full measured-rate window can

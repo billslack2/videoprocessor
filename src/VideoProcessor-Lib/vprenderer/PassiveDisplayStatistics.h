@@ -591,7 +591,11 @@ class Meter
         // same-output observations before advancing an existing reset.
         next.needsReprime = (!normal && !filmReady && (!paired || excess)) || lateFlip;
         next.reserve = i.settledReserve;
-        if ((normal || filmReady || paired || lateFlip) && timed) {
+        // An interruption can put an already classified excess film flip
+        // just beyond the 4.25-period paired window. Preserve its actual
+        // callback times for scene recovery, without admitting it as normal.
+        const bool timedExcess = excess && onTime && delivery>=0 && delivery<=0.25;
+        if ((normal || filmReady || paired || lateFlip || timedExcess) && timed) {
             next.callbackToScreenMs = (next.screen - i.callback) * 1000.0 / frequency;
             next.callbackToDequeueMs = (i.dequeue - i.callback) * 1000.0 / frequency;
         }

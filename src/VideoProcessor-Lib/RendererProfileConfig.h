@@ -690,6 +690,46 @@ namespace RendererProfileConfig
         if (group == "motion") {
             if(key=="smooth_motion")return IsChoice(value,{"off","auto","always"});
             if(key=="frame_mixer")return IsChoice(value,{"oversample","hermite","linear","cubic","mitchell_clamp"});
+            if(key=="filmfi" || key=="filmfi_sports")return IsBoolean(value);
+            if(key=="filmfi_processing") {
+                expected="preset or advanced";
+                return value=="preset" || value=="advanced";
+            }
+            if(key=="filmfi_cadence") {
+                expected="film, 60, 30 or 20";
+                return MotionConfig::ProcessingCadence(value);
+            }
+            if(key=="filmfi_midpoint") {
+                expected="single, subframe or pan";
+                return MotionConfig::MidpointChoice(value);
+            }
+            if(MotionConfig::AdvancedSetting(key)) {
+                expected="preset";
+                for(const auto* choice:MotionConfig::AdvancedChoices[MotionConfig::ControlIndex(key)])
+                    if(choice)expected+=", "+std::string(choice);
+                return MotionConfig::ValidAdvanced(key,value);
+            }
+            if(key=="filmfi_sports_mode")return MotionConfig::SportsMode(value);
+            if(key=="filmfi_sports_fps") {
+                expected="20, 30 or 60";
+                int fps=0;
+                return MotionConfig::ParseFilmFiSportsFps(value,fps);
+            }
+            if(key=="filmfi_strength") {
+                expected="a percentage from 5 to 100 in steps of 5";
+                int strength=0;
+                return MotionConfig::ParseFilmFiStrength(value,strength);
+            }
+            if(key=="filmfi_refresh_rate") {
+                expected="best, prefer_2x, advanced, 59.94, or 60";
+                std::string rate;
+                return MotionConfig::ParseFilmFiRefreshRate(value,rate);
+            }
+            if(MotionConfig::FilmFiModeSetting(key)) {
+                expected="auto or a progressive output mode from 47 to 61 Hz";
+                DisplayOutputMode mode;
+                return MotionConfig::ParseFilmFiMode(value,mode);
+            }
             if(key=="deinterlace")return IsChoice(value,{"auto","off","force"});
             if(key=="deinterlace_algorithm")return IsChoice(value,{"weave","bob","yadif","bwdif"});
             if(key=="field_order")return IsChoice(value,{"auto","top","bottom"});
@@ -1928,6 +1968,10 @@ namespace RendererProfileConfig
 				const std::string variantSection = prefix + variant;
 				const auto* values = config.GetSectionValues(variantSection);
 				Profile profile = base;
+                if(group.name=="motion") {
+                    for(const auto* key:MotionConfig::AdvancedKeys)profile.settings.erase(key);
+                    for(const auto* key:MotionConfig::ProcessingKeys)profile.settings.erase(key);
+                }
 				// Opting out on the first profile must not opt out other queues or displays.
 				if (group.name == "queue") {
 					profile.settings.erase("optimize_startup_delay");

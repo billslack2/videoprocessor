@@ -8,18 +8,21 @@ subtitle ROI copy from the base commit and the following patches in order.
   1. early-peak.patch
   2. split-readback.patch
   3. mix-peak-v1.patch
+  4. dynamic-ortho-taps.patch
 Build directly from the ZIP. Do not apply the patches again.
 
-The last patch is a byte-preserving delta from the previous bundled ZIP.
-Apply it only to a clean extraction of that earlier archive with line
-endings preserved, including CRLF on removed src/tests/d3d11.c lines.
-Previous ZIP SHA256: 5c67e880386aa4aeecaac44c43a5698622e94e14bc7533e311e0af59a1316b07
+Each delta below applies to the preceding archive. Preserve CRLF on
+source lines when applying either patch. Build the current ZIP as is.
+
+Input ZIP for mix-peak-v1.patch SHA256: 5c67e880386aa4aeecaac44c43a5698622e94e14bc7533e311e0af59a1316b07
 mix-peak-v1.patch SHA256: 4b54fbadbb1f727d97442a678094d0b5fdcb7dceab0f8a691b433e82349f0d67
+Input ZIP for dynamic-ortho-taps.patch SHA256: 74b24af1636790843738f47abc04ef094b2cebed30a476d822731708b9a297f9
+dynamic-ortho-taps.patch SHA256: 344af021b25ff6117b85836981f7d7851305ecea7fb113deb55db66aa5692e81
 Runtime pl_version(): v7.388.0
 DLL: libplacebo-388.dll
-DLL SHA256: 9759f7795d95b3374d5d7419d9ba3bc81ab293c9e009cdd239370a591168b161
+DLL SHA256: 582fd35b5934680b0713c98b84b68a4f982f3320251ea59768a7fc6a20bc80ec
 Source archive: libplacebo-7.388.0-vp-source.zip
-Source archive SHA256: 74b24af1636790843738f47abc04ef094b2cebed30a476d822731708b9a297f9
+Source archive SHA256: 123937c3a889437d87988bb0877e5bab17765b7f94e4ad25d177712f2768d691
 Build: MSYS2 mingw64 GCC 16.1.0, Meson 1.11.2, Ninja 1.13.2, x64 Release -O3.
 D3D11, shaderc, lcms2 and libdovi enabled; Vulkan/OpenGL and glslang disabled.
 Dependencies: shaderc 2026.2.1; SPIRV-Cross 0.68.0; lcms2 2.19; libdovi 3.4.0.
@@ -36,11 +39,20 @@ The normal VP build copies bin/libplacebo-388.dll with its dependencies.
 The hash above identifies the supplied DLL. PE link timestamps can change
 the hash on a local rebuild.
 
-All 15 native library suites passed for this DLL. The D3D11 tests cover
-11 additional mix cases on each of an NVIDIA GeForce RTX 3080 and the
-Microsoft Basic Render Driver. They compare synthetic PQ output pixels
-and HDR metadata to an unprepared mix and exercise invalidation, cache
-hits, cancellation and teardown. They do not measure HDMI playback.
+Dynamic orthogonal scaling now passes the sample offset and reciprocal
+table spacing in one uniform. A new tap count still updates the weights
+and loop bound. Static constants retain the original shader expressions.
+The patch changes only src/shaders/sampling.c. It retains all 545 exports,
+their ordinals and the 12 imported DLL names of the mix-peak-v1 build.
+The public headers, import library and packaged dependencies are unchanged.
+
+All 14 non-GPU suites passed for this build. The native D3D11 suite also
+passed with a temporary test driver restricted to the Microsoft Basic
+Render Driver. The separate tools/filmfi/Test-Scaler.ps1 comparison on
+WARP matched 948 output images and all four static cache key sets against
+the preceding DLL (SHA256 9759f7795d95b3374d5d7419d9ba3bc81ab293c9e009cdd239370a591168b161).
+The preceding DLL had also passed on an RTX 3080. Hardware and live HDMI
+qualification of this scaler change remain outstanding.
 
 D3D11 now submits the single-use peak histogram copy at the first successful
 detector dispatch. Scaling and contrast recovery can overlap readback. Mapping
@@ -63,7 +75,7 @@ The renderer serializes calls, keeps source pixels and metadata immutable
 and cancels pending work before releasing resources. A changed signature,
 source, target description or render parameters invalidates the prepared
 pass. A cache hit or unavailable preparation uses the ordinary draw path.
-The DLL retains all 542 previous exports and the same imported DLLs.
+The mix-peak-v1 change retained the 542 earlier exports and imported DLLs.
 No public headers or import libraries changed.
 
 All eight transitive runtime DLLs remain byte-identical to stable.

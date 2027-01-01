@@ -125,6 +125,27 @@ namespace Tests
                 Assert::IsFalse(RestartsPlaybackStatistics(reason));
         }
 
+        TEST_METHOD(NlsSelectionPreservesOnlyAnOtherwiseIdenticalViewport)
+        {
+            const std::map<std::string,std::string> before{
+                {"motion","adaptive"},{"nls","off"},{"subtitles","classic"},{"viewport","scope"}};
+            auto next=before;
+            Assert::IsFalse(IsNlsSelectionOnlyUpdate(before,next));
+            next["nls"]="standard";
+            Assert::IsTrue(IsNlsSelectionOnlyUpdate(before,next));
+            Assert::IsTrue(IsNlsSelectionOnlyUpdate(next,before));
+            for (const auto key:{"motion","subtitles","viewport","zoom"}) {
+                auto mixed=next;
+                mixed[key]="changed";
+                Assert::IsFalse(IsNlsSelectionOnlyUpdate(before,mixed));
+            }
+            next.erase("viewport");
+            next["zoom"]="scope";
+            Assert::IsFalse(IsNlsSelectionOnlyUpdate(before,next));
+            next.erase("nls");
+            Assert::IsFalse(IsNlsSelectionOnlyUpdate(before,next));
+        }
+
         TEST_METHOD(PicturePlacementOnlyUpdateRejectsMixedDetectorAndPendingIntent)
         {
             using S=SubtitleUpdateSettingsFixture; S before,after;

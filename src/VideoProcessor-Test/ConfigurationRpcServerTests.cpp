@@ -5,6 +5,7 @@
 #include "../VideoProcessor-GUI/ConfigurationRpcServer.h"
 #include <ConfigurationRpcClient.h>
 #include <ActiveProfileStatus.h>
+#include <MotionPlaybackStatus.h>
 #include "CppUnitTest.h"
 
 #include <array>
@@ -409,6 +410,67 @@ namespace VideoProcessorTest
                 Assert::IsTrue(std::find(status.profiles.begin(), status.profiles.end(), "vprenderer.cinema") != status.profiles.end());
                 Assert::AreEqual(std::string("vprenderer.cinema"), status.renderer);
             }
+        }
+
+        TEST_METHOD(MotionPlaybackRequiresRecentOutputAndResetsOnProfileAndSignalChanges)
+        {
+            using namespace MotionPlaybackStatus;
+            Tracker tracker;
+            Sample s;
+            MotionConfig::Settings settings;
+            settings.filmFi=true;
+            settings.smoothMotion="auto";
+            auto tick=[&](uint64_t now,bool eligible,bool mix,bool generated,bool missing=false) {
+                tracker.Submit(now,1,settings,24,48,eligible,mix,generated,missing,s);
+                return s.path;
+            };
+            Assert::IsTrue(tick(1,true,true,false)==Path::FilmOriginal);
+            Assert::IsTrue(tick(21,true,true,true)==Path::FilmGenerated);
+            Assert::IsTrue(tick(42,true,true,false)==Path::FilmGenerated);
+            Assert::IsTrue(Describe(s,45).find("24 fps")!=std::string::npos);
+            Assert::IsTrue(tick(1030,true,true,false,true)==Path::ProviderUnavailable);
+            Assert::IsTrue(tick(1060,true,true,false)==Path::ProviderUnavailable);
+            Assert::IsTrue(tick(1070,false,true,false)==Path::SmoothFallback);
+            Assert::IsTrue(tick(1080,false,false,false)==Path::Bypass);
+            settings.filmFi=false;
+            Assert::IsTrue(tick(1090,false,true,false)==Path::Smooth);
+            Assert::IsTrue(Describe(s,1091).find("FilmFI off")==0 &&
+                Describe(s,1091).find("Smooth Motion active")!=std::string::npos);
+            Assert::IsTrue(tick(1100,false,false,false)==Path::Bypass);
+            Assert::IsTrue(Describe(s,1101).find("FilmFI off")==0 &&
+                Describe(s,1101).find("Original frames")!=std::string::npos);
+            settings.smoothMotion="off";
+            Assert::IsTrue(tick(1110,false,false,false)==Path::Off);
+            Assert::IsTrue(Describe(s,1111).find("Smooth Motion off")!=std::string::npos);
+            Assert::IsTrue(Describe(s,4110).empty());
+            settings.filmFi=settings.filmFiSports=true;
+            settings.filmFiSportsFps=60;
+            settings.filmFiSportsMode="native_ultra";
+            tracker.Submit(4120,2,settings,59.94,59.94,true,true,true,false,s);
+            Assert::IsTrue(Describe(s,4130).find("Native 60 Ultra")!=std::string::npos);
+            tracker.Submit(4140,3,settings,60,60,true,true,false,false,s);
+            Assert::IsTrue(s.path==Path::FilmOriginal);
+        }
+
+        TEST_METHOD(MotionPlaybackSnapshotSurvivesLocalAndRemoteReads)
+        {
+            MotionPlaybackStatus::Writer writer;
+            MotionConfig::Settings settings;
+            settings.filmFi=true;
+            writer.Submit(1,settings,23.976,59.94,true,true,true,false);
+            const auto text=MotionPlaybackStatus::Read(GetCurrentProcessId());
+            Assert::IsTrue(text.find("FilmFI active")!=std::string::npos);
+            LiveProfileStatus status,parsed;status.available=true;status.motionPlayback=text;
+            std::vector<uint8_t> bytes;
+            Assert::IsTrue(BuildLiveProfileStatus(status,bytes) && ParseLiveProfileStatus(bytes,parsed));
+            Assert::IsTrue(parsed.motionPlayback==text);
+            bytes.pop_back();
+            Assert::IsFalse(ParseLiveProfileStatus(bytes,parsed));
+            status.motionPlayback.clear();
+            Assert::IsTrue(BuildLiveProfileStatus(status,bytes) && ParseLiveProfileStatus(bytes,parsed));
+            Assert::IsTrue(parsed.motionPlayback.empty());
+            status.motionPlayback.assign(257,'x');
+            Assert::IsFalse(BuildLiveProfileStatus(status,bytes));
         }
 
 		TEST_METHOD(ActiveProfilePollingReadsSnapshotWithoutPostingToOwner)

@@ -2,6 +2,7 @@
 #include "CppUnitTest.h"
 
 #include <blackmagic_decklink/DeckLinkEotfPolicy.h>
+#include <HDRData.h>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -10,6 +11,29 @@ namespace Tests
 	TEST_CLASS(DeckLinkEotfPolicyTests)
 	{
 	public:
+		TEST_METHOD(StaticBlockValidationIsIndependentOfPqTransfer)
+		{
+			HDRData block;
+			block.displayPrimaryRedX = .68; block.displayPrimaryRedY = .32;
+			block.displayPrimaryGreenX = .265; block.displayPrimaryGreenY = .69;
+			block.displayPrimaryBlueX = .15; block.displayPrimaryBlueY = .06;
+			block.whitePointX = .3127; block.whitePointY = .329;
+			block.masteringDisplayMaxLuminance = 250;
+			block.masteringDisplayMinLuminance = .05;
+			block.maxCll = 250; block.maxFall = 100;
+			Assert::IsTrue(block.IsValid());
+			// A failed DeckLink field read is currently represented by zero.
+			block.whitePointY = 0;
+			Assert::IsFalse(block.IsValid());
+			block.whitePointY = .329;
+			block.masteringDisplayMaxLuminance = 0;
+			Assert::IsFalse(block.IsValid());
+			block.masteringDisplayMaxLuminance = 4000;
+			block.maxCll = block.maxFall = block.masteringDisplayMinLuminance = 0;
+			Assert::IsTrue(block.IsValid());
+			Assert::AreEqual<int64_t>(2, BlackMagicDeckLinkEotfPolicy::Observe({}, 2).next.acceptedValue);
+		}
+
 		TEST_METHOD(AcceptsDefinedValuesAndChangesStateOnlyWhenNeeded)
 		{
 			BlackMagicDeckLinkEotfPolicy::State state;

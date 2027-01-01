@@ -6,7 +6,11 @@
 #include <libplacebo/shaders/custom.h>
 #include <objbase.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <condition_variable>
 #include <functional>
 #include <memory>
@@ -15,6 +19,7 @@
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <unordered_set>
 #include <vector>
 
 // Only CPU-owned snapshots cross this boundary. The compiler owns its device,
@@ -96,12 +101,117 @@ public:
         }
     };
 
-    struct Request {
-        Frame source, target;
+    // Owned only by a single background worker. Reuse the D3D device, never
+    // the live GPU, hook bindings, renderer history or request textures.
+    struct Compiler {
+        unsigned creates = 0, reuses = 0, translations = 0, dxbcHits = 0;
+        double setupMs = 0.0, compileMs = 0.0;
+
+        explicit Compiler(bool trace = true) : tracePrograms(trace) {}
+        Compiler(const Compiler&) = delete;
+        Compiler& operator=(const Compiler&) = delete;
+        ~Compiler() { Reset(); }
+
+        void Reset() {
+            if (device) pl_d3d11_destroy(&device);
+            if (logger) pl_log_destroy(&logger);
+            attached = nullptr;
+        }
+        void BeginJob() {
+            creates = reuses = translations = dxbcHits = 0;
+            setupMs = compileMs = 0.0;
+        }
+        pl_gpu Acquire(pl_cache cache, LUID adapter, int level, bool noCompute) {
+            if (device && attached == cache &&
+                params.adapter_luid.HighPart == adapter.HighPart &&
+                params.adapter_luid.LowPart == adapter.LowPart &&
+                params.min_feature_level == level && params.no_compute == noCompute &&
+                !pl_gpu_is_failed(device->gpu)) {
+                ++reuses;
+                return device->gpu;
+            }
+            Reset();
+            const auto start = std::chrono::steady_clock::now();
+            if (tracePrograms) {
+                pl_log_params logging{};
+                logging.log_priv = this;
+                logging.log_level = PL_LOG_DEBUG;
+                logging.log_cb = Observe;
+                logger = pl_log_create(PL_API_VER, &logging);
+            }
+            params.adapter_luid = adapter;
+            params.min_feature_level = params.max_feature_level = level;
+            params.no_compute = noCompute;
+            ++creates;
+            device = pl_d3d11_create(logger, &params);
+            setupMs += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start).count();
+            if (!device) return nullptr;
+            attached = cache;
+            pl_gpu_set_cache(device->gpu, cache);
+            return device->gpu;
+        }
+    private:
+        bool tracePrograms;
+        const DWORD owner = GetCurrentThreadId();
+        pl_d3d11_params params{};
+        pl_d3d11 device = nullptr;
+        pl_log logger = nullptr;
+        pl_cache attached = nullptr;
+
+        static void Observe(void* priv, pl_log_level, const char* message) {
+            // Match ProgramSample on the worker's own log. Never touch live
+            // logging levels or conflate driver device setup with translation.
+            auto& self = *static_cast<Compiler*>(priv);
+            if (!message || GetCurrentThreadId() != self.owner) return;
+            if (std::strstr(message, "Using cached DXBC")) ++self.dxbcHits;
+            if (std::strncmp(message, "Spent ", 6) == 0 && std::strstr(message, " translating ")) {
+                self.compileMs += std::strtod(message + 6, nullptr);
+                if (std::strstr(message, "GLSL to SPIR-V")) ++self.translations;
+            }
+        }
+    };
+
+    // pl_options_reset leaves external data pointers in a subset of options.
+    // Own the same snapshot for normalization and the final presentation pass.
+    struct Options {
         Lut lut;
         pl_options options = nullptr;
         pl_blend_params blend{};
         pl_error_diffusion_kernel diffusion{};
+        std::string diffusionName, diffusionDescription;
+        explicit Options(const pl_render_params& params) {
+            options = pl_options_alloc(nullptr);
+            if (!options) throw std::bad_alloc();
+            try {
+                pl_options_reset(options, &params);
+                options->params.hooks = nullptr;
+                options->params.num_hooks = 0;
+                options->params.info_callback = nullptr;
+                options->params.info_priv = nullptr;
+                options->params.lut = lut.Copy(params.lut);
+                if (params.blend_params) { blend = *params.blend_params; options->params.blend_params = &blend; }
+                if (params.error_diffusion) {
+                    diffusion = *params.error_diffusion;
+                    if (diffusion.name) {
+                        diffusionName = diffusion.name;
+                        diffusion.name = diffusionName.c_str();
+                    }
+                    if (diffusion.description) {
+                        diffusionDescription = diffusion.description;
+                        diffusion.description = diffusionDescription.c_str();
+                    }
+                    options->params.error_diffusion = &diffusion;
+                }
+            } catch (...) { pl_options_free(&options); throw; }
+        }
+        ~Options() { pl_options_free(&options); }
+        Options(const Options&) = delete;
+        Options& operator=(const Options&) = delete;
+    };
+
+    struct Request : Options {
+        Frame source, target;
         LUID adapter{};
         bool noCompute = false;
         int featureLevel = 0;
@@ -112,51 +222,35 @@ public:
         bool subtitleOverlay = false;
         Request(const pl_frame& input, const pl_frame& output,
             const pl_render_params& params, std::string text)
-            : shader(std::move(text)) {
+            : Options(params), shader(std::move(text)) {
             source.Copy(input);
             target.Copy(output);
-            options = pl_options_alloc(nullptr);
-            if (!options) throw std::bad_alloc();
-            try {
-                pl_options_reset(options, &params);
-                options->params.hooks = nullptr;
-                options->params.num_hooks = 0;
-                options->params.info_callback = nullptr;
-                options->params.info_priv = nullptr;
-                options->params.lut = lut.Copy(params.lut);
-                // pl_options_reset does not redirect these two pointers.
-                if (params.blend_params) { blend = *params.blend_params; options->params.blend_params = &blend; }
-                if (params.error_diffusion) { diffusion = *params.error_diffusion; options->params.error_diffusion = &diffusion; }
-            } catch (...) { pl_options_free(&options); throw; }
         }
-        ~Request() { pl_options_free(&options); }
         Request(const Request&) = delete;
         Request& operator=(const Request&) = delete;
 
         bool Compile(pl_cache cache) {
+            Compiler compiler(false);
+            return Compile(cache, compiler);
+        }
+        bool Compile(pl_cache cache, Compiler& compiler) {
+            const auto gpu = compiler.Acquire(cache, adapter, featureLevel, noCompute);
+            return gpu && CompileOnDevice(gpu);
+        }
+        bool CompileOnDevice(pl_gpu gpu) {
             struct Resources {
-                pl_d3d11 device = nullptr;
+                pl_gpu gpu;
                 pl_renderer renderer = nullptr;
                 const pl_hook* hook = nullptr;
                 Request& request;
-                explicit Resources(Request& r) : request(r) {}
+                Resources(pl_gpu g, Request& r) : gpu(g), request(r) {}
                 ~Resources() {
-                    if (!device) return;
-                    request.source.Destroy(device->gpu);
-                    request.target.Destroy(device->gpu);
+                    request.source.Destroy(gpu);
+                    request.target.Destroy(gpu);
                     pl_mpv_user_shader_destroy(&hook);
                     pl_renderer_destroy(&renderer);
-                    pl_d3d11_destroy(&device);
                 }
-            } owned(*this);
-            pl_d3d11_params p{};
-            p.adapter_luid = adapter;
-            p.no_compute = noCompute;
-            p.min_feature_level = p.max_feature_level = featureLevel;
-            owned.device = pl_d3d11_create(nullptr, &p);
-            if (!owned.device) return false;
-            const auto gpu = owned.device->gpu;
-            pl_gpu_set_cache(gpu, cache);
+            } owned(gpu, *this);
             owned.renderer = pl_renderer_create(nullptr, gpu);
             if (!shader.empty()) owned.hook = pl_mpv_user_shader_parse(gpu, shader.data(), shader.size());
             if (processedSource) {
@@ -246,7 +340,7 @@ public:
             for (int i = 0; i < errors.num_disabled_hooks; ++i)
                 if (owned.hook && errors.disabled_hooks[i] == owned.hook->signature) return false;
             pl_gpu_finish(gpu);
-            return true;
+            return !pl_gpu_is_failed(gpu);
         }
     };
 
@@ -256,15 +350,21 @@ public:
         if (publication && publication->key == key)
             return publication->status.load(std::memory_order_acquire);
         const auto ready = std::atomic_load(&completed);
-        return ready && std::find(ready->begin(), ready->end(), key) != ready->end()
+        return ready && ready->Contains(key)
             ? Status::Ready : Status::Missing;
     }
     // A replacement cancels pending work, not an in-flight driver call. A
     // superseded completion can populate the content-addressed cache but can
     // never activate a different selection. No lock is held while compiling.
+    using Job = std::function<bool(Compiler&)>;
     bool Submit(const std::string& key, std::function<bool()> compile) {
+        return Submit(key, [work = std::move(compile)](Compiler&) { return work(); });
+    }
+    bool Submit(const std::string& key, Job compile) {
         std::unique_lock<std::mutex> lock(mutex, std::try_to_lock);
-        if (!lock.owns_lock() || stopping) return false;
+        if (!lock.owns_lock() || stopping || !compile) return false;
+        const auto status = Get(key);
+        if (status == Status::Ready || status == Status::Pending) return true;
         if (!worker.joinable()) worker = std::thread([this] { Run(); });
         auto publication = std::make_shared<Publication>(key);
         ++generation;
@@ -277,7 +377,12 @@ public:
     // pipeline contracts. Device/settings invalidation still forgets everything.
     void Invalidate(bool forgetCompleted = true) {
         std::lock_guard<std::mutex> lock(mutex);
-        if (forgetCompleted) std::atomic_store(&completed, std::shared_ptr<const ReadyKeys>{});
+        if (forgetCompleted) {
+            std::atomic_store(&completed, std::shared_ptr<const ReadyKeys>{});
+            // Release on the worker before its next job, or at Stop().
+            // Never wake a competing waiter just before a retry Submit.
+            resetDevice = true;
+        }
         ++generation;
         std::atomic_store(&current, std::shared_ptr<Publication>{});
         pending = {};
@@ -300,53 +405,82 @@ private:
     mutable std::mutex mutex;
     std::condition_variable changed;
     std::thread worker;
-    std::function<bool()> pending;
+    Job pending;
     struct Publication {
         std::string key;
         std::atomic<Status> status{Status::Pending};
         explicit Publication(const std::string& identity) : key(identity) {}
     };
-    using ReadyKeys = std::vector<std::string>;
-    // Immutable bounded snapshots keep Get off the compiler mutex. No GPU
-    // resources are retained, only successful preparation identities.
+    // Immutable hash buckets retain successful identities for this device's
+    // lifetime. The shard count is a copy-cost optimization, never an entry
+    // limit. Hashes only route lookups; equality always compares the full key.
+    struct ReadyKeys {
+        using Bucket = std::unordered_set<std::string>;
+        std::array<std::shared_ptr<const Bucket>, 64> shards{};
+        bool Contains(const std::string& key) const {
+            const auto& bucket = shards[std::hash<std::string>{}(key) % shards.size()];
+            return bucket && bucket->find(key) != bucket->end();
+        }
+        void Add(const std::string& key) {
+            auto& bucket = shards[std::hash<std::string>{}(key) % shards.size()];
+            auto next = bucket ? std::make_shared<Bucket>(*bucket) : std::make_shared<Bucket>();
+            next->insert(key);
+            bucket = std::move(next);
+        }
+    };
     std::shared_ptr<const ReadyKeys> completed;
     std::shared_ptr<Publication> current;
     uint64_t generation = 0;
-    bool stopping = false;
+    bool stopping = false, resetDevice = false;
     void Run() {
         const HRESULT apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        Compiler compiler;
         for (;;) {
-            std::function<bool()> compile;
+            Job compile;
             uint64_t workGeneration;
+            bool reset;
+            std::shared_ptr<Publication> publication;
             {
                 std::unique_lock<std::mutex> lock(mutex);
                 changed.wait(lock, [this] { return stopping || bool(pending); });
                 if (stopping) break;
-                compile = std::move(pending);
+                reset = resetDevice;
+                resetDevice = false;
+                compile.swap(pending);
                 workGeneration = generation;
+                publication = std::atomic_load(&current);
             }
+            if (reset) compiler.Reset();
+            if (!compile || !publication) continue;
+            compiler.BeginJob();
             bool success = false;
-            try { success = compile(); } catch (...) {}
+            try { success = compile(compiler); } catch (...) {}
+            if (!success) compiler.Reset();
+            // Allocate and copy only on the worker, outside the publication
+            // lock. A superseded job must not claim readiness after a reset.
+            std::shared_ptr<const ReadyKeys> ready;
+            if (success) {
+                try {
+                    const auto previous = std::atomic_load(&completed);
+                    auto next = previous ? std::make_shared<ReadyKeys>(*previous) : std::make_shared<ReadyKeys>();
+                    next->Add(publication->key);
+                    ready = std::move(next);
+                } catch (const std::bad_alloc&) {
+                    // Still publish this success in current. A future selection
+                    // may have to prepare again if we could not retain it.
+                }
+            }
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 if (!stopping && generation == workGeneration) {
-                    const auto publication = std::atomic_load(&current);
-                    if (publication) {
-                        if (success) {
-                            const auto previous = std::atomic_load(&completed);
-                            auto ready = std::make_shared<ReadyKeys>(previous ? *previous : ReadyKeys{});
-                            ready->erase(std::remove(ready->begin(), ready->end(), publication->key), ready->end());
-                            if (ready->size() >= 16) ready->erase(ready->begin());
-                            ready->push_back(publication->key);
-                            std::atomic_store(&completed, std::shared_ptr<const ReadyKeys>(std::move(ready)));
-                        }
-                        publication->status.store(success ? Status::Ready : Status::Failed,
-                            std::memory_order_release);
-                    }
+                    if (ready) std::atomic_store(&completed, std::move(ready));
+                    publication->status.store(success ? Status::Ready : Status::Failed,
+                        std::memory_order_release);
                 }
             }
         }
+        compiler.Reset();
         if (SUCCEEDED(apartment)) CoUninitialize();
     }
 };

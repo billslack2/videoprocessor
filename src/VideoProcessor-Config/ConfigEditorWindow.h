@@ -16,6 +16,7 @@
 
 struct ProfileChoiceGroup;
 class QLabel;
+class FilmFiModeEditor;
 class QAction;
 class QCheckBox;
 class QComboBox;
@@ -86,6 +87,7 @@ public:
         const QString& renderer, const QString& color, bool hdrSource = false);
     void setRendererDiscoveryForTesting(const QStringList& allRenderers,
         const QStringList& filteredRenderers);
+    void setMotionPlaybackForTesting(const QString& playback) { updateMotionPlayback(playback); }
     void setApplyNotificationEventForTesting(const QString& eventName);
 
 protected:
@@ -123,6 +125,8 @@ private:
     void attachVariableButton(QWidget* editor, bool toneMapping,
         QListWidget* events = nullptr, QCheckBox* startup = nullptr);
     int statePageIndex_ = -1;
+    QLabel* motionPlayback_ = nullptr;
+    void updateMotionPlayback(const QString& playback);
     QWidget* createShortcutsSetupPage();
     QWidget* createShortcutsPage();
     QWidget* createLogsPage();
@@ -303,6 +307,7 @@ private:
     QWidget* navigation_ = nullptr;
     QLabel* status_ = nullptr;
 	QLabel* effectSummary_ = nullptr;
+    FilmFiModeEditor* filmFiModes_ = nullptr;
     QComboBox* monitorChoice_ = nullptr;
     QComboBox* rendererChoice_ = nullptr;
     QThread* monitorDiscoveryThread_ = nullptr;

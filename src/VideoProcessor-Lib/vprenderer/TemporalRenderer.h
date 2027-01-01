@@ -1,5 +1,6 @@
 #pragma once
 #include <MotionConfig.h>
+#include "FilmFiPresenter.h"
 #include <vprenderer/MotionPeakPreparation.h>
 #include <ColorSpace.h>
 #include <EOTF.h>
@@ -8,6 +9,7 @@
 #include <vprenderer/OutputDeadlineTrace.h>
 #include <libplacebo/renderer.h>
 #include <libplacebo/gpu.h>
+#include <libplacebo/dispatch.h>
 #include <libplacebo/shaders/custom.h>
 #include <algorithm>
 #include <deque>
@@ -31,6 +33,9 @@ public:
         enum class Status { Unknown, ConfirmedAbsent, Present, MixClear, NativeText };
         Status status=Status::Unknown;
         uint64_t cue=0,glyphFingerprint=0,placementFingerprint=0,contextFingerprint=0;
+        // Complete RGB source coordinates including backing and AA. Used only
+        // to preserve this scheduled packet's own pixels after optical flow.
+        pl_rect2d captionBounds{};
     };
     struct PresentationGeometry {
         pl_rect2d familyBase{};
@@ -100,6 +105,15 @@ private:
         // not a processed texture or a claim about libplacebo's internal cache.
         OutputContract completeOutput;
         bool completeComposition=false;
+        // This packet owns the original raster while subtitle shaders prepare.
+        // The scheduler and presentation ledger still follow the requested policy.
+        bool rawSubtitleFallback=false;
+        // Each replacement keeps the identities of the entire processed
+        // span, even after the earlier packets donate their texture storage.
+        struct SportsRequest {
+            std::array<uint64_t,4> signatures{};
+            bool decided=false,used=false;
+        } sports;
         std::array<Prepared,2> prepared{};
         std::array<Processed,2> processed{};
         NativePrepare nativePrepare;
@@ -112,7 +126,7 @@ private:
         pl_frame frame{};
         pl_tex subtitle=nullptr;
         pl_rect2d subtitleBounds{};
-        uint64_t sequence=0;
+        uint64_t sequence=0, nativeSegment=0;
         PresentationGeometry presentation{};
         uint64_t signature=0;
         double pts=0;
@@ -142,7 +156,14 @@ private:
     uint64_t subtitleFallbackSequence=0;
     const char* subtitleFallbackReason="not-selected";
     bool initialized=false,interlaced=false,topFirst=true,mixing=false,composition=false,nativeMode=false;
-    bool lastSourceDiscontinuity=false;
+    bool lastSourceDiscontinuity=false,filmFiActive=false,previousInputInterlaced=false;
+    VpFilmFi::Presenter filmFi;
+    pl_dispatch sportsBlend=nullptr;
+    uint64_t sportsOrigin=0;
+    // A verified trim is a hole in the input timeline, not a change of GPU
+    // or format. Pending centers still own their exact source and presentation.
+    uint64_t expectedAfterTrim=0, nativeSegment=0, processedSegment=0, nativeSubtitleBoundary=0;
+    bool pendingComposition=false;
     EOTF inputEotf=EOTF::UNKNOWN;
     ColorSpace inputColor=ColorSpace::UNKNOWN;
     bool cueBoundaryEnabled=true;
@@ -153,11 +174,29 @@ private:
     pl_deinterlace_params deinterlace{};
 public:
     MotionPeakPreparation motionPeak;
+    struct FilmFiFallbacks {
+        uint64_t unavailable=0,geometry=0,protectedCue=0,continuity=0;
+        uint64_t missing=0,pending=0,policy=0,phase=0,strength=0;
+        uint64_t Total() const {
+            return unavailable+geometry+protectedCue+continuity+missing+pending+policy+phase+strength;
+        }
+    };
+    struct FilmFiDraw {
+        uint64_t selected=0,processed=0;
+        double totalMs=0,currentMs=0,prepareMs=0,submitMs=0,presentMs=0;
+    };
     struct ProcessingStatistics {
         uint64_t sourceRenders=0,sourceReuses=0,outputRenders=0;
         uint64_t sourceRendererCreations=0,sourceRendererHistoryFlushes=0;
         uint64_t subtitleFallbackOutputs=0;
         uint64_t completeOutputRenders=0;
+        uint64_t filmFiQueued=0,filmFiGenerated=0,filmFiFallback=0,filmFiOriginal=0;
+        // Distinguish a late first third from a successful second third.
+        uint64_t sportsFirstThird=0,sportsSecondThird=0;
+        uint64_t nativeBlends=0,nativeFallbacks=0,nativePairs=0;
+        uint64_t filmFiCaptionBlends=0,filmFiCaptionFallbacks=0;
+        FilmFiFallbacks filmFiReasons;
+        uint64_t filmFiFreshSurfaces=0,filmFiRecycledSurfaces=0;
         // Successful renderer draws, not necessarily successful presentations.
         uint64_t cueTrialMixedOutputs=0,cueTrialFloorOnlyUnknown=0;
         uint64_t cueTrialFloorOnlyChanged=0,cueTrialFloorOnlyContext=0;
@@ -168,6 +207,7 @@ public:
     const ProcessingStatistics& ProcessingSnapshot() const { return processingStatistics; }
 private:
     ProcessingStatistics processingStatistics;
+    FilmFiDraw filmFiPeak{};
     RendererHdrStatus lastHdrStatus{};
     bool lastHdrStatusAvailable=false;
     void ResetHistory(bool keepProcessingRenderer) {
@@ -185,7 +225,11 @@ private:
             pl_renderer_destroy(&sourceRenderer);sourceRendererEpoch=0;sourceRendererCompleteMode=false;
         }
         if(gpu)pl_tex_destroy(gpu,&compositionSurface);
-        nativeMode=false;initialized=false;lastSequence=0;lastSubtitleSequence=0;lastSourceDiscontinuity=false;outputs.clear();
+        pl_dispatch_destroy(&sportsBlend);
+        sportsOrigin=0;
+        expectedAfterTrim=nativeSegment=processedSegment=nativeSubtitleBoundary=0;
+        nativeMode=false;initialized=false;pendingComposition=false;
+        lastSequence=0;lastSubtitleSequence=0;lastSourceDiscontinuity=false;outputs.clear();
     }
 public:
     std::vector<double> outputs;
@@ -195,6 +239,7 @@ public:
     uint64_t lastSubtitleSequence=0;
     size_t HistoryDepth() const { return history.size(); }
     bool CompositionEnabled() const { return composition; }
+    bool RawSubtitleFallback() const { return composition && ProgressiveMix() && pendingComposition; }
     bool HdrStatusSnapshot(RendererHdrStatus& result) const {
         result=lastHdrStatus;return lastHdrStatusAvailable;
     }
@@ -278,12 +323,14 @@ public:
     }
     const char* CueBoundaryDecisionName() const { return cueBoundaryDecision; }
     // A packet's evidence is immutable once recorded. The caller must annotate
-    // only after a successful NEW or explicitly revised complete capture.
+    // only after a NEW original packet or a NEW/revised complete capture.
+    // A raw packet can carry exact scan results, never a reconstructed layer.
     bool AnnotateCueMixEvidence(uint64_t sequence,const CueMixEvidence& evidence) {
         if(!cueBoundaryEnabled||!mixing||!composition||interlaced||history.empty())return false;
         auto& packet=*history.back();
         if(packet.sequence!=sequence||packet.sequence!=lastSequence||packet.pts!=currentPts||
-            !packet.completeComposition||!packet.signature||packet.cueMixEvidenceAnnotated)return false;
+            (!packet.completeComposition&&!packet.rawSubtitleFallback)||
+            !packet.signature||packet.cueMixEvidenceAnnotated)return false;
         using Status=CueMixEvidence::Status;
         if(evidence.status!=Status::Unknown && evidence.status!=Status::ConfirmedAbsent &&
             evidence.status!=Status::Present && evidence.status!=Status::MixClear &&
@@ -303,7 +350,14 @@ public:
             if(packet->sequence==selected)return packet->completeComposition;
         return false;
     }
+    bool FilmFiActive() const {return filmFiActive;}
+    const char* FilmFiStatus() const {return filmFi.Status();}
+    unsigned FilmFiWorkerWorstUs() const {return filmFi.WorstUs();}
+    void ShutdownFilmFi(){filmFi.Shutdown();}
+    FilmFiDraw TakeFilmFiPeak() {auto peak=filmFiPeak;filmFiPeak={};return peak;}
+    VpFilmFi::WorkerWindow TakeFilmFiWorkerWindow() {return filmFi.TakeWindow();}
     const char* ProcessingPath() const {
+        if(FilmFiActive())return "filmfi_after_source";
         return CompleteCompositionSelected()?"complete_packet_library_mix":"source_before_blend";
     }
     // Optional subtitle readiness never selects an older movie packet. Smooth
@@ -323,14 +377,95 @@ public:
     std::string status="Motion: Off";
     void MarkSubmitted(){if(Active() && SelectedPacketSequence()){submittedOutputPts=outputPts;submittedOutputAvailable=true;}}
     // Full resource release remains mandatory for renderer/device teardown.
-    void Clear(){ResetHistory(false);}
+    void Clear(){ResetHistory(false);filmFi.Disable();filmFiActive=false;}
     // Same-device queue recovery drops every packet and HDR/mix observation.
     // Keeping compiled programs prevents recovery from recompiling each frame.
     void ResetHistoryAfterSourceGap(){ResetHistory(true);}
+    // The host has both immutable presentation records and certified a
+    // subtitle-only edit. Retain the last two unshown centers in order.
+    // Begin still checks the signal, cadence, motion settings and device.
+    bool CarryNativeSubtitleChange(uint64_t previousEpoch,uint64_t nextEpoch,
+                                   uint64_t nextSequence,bool nextComposition) {
+        const size_t n=history.size();
+        if(!initialized || !filmFiActive || !settings.Native60() || !ProgressiveMix() ||
+           generation!=previousEpoch || previousEpoch==nextEpoch || nativeMode ||
+           expectedAfterTrim || nextSequence<4 || lastSequence+1!=nextSequence ||
+           lastSourceDiscontinuity || skipOutput || outputs.size()!=1 ||
+           !submittedOutputAvailable || submittedOutputPts!=outputPts || n<3 ||
+           history[n-3]->pts!=submittedOutputPts || history[n-3]->sequence!=nextSequence-3 ||
+           history[n-2]->sequence!=nextSequence-2 || history.back()->sequence!=lastSequence ||
+           history.back()->pts!=previousPts || history[n-2]->pts<=submittedOutputPts ||
+           history[n-2]->pts>=previousPts)return false;
+        // An original remains raw. It does not acquire either normalized
+        // pixels or proof of caption absence just because the mode changed.
+        for(size_t i=n-2;i<n;++i)
+            if(!history[i]->completeComposition)history[i]->rawSubtitleFallback=true;
+        nativeSubtitleBoundary=nativeSegment=nextSequence;
+        generation=nextEpoch;
+        composition=nextComposition;
+        return true;
+    }
+    bool NativeSubtitleTail(uint64_t selected) const {
+        return selected && selected<nativeSubtitleBoundary && nativeSubtitleBoundary-selected<=2;
+    }
+
+    // The host certifies that only these contiguous, unsubmitted queue
+    // entries were retired. Verify both already-owned, not-yet-shown centers.
+    // They can straddle an earlier trim, so compare the actual ordered packets
+    // rather than assuming that the last input is always selected + 2.
+    bool RecoverAfterQueueTrim(uint64_t submitted,size_t removed,uint64_t retained) {
+        const size_t n=history.size();
+        // A movie batch ends on a display tick inside the selected picture,
+        // not necessarily on its source PTS. Require the last tick to have
+        // been submitted. Decimated sports still has different anchor rules.
+        const bool completeMovieBatch=!settings.filmFiSports && !outputs.empty() &&
+            outputs.size()<=3 && outputs.back()==submittedOutputPts;
+        if(initialized && filmFiActive && ProgressiveMix() &&
+           !expectedAfterTrim && removed && retained>submitted && retained-submitted-1==removed &&
+           submitted==lastSequence && !lastSourceDiscontinuity && !skipOutput &&
+           submittedOutputAvailable && submittedOutputPts==outputPts && n>=3 &&
+           (completeMovieBatch || (settings.Native60() && outputs.size()==1 &&
+               history[n-3]->pts==submittedOutputPts)) &&
+           history[n-3]->sequence==SelectedPacketSequence() &&
+           history[n-3]->sequence<history[n-2]->sequence && history[n-2]->sequence<submitted &&
+           history[n-2]->pts>submittedOutputPts && history[n-2]->pts<previousPts &&
+           history.back()->sequence==submitted && history.back()->pts==previousPts) {
+            expectedAfterTrim=retained;
+            return true;
+        }
+        ResetHistoryAfterSourceGap();
+        return false;
+    }
     void Bypass(const std::string& reason){Clear();mixing=false;interlaced=false;skipOutput=false;status=reason;}
+    // D3D11 wrapping infers blit_src from bind flags. History needs to
+    // recreate this plane through libplacebo, which also checks format caps
+    // (notably when compute is disabled or typed stores are unavailable).
+    static bool CanRetainStagedPlane(pl_tex plane) {
+        if(!plane || !plane->params.blit_src || !plane->params.sampleable || !plane->params.format)
+            return false;
+        const auto caps=plane->params.format->caps;
+        return (caps & PL_FMT_CAP_SAMPLEABLE) && (caps & PL_FMT_CAP_BLITTABLE) &&
+            (!plane->params.storable || (caps & PL_FMT_CAP_STORABLE));
+    }
     bool Active() const{return mixing||interlaced;}
     bool Mixing() const{return mixing;}
     bool ProgressiveMix() const{return mixing && !interlaced;}
+    // Only a single progressive output backed by the original timeline can
+    // participate in matched-rate scanout verification. Begin has already
+    // advanced the clock. An omitted output must still retain its input.
+    unsigned MatchedHistoryFrames(uint64_t input) const {
+        if (!ProgressiveMix() || outputs.size()!=1 || skipOutput || SubtitleFallbackActive() ||
+            !HasCurrentFrame(input) || delay<1) return 0;
+        const auto selected=SelectedPacketSequence();
+        if (!selected || selected>=input) return 0;
+        const auto frames=input-selected;
+        // A blending clock can straddle a source timestamp. The policy
+        // starts a new measurement whenever the actual offset changes.
+        if (frames!=unsigned(delay) && (FilmFiActive() || frames+1!=unsigned(delay))) return 0;
+        if (frames>=history.size() || history[history.size()-1-frames]->sequence!=selected ||
+            history[history.size()-frames]->sequence!=selected+1) return 0;
+        return static_cast<unsigned>(frames);
+    }
     EOTF InputEotf() const {return inputEotf;}
     ColorSpace InputColor() const {return inputColor;}
     static bool WillDeinterlace(const MotionConfig::Settings& requested,
@@ -339,8 +474,27 @@ public:
         return requested.deinterlace!="off"&&requested.algorithm!="weave"&&knownOrder&&
             (inputInterlaced||requested.deinterlace=="force");
     }
+    static bool WillFilmFi(const MotionConfig::Settings& requested,double sourceHz,
+        double displayHz,bool inputInterlaced,int inputOrder) {
+        return requested.filmFi && !inputInterlaced &&
+            !WillDeinterlace(requested,inputInterlaced,inputOrder) &&
+            (requested.filmFiSports
+                ? MotionConfig::SportsRate(sourceHz) && MotionConfig::SportsRate(displayHz) &&
+                  PresentationConfig::MatchedSourceRate(sourceHz,displayHz)
+                : sourceHz>=23 && sourceHz<=30 && displayHz>=47 && displayHz<=61);
+    }
+    // The capture estimator publishes its first measurement after five seconds.
+    // Use the signalled HDMI timing only while that measurement is unavailable.
+    static double FilmFiStartupRate(const MotionConfig::Settings& requested,double measuredHz,
+        double nominalHz,double displayHz,bool interlaced,int order) {
+        return measuredHz==0. && WillFilmFi(requested,nominalHz,displayHz,interlaced,order)
+            ? nominalHz : measuredHz;
+    }
+    // The display clock is shared by both conversions. FilmFI takes precedence
+    // and never uses the saved Smooth Motion mode, filter or filter radius.
     static bool WillMix(const MotionConfig::Settings& requested,double sourceHz,
         double displayHz,bool inputInterlaced,int inputOrder) {
+        if(WillFilmFi(requested,sourceHz,displayHz,inputInterlaced,inputOrder))return true;
         const double nominalHz=sourceHz*(WillDeinterlace(requested,inputInterlaced,inputOrder)&&
             requested.cadence=="field"?2.0:1.0);
         return MotionConfig::Mix(requested,nominalHz,displayHz);
@@ -351,6 +505,7 @@ public:
     static bool AllowsSourceReserve(const MotionConfig::Settings& requested,
         int inputOrder, double inputHz, double displayHz, bool temporalActive) {
         if (temporalActive || WillDeinterlace(requested,false,inputOrder)) return false;
+        if (WillFilmFi(requested,inputHz,displayHz,false,inputOrder)) return false;
         if (requested.smoothMotion=="off") return true;
         return requested.smoothMotion=="auto" &&
             PresentationConfig::MatchedSourceRate(inputHz,displayHz) &&
@@ -360,38 +515,55 @@ public:
         const double unit = sourceDuration / (interlaced && settings.cadence == "field" ? 2.0 : 1.0);
         return mixing && unit > 0.0 ? displayDuration / unit : 1.0;
     }
-    // NLS runs on each source BEFORE output mixing on the current pipeline.
-    // Only metadata is copied; no history texture crosses the worker boundary.
-    pl_frame NlsPreparationInput(const pl_frame& source, pl_render_params& params) const {
-        pl_frame input = source;
-        if (composition && Active()) {
-            if (history.empty()) return {};
-            const Stored* packet = history.back().get();
-            if (nativeMode) {
-                bool available = false;
-                // The newest lookahead packet need not have been prepared yet.
-                for (auto candidate = history.rbegin(); candidate != history.rend() && !available; ++candidate) {
-                    for (const auto& field : (*candidate)->prepared) if (field.valid) {
-                        input = field.frame; available = true; break;
-                    }
-                }
-                if (!available) return {};
-            } else input = packet->frame;
-            input.crop = source.crop; input.rotation = source.rotation;
-            input.overlays = nullptr; input.num_overlays = 0;
-            params.deinterlace_params = nullptr;
-            params.deband_params = nullptr;
-        } else if (Active()) {
+    pl_frame SubtitlePreparationInput(pl_frame input, pl_render_params& params) const {
+        if (Active()) {
             params.deinterlace_params = interlaced ? &deinterlace : nullptr;
             if (interlaced) input.field = input.first_field = topFirst ? PL_FIELD_TOP : PL_FIELD_BOTTOM;
         }
+        params.frame_mixer = nullptr;
+        return input;
+    }
+private:
+    // At either edge of a preparation interval the newest packet can have
+    // a different source layout from the one due for presentation.
+    const Stored* PreparationPacket() const {
+        const auto selected=SelectedPacketSequence();
+        for(const auto& packet:history)if(packet->sequence==selected)return packet.get();
+        return history.empty()?nullptr:history.back().get();
+    }
+public:
+    // NLS runs on each source BEFORE output mixing on the current pipeline.
+    // Only metadata is copied; no history texture crosses the worker boundary.
+    pl_frame NlsPreparationInput(const pl_frame& source, pl_render_params& params) const {
+        if (!composition || !Active()) return SubtitlePreparationInput(source,params);
+        const Stored* packet = PreparationPacket();
+        if (!packet) return {};
+        pl_frame input = packet->frame;
+        if (nativeMode) {
+            bool available = false;
+            // The newest lookahead packet need not have been prepared yet.
+            for (auto candidate = history.rbegin(); candidate != history.rend() && !available; ++candidate) {
+                for (const auto& field : (*candidate)->prepared) if (field.valid) {
+                    input = field.frame; available = true; break;
+                }
+            }
+            if (!available) return {};
+        }
+        input.crop = source.crop; input.rotation = source.rotation;
+        input.overlays = nullptr; input.num_overlays = 0;
+        params.deinterlace_params = nullptr;
+        if (!packet->rawSubtitleFallback) params.deband_params = nullptr;
         params.frame_mixer = nullptr; // Mixing consumes already-processed frames.
         return input;
     }
-    bool PreparesComposedSources() const { return composition && Active(); }
+    bool PreparesComposedSources() const {
+        if(!composition || !Active())return false;
+        const auto* packet=PreparationPacket();
+        return packet ? !packet->rawSubtitleFallback : !pendingComposition;
+    }
     const pl_filter_config* CompleteSubtitlePreparationMixer() const {
-        // Preparation is requested before the composition policy is active.
-        return mixing && !interlaced ? mixer : nullptr;
+        // FilmFI always processes sources individually, including during preparation.
+        return mixing && !interlaced && !FilmFiActive() ? mixer : nullptr;
     }
     double ScheduledOutputRateHz() const {
         return Active() && initialized && std::isfinite(displayDuration) && displayDuration>0.0
@@ -401,7 +573,20 @@ public:
     void Begin(const MotionConfig::Settings& requested,double sourceHz,double displayHz,
         bool inputInterlaced,int inputOrder,uint64_t epoch,uint64_t sequence,double pts,bool discontinuity,
         bool sourceSubtitleComposition=false,bool cadenceRepeat=false,
-        EOTF eotf=EOTF::UNKNOWN,ColorSpace color=ColorSpace::UNKNOWN) {
+        EOTF eotf=EOTF::UNKNOWN,ColorSpace color=ColorSpace::UNKNOWN,
+        bool subtitlePreparationPending=false,double filmFiPaceHz=0.) {
+        // Strength is applied at synthesis and checked on presentation.
+        // It cannot invalidate existing source pixels or restart the clock.
+        settings.filmFiStrength=requested.filmFiStrength;
+        // Provider results carry their own processing identity. Neither these
+        // edits nor the final blend uniforms change source pixels or cadence.
+        if(MotionConfig::SameNativeProcessingPath(settings,requested))
+            settings.filmFiSportsMode=requested.filmFiSportsMode;
+        settings.advanced=requested.advanced;
+        // Windows mode changes are handled by the host. An edit with
+        // switching disabled must leave this same-rate packet history intact.
+        settings.filmFiRefreshRate=requested.filmFiRefreshRate;
+        settings.filmFiModes=requested.filmFiModes;
         outputs.clear();skipOutput=false;currentPts=pts;subtitleFallbackSequence=0;
         if(!std::isfinite(sourceHz)||sourceHz<=0||!std::isfinite(pts)) {
             Bypass("Motion: source cadence unavailable");outputs.push_back(pts);outputPts=pts;return;
@@ -411,16 +596,27 @@ public:
         const bool knownOrder=requested.fieldOrder!="auto"||inputOrder!=0;
         const bool newInterlaced=WillDeinterlace(requested,inputInterlaced,inputOrder);
         const double nominalHz=sourceHz*(newInterlaced&&requested.cadence=="field"?2.0:1.0);
-        const bool newMix=WillMix(requested,sourceHz,displayHz,inputInterlaced,inputOrder);
+        const bool newFilmFi=WillFilmFi(requested,sourceHz,displayHz,inputInterlaced,inputOrder);
+        const bool newMix=newFilmFi || MotionConfig::Mix(requested,nominalHz,displayHz);
+        if(filmFiActive && newFilmFi) {
+            // An edit to the inactive blending preferences cannot flush the film queue.
+            settings.smoothMotion=requested.smoothMotion;
+            settings.mixer=requested.mixer;
+        }
         // Compare successive input packets, independently of what has made
         // it through the display queue. A new transfer or set of primaries
         // invalidates history once, before scheduling any of its draws.
         const bool changed=inputEotf!=eotf || inputColor!=color ||
-            settings.Fingerprint()!=requested.Fingerprint()||generation!=epoch||
+            filmFiActive!=newFilmFi || (requested.filmFi && previousInputInterlaced!=inputInterlaced) ||
+            settings.Fingerprint(false)!=requested.Fingerprint(false)||generation!=epoch||
             interlaced!=newInterlaced||mixing!=newMix||composition!=sourceSubtitleComposition||(newInterlaced&&topFirst!=newTopFirst)||
             (sourceDuration>0&&std::abs(1.0/sourceDuration-sourceHz)>(std::max)(0.05,sourceHz*0.001))||
             (std::abs(measuredDisplayHz-displayHz)>(std::max)(0.1,displayHz*0.001));
-        if(cadenceRepeat && initialized && !changed && discontinuity==lastSourceDiscontinuity &&
+        // One-shot queue proof. A reset, mismatched timestamp or another
+        // source missing before the retained head still requires re-priming.
+        const auto retained=expectedAfterTrim;
+        expectedAfterTrim=0;
+        if(!retained && cadenceRepeat && initialized && !changed && discontinuity==lastSourceDiscontinuity &&
             sequence==lastSequence && pts==previousPts && Active()) {
             if(submittedOutputAvailable && !history.empty()) {
                 outputPts=submittedOutputPts;
@@ -428,22 +624,31 @@ public:
             } else skipOutput=true;
             return; // No new source fact, cadence tick, or history reset.
         }
-        if(changed||discontinuity||(initialized&&(sequence!=lastSequence+1||pts<=previousPts||pts-previousPts>2.5/sourceHz))) {
+        if(retained && sequence==retained && !changed && !discontinuity && !cadenceRepeat &&
+           std::abs((pts-previousPts)*sourceHz-double(sequence-lastSequence))<=.02) {
+            nativeSegment=sequence;
+        } else if(retained||changed||discontinuity||(initialized&&(sequence!=lastSequence+1||pts<=previousPts||pts-previousPts>2.5/sourceHz))) {
             const bool forwardGap=!changed && !discontinuity && initialized &&
                 sequence>lastSequence && sequence-lastSequence>1 && pts>previousPts;
             if(forwardGap)ResetHistoryAfterSourceGap();
             else Clear();
         }
+        // A cadence repeat above keeps its first immutable packet and kind.
+        pendingComposition=subtitlePreparationPending;
         inputEotf=eotf;inputColor=color;
         settings=requested;generation=epoch;interlaced=newInterlaced;mixing=newMix;composition=sourceSubtitleComposition;
         topFirst=newTopFirst;measuredDisplayHz=displayHz;
+        previousInputInterlaced=inputInterlaced;
+        filmFiActive=newFilmFi;
         sourceDuration=1.0/sourceHz;
         deinterlace.algo=requested.algorithm=="bob"?PL_DEINTERLACE_BOB:requested.algorithm=="yadif"?PL_DEINTERLACE_YADIF:PL_DEINTERLACE_BWDIF;
         deinterlace.skip_spatial_check=requested.skipSpatial;
         mixer=nullptr;
-        for(const pl_filter_preset* p=pl_frame_mixers;p->name;++p)
-            if(requested.mixer==p->name){mixer=p->filter;break;}
-        delay=mixing?static_cast<int>(std::ceil(mixer&&mixer->kernel?mixer->kernel->radius:1.0))+1:interlaced?1:0;
+        if(!filmFiActive) {
+            for(const pl_filter_preset* p=pl_frame_mixers;p->name;++p)
+                if(requested.mixer==p->name){mixer=p->filter;break;}
+        }
+        delay=filmFiActive?int(FilmFiStride()):mixing?static_cast<int>(std::ceil(mixer&&mixer->kernel?mixer->kernel->radius:1.0))+1:interlaced?1:0;
         if(!Active()) {
             outputs.push_back(pts);outputPts=pts;
             status=requested.smoothMotion!="off"&&displayHz<=0?"Motion: display cadence unavailable":
@@ -451,21 +656,62 @@ public:
             if(requested.smoothMotion=="off"&&!inputInterlaced)status="Motion: Off";
             previousPts=pts;lastSequence=sequence;lastSourceDiscontinuity=discontinuity;return;
         }
-        // Only Smooth Motion converts to the display rate. Deinterlacing
+        // Both interpolation and blending use the display clock. Deinterlacing
         // produces the configured number of fields or frames per source.
-        const double outputHz = mixing ? displayHz : nominalHz;
+        // Do not move nextOutput or reset source history as DXGI feedback
+        // settles. New increments alone determine the cadence of future draws.
+        if(filmFiActive && settings.filmFiSports) {
+            // No synthetic display clock for Sports. One slot per source,
+            // including real B on a veto. Tiny rate differences must never
+            // accumulate into a second tick or shift the interpolation phase.
+            if(!initialized)sportsOrigin=sequence;
+            initialized=true;
+            displayDuration=sourceDuration;
+            const auto stride=FilmFiStride();
+            outputPts=history.size()>=stride ? history[history.size()-stride]->pts : pts-stride*sourceDuration;
+            outputs.push_back(outputPts);
+            status=settings.Native60()?std::string("FilmFI Native 60 ")+
+                (settings.FiveSamples()?(settings.AdaptiveExposure()?"Five-Sample Adaptive ":"Five-Sample "):
+                 settings.AdaptiveExposure()?"Adaptive ":settings.filmFiSportsMode=="native_ultra"?"Ultra ":"")+
+                std::to_string(settings.filmFiStrength)+
+                "%; progressive; buffer 2 frames":"FilmFI Sports "+std::to_string(settings.filmFiSportsFps)+"->60 "+
+                (settings.SportsEffect()=="standard"?"":settings.SportsEffect()+" ")+
+                std::to_string(settings.filmFiStrength)+"%; progressive; buffer "+std::to_string(stride)+" frames";
+            previousPts=pts;lastSequence=sequence;lastSourceDiscontinuity=discontinuity;
+            return;
+        }
+        const bool corrected=filmFiActive && filmFiPaceHz>0. &&
+            filmFiPaceHz<=displayHz && filmFiPaceHz>=displayHz*0.998;
+        const double outputHz = corrected ? filmFiPaceHz : mixing ? displayHz : nominalHz;
         displayDuration=1.0/outputHz;
-        const double start=pts-delay*sourceDuration;
+        double start=pts-delay*sourceDuration;
+        double end=start+sourceDuration;
+        // A certified trim advances capture before the two owned movie
+        // pictures are displayed. Give each its own normal interval. At the
+        // first retained picture skip only the retired display ticks, never
+        // backfill the hole with stale repeats or synthesize across it.
+        if(filmFiActive && nativeSegment && history.size()>=2) {
+            const auto& center=*history[history.size()-2];
+            if(center.sequence<=nativeSegment) {
+                start=center.pts;
+                end=(std::min)(start+sourceDuration,history.back()->pts);
+                if(center.sequence==center.nativeSegment && nextOutput<start-1e-8)
+                    nextOutput+=std::ceil((start-nextOutput-1e-8)/displayDuration)*displayDuration;
+                // Small capture timestamp jitter must not reselect the
+                // already submitted picture at the leading edge.
+                nextOutput=(std::max)(start,nextOutput);
+            }
+        }
         if(!initialized){nextOutput=start;initialized=true;}
-        const double end=start+sourceDuration;
         while(nextOutput<end-1e-8&&outputs.size()<16){outputs.push_back(nextOutput);nextOutput+=displayDuration;}
         if(outputs.size()==16&&nextOutput<end-1e-8){Clear();outputs.push_back(pts);mixing=false;interlaced=false;status="Motion: output cadence exceeds bounded live budget";return;}
         skipOutput=outputs.empty();
         if(!skipOutput)outputPts=outputs.front();
-        status=(mixing?"Smooth motion: "+requested.mixer:"Smooth motion: bypassed")+
+        status=(filmFiActive?"FilmFI "+std::to_string(settings.filmFiStrength)+"%":
+            mixing?"Smooth motion: "+requested.mixer:"Smooth motion: bypassed")+
             (interlaced?"; deinterlacing: "+requested.algorithm+(topFirst?" TFF":" BFF"):"; progressive")+
             "; buffer "+std::to_string(delay)+" frame(s)"+
-            (composition?"; subtitles synchronized":"");
+            (RawSubtitleFallback()?"; subtitles using original pixels":composition?"; subtitles synchronized":"");
         previousPts=pts;lastSequence=sequence;lastSourceDiscontinuity=discontinuity;
     }
     bool Capture(pl_gpu device,const pl_frame& source,uint64_t sequence,pl_tex subtitleLayer=nullptr,pl_rect2d layerBounds={},bool* capturedNew=nullptr) {
@@ -490,11 +736,15 @@ public:
         }
         else stored=std::make_unique<Stored>();
         stored->gpu=device;stored->pts=currentPts;stored->sequence=sequence;
+        stored->nativeSegment=nativeSegment;
         stored->nativePrepare={};stored->hasSubtitle=false;stored->hdrSourceAvailable=false;
         stored->cueMixEvidence={};stored->cueMixEvidenceAnnotated=false;
         stored->completeComposition=false;stored->completeOutput.valid=false;
         for(auto& field:stored->prepared)field.valid=false;
         for(auto& field:stored->processed)field.valid=false;
+        if(FilmFiActive() || pendingComposition || stored->rawSubtitleFallback)stored->presentation={};
+        stored->rawSubtitleFallback=pendingComposition;
+        stored->sports={};
         stored->subtitleBounds={};
         stored->frame=source;stored->frame.overlays=nullptr;stored->frame.num_overlays=0;
         if(source.repr.dovi){stored->dovi=*source.repr.dovi;stored->frame.repr.dovi=&stored->dovi;}
@@ -507,6 +757,9 @@ public:
             pl_tex_params params=original->params;params.initial_data=nullptr;params.user_data=nullptr;
             params.import_handle=static_cast<pl_handle_type>(0);params.export_handle=static_cast<pl_handle_type>(0);
             params.blit_src=true;params.blit_dst=true;params.sampleable=true;
+            // Only GPU copies populate history. A direct-upload fallback must
+            // not turn an existing GPU-only slot into a host upload texture.
+            params.host_writable=false;
             if(!pl_tex_recreate(device,&stored->textures[p],&params)){return fail("Motion: history texture allocation failed");}
             stored->frame.planes[p].texture=stored->textures[p];
             if(!stored->frame.planes[p].texture){return fail("Motion: history texture allocation failed");}
@@ -559,7 +812,7 @@ public:
     bool CaptureComposition(pl_gpu device,const pl_frame& cleanRgbFullRaster,
         pl_tex subtitleRgbaFullRaster,uint64_t sequence,pl_rect2d layerBounds={},bool* capturedNew=nullptr) {
         if(capturedNew)*capturedNew=false;
-        if(!composition||NativeCompositionRequired())return false;
+        if(!composition||NativeCompositionRequired()||RawSubtitleFallback())return false;
         if(nativeMode){Clear();nativeMode=false;}
         const bool normalized=cleanRgbFullRaster.num_planes==1 &&
             cleanRgbFullRaster.planes[0].texture &&
@@ -652,6 +905,7 @@ public:
         try { replacement=std::make_unique<Stored>(); }
         catch(...) { return false; }
         replacement->gpu=device;replacement->pts=prior.pts;replacement->sequence=prior.sequence;
+        replacement->nativeSegment=prior.nativeSegment;
         replacement->frame=completeRgb;
         replacement->hdrSource=prior.hdrSource;
         replacement->hdrSourceAvailable=prior.hdrSourceAvailable;
@@ -868,6 +1122,21 @@ public:
                 selected.push_back(nearest);
             }
         }
+        if(composition && !interlaced) {
+            // A wide mixer must not reach across a raw/RGB boundary. Until
+            // both original packets have exact clear evidence, use only the
+            // scheduled floor, including when the filter omits that floor.
+            const auto sequence=SelectedPacketSequence();
+            size_t floor=0;
+            while(floor<history.size() && history[floor]->sequence!=sequence)++floor;
+            if(floor==history.size())return {};
+            const auto& a=*history[floor];
+            for(const auto& entry:selected) {
+                const auto& b=*history[entry.index];
+                if(a.rawSubtitleFallback!=b.rawSubtitleFallback ||
+                    (a.rawSubtitleFallback && !ClearCuePair(a,b)))return {{floor,0,0.0}};
+            }
+        }
         return selected;
     }
     bool PreflightCompositionOutput() {
@@ -967,9 +1236,11 @@ public:
         storage.format=pl_find_fmt(gpu,PL_FMT_FLOAT,4,16,0,
             static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE|PL_FMT_CAP_RENDERABLE|PL_FMT_CAP_BLITTABLE));
         storage.sampleable=true;storage.renderable=true;storage.blit_src=true;storage.blit_dst=true;
+        const bool freshFilmFiSurface=filmFiActive && !cached.texture;
         if(!storage.format||!pl_tex_recreate(gpu,&cached.texture,&storage)) {
             status="Motion: processed source allocation failed";return false;
         }
+        if(freshFilmFiSurface)++processingStatistics.filmFiFreshSurfaces;
         // Compose each packet's own subtitle before scaling and tone mapping.
         // Smooth motion blends complete processed source pictures afterward.
         pl_overlay overlay{};pl_overlay_part part{};
@@ -998,9 +1269,12 @@ public:
         // Float storage defers only output-depth dithering to presentation.
         ProcessingRenderer(renderer);
         if(!sourceRenderer)return false;
-        if(sourceRendererCompleteMode) {
+        // Retire peak state when processing actually reaches the new segment.
+        // Earlier pending packets can still be drawn or prepared after a trim.
+        if(sourceRendererCompleteMode || processedSegment!=packet.nativeSegment) {
             motionPeak.Reset(sourceRenderer);
-            if(trace)trace->rendererFlushReasons|=DeadlineDispatchTrace::FlushExitCompleteMode;
+            if(trace && sourceRendererCompleteMode)trace->rendererFlushReasons|=DeadlineDispatchTrace::FlushExitCompleteMode;
+            processedSegment=packet.nativeSegment;
             pl_renderer_flush_cache(sourceRenderer);
             pl_renderer_reset_errors(sourceRenderer,nullptr);
             ++processingStatistics.sourceRendererHistoryFlushes;
@@ -1020,7 +1294,9 @@ public:
         pl_frame_clear(gpu,&destination,black);
         processing.frame_mixer=nullptr;
         processing.deinterlace_params=interlaced&&!nativeMode?&algorithm:nullptr;
-        if(composition)processing.deband_params=nullptr; // Already done during normalization.
+        // Two retiring Native 60 packets can still belong to the previous mode.
+        if(packet.completeComposition || (composition && !packet.rawSubtitleFallback))
+            processing.deband_params=nullptr; // Already normalized.
         processing.dither_params=nullptr;processing.error_diffusion=nullptr;
         processing.blend_params=nullptr;
         const uint64_t priorTraceSource=trace?trace->currentSource:0;
@@ -1091,7 +1367,7 @@ public:
     // mixer list, draw clock, cache or cue admission of the actual draw.
     void PrepareMotionPeak(double pts,const MotionPeakPreparation::Context& ctx,
                            const pl_render_params& params) {
-        if (!motionPeak.Ready(ctx) || !ProgressiveMix() || !sourceRenderer || nativeMode ||
+        if (FilmFiActive() || !motionPeak.Ready(ctx) || !ProgressiveMix() || !sourceRenderer || nativeMode ||
             sourceRendererCompleteMode!=composition || sourceRendererEpoch!=ctx.processing ||
             settings.mixer!="linear" || subtitleFallbackSequence || !params.peak_detect_params ||
             params.peak_detect_params->allow_delayed || params.num_hooks || params.lut ||
@@ -1292,6 +1568,518 @@ public:
         lastHdrStatusAvailable=true;
         return true;
     }
+    static bool ClearCuePair(const Stored& a,const Stored& b) {
+        using Status=CueMixEvidence::Status;
+        return !a.hasSubtitle && !b.hasSubtitle && !a.subtitle && !b.subtitle &&
+            (a.cueMixEvidence.status==Status::ConfirmedAbsent||a.cueMixEvidence.status==Status::MixClear) &&
+            CompareCueMixEvidence(a.cueMixEvidence,b.cueMixEvidence)==CueMixRelation::Compatible;
+    }
+    static bool MatchingFilmFiCaption(const Stored& a,const Stored& b) {
+        if(!a.completeComposition || !b.completeComposition || a.rawSubtitleFallback ||
+           b.rawSubtitleFallback || !a.hasSubtitle || !b.hasSubtitle || a.subtitle || b.subtitle ||
+           a.cueMixEvidence.status!=CueMixEvidence::Status::Present ||
+           CompareCueMixEvidence(a.cueMixEvidence,b.cueMixEvidence)!=CueMixRelation::Compatible)
+            return false;
+        const auto& r=a.cueMixEvidence.captionBounds;
+        const auto x=a.frame.planes[0].texture,y=b.frame.planes[0].texture;
+        return x && y && x->params.w==y->params.w && x->params.h==y->params.h &&
+            SameRect(r,b.cueMixEvidence.captionBounds) &&
+            r.x0>=0 && r.y0>=0 && r.x0<r.x1 && r.y0<r.y1 &&
+            r.x1<=x->params.w && r.y1<=x->params.h;
+    }
+    enum class FilmFiGuard { Clear, Continuity, Geometry, Protected };
+    FilmFiGuard CheckFilmFiPair(size_t index,const pl_frame& source) const {
+        if(index+1>=history.size())return FilmFiGuard::Continuity;
+        const auto& a=*history[index];const auto& b=*history[index+1];
+        // Same-geometry raw and normalized packets are still different
+        // processing contracts. Never interpolate across that boundary.
+        // Present a retiring center exactly once without blending it into
+        // either the previous or the new subtitle treatment.
+        if(NativeSubtitleTail(a.sequence) || NativeSubtitleTail(b.sequence) ||
+           a.rawSubtitleFallback!=b.rawSubtitleFallback)return FilmFiGuard::Protected;
+        if(a.nativeSegment!=b.nativeSegment || b.sequence!=a.sequence+1 ||
+           std::abs((b.pts-a.pts)/sourceDuration-1.0)>.02)
+            return FilmFiGuard::Continuity;
+        if(a.presentation.valid!=b.presentation.valid||
+           a.presentation.outputContract!=b.presentation.outputContract||
+           !SameRect(a.presentation.sourceCrop,b.presentation.sourceCrop)||
+           !CompatiblePresentation(a,b,source.crop))return FilmFiGuard::Geometry;
+        if(!composition && !a.rawSubtitleFallback)return FilmFiGuard::Clear;
+        // Match Smooth Motion's stable-cue rule only for fully composed
+        // sources. Raw strokes cannot establish ownership or placement.
+        if(MatchingFilmFiCaption(a,b))return FilmFiGuard::Clear;
+        const bool clear=(a.rawSubtitleFallback || (a.completeComposition && b.completeComposition)) &&
+            ClearCuePair(a,b);
+        return clear?FilmFiGuard::Clear:FilmFiGuard::Protected;
+    }
+    bool FilmFiPair(size_t index,const pl_frame& source) const {
+        return CheckFilmFiPair(index,source)==FilmFiGuard::Clear;
+    }
+    void CountFilmFiFallback(bool ready,FilmFiGuard guard,VpFilmFi::Lookup lookup) {
+        auto& f=processingStatistics.filmFiReasons;
+        ++processingStatistics.filmFiFallback;
+        if(!ready)++f.unavailable;
+        else if(guard==FilmFiGuard::Protected)++f.protectedCue;
+        else if(guard==FilmFiGuard::Geometry)++f.geometry;
+        else if(guard==FilmFiGuard::Continuity)++f.continuity;
+        else if(lookup==VpFilmFi::Lookup::Policy)++f.policy;
+        else if(lookup==VpFilmFi::Lookup::Pending)++f.pending;
+        else if(lookup==VpFilmFi::Lookup::Phase)++f.phase;
+        else if(lookup==VpFilmFi::Lookup::Strength)++f.strength;
+        else ++f.missing;
+    }
+    // For matched-rate sports conversion the closing anchor is needed
+    // when drawing the opening anchor. Its first replacement is due one
+    // display tick later. Film keeps its existing two-frame schedule.
+    size_t FilmFiStride() const {
+        return settings.filmFiSports && settings.filmFiSportsFps==20 ? 3u : 2u;
+    }
+    void RecycleFilmFiSurfaces(size_t floor) {
+        // D3D copies to the worker mailboxes are ordered before later writes
+        // on this GPU. Move only storage, never a packet's pixels or metadata.
+        const size_t end=(std::min)(history.size(),floor+FilmFiStride()+1);
+        size_t empty=floor;
+        for(size_t i=0;i<history.size();++i) {
+            if(i>=floor && i<end)continue;
+            auto& old=history[i]->processed[0];
+            if(!old.texture)continue;
+            old.valid=false;
+            old.frame={};
+            while(empty<end && history[empty]->processed[0].texture)++empty;
+            if(empty==end) {
+                pl_tex_destroy(gpu,&old.texture);
+                continue;
+            }
+            auto& dst=history[empty++]->processed[0];
+            dst.valid=false;
+            dst.texture=old.texture;
+            old.texture=nullptr;
+            ++processingStatistics.filmFiRecycledSurfaces;
+        }
+    }
+    static bool PresentFilmFi(pl_renderer renderer,const pl_frame& picture,
+        const pl_frame& target,const pl_render_params& params) {
+        pl_frame destination=target;
+        destination.lut=nullptr;destination.icc=nullptr;destination.profile={};
+        auto present=pl_render_fast_params;
+        present.dither_params=params.dither_params;present.error_diffusion=params.error_diffusion;
+        present.blend_params=params.blend_params;present.dynamic_constants=true;
+        present.info_callback=params.info_callback;present.info_priv=params.info_priv;
+        return pl_render_image(renderer,&picture,&destination,&present);
+    }
+    // Called only by startup shader preparation with synthetic images. Exercise
+    // the identical FP16 source and final dither paths without starting CUDA,
+    // feeding a live renderer's peak history or manufacturing a display tick.
+    static bool WarmFilmFi(pl_gpu device,pl_renderer renderer,const pl_frame& source,
+        const pl_frame& target,pl_render_params& params) {
+        TemporalRenderer warm;
+        warm.mixing=warm.filmFiActive=true;
+        Stored::Processed* frame=nullptr;
+        const bool ok=warm.Capture(device,source,1) &&
+            warm.ProcessSource(renderer,0,0,source,target,params,1,frame,nullptr) &&
+            PresentFilmFi(renderer,frame->frame,target,params);
+        warm.Clear();
+        return ok;
+    }
+    // Exercise each descriptor layout once with a tiny FP16 input, before
+    // capture. All processing sliders use uniforms on the same three paths.
+    static bool WarmFilmFiBlends(pl_gpu device) {
+        pl_tex_params p{};
+        p.w=p.h=64;
+        p.format=pl_find_fmt(device,PL_FMT_FLOAT,4,16,0,
+            static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE|PL_FMT_CAP_RENDERABLE|PL_FMT_CAP_BLITTABLE));
+        p.sampleable=p.renderable=p.blit_dst=true;
+        if(!p.format)return false;
+        // libplacebo requires distinct texture objects per descriptor.
+        pl_tex input[4]{};
+        const float black[4]={0,0,0,1};
+        for(auto& texture:input) {
+            texture=pl_tex_create(device,&p);
+            if(!texture) {
+                for(auto& allocated:input)pl_tex_destroy(device,&allocated);
+                return false;
+            }
+            pl_tex_clear(device,texture,black);
+        }
+        TemporalRenderer warm;
+        warm.gpu=device;
+        warm.settings.filmFi=warm.settings.filmFiSports=true;
+        const bool sports=warm.SportsPicture(input[0],input[1])!=nullptr;
+        warm.settings.filmFiSportsFps=60;
+        const bool native=warm.SportsPicture(input[0],input[1],input[2])!=nullptr;
+        warm.settings.filmFiSportsMode="native_five";
+        const bool guarded=warm.SportsPicture(input[0],input[1],input[2],input[3])!=nullptr;
+        warm.Clear();
+        for(auto& texture:input)pl_tex_destroy(device,&texture);
+        return sports && native && guarded;
+    }
+    bool EnsureFilmFiSurface(pl_tex original) {
+        pl_tex_params storage{};
+        storage.w=original->params.w;storage.h=original->params.h;
+        storage.format=original->params.format;
+        storage.renderable=true;storage.sampleable=true;storage.blit_dst=true;
+        return pl_tex_recreate(gpu,&compositionSurface,&storage);
+    }
+    // ProcessSource has already scaled and tone-mapped the complete RGB
+    // picture. Map the subtitle support into that FP16 surface, accounting
+    // for source cropping and letterboxing. An unspecified crop is full.
+    static bool MapFilmFiCaption(pl_rect2d bounds,int w,int h,pl_rect2df s,
+                                 int width,int height,pl_rect2df d,pl_rect2d& dst) {
+        auto axis=[](int start,int end,int size,float s0,float s1,float d0,float d1,
+                     int limit,int& lo,int& hi) {
+            if(s0==0 && s1==0)s1=float(size);
+            if(d0==0 && d1==0)d1=float(limit);
+            if(!(s1>s0 && d1>d0) || !std::isfinite(s1-s0) || !std::isfinite(d1-d0) ||
+               start<0 || end<=start || end>size || limit<=0 || start>=s1 || end<=s0)return false;
+            const double scale=double(d1-d0)/(s1-s0);
+            // Round outwards and include the scaled edge filter footprint.
+            const double pad=2.0*(std::max)(1.0,scale);
+            const double a=d0+(start-double(s0))*scale-pad,b=d0+(end-double(s0))*scale+pad;
+            if(!(a<limit && b>0))return false;
+            lo=int(std::floor((std::max)(0.0,a)));
+            hi=int(std::ceil((std::min)(double(limit),b)));
+            return hi>lo;
+        };
+        return axis(bounds.x0,bounds.x1,w,s.x0,s.x1,d.x0,d.x1,width,dst.x0,dst.x1) &&
+               axis(bounds.y0,bounds.y1,h,s.y0,s.y1,d.y0,d.y1,height,dst.y0,dst.y1);
+    }
+    pl_tex PreserveFilmFiCaption(pl_tex generated,pl_tex original,pl_rect2d dst) {
+        if(!generated || !original || !original->params.blit_src ||
+           generated->params.format!=original->params.format ||
+           generated->params.w!=original->params.w || generated->params.h!=original->params.h)
+            return nullptr;
+        // Native 60 has already drawn into our private surface. Other
+        // modes can return a shared provider slot. Never write into a slot,
+        // history, or a surface still needed by a subsequent output tick.
+        if(generated!=compositionSurface) {
+            if(!generated->params.blit_src || !EnsureFilmFiSurface(original))return nullptr;
+            pl_tex_blit_params copy{};
+            copy.src=generated;copy.dst=compositionSurface;
+            pl_tex_blit(gpu,&copy);
+        }
+        pl_tex_blit_params region{};
+        region.src=original;region.dst=compositionSurface;
+        region.src_rc=region.dst_rc={dst.x0,dst.y0,0,dst.x1,dst.y1,1};
+        pl_tex_blit(gpu,&region);
+        return compositionSurface;
+    }
+    // Strength controls same-time pixel influence, never motion phase.
+    // A full-strength replacement bypasses mixing. Native always keeps its center.
+    pl_tex SportsPicture(pl_tex original,pl_tex generated,pl_tex following=nullptr,pl_tex nextReal=nullptr) {
+        if(!generated || (!following && settings.filmFiStrength==100))return generated;
+        if(!sportsBlend)sportsBlend=pl_dispatch_create(gpu->log,gpu);
+        if(!sportsBlend)return nullptr;
+        if(!EnsureFilmFiSurface(original))return nullptr;
+        pl_dispatch_reset_frame(sportsBlend);
+        auto shader=pl_dispatch_begin(sportsBlend);
+        if(!shader)return nullptr;
+        const bool variant=following && settings.GuardGraphics();
+        if(variant && !nextReal) {
+            pl_dispatch_abort(sportsBlend,&shader);
+            return nullptr;
+        }
+        pl_shader_desc images[4]{};
+        const int count=variant?4:following?3:2;
+        for(int i=0;i<count;++i) {
+            images[i].desc.name=i==3?"nextReal":i==2?"following":i?"midpoint":"original";
+            images[i].desc.type=PL_DESC_SAMPLED_TEX;
+            images[i].binding.object=i==3?nextReal:i==2?following:i?generated:original;
+        }
+        const float weight=following?settings.NativeSideWeight():settings.filmFiStrength*.01f;
+        // Keep sensitivity edits out of the shader source and pass cache key.
+        const float riskGain=settings.GhostGain(),motionGain=settings.GraphicsGain();
+        pl_shader_var values[]={{pl_var_float("amount"),&weight,true},
+            {pl_var_float("riskGain"),&riskGain,true},{pl_var_float("motionGain"),&motionGain,true}};
+        pl_custom_shader blend{};
+        blend.description="FilmFI Sports influence";
+        blend.output=PL_SHADER_SIG_COLOR;
+        blend.descriptors=images;blend.num_descriptors=count;
+        blend.variables=values;blend.num_variables=count-1;
+        // Generated samples are symmetric about the actual captured frame.
+        // Attenuate both equally where their average disagrees strongly
+        // with that frame, e.g. a small ball against the crowd. This is
+        // an RGB consistency check, not a motion classifier.
+        if(following) {
+            blend.description="FilmFI Native 60 centered exposure";
+            // Suppress displaced estimates in stationary score graphics
+            // using the already processed, exact next source. The adaptive
+            // jobs store camera confidence in alpha. Ultra and Five supply
+            // one there. Both sides must agree with the current picture.
+            if(variant)blend.body=
+                       "ivec2 p=ivec2(gl_FragCoord.xy);"
+                       "vec4 center=texelFetch(original,p,0);"
+                       "vec4 a=texelFetch(midpoint,p,0);"
+                       "vec4 b=texelFetch(following,p,0);"
+                       "vec3 change=abs(texelFetch(nextReal,p,0).rgb-center.rgb);"
+                       "float moving=smoothstep(0.001,0.006,motionGain*max(change.r,max(change.g,change.b)));"
+                       "vec3 delta=max(abs(a.rgb-center.rgb),abs(b.rgb-center.rgb));"
+                       "float risk=max(delta.r,max(delta.g,delta.b));"
+                       "float trust=clamp(min(a.a,b.a),0.0,1.0)*(1.0-smoothstep(0.12,0.32,riskGain*risk));"
+                       "color=vec4(mix(center.rgb,0.5*(a.rgb+b.rgb),2.0*amount*trust*moving),center.a);";
+            else blend.body="ivec2 p=ivec2(gl_FragCoord.xy);"
+                       "vec4 center=texelFetch(original,p,0);"
+                       "vec3 side=0.5*(texelFetch(midpoint,p,0).rgb+texelFetch(following,p,0).rgb);"
+                       "vec3 delta=abs(side-center.rgb);"
+                       "float risk=max(delta.r,max(delta.g,delta.b));"
+                       "float exposure=2.0*amount*(1.0-smoothstep(0.12,0.32,riskGain*risk));"
+                       "color=vec4(mix(center.rgb,side,exposure),center.a);";
+        } else blend.body="ivec2 p=ivec2(gl_FragCoord.xy);"
+                   "color=mix(texelFetch(original,p,0),texelFetch(midpoint,p,0),amount);";
+        if(!pl_shader_custom(shader,&blend)) {
+            pl_dispatch_abort(sportsBlend,&shader);
+            return nullptr;
+        }
+        pl_dispatch_params run{};
+        run.shader=&shader;run.target=compositionSurface;
+        return pl_dispatch_finish(sportsBlend,&run)?compositionSurface:nullptr;
+    }
+    // Movie draws look up A/B while queuing B/C. A subtitle change can
+    // forbid blending one pair without invalidating either packet's own
+    // source processing. Keep the existing one-new-surface-per-draw limit
+    // so a cue change does not force all three renders onto the next input.
+    struct FilmFiPreparationPlan {
+        size_t ahead=0;
+        bool dispatch=false;
+    };
+    FilmFiPreparationPlan PlanFilmFiPreparation(size_t floor,const pl_frame& source,
+        FilmFiGuard first,bool unwarped) const {
+        FilmFiPreparationPlan plan{};
+        const size_t stride=FilmFiStride();
+        for(size_t i=1;i<=stride && floor+i<history.size();++i) {
+            const auto edge=i==1?first:CheckFilmFiPair(floor+i-1,source);
+            if(edge!=FilmFiGuard::Clear) {
+                if(edge!=FilmFiGuard::Protected || settings.filmFiSports || !unwarped ||
+                   !composition || !ProgressiveMix())break;
+                const auto& a=*history[floor+i-1];
+                const auto& b=*history[floor+i];
+                // Exclude the early protection cases that precede the pair's
+                // continuity and geometry checks. Prime only verified changes
+                // within one presentation, never missing evidence or a reset.
+                if(a.rawSubtitleFallback || b.rawSubtitleFallback ||
+                   NativeSubtitleTail(a.sequence) || NativeSubtitleTail(b.sequence) ||
+                   !a.completeComposition || !b.completeComposition ||
+                   !a.presentation.valid || !b.presentation.valid ||
+                   !a.presentation.cleaned || !b.presentation.cleaned ||
+                   CompareCueMixEvidence(a.cueMixEvidence,b.cueMixEvidence)!=CueMixRelation::Changed)break;
+            }
+            plan.ahead=i;
+            plan.dispatch=i==stride && edge==FilmFiGuard::Clear;
+        }
+        return plan;
+    }
+    bool RenderFilmFi(pl_renderer renderer,const pl_frame& source,const pl_frame& target,
+        pl_render_params& params,uint64_t epoch,DeadlineDispatchTrace* trace) {
+        const auto sequence=SelectedPacketSequence();
+        size_t floor=0;
+        while(floor<history.size() && history[floor]->sequence!=sequence)++floor;
+        if(floor==history.size()||target.num_planes!=1||!target.planes[0].texture)return false;
+        const auto output=target.planes[0].texture;
+        const int width=output->params.w,height=output->params.h;
+        using Clock=std::chrono::steady_clock;
+        const auto start=Clock::now();
+        RecycleFilmFiSurfaces(floor);
+        const auto before=processingStatistics.sourceRenders;
+        Stored::Processed* current=nullptr;
+        if(!ProcessSource(renderer,floor,0,source,target,params,epoch,current,trace))return false;
+        if(trace)trace->AddCandidate(sequence);
+        uint64_t processed=processingStatistics.sourceRenders!=before?sequence:0;
+        const auto currentEnd=Clock::now();
+        // Adaptive Sports already selects its own two networks on V4.
+        // Keep its default job compatible with that provider.
+        const VpFilmFi::Processing policy{
+            settings.Sports30("adaptive")?720u:settings.AnalysisWidth(),settings.RetryFast()?1u:0u,
+            settings.PanLimitBps(),settings.ExposureSpacing(),settings.CameraSensitivity()};
+        bool ready=filmFi.Start(gpu,width,height,policy);
+        auto guard=CheckFilmFiPair(floor,source);
+        const auto& selected=*history[floor];
+        pl_rect2d caption{};
+        if(guard==FilmFiGuard::Clear && selected.hasSubtitle) {
+            const auto src=selected.frame.planes[0].texture;
+            // A custom warp or rotation needs its own coordinate proof.
+            if(!src || current->sourceRotation!=PL_ROTATION_0 || current->targetRotation!=PL_ROTATION_0 ||
+               !current->hooks.empty() || !MapFilmFiCaption(selected.cueMixEvidence.captionBounds,
+                src->params.w,src->params.h,current->sourceCrop,width,height,current->targetCrop,caption)) {
+                guard=FilmFiGuard::Protected;
+                ++processingStatistics.filmFiCaptionFallbacks;
+            }
+        }
+        const bool pair=ready && guard==FilmFiGuard::Clear;
+        const bool sports=settings.filmFiSports;
+        const size_t stride=FilmFiStride();
+        const size_t offset=sports ? (sequence-sportsOrigin)%stride : 0;
+        const bool middle=offset!=0;
+        const auto mode=settings.SportsEffect();
+        const bool native=settings.Native60();
+        const bool dual=mode=="subframe" || mode=="pan";
+        // A dual job owns its midpoint and closing tick. The next job
+        // submitted on the closing tick uses the other mailbox.
+        const size_t position=dual && !middle ? stride : offset;
+        const bool replacement=!native && position!=0;
+        // Prime at most one extra surface per sports tick. Once primed,
+        // only one new picture has to be processed, in chronological order.
+        Stored::Processed* frames[4]={current};
+        auto prepare=[&](size_t i,Stored::Processed*& result) {
+            if(processingStatistics.sourceRenders-before>=(sports?2u:1u) &&
+               !MatchesProcessedOutput(history[i]->processed[0],source,target,params,epoch,width,height))return false;
+            const auto prior=processingStatistics.sourceRenders;
+            const bool ok=ProcessSource(renderer,i,0,source,target,params,epoch,result,trace);
+            if(processingStatistics.sourceRenders!=prior)processed=history[i]->sequence;
+            return ok;
+        };
+        const auto plan=ready?PlanFilmFiPreparation(floor,source,guard,
+            current->sourceRotation==PL_ROTATION_0 && current->targetRotation==PL_ROTATION_0 &&
+            current->hooks.empty()):FilmFiPreparationPlan{};
+        size_t prepared=0;
+        for(size_t i=1;i<=plan.ahead;++i) {
+            if(!prepare(floor+i,frames[i]))break;
+            prepared=i;
+        }
+        const auto prepEnd=Clock::now();
+        auto* b=frames[1];
+        VpFilmFi::Lookup lookup=VpFilmFi::Lookup::Missing;
+        pl_tex generated=nullptr;
+        auto reason=guard;
+        if(native) {
+            using Effect=VpFilmFi::Effect;
+            const auto effect=settings.FiveSamples()?
+                (settings.AdaptiveExposure()?Effect::NativeFiveAdaptive:Effect::NativeFive):
+                (settings.AdaptiveExposure()?Effect::NativeAdaptive:Effect::Standard);
+            // Resolve both adjacent averages before changing either slot.
+            // Each contributes one midpoint or two quarter phases centered
+            // on this exact input, including on odd ticks.
+            if(!floor)reason=FilmFiGuard::Continuity;
+            else if(reason==FilmFiGuard::Clear)reason=CheckFilmFiPair(floor-1,source);
+            const bool eligible=ready && reason==FilmFiGuard::Clear && b;
+            pl_tex left=nullptr,right=nullptr;
+            VpFilmFi::Lookup leftResult{},rightResult{};
+            if(eligible) {
+                // Donation of an old texture preserves its unique signature.
+                // A rebuilt source or a gap cannot match an earlier midpoint.
+                const auto prior=history[floor-1]->processed[0].signature;
+                // The right pair has its own deadline even if left is missing.
+                left=filmFi.Find(prior,current->signature,.5,100,&leftResult,&effect,policy);
+                right=filmFi.Find(current->signature,b->signature,.5,100,&rightResult,&effect,policy);
+                lookup=left?rightResult:leftResult; // Existing first-failure priority.
+            }
+            const bool both=left && right;
+            const auto destination=prepared==2?filmFi.NextNativeOutput(left,right):VpFilmFi::NativeOutput{};
+            const auto submitNative=[&] {
+                VpFilmFi::Job job{};
+                job.a=b->signature;job.b=frames[2]->signature;
+                job.phase[0]=.5;job.count=1;job.strength=100;job.effect=effect;
+                if(filmFi.Submit(b->texture,frames[2]->texture,job,destination,policy)) {
+                    ++processingStatistics.filmFiQueued;
+                    ++processingStatistics.nativePairs;
+                }
+            };
+            // V4 can populate an independent output while the current center
+            // is blended. Submission failure can release all wrapped views.
+            if(destination.early) {
+                submitNative();
+                ready=filmFi.ViewsAvailable();
+            }
+            if(both && ready)generated=SportsPicture(current->texture,left,right,b->texture);
+            if(eligible)filmFi.ObserveNative(leftResult,rightResult,generated!=nullptr);
+            if(both && !generated)lookup=VpFilmFi::Lookup::Missing;
+            // Older providers overwrite a sampled output, so their fence
+            // must remain after this center's last read.
+            if(prepared==2 && !destination.early)submitNative();
+        } else if(prepared==stride && sports && !middle) {
+            // One flow estimate per pair of real anchors. Ask for both
+            // thirds together so the second output needs no extra inference.
+            VpFilmFi::Job job{};
+            job.a=current->signature;job.b=frames[stride]->signature;
+            using Effect=VpFilmFi::Effect;
+            job.effect=mode=="subframe"?Effect::Subframe:mode=="pan"?Effect::Pan:
+                mode=="adaptive"?Effect::Adaptive:Effect::Standard;
+            job.count=unsigned(stride-1+dual);job.strength=100;
+            for(unsigned i=0;i<job.count;++i)job.phase[i]=double(i+1)/stride;
+            if(filmFi.Submit(current->texture,frames[stride]->texture,job,{},policy)) {
+                ++processingStatistics.filmFiQueued;
+                Stored::SportsRequest request{};
+                for(size_t i=0;i<=stride;++i)request.signatures[i]=frames[i]->signature;
+                for(size_t i=1;i<=job.count;++i)history[floor+i]->sports=request;
+            }
+        } else if(!sports && plan.dispatch && prepared==stride) {
+            auto* c=frames[2];
+            const double from=history[floor+1]->pts,to=history[floor+2]->pts;
+            VpFilmFi::Job job{};
+            job.a=b->signature;job.b=c->signature;job.strength=settings.filmFiStrength;
+            for(int i=1;i<=6 && job.count<VpFilmFi::MaxOutputs;++i) {
+                const double tick=outputPts+i*displayDuration;
+                if(tick>=to-1e-8)break;
+                if(tick>from+1e-8)job.phase[job.count++]=(tick-from)/(to-from);
+            }
+            if(filmFi.Submit(b->texture,c->texture,job,{},policy))++processingStatistics.filmFiQueued;
+        }
+        const auto submitEnd=Clock::now();
+        auto picture=current->frame;
+        const double phase=b?(outputPts-history[floor]->pts)/(history[floor+1]->pts-history[floor]->pts):0;
+        if(replacement) {
+            auto& request=history[floor]->sports;
+            // Validate the full span again on each tick. A late first
+            // third falls back to its own original without vetoing the next.
+            const size_t ahead=stride-position;
+            bool exact=floor>=position && history.size()>floor+ahead;
+            if(!exact)reason=FilmFiGuard::Continuity;
+            else {
+                for(size_t i=0;i<stride && reason==FilmFiGuard::Clear;++i)
+                    reason=CheckFilmFiPair(floor-position+i,source);
+                for(size_t i=0;i<=stride && exact;++i)
+                    exact=request.signatures[i] &&
+                        request.signatures[i]==history[floor-position+i]->processed[0].signature;
+            }
+            if(ready && reason==FilmFiGuard::Clear && exact && prepared>=ahead &&
+               (!request.decided || request.used)) {
+                generated=SportsPicture(current->texture,filmFi.Find(request.signatures[0],
+                    request.signatures[stride],double(position)/stride,100,&lookup,nullptr,policy));
+            }
+            request.decided=true;request.used=generated!=nullptr;
+        } else if(!sports && pair && b) {
+            generated=filmFi.Find(current->signature,b->signature,phase,settings.filmFiStrength,&lookup,nullptr,policy);
+        }
+        if(generated && selected.hasSubtitle) {
+            generated=PreserveFilmFiCaption(generated,current->texture,caption);
+            if(!generated) {
+                ++processingStatistics.filmFiCaptionFallbacks;
+                reason=FilmFiGuard::Protected;
+            }
+        }
+        cueBoundaryDecision=generated?(selected.hasSubtitle?"filmfi-caption":sports?"filmfi-sports":"filmfi"):
+            reason==FilmFiGuard::Clear?"filmfi-source":"filmfi-guard";
+        if(generated) {
+            picture.planes[0].texture=generated;
+            if(trace && native)trace->AddCandidate(history[floor-1]->sequence);
+            if(trace && replacement)trace->AddCandidate(history[floor-position]->sequence);
+            if(trace)trace->AddCandidate(history[floor+(replacement?stride-position:1)]->sequence);
+        }
+        const bool rendered=PresentFilmFi(renderer,picture,target,params);
+        if(rendered) {
+            ++processingStatistics.outputRenders;
+            if(native) {
+                if(generated)++processingStatistics.nativeBlends;
+                else ++processingStatistics.nativeFallbacks;
+            }
+            if(generated) {
+                ++processingStatistics.filmFiGenerated;
+                if(selected.hasSubtitle)++processingStatistics.filmFiCaptionBlends;
+                if(sports && stride==3) {
+                    if(offset==1)++processingStatistics.sportsFirstThird;
+                    else ++processingStatistics.sportsSecondThird;
+                }
+            } else if(native || replacement || outputPts>history[floor]->pts+1e-8)CountFilmFiFallback(ready,reason,lookup);
+            else ++processingStatistics.filmFiOriginal;
+            lastHdrStatus=current->hdrStatus;lastHdrStatusAvailable=true;
+            lastSubtitleSequence=SelectedSubtitleSequence();
+        }
+        const auto end=Clock::now();
+        const auto ms=[](Clock::duration d){return std::chrono::duration<double,std::milli>(d).count();};
+        if(ms(end-start)>filmFiPeak.totalMs) {
+            filmFiPeak={sequence,processed,ms(end-start),ms(currentEnd-start),
+                ms(prepEnd-currentEnd),ms(submitEnd-prepEnd),ms(end-submitEnd)};
+        }
+        return rendered;
+    }
     bool RenderProcessed(pl_renderer renderer,const pl_frame& source,
         const pl_frame& target,pl_render_params& params,uint64_t epoch,DeadlineDispatchTrace* trace=nullptr) {
         lastHdrStatusAvailable=false;lastHdrStatus={};
@@ -1448,6 +2236,10 @@ public:
         lastSubmittedField=PL_FIELD_NONE;
         lastHdrStatusAvailable=false;lastHdrStatus={};
         if (completedDirectDraw) return completedDirectDraw>0;
+        // The host skips preroll before acquiring the swapchain. A direct
+        // caller also must not select a future packet before the first floor.
+        if(FilmFiActive())
+            return SelectedPacketSequence() && RenderFilmFi(renderer,source,target,params,epoch,trace);
         if(CompleteCompositionSelected())return RenderCompleteComposition(source,target,params,epoch,nullptr,trace);
         if(composition&&Active())return RenderProcessed(renderer,source,target,params,epoch,trace);
         if(!Active()||history.empty())return pl_render_image(renderer,&source,&target,&params);

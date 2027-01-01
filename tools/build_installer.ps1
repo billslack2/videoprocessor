@@ -113,6 +113,10 @@ try {
         schemaVersion=1; applicationId=$(if ($Flavor -eq 'full') { 'VideoProcessor-42D852F1-70E9-43ED-8739-D61752106D59' } else { 'VideoProcessorConfig-BA15DBE8-210F-42AA-AE86-B4628395E77F' }); flavor=$Flavor; updateSequence=$ReleaseSequence; updateChannel=$UpdateChannel; rpcVersion=$rpcVersion; configurationVersion=$configurationVersion
         coreVersion=$CoreVersion; build=$identity.build; sourceCommit=$commit; sourceFingerprint=$identity.fingerprint; dirty=$identity.dirty; uninstallEntryPoint=$(if ($Flavor -eq 'full') { 'Uninstall VideoProcessor.lnk' } else { 'Uninstall VideoProcessor Config.lnk' }); runtimeMode='app-local'; appLocalRuntime=$localRuntime; installerSupport=$installerSupport; compiler='Inno Setup 6.7.3'; files=$files; cleanupFiles=$cleanupFiles
     } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $payload 'INSTALL-MANIFEST.json') -Encoding UTF8
+    if ($Flavor -eq 'full') {
+        & (Join-Path $PSScriptRoot 'test_filmfi_package_contract.ps1')
+        & (Join-Path $PSScriptRoot 'test_filmfi_package.ps1') -PayloadRoot $payload -BuildRoot (Join-Path $root 'x64\Release')
+    }
     $include = Join-Path $artifactRoot ('installer-payload-' + $Flavor + '.iss')
     $lines = @(foreach ($entry in $files) {
         $relative = $entry.path.Replace('/','\')
@@ -168,6 +172,9 @@ try {
         try {
             & (Join-Path $PSScriptRoot 'test_release_defender.ps1') -Path $zip
             & (Join-Path $PSScriptRoot 'test_portable_config.ps1') -ZipPath $zip
+            if ($Flavor -eq 'full') {
+                & (Join-Path $PSScriptRoot 'test_filmfi_package.ps1') -ZipPath $zip -BuildRoot (Join-Path $root 'x64\Release')
+            }
         } catch {
             if (Test-Path -LiteralPath $zip -PathType Leaf) {
                 Move-Item -LiteralPath $zip -Destination ($zip + '.invalid-' + [guid]::NewGuid().ToString('N'))

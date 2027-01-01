@@ -400,6 +400,21 @@ namespace SubtitleBoxLookahead
         const auto& bounds=current?shared.bounds:shared.inspectionCandidate.bounds;
         return (current || retained) && observation.pictureTop==bounds.top && observation.pictureBottom==bounds.bottom;
     }
+    // A complete negative search at shared planes can request a bounded
+    // motion-only raster check when dark pixels obscure the physical edges.
+    // It is not an absence verdict, a placement decision or a crop proof.
+    inline bool NeedsRetainedPlaneMixScan(const SubtitleBoxObservation& o)
+    {
+        if (!o.sharedProbeAttempted || !HasSharedNativeGeometry(o) ||
+            (o.inspectionCandidateUsed && o.sharedPicture.inspectionCandidate.discardedBottomOnly) ||
+            !o.text.topSearchComplete || !o.text.bottomSearchComplete ||
+            !o.text.diagnosticReason || std::strcmp(o.text.diagnosticReason,"no-bright-ink")!=0)
+            return false;
+        const int tolerance=(std::min)((std::max)(1,o.height/180),o.nearBarDistance);
+        return o.inspectionCandidateUsed || !o.barAuthority ||
+            std::abs(o.barEvidence.top-o.pictureTop)>tolerance ||
+            std::abs(o.barEvidence.bottom-o.pictureBottom)>tolerance;
+    }
     inline bool HasCurrentSharedGlyphSupport(const SubtitleBoxObservation& observation)
     {
         return HasSharedNativeGeometry(observation) && observation.analyzed &&

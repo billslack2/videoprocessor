@@ -5,6 +5,7 @@
 #include <DisplayModeTarget.h>
 
 #include <limits>
+#include <algorithm>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -13,6 +14,183 @@ namespace Tests
 	TEST_CLASS(DisplayRefreshRatePolicyTests)
 	{
 	public:
+        TEST_METHOD(FilmFiPreferDoubleRequiresTheRightRateFamilyBeforeAuto)
+        {
+            using F=FilmFiRefreshMode;
+            using R=DisplayRefreshRational;
+            const R fractional{24000,1001},ntsc{60000,1001},doubled{48000,1001};
+            const std::vector<R> all{{24,1},{48,1},{50,1},{60,1},ntsc,doubled};
+            for(const auto input:FilmFiInputs) {
+                const auto ranked=RankDisplayRefreshModesForInput(input,false,all,F::PreferDouble);
+                Assert::IsTrue(!ranked.empty() && ranked.front().doubledRate);
+                Assert::IsTrue(DisplayRefreshRatesExactlyEqual(ranked.front().selected,
+                    {input.numerator*2,input.denominator}));
+                Assert::IsTrue(std::count_if(ranked.begin(),ranked.end(),[&](const auto& candidate) {
+                    return DisplayRefreshRatesExactlyEqual(candidate.selected,ranked[0].selected);
+                })==1);
+            }
+            auto first=[](R input,const std::vector<R>& available) {
+                return RankDisplayRefreshModesForInput(input,false,available,F::PreferDouble).at(0).selected;
+            };
+            Assert::IsTrue(DisplayRefreshRatesExactlyEqual(first(fractional,{{48,1},ntsc}),ntsc));
+            Assert::IsTrue(DisplayRefreshRatesExactlyEqual(first({24,1},{doubled,{60,1}}),{60,1}));
+            Assert::IsTrue(DisplayRefreshRatesExactlyEqual(first({23976,1000},all),doubled));
+            Assert::IsTrue(DisplayRefreshRatesExactlyEqual(first({24,1},{{60,1},{48001,1000}}),{48001,1000}));
+            Assert::IsTrue(DisplayRefreshRatesExactlyEqual(first(fractional,{fractional}),fractional));
+            Assert::IsTrue(DisplayRefreshRatesExactlyEqual(first({60,1},all),{60,1}));
+            Assert::IsTrue(DisplayRefreshRatesExactlyEqual(first({24,1},all),{48,1}));
+            for(const char* preference:{"prefer_2x","advanced"})
+                Assert::IsTrue(FilmFiSportsRefreshMode(ntsc,false,preference)==F::Off);
+        }
+
+        TEST_METHOD(FilmFiAdvancedRespectsRastersAvailabilityOrderAndAuto)
+        {
+            const DisplayOutputMode primary{1920,1080,{48,1}},backup{3840,2160,{50,1}},
+                uhd{3840,2160,{48,1}},automatic{3840,2160,{60,1}};
+            FilmFiRefreshRequest request=FilmFiRefreshMode::Advanced;
+            request.preferred=primary;
+            request.fallback=backup;
+            const std::vector<DisplayOutputMode> all{automatic,uhd,backup,primary};
+            const auto ranked=RankDisplayOutputModesForInput({24,1},false,all,all,request);
+            Assert::IsTrue(ranked.size()==4 && DisplayOutputModesExactlyEqual(ranked[0].mode,primary) &&
+                DisplayOutputModesExactlyEqual(ranked[1].mode,backup) &&
+                DisplayOutputModesExactlyEqual(ranked[2].mode,automatic));
+            const auto native=RankNativeDisplayModes({24,1},false,{60,1},3840,2160,all,request);
+            Assert::IsTrue(native.size()==3 && DisplayOutputModesExactlyEqual(native[0].mode,backup));
+            const auto absent=RankDisplayOutputModesForInput({24,1},false,all,{automatic,backup},request);
+            Assert::IsTrue(absent.size()==2 && DisplayOutputModesExactlyEqual(absent[0].mode,backup));
+            const auto restricted=RankDisplayOutputModesForInput({24,1},false,{uhd,automatic},all,request);
+            Assert::IsTrue(restricted.size()==2 && DisplayOutputModesExactlyEqual(restricted[0].mode,automatic));
+            const auto desktop=RankDisplayRefreshModesForInput({24,1},false,{{60,1},{50,1},{48,1}},request);
+            Assert::IsTrue(desktop.size()==3 && desktop[0].selected.numerator==48 &&
+                desktop[1].selected.numerator==50 && desktop[2].selected.numerator==60);
+            request.fallback=primary;
+            Assert::IsTrue(RankDisplayOutputModesForInput({24,1},false,all,all,request).size()==4);
+            Assert::IsTrue(RankDisplayRefreshModesForInput({30,1},true,{{60,1},{48,1}},request).front().selected.numerator==60);
+        }
+
+        TEST_METHOD(FilmFiBestMatchesBroadcastAndIntegerInputsBeforeNormalFallback)
+        {
+            using F=FilmFiRefreshMode;
+            using R=DisplayRefreshRational;
+            const R film{24000,1001},ntsc{60000,1001},sixty{60,1};
+            const std::vector<R> modes{{24,1},film,sixty,{50,1},{48,1},ntsc};
+            auto first=[&](R input,bool fields=false,F mode=F::Best) {
+                const auto ranked=RankDisplayRefreshModesForInput(input,fields,modes,mode);
+                Assert::IsFalse(ranked.empty());
+                return ranked.front().selected;
+            };
+            Assert::IsTrue(DisplayRefreshRatesExactlyEqual(first(film),ntsc));
+            Assert::IsTrue(DisplayRefreshRatesExactlyEqual(first({23976,1000}),ntsc));
+            Assert::IsTrue(DisplayRefreshRatesExactlyEqual(first({24,1}),sixty));
+            Assert::IsTrue(DisplayRefreshRatesExactlyEqual(first({25,1}),{50,1}));
+            Assert::IsTrue(DisplayRefreshRatesExactlyEqual(first({30000,1001}),ntsc));
+            Assert::IsTrue(DisplayRefreshRatesExactlyEqual(first({30,1}),sixty));
+            Assert::IsTrue(DisplayRefreshRatesExactlyEqual(first({50,1}),{50,1}));
+            Assert::IsTrue(DisplayRefreshRatesExactlyEqual(first({24,1},true),{48,1}));
+            Assert::IsTrue(DisplayRefreshRatesExactlyEqual(first(film,false,F::Off),film));
+            Assert::IsTrue(DisplayRefreshRatesExactlyEqual(first(ntsc),ntsc));
+            Assert::IsTrue(RankDisplayRefreshModesForInput({0,0},false,modes,F::Best).empty());
+            const auto limited=RankDisplayRefreshModesForInput(film,false,{film,{48,1},{75,1}},F::Best);
+            Assert::IsTrue(limited.size()==2 && limited.front().selected.numerator==48 &&
+                DisplayRefreshRatesExactlyEqual(limited.back().selected,film));
+            const auto one=RankDisplayRefreshModesForInput(film,false,{film,{75,1},{120,1}},F::Best);
+            Assert::IsTrue(one.size()==1 && DisplayRefreshRatesExactlyEqual(one.front().selected,film));
+        }
+
+        TEST_METHOD(FilmFiSportsMatchesNativeTimingWithoutRetargetingOtherSignals)
+        {
+            using F=FilmFiRefreshMode;
+            using R=DisplayRefreshRational;
+            const R ntsc{60000,1001},sixty{60,1},wire{59941,1000};
+            const std::vector<DisplayOutputMode> modes{
+                {3840,2160,sixty},{3840,2160,wire},{3840,2160,{24,1}},{3840,2160,{50,1}}};
+            for (auto input : {ntsc,sixty,wire}) {
+                const auto best=FilmFiSportsRefreshMode(input,false,"best");
+                Assert::IsTrue(best==F::Off);
+                const auto ranked=RankNativeDisplayModes(input,false,{24,1},3840,2160,modes,best);
+                const R target=input.numerator==60?sixty:wire;
+                Assert::IsTrue(!ranked.empty() &&
+                    DisplayRefreshRatesExactlyEqual(ranked.front().mode.refreshRate,target));
+                Assert::IsTrue(FilmFiSportsRefreshMode(input,false,"59.94")==F::Fixed5994);
+                Assert::IsTrue(FilmFiSportsRefreshMode(input,false,"60")==F::Fixed60);
+                Assert::IsTrue(FilmFiSportsRefreshMode(input,true,"60")==F::Off);
+            }
+            for (auto input : std::vector<R>{{},{60,0},{24000,1001},{24,1},{25,1},{30000,1001},
+                    {30,1},{50,1},{120,1}}) {
+                for (auto choice : {"best","59.94","60"})
+                    Assert::IsTrue(FilmFiSportsRefreshMode(input,false,choice)==F::Off);
+            }
+            const auto film=RankNativeDisplayModes({24,1},false,ntsc,3840,2160,modes,
+                FilmFiSportsRefreshMode({24,1},false,"60"));
+            Assert::IsTrue(!film.empty() && film.front().mode.refreshRate.numerator==24);
+        }
+
+        TEST_METHOD(FilmFiBestUsesOnlyAvailableTimingAtTheSelectedRaster)
+        {
+            using F=FilmFiRefreshMode;
+            const DisplayRefreshRational film{24000,1001},ntsc{60000,1001};
+            const std::vector<DisplayOutputMode> inventory{
+                {3840,2160,{24,1}},{3840,2160,{50,1}},{3840,2160,{60,1}},
+                {3840,2160,{23976,1000}},{3840,2160,{59941,1000}},{3840,2160,film},
+                {1920,1080,ntsc}};
+            const auto native=RankNativeDisplayModes(film,false,film,3840,2160,inventory,F::Best);
+            Assert::IsTrue(!native.empty() && native.front().mode.width==3840 &&
+                native.front().mode.refreshRate.numerator==59941);
+            const auto advanced=RankDisplayOutputModesForInput(film,false,
+                {inventory[5],inventory[2],{3840,2160,ntsc}},inventory,F::Best);
+            Assert::IsTrue(advanced.size()==2 && advanced[0].mode.refreshRate.numerator==60);
+            const auto only=RankDisplayOutputModesForInput(film,false,{inventory[0]},inventory,F::Best);
+            Assert::IsTrue(only.size()==1 && only[0].mode.refreshRate.numerator==24);
+        }
+
+        TEST_METHOD(FilmFiFixedIsStableAcrossInputsAndNeverSubstitutesTheOtherFamily)
+        {
+            using F=FilmFiRefreshMode;
+            using R=DisplayRefreshRational;
+            const R ntsc{60000,1001},sixty{60,1};
+            for(const auto input:std::vector<R>{{24000,1001},{24,1},{25,1},{30000,1001},{50,1},ntsc,sixty}) {
+                for(bool fields:{false,true}) {
+                    for(auto mode:{F::Fixed5994,F::Fixed60}) {
+                        const auto rate=mode==F::Fixed5994?ntsc:sixty;
+                        const auto wrong=mode==F::Fixed5994?sixty:ntsc;
+                        const auto choices=RankDisplayRefreshModesForInput(input,fields,
+                            {{50,1},ntsc,sixty,{24,1},{48,1}},mode);
+                        Assert::IsTrue(choices.size()==1 && DisplayRefreshRatesExactlyEqual(choices[0].selected,rate));
+                        Assert::IsTrue(RankDisplayRefreshModesForInput(input,fields,{wrong},mode).empty());
+                        Assert::IsTrue(RankNativeDisplayModes(input,fields,wrong,3840,2160,
+                            {{3840,2160,wrong},{1920,1080,rate}},mode).empty());
+                        Assert::IsTrue(RankDisplayOutputModesForInput(input,fields,{{3840,2160,wrong}},
+                            {{3840,2160,wrong},{3840,2160,rate}},mode).empty());
+                    }
+                }
+            }
+            const auto rounded=RankDisplayRefreshModesForInput(sixty,false,{{59941,1000},sixty},F::Fixed5994);
+            Assert::IsTrue(rounded.size()==1 && rounded.front().selected.numerator==59941);
+        }
+
+        TEST_METHOD(FilmFiFixedHandoffComparesWireToWireAcrossRoundedPathRates)
+        {
+            const DisplayRefreshRational film{24000,1001}, menu{60000,1001}, wire{59941,1000};
+            const auto mode=FilmFiRefreshMode::Fixed5994;
+            Assert::IsTrue(SameRefreshSession(film,menu,wire,FixedHandoffSignalRate(menu,wire),true,mode));
+            Assert::IsFalse(SameRefreshSession(film,menu,wire,FixedHandoffSignalRate(wire,menu),true,mode));
+            Assert::IsFalse(SameRefreshSession(film,menu,wire,FixedHandoffSignalRate({60,1},wire),true,mode));
+            Assert::IsFalse(SameRefreshSession(film,menu,wire,FixedHandoffSignalRate({},wire),true,mode));
+        }
+
+        TEST_METHOD(FilmFiFixedHandoffRequiresMatchingActualRateAndSamePhysicalOutput)
+        {
+            using F=FilmFiRefreshMode;
+            const DisplayRefreshRational film{24000,1001},menu{60000,1001},observed{59941,1000};
+            Assert::IsTrue(SameRefreshSession(film,menu,observed,observed,true,F::Fixed5994));
+            Assert::IsFalse(SameRefreshSession(film,menu,observed,observed,false,F::Fixed5994));
+            Assert::IsFalse(SameRefreshSession(film,menu,observed,menu,true,F::Fixed5994));
+            Assert::IsFalse(SameRefreshSession(film,menu,observed,observed,true,F::Fixed60));
+            Assert::IsFalse(SameRefreshSession(film,menu,observed,observed,true,F::Best));
+            Assert::IsFalse(SameRefreshSession(film,{},observed,observed,true,F::Fixed5994));
+        }
+
         TEST_METHOD(NativeOutputUsesTheBoundDisplayPreferenceAtTvAndFilmRates)
         {
             const std::vector<DisplayOutputMode> modes{

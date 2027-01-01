@@ -72,6 +72,21 @@ struct DisplayRefreshRational
 	uint32_t denominator = 0;
 };
 
+// Mode selection is independent of the display's current refresh. A fixed
+// FilmFI profile keeps its transport rate even while interpolation bypasses.
+enum class FilmFiRefreshMode { Off, Best, Fixed5994, Fixed60, PreferDouble, Advanced };
+inline bool FixedFilmFiRefresh(FilmFiRefreshMode mode) {
+    return mode==FilmFiRefreshMode::Fixed5994 || mode==FilmFiRefreshMode::Fixed60;
+}
+DisplayRefreshRational FilmFiRefreshTarget(DisplayRefreshRational input,
+    bool interlaced, FilmFiRefreshMode mode);
+
+// Best uses the same native-first policy as Motion Off so a Sports A/B
+// switch alone requires no new display transaction. Fixed choices only
+// apply to progressive sports inputs, never to film or field-rate sources.
+FilmFiRefreshMode FilmFiSportsRefreshMode(DisplayRefreshRational input,
+    bool interlaced, const std::string& preference);
+
 enum class DisplayRefreshModeSelectionPath
 {
 	None,
@@ -99,6 +114,24 @@ struct DisplayOutputMode
 	uint32_t height = 0;
 	DisplayRefreshRational refreshRate{};
 };
+
+// A film request is resolved for the current input before comparing live
+// profiles. Only Advanced carries explicit modes, always including the raster.
+struct FilmFiRefreshRequest
+{
+    FilmFiRefreshMode mode;
+    DisplayOutputMode preferred{}, fallback{};
+    FilmFiRefreshRequest(FilmFiRefreshMode value = FilmFiRefreshMode::Off) : mode(value) {}
+    bool operator!=(const FilmFiRefreshRequest& other) const;
+    DisplayRefreshRational Target(DisplayRefreshRational input, bool interlaced) const;
+};
+
+constexpr size_t FilmFiInputCount = 5;
+constexpr DisplayRefreshRational FilmFiInputs[FilmFiInputCount] = {
+    {24000,1001}, {24,1}, {25,1}, {30000,1001}, {30,1}
+};
+size_t FilmFiInputIndex(DisplayRefreshRational input);
+bool FilmFiCompatibleMode(const DisplayOutputMode& mode);
 
 struct DisplayOutputModeChoice
 {
@@ -136,12 +169,14 @@ bool DisplayOutputModesExactlyEqual(const DisplayOutputMode& first,
 std::vector<DisplayOutputModeChoice> RankDisplayOutputModesForInput(
 	const DisplayRefreshRational& input, bool interlaced,
 	const std::vector<DisplayOutputMode>& configured,
-	const std::vector<DisplayOutputMode>& available);
+	const std::vector<DisplayOutputMode>& available,
+    FilmFiRefreshRequest filmFi = {});
 // Native mode follows only the bound target's preferred dimensions.
 // Never substitute a larger virtual resolution or a mode from another output.
 std::vector<DisplayOutputModeChoice> RankNativeDisplayModes(
     DisplayRefreshRational input, bool interlaced, DisplayRefreshRational current,
-    uint32_t width, uint32_t height, const std::vector<DisplayOutputMode>& available);
+    uint32_t width, uint32_t height, const std::vector<DisplayOutputMode>& available,
+    FilmFiRefreshRequest filmFi = {});
 // Platform-independent read-back contract used by the Windows mode transaction.
 enum class DisplayOutputScan { Unknown, Progressive, InterlacedUpper, InterlacedLower };
 struct DisplayOutputModeState
@@ -191,7 +226,8 @@ DisplayRefreshModeSelection SelectDisplayRefreshMode(
 // ranking; returning the complete list lets switch failures try the next mode.
 std::vector<DisplayRefreshModeSelection> RankDisplayRefreshModesForInput(
 	const DisplayRefreshRational& input, bool interlaced,
-	const std::vector<DisplayRefreshRational>& candidates);
+	const std::vector<DisplayRefreshRational>& candidates,
+    FilmFiRefreshRequest filmFi = {});
 
 bool DisplayRefreshRatesExactlyEqual(
 	const DisplayRefreshRational& first,
@@ -220,12 +256,26 @@ inline bool IsTemporaryDisplayHandoff(bool hostChange, bool separatePreview, boo
     return hostChange && separatePreview && sameInput && sameRenderer && !leavingSession;
 }
 
-inline bool SameRefreshSession(DisplayRefreshRational input, DisplayRefreshRational next,
-    DisplayRefreshRational applied, DisplayRefreshRational observed, bool sameOutput)
+// Full-mode switches record the wire timing. The Windows path can report
+// a rounded equivalent, e.g. 60000/1001 on a 59941/1000 signal. Validate
+// both, then compare the signal exactly with the earlier signal readback.
+inline DisplayRefreshRational FixedHandoffSignalRate(DisplayRefreshRational path,
+    DisplayRefreshRational signal)
 {
-    return sameOutput && input.numerator && applied.numerator &&
-        DisplayRefreshRatesExactlyEqual(input, next) &&
-        DisplayRefreshRatesExactlyEqual(applied, observed);
+    if (!path.numerator || !path.denominator || !signal.numerator || !signal.denominator ||
+        !DisplayRefreshRatesEquivalentForRestore(path,signal)) return {};
+    return signal;
+}
+
+inline bool SameRefreshSession(DisplayRefreshRational input, DisplayRefreshRational next,
+    DisplayRefreshRational applied, DisplayRefreshRational observed, bool sameOutput,
+    FilmFiRefreshMode fixed = FilmFiRefreshMode::Off)
+{
+    const bool sameTiming=FixedFilmFiRefresh(fixed)
+        ? DisplayRefreshRatesEquivalentForRestore(applied,FilmFiRefreshTarget(next,false,fixed))
+        : DisplayRefreshRatesExactlyEqual(input,next);
+    return sameOutput && input.numerator && input.denominator && next.numerator && next.denominator &&
+        applied.numerator && sameTiming && DisplayRefreshRatesExactlyEqual(applied, observed);
 }
 
 // Refresh switching is display-global. Only a top-level presentation surface

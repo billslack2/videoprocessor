@@ -1,6 +1,8 @@
 #include "pch.h"
 #include "CppUnitTest.h"
 #include <vprenderer/TemporalRenderer.h>
+#include <vprenderer/VpShaderCache.h>
+#include <vprenderer/FilmFiCadence.h>
 #include <vprenderer/PackedRgbGpuUpload.h>
 #include <vprenderer/NativeStatsOverlayPlacement.h>
 #include <vprenderer/DisplayFrameCache.h>
@@ -19,6 +21,7 @@
 #include <SubtitleCutPasteShader.h>
 #include <vprenderer/LibplaceboRenderParameters.h>
 #include <libplacebo/d3d11.h>
+#include <vprenderer/D3D11PlanarStage.h>
 #include <libplacebo/utils/upload.h>
 #include <array>
 #include <fstream>
@@ -238,6 +241,63 @@ struct SubtitlePacketHoldFixture {
 };
 }
 TEST_CLASS(MotionRendererTests){public:
+    TEST_METHOD(WrappedHistoryViewsRequireActualFormatSupport) {
+        pl_fmt_t format{};
+        pl_tex_t plane{};
+        plane.params.format=&format;
+        plane.params.blit_src=plane.params.sampleable=plane.params.storable=true;
+        format.caps=PL_FMT_CAP_SAMPLEABLE;
+        Assert::IsFalse(TemporalRenderer::CanRetainStagedPlane(&plane));
+        format.caps=static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE|PL_FMT_CAP_BLITTABLE);
+        Assert::IsFalse(TemporalRenderer::CanRetainStagedPlane(&plane));
+        plane.params.storable=false;
+        Assert::IsTrue(TemporalRenderer::CanRetainStagedPlane(&plane));
+        plane.params.storable=true;
+        format.caps=static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE|PL_FMT_CAP_BLITTABLE|PL_FMT_CAP_STORABLE);
+        Assert::IsTrue(TemporalRenderer::CanRetainStagedPlane(&plane));
+        plane.params.blit_src=false;
+        Assert::IsFalse(TemporalRenderer::CanRetainStagedPlane(&plane));
+        Assert::IsFalse(TemporalRenderer::CanRetainStagedPlane(nullptr));
+    }
+    TEST_METHOD(PrecompiledProgramsTakePriorityWithoutEvictingLocalVariants) {
+        VpShaderCache::StartupObjects snapshot;
+        pl_cache_params params{};
+        params.priv=&snapshot;
+        params.get=[](void* self,uint64_t key) {
+            return static_cast<VpShaderCache::StartupObjects*>(self)->Lookup(key);
+        };
+        struct Cache {
+            pl_cache value;
+            ~Cache() { pl_cache_destroy(&value); }
+        } local{pl_cache_create(&params)}, bundle{pl_cache_create(nullptr)};
+        const auto put=[](pl_cache cache,uint64_t key,int value) {
+            pl_cache_obj obj{key,&value,sizeof(value),nullptr};
+            pl_cache_set(cache,&obj);
+        };
+        put(local.value,11,1);
+        put(local.value,12,2);
+        Assert::IsFalse(snapshot.InstallPrograms(local.value,bundle.value));
+        Assert::AreEqual(2,pl_cache_objects(local.value));
+        put(bundle.value,11,3);
+        put(bundle.value,13,4);
+        Assert::IsTrue(snapshot.InstallPrograms(local.value,bundle.value));
+        pl_cache_destroy(&bundle.value);
+        snapshot.Include(local.value);
+        Assert::AreEqual(size_t(3),snapshot.Size());
+        pl_cache_obj first{11},second{11},old{12},added{13},unknown{14};
+        Assert::IsTrue(pl_cache_get(local.value,&first));
+        Assert::IsTrue(pl_cache_get(local.value,&second)); // concurrent checkout
+        Assert::IsTrue(pl_cache_get(local.value,&old));
+        Assert::IsTrue(pl_cache_get(local.value,&added));
+        Assert::IsFalse(pl_cache_get(local.value,&unknown));
+        const auto check=[](pl_cache_obj& obj,int expected) {
+            Assert::AreEqual(sizeof(expected),obj.size);
+            Assert::IsTrue(std::memcmp(obj.data,&expected,sizeof(expected))==0);
+            pl_cache_obj_free(&obj);
+        };
+        check(first,3); check(second,3); check(old,2); check(added,4);
+        Assert::AreEqual(3u,snapshot.ProgramHits());
+    }
     TEST_METHOD(PackedRgbGpuUploadRetainsSuccessiveFramesWithExactChannelCodes) {
         GpuFixture g;
         struct Dispatch {
@@ -393,7 +453,9 @@ TEST_CLASS(MotionRendererTests){public:
             Assert::IsTrue(SUCCEEDED(dxgi->GetAdapter(&adapter))&&SUCCEEDED(adapter->GetDesc(&description)));
             request->adapter=description.AdapterLuid;request->featureLevel=g.device->device->GetFeatureLevel();
             NlsPipelinePreparation worker;
-            Assert::IsTrue(worker.Submit("subtitles",[request,&cache]{return request->Compile(cache.value);}));
+            Assert::IsTrue(worker.Submit("subtitles", [request, &cache](NlsPipelinePreparation::Compiler& compiler) {
+                return request->Compile(cache.value, compiler) && compiler.creates == 1;
+            }));
             const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(300);
             while(worker.Get("subtitles")==NlsPipelinePreparation::Status::Pending && std::chrono::steady_clock::now()<deadline) {
                 // The live GPU remains available while the independent worker
@@ -557,25 +619,125 @@ TEST_CLASS(MotionRendererTests){public:
         Assert::IsTrue(worker.Get("99") == NlsPipelinePreparation::Status::Missing);
     }
     TEST_METHOD(NlsPreparedProfilesSurviveOffAndOtherSelections) {
+        using Status = NlsPipelinePreparation::Status;
+        std::atomic<int> compilations{0};
         NlsPipelinePreparation worker;
-        int compilations = 0;
-        for (const auto* key : {"standard", "plus"}) {
-            Assert::IsTrue(worker.Submit(key, [&] { ++compilations; return true; }));
+        // Exercise the handoff back to the waiting worker many times. The
+        // production mailbox intentionally declines admission on contention.
+        // Retry only admission, under the same deadline as completion. A
+        // failed or superseded job must still fail this test.
+        for (int cycle = 0; cycle < 64; ++cycle) {
+            for (const auto* key : {"standard", "plus"}) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (!worker.Submit(key, [&] { ++compilations; return true; })) {
+                    Assert::IsTrue(std::chrono::steady_clock::now() < deadline);
+                    std::this_thread::yield();
+                }
+                while (worker.Get(key) == Status::Pending &&
+                    std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+                Assert::IsTrue(worker.Get(key) == Status::Ready);
+                worker.Invalidate(false); // Off, followed by another selection.
+            }
+            for (int toggle = 0; toggle < 20; ++toggle) {
+                worker.Invalidate(false);
+                Assert::IsTrue(worker.Get(toggle % 2 ? "plus" : "standard") == Status::Ready);
+            }
+            Assert::AreEqual(2 * (cycle + 1), compilations.load());
+            Assert::IsTrue(worker.Get("changed-shader-or-source") == Status::Missing);
+            worker.Invalidate();
+            Assert::IsTrue(worker.Get("plus") == Status::Missing);
+            Assert::IsTrue(worker.Get("standard") == Status::Missing);
+        }
+    }
+    TEST_METHOD(NlsPreparationRetainsAllExactProfilesUntilDeviceReset) {
+        using Status = NlsPipelinePreparation::Status;
+        std::atomic<int> attempts{0};
+        NlsPipelinePreparation worker;
+        for (int i = 0; i < 128; ++i) {
+            const auto key = "processing|graph|" + std::to_string(i);
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-            while (worker.Get(key) == NlsPipelinePreparation::Status::Pending &&
+            while (!worker.Submit(key, [&] { ++attempts; return true; }) &&
                 std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
-            Assert::IsTrue(worker.Get(key) == NlsPipelinePreparation::Status::Ready);
-            worker.Invalidate(false); // Off, followed by another selection.
-        }
-        for (int toggle = 0; toggle < 20; ++toggle) {
+            while (worker.Get(key) == Status::Pending && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::yield();
+            Assert::IsTrue(worker.Get(key) == Status::Ready);
             worker.Invalidate(false);
-            Assert::IsTrue(worker.Get(toggle % 2 ? "plus" : "standard") == NlsPipelinePreparation::Status::Ready);
         }
-        Assert::AreEqual(2, compilations);
-        Assert::IsTrue(worker.Get("changed-shader-or-source") == NlsPipelinePreparation::Status::Missing);
+        for (int i = 0; i < 128; ++i) {
+            const auto key = "processing|graph|" + std::to_string(i);
+            Assert::IsTrue(worker.Get(key) == Status::Ready);
+            Assert::IsTrue(worker.Get(key + "|another-output") == Status::Missing);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!worker.Submit(key, [&] { ++attempts; return false; }))
+                Assert::IsTrue(std::chrono::steady_clock::now() < deadline);
+            Assert::IsTrue(worker.Get(key) == Status::Ready);
+        }
+        Assert::AreEqual(128, attempts.load());
         worker.Invalidate();
-        Assert::IsTrue(worker.Get("plus") == NlsPipelinePreparation::Status::Missing);
-        Assert::IsTrue(worker.Get("standard") == NlsPipelinePreparation::Status::Missing);
+        for (int i = 0; i < 128; ++i)
+            Assert::IsTrue(worker.Get("processing|graph|" + std::to_string(i)) == Status::Missing);
+    }
+    TEST_METHOD(NlsPreparationReusesOnlyCompatibleWorkerDevices) {
+        using Prep = NlsPipelinePreparation;
+        GpuFixture g;
+        CComPtr<IDXGIDevice> dxgi;
+        CComPtr<IDXGIAdapter> adapter;
+        DXGI_ADAPTER_DESC description{};
+        Assert::IsTrue(SUCCEEDED(g.device->device->QueryInterface(IID_PPV_ARGS(&dxgi))));
+        Assert::IsTrue(SUCCEEDED(dxgi->GetAdapter(&adapter)) && SUCCEEDED(adapter->GetDesc(&description)));
+        const int level = g.device->device->GetFeatureLevel();
+        const auto luid = description.AdapterLuid;
+        const auto liveGpu = g.device->gpu;
+        struct Cache { pl_cache value=pl_cache_create(nullptr); ~Cache(){pl_cache_destroy(&value);} } first, second;
+        Assert::IsTrue(first.value && second.value);
+        Prep worker;
+        const auto prepare = [&](const char* key, pl_cache cache, bool noCompute, bool reuse) {
+            const auto job = [=](Prep::Compiler& compiler) {
+                auto gpu = compiler.Acquire(cache, luid, level, noCompute);
+                return gpu && gpu != liveGpu && compiler.creates == (reuse ? 0u : 1u) &&
+                    compiler.reuses == (reuse ? 1u : 0u);
+            };
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            while (!worker.Submit(key, job) && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::yield();
+            while (worker.Get(key) == Prep::Status::Pending && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            Assert::IsTrue(worker.Get(key) == Prep::Status::Ready);
+        };
+        prepare("one", first.value, false, false);
+        worker.Invalidate(false);
+        prepare("two", first.value, false, true);
+        prepare("three", second.value, false, false);
+        prepare("four", second.value, true, false);
+        worker.Invalidate();
+        prepare("four", second.value, true, false);
+        worker.Stop();
+    }
+    TEST_METHOD(SubtitlePreparationOwnsPresentationOptions) {
+        GpuFixture g;
+        auto params=pl_render_fast_params;
+        pl_custom_lut lut{};
+        float data[] = { 0.25f, 0.5f, 0.75f };
+        lut.data = data;
+        lut.size[0] = 1;
+        pl_blend_params blend{};
+        pl_error_diffusion_kernel diffusion{};
+        char name[] = "original";
+        diffusion.name = name;
+        diffusion.description = name;
+        diffusion.divisor = 1;
+        params.lut = &lut;
+        params.blend_params = &blend;
+        params.error_diffusion = &diffusion;
+        SubtitlePipelinePreparationRequest request(g.input, params, true, {}, 3, &g.output);
+        data[0] = 1.0f;
+        name[0] = 'X';
+        Assert::IsTrue(request.options->params.lut == &request.lut.value);
+        Assert::IsTrue(request.options->params.lut->data[0] == 0.25f);
+        Assert::IsTrue(request.options->params.blend_params == &request.blend);
+        Assert::IsTrue(request.options->params.error_diffusion == &request.diffusion);
+        Assert::IsTrue(std::string(request.diffusion.name) == "original");
+        Assert::IsTrue(std::string(request.diffusion.description) == "original");
     }
     TEST_METHOD(NlsSelectionCancellationNeverRemembersSupersededCompletion) {
         NlsPipelinePreparation worker;
@@ -602,7 +764,10 @@ TEST_CLASS(MotionRendererTests){public:
             std::this_thread::yield();
         Assert::IsTrue(worker.Get("bad") == NlsPipelinePreparation::Status::Failed);
         worker.Invalidate();
-        Assert::IsTrue(worker.Submit("bad", [] {return true;}));
+        while (!worker.Submit("bad", [] {return true;})) {
+            Assert::IsTrue(std::chrono::steady_clock::now() < end);
+            std::this_thread::yield();
+        }
         while(worker.Get("bad") == NlsPipelinePreparation::Status::Pending && std::chrono::steady_clock::now() < end)
             std::this_thread::yield();
         Assert::IsTrue(worker.Get("bad") == NlsPipelinePreparation::Status::Ready);
@@ -643,7 +808,9 @@ TEST_CLASS(MotionRendererTests){public:
                 request->adapter=description.AdapterLuid;request->featureLevel=g.device->device->GetFeatureLevel();
                 request->stretch=1.25f; request->processedSource=processed;
                 NlsPipelinePreparation worker;
-                Assert::IsTrue(worker.Submit("gpu", [request,&cache]{return request->Compile(cache.value);}));
+                Assert::IsTrue(worker.Submit("gpu", [request, &cache](NlsPipelinePreparation::Compiler& compiler) {
+                    return request->Compile(cache.value, compiler) && compiler.creates == 1;
+                }));
                 const auto end = std::chrono::steady_clock::now()+std::chrono::seconds(60);
                 while(worker.Get("gpu")==NlsPipelinePreparation::Status::Pending && std::chrono::steady_clock::now()<end)
                     std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -1179,6 +1346,785 @@ TEST_CLASS(MotionRendererTests){public:
         // Release the retained second-device owner before that fixture dies.
         first.temporal.Clear();
     }
+    TEST_METHOD(FilmFiCadenceTracksSparseComposedFlipCreditsWithoutRewindingPts) {
+        constexpr double source=24000./1001.,display=60.,delivered=59.9507;
+        constexpr int64_t frequency=10000000;
+        MotionConfig::Settings cfg{};
+        cfg.filmFi=true;cfg.smoothMotion="off";cfg.deinterlace="off";
+        TemporalRenderer tr;
+        VpFilmFi::Cadence cadence;
+        int draws=0;
+        double next=-2./source,lastHz=display;
+        // Ten minutes would accumulate almost 30 excess draws at fixed 60.
+        for(int i=0;i<14400;++i) {
+            const double hz=cadence.Hz(display,2,3);
+            Assert::IsTrue(hz<=display && hz>=display*.9985 && std::abs(hz-lastHz)<display*.000076);
+            tr.Begin(cfg,source,display,false,0,1,i+1,i/source,false,false,false,
+                EOTF::UNKNOWN,ColorSpace::UNKNOWN,false,hz);
+            Assert::IsTrue(tr.FilmFiActive() && !tr.skipOutput);
+            Assert::IsTrue(tr.outputs.size()==2 || tr.outputs.size()==3);
+            Assert::AreEqual(hz,tr.ScheduledOutputRateHz(),1e-8);
+            for(double pts:tr.outputs) {
+                Assert::AreEqual(next,pts,1e-8);
+                next+=1./hz;
+                // Only one of every five draws waits. Vary the position of
+                // that wait and alternate expensive source vs cheap reuse.
+                const bool waited=draws%5==(draws/120)%5;
+                const auto ready=4273730303873LL+std::llround(draws*double(frequency)/delivered)
+                    +(draws%7-3)*100+(waited?0:30000);
+                cadence.Observe(ready,ready+(pts==tr.outputs.front()?90000:3200),frequency,waited?5.:.002);
+                ++draws;
+            }
+            lastHz=hz;
+        }
+        Assert::AreEqual(delivered,cadence.MeasuredHz(),.001);
+        Assert::AreEqual(delivered,lastHz,.001);
+        Assert::IsTrue(std::abs(draws-14400.*delivered/source)<2.);
+        Assert::AreEqual(2000./source,tr.DelayMs(),1e-6);
+        cfg.filmFi=false;cfg.smoothMotion="always";
+        tr.Begin(cfg,source,display,false,0,1,14401,14400./source,false,false,false,
+            EOTF::UNKNOWN,ColorSpace::UNKNOWN,false,lastHz);
+        Assert::AreEqual(display,tr.ScheduledOutputRateHz(),1e-8);
+    }
+    TEST_METHOD(FilmFiCadenceRejectsBusyPollsOverloadAndSpuriousSlowWindows) {
+        const auto check=[](double requested,double delivered,double waitMs,bool late,bool disturbed) {
+            VpFilmFi::Cadence cadence;
+            for(int i=0;i<960;++i) {
+                Assert::AreEqual(requested,cadence.Hz(requested,1,1));
+                const auto ready=10000000LL+std::llround(i*1.e7/delivered)+
+                    (disturbed && i>=240 && i<360 ? 16500 : 0);
+                cadence.Observe(ready,ready+(late?160000:4000),10000000,i%2?waitMs:0.);
+            }
+            Assert::AreEqual(requested,cadence.Hz(requested,1,1));
+        };
+        check(60000./1001.,60000./1001.,6.,false,false); // matched
+        check(60000./1001.,59.9507,6.,false,false);      // spare capacity
+        check(60.,59.9507,.01,false,false);               // already free
+        check(60.,59.9507,4.,true,false);                 // heavy draws
+        check(60.,59.9507,21.,false,false);               // timeout
+        check(60.,59.8,4.,false,false);                   // outside the rate bound
+        check(60.,60.,4.,false,true);                     // single delayed window
+    }
+    TEST_METHOD(FilmFiCadenceDropsStaleEvidenceOnChangesAndStalls) {
+        constexpr int64_t frequency=10000000;
+        VpFilmFi::Cadence cadence;
+        int64_t ready=0;
+        const auto acquire=[&] {
+            cadence.Reset();
+            for(int i=0;i<480;++i) {
+                const double hz=cadence.Hz(60.,1,1);
+                if(i<360)Assert::AreEqual(60.,hz);
+                ready=frequency+std::llround(i*double(frequency)/59.9507);
+                cadence.Observe(ready,ready+4000,frequency,i%2?8.:.001);
+            }
+            Assert::AreEqual(59.9507,cadence.Hz(60.,1,1),.001);
+        };
+        acquire();Assert::AreEqual(60.,cadence.Hz(60.,2,1));
+        acquire();Assert::AreEqual(60.,cadence.Hz(60.,1,2));
+        acquire();Assert::AreEqual(59.94,cadence.Hz(59.94,1,1));
+        acquire();cadence.Observe(ready,ready+4000,frequency,8.);
+        Assert::AreEqual(0.,cadence.MeasuredHz());
+        acquire();cadence.Observe(ready+frequency,ready+frequency+4000,frequency,8.);
+        Assert::AreEqual(0.,cadence.MeasuredHz());
+        for(int i=0;i<20;++i)cadence.Hz(60.,1,1);
+        Assert::AreEqual(60.,cadence.Hz(60.,1,1));
+        acquire();cadence.Reset();
+        Assert::AreEqual(0.,cadence.MeasuredHz());
+        Assert::AreEqual(60.,cadence.Hz(60.,1,1));
+    }
+    TEST_METHOD(FilmFiSportsRequiresMatchedProgressiveRatesAndExplicitOptIn) {
+        MotionConfig::Settings cfg{};
+        const double ntsc=60000./1001.;
+        cfg.filmFiSports=true;
+        auto enabled=[&](double in,double out,bool fields=false) {
+            return TemporalRenderer::WillFilmFi(cfg,in,out,fields,1);
+        };
+        Assert::IsFalse(enabled(60,60));
+        cfg.filmFi=true;
+        Assert::IsTrue(enabled(ntsc,59.941) && enabled(60,60));
+        Assert::IsFalse(enabled(ntsc,60) || enabled(60,ntsc) || enabled(60,60,true));
+        for(double rate:{0.,24.,25.,29.97,30.,50.,75.,120.})
+            Assert::IsFalse(enabled(rate,60) || enabled(rate,rate));
+        Assert::AreEqual(ntsc,TemporalRenderer::FilmFiStartupRate(cfg,0.,ntsc,59.941,false,0));
+        cfg.deinterlace="force";
+        Assert::IsFalse(enabled(60,60));
+        cfg.filmFiSports=false;cfg.deinterlace="off";
+        Assert::IsTrue(enabled(24,60) && !enabled(60,60));
+    }
+    TEST_METHOD(MatchedMotionCutRetainsIncomingPacketAndRepeatsOnlySelectedOutput) {
+        GpuFixture g;
+        auto& t=g.temporal;
+        constexpr double hz=60000./1001;
+        for (bool film : {true,false}) {
+            MotionConfig::Settings cfg{};
+            cfg.filmFi=cfg.filmFiSports=film;
+            cfg.filmFiSportsFps=60;
+            cfg.smoothMotion="always"; cfg.mixer="linear";
+            for (uint64_t seq=1;seq<=11;++seq) {
+                t.Begin(cfg,hz,hz,false,0,1,seq,seq/hz,false);
+                Assert::IsTrue(t.Capture(g.device->gpu,g.cleanInput,seq));
+                Assert::AreEqual(seq>2 ? 2U : 0U,t.MatchedHistoryFrames(seq));
+                if (seq<=2 || seq==5) continue; // retire output 3, retain input 5
+                Assert::AreEqual(seq-2,t.SelectedPacketSequence());
+                auto params=pl_render_fast_params;
+                Assert::IsTrue(t.Render(g.renderer,g.cleanInput,g.output,params));
+                t.MarkSubmitted();
+                if (seq==7) {
+                    const auto depth=t.HistoryDepth();
+                    t.Begin(cfg,hz,hz,false,0,1,seq,seq/hz,false,false,true);
+                    Assert::IsTrue(t.Capture(g.device->gpu,g.cleanInput,seq));
+                    Assert::AreEqual(depth,t.HistoryDepth());
+                    Assert::AreEqual(uint64_t(5),t.SelectedPacketSequence());
+                    Assert::AreEqual(2U,t.MatchedHistoryFrames(seq));
+                    Assert::IsTrue(t.Render(g.renderer,g.cleanInput,g.output,params));
+                    t.MarkSubmitted();
+                }
+            }
+        }
+    }
+    TEST_METHOD(FilmFiMovieTrimKeepsPendingPicturesAndSkipsOnlyRetiredTicks) {
+        GpuFixture g;
+        auto& t=g.temporal;
+        MotionConfig::Settings cfg{};cfg.filmFi=true;
+        // The live failure trimmed 5016 after the final output selecting
+        // 5013. Trim again before that hole reaches the delayed timeline,
+        // then retire two more at once with a full eight-packet history.
+        constexpr uint64_t ids[]={5011,5012,5013,5014,5015,5017,5019,5020,
+            5021,5024,5025,5026,5027,5028,5029};
+        constexpr size_t count=sizeof(ids)/sizeof(ids[0]);
+        const auto run=[&](double hz,double display,bool complete) {
+            t.Clear();
+            const auto pts=[&](uint64_t id){return 685000.0+double(id-ids[0])/hz;};
+            const auto tick=[&](uint64_t id){
+                return int(std::ceil((double(id-ids[0])+2.)*display/hz-1e-7));
+            };
+            const auto caption=[](uint64_t id){return id==5014 || id==5015;};
+            for(size_t i=0;i<count;++i) {
+                const auto id=ids[i];
+                t.Begin(cfg,hz,display,false,0,1,id,pts(id),false,complete);
+                Assert::IsTrue(t.FilmFiActive() && !t.skipOutput && t.outputs.size()<=3);
+                Assert::AreEqual(2000./hz,t.DelayMs(),1e-7);
+                const float color[]={float(id%3==0),float(id%3==1),float(id%3==2),1};
+                pl_tex_clear(g.device->gpu,g.clean,color);
+                if(complete) {
+                    Assert::IsTrue(t.CaptureCompleteComposition(g.device->gpu,g.cleanInput,id,caption(id)));
+                    TemporalRenderer::CueMixEvidence e{};
+                    e.contextFingerprint=1;
+                    e.status=caption(id)?decltype(e.status)::Present:decltype(e.status)::ConfirmedAbsent;
+                    e.cue=1;e.glyphFingerprint=2;e.placementFingerprint=3;e.captionBounds={4,4,12,12};
+                    Assert::IsTrue(t.AnnotateCueMixEvidence(id,e));
+                } else Assert::IsTrue(t.Capture(g.device->gpu,g.cleanInput,id));
+                if(i && id!=ids[i-1]+1)
+                    Assert::IsFalse(t.FilmFiPair(t.HistoryDepth()-2,g.cleanInput));
+                if(i<2)continue;
+                const auto anchor=ids[i-2];
+                int slot=tick(anchor);
+                Assert::AreEqual(size_t(tick(anchor+1)-slot),t.outputs.size());
+                for(double output:t.outputs) {
+                    Assert::AreEqual(pts(ids[0])-2./hz+slot++/display,output,1e-7);
+                    t.outputPts=output;
+                    Assert::AreEqual(anchor,t.SelectedPacketSequence());
+                    Assert::AreEqual(pts(anchor),t.SelectedPacketPts(),1e-8);
+                    if(complete) {
+                        auto params=pl_render_fast_params;
+                        Assert::IsTrue(t.Render(g.renderer,g.cleanInput,g.output,params));
+                        Assert::AreEqual(caption(anchor)?anchor:uint64_t(0),t.LastSubtitleSequence());
+                        RendererHdrStatus hdr{};
+                        Assert::IsTrue(t.HdrStatusSnapshot(hdr) && hdr.sourceSequence==anchor);
+                        const auto pixels=g.Read(20,20);
+                        for(unsigned c=0;c<3;++c)
+                            Assert::IsTrue(c==anchor%3?pixels[c]>230:pixels[c]<20);
+                    }
+                    t.MarkSubmitted();
+                }
+                if(i+1<count && ids[i+1]!=id+1)
+                    Assert::IsTrue(t.RecoverAfterQueueTrim(id,size_t(ids[i+1]-id-1),ids[i+1]));
+            }
+        };
+        run(24000./1001.,60000./1001.,true);
+        run(24000./1001.,59.941,false);
+        run(24.,48.,false);
+        run(25.,50.,false);
+        run(30.,59.94,false);
+    }
+    TEST_METHOD(FilmFiMovieTrimRejectsPartialBatchAndInvalidatesStaleProof) {
+        GpuFixture g;
+        auto& t=g.temporal;
+        MotionConfig::Settings cfg{};cfg.filmFi=true;
+        enum Fault { Partial, WrongCount, MissingInput, WrongPts, Discontinuity,
+            Generation, Format, Composition, Rate, Repeat };
+        for(auto fault:{Partial,WrongCount,MissingInput,WrongPts,Discontinuity,
+                        Generation,Format,Composition,Rate,Repeat}) {
+            t.Clear();
+            for(uint64_t id=1;id<=3;++id) {
+                t.Begin(cfg,24.,60.,false,0,1,id,id/24.,false);
+                Assert::IsTrue(t.Capture(g.device->gpu,g.cleanInput,id));
+            }
+            Assert::IsTrue(t.outputs.size()>1);
+            t.outputPts=fault==Partial?t.outputs.front():t.outputs.back();
+            t.MarkSubmitted();
+            const bool arm=t.RecoverAfterQueueTrim(3,fault==WrongCount?2:1,5);
+            Assert::AreEqual(fault!=Partial && fault!=WrongCount,arm);
+            if(arm) {
+                const uint64_t id=fault==MissingInput?6:5;
+                t.Begin(cfg,24.,fault==Rate?48.:60.,false,0,1+(fault==Generation),
+                    id,(id+(fault==WrongPts))/24.,fault==Discontinuity,
+                    fault==Composition,fault==Repeat,fault==Format?EOTF::PQ:EOTF::UNKNOWN);
+            }
+            Assert::IsTrue(!t.HistoryDepth() && !t.SelectedPacketSequence());
+        }
+    }
+    TEST_METHOD(FilmFiNative60MissingProviderAndModeChangeKeepCurrentOriginal) {
+        GpuFixture g;
+        auto& t=g.temporal;
+        MotionConfig::Settings cfg{};
+        cfg.filmFi=true;cfg.filmFiSports=true;cfg.filmFiSportsFps=60;
+        for(uint64_t seq=1;seq<=23;++seq) {
+            cfg.filmFiStrength=seq<9?30:seq<15?60:100;
+            t.Begin(cfg,60.,60.,false,0,1,seq,seq/60.,false);
+            Assert::IsTrue(t.FilmFiActive() && t.outputs.size()==1);
+            Assert::AreEqual(2000./60.,t.DelayMs(),1e-7);
+            float color[4]={0,0,0,1};color[seq%3]=1;
+            pl_tex_clear(g.device->gpu,g.clean,color);
+            Assert::IsTrue(t.Capture(g.device->gpu,g.cleanInput,seq));
+            if(seq<3)continue;
+            Assert::AreEqual(seq-2,t.SelectedPacketSequence());
+            auto params=pl_render_fast_params;
+            Assert::IsTrue(t.Render(g.renderer,g.cleanInput,g.output,params));
+            t.MarkSubmitted();
+            auto pixels=g.ReadPixels();
+            for(int c=0;c<3;++c)Assert::IsTrue((seq-2)%3==c?pixels[c]>230:pixels[c]<20);
+        }
+        auto counts=t.ProcessingSnapshot();
+        Assert::AreEqual(uint64_t(21),counts.nativeFallbacks);
+        for(const char* variant:{"native_ultra","native_five","native_adaptive","native_five_adaptive"}) {
+            cfg.filmFiSportsMode=variant;
+            for(uint64_t seq=1;seq<=6;++seq) {
+                t.Begin(cfg,60.,60.,false,0,1,seq,seq/60.,false);
+                if(seq==1)Assert::AreEqual(size_t(0),t.HistoryDepth());
+                Assert::IsTrue(t.Capture(g.device->gpu,g.cleanInput,seq));
+                if(seq<=2)continue;
+                auto params=pl_render_fast_params;
+                Assert::IsTrue(t.Render(g.renderer,g.cleanInput,g.output,params));
+                t.MarkSubmitted();
+                Assert::AreEqual(seq-2,t.SelectedPacketSequence());
+            }
+        }
+        Assert::AreEqual(uint64_t(37),t.ProcessingSnapshot().nativeFallbacks);
+        Assert::AreEqual(uint64_t(0),counts.nativeBlends);
+        cfg.filmFiSportsFps=30;
+        t.Begin(cfg,60.,60.,false,0,1,24,24./60.,false);
+        Assert::AreEqual(size_t(0),t.HistoryDepth());
+    }
+
+    TEST_METHOD(FilmFiSportsOriginalFallbackKeepsExactMiddleCadenceAndResets) {
+        // No provider in the VSTest folder. Exercise real output pixels,
+        // timestamp jitter, parity, repeated input, a gap and an Off toggle.
+        GpuFixture g;
+        auto& t=g.temporal;
+        MotionConfig::Settings cfg{};
+        cfg.filmFi=true;cfg.filmFiSports=true;cfg.filmFiStrength=100;
+        const double rate=60000./1001.;
+        auto pts=[&](uint64_t seq){return seq/rate+(seq%2)*.000005;};
+        for(uint64_t origin:{1ULL,40ULL}) {
+            for(uint64_t seq=origin;seq<origin+26;++seq) {
+                if(seq==origin+11)cfg.filmFiStrength=50;
+                t.Begin(cfg,rate,59.941,false,0,1,seq,pts(seq),false,false,false,
+                    EOTF::UNKNOWN,ColorSpace::UNKNOWN,seq%5==0,59.90);
+                Assert::IsTrue(t.FilmFiActive() && t.outputs.size()==1);
+                Assert::AreEqual(2000./rate,t.DelayMs(),1e-7);
+                float color[4]={0,0,0,1};color[seq%3]=1;
+                pl_tex_clear(g.device->gpu,g.clean,color);
+                Assert::IsTrue(t.Capture(g.device->gpu,g.cleanInput,seq));
+                if(seq<origin+2) {
+                    Assert::AreEqual(uint64_t(0),t.SelectedPacketSequence());
+                    continue;
+                }
+                const auto scheduled=seq-2;
+                Assert::AreEqual(scheduled,t.SelectedPacketSequence());
+                Assert::AreEqual(pts(scheduled),t.outputs.front(),1e-9);
+                auto params=pl_render_fast_params;
+                Assert::IsTrue(t.Render(g.renderer,g.cleanInput,g.output,params));
+                t.MarkSubmitted();
+                const auto pixels=g.ReadPixels();
+                for(int c=0;c<3;++c)
+                    Assert::IsTrue(scheduled%3==c?pixels[c]>230:pixels[c]<20);
+                if(seq==origin+9) {
+                    const auto depth=t.HistoryDepth();
+                    t.Begin(cfg,rate,59.941,false,0,1,seq,pts(seq),false,false,true);
+                    Assert::AreEqual(scheduled,t.SelectedPacketSequence());
+                    Assert::AreEqual(depth,t.HistoryDepth());
+                }
+            }
+        }
+        const auto stats=t.ProcessingSnapshot();
+        Assert::AreEqual(uint64_t(48),stats.outputRenders);
+        Assert::AreEqual(uint64_t(24),stats.filmFiOriginal);
+        Assert::AreEqual(uint64_t(24),stats.filmFiFallback);
+        Assert::AreEqual(stats.filmFiFallback,stats.filmFiReasons.Total());
+        Assert::AreEqual(uint64_t(0),stats.filmFiGenerated);
+        cfg.filmFi=false;
+        t.Begin(cfg,rate,59.941,false,0,1,66,pts(66),false);
+        Assert::IsFalse(t.Active());
+        Assert::AreEqual(size_t(0),t.HistoryDepth());
+        Assert::AreEqual(pts(66),t.outputs.front(),1e-9);
+    }
+    TEST_METHOD(FilmFiSportsThirdsResetOnLiveSwitchAndRetainBothRealFramesOnFallback) {
+        GpuFixture g;
+        auto& t=g.temporal;
+        MotionConfig::Settings cfg{};
+        cfg.filmFi=true;cfg.filmFiSports=true;cfg.filmFiStrength=100;
+        uint64_t seq=101;
+        const double hz=60000./1001.;
+        const auto time=[&](uint64_t id) {return id/hz+(id%3)*.000002;};
+        for(int fps:{30,20,30,20}) {
+            cfg.filmFiSportsFps=fps;
+            const uint64_t distance=60/fps;
+            const auto before=t.ProcessingSnapshot();
+            for(uint64_t step=0;step<distance+12;++step,++seq) {
+                t.Begin(cfg,hz,59.941,false,0,1,seq,time(seq),false);
+                Assert::IsTrue(t.FilmFiActive() && t.outputs.size()==1);
+                Assert::AreEqual(1000.*distance/hz,t.DelayMs(),1e-7);
+                if(!step)Assert::AreEqual(size_t(0),t.HistoryDepth());
+                float color[4]={0,0,0,1};
+                color[seq%3]=1;
+                pl_tex_clear(g.device->gpu,g.clean,color);
+                Assert::IsTrue(t.Capture(g.device->gpu,g.cleanInput,seq));
+                if(step<distance) {
+                    Assert::AreEqual(uint64_t(0),t.SelectedPacketSequence());
+                    continue;
+                }
+                const uint64_t due=seq-distance;
+                Assert::AreEqual(due,t.SelectedPacketSequence());
+                Assert::AreEqual(time(due),t.outputs.front(),1e-9);
+                auto params=pl_render_fast_params;
+                Assert::IsTrue(t.Render(g.renderer,g.cleanInput,g.output,params));
+                t.MarkSubmitted();
+                const auto pixels=g.ReadPixels();
+                for(int channel=0;channel<3;++channel)
+                    Assert::IsTrue(due%3==channel ? pixels[channel]>230 : pixels[channel]<20);
+            }
+            const auto& after=t.ProcessingSnapshot();
+            Assert::AreEqual(uint64_t(12),after.outputRenders-before.outputRenders);
+            Assert::AreEqual(12/distance,after.filmFiOriginal-before.filmFiOriginal);
+            Assert::AreEqual(12-12/distance,after.filmFiFallback-before.filmFiFallback);
+            Assert::AreEqual(uint64_t(0),after.filmFiGenerated);
+        }
+        cfg.filmFi=false;
+        t.Begin(cfg,hz,59.941,false,0,1,seq,time(seq),false);
+        Assert::IsFalse(t.Active());
+        Assert::AreEqual(size_t(0),t.HistoryDepth());
+    }
+    TEST_METHOD(FilmFiStartsOnHdmiModeThenAcceptsMeasuredRateWithoutRestarting) {
+        MotionConfig::Settings cfg{};
+        cfg.filmFi=true; cfg.smoothMotion="off"; cfg.deinterlace="off";
+        const double nominal=24000./1001.,display=60000./1001.;
+        auto rate=[&](double measured,double mode,double output,bool interlaced=false) {
+            return TemporalRenderer::FilmFiStartupRate(cfg,measured,mode,output,interlaced,0);
+        };
+        Assert::AreEqual(nominal,rate(0,nominal,display));
+        Assert::AreEqual(0.,rate(0,display,display));
+        Assert::AreEqual(0.,rate(0,nominal,display,true));
+        Assert::AreEqual(0.,rate(0,nominal,nominal));
+        Assert::AreEqual(display,rate(display,nominal,display));
+        TemporalRenderer tr;
+        double next=-2./nominal;
+        for(int i=0;i<125;++i) {
+            const double hz=rate(i<119?0.:23.976551,nominal,display);
+            tr.Begin(cfg,hz,display,false,0,1,i+1,i/nominal,false,false);
+            Assert::IsTrue(tr.FilmFiActive());
+            Assert::AreEqual(2,int(std::round(tr.DelayMs()*hz/1000.)));
+            Assert::IsFalse(tr.outputs.empty());
+            for(const auto pts:tr.outputs) {
+                Assert::AreEqual(next,pts,1e-9);
+                next+=1./display;
+            }
+        }
+        cfg.filmFi=false;
+        Assert::AreEqual(0.,rate(0,nominal,display));
+    }
+    TEST_METHOD(FilmFiStrengthChangePreservesScheduleAndPendingPreparationProtectsRawPackets) {
+        GpuFixture g;
+        auto& t=g.temporal;
+        MotionConfig::Settings settings;
+        settings.smoothMotion="off";settings.mixer="mitchell_clamp";settings.filmFi=true;
+        for(uint64_t seq=1;seq<=5;++seq) {
+            if(seq==3)settings.filmFiStrength=85;
+            if(seq==4){settings.smoothMotion="always";settings.mixer="oversample";}
+            if(seq==5)settings.smoothMotion="off";
+            t.Begin(settings,24,60,false,0,1,seq,(seq-1)/24.,false,false,false,
+                EOTF::UNKNOWN,ColorSpace::UNKNOWN,seq==2);
+            Assert::IsTrue(t.FilmFiActive());
+            Assert::AreEqual(2000./24,t.DelayMs(),1e-6);
+            Assert::IsTrue(t.Capture(g.device->gpu,g.cleanInput,seq));
+            Assert::AreEqual(size_t(seq),t.HistoryDepth());
+            if(seq==3)Assert::AreEqual(uint64_t(1),t.SelectedPacketSequence());
+        }
+        Assert::IsFalse(t.FilmFiPair(0,g.cleanInput));
+        Assert::IsFalse(t.FilmFiPair(1,g.cleanInput));
+        Assert::IsTrue(t.FilmFiPair(2,g.cleanInput));
+    }
+    TEST_METHOD(FilmFiSubtitleReadinessKeepsClockRendererAndScheduledPixels) {
+        using Cue=TemporalRenderer::CueMixEvidence;
+        GpuFixture g;
+        auto& t=g.temporal;
+        MotionConfig::Settings settings;
+        settings.smoothMotion="off";settings.filmFi=true;settings.deinterlace="off";
+        const auto pending=[](uint64_t seq){return seq<=5 || (seq>=9 && seq<=11);};
+        uint64_t ticks=0;
+        for(uint64_t seq=1;seq<=18;++seq) {
+            const bool raw=pending(seq);
+            t.Begin(settings,24,60,false,0,1,seq,(seq-1)/24.,false,true,false,
+                EOTF::SDR,ColorSpace::REC_709,raw);
+            Assert::IsTrue(t.FilmFiActive() && t.CompositionEnabled() && !t.skipOutput);
+            Assert::AreEqual(raw,t.RawSubtitleFallback());
+            Assert::AreEqual((std::min)(size_t(seq-1),size_t(8)),t.HistoryDepth());
+            bool captured=false;
+            if(raw) {
+                g.Upload(seq%2?255:0);
+                Assert::IsTrue(t.Capture(g.device->gpu,g.input,seq,nullptr,{},&captured));
+            } else {
+                g.UploadComposition(seq%2!=0,0);
+                Assert::IsTrue(t.CaptureCompleteComposition(g.device->gpu,g.cleanInput,seq,false,&captured));
+            }
+            Assert::IsTrue(captured);
+            Assert::IsTrue(t.AnnotateCueMixEvidence(seq,{Cue::Status::ConfirmedAbsent,0,0,0,1}));
+            if(seq>1)Assert::AreEqual(raw==pending(seq-1),t.FilmFiPair(t.HistoryDepth()-2,g.input));
+            for(double pts:t.outputs) {
+                t.outputPts=pts;
+                if(seq<=2) {Assert::IsTrue(pts<0);continue;}
+                const uint64_t floor=1+ticks*2/5;
+                Assert::AreEqual(ticks/60.,pts,1e-7);
+                Assert::AreEqual(floor,t.SelectedPacketSequence());
+                Assert::AreEqual(!pending(floor),t.CompleteCompositionSelected());
+                Assert::AreEqual(!pending(floor),t.PreparesComposedSources());
+                pl_deband_params deband{};
+                auto params=pl_render_fast_params;params.deband_params=&deband;
+                const auto input=t.NlsPreparationInput(g.input,params);
+                Assert::IsTrue(input.num_planes==1 && input.planes[0].texture);
+                const auto expected=pending(floor)?g.source:g.clean;
+                Assert::IsTrue(input.planes[0].texture->params.format==expected->params.format);
+                Assert::AreEqual(pending(floor),params.deband_params!=nullptr);
+                // The test payload has no provider. Every tick must display
+                // its own floor, never the newest or the previous batch.
+                for(int channel:g.Draw())Assert::IsTrue(floor%2?channel>230:channel<20);
+                t.MarkSubmitted();
+                ++ticks;
+            }
+        }
+        Assert::AreEqual(uint64_t(40),ticks);
+        Assert::AreEqual(uint64_t(1),t.ProcessingSnapshot().sourceRendererCreations);
+        Assert::AreEqual(uint64_t(0),t.ProcessingSnapshot().sourceRendererHistoryFlushes);
+        t.Begin(settings,24,60,false,0,1,19,18./24,false,true,false,EOTF::PQ,ColorSpace::BT_2020,true);
+        Assert::AreEqual(size_t(0),t.HistoryDepth(),L"A real format transition must retire the queue");
+    }
+    TEST_METHOD(FilmFiCaptionProjectionUsesCurrentCropAndTargetWithoutChangingMovieGeometry) {
+        const pl_rect2df source{0,280,3840,1880},target{240,140,2160,940};
+        pl_rect2d result{};
+        auto map=[&](pl_rect2d bounds) {
+            return TemporalRenderer::MapFilmFiCaption(bounds,3840,2160,source,2400,1080,target,result);
+        };
+        Assert::IsTrue(map({801,1599,3039,1801}));
+        Assert::IsTrue(result.x0==638 && result.y0==797 && result.x1==1762 && result.y1==903);
+        Assert::IsFalse(map({800,1880,3040,1900}));
+        Assert::IsFalse(map({0,0,3840,280}));
+        Assert::IsFalse(map({0,200,3841,1900}));
+        Assert::IsTrue(TemporalRenderer::MapFilmFiCaption({0,1000,600,1080},1920,1080,{},
+            3840,2160,{},result));
+        Assert::IsTrue(result.x0==0 && result.y0==1996 && result.x1==1204 && result.y1==2160);
+        Assert::IsFalse(TemporalRenderer::MapFilmFiCaption({1,2,40,50},64,64,{64,0,0,64},64,64,{},result));
+    }
+    TEST_METHOD(FilmFiCompleteCaptionPairsRequireStableCueAndValidPixelBounds) {
+        using Cue=TemporalRenderer::CueMixEvidence;
+        using Status=Cue::Status;
+        GpuFixture g;
+        auto& t=g.temporal;
+        MotionConfig::Settings settings;
+        settings.smoothMotion="off";settings.filmFi=true;settings.deinterlace="off";
+        settings.filmFiSportsFps=60;settings.filmFiSportsMode="native_five_adaptive";
+        const Cue stable{Status::Present,7,101,201,301,{24,24,40,40}};
+        const Cue clear{Status::ConfirmedAbsent,0,0,0,301};
+        for(bool native:{false,true}) {
+            settings.filmFiSports=native;
+            const double hz=native?60000./1001.:24.;
+            const auto check=[&](Cue first,Cue second,bool expected) {
+                t.ResetHistoryAfterSourceGap();
+                for(uint64_t seq=1;seq<=2;++seq) {
+                    const auto& proof=seq==1?first:second;
+                    const bool caption=proof.status!=Status::ConfirmedAbsent;
+                    // Change only the background between complete RGB packets.
+                    std::vector<float> picture(64*64*4,1.f);
+                    for(int y=0;y<64;++y)for(int x=0;x<64;++x) {
+                        if(caption && x>=24 && x<40 && y>=24 && y<40)continue;
+                        picture[(y*64+x)*4+(seq==1?0:2)]=0.f;
+                    }
+                    g.UploadFloatPixels(g.clean,picture);
+                    t.Begin(settings,hz,native?hz:60.,false,0,1,seq,(seq-1)/hz,false,true);
+                    Assert::IsTrue(t.FilmFiActive() && t.CompositionEnabled());
+                    Assert::IsTrue(t.CaptureCompleteComposition(g.device->gpu,g.cleanInput,seq,caption));
+                    Assert::IsTrue(t.AnnotateCueMixEvidence(seq,proof));
+                }
+                Assert::AreEqual(expected,t.FilmFiPair(0,g.cleanInput));
+            };
+            check(stable,stable,true);
+            check(clear,clear,true);
+            check(stable,clear,false);
+            check(clear,stable,false);
+            check(stable,{},false);
+            check({},stable,false);
+            for(auto member:{&Cue::cue,&Cue::glyphFingerprint,&Cue::placementFingerprint,&Cue::contextFingerprint}) {
+                Cue changed=stable;
+                ++(changed.*member);
+                check(stable,changed,false);
+            }
+            Cue shifted=stable;
+            shifted.captionBounds={25,24,41,40};
+            check(stable,shifted,false);
+            const pl_rect2d invalid[]={{},{24,24,24,40},{24,40,40,24},
+                {-1,24,40,40},{24,-1,40,40},{24,24,65,40},{24,24,40,65}};
+            for(const auto& bounds:invalid) {
+                Cue unsafe=stable;
+                unsafe.captionBounds=bounds;
+                // Two identical bad rectangles still cannot identify pixels to protect.
+                check(unsafe,unsafe,false);
+            }
+        }
+    }
+    TEST_METHOD(FilmFiRawSubtitleFallbackRequiresImmutableExactClearEvidence) {
+        using Cue=TemporalRenderer::CueMixEvidence;
+        GpuFixture g;
+        auto& t=g.temporal;
+        MotionConfig::Settings settings;
+        settings.smoothMotion="off";settings.filmFi=true;settings.deinterlace="off";
+        const Cue clear{Cue::Status::MixClear,0,0,0,1};
+        const Cue text{Cue::Status::NativeText,0,7,0,1};
+        const Cue changed{Cue::Status::MixClear,0,0,0,2};
+        const Cue proofs[]={clear,clear,{},text,text,clear,changed,changed};
+        for(uint64_t seq=1;seq<=8;++seq) {
+            t.Begin(settings,24,60,false,0,1,seq,(seq-1)/24.,false,true,false,
+                EOTF::UNKNOWN,ColorSpace::UNKNOWN,true);
+            g.Upload(100);
+            Assert::IsTrue(t.Capture(g.device->gpu,g.input,seq));
+            Assert::IsFalse(t.AnnotateCueMixEvidence(seq,{Cue::Status::Present,1,2,3,1}));
+            Assert::IsTrue(t.AnnotateCueMixEvidence(seq,proofs[seq-1]));
+            Assert::IsFalse(t.AnnotateCueMixEvidence(seq,clear));
+            if(seq>1)Assert::AreEqual(seq==2||seq==8,t.FilmFiPair(seq-2,g.input));
+        }
+        const auto packet=t.DescribePacket(8);
+        t.MarkSubmitted();
+        t.Begin(settings,24,60,false,0,1,8,7./24.,false,true,true,
+            EOTF::UNKNOWN,ColorSpace::UNKNOWN,false);
+        Assert::IsTrue(t.RawSubtitleFallback(),L"Readiness cannot relabel a cadence repeat");
+        bool captured=true;
+        Assert::IsTrue(t.Capture(g.device->gpu,g.input,8,nullptr,{},&captured));
+        Assert::IsFalse(captured);
+        Assert::AreEqual(packet.signature,t.DescribePacket(8).signature);
+        Assert::IsFalse(t.AnnotateCueMixEvidence(8,clear));
+        t.Clear();
+        Assert::IsFalse(t.RawSubtitleFallback());
+        Assert::IsFalse(t.DescribePacket(8).found);
+    }
+    TEST_METHOD(SmoothMotionSubtitleReadinessNeverMixesOriginalAndComposedPackets) {
+        using Cue=TemporalRenderer::CueMixEvidence;
+        GpuFixture g;
+        auto& t=g.temporal;
+        MotionConfig::Settings settings;
+        settings.smoothMotion="always";settings.mixer="linear";settings.deinterlace="off";
+        for(uint64_t seq=1;seq<=5;++seq) {
+            const bool raw=seq!=2;
+            t.Begin(settings,24,60,false,0,1,seq,(seq-1)/24.,false,true,false,
+                EOTF::UNKNOWN,ColorSpace::UNKNOWN,raw);
+            if(raw) {
+                g.Upload(seq%2?0:255);
+                Assert::IsTrue(t.Capture(g.device->gpu,g.input,seq));
+            } else {
+                g.UploadComposition(true,0);
+                Assert::IsTrue(t.CaptureCompleteComposition(g.device->gpu,g.cleanInput,seq,false));
+            }
+            if(seq!=3)Assert::IsTrue(t.AnnotateCueMixEvidence(seq,{Cue::Status::ConfirmedAbsent,0,0,0,1}));
+        }
+        for(int i=0;i<4;++i) {
+            t.outputPts=(i+.5)/24.;
+            Assert::AreEqual(uint64_t(i+1),t.SelectedPacketSequence());
+            for(int channel:g.Draw()) {
+                if(i==3)Assert::IsTrue(channel>25 && channel<235,L"Clear original pair did not resume blending");
+                else Assert::IsTrue(i==1?channel>230:channel<20,L"Mixed across pending or unknown cue");
+            }
+        }
+    }
+    TEST_METHOD(FilmFiSchedulesIndependentlyOfSmoothMotionAndSavedMixer) {
+        MotionConfig::Settings settings;
+        const auto check=[&](double sourceHz,double displayHz,bool film,bool inputInterlaced=false,int order=0) {
+            TemporalRenderer t;
+            const bool fields=TemporalRenderer::WillDeinterlace(settings,inputInterlaced,order);
+            const double nominal=sourceHz*(fields && settings.cadence=="field" ? 2 : 1);
+            const bool ordinary=MotionConfig::Mix(settings,nominal,displayHz);
+            const bool schedule=film || ordinary;
+            Assert::AreEqual(schedule,TemporalRenderer::WillMix(settings,sourceHz,displayHz,inputInterlaced,order));
+            t.Begin(settings,sourceHz,displayHz,inputInterlaced,order,1,1,0,false);
+            Assert::AreEqual(film,t.FilmFiActive());
+            Assert::AreEqual(schedule,t.Mixing());
+            Assert::AreEqual(schedule || fields,t.Active());
+            if(film) {
+                Assert::IsTrue(t.ProgressiveMix() && !t.skipOutput);
+                Assert::IsFalse(TemporalRenderer::AllowsSourceReserve(settings,order,sourceHz,displayHz,false));
+                Assert::IsTrue(t.MixerParameters()==nullptr,L"FilmFI must not bind a blending filter");
+                Assert::IsTrue(t.CompleteSubtitlePreparationMixer()==nullptr);
+                Assert::AreEqual(2000./sourceHz,t.DelayMs(),1e-6,L"FilmFI requires exactly two source intervals");
+                Assert::AreEqual(displayHz,t.ScheduledOutputRateHz(),1e-6);
+                Assert::AreEqual(-2./sourceHz,t.outputs.front(),1e-8);
+            } else if(ordinary) {
+                const pl_filter_config* saved=nullptr;
+                for(auto p=pl_frame_mixers;p->name;++p)if(settings.mixer==p->name)saved=p->filter;
+                Assert::IsTrue(t.MixerParameters()==saved,L"Smooth Motion lost the saved filter");
+            } else if(!fields) {
+                Assert::AreEqual(0.,t.DelayMs());
+                Assert::AreEqual(size_t(1),t.outputs.size());
+            }
+        };
+        for(const char* mode:{"off","auto","always"})for(const char* filter:{"oversample","linear","hermite","mitchell_clamp"}) {
+            settings.smoothMotion=mode;settings.mixer=filter;
+            settings.deinterlace="auto";settings.filmFi=false;
+            check(24,60,false);
+            settings.filmFi=true;
+            Assert::AreEqual(settings.smoothMotion=="always",MotionConfig::Mix(settings,24,48));
+            check(23,47,true);
+            check(24000./1001,60000./1001,true);
+            check(24,48,true);
+            check(24,60,true);
+            check(25,50,true);
+            check(30,60,true);
+            check(30,61,true);
+            check(22.99,60,false);
+            check(30.01,60,false);
+            check(24,46.99,false);
+            check(24,61.01,false);
+            check(24,24,false);
+            check(24,60,false,true,1);
+            settings.deinterlace="off";
+            check(24,60,false,true,1);
+            settings.deinterlace="force";
+            check(24,60,false,false,1);
+            check(30,60,false,false,1);
+        }
+    }
+    // The VSTest payload intentionally has no optional FilmFI provider. At
+    // 24 -> 60, the five output ticks for each pair need floors A,A,A,B,B.
+    // The newest capture, previous floor and next picture have distinct colors.
+    TEST_METHOD(FilmFiMissingProviderKeepsScheduledPicturesAndCaptionsAdvancing) {
+        using Evidence=TemporalRenderer::CueMixEvidence;
+        for(bool complete:{false,true}) {
+            GpuFixture g;
+            auto& t=g.temporal;
+            MotionConfig::Settings settings;
+            settings.smoothMotion="off";settings.mixer="mitchell_clamp";settings.filmFi=true;
+            uint64_t ticks=0;
+            for(uint64_t seq=1;seq<=26;++seq) {
+                t.Begin(settings,24,60,false,0,1,seq,(seq-1)/24.,false,complete);
+                Assert::IsTrue(t.FilmFiActive() && !t.skipOutput);
+                Assert::AreEqual(2000./24,t.DelayMs(),1e-6,L"Extra interpolation buffering");
+                const bool caption=complete && seq%4<2;
+                std::vector<float> picture(64*64*4);
+                for(int y=0;y<64;++y)for(int x=0;x<64;++x) {
+                    const size_t offset=(y*64+x)*4;
+                    picture[offset+seq%3]=1.0f;
+                    if(caption && x>=24 && x<40 && y>=24 && y<40)
+                        picture[offset]=picture[offset+1]=picture[offset+2]=1.0f;
+                    picture[offset+3]=1.0f;
+                }
+                g.UploadFloatPixels(g.clean,picture);
+                if(complete) {
+                    Assert::IsTrue(t.CaptureCompleteComposition(g.device->gpu,g.cleanInput,seq,caption));
+                    Evidence cue{};
+                    cue.contextFingerprint=1;
+                    if(caption) {
+                        cue.status=Evidence::Status::Present;
+                        cue.cue=1;cue.glyphFingerprint=2;cue.placementFingerprint=3;
+                    } else if(seq%4==2)cue.status=Evidence::Status::ConfirmedAbsent;
+                    // Every fourth source deliberately has unknown cue information.
+                    Assert::IsTrue(t.AnnotateCueMixEvidence(seq,cue));
+                } else Assert::IsTrue(t.Capture(g.device->gpu,g.cleanInput,seq));
+                Assert::IsTrue(t.HistoryDepth()<=8);
+                if(seq<=2) {
+                    auto params=pl_render_fast_params;
+                    for(double pts:t.outputs) {
+                        t.outputPts=pts;
+                        Assert::AreEqual(uint64_t(0),t.SelectedPacketSequence());
+                        Assert::IsFalse(t.Render(g.renderer,g.cleanInput,g.output,params));
+                    }
+                    Assert::AreEqual(uint64_t(0),t.ProcessingSnapshot().sourceRenders);
+                    continue;
+                }
+                for(double pts:t.outputs) {
+                    t.outputPts=pts;
+                    const uint64_t floor=1+ticks*2/5;
+                    Assert::AreEqual(ticks/60.,pts,1e-7);
+                    Assert::AreEqual(floor,t.SelectedPacketSequence());
+                    Assert::IsTrue(t.CompositionOutputReady());
+                    auto params=pl_render_fast_params;
+                    Assert::IsTrue(t.Render(g.renderer,g.cleanInput,g.output,params));
+                    t.MarkSubmitted();
+                    const auto pixels=g.ReadPixels();
+                    const bool cueDue=complete && floor%4<2;
+                    for(int c=0;c<3;++c) {
+                        const bool lit=uint64_t(c)==floor%3;
+                        const auto movie=pixels[(4*64+4)*4+c],glyph=pixels[(32*64+32)*4+c];
+                        Assert::IsTrue(lit?movie>230:movie<20,L"Fallback selected the wrong movie picture");
+                        Assert::IsTrue((lit||cueDue)?glyph>230:glyph<20,L"Caption appeared early or lingered");
+                    }
+                    Assert::AreEqual(cueDue?floor:uint64_t(0),t.LastSubtitleSequence());
+                    RendererHdrStatus hdr;
+                    Assert::IsTrue(t.HdrStatusSnapshot(hdr));
+                    Assert::AreEqual(floor,hdr.sourceSequence);
+                    ++ticks;
+                }
+            }
+            const auto stats=t.ProcessingSnapshot();
+            Assert::AreEqual(uint64_t(60),ticks);
+            Assert::AreEqual(ticks,stats.outputRenders);
+            Assert::IsTrue(stats.sourceRenders>=24 && stats.sourceRenders<=26,
+                L"Source processing must follow input cadence even for complete compositions");
+            Assert::IsTrue(stats.sourceReuses>=ticks-stats.sourceRenders);
+
+            Assert::AreEqual(uint64_t(48),stats.filmFiFallback);
+            Assert::AreEqual(stats.filmFiFallback,stats.filmFiReasons.Total());
+            Assert::IsTrue(stats.filmFiFreshSurfaces<=3 && stats.filmFiRecycledSurfaces>=21);
+            const auto slowest=t.TakeFilmFiPeak();
+            Assert::IsTrue(slowest.selected>0 && slowest.totalMs>0.);
+            Assert::AreEqual(0.,t.TakeFilmFiPeak().totalMs);
+            Assert::AreEqual(uint64_t(12),stats.filmFiOriginal);
+            Assert::AreEqual(uint64_t(0),stats.filmFiGenerated);
+
+            // With Smooth Motion disabled, turning off FilmFI returns to the
+            // source clock immediately, with no buffered picture left over.
+            settings.filmFi=false;
+            t.Begin(settings,24,60,false,0,1,27,26./24,false,complete);
+            Assert::IsFalse(t.Active() || t.FilmFiActive());
+            Assert::AreEqual(size_t(0),t.HistoryDepth());
+            Assert::AreEqual(0.,t.DelayMs());
+            Assert::AreEqual(size_t(1),t.outputs.size());
+            Assert::AreEqual(26./24,t.outputs.front(),1e-8);
+
+            // Turning Smooth Motion on explicitly still enables its normal
+            // linear mix, including the complete-packet path.
+            settings.smoothMotion="auto";settings.mixer="linear";
+            for(uint64_t seq=28;seq<=29;++seq) {
+                t.Begin(settings,24,60,false,0,1,seq,(seq-1)/24.,false,complete);
+                Assert::IsTrue(t.Mixing() && !t.FilmFiActive());
+                if(seq==28)Assert::AreEqual(size_t(0),t.HistoryDepth());
+                g.UploadComposition(seq==29,0);
+                if(complete) {
+                    Assert::IsTrue(t.CaptureCompleteComposition(g.device->gpu,g.cleanInput,seq,false));
+                    Evidence cue{};cue.status=Evidence::Status::ConfirmedAbsent;cue.contextFingerprint=1;
+                    Assert::IsTrue(t.AnnotateCueMixEvidence(seq,cue));
+                } else Assert::IsTrue(t.Capture(g.device->gpu,g.cleanInput,seq));
+            }
+            t.outputPts=27.5/24;
+            for(int channel:g.Draw())Assert::IsTrue(channel>25 && channel<235,
+                L"Smooth Motion linear mixing did not resume");
+            if(complete)Assert::AreEqual(stats.completeOutputRenders+1,t.ProcessingSnapshot().completeOutputRenders);
+        }
+    }
     TEST_METHOD(ProcessedSourceIsReusedAcrossOutputsAndInvalidatesForGeometryAndEpoch) {
         GpuFixture g;MotionConfig::Settings settings;settings.smoothMotion="always";
         settings.deinterlace="off";g.Upload(128);
@@ -1316,6 +2262,105 @@ TEST_CLASS(MotionRendererTests){public:
         Assert::IsTrue(nested.candidateDetails[1].status==DeadlineDispatchTrace::CandidateStatus::IncompatibleGeometry);
         TemporalRenderer empty;
         Assert::IsFalse(empty.DescribePacket(1).found);
+    }
+    TEST_METHOD(FilmFiMoviePrimesCompletePicturesAcrossCueChangesWithoutMixingThem) {
+        using Cue=TemporalRenderer::CueMixEvidence;
+        using Guard=TemporalRenderer::FilmFiGuard;
+        GpuFixture g;
+        auto& t=g.temporal;
+        MotionConfig::Settings settings;
+        settings.smoothMotion="off";settings.filmFi=true;settings.deinterlace="off";
+        const Cue text{Cue::Status::Present,7,101,201,301,{24,24,40,40}};
+        const Cue clear{Cue::Status::ConfirmedAbsent,0,0,0,301};
+        auto next=text;++next.cue;++next.glyphFingerprint;
+        TemporalRenderer::PresentationGeometry movie{};
+        movie.valid=movie.cleaned=true;movie.outputContract=99;
+        movie.sourceCrop=movie.familyBase={0,0,64,64};
+        const auto check=[&](Cue a,Cue b,Cue c,bool lookup,bool dispatch,size_t ahead,
+                             bool warped=false,bool cropChange=false,bool clean=true) {
+            t.ResetHistoryAfterSourceGap();
+            const Cue cues[]={a,b,c};
+            for(uint64_t seq=1;seq<=3;++seq) {
+                const auto& cue=cues[seq-1];
+                const bool caption=cue.status==Cue::Status::Present;
+                g.UploadComposition(caption,0);
+                const double hz=settings.filmFiSports?60000./1001.:24000./1001.;
+                t.Begin(settings,hz,60000./1001.,false,0,1,seq,(seq-1)/hz,false,true);
+                Assert::IsTrue(t.CaptureCompleteComposition(g.device->gpu,g.cleanInput,seq,caption));
+                Assert::IsTrue(t.AnnotateCueMixEvidence(seq,cue));
+                auto geometry=movie;
+                if(cropChange && seq==3)geometry.sourceCrop.y0=1;
+                if(!clean && seq==3)geometry.cleaned=false;
+                Assert::IsTrue(t.AnnotatePresentation(seq,geometry));
+            }
+            const auto first=t.CheckFilmFiPair(0,g.cleanInput);
+            const auto plan=t.PlanFilmFiPreparation(0,g.cleanInput,first,!warped);
+            Assert::AreEqual(lookup,first==Guard::Clear);
+            Assert::AreEqual(ahead,plan.ahead);
+            Assert::AreEqual(dispatch,plan.dispatch);
+            Assert::AreEqual(uint64_t(1),t.SelectedPacketSequence());
+        };
+        check(clear,text,text,false,true,2);
+        check(text,clear,clear,false,true,2);
+        check(text,text,next,true,false,2);
+        check(text,next,clear,false,false,2);
+        check(text,text,text,true,true,2);
+        check(clear,{},text,false,false,0);
+        check(text,text,{},true,false,1);
+        auto reset=next;++reset.contextFingerprint;
+        check(text,text,reset,true,false,1);
+        check(text,text,next,true,false,1,true);
+        check(text,text,next,true,false,1,false,true);
+        check(text,text,next,true,false,1,false,false,false);
+        settings.filmFiSports=true;settings.filmFiSportsFps=60;settings.filmFiSportsMode="native_five_adaptive";
+        check(clear,text,text,false,false,0);
+    }
+    TEST_METHOD(FilmFiPeakDetectionRunsOnlyOncePerSourceForFiveOutputTicks) {
+        for(bool complete:{false,true}) {
+            GpuFixture g;
+            MotionConfig::Settings settings;
+            settings.smoothMotion="off";settings.mixer="mitchell_clamp";settings.filmFi=true;
+            auto source=g.cleanInput;
+            source.color=pl_color_space_hdr10;
+            for(uint64_t seq=1;seq<=2;++seq) {
+                g.UploadComposition(false,0);
+                g.temporal.Begin(settings,24,60,false,0,1,seq,(seq-1)/24.,false,complete);
+                Assert::IsTrue(g.temporal.FilmFiActive());
+                Assert::AreEqual(2000./24,g.temporal.DelayMs(),1e-6);
+                if(complete) {
+                    Assert::IsTrue(g.temporal.CaptureCompleteComposition(g.device->gpu,source,seq,false));
+                    TemporalRenderer::CueMixEvidence cue{};
+                    cue.status=TemporalRenderer::CueMixEvidence::Status::ConfirmedAbsent;
+                    cue.contextFingerprint=1;
+                    Assert::IsTrue(g.temporal.AnnotateCueMixEvidence(seq,cue));
+                } else Assert::IsTrue(g.temporal.Capture(g.device->gpu,source,seq));
+            }
+            auto params=pl_render_default_params;
+            params.deband_params=nullptr;
+            params.dither_params=nullptr;
+            params.peak_detect_params=&pl_peak_detect_high_quality_params;
+            params.info_callback=DeadlineDispatchTrace::Observe;
+            unsigned peaks[3]{};
+            for(int tick=0;tick<5;++tick) {
+                DeadlineDispatchTrace trace;
+                params.info_priv=&trace;
+                g.temporal.outputPts=tick/60.;
+                Assert::IsTrue(g.temporal.Render(g.renderer,source,g.output,params,1,&trace));
+                Assert::AreEqual(0u,trace.peakUnknown);
+                Assert::IsTrue(trace.peakCount<=2);
+                for(unsigned i=0;i<trace.peakCount;++i) {
+                    const uint64_t seq=trace.peakSources[i];
+                    Assert::IsTrue(seq==1||seq==2);
+                    ++peaks[seq];
+                }
+                RendererHdrStatus hdr;
+                Assert::IsTrue(g.temporal.HdrStatusSnapshot(hdr) && !hdr.detectedFromMix);
+                Assert::AreEqual(uint64_t(tick<3?1:2),hdr.sourceSequence);
+            }
+            Assert::AreEqual(1u,peaks[1]);Assert::AreEqual(1u,peaks[2]);
+            Assert::AreEqual(uint64_t(2),g.temporal.ProcessingSnapshot().sourceRenders);
+            Assert::AreEqual(uint64_t(5),g.temporal.ProcessingSnapshot().outputRenders);
+        }
     }
     TEST_METHOD(PeakDispatchTraceIdentifiesSourceAndCacheReuse) {
         for (const bool complete : {false,true}) {
@@ -2886,6 +3931,84 @@ TEST_CLASS(MotionRendererTests){public:
 namespace VideoProcessorTest {
 TEST_CLASS(SourceUploadBatchTests) {
 public:
+    TEST_METHOD(NativeHistoryRetainsBothPlanesWhenWorkerOutputIsOverwritten) {
+        for(int chromaHeight:{32,64}) {
+            D3D11PlanarStage stage;
+            GpuFixture g;
+            Assert::IsTrue(stage.Start(g.device->device,64,64,chromaHeight,false,true));
+            if(!D3D11PlanarStage::SupportsHistoryViews(g.device->device)) {
+                for(int p=0;p<2;++p) {
+                    D3D11_TEXTURE2D_DESC desc{};
+                    stage.Plane(p)->GetDesc(&desc);
+                    Assert::IsTrue((desc.BindFlags&D3D11_BIND_UNORDERED_ACCESS)==0);
+                }
+                Logger::WriteMessage("Checked sampling-only fallback on this adapter");
+                continue;
+            }
+            Logger::WriteMessage("Checking two-plane GPU history readback");
+            const auto gpu=g.device->gpu;
+            auto input=g.input;
+            input.num_planes=2;
+            input.repr=pl_color_repr_hdtv;
+            for(int i=0;i<2;++i) {
+                pl_d3d11_wrap_params wrap{};wrap.tex=stage.Plane(i);
+                auto& tex=i?g.chroma:g.luma;
+                tex=pl_d3d11_wrap(gpu,&wrap);
+                Assert::IsTrue(TemporalRenderer::CanRetainStagedPlane(tex));
+                input.planes[i]={};
+                input.planes[i].texture=tex;
+                input.planes[i].components=i+1;
+                input.planes[i].component_mapping[0]=i;
+                if(i)input.planes[i].component_mapping[1]=2;
+            }
+            auto initial=std::make_shared<std::vector<uint16_t>>(64*(64+chromaHeight),0);
+            D3D11PlanarStage::Source head{1,1,initial,
+                reinterpret_cast<const uint8_t*>(initial->data()),initial->size()*sizeof(uint16_t)};
+            auto upload=[&](uint64_t seq) {
+                auto data=std::make_shared<std::vector<uint16_t>>(64*(64+chromaHeight));
+                for(size_t k=0;k<data->size();++k)(*data)[k]=uint16_t(((k*31+seq*113)%1024)<<6);
+                D3D11PlanarStage::Source src{1,seq,data,
+                    reinterpret_cast<const uint8_t*>(data->data()),data->size()*sizeof(uint16_t)};
+                // Advance accepts only a real queue head with a successor.
+                stage.Advance(head,src,false);
+                Assert::IsTrue(stage.Describe(src).offer!=0,L"Successor was not offered");
+                // Only the offscreen test waits for completion to force a hit.
+                const auto deadline=GetTickCount64()+2000;
+                while(!stage.Ready(src) && GetTickCount64()<deadline)Sleep(1);
+                Assert::IsTrue(stage.Ready(src),L"Worker did not finish the offered source");
+                stage.Advance(src,{},false);
+                Assert::IsTrue(stage.Resident(src),L"Source was not issued");
+                head=src;
+                return data;
+            };
+            const auto first=upload(2);
+            MotionConfig::Settings cfg{};
+            cfg.filmFi=true;cfg.filmFiSports=true;cfg.filmFiSportsFps=60;
+            g.temporal.Begin(cfg,60.,60.,false,0,1,2,2./60.,false,true,false,
+                EOTF::SDR,ColorSpace::REC_709,true);
+            Assert::IsTrue(g.temporal.FilmFiActive() && g.temporal.Capture(gpu,input,2));
+            upload(3);
+            auto params=pl_render_fast_params;
+            const auto kept=g.temporal.NlsPreparationInput(input,params);
+            Assert::AreEqual(2,kept.num_planes);
+            for(int i=0;i<2;++i) {
+                auto saved=kept.planes[i].texture;
+                Assert::IsTrue(saved && saved!=input.planes[i].texture && !saved->params.host_writable);
+                pl_tex_params out{};
+                out.w=saved->params.w;out.h=saved->params.h;out.format=saved->params.format;
+                out.host_readable=out.blit_dst=true;
+                auto staging=pl_tex_create(gpu,&out);
+                Assert::IsTrue(staging!=nullptr);
+                pl_tex_blit_params copy{};copy.src=saved;copy.dst=staging;
+                pl_tex_blit(gpu,&copy);
+                std::vector<uint16_t> actual(64*(i?chromaHeight:64));
+                pl_tex_transfer_params read{};read.tex=staging;read.ptr=actual.data();
+                const bool ok=pl_tex_download(gpu,&read);
+                pl_tex_destroy(gpu,&staging);
+                Assert::IsTrue(ok && std::equal(actual.begin(),actual.end(),first->begin()+i*64*64));
+            }
+        }
+    }
     TEST_METHOD(DirectPlanarFallbackUploadsCurrentPixelsAcrossP010AndP210Changes) {
         GpuFixture g;
         const auto gpu = g.device->gpu;

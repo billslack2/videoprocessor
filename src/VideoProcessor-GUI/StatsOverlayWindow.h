@@ -169,6 +169,7 @@ struct StatsData : OsdCounters
     CString lastDriftRate;
     bool briefClockGap=false;
     PresentationHeadroomV5 headroom;
+    bool filmFiActive = false;
     uint32_t observedPresentMode = 0;
     uint32_t lastObservedPresentMode = 0;
     CString lastObservedDrift, lastObservedCorrection;
